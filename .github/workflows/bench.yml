@@ -78,7 +78,22 @@ jobs:
               | tee -a /tmp/results.txt
 
             ./bench churn 8400 50 8   | tee -a /tmp/results.txt
-            ./bench bulk  8400 4 134217728 | tee -a /tmp/results.txt
+
+            # Bulk on a contended box is noisy enough that a single run means
+            # nothing: short runs varied by more than 2x, and one early run had
+            # nginx 37% ahead of zl4 purely by chance. Three repetitions, report
+            # the median. See docs/adr/0010-benchmark-methodology.md.
+            : > /tmp/bulk.txt
+            for R in 1 2 3; do
+              ./bench bulk 8400 4 134217728 | tee -a /tmp/results.txt >> /tmp/bulk.txt
+            done
+            # Each line reads "bulk conns=N bytes=N: <rate> MB/s relayed in Ns errors=N";
+            # pull the field before "MB/s", sort numerically, take the middle one.
+            MED=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' /tmp/bulk.txt \
+                  | sort -n | awk '{v[NR] = $0} END {print v[int((NR + 1) / 2)]}')
+            test -n "$MED" || { echo "could not parse a bulk rate from:"; cat /tmp/bulk.txt; exit 1; }
+            echo "bulk median of 3: $MED MB/s (zig=${{ matrix.zig }} workers=$W)" \
+              | tee -a /tmp/results.txt
 
             kill $ZP; wait $ZP 2>/dev/null || true
           done

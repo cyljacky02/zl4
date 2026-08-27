@@ -35,7 +35,7 @@ Measurements in these ADRs come from the development environment unless the
 ADR says otherwise: 1 vCPU, 4 GB RAM, Linux 6.18, loopback, with the load
 generator and echo backend sharing the core with the proxy. Absolute figures
 are therefore low; the comparison under identical conditions is the meaningful
-part. The proxy ran with `zl4.conf` — one worker, `buffers 2048`,
+part. The proxy ran with `bench/conf/zl4.conf` — one worker, `buffers 2048`,
 `buffer_size 32k` — which is *not* the shipped default; ADR-0004 explains where
 that matters.
 
