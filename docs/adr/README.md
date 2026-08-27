@@ -1,0 +1,50 @@
+# Architecture decision records
+
+One decision per file, numbered in the order they were taken. Each records what
+was decided, the data that drove it, and — where it applies — the bug or
+measurement that proved it. Entries recording a *rejected* idea carry as much
+weight as the ones recording a change: several obvious-sounding optimisations
+were measured and turned out to be worthless or actively harmful, and that is
+only knowable because it was measured.
+
+Every ADR here was revalidated against the source on 2026-08-28 and ends with a
+paragraph saying what was checked and what it found.
+
+| # | Decision |
+|---|---|
+| [0001](0001-drive-io-uring-directly.md) | Drive io_uring directly rather than through `std.Io` |
+| [0002](0002-shared-nothing-workers.md) | Shared-nothing workers in a `SO_REUSEPORT` group |
+| [0003](0003-single-issuer-defer-taskrun.md) | `SINGLE_ISSUER \| DEFER_TASKRUN`, and every worker allocation on the worker's own thread |
+| [0004](0004-multishot-recv-provided-buffers.md) | Multishot receive over a provided buffer ring |
+| [0005](0005-reject-splice.md) | Reject `splice` for the relay path |
+| [0006](0006-refcounted-lifetime-cancel-by-user-data.md) | Reference-counted connection lifetime; cancellation targets `user_data`, never a descriptor |
+| [0007](0007-doubly-linked-timing-wheel.md) | Timing-wheel entries are doubly linked |
+| [0008](0008-graceful-drain.md) | Graceful drain: shut listeners down synchronously, let established connections finish |
+| [0009](0009-pre-fault-buffer-arena.md) | Pre-fault the buffer arena at startup |
+| [0010](0010-benchmark-methodology.md) | Benchmark methodology: our own load generator, medians over repetitions |
+| [0011](0011-no-userspace-micro-optimisation.md) | Do not micro-optimise userspace; the cost is the kernel's packet path |
+| [0012](0012-reject-direct-descriptors.md) | Reject io_uring direct descriptors (fixed files) |
+| [0013](0013-tuning-knobs-with-no-effect.md) | Tuning knobs measured and found inert |
+| [0014](0014-reject-bpf-sockmap-splicing.md) | Reject BPF sockmap splicing |
+| [0015](0015-terminate-tcp-xdp-is-a-different-product.md) | zl4 terminates TCP; XDP forwarding is a different product |
+| [0016](0016-defer-reuseport-cbpf-steering.md) | Defer `SO_ATTACH_REUSEPORT_CBPF` steering until listener creation is ordered |
+
+## Reading the numbers
+
+Measurements in these ADRs come from the development environment unless the
+ADR says otherwise: 1 vCPU, 4 GB RAM, Linux 6.18, loopback, with the load
+generator and echo backend sharing the core with the proxy. Absolute figures
+are therefore low; the comparison under identical conditions is the meaningful
+part. The proxy ran with `zl4.conf` — one worker, `buffers 2048`,
+`buffer_size 32k` — which is *not* the shipped default; ADR-0004 explains where
+that matters.
+
+The headline benchmark results and their caveats live in the
+[README](../../README.md), not here.
+
+## Adding one
+
+Take the next number, write the decision in a sentence or three, and add a row
+above. An ADR earns its place when the decision is hard to reverse, surprising
+without context, and the result of a real trade-off. If it fails any of those,
+a code comment is the better home.

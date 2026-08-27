@@ -308,7 +308,7 @@ across workers. Counters worth watching:
 ---
 
 > Every design decision, the data behind it, and the ideas that were measured
-> and rejected are recorded in [DECISIONS.md](DECISIONS.md).
+> and rejected are recorded as ADRs in [`docs/adr/`](docs/adr/).
 
 ## Measured against nginx and HAProxy
 

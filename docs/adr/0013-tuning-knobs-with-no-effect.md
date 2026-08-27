@@ -1,0 +1,14 @@
+# Tuning knobs measured and found inert
+
+These were each measured under identical conditions and changed nothing. Recorded so they are not re-measured, and so nobody "fixes" a default assuming it matters.
+
+| Idea | Result |
+|---|---|
+| Smaller buffers for cache locality | **No effect.** 2k/4k/8k/32k/64k all 85.9-87.5k req/s. The kernel touches only the bytes it fills, so arena stride is irrelevant. |
+| Finer timer granularity | `tick` 250ms → 25ms: no change |
+| Smaller submission ring | `sq_entries` 4096 → 256: no change |
+| Larger buffer pool | Harmful before ADR-0009, neutral after |
+
+**Consequence.** These knobs remain configurable because operators have reasons other than throughput to move them (memory footprint, timeout precision), not because tuning them buys speed.
+
+**Revalidated 2026-08-28.** All four knobs still exist and are still configurable with the benchmarked defaults intact: `buffer_size 32k` and `buffers 8192` (`config.zig:95-96`), `sq_entries 4096` (`config.zig:97`), `tick_ms 250` (`config.zig:103`). Their clamps are worth knowing when reproducing the sweep — `buffer_size` is clamped to [1 KiB, 1 MiB], `buffers` is rounded up to a power of two and capped at 32768, `sq_entries` is rounded up to a power of two with a floor of 128, and `tick` has a 10 ms floor (`config.zig:450-457`). The "larger buffer pool is neutral after ADR-0009" row is consistent with the pre-faulting fix, though it was measured at the 2048-buffer benchmark setting rather than the 8192 default.
