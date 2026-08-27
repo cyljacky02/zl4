@@ -1,0 +1,448 @@
+# zl4
+
+A layer 4 (TCP and UDP) reverse proxy for Linux, written in Zig 0.16 with no
+dependencies outside the standard library.
+
+The design goal is to hold a very large number of connections on very little
+memory and CPU: shared-nothing workers, one `io_uring` per core, provided
+buffer rings so idle connections cost no read buffer, and a data path that
+allocates nothing.
+
+---
+
+## Build
+
+```
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/zl4 -c zl4.conf
+```
+
+Requires Zig 0.16 and Linux 5.19+ (6.0+ recommended — see *Kernel
+requirements*). No libc, no external packages.
+
+```
+  -c, --config <path>   configuration file (default: ./zl4.conf)
+  -t, --test            parse the configuration and exit
+  -w, --workers <n>     override the worker count
+  -v, --verbose         debug logging (overrides the file's `log` directive)
+  -V, --version
+```
+
+`zig build test` runs the unit tests.
+
+---
+
+## Architecture
+
+### Shared-nothing workers
+
+One thread per CPU, pinned, each owning:
+
+* its own `io_uring` submission and completion rings,
+* its own relay buffer arena and provided-buffer ring,
+* its own connection table, UDP session table and timer wheel,
+* its own copy of the load-balancer's healthy-backend view.
+
+Nothing on the data path is shared. The only cross-core writes in the whole
+system are two atomics per backend (`active`, `consec_fail`) touched once when
+a connection opens and once when it closes, plus a version counter that
+workers poll to notice health changes.
+
+Listening sockets are **duplicated per worker inside a `SO_REUSEPORT` group**
+rather than shared. The kernel hashes incoming connections across the group,
+which removes the shared accept queue, the thundering herd, and the lock that
+usually comes with them. For UDP the same mechanism hashes on the 4-tuple, so
+every packet of a flow lands on the same worker for the flow's whole life —
+which is what makes a lock-free, worker-private session table possible.
+
+### Ring configuration
+
+Rings are created with `SINGLE_ISSUER | DEFER_TASKRUN`. This moves completion
+processing out of IPI/softirq context and into the worker's own
+`io_uring_enter`, which measurably reduces scheduler noise and tail latency.
+It also means the ring must be created by the thread that will submit to it,
+so each worker builds its own ring (and all of its memory, for NUMA
+first-touch locality) on its own thread. If the kernel rejects the modern
+flags, setup falls back to a basic ring automatically.
+
+The completion queue is sized at twice the submission queue so multishot
+bursts do not overflow.
+
+### The TCP data path
+
+A connection is two independent half-duplex pipelines. Direction 0 carries
+client→upstream, direction 1 carries upstream→client. Each direction owns
+exactly one multishot receive and at most one in-flight send, so flow control
+is a purely local decision and neither half can starve the other.
+
+Receives are **multishot with a provided-buffer ring**: one submission serves
+an unbounded number of arrivals, and no memory is committed to a socket until
+bytes actually show up. This is the difference between a million idle
+connections costing a few megabytes and costing a read buffer each.
+
+Buffers arriving for a direction are chained by buffer id (the chain links
+live in side arrays indexed by id, so the chain itself costs no allocation).
+When it is time to write, up to 16 chunks are coalesced into a single
+`sendmsg`, or a plain `send` when there is only one — the common case. Partial
+writes adjust an offset into the head buffer and re-issue.
+
+Above `zerocopy_min` the write is issued as `SENDMSG_ZC`/`SEND_ZC`. Zero-copy
+completions arrive twice: once with the byte count, once as a notification
+when the kernel is done with the pages. Buffers are held in one of four
+per-direction slots until that notification, which lets several zero-copy
+writes stay in flight instead of stalling a full round trip waiting for
+acknowledgements.
+
+### Flow control
+
+Two independent mechanisms, both necessary:
+
+* **Per-connection.** When a direction's unsent backlog crosses `recv_high`
+  the multishot receive is cancelled, and re-armed once the backlog drains
+  below half that. One slow destination cannot pin the worker's whole buffer
+  pool.
+* **Per-worker.** When the buffer ring runs dry the kernel completes receives
+  with `ENOBUFS`. Those connections are parked on an intrusive list and
+  re-armed the moment buffers are published back to the ring, which happens
+  once per event-loop iteration rather than once per buffer.
+
+In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
+backpressure pauses with zero data loss.
+
+### Lifetime
+
+This is the part that is easy to get wrong with io_uring, so it is worth
+stating precisely.
+
+Every submission carries its full identity in `user_data`: object index,
+object generation, direction, and a buffer or zero-copy slot id — eight bytes,
+no side tables. A connection holds a reference count of outstanding
+submissions. It returns to the pool only when every SQE that named it has
+produced its final completion, which makes use-after-free structurally
+impossible even with multishot receives, zero-copy notifications and
+cancellations racing each other. The generation field is a second line of
+defence: a completion naming a recycled slot is detected and its buffer
+returned rather than leaked.
+
+Teardown cancels **by `user_data`, never by descriptor**. Cancelling by
+descriptor would make correctness depend on the order in which cancels and
+closes are issued; cancelling by `user_data` does not, and it leaves the
+zero-copy notifications — which must still arrive — untouched.
+
+Buffers held by a connection are released at the moment it is freed, not when
+it starts closing, because until the reference count reaches zero the kernel
+may still be reading from them.
+
+**Descriptors are never closed synchronously while an io_uring operation may
+still name them.** An early version issued half-closes as `IORING_OP_SHUTDOWN`;
+under load a shutdown occasionally executed after its descriptor had been
+closed and recycled, applying the half-close to an unrelated connection that
+had inherited the number. `shutdown(2)` never blocks, so it is now a direct
+syscall. The same reasoning applies at drain time: an armed multishot accept
+holds its own reference to the listening socket, so closing the descriptor is
+not enough to take the port out of service, and an async close can be lost
+entirely if the worker finishes draining before io_uring issues it.
+
+### UDP
+
+Each flow gets a session keyed on the client address, in a worker-private
+chained hash table. The session owns a **connected** upstream socket, which
+means the return path is an ordinary multishot receive — no demultiplexing —
+and the kernel drops replies from anyone but the chosen backend. An ICMP port
+unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
+health machinery.
+
+Replies go back to the client with send-with-address on the shared listening
+socket, so no `msghdr` round trip is needed. Each session stores the client
+address once in kernel form, in the 28 bytes it actually needs rather than a
+128-byte `sockaddr_storage`.
+
+UDP has no flow control, so the only honest response to a backlog is to drop:
+sessions shed datagrams beyond 64 in flight, and the drops are counted.
+
+### Load balancing
+
+| Algorithm | Behaviour |
+|---|---|
+| `p2c` | Pick two backends at random, take the less loaded. **Default.** |
+| `least_conn` | Global minimum of active connections, weighted. |
+| `round_robin` | Smooth weighted round robin (nginx's algorithm). |
+| `hash` | Source-IP affinity via a fixed 2048-entry consistent-hash table. |
+| `random` | Weighted random. |
+
+`p2c` is the default because it gets most of the quality of `least_conn`
+without the failure mode of a shared-nothing design: with `least_conn`, every
+worker independently agrees on the same "least loaded" backend and stampedes
+it. Two random choices break that up.
+
+`hash` uses weighted rendezvous hashing to build the table, so removing a
+backend only remaps that backend's slots. With uniform weights it degenerates
+to picking the largest hash, needing no floating point at all. The table is
+fixed size and rebuilt only when the healthy set changes, so lookups are O(1).
+
+### Health checking
+
+One thread probes every backend concurrently — all connects issued, then a
+single poll set — so a group of dead backends costs one timeout, not N. Rise
+and fall thresholds are configurable. Workers notice through one atomic
+version counter and rebuild their local view lazily.
+
+Passive health runs alongside: a run of connect failures ejects a backend
+without waiting for the active checker.
+
+If every backend is down the selector fails open rather than blackholing, and
+lets the connect attempt decide. This matches haproxy and nginx.
+
+### Timers
+
+A lazy hashed timing wheel. Objects are inserted once and only touched again
+when their slot fires, so per-packet activity costs a single timestamp store
+rather than a list re-link. On expiry the owner compares the timestamp against
+the deadline and either reaps the object or re-arms it.
+
+Entries are doubly linked so an object that dies early can leave the wheel in
+O(1) — a pooled index must never be recycled while a stale wheel link still
+points at it.
+
+### Graceful shutdown
+
+On `SIGTERM`/`SIGINT` (delivered via `signalfd` to the main thread, with the
+signal blocked in every other thread so only one observes it):
+
+1. Listening sockets are shut down and closed. New connections are refused
+   immediately; pending SYNs are handed to the rest of the reuseport group
+   rather than reset.
+2. Established connections keep running until they finish.
+3. Anything still alive after `drain_timeout` is closed.
+
+---
+
+## Kernel requirements
+
+| Feature | Minimum |
+|---|---|
+| Provided buffer rings, multishot receive | 5.19 |
+| `SINGLE_ISSUER`, `DEFER_TASKRUN`, send-with-address | 6.0 |
+| Multishot `recvmsg` (UDP listener) | 6.0 |
+| `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 |
+
+6.0 or newer is the practical floor. Ring setup falls back gracefully if the
+modern flags are rejected, but the UDP path needs 6.0.
+
+Some container runtimes block `io_uring` via seccomp. There is no epoll
+fallback; the proxy will fail to start and say so.
+
+---
+
+## Tuning
+
+**Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
+plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
+before reducing `buffer_size` if memory is tight; small buffers mean more
+completions per megabyte.
+
+**`recv_high`** bounds how much one connection can hold. The product of
+`recv_high` and your expected number of simultaneously-backlogged connections
+should stay well under the arena size, or connections will spend their time
+parked on buffer exhaustion.
+
+**`zerocopy_min`** is off by default. Zero-copy transmit wins on bulk transfer
+and loses on small writes, where page pinning costs more than the copy. Start
+around 64k if your traffic is large objects.
+
+**`sqpoll`** dedicates a kernel thread per ring to polling submissions. It
+removes the `io_uring_enter` syscall from the hot path but burns a core per
+worker. Worth it only at very high submission rates.
+
+**System limits** worth raising for large deployments:
+
+```
+net.core.somaxconn
+net.ipv4.tcp_max_syn_backlog
+net.ipv4.ip_local_port_range      # ephemeral ports for upstream connections
+fs.file-max
+```
+
+`RLIMIT_NOFILE` is raised to the hard limit automatically at startup. Each TCP
+connection costs two descriptors, each UDP session one.
+
+---
+
+## Metrics
+
+`GET /metrics` on the `stats` address, Prometheus text format, aggregated
+across workers. Counters worth watching:
+
+| Metric | Meaning |
+|---|---|
+| `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. |
+| `zl4_buf_exhausted` | Receives parked for want of a buffer. Sustained high → raise `buffers`. |
+| `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
+| `zl4_connect_failed` | Upstream connects that exhausted their retries. |
+| `zl4_io_errors` | Socket errors. Client aborts show up here. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, no session, or backlogged. |
+| `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
+| `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
+| `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
+
+---
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `src/main.zig` | CLI, startup, worker supervision, signals |
+| `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
+| `src/tcp.zig` | TCP relay state machine |
+| `src/udp.zig` | UDP session relay and flow table |
+| `src/bufring.zig` | Relay arena and provided-buffer ring |
+| `src/pool.zig` | Slab pool, timing wheel, PRNG |
+| `src/upstream.zig` | Backend state and load balancing |
+| `src/health.zig` | Active probing |
+| `src/proxyproto.zig` | PROXY protocol v1/v2 |
+| `src/config.zig` | Configuration model and parser |
+| `src/metrics.zig` | Counters and stats endpoint |
+| `src/sys.zig` | Syscalls, addresses, logging |
+
+---
+
+> Every design decision, the data behind it, and the ideas that were measured
+> and rejected are recorded in [DECISIONS.md](DECISIONS.md).
+
+## Measured against nginx and HAProxy
+
+Benchmarked against nginx 1.24.0 (`stream` module) and HAProxy 2.8.16, all
+three configured equivalently: one worker, same echo backend, same load
+generator, TCP mode, no TLS. Caveats matter here — see *Benchmark caveats*.
+
+Request/response (small messages, the workload most sensitive to per-message
+overhead):
+
+| Workload | zl4 | nginx | HAProxy |
+|---|---|---|---|
+| 50 conns, 64 B | **86.0k req/s**, p50 561us, p99 925us | 73.1k, p50 687us, p99 1070us | 68.5k, p50 706us, p99 1184us |
+| 200 conns, 64 B | **77.0k req/s**, p50 2545us, p99 3855us | 62.4k, p50 3146us, p99 4279us | 59.5k, p50 3342us, p99 5240us |
+| 50 conns, 4 KiB | **73.3k req/s**, p50 664us, p99 1065us | 63.4k, p50 787us, p99 1224us | 60.9k, p50 817us, p99 1292us |
+
+Bulk transfer, 4 connections x 128 MiB, median of three runs: zl4 **1399 MB/s**,
+nginx 1304 MB/s, HAProxy 849 MB/s. zl4 and nginx are within run-to-run noise
+of each other; HAProxy is clearly behind.
+
+Connection churn (connect, one request, close): zl4 **16.7k conn/s**,
+nginx 14.7k, HAProxy 13.2k.
+
+Memory holding idle connections — the measurement the buffer-ring design
+actually targets:
+
+| | baseline RSS | +4000 conns | +8000 conns | marginal |
+|---|---|---|---|---|
+| zl4 (2048 x 32k arena) | 91.6 MB | +4 kB | +4 kB | **~0 B/conn** |
+| zl4 (512 x 16k arena) | 34.2 MB | — | +4 kB | **~0 B/conn** |
+| nginx | 13.1 MB | +37.3 MB | +41.8 MB | ~5.4 kB/conn |
+| HAProxy | 16.5 MB | +12.7 MB | +25.9 MB | ~3.2 kB/conn |
+
+Read that honestly: **at eight thousand connections zl4 uses more total memory
+than either**, because its cost is nearly all fixed. What it buys is that the
+figure does not move — the same 91.6 MB serves 100 connections or 9000, and it
+is a number you choose rather than one the traffic chooses for you. The
+crossover against HAProxy's linear growth is around 23k connections, which the
+test environment's 20000 descriptor limit prevented measuring directly.
+
+UDP: nginx and zl4 both relay correctly; HAProxy 2.8 has no generic UDP
+proxying.
+
+### Benchmark caveats
+
+* **One shared vCPU.** The load generator, the echo backend and the proxy all
+  compete for a single core, so absolute numbers are far below what any of
+  these proxies does on real hardware. What is meaningful is the comparison:
+  identical conditions, only the proxy changed.
+* **Bulk results are noisy.** Short bulk runs varied by more than 2x between
+  repetitions; an early run had nginx 37% ahead purely by chance. The figures
+  above use 128 MiB transfers and three repetitions. Treat any single bulk
+  number with suspicion.
+* **This is a narrow comparison.** nginx and HAProxy are doing a tiny fraction
+  of what they are built for. TLS termination, HTTP awareness, ACLs, rate
+  limiting, observability, hitless reload, mature operational tooling — zl4
+  has none of it. The numbers say a purpose-built L4 relay on io_uring is
+  competitive on the L4 path, not that it is a replacement.
+
+### Where the time actually goes
+
+Under the 50-connection request/response load, zl4's own CPU split is
+**87% system, 13% user** (46 vs 316 jiffies over 8 seconds). That number bounds
+every optimisation argument: halving all of zl4's userspace work would buy
+about 6%, so speculative micro-optimisation of the Zig code is not where the
+headroom is. Batching is already at 63 completions per `io_uring_enter` and
+4 completions + 2 submissions per relayed request, which is the floor for a
+proxy that copies.
+
+Measurements that ruled optimisations *out*, so they are not attempted:
+
+| Idea | Result |
+|---|---|
+| Smaller buffers for cache locality | No effect: 2k/4k/8k/32k/64k all within noise (85.9k-87.5k req/s). The kernel only touches the bytes it fills, so arena stride does not matter. |
+| Finer timer granularity | `tick` 250ms vs 25ms: no change. |
+| Smaller submission ring | `sq_entries` 4096 vs 256: no change. |
+| Larger buffer pool | Actively harmful before the pre-fault fix; neutral after. |
+| BPF sockmap socket splicing | Proven to work, then measured **2-5x slower** than a plain userspace relay at every message size (1 KiB: 935 vs 194 MB/s). It replaces one batched 64 KiB read/write pair with a per-skb BPF invocation plus `sk_psock` queueing. Probe and benchmark kept in `bench/`. |
+| `splice` zero-copy relay | `IORING_OP_SPLICE` has no fast-poll path, so idle connections park an io-wq thread each, and it costs four extra descriptors plus pinned pipe memory per connection. Bulk is already at parity with nginx, so the copies are not the limit. |
+| Direct descriptors (fixed files) | Would remove one `fget`/`fput` pair per operation, but `getpeername` is unavailable on direct descriptors, which breaks PROXY protocol and source-hash balancing. Not worth the feature loss for a few percent. |
+
+### The multi-core work that is not done
+
+The test machine has one core, so zl4 has never been run with more than one
+worker. The design is built for shared-nothing scaling, but two things remain
+unverified and one is unimplemented:
+
+* **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering.** Attaching a classic BPF
+  program that returns `raw_smp_processor_id()` makes the kernel hand each
+  connection to the worker already running on the CPU that took the interrupt,
+  removing a cross-CPU wakeup per connection. It is deliberately *not*
+  implemented, because it only works if socket *i* in the reuseport group
+  belongs to the worker pinned to CPU *i* — and workers currently create their
+  listeners in parallel, so join order is nondeterministic. Doing it properly
+  means creating listener descriptors on the main thread in worker order and
+  handing them down. That is a real refactor for a benefit that cannot be
+  measured here, so it is documented rather than guessed at.
+* **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
+  its own thread, which should give first-touch locality, but this is untested.
+* **Cross-worker contention.** The only shared writes are two atomics per
+  backend on connection open and close, on cache-line-isolated state. Expected
+  to be negligible; unmeasured.
+
+### What benchmarking found
+
+Comparing against mature implementations exposed a real defect. zl4's p99.9
+was five to ten times worse than either competitor — 50 ms against nginx's
+5 ms at 200 connections — while its median was better. The tail was
+insensitive to every tunable except buffer arena size, which pointed at
+first-touch page faults: the arena was mapped lazily and hinted with
+`MADV_HUGEPAGE`, so the first pass through the buffer ring took a 2 MiB
+huge-page fault per buffer on live traffic, and a fault requiring compaction
+costs tens of milliseconds. Pre-faulting the arena at startup collapsed the
+tail by an order of magnitude and made zl4 competitive on p99.9 as well as
+p50. That fix is in `sys.mapAnon`.
+
+## Status
+
+Exercised end to end against real backends on Linux 6.18:
+
+* 1 MiB and 16 MiB echoes byte-exact
+* 1600 concurrent connections, zero failures
+* 241 MB/s relayed and 3352 connections/second churn on a single shared vCPU
+* UDP across a single flow and across many distinct flows
+* 50 abruptly reset connections absorbed without disturbing anything else
+* Health ejection and recovery, and failover around a permanently dead backend
+* Graceful drain: new connections refused immediately, in-flight ones completed
+* PROXY protocol v1 and v2 decoded correctly by a real receiver, with the
+  client's true source port and the proxy's listen address intact
+* Zero-copy transmit above threshold: 74 `SENDMSG_ZC` submissions, 33.5 MB
+  byte-exact in each direction, every buffer returned
+* No descriptor leak after a thousand connections (13 fds at rest)
+
+Not yet exercised: **IPv6 end to end** — parsing, formatting and PROXY
+protocol v6 encoding are unit-tested, but the test environment has no IPv6
+stack, so the socket path is unproven. There is no epoll fallback and no
+runtime configuration reload.

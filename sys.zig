@@ -1,0 +1,671 @@
+//! sys.zig — thin, allocation-free layer over raw Linux syscalls.
+//!
+//! Everything here is deliberately independent of `std.Io` / `std.net` so the
+//! proxy keeps compiling across Zig releases: we only touch `std.os.linux`
+//! (a direct mirror of the kernel ABI) and a handful of stable `std.posix`
+//! helpers.
+
+const std = @import("std");
+
+pub const linux = std.os.linux;
+pub const posix = std.posix;
+pub const E = linux.E;
+pub const fd_t = i32;
+
+pub const page_size = std.heap.page_size_min;
+
+// ---------------------------------------------------------------------------
+// logging
+// ---------------------------------------------------------------------------
+
+pub const Level = enum(u8) { err = 0, warn = 1, info = 2, debug = 3 };
+pub var level: Level = .info;
+
+fn emit(comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    @memcpy(buf[0..tag.len], tag);
+    var n: usize = tag.len;
+    if (std.fmt.bufPrint(buf[n..], fmt, args)) |body| {
+        n += body.len;
+    } else |_| {
+        const trunc = "<message truncated>";
+        const room = @min(trunc.len, buf.len - n);
+        @memcpy(buf[n..][0..room], trunc[0..room]);
+        n += room;
+    }
+    if (n < buf.len) {
+        buf[n] = '\n';
+        n += 1;
+    }
+    _ = linux.write(2, &buf, n);
+}
+
+pub fn err(comptime fmt: []const u8, args: anytype) void {
+    emit("[error] ", fmt, args);
+}
+pub fn warn(comptime fmt: []const u8, args: anytype) void {
+    if (@intFromEnum(level) >= @intFromEnum(Level.warn)) emit("[warn ] ", fmt, args);
+}
+pub fn info(comptime fmt: []const u8, args: anytype) void {
+    if (@intFromEnum(level) >= @intFromEnum(Level.info)) emit("[info ] ", fmt, args);
+}
+pub fn debug(comptime fmt: []const u8, args: anytype) void {
+    if (@intFromEnum(level) >= @intFromEnum(Level.debug)) emit("[debug] ", fmt, args);
+}
+
+pub fn writeAll(fd: fd_t, bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const rc = linux.write(fd, bytes.ptr + off, bytes.len - off);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return;
+                off += rc;
+            },
+            .INTR => continue,
+            else => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// syscall result helpers
+// ---------------------------------------------------------------------------
+
+pub const Error = error{Sys};
+
+pub inline fn errnoOf(rc: usize) E {
+    return linux.errno(rc);
+}
+
+pub fn fail(comptime what: []const u8, rc: usize) Error {
+    err("{s}: {s}", .{ what, @tagName(linux.errno(rc)) });
+    return error.Sys;
+}
+
+inline fn check(comptime what: []const u8, rc: usize) Error!void {
+    if (linux.errno(rc) != .SUCCESS) return fail(what, rc);
+}
+
+inline fn checkFd(comptime what: []const u8, rc: usize) Error!fd_t {
+    if (linux.errno(rc) != .SUCCESS) return fail(what, rc);
+    return @intCast(rc);
+}
+
+// ---------------------------------------------------------------------------
+// time
+// ---------------------------------------------------------------------------
+
+/// Monotonic milliseconds. Uses the coarse clock: a pure vDSO read, ~2ns, and
+/// millisecond granularity is all the timeout machinery needs.
+pub fn nowMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC_COARSE, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+pub fn sleepMs(ms: u64) void {
+    var req: linux.timespec = .{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    var rem: linux.timespec = undefined;
+    while (linux.errno(linux.nanosleep(&req, &rem)) == .INTR) req = rem;
+}
+
+// ---------------------------------------------------------------------------
+// memory
+// ---------------------------------------------------------------------------
+
+/// Anonymous mapping, transparent-hugepage hinted and pre-faulted. Called from
+/// the worker thread that owns the memory so first-touch puts the pages on the
+/// right NUMA node.
+pub fn mapAnon(bytes: usize) Error![]align(page_size) u8 {
+    const len = std.mem.alignForward(usize, bytes, 2 << 20);
+    const mem = posix.mmap(
+        null,
+        len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    ) catch |e| {
+        err("mmap({d}) failed: {s}", .{ len, @errorName(e) });
+        return error.Sys;
+    };
+    posix.madvise(mem.ptr, mem.len, MADV_HUGEPAGE) catch {};
+    // Touch every page now. Faulting lazily means the first pass through the
+    // buffer ring pays a page fault per buffer on live traffic, and with
+    // transparent huge pages a single fault can cost tens of milliseconds if
+    // the allocator has to compact. That showed up as a p99.9 an order of
+    // magnitude worse than the median until this memset was added.
+    @memset(mem, 0);
+    return mem;
+}
+
+pub fn unmap(mem: []align(page_size) u8) void {
+    posix.munmap(mem);
+}
+
+const MADV_HUGEPAGE: u32 = 14;
+
+// ---------------------------------------------------------------------------
+// process / scheduling
+// ---------------------------------------------------------------------------
+
+pub fn cpuCount() u32 {
+    return @intCast(std.Thread.getCpuCount() catch 1);
+}
+
+pub fn pinToCpu(cpu: u32) void {
+    var set: linux.cpu_set_t = std.mem.zeroes(linux.cpu_set_t);
+    const Elem = @typeInfo(linux.cpu_set_t).array.child;
+    const bits = @bitSizeOf(Elem);
+    const idx = cpu / bits;
+    if (idx >= set.len) return;
+    set[idx] |= @as(Elem, 1) << @intCast(cpu % bits);
+    linux.sched_setaffinity(0, &set) catch {
+        warn("could not pin thread to cpu {d}", .{cpu});
+    };
+}
+
+/// Raise RLIMIT_NOFILE to the hard limit. A million-connection proxy is
+/// pointless if the fd table caps out at 1024.
+pub fn raiseFileLimit() u64 {
+    var rl = posix.getrlimit(.NOFILE) catch return 0;
+    if (rl.cur < rl.max) {
+        rl.cur = rl.max;
+        posix.setrlimit(.NOFILE, rl) catch {};
+        rl = posix.getrlimit(.NOFILE) catch return 0;
+    }
+    return rl.cur;
+}
+
+pub fn raiseMemlockLimit() void {
+    var rl = posix.getrlimit(.MEMLOCK) catch return;
+    if (rl.cur < rl.max) {
+        rl.cur = rl.max;
+        posix.setrlimit(.MEMLOCK, rl) catch {};
+    }
+}
+
+pub fn ignoreSigpipe() void {
+    var act: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.IGN },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.PIPE, &act, null);
+}
+
+// ---------------------------------------------------------------------------
+// addresses
+// ---------------------------------------------------------------------------
+
+/// Compact, copyable socket address: 24 bytes instead of the 128-byte
+/// `sockaddr_storage`. At a million UDP sessions that difference is 100 MiB.
+pub const Addr = extern struct {
+    ip: [16]u8 align(8) = [_]u8{0} ** 16,
+    port: u16 = 0,
+    family: u16 = 0,
+    scope: u32 = 0,
+
+    pub const AF_INET: u16 = linux.AF.INET;
+    pub const AF_INET6: u16 = linux.AF.INET6;
+
+    pub fn isV4(self: Addr) bool {
+        return self.family == AF_INET;
+    }
+
+    pub fn eql(a: Addr, b: Addr) bool {
+        if (a.family != b.family or a.port != b.port) return false;
+        if (a.family == AF_INET) return std.mem.eql(u8, a.ip[0..4], b.ip[0..4]);
+        return std.mem.eql(u8, &a.ip, &b.ip) and a.scope == b.scope;
+    }
+
+    pub fn hash(self: Addr) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        const n: usize = if (self.family == AF_INET) 4 else 16;
+        for (self.ip[0..n]) |b| {
+            h = (h ^ b) *% 0x100000001b3;
+        }
+        h = (h ^ self.port) *% 0x100000001b3;
+        // final avalanche (splitmix64 finaliser)
+        h ^= h >> 30;
+        h *%= 0xbf58476d1ce4e5b9;
+        h ^= h >> 27;
+        h *%= 0x94d049bb133111eb;
+        return h ^ (h >> 31);
+    }
+
+    /// Hash of the address only (no port) — used for source-IP affinity so
+    /// that a client's connections all land on the same backend.
+    pub fn hashIp(self: Addr) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        const n: usize = if (self.family == AF_INET) 4 else 16;
+        for (self.ip[0..n]) |b| {
+            h = (h ^ b) *% 0x100000001b3;
+        }
+        h ^= h >> 33;
+        h *%= 0xff51afd7ed558ccd;
+        return h ^ (h >> 29);
+    }
+
+    pub fn sockLen(self: Addr) linux.socklen_t {
+        return if (self.family == AF_INET)
+            @sizeOf(posix.sockaddr.in)
+        else
+            @sizeOf(posix.sockaddr.in6);
+    }
+
+    pub fn toSockaddr(self: Addr, out: *posix.sockaddr.storage) linux.socklen_t {
+        if (self.family == AF_INET) {
+            const sa: *posix.sockaddr.in = @ptrCast(@alignCast(out));
+            sa.* = .{
+                .family = AF_INET,
+                .port = std.mem.nativeToBig(u16, self.port),
+                .addr = @bitCast(self.ip[0..4].*),
+                .zero = [_]u8{0} ** 8,
+            };
+            return @sizeOf(posix.sockaddr.in);
+        }
+        const sa: *posix.sockaddr.in6 = @ptrCast(@alignCast(out));
+        sa.* = .{
+            .family = AF_INET6,
+            .port = std.mem.nativeToBig(u16, self.port),
+            .flowinfo = 0,
+            .addr = self.ip,
+            .scope_id = self.scope,
+        };
+        return @sizeOf(posix.sockaddr.in6);
+    }
+
+    /// Render into the smallest kernel representation (16 or 28 bytes). Used
+    /// where a `sockaddr` must persist for the lifetime of an async request
+    /// without paying for a 128-byte `sockaddr_storage`.
+    pub fn toRaw(self: Addr, buf: *align(8) [28]u8) linux.socklen_t {
+        if (self.family == AF_INET) {
+            const sa: *posix.sockaddr.in = @ptrCast(buf);
+            sa.* = .{
+                .family = AF_INET,
+                .port = std.mem.nativeToBig(u16, self.port),
+                .addr = @bitCast(self.ip[0..4].*),
+                .zero = [_]u8{0} ** 8,
+            };
+            return @sizeOf(posix.sockaddr.in);
+        }
+        const sa: *posix.sockaddr.in6 = @ptrCast(buf);
+        sa.* = .{
+            .family = AF_INET6,
+            .port = std.mem.nativeToBig(u16, self.port),
+            .flowinfo = 0,
+            .addr = self.ip,
+            .scope_id = self.scope,
+        };
+        return @sizeOf(posix.sockaddr.in6);
+    }
+
+    pub fn fromRaw(ptr: [*]const u8, len: usize) Addr {
+        var out: Addr = .{};
+        if (len < 8) return out;
+        const generic: *const posix.sockaddr = @ptrCast(@alignCast(ptr));
+        if (generic.family == AF_INET) {
+            const in: *const posix.sockaddr.in = @ptrCast(@alignCast(ptr));
+            out.family = AF_INET;
+            out.port = std.mem.bigToNative(u16, in.port);
+            const raw: [4]u8 = @bitCast(in.addr);
+            @memcpy(out.ip[0..4], &raw);
+        } else if (generic.family == AF_INET6 and len >= @sizeOf(posix.sockaddr.in6)) {
+            const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(ptr));
+            out.family = AF_INET6;
+            out.port = std.mem.bigToNative(u16, in6.port);
+            out.ip = in6.addr;
+            out.scope = in6.scope_id;
+        }
+        return out;
+    }
+
+    pub fn fromSockaddr(sa: *const posix.sockaddr.storage) Addr {
+        var out: Addr = .{};
+        const generic: *const posix.sockaddr = @ptrCast(sa);
+        if (generic.family == AF_INET) {
+            const in: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            out.family = AF_INET;
+            out.port = std.mem.bigToNative(u16, in.port);
+            const raw: [4]u8 = @bitCast(in.addr);
+            @memcpy(out.ip[0..4], &raw);
+        } else if (generic.family == AF_INET6) {
+            const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+            out.family = AF_INET6;
+            out.port = std.mem.bigToNative(u16, in6.port);
+            out.ip = in6.addr;
+            out.scope = in6.scope_id;
+        }
+        return out;
+    }
+
+    /// Render as `1.2.3.4:80` / `[::1]:80` into caller storage.
+    pub fn str(self: Addr, buf: *[64]u8) []const u8 {
+        var n: usize = 0;
+        if (self.family == AF_INET) {
+            for (self.ip[0..4], 0..) |b, i| {
+                if (i != 0) {
+                    buf[n] = '.';
+                    n += 1;
+                }
+                n += (std.fmt.bufPrint(buf[n..], "{d}", .{b}) catch return buf[0..n]).len;
+            }
+        } else if (self.family == AF_INET6) {
+            buf[n] = '[';
+            n += 1;
+            var i: usize = 0;
+            while (i < 8) : (i += 1) {
+                if (i != 0) {
+                    buf[n] = ':';
+                    n += 1;
+                }
+                const grp = (@as(u16, self.ip[i * 2]) << 8) | self.ip[i * 2 + 1];
+                n += (std.fmt.bufPrint(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
+            }
+            buf[n] = ']';
+            n += 1;
+        } else {
+            return "<none>";
+        }
+        n += (std.fmt.bufPrint(buf[n..], ":{d}", .{self.port}) catch return buf[0..n]).len;
+        return buf[0..n];
+    }
+
+    pub const ParseError = error{BadAddress};
+
+    /// Accepts `host:port`, `[v6]:port`, `*:port` and bare `:port`.
+    pub fn parse(text: []const u8) ParseError!Addr {
+        var host: []const u8 = undefined;
+        var port_txt: []const u8 = undefined;
+
+        if (text.len > 0 and text[0] == '[') {
+            const close = std.mem.indexOfScalar(u8, text, ']') orelse return error.BadAddress;
+            host = text[1..close];
+            if (close + 1 >= text.len or text[close + 1] != ':') return error.BadAddress;
+            port_txt = text[close + 2 ..];
+        } else {
+            const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.BadAddress;
+            host = text[0..colon];
+            port_txt = text[colon + 1 ..];
+        }
+
+        const port = std.fmt.parseInt(u16, port_txt, 10) catch return error.BadAddress;
+
+        if (host.len == 0 or std.mem.eql(u8, host, "*")) {
+            return .{ .family = AF_INET, .port = port };
+        }
+        if (std.mem.eql(u8, host, "::")) {
+            return .{ .family = AF_INET6, .port = port };
+        }
+        var a = try parseIp(host);
+        a.port = port;
+        return a;
+    }
+
+    pub fn parseIp(text: []const u8) ParseError!Addr {
+        if (std.mem.indexOfScalar(u8, text, ':') != null) return parseIp6(text);
+        return parseIp4(text);
+    }
+
+    fn parseIp4(text: []const u8) ParseError!Addr {
+        var out: Addr = .{ .family = AF_INET };
+        var it = std.mem.splitScalar(u8, text, '.');
+        var i: usize = 0;
+        while (it.next()) |part| : (i += 1) {
+            if (i >= 4 or part.len == 0) return error.BadAddress;
+            out.ip[i] = std.fmt.parseInt(u8, part, 10) catch return error.BadAddress;
+        }
+        if (i != 4) return error.BadAddress;
+        return out;
+    }
+
+    fn parseIp6(text_in: []const u8) ParseError!Addr {
+        var out: Addr = .{ .family = AF_INET6 };
+        var text = text_in;
+
+        // optional %scope suffix
+        if (std.mem.indexOfScalar(u8, text, '%')) |pct| {
+            out.scope = std.fmt.parseInt(u32, text[pct + 1 ..], 10) catch 0;
+            text = text[0..pct];
+        }
+
+        // trailing embedded IPv4 (::ffff:1.2.3.4)
+        var tail4: ?[4]u8 = null;
+        if (std.mem.lastIndexOfScalar(u8, text, ':')) |last_colon| {
+            const tail = text[last_colon + 1 ..];
+            if (std.mem.indexOfScalar(u8, tail, '.') != null) {
+                const v4 = try parseIp4(tail);
+                tail4 = v4.ip[0..4].*;
+                text = text[0 .. last_colon + 1];
+                if (text.len >= 2 and text[text.len - 1] == ':' and text[text.len - 2] != ':') {
+                    text = text[0 .. text.len - 1];
+                }
+            }
+        }
+
+        var head: [16]u8 = [_]u8{0} ** 16;
+        var head_len: usize = 0;
+        var tail_buf: [16]u8 = [_]u8{0} ** 16;
+        var tail_len: usize = 0;
+        var after_gap = false;
+
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text[i] == ':') {
+                if (i + 1 < text.len and text[i + 1] == ':') {
+                    if (after_gap) return error.BadAddress;
+                    after_gap = true;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            var j = i;
+            while (j < text.len and text[j] != ':') : (j += 1) {}
+            const grp = std.fmt.parseInt(u16, text[i..j], 16) catch return error.BadAddress;
+            const dst = if (after_gap) &tail_buf else &head;
+            const dlen = if (after_gap) &tail_len else &head_len;
+            if (dlen.* + 2 > 16) return error.BadAddress;
+            dst[dlen.*] = @intCast(grp >> 8);
+            dst[dlen.* + 1] = @truncate(grp);
+            dlen.* += 2;
+            i = j;
+        }
+
+        if (tail4) |v4| {
+            const dst = if (after_gap) &tail_buf else &head;
+            const dlen = if (after_gap) &tail_len else &head_len;
+            if (dlen.* + 4 > 16) return error.BadAddress;
+            @memcpy(dst[dlen.*..][0..4], &v4);
+            dlen.* += 4;
+        }
+
+        if (head_len + tail_len > 16) return error.BadAddress;
+        if (!after_gap and head_len != 16) return error.BadAddress;
+
+        @memcpy(out.ip[0..head_len], head[0..head_len]);
+        @memcpy(out.ip[16 - tail_len ..], tail_buf[0..tail_len]);
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// sockets
+// ---------------------------------------------------------------------------
+
+pub const SOL_SOCKET: i32 = linux.SOL.SOCKET;
+pub const IPPROTO_TCP: i32 = linux.IPPROTO.TCP;
+pub const IPPROTO_IP: i32 = linux.IPPROTO.IP;
+pub const IPPROTO_IPV6: i32 = linux.IPPROTO.IPV6;
+
+pub const TCP_DEFER_ACCEPT: u32 = 9;
+pub const TCP_FASTOPEN: u32 = 23;
+pub const TCP_KEEPIDLE: u32 = 4;
+pub const TCP_KEEPINTVL: u32 = 5;
+pub const TCP_KEEPCNT: u32 = 6;
+pub const TCP_NOTSENT_LOWAT: u32 = 25;
+pub const IPV6_V6ONLY: u32 = 26;
+pub const IP_TRANSPARENT: u32 = 19;
+pub const IPV6_TRANSPARENT: u32 = 75;
+pub const IP_FREEBIND: u32 = 15;
+pub const SO_REUSEPORT: u32 = linux.SO.REUSEPORT;
+pub const SO_REUSEADDR: u32 = linux.SO.REUSEADDR;
+
+pub fn socket(family: u16, stype: u32, proto: u32) Error!fd_t {
+    return checkFd("socket", linux.socket(family, stype, proto));
+}
+
+pub fn closeFd(fd: fd_t) void {
+    _ = linux.close(fd);
+}
+
+pub fn setOpt(fd: fd_t, levelv: i32, opt: u32, value: i32) Error!void {
+    var v = value;
+    const bytes: [*]const u8 = @ptrCast(&v);
+    return check("setsockopt", linux.setsockopt(fd, levelv, opt, bytes, @sizeOf(i32)));
+}
+
+pub fn setOptSoft(fd: fd_t, levelv: i32, opt: u32, value: i32) void {
+    setOpt(fd, levelv, opt, value) catch {};
+}
+
+pub fn bind(fd: fd_t, addr: Addr) Error!void {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    return check("bind", linux.bind(fd, @ptrCast(&ss), len));
+}
+
+pub fn listenFd(fd: fd_t, backlog: u32) Error!void {
+    return check("listen", linux.listen(fd, backlog));
+}
+
+/// Non-blocking connect; `false` means the connect is still in flight.
+pub fn connectNow(fd: fd_t, addr: Addr) Error!bool {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const rc = linux.connect(fd, @ptrCast(&ss), len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => true,
+        .INPROGRESS, .AGAIN => false,
+        else => fail("connect", rc),
+    };
+}
+
+pub fn peerAddr(fd: fd_t) Error!Addr {
+    var ss: posix.sockaddr.storage = undefined;
+    var len: linux.socklen_t = @sizeOf(posix.sockaddr.storage);
+    try check("getpeername", linux.getpeername(fd, @ptrCast(&ss), &len));
+    return Addr.fromSockaddr(&ss);
+}
+
+pub fn localAddr(fd: fd_t) Error!Addr {
+    var ss: posix.sockaddr.storage = undefined;
+    var len: linux.socklen_t = @sizeOf(posix.sockaddr.storage);
+    try check("getsockname", linux.getsockname(fd, @ptrCast(&ss), &len));
+    return Addr.fromSockaddr(&ss);
+}
+
+pub fn sockError(fd: fd_t) i32 {
+    var v: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    const bytes: [*]u8 = @ptrCast(&v);
+    _ = linux.getsockopt(fd, SOL_SOCKET, linux.SO.ERROR, bytes, &len);
+    return v;
+}
+
+pub const ListenOpts = struct {
+    stream: bool = true,
+    backlog: u32 = 4096,
+    reuseport: bool = true,
+    nodelay: bool = true,
+    defer_accept: u32 = 0,
+    fastopen: u32 = 0,
+    rcvbuf: u32 = 0,
+    sndbuf: u32 = 0,
+    transparent: bool = false,
+    freebind: bool = false,
+    notsent_lowat: u32 = 0,
+};
+
+/// One listening socket per worker, all in the same SO_REUSEPORT group: the
+/// kernel hashes incoming connections (and UDP 4-tuples) across the group, so
+/// there is no shared accept queue, no thundering herd, and UDP flows keep
+/// worker affinity for free.
+pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
+    const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+    const fd = try socket(addr.family, stype, 0);
+    errdefer closeFd(fd);
+
+    try setOpt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+    if (opts.reuseport) try setOpt(fd, SOL_SOCKET, SO_REUSEPORT, 1);
+    if (addr.family == Addr.AF_INET6) setOptSoft(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+    if (opts.freebind) setOptSoft(fd, IPPROTO_IP, IP_FREEBIND, 1);
+    if (opts.transparent) setOptSoft(fd, IPPROTO_IP, IP_TRANSPARENT, 1);
+    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+
+    if (opts.stream) {
+        // TCP_NODELAY and the keepalive settings are inherited by accepted
+        // sockets, which saves two setsockopt calls per connection.
+        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
+        if (opts.defer_accept > 0)
+            setOptSoft(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, @intCast(opts.defer_accept));
+        if (opts.fastopen > 0)
+            setOptSoft(fd, IPPROTO_TCP, TCP_FASTOPEN, @intCast(opts.fastopen));
+        if (opts.notsent_lowat > 0)
+            setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+    }
+
+    try bind(fd, addr);
+    if (opts.stream) try listenFd(fd, opts.backlog);
+    return fd;
+}
+
+pub const UpstreamOpts = struct {
+    nodelay: bool = true,
+    keepalive: bool = false,
+    keepidle: u32 = 60,
+    keepintvl: u32 = 10,
+    keepcnt: u32 = 3,
+    sndbuf: u32 = 0,
+    rcvbuf: u32 = 0,
+    notsent_lowat: u32 = 0,
+};
+
+pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!fd_t {
+    const base: u32 = if (stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+    const fd = try socket(family, stype, 0);
+    errdefer closeFd(fd);
+    if (stream) {
+        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
+        if (opts.keepalive) {
+            setOptSoft(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1);
+            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPIDLE, @intCast(opts.keepidle));
+            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPINTVL, @intCast(opts.keepintvl));
+            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPCNT, @intCast(opts.keepcnt));
+        }
+    }
+    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    if (stream and opts.notsent_lowat > 0)
+        setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+    return fd;
+}
+
+pub fn eventFd() Error!fd_t {
+    return checkFd("eventfd", linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+}
+
+pub fn eventFdPost(fd: fd_t) void {
+    const one: u64 = 1;
+    const bytes: [*]const u8 = @ptrCast(&one);
+    _ = linux.write(fd, bytes, 8);
+}

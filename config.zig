@@ -1,0 +1,510 @@
+//! config.zig — configuration model and a small dependency-free parser.
+//!
+//! The format is line oriented: global directives at the top level, and one
+//! `listen tcp|udp addr { ... }` block per virtual service.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const Addr = sys.Addr;
+
+pub const Proto = enum { tcp, udp };
+
+pub const Balance = enum {
+    /// Strict weighted round robin (smooth WRR), per worker.
+    round_robin,
+    /// Fewest active connections, globally.
+    least_conn,
+    /// Power of two choices: pick two at random, take the less loaded. Best
+    /// default for a multi-worker shared-nothing proxy — near least_conn
+    /// quality without the herd effect of every worker agreeing on a minimum.
+    p2c,
+    /// Consistent source-IP affinity via a precomputed rendezvous table.
+    hash,
+    random,
+};
+
+pub const ProxyProtocol = enum { none, v1, v2 };
+
+pub const Server = struct {
+    addr: Addr,
+    weight: u16 = 1,
+    /// Address probed by the health checker (defaults to `addr`).
+    check_addr: Addr = .{},
+    /// Index into the flat global server table.
+    gid: u16 = 0,
+};
+
+pub const Health = struct {
+    enabled: bool = false,
+    interval_ms: u32 = 3000,
+    timeout_ms: u32 = 1000,
+    rise: u8 = 2,
+    fall: u8 = 3,
+};
+
+pub const Listener = struct {
+    id: u16 = 0,
+    proto: Proto = .tcp,
+    addr: Addr = .{},
+    servers: []Server = &.{},
+
+    balance: Balance = .p2c,
+    proxy_protocol: ProxyProtocol = .none,
+
+    // TCP
+    backlog: u32 = 8192,
+    nodelay: bool = true,
+    keepalive: bool = false,
+    defer_accept: u32 = 0,
+    fastopen: u32 = 0,
+    half_close: bool = true,
+    connect_timeout_ms: u32 = 2000,
+    retries: u8 = 2,
+
+    // Shared
+    idle_timeout_ms: u32 = 600_000,
+    /// Per-direction queue high-water mark. Above it we stop reading from the
+    /// source so a slow destination cannot monopolise the buffer pool.
+    recv_high: u32 = 512 * 1024,
+    /// Coalesced writes at or above this size use SENDMSG_ZC / SEND_ZC.
+    /// 0 disables zero-copy transmit.
+    zerocopy_min: u32 = 0,
+    rcvbuf: u32 = 0,
+    sndbuf: u32 = 0,
+    /// TCP_NOTSENT_LOWAT: cap unsent bytes queued in the socket, so a bulk
+    /// stream cannot build a deep buffer ahead of interactive traffic.
+    notsent_lowat: u32 = 0,
+    transparent: bool = false,
+
+    health: Health = .{},
+
+    pub fn totalWeight(self: *const Listener) u32 {
+        var t: u32 = 0;
+        for (self.servers) |s| t += s.weight;
+        return t;
+    }
+};
+
+pub const Config = struct {
+    arena: std.heap.ArenaAllocator,
+
+    workers: u32 = 0, // 0 = one per online CPU
+    affinity: bool = true,
+    max_conns: u32 = 65536,
+    /// Number of relay buffers per worker.
+    buffers: u32 = 8192,
+    buffer_size: u32 = 32 * 1024,
+    sq_entries: u16 = 4096,
+    sqpoll: bool = false,
+    sqpoll_idle_ms: u32 = 1000,
+    /// Attach every worker ring to worker 0's io-wq so blocking fallbacks
+    /// share one thread pool instead of one pool per ring.
+    share_wq: bool = true,
+    tick_ms: u32 = 250,
+    /// How long established connections may keep running after SIGTERM.
+    drain_timeout_ms: u32 = 10_000,
+    stats: ?Addr = null,
+    listeners: []Listener = &.{},
+    /// Flat view of every server across every listener (health checker input).
+    servers: []Server = &.{},
+
+    pub fn deinit(self: *Config) void {
+        self.arena.deinit();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// scalar parsers
+// ---------------------------------------------------------------------------
+
+pub const ParseError = error{ BadValue, BadSyntax, TooMany, OutOfMemory, BadAddress };
+
+pub fn parseBool(txt: []const u8) ParseError!bool {
+    if (eqAny(txt, &.{ "on", "yes", "true", "1", "enable", "enabled" })) return true;
+    if (eqAny(txt, &.{ "off", "no", "false", "0", "disable", "disabled" })) return false;
+    return error.BadValue;
+}
+
+fn eqAny(txt: []const u8, set: []const []const u8) bool {
+    for (set) |s| if (std.mem.eql(u8, txt, s)) return true;
+    return false;
+}
+
+/// `4096`, `64k`, `2M`, `1g`
+pub fn parseSize(txt: []const u8) ParseError!u64 {
+    if (txt.len == 0) return error.BadValue;
+    var mul: u64 = 1;
+    var end = txt.len;
+    switch (txt[txt.len - 1]) {
+        'k', 'K' => {
+            mul = 1024;
+            end -= 1;
+        },
+        'm', 'M' => {
+            mul = 1024 * 1024;
+            end -= 1;
+        },
+        'g', 'G' => {
+            mul = 1024 * 1024 * 1024;
+            end -= 1;
+        },
+        else => {},
+    }
+    const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
+    return n * mul;
+}
+
+/// `500ms`, `30s`, `5m`, `1h`, bare number = seconds
+pub fn parseDuration(txt: []const u8) ParseError!u64 {
+    if (txt.len == 0) return error.BadValue;
+    var mul: u64 = 1000;
+    var end = txt.len;
+    if (std.mem.endsWith(u8, txt, "ms")) {
+        mul = 1;
+        end -= 2;
+    } else switch (txt[txt.len - 1]) {
+        's' => {
+            mul = 1000;
+            end -= 1;
+        },
+        'm' => {
+            mul = 60 * 1000;
+            end -= 1;
+        },
+        'h' => {
+            mul = 3600 * 1000;
+            end -= 1;
+        },
+        else => {},
+    }
+    const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
+    return n * mul;
+}
+
+fn parseU32(txt: []const u8) ParseError!u32 {
+    return std.math.cast(u32, try parseSize(txt)) orelse error.BadValue;
+}
+
+// ---------------------------------------------------------------------------
+// tokenizer
+// ---------------------------------------------------------------------------
+
+const Lexer = struct {
+    text: []const u8,
+    pos: usize = 0,
+    line: u32 = 1,
+
+    fn next(self: *Lexer) ?[]const u8 {
+        while (self.pos < self.text.len) {
+            const c = self.text[self.pos];
+            if (c == '\n') {
+                self.line += 1;
+                self.pos += 1;
+                continue;
+            }
+            if (c == ' ' or c == '\t' or c == '\r' or c == ';' or c == ',') {
+                self.pos += 1;
+                continue;
+            }
+            if (c == '#') {
+                while (self.pos < self.text.len and self.text[self.pos] != '\n') self.pos += 1;
+                continue;
+            }
+            if (c == '{' or c == '}') {
+                self.pos += 1;
+                return self.text[self.pos - 1 ..][0..1];
+            }
+            const start = self.pos;
+            while (self.pos < self.text.len) : (self.pos += 1) {
+                const d = self.text[self.pos];
+                if (d == ' ' or d == '\t' or d == '\r' or d == '\n' or
+                    d == '#' or d == '{' or d == '}' or d == ';' or d == ',') break;
+            }
+            return self.text[start..self.pos];
+        }
+        return null;
+    }
+};
+
+pub const MAX_LISTENERS_HINT = 256;
+const MAX_LISTENERS = MAX_LISTENERS_HINT;
+const MAX_SERVERS = 4096;
+
+// ---------------------------------------------------------------------------
+// parser
+// ---------------------------------------------------------------------------
+
+pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
+    var cfg = Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer cfg.arena.deinit();
+    const alloc = cfg.arena.allocator();
+
+    var listeners = try alloc.alloc(Listener, MAX_LISTENERS);
+    var nlisteners: usize = 0;
+    var servers = try alloc.alloc(Server, MAX_SERVERS);
+    var nservers: usize = 0;
+    var gid: u16 = 0;
+
+    var lx = Lexer{ .text = text };
+
+    while (lx.next()) |tok| {
+        if (std.mem.eql(u8, tok, "listen")) {
+            if (nlisteners == MAX_LISTENERS) return error.TooMany;
+            const proto_txt = lx.next() orelse return error.BadSyntax;
+            const addr_txt = lx.next() orelse return error.BadSyntax;
+            const open = lx.next() orelse return error.BadSyntax;
+            if (!std.mem.eql(u8, open, "{")) return error.BadSyntax;
+
+            var l = Listener{ .id = @intCast(nlisteners) };
+            l.proto = if (std.mem.eql(u8, proto_txt, "tcp"))
+                .tcp
+            else if (std.mem.eql(u8, proto_txt, "udp"))
+                .udp
+            else
+                return error.BadSyntax;
+            l.addr = Addr.parse(addr_txt) catch return error.BadAddress;
+            if (l.proto == .udp) {
+                l.idle_timeout_ms = 60_000;
+                l.recv_high = 256 * 1024;
+            }
+
+            const first_server = nservers;
+            try parseListenerBlock(&lx, &l, servers, &nservers, &gid);
+            l.servers = servers[first_server..nservers];
+            if (l.servers.len == 0) {
+                sys.err("listen block on line {d} has no servers", .{lx.line});
+                return error.BadSyntax;
+            }
+            listeners[nlisteners] = l;
+            nlisteners += 1;
+            continue;
+        }
+
+        const val = lx.next() orelse return error.BadSyntax;
+        if (std.mem.eql(u8, tok, "workers")) {
+            cfg.workers = if (std.mem.eql(u8, val, "auto")) 0 else try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "affinity")) {
+            cfg.affinity = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "max_conns")) {
+            cfg.max_conns = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "buffers")) {
+            cfg.buffers = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "buffer_size")) {
+            cfg.buffer_size = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "sq_entries")) {
+            cfg.sq_entries = std.math.cast(u16, try parseSize(val)) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "sqpoll")) {
+            cfg.sqpoll = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "sqpoll_idle")) {
+            cfg.sqpoll_idle_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "share_wq")) {
+            cfg.share_wq = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "tick")) {
+            cfg.tick_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "drain_timeout")) {
+            cfg.drain_timeout_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "stats")) {
+            cfg.stats = Addr.parse(val) catch return error.BadAddress;
+        } else if (std.mem.eql(u8, tok, "log")) {
+            sys.level = if (std.mem.eql(u8, val, "debug"))
+                .debug
+            else if (std.mem.eql(u8, val, "info"))
+                .info
+            else if (std.mem.eql(u8, val, "warn"))
+                .warn
+            else
+                .err;
+        } else {
+            sys.err("unknown directive '{s}' near line {d}", .{ tok, lx.line });
+            return error.BadSyntax;
+        }
+    }
+
+    cfg.listeners = listeners[0..nlisteners];
+    cfg.servers = servers[0..nservers];
+    try validate(&cfg);
+    return cfg;
+}
+
+fn parseListenerBlock(
+    lx: *Lexer,
+    l: *Listener,
+    servers: []Server,
+    nservers: *usize,
+    gid: *u16,
+) ParseError!void {
+    while (lx.next()) |tok| {
+        if (std.mem.eql(u8, tok, "}")) return;
+
+        if (std.mem.eql(u8, tok, "server")) {
+            if (nservers.* == MAX_SERVERS) return error.TooMany;
+            const addr_txt = lx.next() orelse return error.BadSyntax;
+            var s = Server{ .addr = Addr.parse(addr_txt) catch return error.BadAddress, .gid = gid.* };
+            s.check_addr = s.addr;
+            // optional key=value attributes
+            while (lx.pos < lx.text.len) {
+                const save = lx.pos;
+                const save_line = lx.line;
+                const attr = lx.next() orelse break;
+                if (std.mem.indexOfScalar(u8, attr, '=')) |eq| {
+                    const key = attr[0..eq];
+                    const value = attr[eq + 1 ..];
+                    if (std.mem.eql(u8, key, "weight")) {
+                        s.weight = std.math.cast(u16, try parseSize(value)) orelse
+                            return error.BadValue;
+                        if (s.weight == 0) s.weight = 1;
+                    } else if (std.mem.eql(u8, key, "check")) {
+                        s.check_addr = Addr.parse(value) catch return error.BadAddress;
+                    } else {
+                        return error.BadSyntax;
+                    }
+                } else {
+                    lx.pos = save;
+                    lx.line = save_line;
+                    break;
+                }
+            }
+            servers[nservers.*] = s;
+            nservers.* += 1;
+            gid.* += 1;
+            continue;
+        }
+
+        const val = lx.next() orelse return error.BadSyntax;
+        if (std.mem.eql(u8, tok, "balance")) {
+            l.balance = if (std.mem.eql(u8, val, "round_robin") or std.mem.eql(u8, val, "rr"))
+                .round_robin
+            else if (std.mem.eql(u8, val, "least_conn"))
+                .least_conn
+            else if (std.mem.eql(u8, val, "p2c"))
+                .p2c
+            else if (std.mem.eql(u8, val, "hash") or std.mem.eql(u8, val, "source"))
+                .hash
+            else if (std.mem.eql(u8, val, "random"))
+                .random
+            else
+                return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "proxy_protocol")) {
+            l.proxy_protocol = if (std.mem.eql(u8, val, "v1"))
+                .v1
+            else if (std.mem.eql(u8, val, "v2"))
+                .v2
+            else if (try parseBool(val))
+                .v2
+            else
+                .none;
+        } else if (std.mem.eql(u8, tok, "backlog")) {
+            l.backlog = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "nodelay")) {
+            l.nodelay = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "keepalive")) {
+            l.keepalive = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "defer_accept")) {
+            l.defer_accept = @intCast(try parseDuration(val) / 1000);
+        } else if (std.mem.eql(u8, tok, "fastopen")) {
+            l.fastopen = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "half_close")) {
+            l.half_close = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "connect_timeout")) {
+            l.connect_timeout_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "retries")) {
+            l.retries = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "idle_timeout")) {
+            l.idle_timeout_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "recv_high")) {
+            l.recv_high = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
+            l.zerocopy_min = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "rcvbuf")) {
+            l.rcvbuf = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "sndbuf")) {
+            l.sndbuf = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "notsent_lowat")) {
+            l.notsent_lowat = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "transparent")) {
+            l.transparent = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "health")) {
+            l.health.enabled = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "health_interval")) {
+            l.health.interval_ms = @intCast(try parseDuration(val));
+            l.health.enabled = true;
+        } else if (std.mem.eql(u8, tok, "health_timeout")) {
+            l.health.timeout_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "health_rise")) {
+            l.health.rise = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "health_fall")) {
+            l.health.fall = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+        } else {
+            sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
+            return error.BadSyntax;
+        }
+    }
+    return error.BadSyntax; // unterminated block
+}
+
+fn validate(cfg: *Config) ParseError!void {
+    if (cfg.listeners.len == 0) {
+        sys.err("configuration defines no listeners", .{});
+        return error.BadSyntax;
+    }
+    if (cfg.buffer_size < 1024) cfg.buffer_size = 1024;
+    if (cfg.buffer_size > 1 << 20) cfg.buffer_size = 1 << 20;
+    // The buffer ring must be a power of two, at most 32768 entries.
+    cfg.buffers = std.math.ceilPowerOfTwo(u32, @max(cfg.buffers, 64)) catch 8192;
+    if (cfg.buffers > 32768) cfg.buffers = 32768;
+    cfg.sq_entries = std.math.ceilPowerOfTwo(u16, @max(cfg.sq_entries, 128)) catch 4096;
+    if (cfg.max_conns < 16) cfg.max_conns = 16;
+    if (cfg.tick_ms < 10) cfg.tick_ms = 10;
+    for (cfg.listeners) |*l| {
+        if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
+        if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "parse a full config" {
+    const text =
+        \\workers 4
+        \\max_conns 100k
+        \\buffer_size 64k
+        \\stats 127.0.0.1:9600
+        \\
+        \\listen tcp 0.0.0.0:8080 {
+        \\  balance p2c
+        \\  proxy_protocol v2
+        \\  connect_timeout 500ms
+        \\  server 10.0.0.1:80 weight=3
+        \\  server 10.0.0.2:80
+        \\}
+        \\listen udp [::]:5300 {
+        \\  balance hash
+        \\  idle_timeout 30s
+        \\  server 10.0.0.9:53
+        \\}
+    ;
+    var cfg = try parse(std.testing.allocator, text);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(u32, 4), cfg.workers);
+    try std.testing.expectEqual(@as(u32, 100 * 1024), cfg.max_conns);
+    try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
+    try std.testing.expectEqual(@as(u16, 3), cfg.listeners[0].servers[0].weight);
+    try std.testing.expectEqual(ProxyProtocol.v2, cfg.listeners[0].proxy_protocol);
+    try std.testing.expectEqual(@as(u32, 500), cfg.listeners[0].connect_timeout_ms);
+    try std.testing.expectEqual(Proto.udp, cfg.listeners[1].proto);
+    try std.testing.expectEqual(@as(u32, 30_000), cfg.listeners[1].idle_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 3), cfg.servers.len);
+}
+
+test "scalar parsers" {
+    try std.testing.expectEqual(@as(u64, 65536), try parseSize("64k"));
+    try std.testing.expectEqual(@as(u64, 1500), try parseDuration("1500ms"));
+    try std.testing.expectEqual(@as(u64, 90_000), try parseDuration("90s"));
+    try std.testing.expectEqual(@as(u64, 120_000), try parseDuration("2m"));
+    try std.testing.expect(try parseBool("on"));
+    try std.testing.expect(!try parseBool("off"));
+}

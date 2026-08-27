@@ -1,0 +1,63 @@
+# zl4 example configuration
+#
+# Directives are line oriented. Comments run to end of line.
+# Sizes accept k/m/g suffixes; durations accept ms/s/m/h (bare number = seconds).
+
+# ---------------------------------------------------------------------------
+# global
+# ---------------------------------------------------------------------------
+
+workers        auto          # one worker thread per online CPU
+affinity       on            # pin each worker to its CPU (NUMA-local memory)
+max_conns      262144        # global cap, divided evenly across workers
+buffers        8192          # relay buffers per worker (power of two, <= 32768)
+buffer_size    32k           # bytes per relay buffer
+sq_entries     4096          # io_uring submission queue depth per worker
+sqpoll         off           # kernel-side submission polling (burns a core)
+tick           250ms         # timer granularity
+drain_timeout  10s           # how long established connections survive SIGTERM
+stats          127.0.0.1:9600
+log            info          # err | warn | info | debug
+
+# ---------------------------------------------------------------------------
+# TCP service
+# ---------------------------------------------------------------------------
+
+listen tcp 0.0.0.0:8080 {
+    balance          p2c       # p2c | least_conn | round_robin | hash | random
+    backlog          8192
+    nodelay          on
+    keepalive        off
+    connect_timeout  2s
+    retries          2         # try another backend this many times
+    idle_timeout     10m
+    half_close       on        # relay FIN in one direction independently
+    recv_high        512k      # per-direction backlog before we stop reading
+    zerocopy_min     0         # >0 enables SENDMSG_ZC for writes this large
+
+    # proxy_protocol v2       # hand the client address to the backend
+    # defer_accept   1s
+    # fastopen       4096
+    # transparent    off
+
+    health           on
+    health_interval  2s
+    health_timeout   500ms
+    health_rise      2
+    health_fall      3
+
+    server 10.0.0.1:80 weight=3
+    server 10.0.0.2:80
+    server 10.0.0.3:80 check=10.0.0.3:8080
+}
+
+# ---------------------------------------------------------------------------
+# UDP service
+# ---------------------------------------------------------------------------
+
+listen udp 0.0.0.0:5300 {
+    balance       hash        # source-IP affinity via a consistent-hash table
+    idle_timeout  60s         # session lifetime after the last packet
+    server 10.0.0.9:53
+    server 10.0.0.10:53
+}

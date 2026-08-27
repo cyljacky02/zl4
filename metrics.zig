@@ -1,0 +1,195 @@
+//! metrics.zig — per-worker counters plus a tiny text exposition endpoint.
+//!
+//! Counters are written only by their owning worker and read by the stats
+//! thread. `unordered` atomics give a data-race-free counter that still
+//! compiles to a plain load/add/store on the hot path — no lock prefix.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const linux = sys.linux;
+
+pub const Counter = struct {
+    raw: u64 = 0,
+
+    pub inline fn add(self: *Counter, n: u64) void {
+        @atomicStore(u64, &self.raw, @atomicLoad(u64, &self.raw, .unordered) + n, .unordered);
+    }
+    pub inline fn inc(self: *Counter) void {
+        self.add(1);
+    }
+    pub inline fn get(self: *const Counter) u64 {
+        return @atomicLoad(u64, &self.raw, .unordered);
+    }
+};
+
+pub const Gauge = struct {
+    raw: i64 = 0,
+
+    pub inline fn add(self: *Gauge, n: i64) void {
+        @atomicStore(i64, &self.raw, @atomicLoad(i64, &self.raw, .unordered) + n, .unordered);
+    }
+    pub inline fn get(self: *const Gauge) i64 {
+        return @atomicLoad(i64, &self.raw, .unordered);
+    }
+};
+
+/// One per worker, cache-line isolated so worker N never dirties worker M's line.
+pub const Stats = struct {
+    conns_accepted: Counter = .{},
+    conns_rejected: Counter = .{},
+    conns_closed: Counter = .{},
+    connect_failed: Counter = .{},
+    connect_retried: Counter = .{},
+    conns_active: Gauge = .{},
+
+    udp_sessions_opened: Counter = .{},
+    udp_sessions_active: Gauge = .{},
+    udp_packets_up: Counter = .{},
+    udp_packets_down: Counter = .{},
+    udp_dropped: Counter = .{},
+
+    bytes_up: Counter = .{},
+    bytes_down: Counter = .{},
+    zerocopy_sends: Counter = .{},
+
+    cq_overflow: Gauge = .{},
+    sq_full: Counter = .{},
+    buf_exhausted: Counter = .{},
+    backpressure: Counter = .{},
+    timeouts: Counter = .{},
+    io_errors: Counter = .{},
+
+    loop_iterations: Counter = .{},
+    cqes: Counter = .{},
+    sqes: Counter = .{},
+    enters: Counter = .{},
+
+    bufs_held: Gauge = .{},
+
+    _pad: [64 - ((25 * 8) % 64)]u8 = undefined,
+};
+
+pub const Registry = struct {
+    workers: []Stats,
+    start_ms: u64,
+};
+
+const Field = struct {
+    name: []const u8,
+    kind: enum { counter, gauge },
+    offset: usize,
+};
+
+fn fields() []const Field {
+    comptime var list: []const Field = &.{};
+    inline for (@typeInfo(Stats).@"struct".fields) |f| {
+        if (f.type == Counter) {
+            list = list ++ [_]Field{.{
+                .name = f.name,
+                .kind = .counter,
+                .offset = @offsetOf(Stats, f.name),
+            }};
+        } else if (f.type == Gauge) {
+            list = list ++ [_]Field{.{
+                .name = f.name,
+                .kind = .gauge,
+                .offset = @offsetOf(Stats, f.name),
+            }};
+        }
+    }
+    const frozen = list;
+    return frozen;
+}
+
+/// Render the Prometheus text exposition into `buf`.
+pub fn render(reg: *const Registry, buf: []u8) []const u8 {
+    var n: usize = 0;
+    const uptime = (sys.nowMs() -| reg.start_ms) / 1000;
+    n += (std.fmt.bufPrint(buf[n..], "zl4_uptime_seconds {d}\nzl4_workers {d}\n", .{
+        uptime, reg.workers.len,
+    }) catch return buf[0..n]).len;
+
+    inline for (comptime fields()) |f| {
+        var total: i128 = 0;
+        for (reg.workers) |*w| {
+            const base: [*]const u8 = @ptrCast(w);
+            switch (f.kind) {
+                .counter => {
+                    const c: *const Counter = @ptrCast(@alignCast(base + f.offset));
+                    total += c.get();
+                },
+                .gauge => {
+                    const g: *const Gauge = @ptrCast(@alignCast(base + f.offset));
+                    total += g.get();
+                },
+            }
+        }
+        const kind_txt = if (f.kind == .counter) "counter" else "gauge";
+        n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_{s} {s}\nzl4_{s} {d}\n", .{
+            f.name, kind_txt, f.name, total,
+        }) catch return buf[0..n]).len;
+    }
+    return buf[0..n];
+}
+
+// ---------------------------------------------------------------------------
+// stats listener (off the data path: one thread, blocking accept)
+// ---------------------------------------------------------------------------
+
+pub const Server = struct {
+    reg: *const Registry,
+    addr: sys.Addr,
+    stop: *std.atomic.Value(bool),
+    fd: sys.fd_t = -1,
+
+    pub fn run(self: *Server) void {
+        self.fd = sys.makeListener(self.addr, .{
+            .stream = true,
+            .backlog = 16,
+            .reuseport = false,
+            .nodelay = true,
+        }) catch {
+            sys.err("stats endpoint disabled: cannot bind", .{});
+            return;
+        };
+        defer sys.closeFd(self.fd);
+
+        var addr_buf: [64]u8 = undefined;
+        sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+
+        var body: [64 * 1024]u8 = undefined;
+        var head: [256]u8 = undefined;
+
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = 0x0001, .revents = 0 }};
+            const ready = linux.poll(&pfd, 1, 200);
+            if (linux.errno(ready) != .SUCCESS or ready == 0) continue;
+
+            const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            const cfd: sys.fd_t = @intCast(rc);
+            defer sys.closeFd(cfd);
+
+            // Drain (and ignore) the request line; we only serve one document.
+            var scratch: [1024]u8 = undefined;
+            _ = linux.read(cfd, &scratch, scratch.len);
+
+            const payload = render(self.reg, &body);
+            const hdr = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
+            sys.writeAll(cfd, hdr);
+            sys.writeAll(cfd, payload);
+        }
+    }
+};
+
+test "render produces one line per counter" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].conns_accepted.add(5);
+    workers[1].conns_accepted.add(7);
+    workers[0].conns_active.add(3);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [8192]u8 = undefined;
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_accepted 12\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 3\n") != null);
+}

@@ -1,0 +1,662 @@
+//! tcp.zig — the TCP relay state machine.
+//!
+//! A connection is two independent half-duplex pipelines (`Dir`): direction 0
+//! carries client→upstream, direction 1 carries upstream→client. Each owns one
+//! multishot receive and at most one in-flight send, so flow control is a
+//! purely local decision and neither half can starve the other.
+//!
+//! Lifetime is reference counted against outstanding submissions. A connection
+//! is returned to the pool only once every SQE that named it has produced its
+//! final completion, which makes use-after-free structurally impossible even
+//! with multishot receives, zero-copy notifications and cancellations racing
+//! each other.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const config = @import("config.zig");
+const pool = @import("pool.zig");
+const bufring = @import("bufring.zig");
+const upstream = @import("upstream.zig");
+const proxyproto = @import("proxyproto.zig");
+const wrk = @import("worker.zig");
+
+const linux = sys.linux;
+const posix = sys.posix;
+const Worker = wrk.Worker;
+const UD = wrk.UD;
+const NIL = pool.NIL;
+const NILB = bufring.NIL;
+
+/// Chunks coalesced into a single scatter/gather write.
+pub const MAX_IOV = 16;
+/// Bytes coalesced into a single write.
+const MAX_SEND = 1 << 20;
+/// Concurrent zero-copy transmits per direction. More than one keeps the
+/// pipeline full while earlier notifications wait on TCP acknowledgements.
+const ZC_SLOTS = 4;
+
+pub const State = enum(u8) { free = 0, connecting, active, closing };
+
+pub const Flags = packed struct(u8) {
+    recv_armed: bool = false,
+    send_busy: bool = false,
+    /// Source half-closed.
+    eof: bool = false,
+    /// shutdown(dst, SHUT_WR) already issued.
+    fin_sent: bool = false,
+    /// Receive intentionally stopped: the peer is not draining fast enough.
+    paused: bool = false,
+    /// Parked on the worker's buffer-starvation list.
+    in_rearm: bool = false,
+    _rsv: u2 = 0,
+};
+
+pub const Dir = struct {
+    /// Intrusive chain of buffer ids holding data not yet handed to the kernel.
+    head: u16 = NILB,
+    tail: u16 = NILB,
+    /// Buffers owned by an in-flight zero-copy send, released on notification.
+    zc: [ZC_SLOTS]u16 = [_]u16{NILB} ** ZC_SLOTS,
+    /// Scatter/gather context borrowed for a multi-chunk send.
+    sctx: u32 = NIL,
+    queued: u32 = 0,
+    flags: Flags = .{},
+};
+
+pub const Conn = struct {
+    free_next: u32 = 0,
+    wheel_next: u32 = NIL,
+    wheel_prev: u32 = NIL,
+    wheel_slot: u32 = NIL,
+    rearm_next: [2]u32 = [_]u32{ NIL, NIL },
+
+    gen: u16 = 0,
+    lid: u16 = 0,
+    backend: u16 = upstream.NO_SERVER,
+    /// Outstanding submissions naming this connection.
+    refs: u16 = 0,
+
+    fd_c: sys.fd_t = -1,
+    fd_u: sys.fd_t = -1,
+
+    state: State = .free,
+    tries: u8 = 0,
+    acquired: bool = false,
+
+    last_ms: u64 = 0,
+    peer: sys.Addr = .{},
+    dirs: [2]Dir = .{ .{}, .{} },
+};
+
+inline fn srcFd(c: *const Conn, dir: u1) sys.fd_t {
+    return if (dir == 0) c.fd_c else c.fd_u;
+}
+inline fn dstFd(c: *const Conn, dir: u1) sys.fd_t {
+    return if (dir == 0) c.fd_u else c.fd_c;
+}
+inline fn recvUd(ci: u32, dir: u1, gen: u16) u64 {
+    return (UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = dir, .gen = gen }).pack();
+}
+inline fn sendUd(ci: u32, dir: u1, gen: u16, aux: u16) u64 {
+    return (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = gen, .aux = aux }).pack();
+}
+
+// ---------------------------------------------------------------------------
+// completion dispatch
+// ---------------------------------------------------------------------------
+
+pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
+    const ci: u32 = ud.idx;
+    const c = w.conns.at(ci);
+    if (c.gen != ud.gen or c.state == .free) {
+        // A completion for an object that has already been recycled. This is
+        // only reachable if a submission escaped reference counting; return
+        // any buffer it carries so the pool cannot bleed.
+        if (wrk.bufferOf(cqe)) |bid| {
+            w.br.take(bid, 0, 0);
+            w.br.release(bid);
+        }
+        return;
+    }
+    switch (ud.op) {
+        .tcp_connect => onConnect(w, ci, cqe),
+        .tcp_recv => onRecv(w, ci, ud.dir, cqe),
+        .tcp_send => onSend(w, ci, ud.dir, ud.aux, cqe),
+        .tcp_close => {
+            if (!wrk.hasMore(cqe)) c.refs -= 1;
+            maybeFree(w, ci);
+        },
+        else => unreachable,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// accept and upstream connect
+// ---------------------------------------------------------------------------
+
+pub fn onAccept(w: *Worker, lid: u16, fd: sys.fd_t) void {
+    w.stats.conns_accepted.inc();
+    if (w.draining) {
+        sys.closeFd(fd);
+        return;
+    }
+    const ci = w.conns.alloc() orelse {
+        w.stats.conns_rejected.inc();
+        sys.closeFd(fd);
+        return;
+    };
+
+    const c = w.conns.at(ci);
+    const gen = c.gen;
+    c.* = .{};
+    c.gen = gen;
+    c.lid = lid;
+    c.fd_c = fd;
+    c.state = .connecting;
+    c.last_ms = w.now;
+
+    const l = &w.listeners[lid];
+    if (l.needs_peer) c.peer = sys.peerAddr(fd) catch .{};
+
+    startConnect(w, ci);
+}
+
+fn startConnect(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    const l = &w.listeners[c.lid];
+
+    const avoid: u16 = if (c.tries == 0) upstream.NO_SERVER else c.backend;
+    if (c.acquired) {
+        l.group.release(c.backend);
+        c.acquired = false;
+    }
+
+    const key = if (l.cfg.balance == .hash) c.peer.hashIp() else 0;
+    const bi = l.sel.pick(&w.rng, key, avoid) orelse {
+        w.stats.connect_failed.inc();
+        beginClose(w, ci);
+        return;
+    };
+    c.backend = bi;
+    l.group.acquire(bi);
+    c.acquired = true;
+
+    const gid = l.group.servers[bi].gid;
+    const family = l.group.servers[bi].addr.family;
+
+    const fd = sys.makeUpstreamSocket(family, true, .{
+        .nodelay = l.cfg.nodelay,
+        .keepalive = l.cfg.keepalive,
+        .sndbuf = l.cfg.sndbuf,
+        .rcvbuf = l.cfg.rcvbuf,
+        .notsent_lowat = l.cfg.notsent_lowat,
+    }) catch {
+        w.stats.connect_failed.inc();
+        beginClose(w, ci);
+        return;
+    };
+    c.fd_u = fd;
+
+    // Both entries are reserved before either is filled in: acquiring an SQE
+    // can flush the ring, and a connect that has already gone to the kernel
+    // must not have its link flag set afterwards.
+    const s = w.sqe() orelse {
+        sys.closeFd(fd);
+        c.fd_u = -1;
+        w.stats.io_errors.inc();
+        beginClose(w, ci);
+        return;
+    };
+    const t: ?*linux.io_uring_sqe = if (l.cfg.connect_timeout_ms > 0) w.sqe() else null;
+
+    s.prep_connect(fd, @ptrCast(&w.shared.backend_sa[gid]), w.shared.backend_salen[gid]);
+    s.user_data = (UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack();
+    c.refs += 1;
+
+    // The connect deadline rides along as a linked timeout, so a black-holed
+    // backend costs no timer bookkeeping of our own.
+    if (t) |timeout_sqe| {
+        s.flags |= linux.IOSQE_IO_LINK;
+        timeout_sqe.prep_link_timeout(&w.shared.connect_ts[c.lid], 0);
+        timeout_sqe.user_data = (UD{ .op = .ignore }).pack();
+    }
+}
+
+fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
+    const c = w.conns.at(ci);
+    if (!wrk.hasMore(cqe)) c.refs -= 1;
+    if (c.state != .connecting) {
+        maybeFree(w, ci);
+        return;
+    }
+
+    const l = &w.listeners[c.lid];
+    if (cqe.res < 0) {
+        l.group.reportFailure(c.backend);
+        if (c.fd_u >= 0) {
+            sys.closeFd(c.fd_u);
+            c.fd_u = -1;
+        }
+        if (c.tries < l.cfg.retries) {
+            c.tries += 1;
+            w.stats.connect_retried.inc();
+            startConnect(w, ci);
+            return;
+        }
+        w.stats.connect_failed.inc();
+        beginClose(w, ci);
+        return;
+    }
+
+    l.group.reportSuccess(c.backend);
+    c.state = .active;
+    c.last_ms = w.now;
+    w.stats.conns_active.add(1);
+
+    if (l.cfg.proxy_protocol != .none and !sendProxyHeader(w, ci)) return;
+
+    armRecv(w, ci, 0);
+    armRecv(w, ci, 1);
+    if (l.cfg.idle_timeout_ms > 0)
+        w.conn_wheel.push(w.conns.items, ci, l.cfg.idle_timeout_ms);
+}
+
+/// The PROXY header is written synchronously. The socket has just completed
+/// its handshake, so its send buffer is empty and a <=52 byte write cannot
+/// block — which buys us one less async state to carry on every connection.
+fn sendProxyHeader(w: *Worker, ci: u32) bool {
+    const c = w.conns.at(ci);
+    const l = &w.listeners[c.lid];
+    var buf: [proxyproto.MAX_LEN]u8 = undefined;
+    const hdr = proxyproto.encode(
+        &buf,
+        if (l.cfg.proxy_protocol == .v1) .v1 else .v2,
+        .stream,
+        c.peer,
+        l.local,
+    );
+    var off: usize = 0;
+    while (off < hdr.len) {
+        const rc = linux.write(c.fd_u, hdr.ptr + off, hdr.len - off);
+        switch (linux.errno(rc)) {
+            .SUCCESS => off += rc,
+            .INTR => {},
+            else => {
+                w.stats.io_errors.inc();
+                beginClose(w, ci);
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// receive
+// ---------------------------------------------------------------------------
+
+pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+    if (c.state != .active or d.flags.recv_armed or d.flags.paused or d.flags.eof) return;
+    if (w.br.available() == 0) {
+        w.parkForBuffers(ci, dir);
+        return;
+    }
+    const fd = srcFd(c, dir);
+    if (fd < 0) return;
+
+    const s = w.sqe() orelse return;
+    // Multishot receive with a provided-buffer ring: one submission serves an
+    // unbounded number of arrivals, and no memory is committed to the socket
+    // until bytes actually show up.
+    s.prep_rw(.RECV, fd, 0, 0, 0);
+    s.rw_flags = 0;
+    s.ioprio |= linux.IORING_RECV_MULTISHOT;
+    s.flags |= linux.IOSQE_BUFFER_SELECT;
+    s.buf_index = w.br.group;
+    s.user_data = recvUd(ci, dir, c.gen);
+    d.flags.recv_armed = true;
+    c.refs += 1;
+}
+
+fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+    const more = wrk.hasMore(cqe);
+    if (!more) {
+        d.flags.recv_armed = false;
+        c.refs -= 1;
+    }
+
+    if (cqe.res > 0) {
+        const bid = wrk.bufferOf(cqe) orelse {
+            w.stats.io_errors.inc();
+            beginClose(w, ci);
+            maybeFree(w, ci);
+            return;
+        };
+        const n: u32 = @intCast(cqe.res);
+        if (c.state != .active) {
+            w.br.take(bid, 0, n);
+            w.br.release(bid);
+        } else {
+            append(w, d, bid, n);
+            c.last_ms = w.now;
+            if (dir == 0) w.stats.bytes_up.add(n) else w.stats.bytes_down.add(n);
+            kick(w, ci, dir);
+            if (d.queued >= w.listeners[c.lid].cfg.recv_high) pauseRecv(w, ci, dir);
+        }
+    } else if (cqe.res == 0) {
+        d.flags.eof = true;
+        d.flags.paused = false;
+        kick(w, ci, dir);
+    } else {
+        switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
+            .NOBUFS => {
+                if (c.state == .active) w.parkForBuffers(ci, dir);
+            },
+            .CANCELED, .INTR => {},
+            else => |e| {
+                sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
+                w.stats.io_errors.inc();
+                beginClose(w, ci);
+            },
+        }
+    }
+
+    if (!more) armRecv(w, ci, dir);
+    maybeFree(w, ci);
+}
+
+fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+    if (d.flags.paused) return;
+    d.flags.paused = true;
+    w.stats.backpressure.inc();
+    // Stop the multishot receive so one slow destination cannot pin the whole
+    // worker's buffer pool. It is re-armed once the backlog drains.
+    if (d.flags.recv_armed) w.cancelByUserData(recvUd(ci, dir, c.gen));
+}
+
+inline fn append(w: *Worker, d: *Dir, bid: u16, len: u32) void {
+    w.br.take(bid, 0, len);
+    if (d.tail == NILB) d.head = bid else w.br.next[d.tail] = bid;
+    d.tail = bid;
+    d.queued += len;
+}
+
+// ---------------------------------------------------------------------------
+// send
+// ---------------------------------------------------------------------------
+
+pub fn kick(w: *Worker, ci: u32, dir: u1) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+    if (c.state != .active or d.flags.send_busy) return;
+    if (d.head == NILB) {
+        maybeFin(w, ci, dir);
+        return;
+    }
+    const dst = dstFd(c, dir);
+    if (dst < 0) return;
+
+    var count: usize = 0;
+    var total: usize = 0;
+    var b = d.head;
+    while (b != NILB and count < MAX_IOV and total < MAX_SEND) : (count += 1) {
+        total += w.br.len[b];
+        b = w.br.next[b];
+    }
+
+    const lc = w.listeners[c.lid].cfg;
+    var slot: u16 = 0xFFFF;
+    if (lc.zerocopy_min != 0 and total >= lc.zerocopy_min) {
+        for (d.zc, 0..) |h, i| {
+            if (h == NILB) {
+                slot = @intCast(i);
+                break;
+            }
+        }
+    }
+
+    const s = w.sqe() orelse {
+        w.stats.io_errors.inc();
+        beginClose(w, ci);
+        return;
+    };
+
+    var multi = false;
+    if (count > 1) {
+        if (w.sendctx.alloc()) |sc| {
+            const ctx = w.sendctx.at(sc);
+            var i: usize = 0;
+            var bb = d.head;
+            while (i < count) : (i += 1) {
+                const p = w.br.payload(bb);
+                ctx.iov[i] = .{ .base = p.ptr, .len = p.len };
+                bb = w.br.next[bb];
+            }
+            ctx.msg = .{
+                .name = null,
+                .namelen = 0,
+                .iov = &ctx.iov,
+                .iovlen = count,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            };
+            d.sctx = sc;
+            multi = true;
+            if (slot != 0xFFFF)
+                s.prep_sendmsg_zc(dst, &ctx.msg, wrk.MSG_NOSIGNAL)
+            else
+                s.prep_sendmsg(dst, &ctx.msg, wrk.MSG_NOSIGNAL);
+        }
+    }
+    if (!multi) {
+        const p = w.br.payload(d.head);
+        if (slot != 0xFFFF)
+            s.prep_send_zc(dst, p, wrk.MSG_NOSIGNAL, 0)
+        else
+            s.prep_send(dst, p, wrk.MSG_NOSIGNAL);
+    }
+
+    s.user_data = sendUd(ci, dir, c.gen, slot);
+    if (slot != 0xFFFF) w.stats.zerocopy_sends.inc();
+    d.flags.send_busy = true;
+    c.refs += 1;
+}
+
+fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+
+    // Second completion of a zero-copy send: the kernel is done with the pages.
+    if ((cqe.flags & linux.IORING_CQE_F_NOTIF) != 0) {
+        if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
+            w.br.releaseChain(d.zc[slot]);
+            d.zc[slot] = NILB;
+        }
+        if (!wrk.hasMore(cqe)) c.refs -= 1;
+        kick(w, ci, dir);
+        maybeFree(w, ci);
+        return;
+    }
+
+    const more = wrk.hasMore(cqe);
+    if (!more) c.refs -= 1;
+
+    d.flags.send_busy = false;
+    if (d.sctx != NIL) {
+        w.sendctx.free(d.sctx);
+        d.sctx = NIL;
+    }
+
+    if (cqe.res < 0) {
+        switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
+            .CANCELED, .INTR => {},
+            else => |e| {
+                sys.debug("conn {d} dir {d} send failed: {s}", .{ ci, dir, @tagName(e) });
+                w.stats.io_errors.inc();
+                beginClose(w, ci);
+            },
+        }
+        maybeFree(w, ci);
+        return;
+    }
+
+    // A zero-copy submission that reported no pending notification owns
+    // nothing, so its buffers are reclaimed inline like an ordinary send.
+    const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
+    consume(w, d, @intCast(cqe.res), hold);
+    c.last_ms = w.now;
+
+    const lc = w.listeners[c.lid].cfg;
+    if (d.flags.paused and d.queued <= lc.recv_high / 2) {
+        d.flags.paused = false;
+        armRecv(w, ci, dir);
+    }
+    kick(w, ci, dir);
+    maybeFree(w, ci);
+}
+
+fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) void {
+    var n = n0;
+    var zhead: u16 = if (hold) |s| d.zc[s] else NILB;
+    while (n > 0 and d.head != NILB) {
+        const b = d.head;
+        const avail = w.br.len[b];
+        if (n >= avail) {
+            n -= avail;
+            d.queued -= avail;
+            d.head = w.br.next[b];
+            if (d.head == NILB) d.tail = NILB;
+            if (hold != null) {
+                w.br.next[b] = zhead;
+                zhead = b;
+            } else {
+                w.br.release(b);
+            }
+        } else {
+            w.br.off[b] += n;
+            w.br.len[b] -= n;
+            d.queued -= n;
+            n = 0;
+        }
+    }
+    if (hold) |s| d.zc[s] = zhead;
+}
+
+/// Propagate a half-close once everything already received has been forwarded.
+fn maybeFin(w: *Worker, ci: u32, dir: u1) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
+    if (!d.flags.eof or d.head != NILB or d.flags.send_busy or d.flags.fin_sent) return;
+
+    const lc = w.listeners[c.lid].cfg;
+    if (!lc.half_close) {
+        beginClose(w, ci);
+        return;
+    }
+
+    d.flags.fin_sent = true;
+    const dst = dstFd(c, dir);
+    if (dst >= 0) {
+        // Deliberately synchronous. shutdown(2) never blocks, and issuing it
+        // asynchronously means the descriptor can be closed and recycled by
+        // another connection before io_uring gets round to the request — at
+        // which point the half-close lands on somebody else's socket.
+        _ = linux.shutdown(dst, @intCast(wrk.SHUT_WR));
+    }
+    if (c.dirs[0].flags.fin_sent and c.dirs[1].flags.fin_sent) beginClose(w, ci);
+}
+
+// ---------------------------------------------------------------------------
+// teardown
+// ---------------------------------------------------------------------------
+
+pub fn beginClose(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.state == .closing or c.state == .free) return;
+    const was_active = c.state == .active;
+    c.state = .closing;
+
+    // Cancel by user_data rather than by descriptor: it is independent of the
+    // order in which the cancels and closes are issued, and it leaves the
+    // zero-copy notifications (which must still arrive) untouched.
+    if (c.dirs[0].flags.recv_armed) w.cancelByUserData(recvUd(ci, 0, c.gen));
+    if (c.dirs[1].flags.recv_armed) w.cancelByUserData(recvUd(ci, 1, c.gen));
+    if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, 0xFFFF));
+    if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, 0xFFFF));
+    if (!was_active)
+        w.cancelByUserData((UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack());
+
+    w.conn_wheel.remove(w.conns.items, ci);
+
+    const close_ud = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = c.gen };
+    if (c.fd_c >= 0) {
+        if (w.closeFdAsync(c.fd_c, close_ud)) c.refs += 1;
+        c.fd_c = -1;
+    }
+    if (c.fd_u >= 0) {
+        if (w.closeFdAsync(c.fd_u, close_ud)) c.refs += 1;
+        c.fd_u = -1;
+    }
+
+    if (was_active) w.stats.conns_active.add(-1);
+    w.stats.conns_closed.inc();
+    maybeFree(w, ci);
+}
+
+fn maybeFree(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.state != .closing or c.refs != 0) return;
+
+    // Safe now, and only now: no submission still names this object, so no
+    // buffer it holds can still be under kernel control.
+    for (&c.dirs) |*d| {
+        if (d.head != NILB) w.br.releaseChain(d.head);
+        d.head = NILB;
+        d.tail = NILB;
+        for (&d.zc) |*h| {
+            if (h.* != NILB) w.br.releaseChain(h.*);
+            h.* = NILB;
+        }
+        if (d.sctx != NIL) {
+            w.sendctx.free(d.sctx);
+            d.sctx = NIL;
+        }
+    }
+    if (c.acquired) {
+        w.listeners[c.lid].group.release(c.backend);
+        c.acquired = false;
+    }
+    w.conn_wheel.remove(w.conns.items, ci);
+    c.state = .free;
+    w.conns.free(ci);
+}
+
+pub fn onTimeout(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.state == .free or c.state == .closing) return;
+    const lc = w.listeners[c.lid].cfg;
+    if (lc.idle_timeout_ms == 0) return;
+    const idle = w.now -| c.last_ms;
+    if (idle >= lc.idle_timeout_ms) {
+        w.stats.timeouts.inc();
+        beginClose(w, ci);
+    } else {
+        w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "Conn stays compact" {
+    // 1M concurrent connections should cost well under 256 MiB of state.
+    try std.testing.expect(@sizeOf(Conn) <= 192);
+}

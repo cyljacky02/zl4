@@ -1,0 +1,473 @@
+//! bench.zig — a small, low-overhead load generator for layer 4 proxies.
+//!
+//! Everything is single threaded and epoll driven so the harness itself costs
+//! as little CPU as possible: on a one-core box the load generator competes
+//! with the thing it is measuring, and a Python client would measure Python.
+//!
+//! Modes:
+//!   bench server <port>                        epoll echo server (the backend)
+//!   bench rr     <port> <conns> <size> <secs>  request/response, latency
+//!   bench bulk   <port> <conns> <bytes>        bulk transfer, throughput
+//!   bench churn  <port> <conns> <secs>         connect/request/close rate
+//!   bench idle   <port> <conns>                hold N idle connections
+
+const std = @import("std");
+const linux = std.os.linux;
+const posix = std.posix;
+
+const MAX_EVENTS = 512;
+const IOBUF = 1 << 20;
+
+var buf: [IOBUF]u8 = undefined;
+
+fn die(comptime fmt: []const u8, args: anytype) noreturn {
+    var b: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch "error\n";
+    _ = linux.write(2, s.ptr, s.len);
+    linux.exit(1);
+}
+
+fn out(comptime fmt: []const u8, args: anytype) void {
+    var b: [2048]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch return;
+    _ = linux.write(1, s.ptr, s.len);
+}
+
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn addrOf(port: u16) posix.sockaddr.in {
+    return .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001), // 127.0.0.1
+        .zero = [_]u8{0} ** 8,
+    };
+}
+
+fn tcpSocket() i32 {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) die("socket: {s}", .{@tagName(linux.errno(rc))});
+    const fd: i32 = @intCast(rc);
+    var one: i32 = 1;
+    _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4);
+    return fd;
+}
+
+fn epollAdd(ep: i32, fd: i32, events: u32, data: u64) void {
+    var ev = linux.epoll_event{ .events = events, .data = .{ .@"u64" = data } };
+    _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, fd, &ev);
+}
+
+fn epollMod(ep: i32, fd: i32, events: u32, data: u64) void {
+    var ev = linux.epoll_event{ .events = events, .data = .{ .@"u64" = data } };
+    _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, fd, &ev);
+}
+
+const EPOLLIN: u32 = 0x001;
+const EPOLLOUT: u32 = 0x004;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
+
+// ---------------------------------------------------------------------------
+// echo server (the backend under every proxy)
+// ---------------------------------------------------------------------------
+
+fn runServer(port: u16) noreturn {
+    const lfd = tcpSocket();
+    var one: i32 = 1;
+    _ = linux.setsockopt(lfd, linux.SOL.SOCKET, linux.SO.REUSEADDR, @ptrCast(&one), 4);
+    var sa = addrOf(port);
+    if (linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in))) != .SUCCESS)
+        die("bind {d}", .{port});
+    _ = linux.listen(lfd, 8192);
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    epollAdd(ep, lfd, EPOLLIN, 0);
+
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+    out("echo server listening on {d}", .{port});
+
+    while (true) {
+        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, -1);
+        if (linux.errno(n) != .SUCCESS) continue;
+        for (events[0..n]) |ev| {
+            const fd: i32 = @intCast(ev.data.@"u64");
+            if (fd == 0) {
+                while (true) {
+                    const rc = linux.accept4(lfd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+                    if (linux.errno(rc) != .SUCCESS) break;
+                    const cfd: i32 = @intCast(rc);
+                    _ = linux.setsockopt(cfd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4);
+                    epollAdd(ep, cfd, EPOLLIN, @intCast(cfd));
+                }
+                continue;
+            }
+            // Echo: read what is there, write it straight back. Blocking on a
+            // full socket buffer is acceptable here — it is what a real
+            // backend does under backpressure.
+            while (true) {
+                const rc = linux.read(fd, &buf, buf.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN) break;
+                if (e != .SUCCESS or rc == 0) {
+                    _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, fd, null);
+                    _ = linux.close(fd);
+                    break;
+                }
+                var off: usize = 0;
+                while (off < rc) {
+                    const w = linux.write(fd, @as([*]const u8, &buf) + off, rc - off);
+                    const we = linux.errno(w);
+                    if (we == .AGAIN) continue;
+                    if (we != .SUCCESS) break;
+                    off += w;
+                }
+                if (rc < buf.len) break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// latency bookkeeping
+// ---------------------------------------------------------------------------
+
+const Hist = struct {
+    samples: []u32,
+    n: usize = 0,
+
+    fn add(self: *Hist, ns: u64) void {
+        if (self.n < self.samples.len) {
+            self.samples[self.n] = @intCast(@min(ns, std.math.maxInt(u32)));
+            self.n += 1;
+        }
+    }
+    fn pct(self: *Hist, p: f64) f64 {
+        if (self.n == 0) return 0;
+        const i: usize = @min(self.n - 1, @as(usize, @intFromFloat(p * @as(f64, @floatFromInt(self.n)))));
+        return @as(f64, @floatFromInt(self.samples[i])) / 1000.0; // microseconds
+    }
+    fn sort(self: *Hist) void {
+        std.mem.sort(u32, self.samples[0..self.n], {}, std.sort.asc(u32));
+    }
+};
+
+// ---------------------------------------------------------------------------
+// request/response
+// ---------------------------------------------------------------------------
+
+const Conn = struct {
+    fd: i32 = -1,
+    sent: usize = 0,
+    got: usize = 0,
+    start: u64 = 0,
+    connecting: bool = true,
+};
+
+fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocator) !void {
+    const conns = try gpa.alloc(Conn, nconns);
+    const hist_mem = try gpa.alloc(u32, 4_000_000);
+    var hist = Hist{ .samples = hist_mem };
+    const payload = try gpa.alloc(u8, size);
+    @memset(payload, 'a');
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    var sa = addrOf(port);
+
+    for (conns, 0..) |*c, i| {
+        c.* = .{ .fd = tcpSocket() };
+        _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+        epollAdd(ep, c.fd, EPOLLOUT, i);
+    }
+
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+    const deadline = nowNs() + secs * 1_000_000_000;
+    var completed: u64 = 0;
+    var errors: u64 = 0;
+    const t0 = nowNs();
+
+    while (nowNs() < deadline) {
+        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
+        if (linux.errno(n) != .SUCCESS) continue;
+        for (events[0..n]) |ev| {
+            const idx: usize = @intCast(ev.data.@"u64");
+            const c = &conns[idx];
+            if (c.fd < 0) continue;
+            if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                errors += 1;
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                continue;
+            }
+            if (c.connecting) {
+                c.connecting = false;
+                c.start = nowNs();
+                c.sent = 0;
+                c.got = 0;
+            }
+            // write phase
+            while (c.sent < size) {
+                const w = linux.write(c.fd, payload.ptr + c.sent, size - c.sent);
+                const we = linux.errno(w);
+                if (we == .AGAIN) break;
+                if (we != .SUCCESS) {
+                    errors += 1;
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    break;
+                }
+                c.sent += w;
+            }
+            if (c.fd < 0) continue;
+            if (c.sent < size) {
+                epollMod(ep, c.fd, EPOLLOUT, idx);
+                continue;
+            }
+            // read phase
+            while (c.got < size) {
+                const r = linux.read(c.fd, &buf, @min(buf.len, size - c.got));
+                const re = linux.errno(r);
+                if (re == .AGAIN) break;
+                if (re != .SUCCESS or r == 0) {
+                    errors += 1;
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    break;
+                }
+                c.got += r;
+            }
+            if (c.fd < 0) continue;
+            if (c.got < size) {
+                epollMod(ep, c.fd, EPOLLIN, idx);
+                continue;
+            }
+            hist.add(nowNs() - c.start);
+            completed += 1;
+            c.start = nowNs();
+            c.sent = 0;
+            c.got = 0;
+            epollMod(ep, c.fd, EPOLLOUT, idx);
+        }
+    }
+    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    hist.sort();
+    out("rr conns={d} size={d}: {d:.0} req/s  p50={d:.0}us p99={d:.0}us p99.9={d:.0}us  errors={d}", .{
+        nconns,
+        size,
+        @as(f64, @floatFromInt(completed)) / el,
+        hist.pct(0.50),
+        hist.pct(0.99),
+        hist.pct(0.999),
+        errors,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// bulk transfer
+// ---------------------------------------------------------------------------
+
+fn runBulk(port: u16, nconns: usize, total: usize, gpa: std.mem.Allocator) !void {
+    const conns = try gpa.alloc(Conn, nconns);
+    const chunk = try gpa.alloc(u8, 256 << 10);
+    @memset(chunk, 'b');
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    var sa = addrOf(port);
+    for (conns, 0..) |*c, i| {
+        c.* = .{ .fd = tcpSocket() };
+        _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+        epollAdd(ep, c.fd, EPOLLIN | EPOLLOUT, i);
+    }
+
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+    var done: usize = 0;
+    const t0 = nowNs();
+    var errors: u64 = 0;
+
+    while (done < nconns) {
+        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 1000);
+        if (linux.errno(n) != .SUCCESS) continue;
+        if (n == 0 and nowNs() - t0 > 120_000_000_000) break;
+        for (events[0..n]) |ev| {
+            const idx: usize = @intCast(ev.data.@"u64");
+            const c = &conns[idx];
+            if (c.fd < 0) continue;
+            if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                errors += 1;
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                done += 1;
+                continue;
+            }
+            if ((ev.events & EPOLLOUT) != 0) {
+                while (c.sent < total) {
+                    const want = @min(chunk.len, total - c.sent);
+                    const w = linux.write(c.fd, chunk.ptr, want);
+                    const we = linux.errno(w);
+                    if (we == .AGAIN) break;
+                    if (we != .SUCCESS) break;
+                    c.sent += w;
+                }
+            }
+            if ((ev.events & EPOLLIN) != 0) {
+                while (c.got < total) {
+                    const r = linux.read(c.fd, &buf, @min(buf.len, total - c.got));
+                    const re = linux.errno(r);
+                    if (re == .AGAIN) break;
+                    if (re != .SUCCESS or r == 0) {
+                        errors += 1;
+                        break;
+                    }
+                    c.got += r;
+                }
+            }
+            if (c.got >= total) {
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                done += 1;
+            } else {
+                const want: u32 = EPOLLIN | (if (c.sent < total) EPOLLOUT else 0);
+                epollMod(ep, c.fd, want, idx);
+            }
+        }
+    }
+    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    const bytes = @as(f64, @floatFromInt(total * nconns * 2));
+    out("bulk conns={d} bytes={d}: {d:.0} MB/s relayed in {d:.2}s  errors={d}", .{
+        nconns, total, bytes / el / 1e6, el, errors,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// connection churn
+// ---------------------------------------------------------------------------
+
+fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void {
+    const conns = try gpa.alloc(Conn, parallel);
+    const hist_mem = try gpa.alloc(u32, 4_000_000);
+    var hist = Hist{ .samples = hist_mem };
+    const msg = "ping";
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    var sa = addrOf(port);
+    for (conns, 0..) |*c, i| {
+        c.* = .{ .fd = tcpSocket(), .start = nowNs() };
+        _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+        epollAdd(ep, c.fd, EPOLLOUT, i);
+    }
+
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+    const deadline = nowNs() + secs * 1_000_000_000;
+    var completed: u64 = 0;
+    var errors: u64 = 0;
+    const t0 = nowNs();
+
+    while (nowNs() < deadline) {
+        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
+        if (linux.errno(n) != .SUCCESS) continue;
+        for (events[0..n]) |ev| {
+            const idx: usize = @intCast(ev.data.@"u64");
+            const c = &conns[idx];
+            if (c.fd < 0) continue;
+            var failed = (ev.events & (EPOLLERR | EPOLLHUP)) != 0;
+            if (!failed and c.sent == 0) {
+                const w = linux.write(c.fd, msg.ptr, msg.len);
+                if (linux.errno(w) == .SUCCESS) {
+                    c.sent = w;
+                    epollMod(ep, c.fd, EPOLLIN, idx);
+                    continue;
+                } else if (linux.errno(w) == .AGAIN) {
+                    continue;
+                } else failed = true;
+            }
+            if (!failed) {
+                const r = linux.read(c.fd, &buf, buf.len);
+                if (linux.errno(r) == .AGAIN) continue;
+                if (linux.errno(r) != .SUCCESS or r == 0) failed = true else {
+                    hist.add(nowNs() - c.start);
+                    completed += 1;
+                }
+            }
+            if (failed) errors += 1;
+            _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, c.fd, null);
+            _ = linux.close(c.fd);
+            // start the next connection in this slot
+            c.* = .{ .fd = tcpSocket(), .start = nowNs() };
+            _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+            epollAdd(ep, c.fd, EPOLLOUT, idx);
+        }
+    }
+    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    hist.sort();
+    out("churn parallel={d}: {d:.0} conn/s  p50={d:.0}us p99={d:.0}us  errors={d}", .{
+        parallel, @as(f64, @floatFromInt(completed)) / el, hist.pct(0.50), hist.pct(0.99), errors,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// idle connection holding (memory scaling)
+// ---------------------------------------------------------------------------
+
+fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
+    const fds = try gpa.alloc(i32, nconns);
+    var sa = addrOf(port);
+    var opened: usize = 0;
+    for (fds) |*fd| {
+        fd.* = tcpSocket();
+        const rc = linux.connect(fd.*, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+        const e = linux.errno(rc);
+        if (e != .SUCCESS and e != .INPROGRESS and e != .AGAIN) break;
+        opened += 1;
+        if (opened % 500 == 0) {
+            var ts = linux.timespec{ .sec = 0, .nsec = 20_000_000 };
+            var rem: linux.timespec = undefined;
+            _ = linux.nanosleep(&ts, &rem);
+        }
+    }
+    // Let every connection settle, and let the proxy finish its upstream connects.
+    var ts = linux.timespec{ .sec = 3, .nsec = 0 };
+    var rem: linux.timespec = undefined;
+    _ = linux.nanosleep(&ts, &rem);
+    out("idle: {d} connections held", .{opened});
+    // Hold until killed.
+    while (true) {
+        ts = .{ .sec = 3600, .nsec = 0 };
+        _ = linux.nanosleep(&ts, &rem);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var args = std.process.Args.Iterator.init(init.args);
+    _ = args.skip();
+    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle> ...", .{});
+
+    const port_s = args.next() orelse die("missing port", .{});
+    const port = std.fmt.parseInt(u16, port_s, 10) catch die("bad port", .{});
+
+    if (std.mem.eql(u8, mode, "server")) runServer(port);
+
+    const a1 = std.fmt.parseInt(usize, args.next() orelse "1", 10) catch 1;
+    const a2 = std.fmt.parseInt(usize, args.next() orelse "0", 10) catch 0;
+    const a3 = std.fmt.parseInt(u64, args.next() orelse "5", 10) catch 5;
+
+    if (std.mem.eql(u8, mode, "rr")) {
+        runRr(port, a1, a2, a3, gpa) catch die("rr failed", .{});
+    } else if (std.mem.eql(u8, mode, "bulk")) {
+        runBulk(port, a1, a2, gpa) catch die("bulk failed", .{});
+    } else if (std.mem.eql(u8, mode, "churn")) {
+        runChurn(port, a1, a2, gpa) catch die("churn failed", .{});
+    } else if (std.mem.eql(u8, mode, "idle")) {
+        runIdle(port, a1, gpa) catch die("idle failed", .{});
+    } else die("unknown mode {s}", .{mode});
+    return 0;
+}

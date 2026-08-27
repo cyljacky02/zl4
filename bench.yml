@@ -1,0 +1,92 @@
+name: bench
+
+# Runs the zl4 benchmark harness under both a tagged Zig and a development
+# build, on a runner with more than one core. Two things are being measured
+# that the original development sandbox could not provide:
+#
+#   1. Zig 0.16 vs 0.17-dev. The interesting column is *user* CPU time, not
+#      req/s. zl4 spends ~87% of its CPU in the kernel, so a userspace codegen
+#      improvement is invisible in throughput but shows up directly in utime.
+#   2. Multi-core scaling. zl4's whole design is shared-nothing workers in a
+#      SO_REUSEPORT group, and that has never been run on more than one core.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        zig:
+          - "0.16.0"
+          - "0.17.0-dev.1884+841dd0eb8"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # setup-zig fetches from the community mirrors and verifies the minisign
+      # signature against the ZSF public key. Do not replace this with a bare
+      # curl: the mirrors are explicitly not trusted, and signature
+      # verification (including the trusted-comment "file" field, to block
+      # downgrade attacks) is mandatory.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig }}
+
+      - name: Toolchain and kernel
+        run: |
+          zig version
+          uname -r
+          nproc
+          ulimit -Hn
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Unit tests
+        run: zig build test
+
+      - name: Build harness
+        working-directory: bench
+        run: zig build-exe bench.zig -OReleaseFast -fstrip
+
+      - name: Benchmark
+        working-directory: bench
+        run: |
+          set -eu
+          sudo sysctl -w net.core.somaxconn=8192 >/dev/null
+
+          ./bench server 9500 &
+          sleep 1
+
+          for W in 1 $(nproc); do
+            sed "s/^workers .*/workers $W/" conf/zl4.conf > /tmp/w.conf
+            ../zig-out/bin/zl4 -c /tmp/w.conf &
+            ZP=$!
+            sleep 2
+
+            # utime/stime are fields 14 and 15 of /proc/<pid>/stat, in jiffies.
+            read U0 S0 < <(awk '{print $14, $15}' /proc/$ZP/stat)
+            ./bench rr 8400 50 64 10 | tee -a /tmp/results.txt
+            read U1 S1 < <(awk '{print $14, $15}' /proc/$ZP/stat)
+
+            echo "zig=${{ matrix.zig }} workers=$W utime=$((U1-U0)) stime=$((S1-S0)) jiffies" \
+              | tee -a /tmp/results.txt
+
+            ./bench churn 8400 50 8   | tee -a /tmp/results.txt
+            ./bench bulk  8400 4 134217728 | tee -a /tmp/results.txt
+
+            kill $ZP; wait $ZP 2>/dev/null || true
+          done
+
+          echo "=== summary ==="
+          cat /tmp/results.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.zig }}
+          path: /tmp/results.txt
