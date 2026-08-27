@@ -9,6 +9,6 @@ On SIGTERM, listeners stop accepting, established connections run to completion,
 
 **Verified.** New connections refused 5/5 immediately; the in-flight connection completed with all bytes; the process exits cleanly.
 
-**Revalidated 2026-08-28.** Confirmed. `Worker.beginDrain` cancels the armed multishot arm by `user_data`, then issues the synchronous `linux.shutdown(l.fd, SHUT_RDWR)` at `worker.zig:563` before closing the descriptor and marking the listener never-re-arm; both the reference-holding and the lost-async-close reasons are recorded inline. It touches no live connection — `forceClose`, reached from the tick handler once `drain_deadline` passes, does that — and the run loop exits only when `conns.live == 0 and sessions.live == 0`.
+**Revalidated 2026-08-28.** Confirmed. `Worker.beginDrain` cancels the armed multishot arm by `user_data`, then issues the synchronous `linux.shutdown(l.fd, SHUT_RDWR)` at `src/worker.zig:563` before closing the descriptor and marking the listener never-re-arm; both the reference-holding and the lost-async-close reasons are recorded inline. It touches no live connection — `forceClose`, reached from the tick handler once `drain_deadline` passes, does that — and the run loop exits only when `conns.live == 0 and sessions.live == 0`.
 
 One detail worth knowing that the original entry omitted: `beginDrain` submits immediately so the worker leaves the `SO_REUSEPORT` group promptly, handing pending SYNs to the remaining sockets in the group instead of resetting them.

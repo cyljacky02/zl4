@@ -1,7 +1,7 @@
 #!/bin/bash
 # Start backend + one proxy, run a test, stop everything.
-B=/home/claude/bench
-Z=/home/claude/zl4/zig-out/bin/zl4
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+Z=$B/../zig-out/bin/zl4
 stopall() {
   pkill -9 -x zl4 2>/dev/null; pkill -9 -x nginx 2>/dev/null
   pkill -9 -x haproxy 2>/dev/null; pkill -9 -f "bench server" 2>/dev/null
