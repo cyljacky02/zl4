@@ -26,14 +26,25 @@
 # groups: the sweep only measures *proxy* capacity if the proxy is saturated
 # and the backends and generators are not.
 #
-# Note when comparing against an older sweep: offered load is held constant
-# across cases *within* a run, so a run with WMAX=8 offers 8 generators of load
-# even to the 1-worker case. Its absolute numbers are therefore not comparable
-# to a WMAX=4 run's; the scaling ratios within one run are.
+# Two ways to hold the load steady, and they answer different questions:
+#
+#   default        offered load constant across cases - every case gets LOADGENS
+#                  generators, so a WMAX=8 run offers 8 generators of load even
+#                  to the 1-worker case. Absolute numbers are not comparable to
+#                  a WMAX=4 run's; the scaling ratios within one run are.
+#   PER_WORKER=1   connections-per-worker constant - case W gets W generators,
+#                  so per-worker queue depth does not vary across cases. This is
+#                  what the eight-worker table in ADR-0002 was measured with:
+#
+#                      PER_WORKER=1 bench/scale.sh
+#
+# The two disagree by about two points of efficiency at eight workers, so which
+# one produced a table is worth recording next to it.
 #
 # Usage: bench/scale.sh [workers ...]     (default: powers of two up to WMAX)
 #   ZL4=/path/to/zl4  BENCH=/path/to/bench  to override binary locations.
 #   BACKENDS=n  LOADGENS=n  CONNS=n  SIZE=n  SECS=n  to override the load.
+#   PER_WORKER=1  to give case W exactly W generators (see above).
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -54,10 +65,9 @@ LOADGENS=${LOADGENS:-$WMAX}
 SECS=${SECS:-15}
 CONNS=${CONNS:-50}
 SIZE=${SIZE:-64}
+PER_WORKER=${PER_WORKER:-0}
 
-BE_CORE0=$WMAX
-GEN_CORE0=$(( BE_CORE0 + BACKENDS ))
-NEEDED=$(( GEN_CORE0 + LOADGENS ))
+layout_init "$WMAX" "$BACKENDS" "$LOADGENS"
 
 # Default sweep: powers of two up to WMAX.
 if [ $# -gt 0 ]; then
@@ -74,37 +84,11 @@ echo "cores: $NPROC"
 echo "layout: workers 0-$(( WMAX - 1 ))  backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  generators ${GEN_CORE0}-$(( NEEDED - 1 ))  spare $(( NPROC - NEEDED ))"
 echo "cases:${CASES}"
 
-if [ "$NEEDED" -gt "$NPROC" ]; then
-  echo
-  echo "!! $NEEDED cores of roles on a $NPROC-core host: roles will share cores and the" >&2
-  echo "!! result will not be interpretable. Use a bigger host, or lower BACKENDS/LOADGENS." >&2
-fi
-for W in $CASES; do
-  [ "$W" -le "$WMAX" ] || echo "!! workers=$W exceeds WMAX=$WMAX; its workers will land on backend cores" >&2
-done
+layout_check "$NPROC" "$WMAX" $CASES
 echo
 
 sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
 ulimit -n 65535 2>/dev/null
-
-# Write a scale config with $1 workers, $2 backends and max_conns scaled so that
-# every case gives each worker the same per-worker connection capacity (the
-# `max_conns` directive is a whole-process budget, divided across workers).
-gen_conf() {
-  local w=$1 nb=$2 out=$3
-  awk -v w="$w" -v nb="$nb" '
-    /^workers /   { print "workers " w; next }
-    /^max_conns / { print "max_conns " ($2 * w); next }
-    /^[[:space:]]*server 127\.0\.0\.1:/ {
-      if (!seen) {
-        for (i = 0; i < nb; i++) printf "    server 127.0.0.1:%d\n", 9500 + i
-        seen = 1
-      }
-      next
-    }
-    { print }
-  ' "$CONF" > "$out"
-}
 
 BE=()
 for i in $(seq 0 $(( BACKENDS - 1 ))); do
@@ -118,7 +102,10 @@ trap cleanup EXIT INT TERM
 
 run_case() {
   local W=$1
-  gen_conf "$W" "$BACKENDS" /tmp/zl4-scale-$W.conf
+  # PER_WORKER trades constant offered load for constant per-worker queue depth.
+  local NGEN=$LOADGENS
+  [ "$PER_WORKER" = 1 ] && NGEN=$W
+  gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 on /tmp/zl4-scale-$W.conf
 
   "$ZL4" -c /tmp/zl4-scale-$W.conf >/tmp/zl4-$W.log 2>&1 &
   local ZP=$!
@@ -128,12 +115,12 @@ run_case() {
   read U0 S0 < <(awk '{print $14, $15}' /proc/$ZP/stat)
   local BE0 GEN0
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
-  GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  GEN0=$(cpu_busy $GEN_CORE0 $NGEN)
   thread_snapshot $ZP > /tmp/zl4-thr-$W.0
 
   local P=()
   rm -f /tmp/rr-$W-*.txt
-  for i in $(seq 0 $(( LOADGENS - 1 ))); do
+  for i in $(seq 0 $(( NGEN - 1 ))); do
     taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr 8400 $CONNS $SIZE $SECS >/tmp/rr-$W-$i.txt 2>&1 &
     P+=($!)
   done
@@ -142,7 +129,7 @@ run_case() {
   read U1 S1 < <(awk '{print $14, $15}' /proc/$ZP/stat)
   local BE1 GEN1
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
-  GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  GEN1=$(cpu_busy $GEN_CORE0 $NGEN)
   thread_snapshot $ZP > /tmp/zl4-thr-$W.1
 
   local TOTAL P99 USED CEIL BEPCT GENPCT
@@ -152,13 +139,13 @@ run_case() {
   USED=$(( (U1 - U0) + (S1 - S0) ))
   CEIL=$(( W * SECS * 100 ))
   BEPCT=$(( 100 * (BE1 - BE0) / (BACKENDS * SECS * 100) ))
-  GENPCT=$(( 100 * (GEN1 - GEN0) / (LOADGENS * SECS * 100) ))
+  GENPCT=$(( 100 * (GEN1 - GEN0) / (NGEN * SECS * 100) ))
 
   echo "workers=$W  total=$TOTAL req/s  worst_p99=${P99}us"
   echo "    proxy    ${USED}/${CEIL} jiffies ($(( 100 * USED / CEIL ))% of its cores)"
   echo "    workers  $(thread_spread /tmp/zl4-thr-$W.0 /tmp/zl4-thr-$W.1 $W)"
   echo "    backends ${BEPCT}% of ${BACKENDS} cores"
-  echo "    gens     ${GENPCT}% of ${LOADGENS} cores"
+  echo "    gens     ${GENPCT}% of ${NGEN} cores"
   [ "$BEPCT" -ge 90 ] && echo "    !! backends saturated: this is a backend measurement, not a proxy one"
   [ "$GENPCT" -ge 90 ] && echo "    !! generators saturated: offered load may be harness-bound"
   cat /tmp/rr-$W-*.txt | sed 's/^/    /'
@@ -169,6 +156,10 @@ run_case() {
   echo
 }
 
-echo "=== sweep: ${LOADGENS} generators x ${CONNS} conns x ${SIZE}B, ${SECS}s per case ==="
+if [ "$PER_WORKER" = 1 ]; then
+  echo "=== sweep: W generators (one per worker) x ${CONNS} conns x ${SIZE}B, ${SECS}s per case ==="
+else
+  echo "=== sweep: ${LOADGENS} generators x ${CONNS} conns x ${SIZE}B, ${SECS}s per case ==="
+fi
 for W in $CASES; do run_case $W; done
 echo "=== done ==="

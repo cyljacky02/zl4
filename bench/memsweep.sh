@@ -82,7 +82,7 @@ measure() {
 
   printf '%-8s n=%-6s held=%-6s base=%-9s after=%-9s delta=%-9s per_conn=%s\n' \
     "$1" "$3" "${held:-?}" "${base} kB" "${after} kB" "$(( after - base )) kB" \
-    "$(awk -v d="$(( after - base ))" -v h="${held:-0}" 'BEGIN {printf (h ? "%.2f kB" : "n/a"), d / h}')"
+    "$(awk -v d="$(( after - base ))" -v h="${held:-0}" 'BEGIN { if (h) printf "%.2f kB", d / h; else printf "n/a" }')"
   # A short hold is not a smaller data point, it is a different experiment:
   # the two proxies must be carrying the same number of connections for their
   # RSS to be comparable at all.
@@ -102,18 +102,28 @@ done
 
 echo "=== crossover ==="
 awk '
-  { if ($1 == "zl4") { zn[++z] = $2; zh[z] = $3; zr[z] = $4 }
-    else            { hn[++h] = $2; hh[h] = $3; hr[h] = $4 } }
+  # Keyed by requested N, never zipped by arrival order: one failed `measure`
+  # appends no row, and index-pairing would then compare zl4 at one N against
+  # HAProxy at the next and report a crossover that never happened.
+  {
+    n = $2
+    if (!(n in seen)) { seen[n] = 1; ns[++k] = n }
+    if ($1 == "zl4") { zh[n] = $3; zr[n] = $4 } else { hh[n] = $3; hr[n] = $4 }
+  }
   END {
     print "requested  held zl4/hap   zl4 RSS       haproxy RSS   winner"
-    for (i = 1; i <= z && i <= h; i++) {
-      w = (zr[i] < hr[i]) ? "zl4" : "haproxy"
-      printf "%-10s %-14s %-13s %-13s %s%s\n", zn[i], zh[i] "/" hh[i], \
-        zr[i] " kB", hr[i] " kB", w, \
-        ((zh[i] != zn[i] || hh[i] != zn[i]) ? "   (short hold - not comparable)" : "")
-      if (i > 1 && prev != w)
-        printf "\n  >>> crossover between %d and %d connections\n\n", zn[i-1], zn[i]
-      prev = w
+    for (i = 1; i <= k; i++) {
+      n = ns[i]
+      if (!(n in zr) || !(n in hr)) {
+        printf "%-10s (one side missing - skipped)\n", n
+        continue
+      }
+      w = (zr[n] < hr[n]) ? "zl4" : "haproxy"
+      short = (zh[n] != n || hh[n] != n) ? "   (short hold - not comparable)" : ""
+      printf "%-10s %-14s %-13s %-13s %s%s\n", n, zh[n] "/" hh[n], zr[n] " kB", hr[n] " kB", w, short
+      if (prev != "" && prev != w)
+        printf "\n  >>> crossover between %d and %d connections\n\n", prevn, n
+      prev = w; prevn = n
     }
   }
 ' /tmp/memsweep.dat

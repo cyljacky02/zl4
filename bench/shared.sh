@@ -42,8 +42,9 @@
 # cheap outcome, and the one worth ruling out first: it would mean the 8% is
 # not zl4's to fix, and `perf record` would be chasing the host, not the proxy.
 #
-# `scatter` divides CONNS across W ports, so run it with a CONNS that W divides
-# (48 covers both 4 and 8) or its offered load will not match the other cases.
+# `scatter` divides CONNS across W ports, so CONNS must be divisible by W or that
+# one case silently gets less load than the others. The default 48 covers every
+# power-of-two worker count up to 16, and an indivisible CONNS is refused.
 #
 # The split cases use `affinity off` plus `taskset` because zl4 pins worker i to
 # cpu i — with one worker per process, every process would otherwise pin itself
@@ -71,13 +72,14 @@ W=${1:-$WMAX}
 BACKENDS=${BACKENDS:-$WMAX}
 LOADGENS=${LOADGENS:-$W}
 SECS=${SECS:-15}
-CONNS=${CONNS:-50}
+# 48, not 50, because `scatter` splits CONNS across W ports and an indivisible
+# CONNS would quietly offer that one case less load than the others. 48 divides
+# every power-of-two worker count up to 16.
+CONNS=${CONNS:-48}
 SIZE=${SIZE:-64}
 REPEATS=${REPEATS:-3}
 
-BE_CORE0=$WMAX
-GEN_CORE0=$(( BE_CORE0 + BACKENDS ))
-NEEDED=$(( GEN_CORE0 + LOADGENS ))
+layout_init "$WMAX" "$BACKENDS" "$LOADGENS"
 
 echo "=== environment ==="
 uname -r
@@ -87,29 +89,18 @@ echo "layout: proxy 0-$(( W - 1 ))  backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  g
 echo "load: ${LOADGENS} generators x ${CONNS} conns x ${SIZE}B, ${SECS}s, ${REPEATS} repeats per case"
 [ "$NEEDED" -le "$NPROC" ] || echo "!! $NEEDED cores of roles on a $NPROC-core host: results will not be interpretable" >&2
 [ "$W" -le "$WMAX" ] || echo "!! workers=$W exceeds WMAX=$WMAX; proxy threads will land on backend cores" >&2
+case " ${ORDER:-joint reuseport ports scatter} " in
+  *" scatter "*)
+    [ $(( CONNS % W )) -eq 0 ] || {
+      echo "!! CONNS=$CONNS is not divisible by W=$W: scatter would offer $(( (CONNS / W) * W ))" >&2
+      echo "!! connections against $CONNS for every other case. Pick a divisible CONNS." >&2
+      exit 1
+    } ;;
+esac
 echo
 
 sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
 ulimit -n 65535 2>/dev/null
-
-# $1 workers  $2 listen port  $3 stats port  $4 affinity on|off  $5 outfile
-gen_conf() {
-  awk -v w="$1" -v port="$2" -v stats="$3" -v aff="$4" -v nb="$BACKENDS" '
-    /^workers /   { print "workers " w; next }
-    /^affinity /  { print "affinity " aff; next }
-    /^max_conns / { print "max_conns " ($2 * w); next }
-    /^stats /     { print "stats 127.0.0.1:" stats; next }
-    /^listen tcp/ { print "listen tcp 0.0.0.0:" port " {"; next }
-    /^[[:space:]]*server 127\.0\.0\.1:/ {
-      if (!seen) {
-        for (i = 0; i < nb; i++) printf "    server 127.0.0.1:%d\n", 9500 + i
-        seen = 1
-      }
-      next
-    }
-    { print }
-  ' "$CONF" > "$5"
-}
 
 pids_jiffies() {
   local t=0 u s p
@@ -132,7 +123,7 @@ trap cleanup EXIT INT TERM
 
 ZP=()
 
-# Start the proxies for a case. $1 = joint|reuseport|ports
+# Start the proxies for a case. $1 = joint|reuseport|ports|scatter
 start_case() {
   local mode=$1 i port
   ZP=()
@@ -144,7 +135,7 @@ start_case() {
       # those helpers land on the worker's own core. Without the same mask here,
       # joint's helpers would float across every idle core on the box and the
       # comparison would be W cores of proxy against W cores plus change.
-      gen_conf "$W" 8400 9700 on /tmp/zl4-sh-joint.conf
+      gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 on /tmp/zl4-sh-joint.conf
       taskset -c 0-$(( W - 1 )) "$ZL4" -c /tmp/zl4-sh-joint.conf >/tmp/zl4-sh-joint.log 2>&1 &
       ZP+=($!)
       ;;
@@ -152,10 +143,16 @@ start_case() {
       for i in $(seq 0 $(( W - 1 ))); do
         port=8400
         case $mode in ports|scatter) port=$(( 8400 + i ));; esac
-        gen_conf 1 "$port" $(( 9700 + i )) off /tmp/zl4-sh-$mode-$i.conf
+        gen_conf "$CONF" 1 "$BACKENDS" "$port" $(( 9700 + i )) off /tmp/zl4-sh-$mode-$i.conf
         taskset -c "$i" "$ZL4" -c /tmp/zl4-sh-$mode-$i.conf >/tmp/zl4-sh-$mode-$i.log 2>&1 &
         ZP+=($!)
       done
+      ;;
+    *)
+      # Without this an unrecognised ORDER word starts no proxy at all, and the
+      # run that follows reports a number produced by nothing.
+      echo "unknown case '$mode' (want joint|reuseport|ports|scatter)" >&2
+      return 1
       ;;
   esac
   sleep 2
@@ -230,8 +227,11 @@ run_case() {
     local sp
     sp=$(thread_spread /tmp/sh-thr-$mode.0 /tmp/sh-thr-$mode.1 "$W")
     echo "        workers $sp"
-    awk -v s="$sp" 'BEGIN { sub(/.*spread /, "", s); sub(/%.*/, "", s); exit !(s + 0 >= 15) }' \
-      && echo "        !! uneven: this run is measuring the connection hash, not the proxy"
+    spread_is_uneven "$sp"
+    case $? in
+      0) echo "        !! uneven: this run is measuring the connection hash, not the proxy" ;;
+      2) echo "        !! worker CPU snapshot failed: evenness unknown, do not trust this run" ;;
+    esac
 
     totals+=("$1")
   done
