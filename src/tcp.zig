@@ -359,7 +359,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             .CANCELED, .INTR => {},
             else => |e| {
                 sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
-                w.stats.io_errors.inc();
+                if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
                 beginClose(w, ci);
             },
         }
@@ -499,7 +499,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             .CANCELED, .INTR => {},
             else => |e| {
                 sys.debug("conn {d} dir {d} send failed: {s}", .{ ci, dir, @tagName(e) });
-                w.stats.io_errors.inc();
+                if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
                 beginClose(w, ci);
             },
         }
