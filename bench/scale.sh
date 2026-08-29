@@ -37,6 +37,7 @@
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$B/lib.sh"
 ZL4=${ZL4:-$B/../zig-out/bin/zl4}
 BENCH=${BENCH:-$B/bench}
 CONF=${CONF:-$B/conf/zl4-scale.conf}
@@ -46,10 +47,7 @@ for f in "$ZL4" "$BENCH" "$CONF"; do
 done
 
 NPROC=$(nproc)
-
-# Largest power of two W with 3*W <= nproc.
-WMAX=1
-while [ $(( WMAX * 2 * 3 )) -le "$NPROC" ]; do WMAX=$(( WMAX * 2 )); done
+WMAX=$(wmax_for "$NPROC")
 
 BACKENDS=${BACKENDS:-$WMAX}
 LOADGENS=${LOADGENS:-$WMAX}
@@ -88,23 +86,6 @@ echo
 
 sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
 ulimit -n 65535 2>/dev/null
-
-# Busy jiffies summed over cores [$1, $1+$2), from /proc/stat. Used instead of
-# per-process accounting for the backends and generators because they come and
-# go: what matters is whether those cores were pegged, not which pid did it.
-cpu_busy() {
-  local first=$1 n=$2
-  awk -v first="$first" -v n="$n" '
-    /^cpu[0-9]/ {
-      c = substr($1, 4) + 0
-      if (c >= first && c < first + n) {
-        s = 0; for (j = 2; j <= NF; j++) s += $j
-        total += s - $5 - $6          # minus idle and iowait
-      }
-    }
-    END { print total + 0 }
-  ' /proc/stat
-}
 
 # Write a scale config with $1 workers, $2 backends and max_conns scaled so that
 # every case gives each worker the same per-worker connection capacity (the
@@ -148,6 +129,7 @@ run_case() {
   local BE0 GEN0
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  thread_snapshot $ZP > /tmp/zl4-thr-$W.0
 
   local P=()
   rm -f /tmp/rr-$W-*.txt
@@ -161,10 +143,12 @@ run_case() {
   local BE1 GEN1
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  thread_snapshot $ZP > /tmp/zl4-thr-$W.1
 
   local TOTAL P99 USED CEIL BEPCT GENPCT
   TOTAL=$(cat /tmp/rr-$W-*.txt | awk '{for (i = 1; i < NF; i++) if ($(i+1) == "req/s") s += $i} END {printf "%.0f", s}')
   P99=$(cat /tmp/rr-$W-*.txt | sed 's/.*p99=\([0-9]*\)us.*/\1/' | sort -n | tail -1)
+  P99=${P99:-0}
   USED=$(( (U1 - U0) + (S1 - S0) ))
   CEIL=$(( W * SECS * 100 ))
   BEPCT=$(( 100 * (BE1 - BE0) / (BACKENDS * SECS * 100) ))
@@ -172,6 +156,7 @@ run_case() {
 
   echo "workers=$W  total=$TOTAL req/s  worst_p99=${P99}us"
   echo "    proxy    ${USED}/${CEIL} jiffies ($(( 100 * USED / CEIL ))% of its cores)"
+  echo "    workers  $(thread_spread /tmp/zl4-thr-$W.0 /tmp/zl4-thr-$W.1 $W)"
   echo "    backends ${BEPCT}% of ${BACKENDS} cores"
   echo "    gens     ${GENPCT}% of ${LOADGENS} cores"
   [ "$BEPCT" -ge 90 ] && echo "    !! backends saturated: this is a backend measurement, not a proxy one"
