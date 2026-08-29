@@ -454,17 +454,19 @@ is still unimplemented:
   interrupt to be affine to.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
-* **Cross-worker contention — measured, and it is not zl4's.** The only shared
-  writes are two atomics per backend on connection open and close, on
-  cache-line-isolated state. Running the same load as one process with N
-  workers, and as N one-worker processes sharing nothing, changes throughput by
-  −2.3% at four workers and +3.5% at eight — sign inconsistent, inside the
-  run-to-run spread. Those atomics are refuted as the cause. What does move the
+* **Cross-worker contention — tested, and the loss tracks the port instead.**
+  The only shared writes are two atomics per backend on connection open and
+  close, on cache-line-isolated state. Running the same load as one process
+  with N workers, and as N one-worker processes sharing nothing, changes
+  throughput by −2.3% at four workers and +3.5% at eight — sign inconsistent,
+  and smaller than the run-to-run spread, so the atomics are not supported as
+  the cause without being excluded as a small contributor. What does move the
   number is the *listening port*: N processes on N separate ports beat N
-  processes in one reuseport group by 11.3% at four workers. The loss lives in
-  the kernel's shared listener path and in how flows map onto workers. Whether
-  it is the reuseport group itself or flow locality is still open, and it is
-  the difference between CBPF steering being able to recover it and not.
+  processes in one reuseport group by 11.3% at four workers, which is the one
+  gap here that clears the noise. The loss lives in the kernel's shared
+  listener path and in how flows map onto workers. Whether it is the reuseport
+  group itself or flow locality is still open, and it is the difference between
+  CBPF steering being able to recover it and not. See ADR-0002.
 
 ### What benchmarking found
 
