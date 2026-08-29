@@ -4,10 +4,28 @@ Buffers are never attached to a connection up front. One multishot submission se
 
 **Data.** 8000 idle connections cost **+4 kB** total. nginx costs ~5.4 kB per connection, HAProxy ~3.2 kB.
 
-**Honest reading, which is the part worth keeping.** zl4's cost is almost entirely *fixed*, so at 8000 connections it uses more total memory than either competitor (91.6 MB vs 54.9 and 42.4). The win is that the number does not move with load and is chosen by the operator. Crossover against HAProxy's linear growth is ~23k connections, which the environment's 20000-descriptor limit prevented measuring.
+**Honest reading, which is the part worth keeping.** zl4's cost is almost entirely *fixed*, so at 8000 connections it uses more total memory than either competitor (91.6 MB vs 54.9 and 42.4). The win is that the number does not move with load and is chosen by the operator. Crossover against HAProxy's linear growth was extrapolated at ~23k connections and could not be measured in that environment. It has since been measured — see below; the crossover is real, and where it falls depends on how both proxies are provisioned.
 
 **Revalidated 2026-08-28.** Confirmed. `src/bufring.zig` implements exactly this, with a per-buffer side record (`next`/`off`/`len`) so a direction's unsent backlog is an intrusive chain of buffer ids with no extra allocation. Arms are at `src/tcp.zig:313-317` (TCP receive) and `src/worker.zig:359-363` (UDP receive), both `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT`.
 
 The arithmetic is self-consistent with the benchmark configuration: `bench/conf/zl4.conf` sets `buffers 2048`, `buffer_size 32k`, a 64 MiB fixed arena that matches the 91.6 MB fixed total; 8000 × 5.4 kB ≈ 41.8 MB and 8000 × 3.2 kB ≈ 25.6 MB match the measured competitor deltas; the ~23k crossover follows from those two lines.
 
 One caveat the original entry did not state: the shipped default is `buffers 8192` (`src/config.zig:95`), a 256 MiB arena per worker — four times the benchmarked figure, and pre-faulted at startup per ADR-0009. Read 91.6 MB as "at the benchmark's settings", not as a property of the binary.
+
+**Crossover measured, 2026-08-29** (32-vCPU Debian 13 host, kernel 6.12.88, HAProxy 3.0.11; `bench/memsweep.sh`). Both proxies sized for 60000 connections, idle connections held through each:
+
+| connections | zl4 RSS | HAProxy RSS | lower |
+|---|---|---|---|
+| 2,000 | 97,996 kB | 46,436 kB | HAProxy |
+| 8,000 | 98,000 kB | 65,084 kB | HAProxy |
+| 16,000 | 98,000 kB | 91,936 kB | HAProxy |
+| 18,000 | 98,000 kB | 94,540 kB | HAProxy |
+| 20,000 | 97,996 kB | 104,812 kB | **zl4** |
+| 24,000 | 98,000 kB | 117,204 kB | zl4 |
+| 28,000 | 97,996 kB | 131,028 kB | zl4 |
+
+**The crossover is between 18,000 and 20,000 connections**, and the central claim holds exactly: zl4's delta over its idle baseline is **0 kB at every point**, from 2,000 connections to 28,000. HAProxy costs 3.2-3.5 kB per connection throughout, matching the ~3.2 kB the original entry recorded.
+
+The measured 18-20k is not the predicted ~23k because both floors moved when the configs were sized for 60000 rather than 9000: zl4's rose to 98.0 MB (from 91.6) and HAProxy's to ~36.5 MB (from ~17.4). The prediction follows from the new floors just as well — (98.0 − 36.5) MB ÷ 3.3 kB ≈ 18,600 connections. The crossover is a function of how both are provisioned, not a fixed property of either.
+
+**The 20000-descriptor cap was not the only thing blocking this, and probably not the binding one.** `bench/conf/zl4.conf` and `bench/conf/haproxy.cfg` both cap connections at 9000, so neither proxy would have accepted 23k however many descriptors were spare. And on loopback each connection consumes two ephemeral ports — client-to-proxy and proxy-to-backend — from a single default range of 28,231, which stalls the sweep near 14k at any file-descriptor limit. `bench/memsweep.sh` uses `-mem` configs sized to 60000 and widens `ip_local_port_range`; the ADR-0004 benchmark configs are left at 9000 so they still describe the run recorded above.

@@ -348,8 +348,13 @@ Read that honestly: **at eight thousand connections zl4 uses more total memory
 than either**, because its cost is nearly all fixed. What it buys is that the
 figure does not move — the same 91.6 MB serves 100 connections or 9000, and it
 is a number you choose rather than one the traffic chooses for you. The
-crossover against HAProxy's linear growth is around 23k connections, which the
-test environment's 20000 descriptor limit prevented measuring directly.
+crossover against HAProxy's linear growth has since been measured directly, on
+a 32-vCPU host with both proxies sized for 60000 connections: HAProxy is
+smaller up to 18,000 connections and larger from 20,000 up, while zl4's RSS
+does not move by a single kilobyte anywhere between 2,000 and 28,000. Where the
+crossover falls depends on how both are provisioned — sizing the configs for
+60000 rather than 9000 raised zl4's floor to 98.0 MB and HAProxy's to 36.5 MB,
+and the crossing follows from those two numbers.
 
 UDP: nginx and zl4 both relay correctly; HAProxy 2.8 has no generic UDP
 proxying.
@@ -414,10 +419,26 @@ given), so this measures proxy capacity rather than offered load. Efficiency is
 Note the load generator is single-threaded: one `bench` process applies one
 core of load, so any scaling test needs one generator per expected worker.
 
+Repeated on a 32-vCPU host — workers on 0-7, eight backends on 8-15, eight
+generators on 16-23 — with 50 connections per worker so that queue depth does
+not vary across cases:
+
+| workers | total | vs 1 worker | per core | efficiency |
+|---|---|---|---|---|
+| 1 | 60,715 req/s | 1.00x | 60,715 | 100% |
+| 2 | 105,477 req/s | 1.74x | 52,739 | 87% |
+| 4 | 196,838 req/s | 3.24x | 49,210 | 81% |
+| 8 | 339,129 req/s | 5.58x | 42,391 | 70% |
+
+It keeps scaling to eight workers, but the per-core loss grows with them, and
+some of it belongs to the host rather than to the worker count: the same
+four-worker case is 92% efficient on the 16-vCPU host above and 81% here.
+
 ### The multi-core work that is still not done
 
-The design is built for shared-nothing scaling and now demonstrably scales, but
-two things remain unverified and one is unimplemented:
+The design is built for shared-nothing scaling and now demonstrably scales to
+eight workers. One thing below is now measured, one remains unverified, and one
+is still unimplemented:
 
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering.** Attaching a classic BPF
   program that returns `raw_smp_processor_id()` makes the kernel hand each
@@ -432,11 +453,17 @@ two things remain unverified and one is unimplemented:
   interrupt to be affine to.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
-* **Cross-worker contention.** The only shared writes are two atomics per
-  backend on connection open and close, on cache-line-isolated state. Scaling
-  loses 8% between one and four workers, but on a 200-connection persistent
-  workload those atomics fire 200 times in 15 seconds and cannot account for
-  it — the loopback stack's own shared state is the likelier cause. Unattributed.
+* **Cross-worker contention — measured, and it is not zl4's.** The only shared
+  writes are two atomics per backend on connection open and close, on
+  cache-line-isolated state. Running the same load as one process with N
+  workers, and as N one-worker processes sharing nothing, changes throughput by
+  −2.3% at four workers and +3.5% at eight — sign inconsistent, inside the
+  run-to-run spread. Those atomics are refuted as the cause. What does move the
+  number is the *listening port*: N processes on N separate ports beat N
+  processes in one reuseport group by 11.3% at four workers. The loss lives in
+  the kernel's shared listener path and in how flows map onto workers. Whether
+  it is the reuseport group itself or flow locality is still open, and it is
+  the difference between CBPF steering being able to recover it and not.
 
 ### What benchmarking found
 
