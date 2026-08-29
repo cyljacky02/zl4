@@ -13,7 +13,8 @@ allocates nothing.
 ## Build
 
 ```
-zig build -Doptimize=ReleaseFast
+zig build --release
+cp zl4.conf.example zl4.conf     # then edit to taste
 ./zig-out/bin/zl4 -c zl4.conf
 ```
 
