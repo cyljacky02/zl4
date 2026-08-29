@@ -18,6 +18,14 @@ on:
 jobs:
   bench:
     runs-on: ubuntu-24.04
+    # 0.16.0 is the supported toolchain and must stay green. The 0.17-dev entry
+    # is exploratory and is expected to break as upstream moves: as of
+    # 0.17.0-dev.1884 build.zig does not compile against it, because the
+    # optimize enum was renamed (std.builtin.OptimizeMode -> std.builtin.Optimize,
+    # with lowercase fields) and release_mode moved from Build to Build.Graph.
+    # Fixing that needs a version-conditional build.zig, which is not worth
+    # carrying until 0.17 settles, so its failure does not redden the run.
+    continue-on-error: ${{ matrix.zig != '0.16.0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,8 +52,11 @@ jobs:
           nproc
           ulimit -Hn
 
+      # build.zig sets preferred_optimize_mode = .ReleaseFast, so
+      # standardOptimizeOption registers a boolean -Drelease and never
+      # registers -Doptimize. --release is the correct invocation here.
       - name: Build
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build --release
 
       - name: Unit tests
         run: zig build test
