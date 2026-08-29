@@ -219,6 +219,12 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     });
 
     const threads = try gpa.alloc(WorkerThread, nworkers);
+    // One row of listening sockets per worker. `prepare` binds them from this
+    // loop, so each `SO_REUSEPORT` group receives worker 0's socket first,
+    // then worker 1's, and so on: group slot i belongs to worker i, which is
+    // pinned to CPU i. See `Worker.prepare` and ADR-0016.
+    const nlisteners = cfg.listeners.len;
+    const listener_fds = try gpa.alloc(sys.fd_t, nworkers * nlisteners);
     const ncpu = sys.cpuCount();
     var started: usize = 0;
     for (threads, 0..) |*t, i| {
@@ -228,7 +234,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
             .shared = &shared,
             .stats = &stats[i],
         } };
-        t.worker.prepare() catch |e| {
+        t.worker.prepare(listener_fds[i * nlisteners ..][0..nlisteners]) catch |e| {
             sys.err("worker {d} failed to start: {s}", .{ i, @errorName(e) });
             break;
         };
@@ -237,6 +243,12 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         t.ok = true;
         t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
             sys.err("worker {d} thread spawn failed: {s}", .{ i, @errorName(e) });
+            // This worker is not in threads[0..started], so nothing else will
+            // ever call its deinit: release what prepare bound here, or the
+            // sockets and its eventfd leak for the life of the process.
+            t.ok = false;
+            g_wake_n = i;
+            t.worker.closePrepared();
             break;
         };
         started += 1;
