@@ -42,6 +42,7 @@
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$B/lib.sh"
 ZL4=${ZL4:-$B/../zig-out/bin/zl4}
 BENCH=${BENCH:-$B/bench}
 CONF=${CONF:-$B/conf/zl4-scale.conf}
@@ -51,8 +52,7 @@ for f in "$ZL4" "$BENCH" "$CONF"; do
 done
 
 NPROC=$(nproc)
-WMAX=1
-while [ $(( WMAX * 2 * 3 )) -le "$NPROC" ]; do WMAX=$(( WMAX * 2 )); done
+WMAX=$(wmax_for "$NPROC")
 
 W=${1:-$WMAX}
 BACKENDS=${BACKENDS:-$WMAX}
@@ -78,20 +78,6 @@ echo
 
 sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
 ulimit -n 65535 2>/dev/null
-
-cpu_busy() {
-  local first=$1 n=$2
-  awk -v first="$first" -v n="$n" '
-    /^cpu[0-9]/ {
-      c = substr($1, 4) + 0
-      if (c >= first && c < first + n) {
-        s = 0; for (j = 2; j <= NF; j++) s += $j
-        total += s - $5 - $6
-      }
-    }
-    END { print total + 0 }
-  ' /proc/stat
-}
 
 # $1 workers  $2 listen port  $3 stats port  $4 affinity on|off  $5 outfile
 gen_conf() {
@@ -165,6 +151,7 @@ measure() {
   U0=$(pids_jiffies "${ZP[@]}")
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  thread_snapshot "${ZP[@]}" > /tmp/sh-thr-$mode.0
 
   rm -f /tmp/sh-$mode-*.txt
   for i in $(seq 0 $(( LOADGENS - 1 ))); do
@@ -178,11 +165,14 @@ measure() {
   U1=$(pids_jiffies "${ZP[@]}")
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  thread_snapshot "${ZP[@]}" > /tmp/sh-thr-$mode.1
 
   local TOTAL P99
   TOTAL=$(cat /tmp/sh-$mode-*.txt | awk '{for (i = 1; i < NF; i++) if ($(i+1) == "req/s") s += $i} END {printf "%.0f", s}')
   P99=$(cat /tmp/sh-$mode-*.txt | sed 's/.*p99=\([0-9]*\)us.*/\1/' | sort -n | tail -1)
-  echo "$TOTAL $P99 $(( U1 - U0 ))" \
+  # Keep the field count fixed: a generator that produced no output would
+  # otherwise shift every field the caller reads by one.
+  echo "$TOTAL ${P99:-0} $(( U1 - U0 ))" \
        "$(( 100 * (BE1 - BE0) / (BACKENDS * SECS * 100) ))" \
        "$(( 100 * (GEN1 - GEN0) / (LOADGENS * SECS * 100) ))"
 }
@@ -198,18 +188,19 @@ run_case() {
     line=$(measure "$mode")
     set -- $line
     echo "    run $r: total=$1 req/s  worst_p99=$2us  proxy=$3/$(( W * SECS * 100 )) jiffies ($(( 100 * $3 / (W * SECS * 100) ))%)  backends=$4%  gens=$5%"
-    [ "$4" -ge 90 ] && echo "    !! backends saturated: not a proxy measurement"
-    [ "$5" -ge 90 ] && echo "    !! generators saturated: offered load may be harness-bound"
+    [ "$4" -ge 90 ] && echo "        !! backends saturated: not a proxy measurement"
+    [ "$5" -ge 90 ] && echo "        !! generators saturated: offered load may be harness-bound"
+
+    # The load reaches the workers differently in each case, so an uneven
+    # spread here is the one artefact that could pass for a real result.
+    local sp
+    sp=$(thread_spread /tmp/sh-thr-$mode.0 /tmp/sh-thr-$mode.1 "$W")
+    echo "        workers $sp"
+    awk -v s="$sp" 'BEGIN { sub(/.*spread /, "", s); sub(/%.*/, "", s); exit !(s + 0 >= 15) }' \
+      && echo "        !! uneven: this run is measuring the connection hash, not the proxy"
+
     totals+=("$1")
   done
-
-  # Per-process CPU, so that an uneven reuseport hash is visible rather than
-  # silently depressing the aggregate.
-  if [ "${#ZP[@]}" -gt 1 ]; then
-    local per=""
-    for r in "${ZP[@]}"; do per="$per $(pids_jiffies "$r")"; done
-    echo "    per-process jiffies (cumulative):$per"
-  fi
 
   best=$(printf '%s\n' "${totals[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
   MEDIAN[$mode]=$best
