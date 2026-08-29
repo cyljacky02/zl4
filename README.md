@@ -392,11 +392,32 @@ Measurements that ruled optimisations *out*, so they are not attempted:
 | `splice` zero-copy relay | `IORING_OP_SPLICE` has no fast-poll path, so idle connections park an io-wq thread each, and it costs four extra descriptors plus pinned pipe memory per connection. Bulk is already at parity with nginx, so the copies are not the limit. |
 | Direct descriptors (fixed files) | Would remove one `fget`/`fput` pair per operation, but `getpeername` is unavailable on direct descriptors, which breaks PROXY protocol and source-hash balancing. Not worth the feature loss for a few percent. |
 
-### The multi-core work that is not done
+### Multi-core scaling
 
-The test machine has one core, so zl4 has never been run with more than one
-worker. The design is built for shared-nothing scaling, but two things remain
-unverified and one is unimplemented:
+Measured on a 16-vCPU dedicated host (Debian 13, kernel 6.12), with every role
+on its own core — proxy workers on 0-3, four echo backends on 4-7, four load
+generators on 8-11 — and the offered load held constant while only the worker
+count moved:
+
+| workers | total | vs 1 worker | worst p99 |
+|---|---|---|---|
+| 1 | 62,247 req/s | 1.00x | 4145us |
+| 2 | 119,375 req/s | **1.92x** | 2495us |
+| 4 | 228,180 req/s | **3.67x** | 1228us |
+
+The proxy was CPU-saturated in all three cases (99.7-100.5% of the cores it was
+given), so this measures proxy capacity rather than offered load. Efficiency is
+96% at two workers and 92% at four. Doubling the generators at four workers
+*lowered* the total while proxy CPU stayed flat, which is what establishes
+228k as the proxy's ceiling and not the harness's.
+
+Note the load generator is single-threaded: one `bench` process applies one
+core of load, so any scaling test needs one generator per expected worker.
+
+### The multi-core work that is still not done
+
+The design is built for shared-nothing scaling and now demonstrably scales, but
+two things remain unverified and one is unimplemented:
 
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering.** Attaching a classic BPF
   program that returns `raw_smp_processor_id()` makes the kernel hand each
@@ -406,13 +427,16 @@ unverified and one is unimplemented:
   belongs to the worker pinned to CPU *i* — and workers currently create their
   listeners in parallel, so join order is nondeterministic. Doing it properly
   means creating listener descriptors on the main thread in worker order and
-  handing them down. That is a real refactor for a benefit that cannot be
-  measured here, so it is documented rather than guessed at.
+  handing them down. Now that a multi-core measurement exists, the benefit is
+  measurable — but it needs a real NIC to show up at all, since loopback has no
+  interrupt to be affine to.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
 * **Cross-worker contention.** The only shared writes are two atomics per
-  backend on connection open and close, on cache-line-isolated state. Expected
-  to be negligible; unmeasured.
+  backend on connection open and close, on cache-line-isolated state. Scaling
+  loses 8% between one and four workers, but on a 200-connection persistent
+  workload those atomics fire 200 times in 15 seconds and cannot account for
+  it — the loopback stack's own shared state is the likelier cause. Unattributed.
 
 ### What benchmarking found
 
