@@ -18,4 +18,6 @@ The repetition half was *not* encoded anywhere. `bench/bench.zig` reports one nu
 
 Fixed in `.github/workflows/bench.yml`: the bulk step now loops three times, and a median is extracted from the `MB/s` field and reported as its own `bulk median of 3:` line alongside the individual runs, which stay in the log so the spread is visible. The step fails loudly if no rate can be parsed rather than reporting an empty median. `bench/bench.zig` was left alone — repetition belongs to the harness, not to a tool whose job is one measurement.
 
+**The fix earned its keep on its first run (2026-08-29).** The three bulk figures were 2285 / 1907 / 2267 at one worker, and 2349 / 1225 / 2008 at two — a spread of nearly 2x within a single configuration. Under the previous single-run step, that run could have reported either 1225 or 2349 as *the* result. This decision's thesis reproduced itself on hardware four years newer than the box that prompted it.
+
 `rr` and `churn` remain single-run by intent: those are 8-10 second runs whose variance is nothing like bulk's, and the noise that motivated this decision was specific to sub-second bulk transfers.
