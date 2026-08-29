@@ -1,0 +1,240 @@
+#!/bin/bash
+# Where does ADR-0002's missing 8% go? — the shared-state discriminator.
+#
+# The scaling sweep (bench/scale.sh) leaves ~8% of per-core throughput
+# unaccounted for between one worker and four. The shared `upstream.ServerState`
+# atomics are the obvious suspect but cannot obviously account for it: the
+# workload is persistent connections, so those counters fire once per
+# connection, not once per request. This script asks whether ANY shared state
+# is responsible, before anyone spends time in `perf`.
+#
+# It runs the same offered load three ways at the same worker count. Each case
+# puts exactly one proxy thread on each of cores 0..W-1, so the only thing that
+# moves is what those threads share:
+#
+#   joint      one zl4, W workers.       shared userspace state + one reuseport
+#                                        group on one port.
+#   reuseport  W zl4s, 1 worker each,    NO shared userspace state; still one
+#              all on port 8400.         reuseport group on one port.
+#   ports      W zl4s, 1 worker each,    NO shared userspace state, NO shared
+#              on ports 8400..8400+W-1.  reuseport group; W separate ports.
+#
+# Read it as two independent comparisons:
+#
+#   joint vs reuseport   isolates zl4's own shared state (ServerState atomics,
+#                        and anything else workers in one process touch).
+#   reuseport vs ports   isolates the kernel's shared listener state — the
+#                        reuseport group, and the single port's hash buckets.
+#
+# If all three land within noise, no shared state of either kind explains the
+# 8% and it is environmental (loopback stack, LLC, softirq placement). That is
+# the cheap outcome, and it is the one worth ruling out first: it means the 8%
+# is not zl4's to fix, and `perf record` on the 1- vs W-worker cases would be
+# chasing the host rather than the proxy.
+#
+# The split cases use `affinity off` plus `taskset` because zl4 pins worker i to
+# cpu i — with one worker per process, every process would otherwise pin itself
+# to cpu 0. The end state is the same: one proxy thread per dedicated core.
+#
+# Usage: bench/shared.sh [workers]        (default: WMAX, as in scale.sh)
+#   ZL4=... BENCH=... CONF=... to override locations.
+#   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n to override the load.
+set -u
+
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ZL4=${ZL4:-$B/../zig-out/bin/zl4}
+BENCH=${BENCH:-$B/bench}
+CONF=${CONF:-$B/conf/zl4-scale.conf}
+
+for f in "$ZL4" "$BENCH" "$CONF"; do
+  [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
+done
+
+NPROC=$(nproc)
+WMAX=1
+while [ $(( WMAX * 2 * 3 )) -le "$NPROC" ]; do WMAX=$(( WMAX * 2 )); done
+
+W=${1:-$WMAX}
+BACKENDS=${BACKENDS:-$WMAX}
+LOADGENS=${LOADGENS:-$W}
+SECS=${SECS:-15}
+CONNS=${CONNS:-50}
+SIZE=${SIZE:-64}
+REPEATS=${REPEATS:-3}
+
+BE_CORE0=$WMAX
+GEN_CORE0=$(( BE_CORE0 + BACKENDS ))
+NEEDED=$(( GEN_CORE0 + LOADGENS ))
+
+echo "=== environment ==="
+uname -r
+echo "cores: $NPROC"
+echo "workers under test: $W"
+echo "layout: proxy 0-$(( W - 1 ))  backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  generators ${GEN_CORE0}-$(( NEEDED - 1 ))  spare $(( NPROC - NEEDED ))"
+echo "load: ${LOADGENS} generators x ${CONNS} conns x ${SIZE}B, ${SECS}s, ${REPEATS} repeats per case"
+[ "$NEEDED" -le "$NPROC" ] || echo "!! $NEEDED cores of roles on a $NPROC-core host: results will not be interpretable" >&2
+[ "$W" -le "$WMAX" ] || echo "!! workers=$W exceeds WMAX=$WMAX; proxy threads will land on backend cores" >&2
+echo
+
+sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
+ulimit -n 65535 2>/dev/null
+
+cpu_busy() {
+  local first=$1 n=$2
+  awk -v first="$first" -v n="$n" '
+    /^cpu[0-9]/ {
+      c = substr($1, 4) + 0
+      if (c >= first && c < first + n) {
+        s = 0; for (j = 2; j <= NF; j++) s += $j
+        total += s - $5 - $6
+      }
+    }
+    END { print total + 0 }
+  ' /proc/stat
+}
+
+# $1 workers  $2 listen port  $3 stats port  $4 affinity on|off  $5 outfile
+gen_conf() {
+  awk -v w="$1" -v port="$2" -v stats="$3" -v aff="$4" -v nb="$BACKENDS" '
+    /^workers /   { print "workers " w; next }
+    /^affinity /  { print "affinity " aff; next }
+    /^max_conns / { print "max_conns " ($2 * w); next }
+    /^stats /     { print "stats 127.0.0.1:" stats; next }
+    /^listen tcp/ { print "listen tcp 0.0.0.0:" port " {"; next }
+    /^[[:space:]]*server 127\.0\.0\.1:/ {
+      if (!seen) {
+        for (i = 0; i < nb; i++) printf "    server 127.0.0.1:%d\n", 9500 + i
+        seen = 1
+      }
+      next
+    }
+    { print }
+  ' "$CONF" > "$5"
+}
+
+pids_jiffies() {
+  local t=0 u s p
+  for p in "$@"; do
+    read -r u s < <(awk '{print $14, $15}' /proc/$p/stat 2>/dev/null)
+    t=$(( t + ${u:-0} + ${s:-0} ))
+  done
+  echo $t
+}
+
+BE=()
+for i in $(seq 0 $(( BACKENDS - 1 ))); do
+  taskset -c $(( BE_CORE0 + i )) "$BENCH" server $(( 9500 + i )) >/dev/null 2>&1 &
+  BE+=($!)
+done
+sleep 1
+
+cleanup() { kill ${BE[@]} 2>/dev/null; pkill -x zl4 2>/dev/null; }
+trap cleanup EXIT INT TERM
+
+ZP=()
+
+# Start the proxies for a case. $1 = joint|reuseport|ports
+start_case() {
+  local mode=$1 i port
+  ZP=()
+  case $mode in
+    joint)
+      gen_conf "$W" 8400 9700 on /tmp/zl4-sh-joint.conf
+      "$ZL4" -c /tmp/zl4-sh-joint.conf >/tmp/zl4-sh-joint.log 2>&1 &
+      ZP+=($!)
+      ;;
+    reuseport|ports)
+      for i in $(seq 0 $(( W - 1 ))); do
+        port=8400
+        [ "$mode" = ports ] && port=$(( 8400 + i ))
+        gen_conf 1 "$port" $(( 9700 + i )) off /tmp/zl4-sh-$mode-$i.conf
+        taskset -c "$i" "$ZL4" -c /tmp/zl4-sh-$mode-$i.conf >/tmp/zl4-sh-$mode-$i.log 2>&1 &
+        ZP+=($!)
+      done
+      ;;
+  esac
+  sleep 2
+  for i in "${ZP[@]}"; do
+    kill -0 "$i" 2>/dev/null || { echo "$mode: a zl4 failed to start"; cat /tmp/zl4-sh-$mode*.log; return 1; }
+  done
+}
+
+# One measured run of an already-started case. Echoes "total p99 jiffies be gen".
+measure() {
+  local mode=$1 i port P=() U0 U1 BE0 BE1 GEN0 GEN1
+  U0=$(pids_jiffies "${ZP[@]}")
+  BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
+  GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
+
+  rm -f /tmp/sh-$mode-*.txt
+  for i in $(seq 0 $(( LOADGENS - 1 ))); do
+    port=8400
+    [ "$mode" = ports ] && port=$(( 8400 + (i % W) ))
+    taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr "$port" $CONNS $SIZE $SECS >/tmp/sh-$mode-$i.txt 2>&1 &
+    P+=($!)
+  done
+  wait ${P[@]}
+
+  U1=$(pids_jiffies "${ZP[@]}")
+  BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
+  GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+
+  local TOTAL P99
+  TOTAL=$(cat /tmp/sh-$mode-*.txt | awk '{for (i = 1; i < NF; i++) if ($(i+1) == "req/s") s += $i} END {printf "%.0f", s}')
+  P99=$(cat /tmp/sh-$mode-*.txt | sed 's/.*p99=\([0-9]*\)us.*/\1/' | sort -n | tail -1)
+  echo "$TOTAL $P99 $(( U1 - U0 ))" \
+       "$(( 100 * (BE1 - BE0) / (BACKENDS * SECS * 100) ))" \
+       "$(( 100 * (GEN1 - GEN0) / (LOADGENS * SECS * 100) ))"
+}
+
+declare -A MEDIAN
+
+run_case() {
+  local mode=$1 r line totals=() best
+  echo "--- $mode ---"
+  start_case "$mode" || return 1
+
+  for r in $(seq 1 $REPEATS); do
+    line=$(measure "$mode")
+    set -- $line
+    echo "    run $r: total=$1 req/s  worst_p99=$2us  proxy=$3/$(( W * SECS * 100 )) jiffies ($(( 100 * $3 / (W * SECS * 100) ))%)  backends=$4%  gens=$5%"
+    [ "$4" -ge 90 ] && echo "    !! backends saturated: not a proxy measurement"
+    [ "$5" -ge 90 ] && echo "    !! generators saturated: offered load may be harness-bound"
+    totals+=("$1")
+  done
+
+  # Per-process CPU, so that an uneven reuseport hash is visible rather than
+  # silently depressing the aggregate.
+  if [ "${#ZP[@]}" -gt 1 ]; then
+    local per=""
+    for r in "${ZP[@]}"; do per="$per $(pids_jiffies "$r")"; done
+    echo "    per-process jiffies (cumulative):$per"
+  fi
+
+  best=$(printf '%s\n' "${totals[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
+  MEDIAN[$mode]=$best
+  echo "    median total: $best req/s"
+
+  kill ${ZP[@]} 2>/dev/null
+  wait ${ZP[@]} 2>/dev/null
+  sleep 1
+  echo
+}
+
+echo "=== discriminator at $W workers ==="
+run_case joint
+run_case reuseport
+run_case ports
+
+echo "=== verdict ==="
+J=${MEDIAN[joint]:-0}
+R=${MEDIAN[reuseport]:-0}
+P=${MEDIAN[ports]:-0}
+printf 'joint      %8s req/s   (shared userspace state, shared reuseport group)\n' "$J"
+printf 'reuseport  %8s req/s   %+.1f%% vs joint      <- zl4 shared state\n' "$R" "$(awk -v a="$J" -v b="$R" 'BEGIN {print (a ? (b - a) * 100 / a : 0)}')"
+printf 'ports      %8s req/s   %+.1f%% vs reuseport  <- kernel shared listener\n' "$P" "$(awk -v a="$R" -v b="$P" 'BEGIN {print (a ? (b - a) * 100 / a : 0)}')"
+echo
+echo "A gap has to clear run-to-run spread to mean anything — compare it against"
+echo "the spread of the individual runs above, not against zero. If neither gap"
+echo "does, no shared state explains ADR-0002's 8% and the next suspect is the"
+echo "environment, not zl4."
