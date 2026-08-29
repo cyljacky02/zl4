@@ -54,9 +54,9 @@ Holding connections per worker constant at 50, so that per-worker queue depth do
 
 The proxy was at 99-100% of its cores throughout, worker threads within 0.1% of each other, backends at most 59% and generators at most 79% — so this measures proxy capacity, and the reuseport hash was not distributing unevenly. Repeating with offered load held constant instead (8 generators in every case) gives 5.77x and 72%: the shape does not depend on that choice.
 
-**So it keeps scaling, but the loss grows: 8% at four workers becomes 30% at eight.** The 92% recorded above for four workers was on the 16-vCPU host; the same four-worker case on this 32-vCPU host is 81%, at identical offered load. Part of what the original entry attributed to worker count is a property of the host.
+**So it keeps scaling, but the loss grows: on this host, 19% at four workers becomes 30% at eight.** Compare that four-worker figure against the 8% recorded above and the difference is the machine, not the worker count — the same case, at identical offered load, is 92% efficient on the 16-vCPU host and 81% here. Part of what the original entry attributed to worker count is a property of the host, and the two numbers should not be quoted side by side as a trend.
 
-**The shared state is not zl4's.** `bench/shared.sh` runs one offered load four ways at one worker count, moving only what the proxy threads share; `bench/rounds.sh` repeats that across fresh invocations in rotating order. Six invocations at four workers, four generators of 50 connections each (`ROUNDS=6 bench/rounds.sh 4`, before `scatter` existed, so three cases and three rotations — two complete cycles):
+**The loss tracks the listening port, not zl4's shared state.** `bench/shared.sh` runs one offered load four ways at one worker count, moving only what the proxy threads share; `bench/rounds.sh` repeats that across fresh invocations in rotating order. Six invocations at four workers, four generators of 50 connections each (`ROUNDS=6 bench/rounds.sh 4`, before `scatter` existed, so three cases and three rotations — two complete cycles):
 
 | | median | min | max | spread |
 |---|---|---|---|---|
