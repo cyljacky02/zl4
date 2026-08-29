@@ -8,29 +8,42 @@
 # connection, not once per request. This script asks whether ANY shared state
 # is responsible, before anyone spends time in `perf`.
 #
-# It runs the same offered load three ways at the same worker count. Each case
+# It runs the same offered load four ways at the same worker count. Each case
 # puts exactly one proxy thread on each of cores 0..W-1, so the only thing that
-# moves is what those threads share:
+# moves is what those threads share and how flows reach them:
 #
 #   joint      one zl4, W workers.       shared userspace state + one reuseport
 #                                        group on one port.
 #   reuseport  W zl4s, 1 worker each,    NO shared userspace state; still one
 #              all on port 8400.         reuseport group on one port.
 #   ports      W zl4s, 1 worker each,    NO shared userspace state, NO shared
-#              on ports 8400..8400+W-1.  reuseport group; W separate ports.
+#              on ports 8400..8400+W-1.  group. Generator i talks only to
+#                                        worker i — a fixed, dedicated pair.
+#   scatter    same W zl4s on W ports,   NO shared state, NO group, but flows
+#              every generator spread     scattered across workers as the
+#              across every port.         reuseport hash would scatter them.
 #
-# Read it as two independent comparisons:
+# Read it as three comparisons, each isolating one thing:
 #
-#   joint vs reuseport   isolates zl4's own shared state (ServerState atomics,
-#                        and anything else workers in one process touch).
-#   reuseport vs ports   isolates the kernel's shared listener state — the
-#                        reuseport group, and the single port's hash buckets.
+#   joint vs reuseport   zl4's own shared state (ServerState atomics, and
+#                        anything else workers in one process touch).
+#   reuseport vs ports   the kernel's shared listener, CONFOUNDED with flow
+#                        locality — splitting the port also gives every
+#                        generator its own dedicated worker.
+#   ports vs scatter     unpicks that confound. Same ports, same absence of a
+#                        group, only the locality removed. If scatter falls
+#                        back to reuseport, the cost was locality and not the
+#                        group — which is the difference between ADR-0016's
+#                        CBPF steering being able to recover it and not, since
+#                        CBPF steers *within* a group and cannot remove one.
 #
-# If all three land within noise, no shared state of either kind explains the
-# 8% and it is environmental (loopback stack, LLC, softirq placement). That is
-# the cheap outcome, and it is the one worth ruling out first: it means the 8%
-# is not zl4's to fix, and `perf record` on the 1- vs W-worker cases would be
-# chasing the host rather than the proxy.
+# If everything lands within noise, no shared state of either kind explains the
+# 8% and it is environmental (loopback stack, LLC, softirq placement) — the
+# cheap outcome, and the one worth ruling out first: it would mean the 8% is
+# not zl4's to fix, and `perf record` would be chasing the host, not the proxy.
+#
+# `scatter` divides CONNS across W ports, so run it with a CONNS that W divides
+# (48 covers both 4 and 8) or its offered load will not match the other cases.
 #
 # The split cases use `affinity off` plus `taskset` because zl4 pins worker i to
 # cpu i — with one worker per process, every process would otherwise pin itself
@@ -125,14 +138,20 @@ start_case() {
   ZP=()
   case $mode in
     joint)
+      # Confined to the same W cores the split cases get in total. zl4 runs a
+      # main thread, a stats listener and a health checker besides its workers;
+      # `taskset` in the split cases pins each process ENTIRELY to one core, so
+      # those helpers land on the worker's own core. Without the same mask here,
+      # joint's helpers would float across every idle core on the box and the
+      # comparison would be W cores of proxy against W cores plus change.
       gen_conf "$W" 8400 9700 on /tmp/zl4-sh-joint.conf
-      "$ZL4" -c /tmp/zl4-sh-joint.conf >/tmp/zl4-sh-joint.log 2>&1 &
+      taskset -c 0-$(( W - 1 )) "$ZL4" -c /tmp/zl4-sh-joint.conf >/tmp/zl4-sh-joint.log 2>&1 &
       ZP+=($!)
       ;;
-    reuseport|ports)
+    reuseport|ports|scatter)
       for i in $(seq 0 $(( W - 1 ))); do
         port=8400
-        [ "$mode" = ports ] && port=$(( 8400 + i ))
+        case $mode in ports|scatter) port=$(( 8400 + i ));; esac
         gen_conf 1 "$port" $(( 9700 + i )) off /tmp/zl4-sh-$mode-$i.conf
         taskset -c "$i" "$ZL4" -c /tmp/zl4-sh-$mode-$i.conf >/tmp/zl4-sh-$mode-$i.log 2>&1 &
         ZP+=($!)
@@ -154,12 +173,27 @@ measure() {
   thread_snapshot "${ZP[@]}" > /tmp/sh-thr-$mode.0
 
   rm -f /tmp/sh-$mode-*.txt
-  for i in $(seq 0 $(( LOADGENS - 1 ))); do
-    port=8400
-    [ "$mode" = ports ] && port=$(( 8400 + (i % W) ))
-    taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr "$port" $CONNS $SIZE $SECS >/tmp/sh-$mode-$i.txt 2>&1 &
-    P+=($!)
-  done
+  if [ "$mode" = scatter ]; then
+    # Every generator spreads its connections over every port, so flows land on
+    # workers as scattered as the reuseport hash makes them — but with no shared
+    # reuseport group. This is what separates "the group costs something" from
+    # "a fixed generator-to-worker pairing is what was really being measured".
+    local p
+    for i in $(seq 0 $(( LOADGENS - 1 ))); do
+      for p in $(seq 0 $(( W - 1 ))); do
+        taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr $(( 8400 + p )) $(( CONNS / W )) $SIZE $SECS \
+          >/tmp/sh-$mode-$i-$p.txt 2>&1 &
+        P+=($!)
+      done
+    done
+  else
+    for i in $(seq 0 $(( LOADGENS - 1 ))); do
+      port=8400
+      [ "$mode" = ports ] && port=$(( 8400 + (i % W) ))
+      taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr "$port" $CONNS $SIZE $SECS >/tmp/sh-$mode-$i.txt 2>&1 &
+      P+=($!)
+    done
+  fi
   wait ${P[@]}
 
   U1=$(pids_jiffies "${ZP[@]}")
@@ -205,6 +239,11 @@ run_case() {
   best=$(printf '%s\n' "${totals[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
   MEDIAN[$mode]=$best
   echo "    median total: $best req/s"
+  # Machine-readable, for the round driver that averages out between-invocation
+  # drift. Repeats inside one invocation share a process, a set of buffer
+  # arenas and one NUMA placement, so their spread understates the real error
+  # bar; only fresh invocations sample it.
+  echo "RESULT $mode $best"
 
   kill ${ZP[@]} 2>/dev/null
   wait ${ZP[@]} 2>/dev/null
@@ -213,17 +252,21 @@ run_case() {
 }
 
 echo "=== discriminator at $W workers ==="
-run_case joint
-run_case reuseport
-run_case ports
+# ORDER lets a driver rotate the cases between invocations. Anything that
+# drifts over the life of the box — thermal state, page placement, a noisy
+# neighbour — otherwise lands on whichever case always runs first and is
+# indistinguishable from a property of that case.
+for c in ${ORDER:-joint reuseport ports scatter}; do run_case "$c"; done
 
 echo "=== verdict ==="
 J=${MEDIAN[joint]:-0}
 R=${MEDIAN[reuseport]:-0}
 P=${MEDIAN[ports]:-0}
+S=${MEDIAN[scatter]:-0}
 printf 'joint      %8s req/s   (shared userspace state, shared reuseport group)\n' "$J"
 printf 'reuseport  %8s req/s   %+.1f%% vs joint      <- zl4 shared state\n' "$R" "$(awk -v a="$J" -v b="$R" 'BEGIN {print (a ? (b - a) * 100 / a : 0)}')"
 printf 'ports      %8s req/s   %+.1f%% vs reuseport  <- kernel shared listener\n' "$P" "$(awk -v a="$R" -v b="$P" 'BEGIN {print (a ? (b - a) * 100 / a : 0)}')"
+[ "$S" != 0 ] && printf 'scatter    %8s req/s   %+.1f%% vs ports      <- cost of scattering flows, group removed\n' "$S" "$(awk -v a="$P" -v b="$S" 'BEGIN {print (a ? (b - a) * 100 / a : 0)}')"
 echo
 echo "A gap has to clear run-to-run spread to mean anything — compare it against"
 echo "the spread of the individual runs above, not against zero. If neither gap"
