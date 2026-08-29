@@ -281,7 +281,8 @@ across workers. Counters worth watching:
 | `zl4_buf_exhausted` | Receives parked for want of a buffer. Sustained high → raise `buffers`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
-| `zl4_io_errors` | Socket errors. Client aborts show up here. |
+| `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
+| `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, no session, or backlogged. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |

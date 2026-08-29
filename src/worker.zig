@@ -72,6 +72,18 @@ pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
     return @intCast(cqe.flags >> linux.IORING_CQE_BUFFER_SHIFT);
 }
 
+/// True for the errnos that mean "the peer went away", as distinct from "an
+/// operation failed unexpectedly". A client that vanishes mid-relay is routine
+/// at any scale — every abandoned connection produces one of these on the next
+/// receive, send or accept — so counting them as I/O errors makes `io_errors`
+/// useless for alerting. These four are counted as `peer_resets` instead.
+pub inline fn isPeerAbort(e: linux.E) bool {
+    return switch (e) {
+        .CONNRESET, .PIPE, .NOTCONN, .CONNABORTED => true,
+        else => false,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // process-wide, read-mostly state
 // ---------------------------------------------------------------------------
@@ -496,7 +508,9 @@ pub const Worker = struct {
             },
             else => |e| {
                 sys.debug("accept failed: {s}", .{@tagName(e)});
-                self.stats.io_errors.inc();
+                // A client that gives up between SYN and accept lands here as
+                // ECONNABORTED; that is the peer's business, not a fault.
+                if (isPeerAbort(e)) self.stats.peer_resets.inc() else self.stats.io_errors.inc();
             },
         }
 

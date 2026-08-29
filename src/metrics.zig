@@ -57,6 +57,10 @@ pub const Stats = struct {
     buf_exhausted: Counter = .{},
     backpressure: Counter = .{},
     timeouts: Counter = .{},
+    /// Relays ended because the peer went away — reset, aborted or gone before
+    /// we could write. Routine at scale, and deliberately kept out of
+    /// `io_errors` so that counter stays usable as an alert signal.
+    peer_resets: Counter = .{},
     io_errors: Counter = .{},
 
     loop_iterations: Counter = .{},
@@ -66,7 +70,7 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    _pad: [64 - ((25 * 8) % 64)]u8 = undefined,
+    _pad: [64 - ((26 * 8) % 64)]u8 = undefined,
 };
 
 pub const Registry = struct {
@@ -181,6 +185,36 @@ pub const Server = struct {
         }
     }
 };
+
+test "Stats stays a whole number of cache lines" {
+    // `_pad` is hand-computed from the field count, so adding a counter without
+    // bumping it would silently reintroduce the false sharing the padding
+    // exists to prevent. Fail here instead.
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(Stats) % 64);
+    try std.testing.expectEqual(@as(usize, 0), @alignOf(Stats) % 8);
+}
+
+test "peer aborts are counted apart from io_errors" {
+    const wrk = @import("worker.zig");
+    // The four errnos that mean "the peer went away".
+    try std.testing.expect(wrk.isPeerAbort(.CONNRESET));
+    try std.testing.expect(wrk.isPeerAbort(.PIPE));
+    try std.testing.expect(wrk.isPeerAbort(.NOTCONN));
+    try std.testing.expect(wrk.isPeerAbort(.CONNABORTED));
+    // Anything else is a genuine failure and must stay in io_errors.
+    try std.testing.expect(!wrk.isPeerAbort(.NOBUFS));
+    try std.testing.expect(!wrk.isPeerAbort(.MFILE));
+    try std.testing.expect(!wrk.isPeerAbort(.INVAL));
+    try std.testing.expect(!wrk.isPeerAbort(.CANCELED));
+
+    var workers = [_]Stats{.{}};
+    workers[0].peer_resets.add(53);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [8192]u8 = undefined;
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_peer_resets 53\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_io_errors 0\n") != null);
+}
 
 test "render produces one line per counter" {
     var workers = [_]Stats{ .{}, .{} };
