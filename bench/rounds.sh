@@ -21,14 +21,24 @@ set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 W=${1:-4}
-ROUNDS=${ROUNDS:-6}
 REPEATS=${REPEATS:-1}
 OUT=$(mktemp)
 
 ORDERS=("joint reuseport ports scatter" "reuseport ports scatter joint" "ports scatter joint reuseport" "scatter joint reuseport ports")
+NORDERS=${#ORDERS[@]}
+
+# The rotation only cancels position bias if every case leads the same number of
+# times, so the default is one full cycle and a partial cycle is called out
+# rather than quietly leaving the first case over-represented.
+ROUNDS=${ROUNDS:-$NORDERS}
+if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
+  echo "!! ROUNDS=$ROUNDS is not a multiple of the $NORDERS case orders: the first" >&2
+  echo "!! $(( ROUNDS % NORDERS )) case(s) lead more often than the rest, which is the" >&2
+  echo "!! bias the rotation exists to remove. Use a multiple of $NORDERS." >&2
+fi
 
 for r in $(seq 1 "$ROUNDS"); do
-  O=${ORDERS[$(( (r - 1) % 4 ))]}
+  O=${ORDERS[$(( (r - 1) % NORDERS ))]}
   echo "--- round $r/$ROUNDS   order: $O ---"
   ORDER="$O" REPEATS="$REPEATS" bash "$B/shared.sh" "$W" 2>&1 \
     | grep -E '^RESULT|^        !!' | tee -a "$OUT" | sed 's/^RESULT /    /'

@@ -18,13 +18,21 @@ One caveat the original entry did not state: the shipped default is `buffers 819
 |---|---|---|---|
 | 2,000 | 97,996 kB | 46,436 kB | HAProxy |
 | 8,000 | 98,000 kB | 65,084 kB | HAProxy |
-| 16,000 | 98,000 kB | 91,936 kB | HAProxy |
-| 18,000 | 98,000 kB | 94,540 kB | HAProxy |
-| 20,000 | 97,996 kB | 104,812 kB | **zl4** |
+| 12,000 | 98,004 kB | 73,936 kB | HAProxy |
+| 16,000 | 97,996 kB | 91,888 kB | HAProxy |
+| 20,000 | 98,000 kB | 102,852 kB | **zl4** |
 | 24,000 | 98,000 kB | 117,204 kB | zl4 |
 | 28,000 | 97,996 kB | 131,028 kB | zl4 |
 
-**The crossover is between 18,000 and 20,000 connections**, and the central claim holds exactly: zl4's delta over its idle baseline is **0 kB at every point**, from 2,000 connections to 28,000. HAProxy costs 3.2-3.5 kB per connection throughout, matching the ~3.2 kB the original entry recorded.
+That sweep puts the crossover between 16,000 and 20,000. A second run over just that interval — a separate invocation, so its absolute numbers differ slightly — narrowed it:
+
+| connections | zl4 RSS | HAProxy RSS | lower |
+|---|---|---|---|
+| 16,000 | 98,000 kB | 91,936 kB | HAProxy |
+| 18,000 | 98,000 kB | 94,540 kB | HAProxy |
+| 20,000 | 97,996 kB | 104,812 kB | **zl4** |
+
+**The crossover is between 18,000 and 20,000 connections.** Every point in both runs held its full requested count. The central claim holds: zl4's delta over its idle baseline is **0 kB at every point**, from 2,000 connections to 28,000 — its RSS varies only between 97,996 and 98,004 kB across the whole sweep, an 8 kB band that is measurement noise on a 98 MB figure. HAProxy costs 3.1-3.5 kB per connection throughout, matching the ~3.2 kB the original entry recorded.
 
 The measured 18-20k is not the predicted ~23k because both floors moved when the configs were sized for 60000 rather than 9000: zl4's rose to 98.0 MB (from 91.6) and HAProxy's to ~36.5 MB (from ~17.4). The prediction follows from the new floors just as well — (98.0 − 36.5) MB ÷ 3.3 kB ≈ 18,600 connections. The crossover is a function of how both are provisioned, not a fixed property of either.
 

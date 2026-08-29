@@ -4,7 +4,7 @@ One worker per core, each with its own ring, buffer pool, connection table, timi
 
 Only a handful of backend counters (`upstream.ServerState`, 64-byte aligned) are shared between workers.
 
-**Status: verified 2026-08-29.** The premise held. Throughput scales 1.92x at two workers and 3.67x at four on a 16-vCPU host, and 5.58x at eight on a 32-vCPU one, with the proxy CPU-saturated in every case. Per-core efficiency falls as workers are added — 8% lost at four workers, 30% at eight — but the cause is not state shared between zl4's workers, which was measured and refuted. Details below.
+**Status: verified 2026-08-29.** The premise held. Throughput scales 1.92x at two workers and 3.67x at four on a 16-vCPU host, and 5.58x at eight on a 32-vCPU one, with the proxy CPU-saturated in every case. Per-core efficiency falls as workers are added — on the 16-vCPU host, 8% by four workers; on the 32-vCPU host, 19% by four and 30% by eight — so the figure is a property of the host as much as of the worker count. State shared between zl4's workers was tested directly as the cause and did not show up. Details below.
 
 **Revalidated 2026-08-28.** The design is confirmed in code: `Worker` owns its `ring`, `br`, `conns`, `sessions`, `sendctx`, both wheels, the UDP bucket table and its own `Listener` array (`src/worker.zig:128-160`), each listener binding with `reuseport = true` (`src/worker.zig:218`, `src/sys.zig:596-607`).
 
@@ -50,20 +50,13 @@ Clean throughout: `io_errors` 0, `cq_overflow` 0, `sq_full` 0, `backpressure` 0,
 
 **Scaling to eight workers, and the source of the loss, 2026-08-29** (Linode `g6-dedicated-32`, 32 vCPU, Debian 13, kernel 6.12.88, Singapore; `bench/scale.sh`, which now derives its core layout from `nproc` — workers 0-7, backends 8-15, generators 16-23, eight spare).
 
-Holding connections per worker constant at 50, so that per-worker queue depth does not vary across cases:
-
-| workers | total | vs 1 worker | per core | efficiency |
-|---|---|---|---|---|
-| 1 | 60,715 req/s | 1.00x | 60,715 | 100% |
-| 2 | 105,477 req/s | 1.74x | 52,739 | 87% |
-| 4 | 196,838 req/s | 3.24x | 49,210 | 81% |
-| 8 | 339,129 req/s | 5.58x | 42,391 | 70% |
+Holding connections per worker constant at 50, so that per-worker queue depth does not vary across cases — case W gets W generators, which is `PER_WORKER=1 bench/scale.sh`, not the script's default of a fixed generator count. **The per-worker table is in the [README](../../README.md#multi-core-scaling)**, which is where this repo keeps headline benchmark figures; in short, it reaches 5.58x at eight workers with per-core efficiency falling 100% → 87% → 81% → 70%.
 
 The proxy was at 99-100% of its cores throughout, worker threads within 0.1% of each other, backends at most 59% and generators at most 79% — so this measures proxy capacity, and the reuseport hash was not distributing unevenly. Repeating with offered load held constant instead (8 generators in every case) gives 5.77x and 72%: the shape does not depend on that choice.
 
 **So it keeps scaling, but the loss grows: 8% at four workers becomes 30% at eight.** The 92% recorded above for four workers was on the 16-vCPU host; the same four-worker case on this 32-vCPU host is 81%, at identical offered load. Part of what the original entry attributed to worker count is a property of the host.
 
-**The shared state is not zl4's.** `bench/shared.sh` runs one offered load four ways at one worker count, moving only what the proxy threads share; `bench/rounds.sh` repeats that across fresh invocations in rotating order. Six invocations at four workers:
+**The shared state is not zl4's.** `bench/shared.sh` runs one offered load four ways at one worker count, moving only what the proxy threads share; `bench/rounds.sh` repeats that across fresh invocations in rotating order. Six invocations at four workers, four generators of 50 connections each (`ROUNDS=6 bench/rounds.sh 4`, before `scatter` existed, so three cases and three rotations — two complete cycles):
 
 | | median | min | max | spread |
 |---|---|---|---|---|
@@ -71,7 +64,9 @@ The proxy was at 99-100% of its cores throughout, worker threads within 0.1% of 
 | reuseport — 4 processes, one port | 186,564 | 184,113 | 196,531 | 6.3% |
 | ports — 4 processes, 4 ports | 207,701 | 205,486 | 212,160 | 3.1% |
 
-Splitting one process into four changes nothing: −2.3% here, +3.5% in the same experiment at eight workers, sign inconsistent and inside the spread either way. **The shared `upstream.ServerState` atomics are refuted as the cause** — as the arithmetic above always suggested they should be. Splitting the *port* is what pays: +11.3% at four workers, +6.4% at eight, and `ports` does not overlap `reuseport` at all at four. So the unattributed loss is in the kernel's shared listener path and in how flows map onto workers, not in anything zl4 shares between its workers.
+Splitting one process into four moves the median −2.3% here and +3.5% in the same experiment at eight workers: sign inconsistent, and both smaller than the run-to-run spread of either case. **The shared `upstream.ServerState` atomics did not show up.** Splitting the *port* did: +11.3% at four workers, +6.4% at eight, and at four the `ports` runs do not overlap the `reuseport` runs at all.
+
+Be precise about what that licenses. This experiment resolves differences comfortably larger than its own spread — 6% to 11% depending on the case — and nothing smaller. The port effect clears that bar; the process effect does not come close to it. So the atomics are **not supported as the cause, rather than excluded as a contributor**: an effect of a few percent would hide here. What can be said is that the loss tracks the listening port and not anything zl4 shares between workers, and that the ADR's original arithmetic — two atomic operations per connection, ~200 of them in 15 seconds, against an 8% shortfall — remains unchallenged by measurement rather than merely unexamined.
 
 A fourth case (`scatter` — separate ports, but every generator spread across all of them) was meant to separate "the reuseport group costs something" from "a fixed generator-to-worker pairing was what `ports` really measured". It does not cleanly do so, because it also changes the generator's process structure; its deficit is real and not generator CPU (identical at 80% against 79-82%), but what it should be attributed to is undecided. That distinction is the open question now, and it matters to ADR-0016: CBPF steering acts *within* a reuseport group, so it can recover a locality cost and cannot recover the group itself.
 

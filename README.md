@@ -351,10 +351,11 @@ is a number you choose rather than one the traffic chooses for you. The
 crossover against HAProxy's linear growth has since been measured directly, on
 a 32-vCPU host with both proxies sized for 60000 connections: HAProxy is
 smaller up to 18,000 connections and larger from 20,000 up, while zl4's RSS
-does not move by a single kilobyte anywhere between 2,000 and 28,000. Where the
-crossover falls depends on how both are provisioned — sizing the configs for
-60000 rather than 9000 raised zl4's floor to 98.0 MB and HAProxy's to 36.5 MB,
-and the crossing follows from those two numbers.
+stays within an 8 kB band — 97,996 to 98,004 kB, i.e. noise — across the whole
+range from 2,000 to 28,000. Where the crossover falls depends on how both are
+provisioned: sizing the configs for 60000 rather than 9000 raised zl4's floor
+to 98.0 MB and HAProxy's to 36.5 MB, and the crossing follows from those two
+numbers. ADR-0004 has the per-point tables.
 
 UDP: nginx and zl4 both relay correctly; HAProxy 2.8 has no generic UDP
 proxying.
