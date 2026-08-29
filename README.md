@@ -444,14 +444,13 @@ is still unimplemented:
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering.** Attaching a classic BPF
   program that returns `raw_smp_processor_id()` makes the kernel hand each
   connection to the worker already running on the CPU that took the interrupt,
-  removing a cross-CPU wakeup per connection. It is deliberately *not*
-  implemented, because it only works if socket *i* in the reuseport group
-  belongs to the worker pinned to CPU *i* — and workers currently create their
-  listeners in parallel, so join order is nondeterministic. Doing it properly
-  means creating listener descriptors on the main thread in worker order and
-  handing them down. Now that a multi-core measurement exists, the benefit is
-  measurable — but it needs a real NIC to show up at all, since loopback has no
-  interrupt to be affine to.
+  removing a cross-CPU wakeup per connection. It only works if socket *i* in
+  the reuseport group belongs to the worker pinned to CPU *i*, and that now
+  holds: listeners are bound by `Worker.prepare` on the main thread, in the
+  loop that spawns the workers, so each group receives worker 0's socket
+  first, then worker 1's. Attaching the program itself is still not done, and
+  deliberately so — it needs a real NIC to show up at all, since loopback has
+  no interrupt to be affine to.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
 * **Cross-worker contention — tested, and the loss tracks the port instead.**
