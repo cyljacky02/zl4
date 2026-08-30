@@ -1,0 +1,3 @@
+# Raw measurement logs are evidence: keep them byte-for-byte as the machine
+# that produced them wrote them, with no line-ending translation on checkout.
+docs/research/data/** -text

@@ -696,7 +696,8 @@ throughput, not on the flatness of `/proc/interrupts`.
 ## What the 2026-08-30 run logs already settle
 
 *Added after the research above, by re-reading the raw logs of the NIC run
-(`nic-rounds-full.log`, 32 `rx_cpu` samples across four rounds and four cases).
+(`docs/research/data/2026-08-30-nic/nic-rounds-full.log`, 32 `rx_cpu` samples
+across four rounds and four cases).
 This section is **measured on our own instance**, not sourced from upstream, and
 it changes two of the questions below.*
 
