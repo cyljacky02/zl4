@@ -120,4 +120,51 @@ tx-0 xps_cpus=0001  tx-1 xps_cpus=0002  ...  tx-15 xps_cpus=8000
 So `baseline` is a state no operator's machine is in, and `baseline ->
 affinity` — the +32.6% that ADR-0016 and the README quoted as the value of NIC
 tuning — measures tuning partly against damage the harness did to itself.
-`stock -> affinity` is the gap an operator would actually see.
+`stock -> affinity` is the gap an operator would actually see, and it has the
+opposite sign.
+
+Five fresh invocations, order rotated so each case leads once, two repeats each,
+requests per core-second of proxy CPU:
+
+| case | median | min | max | spread |
+|---|---|---|---|---|
+| `stock` | **47,084** | 45,462 | 48,278 | 5.8% |
+| `ports` | 33,785 | 32,546 | 34,719 | 6.3% |
+| `affinity` | 33,476 | 32,498 | 34,194 | 5.0% |
+| `steer` | 32,877 | 32,201 | 34,353 | 6.3% |
+| `baseline` | 27,851 | 26,052 | 29,348 | 11.2% |
+
+- `stock -> affinity` **−28.9%** — tuning costs nearly a third of per-core
+  efficiency against the state the box boots in
+- `baseline -> affinity` **+20.2%** — the old headline, reproduced in kind, and
+  measured against a state nobody is in
+- `affinity -> steer` **−1.8%** — the CBPF gap, previously +5.5%, now slightly
+  negative and still inside the spread. ADR-0016's "unresolved" verdict holds.
+
+**The `stock` win is not the CPU-budget confound.** That confound is real and it
+is what `baseline` suffers from: `baseline` puts only 48.2% of its receive
+softirq on the worker cores and burns a median 522 jiffies on cores the proxy
+cannot use. `stock` puts **100.0%** on the worker cores and burns a median of
+**10** other-core jiffies — the same as `affinity`, `steer` and `ports`. The two
+cases being compared are on equal footing.
+
+Recomputing against **whole worker-core jiffies**, which counts every cycle spent
+on cores 0-7 including softirq and is therefore immune to how softirq time is
+attributed:
+
+| case | req / worker-core-second | range over 10 samples |
+|---|---|---|
+| `stock` | **41,949** | 39,200 – 43,684 |
+| `affinity` | 31,269 | 30,647 – 32,566 |
+
+`stock -> affinity` is **−25.5%** on that metric, and the two ranges do not
+overlap at any of the ten samples each.
+
+**Why.** `net_rx` softirq invocations, median per repeat: `stock` 837,423 against
+`affinity` 2,528,450 — three times fewer, for comparable throughput. `tune` maps
+all sixteen transmit queues onto the eight worker cores, two per core, so every
+queue carries half the traffic it otherwise would and NAPI batches half as much
+per poll. At `stock`, the proxy's own core mask already restricts transmit to
+eight queues, receive mirrors onto those same eight, and the driver's 1:1 IRQ
+hints land them on the worker cores. The locality `tune` exists to create is
+already there, and `tune` pays for it by halving the batching.

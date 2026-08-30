@@ -237,15 +237,52 @@ fallback; the proxy will fail to start and say so.
 
 ## Tuning
 
-**Put the NIC's interrupts on the worker cores. This is the largest single
-factor measured, and it is not a zl4 setting at all** — it was worth **+32.6%
-requests per core** on a 16-vCPU host at eight workers, against no change to the
-proxy whatsoever (ADR-0016). With `affinity on`, worker *i* runs on CPU *i*; if
-the NIC delivers its packets to some other core, every connection pays a
-cross-core hop that no amount of proxy tuning recovers.
+**On a virtio-net guest, do nothing. Check, then leave the NIC alone.**
 
-Pin both halves of each queue pair — receive *and* transmit completion — to the
-cores your workers use, and stop `irqbalance` first or it will drift them back:
+An earlier version of this section recommended pinning the NIC's queue
+interrupts to the worker cores and called it the largest single factor measured,
+worth +32.6% requests per core. **That was measured against the wrong baseline
+and the advice was backwards.** Re-measured on 2026-08-30 against a stock NIC —
+the box exactly as it boots, no commands run — the same pinning is **-28.9%
+requests per core**, over five fresh invocations with non-overlapping ranges
+(ADR-0016, and `docs/research/data/2026-08-30-steering/`).
+
+The reason is that the locality is already there. Without `VIRTIO_NET_F_RSS`
+this device does not hash: it steers each flow's packets back to the queue the
+guest transmitted that flow on. `virtio_net` installs a 1:1 CPU-to-queue XPS map
+and matching IRQ hints at boot, so a proxy whose workers sit on cores `0..W-1`
+already transmits on exactly *W* queues and already receives their interrupts on
+exactly those cores. Pinning all sixteen queues onto eight cores does not add
+locality — it halves the traffic per queue and so halves the NAPI batching, and
+costs three times as many receive softirqs for the same work.
+
+**What to actually do.** Confirm your workers are on cores `0..W-1` (`affinity
+on`, which is the default) and that the NIC has at least as many queues as you
+have workers (`ethtool -l`). Then stop. If you want to verify rather than trust
+it, check that receive interrupts are landing on the worker cores:
+
+```sh
+IF=eth0
+DEV=$(basename "$(readlink -f /sys/class/net/$IF/device)")
+grep -E "$DEV-input\." /proc/interrupts    # queues 0..W-1 busy, the rest near-idle
+for tx in /sys/class/net/$IF/queues/tx-*; do
+    echo "$tx $(cat "$tx/xps_cpus")"       # expect a 1:1 map, not all zeros
+done
+```
+
+All-zero `xps_cpus` is the one state worth fixing, and it is what a previous
+"tuning" script may have left behind. Note that `ethtool -L combined N` will
+**not** restore the map if the interface is already at *N* queues — an unchanged
+channel count does not re-run the driver's affinity setup. Bounce it:
+`ethtool -L $IF combined $((N-1)) && ethtool -L $IF combined N`.
+
+<details>
+<summary>The pinning recipe this section used to recommend, kept for the record</summary>
+
+Measured at -28.9% requests per core against leaving the NIC alone. It is here
+because it is still the right thing on a NIC whose XPS map has been cleared, and
+because ADR-0016's `baseline -> affinity` figure of +20.2% is real against that
+state. Stop `irqbalance` first or it will drift the affinities back:
 
 ```sh
 systemctl stop irqbalance
@@ -265,8 +302,11 @@ done
 for rx in /sys/class/net/$IF/queues/rx-*; do echo 0 > "$rx/rps_cpus"; done
 ```
 
+</details>
+
 zl4 warns at startup when this host has been doing its receive processing
 somewhere other than the worker cores, so you do not have to remember to check.
+That warning is still the right one: it fires on the state that actually hurts.
 
 **Do not cut the RSS queue count to match the worker count**, which is the
 advice usually given alongside the above. Measured here it was actively harmful:
@@ -508,10 +548,14 @@ The design is built for shared-nothing scaling and demonstrably scales to eight
 workers, on loopback and over a real NIC. Two things below are now measured, one
 remains unverified, and one is still unimplemented:
 
-* **NIC interrupt locality — measured, and the largest win here by a distance**,
-  at +32.6% requests per core for no zl4 change at all. It is deployment
-  guidance rather than unfinished work, so it lives in **Tuning** above with the
-  commands; ADR-0016 has the measurement.
+* **NIC interrupt locality — measured twice, and the second measurement
+  reversed it.** Reported here as +32.6% requests per core for no zl4 change at
+  all; re-measured 2026-08-30 against a stock NIC rather than against one whose
+  XPS map the benchmark had itself cleared, the same tuning is **-28.9%**. On
+  virtio-net the driver's own defaults already put each worker's receive
+  interrupts on that worker's core, because the device mirrors the transmit
+  queue rather than hashing. **Tuning** above now says to check and leave it
+  alone; ADR-0016 has both measurements and why they differ.
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering — built, measured, off by
   default.** A classic BPF program returning `raw_smp_processor_id()` makes the
   kernel hand each connection to the worker already running on the CPU that took
@@ -521,9 +565,10 @@ remains unverified, and one is still unimplemented:
   the 4-tuple hash pinning a flow for its lifetime, which steering would break.
   Verified to steer: with the NIC cut to one receive queue on CPU 0, one worker
   took all the load and the other seven took none. It stays **off** because the
-  gain it measured, +5.5% requests per core on top of the IRQ pinning above,
-  does not clear that configuration's own 12.6% run-to-run spread — unresolved
-  rather than disproved, and not enough to make it a default. See ADR-0016.
+  gain it measured does not clear that configuration's own run-to-run spread:
+  +5.5% against 12.6% on the first rental, and -1.8% against 5-6% on the second
+  with five fresh invocations. Unresolved rather than disproved, and not enough
+  to make it a default either way. See ADR-0016.
 * **`IORING_REGISTER_NAPI` busy-poll.** Still unimplemented and untested.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.

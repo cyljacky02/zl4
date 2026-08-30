@@ -12,6 +12,13 @@ from what the sources establish. We cannot inspect the host.
 
 ---
 
+> **Measured 2026-08-30, second rental. Every prediction below was tested and
+> the mechanism is confirmed; point 4 is the exception and is refuted.** The
+> results, the numbers and the raw logs are in
+> [What the second rental measured](#what-the-second-rental-measured-2026-08-30)
+> at the end, and in `docs/research/data/2026-08-30-steering/`. Read that section
+> before acting on anything above it.
+
 ## Bottom line
 
 **Partially fixable from the guest — but the part that is fixable is the part
@@ -50,9 +57,22 @@ the guest already controls, and it is not an indirection table.**
    imbalance that already exists in the guest. **Inference for this instance, not
    established** — see the discriminating measurements at the end.
 
+   **REFUTED, 2026-08-30 (measured).** The mirror is real, but there was no
+   imbalance for it to reproduce. With the driver's own XPS map the spread
+   across the queues the guest transmits on is **1.04x** (12.2%–12.7% of receive
+   interrupts each, over eight queues). The 1.78x–3.97x recorded on the previous
+   rental was produced by the harness's own glob-order XPS defect, which pointed
+   eight of sixteen transmit queues at the wrong CPU — and under a mirror, a
+   mismapped transmit queue delivers its receive traffic to the wrong core by
+   construction. The mechanism in points 1-3 is confirmed; this inference about
+   what it was doing to us is not.
+
 The single decisive check is one file:
 `/sys/bus/virtio/devices/virtio0/features`, character 61 (bit 60). See
-[What to measure next time](#what-to-measure-on-the-next-rental).
+[What to measure next time](#what-to-measure-on-the-next-rental) for the plan
+that was run, and
+[What the second rental measured](#what-the-second-rental-measured-2026-08-30)
+for what it returned.
 
 ---
 
@@ -914,6 +934,130 @@ only tell us whether the *observable behaviour* matches what the Linux `tun`
 implementation would produce — "not refuted", never "confirmed".
 
 ---
+
+## What the second rental measured (2026-08-30)
+
+Two Linode instances, 41 minutes, ~$0.90. Raw logs and the full result tables in
+`docs/research/data/2026-08-30-steering/`. Everything in this section is measured
+on our own instance; nothing here is sourced from upstream.
+
+### A — RSS is not negotiated, and is not offered
+
+Both virtio network devices, from `/sys/bus/virtio/devices/virtio*/features`:
+
+```
+MQ(22)=1 NOTF_COAL(53)=0 HASH_REPORT(57)=0 RSS(60)=0
+```
+
+alongside `ethtool -x` printing its header line and then `Operation not
+supported` — the `indir_size == 0` rendering §3 predicted, not an ioctl failure —
+and `ethtool -n rx-flow-hash tcp4` reporting `None`. §1, §3 and §4 are settled
+for this host: nothing hashes the 4-tuple to pick a receive queue.
+
+The bitmap reports *negotiated* bits, so on its own it cannot separate "the host
+never offered RSS" from "the driver declined it". The v6.12 driver accepts RSS
+when offered, so the host is not offering it.
+
+### D1 — receive mirrors the transmit queue. Confirmed.
+
+With a 1:1 XPS map, holding the NIC state and the offered load fixed and moving
+only the cores the workers sit on:
+
+| senders on | queues 0-7 | queues 8-15 |
+|---|---|---|
+| cpus 0-7 | 12.2%-12.7% each | **0.0%** each (77-124 interrupts against ~55,000) |
+| cpu0 only | queue 0 alone takes **82.8%** | ~1.2% each |
+
+and in the collapsed run transmit concentrated on queue 0 at 86.5% — receive
+followed it there. This is §2.5's mechanism, end to end, on this instance.
+
+It also answers **B** by this note's own decision rule: with the driver's 1:1 map
+and workers on eight cores, the eight queues the guest never transmits on take
+essentially nothing. A host hashing over `curr_queue_pairs` would have used all
+sixteen.
+
+### The first pass measured nothing, and that is the finding worth keeping
+
+The same experiment, run before the XPS map was actually installed, produced a
+clean, even, confident table across all sixteen queues in *both* placements —
+which reads as "receive does not follow transmit", the exact opposite of the
+truth.
+
+The cause: with XPS off, `netdev_pick_tx` falls through to `skb_tx_hash`, which
+hashes the socket's random `sk_txhash`. The transmit queue never followed the
+sending CPU, so moving the senders moved nothing, so there was nothing for
+receive to mirror. D1's premise had failed silently.
+
+The check that catches it is one line: **read the TX distribution before the RX
+distribution.** If transmit did not concentrate when the senders were collapsed,
+the run cannot answer the question. `docs/research/data/2026-08-30-steering/`
+keeps that log for this reason.
+
+This also corrects §D1's own instruction that the experiment "needs no sysfs
+writes". It needs one, or it needs XPS verified first — because the state it
+silently depends on is not the state a harness run leaves behind.
+
+### The XPS default, and what `ethtool -L` does not do
+
+§5.3 says `virtio_net` installs the XPS map. It does, at boot — read out of
+sysfs on a fresh reboot before anything touched the NIC:
+
+```
+tx-0 xps_cpus=0001  tx-1 xps_cpus=0002  ...  tx-15 xps_cpus=8000
+```
+
+What is new is how easily that is lost and how hard it is to get back.
+`virtnet_set_affinity` runs when the channel count **changes**. Setting the count
+to the value it already holds is a no-op, so `ethtool -L eth1 combined 16` on an
+interface already at 16 reinstalls nothing (`xps-bounce.log`):
+
+| | tx-0 | tx-15 |
+|---|---|---|
+| driver default | `0001` | `8000` |
+| after clearing by hand | `0000` | `0000` |
+| after `ethtool -L combined 16` (unchanged) | `0000` | `0000` |
+| after `ethtool -L combined 8` (changed) | `0003` | — |
+| after `ethtool -L combined 16` (changed back) | `0001` | `8000` |
+
+`bench/nic-proxy.sh untune` clears XPS by hand and then relies on exactly that
+no-op call to restore it, so `bench/nic.sh`'s `baseline` case runs with XPS off
+for the rest of the boot. That is a state no operator's machine is in.
+
+### The consequence for tuning, which is not a question this note set out to ask
+
+Adding a `stock` case — the NIC exactly as the driver leaves it at boot — put a
+number on it. Five fresh invocations, order rotated, requests per core-second of
+proxy CPU:
+
+| case | median | spread |
+|---|---|---|
+| `stock` | **47,084** | 5.8% |
+| `affinity` (the harness's tuning) | 33,476 | 5.0% |
+| `baseline` (XPS off) | 27,851 | 11.2% |
+
+`stock -> affinity` is **-28.9%**, and **-25.5%** recomputed against whole
+worker-core jiffies so that softirq sits inside the denominator; the ranges do
+not overlap across ten samples each. Both cases keep 100% of receive softirq on
+the worker cores and spend a median 10 jiffies on cores the proxy cannot use, so
+this is not the CPU-budget confound — that one belongs to `baseline`, which puts
+only 48.2% on the worker cores.
+
+The mechanism follows directly from the mirror above. `net_rx` invocations per
+repeat: `stock` 837,423 against `affinity` 2,528,450, three times fewer for
+comparable throughput. Pinning sixteen queues onto eight cores gives every queue
+half the traffic and half the NAPI batching, while at `stock` the proxy's own
+core mask already confines transmit to eight queues, receive mirrors onto those
+eight, and the driver's 1:1 IRQ hints put them on the worker cores. **The
+locality the tuning exists to create is already there by default, and the tuning
+pays for it by halving the batching.**
+
+### What is still not established
+
+Everything in §E. Nothing here identifies the backend as `tun`/`tap` +
+`vhost-net` rather than vhost-user, vDPA or hardware; the observed behaviour
+matches what the Linux `tun` implementation would produce, which is "not
+refuted", never "confirmed". The flow table's TTL and capacity remain unmeasured,
+and one instance type in one region is one data point.
 
 ## Sources
 
