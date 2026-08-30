@@ -35,7 +35,16 @@
 #
 # Usage: bench/nic-scale.sh [workers ...]     (default: powers of two to WMAX)
 #   PROXY=<vpc-ip>   required, as for nic.sh
-#   CASE=affinity    which nic.sh case to sweep (affinity | baseline | steer)
+#   CASE=baseline    which nic.sh case to sweep (baseline | affinity | steer)
+#
+# CASE defaults to `baseline`, and that is the point rather than laziness. The
+# tuned cases pin queue k's interrupt to cpu k%W, so the NIC's configuration
+# CHANGES WITH W: at one worker all sixteen queues collapse onto the single
+# core the worker is on, and that case is measuring a core doing the proxy's
+# work and the whole NIC's at once. Measured, it made the curve superlinear --
+# 11.4x at eight workers -- which is not zl4 scaling, it is the one-worker case
+# being crippled. `baseline` leaves the interrupts spread across every CPU
+# whatever W is, so the only thing moving across the sweep is the worker count.
 #   WMAX=n           largest worker count; also fixes BACKENDS
 #   GPW=n            generators per worker, constant across the sweep (default 2)
 #   REPEATS=n SECS=n CONNS=n SIZE=n
@@ -45,7 +54,7 @@ B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$B/lib.sh"
 : "${PROXY:?set PROXY to the VPC address of the proxy host}"
 
-CASE=${CASE:-affinity}
+CASE=${CASE:-baseline}
 REPEATS=${REPEATS:-3}
 NPROC=$(nproc)
 
@@ -96,7 +105,7 @@ OUT=$(mktemp)
 for W in $CASES; do
   echo "--- workers=$W ---"
   PROXY="$PROXY" ORDER="$CASE" BACKENDS="$BACKENDS" LOADGENS="$(( W * GPW ))" REPEATS="$REPEATS" \
-    bash "$B/nic.sh" "$W" 2>&1 | tee /dev/stderr | grep '^RESULT' | awk -v w="$W" '{print w, $3}' >> "$OUT"
+    bash "$B/nic.sh" "$W" 2>&1 | tee /dev/stderr | grep '^RESULT ' | awk -v w="$W" '{print w, $3}' >> "$OUT"
 done
 
 echo
