@@ -197,15 +197,15 @@ pub const Worker = struct {
     /// an arbitrary worker. Bound from the loop that spawns them, group slot
     /// *i* belongs to worker *i*.
     ///
-    /// That is the precondition ADR-0016 is waiting on: its BPF program
+    /// That is the precondition ADR-0016 needed: its BPF program
     /// returns `raw_smp_processor_id()` and the kernel indexes the group with
     /// it. Note what this does NOT establish. Steering reaches the worker
     /// already running on that CPU only if worker *i* is in fact on CPU *i*,
     /// which needs `affinity on` and no more workers than CPUs — `main`
     /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
     /// correspondence breaks. Ordering the group is necessary for steering to
-    /// be correct, not sufficient. Nothing attaches such a program yet, and
-    /// connection distribution is unchanged today.
+    /// be correct, not sufficient. `main` attaches the program only behind
+    /// `reuseport_steer cpu`, after checking both; the default keeps the hash.
     ///
     /// Only descriptors move. Every allocation the worker will touch stays in
     /// `init`, on the worker's own thread, for NUMA first-touch (ADR-0003);
