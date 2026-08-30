@@ -109,7 +109,10 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CASES" '
           if (v[m SUBSEP j] < v[m SUBSEP i]) {
             t = v[m SUBSEP i]; v[m SUBSEP i] = v[m SUBSEP j]; v[m SUBSEP j] = t
           }
-      med = v[m SUBSEP int((c + 1) / 2)]
+      # The median proper: mean of the two middle values for an even count.
+      # Before 2026-08-30 this took the lower middle, so a six-invocation
+      # "median" in an older log is its third-lowest value.
+      med = (c % 2) ? v[m SUBSEP (c + 1) / 2] : int((v[m SUBSEP c / 2] + v[m SUBSEP c / 2 + 1]) / 2 + 0.5)
       M[m] = med
       printf "%-10s n=%d  median %8d  min %8d  max %8d  spread %.1f%%\n", \
         m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \

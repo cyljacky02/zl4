@@ -165,11 +165,15 @@ costs a third of the per-core efficiency, because each queue then batches
 1.97 in every case, so nothing but the poll count moved.
 
 **RPS, RFS and software interrupt coalescing, measured for the first time,
-each on top of `stock`.** RPS over the worker cores: −12.5%, the device's
+each on top of `stock`.** RPS over the worker cores: −12.5% (36–42k against
+`stock`'s 43–47k over six invocations, ranges not overlapping), the device's
 interrupt rate unchanged and 2.4x the softirq entries, one per IPI'd backlog
 run. RFS (32768 / 2048 per queue): indistinguishable from `stock` on every
-column — it records the core that is already interrupting. Deferred IRQs
-(`napi_defer_hard_irqs=2`, `gro_flush_timeout=50µs`): −12.1%; hardware
+column, which is what recording the core that is already interrupting
+predicts — a sourced prediction, not a measured mechanism, since whether RFS
+engaged at all was not checked (`/proc/net/softnet_stat` not read). Deferred IRQs
+(`napi_defer_hard_irqs=2`, `gro_flush_timeout=50µs`): −12.1% (37.6–38.7k,
+the tightest range of the run, not overlapping `stock`'s); hardware
 interrupts fell 2.6x but the 50 µs timer re-polled sooner than the ~140 µs
 interrupt turnaround, so it polled more often, not less. Accelerated RFS
 cannot be configured on this driver at all (no `ndo_rx_flow_steer`), so it was

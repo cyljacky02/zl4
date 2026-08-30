@@ -84,6 +84,19 @@ medians 182–190k req/s, worst-p99 medians 9.8–10.3 ms (`main-rounds.log`) �
 so every difference above is CPU per request, not requests. The proxy sat at
 51–61% of its cores in every case except `affinity` (76%).
 
+**On "median".** When these logs were produced, `nic.sh`'s `median_of` and
+`nic-rounds.sh`'s aggregation took the *lower* middle value for an even
+count (fixed in the harness after this run). So each `RESULT` line above is
+the lower of its two repeats, and each six-sample "median" is the third-lowest
+of six. Recomputed as medians proper — the mean of the two middle values —
+the per-core table reads `stock` 44,049, `q8` 44,874 (+1.9%), `rfs` 45,635
+(+3.6%), `rps` 38,054 (−13.6%), `defer` 38,058 (−13.6%), `affinity` 30,936
+(−29.8%), and `q8 → affinity` −31.1%: nothing moves by more than 1.8 points
+and nothing changes sign. The tables in this file are what the logs say; the
+per-repeat values are in `main-full.log`. The second rental's logs
+(`../2026-08-30-steering/`) carry the same lower-middle "median"; its gaps
+are affected the same way.
+
 ## The mechanism, in packets per interrupt
 
 New in this run: `nic-proxy.sh snap` reads the interface's packet counters
@@ -115,11 +128,14 @@ it took.
 - `rps` leaves the device's interrupt count where `stock` has it — RPS "does
   not increase the hardware device interrupt rate" — and adds 1.4M NET_RX
   entries: one per remote backlog run, IPI'd from the interrupting core.
-- `rfs` is `stock` on every column. It recorded the core that was already
-  interrupting, and the local backlog detour is below what this harness can
-  see.
+- `rfs` is `stock` on every column — consistent with recording the core that
+  was already interrupting and taking a detour too cheap to see, and equally
+  with never engaging: `/proc/net/softnet_stat`, which would tell the two
+  apart, was not read.
 - `defer` cut hardware interrupts by 2.6x and *raised* NET_RX entries by 1.4x:
-  1.12M of its 1.47M polls were timer-driven, each finding ~4 packets, because
+  entries exceeded interrupts by 1.12M, against ~140k at `stock`, and that
+  excess is timer-driven polls in the main (entries are not polls — note §4.8
+  — but nothing else adds a million of them). Each found ~4 packets, because
   a 50 µs timer re-polls sooner than the ~140 µs the interrupt path was
   already taking. The "17 packets per interrupt" is not batching — most polls
   had no interrupt at all — and the per-core cost is the timer.
@@ -147,9 +163,13 @@ packets per receive interrupt from the per-repeat `packets` lines:
 | 3,072 | `rps` | 238,528 | 37,988 | 29.3 ms | 78% | 6.9 |
 
 The 384 row is the main run's load point with a different generator layout
-(16 x 24 instead of 8 x 48) and reproduces it. Generators sat at 36–61% and
-backends at 47–69% of their cores throughout; no guard fired except one
-uneven-worker warning at 3,072.
+(16 x 24 instead of 8 x 48) and reproduces it. Every point has four samples;
+min–max per point is in the `sweep-conns-N-rounds.log` tables. Generators sat
+at 36–61% and backends at 47–69% of their cores throughout. The under-85%
+guard — `proxy at NN% of its cores: compare per_core, not throughput` — fired
+on every repeat of every case at every load, as it should at these points;
+it is the line that says the req/s column is a latency measurement. No repeat
+was dropped; one uneven-worker warning fired, at 3,072.
 
 **Two limits appear, both per queue, neither in the guest's CPU.**
 

@@ -67,17 +67,28 @@ for c in $LOADS; do
 done
 
 echo "=== summary: medians over $ROUNDS fresh invocations per point (per-load detail in $FULLDIR) ==="
-printf '%-6s %-10s %10s %10s %9s %5s\n' conns case req/s per_core p99_us cpu%
-awk -v loads="$LOADS" -v cases="$CASES" '
-  { v[$2, $4, $3] = $6 }
+# `n` travels with every row. A point where three of four invocations were
+# dropped is a one-sample "median", and without the count beside it that row
+# would read exactly like a full one — the single untrustworthy number ADR-0010
+# was written against, printed under a label that says otherwise. Min-max per
+# point is in the per-load rounds logs.
+printf '%-6s %-10s %2s %10s %10s %9s %5s\n' conns case n req/s per_core p99_us cpu%
+awk -v loads="$LOADS" -v cases="$CASES" -v rounds="$ROUNDS" '
+  { v[$2, $4, $3] = $6; n[$2, $4] = $5 }
   function cell(l, c, m) { return ((l, c, m) in v) ? v[l, c, m] : "n/a" }
   END {
     nl = split(loads, L, " "); nc = split(cases, C, " ")
     for (i = 1; i <= nl; i++)
-      for (j = 1; j <= nc; j++)
-        printf "%-6s %-10s %10s %10s %9s %5s\n", L[i], C[j], \
+      for (j = 1; j <= nc; j++) {
+        k = L[i] SUBSEP C[j]
+        printf "%-6s %-10s %2s %10s %10s %9s %5s\n", L[i], C[j], ((k in n) ? n[k] : 0), \
           cell(L[i], C[j], "RESULT"), cell(L[i], C[j], "RESULTEFF"), \
           cell(L[i], C[j], "RESULTP99"), cell(L[i], C[j], "RESULTCPU")
+        if (!(k in n) || n[k] < rounds)
+          short = short sprintf("!! %s conns, %s: %d of %d invocations produced a result; that row is not a median of %d\n", \
+            L[i], C[j], ((k in n) ? n[k] : 0), rounds, rounds)
+      }
+    if (short != "") printf "\n%s", short
   }
 ' "$AGG"
 

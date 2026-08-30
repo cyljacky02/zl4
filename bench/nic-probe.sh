@@ -60,9 +60,14 @@ maxq() { ethtool -l "$1" 2>/dev/null | awk '/^Pre-set maximums:/ { pre = 1 } pre
 # it: with a case that cuts the count to the worker count (`q8`), restoring
 # "current" would leave `stock` at eight queues under the driver's
 # two-CPUs-per-queue map and report that as the untouched box.
+#
+# The CPU count is the ONLINE set, as the driver's num_online_cpus() sees it,
+# not `nproc`, which reports the calling shell's affinity mask and is narrower
+# on any host that pins its sessions.
+ncpu_online() { getconf _NPROCESSORS_ONLN 2>/dev/null || nproc; }
 bootq() {
   local m n
-  m=$(maxq "$1"); n=$(nproc)
+  m=$(maxq "$1"); n=$(ncpu_online)
   [ -n "${m:-}" ] || return 1
   if [ "$m" -le "$n" ]; then echo "$m"; else echo "$n"; fi
 }
@@ -163,25 +168,56 @@ driverdefault)
   # Whatever the current count, the second call is a change: from BOOTQ the
   # pair is BOOTQ-1 then BOOTQ; from a cut count it is a step up to BOOTQ-1
   # (a no-op only if already there) and then the step to BOOTQ.
-  ethtool -L "$IF" combined $(( BOOTQ - 1 )) 2>&1 | sed 's/^/  /'
-  ethtool -L "$IF" combined "$BOOTQ" 2>&1 | sed 's/^/  /'
-  # Assert rather than announce. "driver default restored" printed over a NIC
-  # that was still XPS-off is precisely how four runs of this experiment came to
-  # be labelled as something they were not. Every queue up to BOOTQ must carry
-  # a map: after a case that cut the count, the queues above it were removed
-  # from sysfs and come back only if the driver really re-ran its setup.
-  MAP=""; EMPTY=0; SEEN=0
-  for q in $(txq "$IF"); do
-    m=$(cat /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null)
-    MAP="$MAP tx-$q=$m"
-    SEEN=$(( SEEN + 1 ))
-    case "$m" in *[1-9a-f]*) ;; *) EMPTY=$(( EMPTY + 1 )) ;; esac
+  #
+  # ethtool's exit status is checked, not piped away. A failed bounce after a
+  # tuned case leaves that case's map in place, and `affinity`'s map has
+  # sixteen non-empty entries too — it would have passed the non-emptiness
+  # check an earlier version of this subcommand used, and `stock` would have
+  # been `affinity`.
+  for q in $(( BOOTQ - 1 )) "$BOOTQ"; do
+    if ! out=$(ethtool -L "$IF" combined "$q" 2>&1); then
+      echo "!! ethtool -L $IF combined $q failed: $out" >&2
+      echo "!! the count is wherever that left it — do not read any run made in this state" >&2
+      exit 1
+    fi
+    [ -n "$out" ] && echo "  $out"
   done
-  if [ "$SEEN" -eq "$BOOTQ" ] && [ "$EMPTY" -eq 0 ]; then
-    echo "driver default restored on $IF (combined=$BOOTQ, was $CURQ); xps:$MAP"
+  # Assert IDENTITY with the driver's map, not merely that a map exists.
+  # virtnet_set_affinity gives queue i the next stride + (i < stragglers)
+  # consecutive online CPUs, stride = ncpu / queues, stragglers = ncpu % queues
+  # (drivers/net/virtio_net.c:3989-4008 at master 08dbfad3) — 1:1 when queues
+  # equal CPUs. "driver default restored" printed over a NIC that was still
+  # XPS-off is how four runs of this experiment came to be labelled as
+  # something they were not; a map that is merely non-empty is the same
+  # mistake one step later. Every queue up to BOOTQ must be present as well:
+  # after a case that cut the count, the queues above it were removed from
+  # sysfs and come back only if the driver really re-ran its setup.
+  NCPU=$(ncpu_online)
+  if [ "$NCPU" -gt 32 ]; then
+    echo "!! $NCPU cpus exceeds the single-word mask this compares; asserting non-empty maps only" >&2
+  fi
+  STRIDE=$(( NCPU / BOOTQ )); [ "$STRIDE" -lt 1 ] && STRIDE=1
+  STRAG=$(( NCPU >= BOOTQ ? NCPU % BOOTQ : 0 ))
+  MAP=""; BAD=0; SEEN=0; start=0
+  for q in $(txq "$IF"); do
+    # sysfs prints the mask zero-padded and comma-grouped; compare canonical hex.
+    have=$(tr -d ',' < /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null | sed 's/^0*//')
+    MAP="$MAP tx-$q=${have:-0}"
+    SEEN=$(( SEEN + 1 ))
+    size=$(( STRIDE + (q < STRAG ? 1 : 0) ))
+    if [ "$NCPU" -le 32 ]; then
+      want=$(printf '%x' $(( ((1 << size) - 1) << start )))
+      [ "${have:-0}" = "$want" ] || BAD=$(( BAD + 1 ))
+    else
+      [ -n "$have" ] || BAD=$(( BAD + 1 ))
+    fi
+    start=$(( start + size ))
+  done
+  if [ "$SEEN" -eq "$BOOTQ" ] && [ "$BAD" -eq 0 ]; then
+    echo "driver default restored on $IF (combined=$BOOTQ, was ${CURQ:-unknown}); xps:$MAP"
   else
-    echo "!! $IF: bounced the channel count to $BOOTQ and the map is not the driver's ($SEEN tx queues, $EMPTY empty):$MAP" >&2
-    echo "!! the driver did not reinstall its map — do not read any run made in this state" >&2
+    echo "!! $IF: bounced the channel count to $BOOTQ and the map is not the driver's ($SEEN tx queues, $BAD not the driver's mask):$MAP" >&2
+    echo "!! do not read any run made in this state" >&2
     exit 1
   fi
   ;;

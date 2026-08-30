@@ -52,3 +52,10 @@ runs**. Found by review after the hardware was released and fixed in the
 harness, so it cannot be re-measured without another rental. It makes
 `baseline -> affinity` (+32.6%) a lower bound; it does not affect
 `affinity -> steer`, where both sides carried the identical mapping.
+
+*(Falsified 2026-08-30, second rental: with the defect fixed the same gap
+measured +20.2%, so +32.6% was an upper bound, and `baseline` itself runs with
+XPS off, a state no machine is in — against `stock` the same pinning is
+−28.9%. Third rental, same day: that pinning is two queues per core, and the
+textbook's one queue per core measures the same as `stock`. See
+`../2026-08-30-steering/` and `../2026-08-30-textbook/`.)*

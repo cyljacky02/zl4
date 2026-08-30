@@ -66,7 +66,9 @@ code-level account of the −28.9%; the exact multiplier (3x softirq entries for
 a 2x queue split) is not fully explained by it, and is left as measured.
 *(Third rental: 2.8x in hardware interrupts — 6.8 packets per interrupt against
 2.4 — and the self-clocked arithmetic of §4.5, with the poll's own duration in
-the turnaround, reproduces it. See the measured section.)*
+the turnaround, is consistent with it: a two-parameter fit to those two points
+that then lands within 10% of a third. Not refuted, not demonstrated. See the
+measured section.)*
 
 **2. What each mechanism is on the current kernel, and which apply here.**
 
@@ -1044,7 +1046,11 @@ The difference for the experiment we ran: on such a NIC each queue's interrupt
 rate is bounded by a timer the operator or DIM sets, so packets per interrupt
 is at least λ_q × T with T in the tens of microseconds, and when λ_q halves DIM
 moves T *up*. On our device T is the poll turnaround, on the order of a few
-microseconds, fixed by software latency, and it cannot adapt. The same 2:1
+microseconds, fixed by software latency, and it cannot adapt. *(Measured on the
+third rental: ~140 µs at 49k packets/s per queue, so "a few microseconds" was
+wrong by an order of magnitude — the interrupt's delivery into the guest
+dominates the turnaround, not the poll. The contrast stands: that latency does
+not adapt to the rate either.)* The same 2:1
 mapping would therefore cost far less on a moderated NIC — the interrupt count
 is bounded by queues × (1/T), not by packets — and its locality benefit, which
 on an RSS device is real (§6), would have had a chance to show. **Inference,
@@ -1523,6 +1529,11 @@ says so.
 - **Saturation.** As the offered load rises, λ per queue rises and packets per
   poll rise with it at any queue count; the batching penalty of a 2:1 split
   should *shrink* in relative terms toward saturation. Direction only.
+  *(Refuted by the third rental, 2026-08-30: packets per poll did rise at both
+  queue counts, but the penalty grew — 1.5x at 384 connections, 1.9x at 1,536
+  — because the eight-queue configurations rose into the device's own delivery
+  batching (34–38 packets per interrupt) while the sixteen-queue one stayed
+  self-clocked at 4.6. The direction was wrong; see "Under load".)*
 - **`gro_flush_timeout` / `napi_defer_hard_irqs`** (§4.6) are the one untested
   lever that changes `t` rather than `λ`. They were 0 in every case measured so
   far.
@@ -1608,9 +1619,12 @@ per IPI'd backlog run on the hashed core — and it costs an eighth of the
 per-core efficiency, for a spread of softirq work that was already even
 (`rx_cpu` 1.18x max/min against `stock`'s 1.5x, and `stock`'s worker spread
 was 4.9%). RFS as §3.4 predicted, in the "no gain" sense: indistinguishable
-from `stock` on every column, because the core it recorded was the core that
-was already interrupting, and the local backlog detour of §3.3 is below what
-this harness resolves. The mask for `rps` was the eight worker cores, not all
+from `stock` on every column. §3.4's mechanism — it records the core that is
+already interrupting, and the local backlog detour of §3.3 costs less than
+this harness resolves — is consistent with that and not verified by it: a
+same-CPU backlog run inside one `net_rx_action` adds no `NET_RX` entry, so the
+entry counts cannot separate "engaged and cheap" from "never engaged", and the
+`/proc/net/softnet_stat` check §3.4 named was not read. The mask for `rps` was the eight worker cores, not all
 sixteen, so the CPU budget stayed equal to `stock`'s; a mask over every CPU
 would have added the budget confound `baseline` suffers from on top.
 
@@ -1619,8 +1633,10 @@ would have added the budget confound `baseline` suffers from on top.
 `defer` — `napi_defer_hard_irqs=2`, `gro_flush_timeout=50000` — measured
 38,018 req/core-second, −12.1%, with the tightest spread of the run (2.9%).
 Hardware interrupts fell 2.6x, to 58 per 1000 packets; `NET_RX` entries
-*rose* to 248 per 1000, above `stock`'s 172. Of its 1.47M polls, 1.12M were
-timer-driven, finding ~4 packets each against the interrupt path's 6.8. A
+*rose* to 248 per 1000, above `stock`'s 172. Its entries exceeded its
+interrupts by 1.12M against ~140k at `stock` — entries are not polls (§4.8),
+but nothing except the timer adds a million of them — and each of those polls
+found ~4 packets against the interrupt path's 6.8. A
 50 µs timer re-polls sooner than the ~140 µs the interrupt path was already
 taking, so §4.6's knob, at that value, polled *more* often, not less — and
 each timer poll arms an hrtimer, which on a KVM guest is a trap the interrupt
@@ -1648,11 +1664,13 @@ its README). Medians:
 | 3,072 | `q8` | 224,426 | 50,449 | 44.4 ms | 55% | 21.1 |
 | 3,072 | `affinity` | 260,635 | 36,339 | 26.9 ms | 90% | 5.2 |
 
-**The prediction in "What this implies" held, and then ran into something
-it did not foresee.** Packets per poll do rise with load at any queue count
-— `stock` from 6.8 to 34 packets per interrupt between 384 and 1,536
-connections, and its per-core efficiency from 46k to 72k with it; `affinity`
-from 2.4 to 4.6 and 31k to 38k. But at 1,536 connections every eight-queue
+**The prediction in "What this implies" was half right and half refuted.**
+Packets per poll do rise with load at any queue count — `stock` from 6.8 to
+34 packets per interrupt between 384 and 1,536 connections, and its per-core
+efficiency from 46k to 72k with it; `affinity` from 2.4 to 4.6 and 31k to 38k
+— but the penalty of the split did not shrink, it grew, from 1.5x to 1.9x,
+because the two queue counts stopped batching by the same mechanism. And at
+1,536 connections every eight-queue
 configuration stops at 211–216k req/s with the proxy at 35–47% of its cores,
 *less* busy than at 384, while the sixteen-queue `affinity` continues to 261k
 at 83%. The eight-queue guest is idle, receiving each queue's ~53k packets/s
@@ -1723,6 +1741,18 @@ per-queue delivery rate, not anything the guest does.
   buy throughput past the first limit and immunity to the second, at twice the
   guest CPU per request. Both limits are measured; the host mechanisms behind
   them are inference.
+- Of the validation the session was planned around: the textbook configuration
+  was run and its state verified before and during the run. The saturation
+  sweep ran 1x, 4x and 8x of the second rental's connection count, not 2x, so
+  the throughput crossing between `stock` and `affinity` is bracketed between
+  384 and 1,536 connections rather than located; per core they never cross;
+  and "once the cores are full" is unreachable for an eight-queue configuration
+  on this host (64% at most, at 3,072 connections). RPS was run on `stock` and
+  not on the textbook configuration, because the two are the same
+  configuration in every measured column and RPS on one would measure RPS on
+  the other. A physical NIC was not bought: the three device-specific
+  mechanisms in "Bottom line" 3 answer the sign question as inference, and only
+  a physical NIC can turn that into a measurement.
 - Still one virtio-net device on one instance type in one region, with no RSS
   and no moderation. "Bottom line" 3's inference about the sign of the same
   experiment on an RSS NIC with hardware moderation remains inference.
