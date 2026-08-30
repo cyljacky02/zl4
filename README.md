@@ -237,8 +237,9 @@ fallback; the proxy will fail to start and say so.
 
 ## Tuning
 
-**On a virtio-net guest the box boots in the textbook configuration. Check it,
-then leave the NIC alone.**
+**On a virtio-net guest without `VIRTIO_NET_F_RSS` — which is what this one
+is — the box boots in the textbook configuration. Check it, then leave the NIC
+alone.**
 
 An earlier version of this section recommended pinning the NIC's queue
 interrupts to the worker cores and called it the largest single factor measured,
@@ -321,14 +322,18 @@ zl4 warns at startup when this host has been doing its receive processing
 somewhere other than the worker cores, so you do not have to remember to check.
 That warning is still the right one: it fires on the state that actually hurts.
 
-**What not to bother with, measured (2026-08-30, third rental).** RPS
-(`rps_cpus` over the worker cores) costs 12.5% per core: the device's interrupt
-rate is unchanged and every redirected packet pays a backlog queue and an IPI,
-to spread work that was already spread. RFS (`rps_sock_flow_entries` +
-`rps_flow_cnt`) measures the same as stock: it records the core that is already
-taking the interrupt. Software interrupt coalescing (`napi_defer_hard_irqs` +
-`gro_flush_timeout` at 50 µs) costs 12%: the timer re-polls sooner than the
-interrupt path already did. Accelerated RFS cannot be configured on
+**What not to bother with, measured (2026-08-30, third rental, six rotated
+invocations each).** RPS (`rps_cpus` over the worker cores) costs 12.5% per
+core — 36–42k against stock's 43–47k, ranges not overlapping — because the
+device's interrupt rate is unchanged and every redirected packet pays a backlog
+queue and an IPI, to spread work that was already spread. RFS
+(`rps_sock_flow_entries` + `rps_flow_cnt`) measures the same as stock, inside
+its spread — consistent with the sourced prediction that it records the core
+already taking the interrupt, though whether it engaged at all was not checked
+(`/proc/net/softnet_stat` was not read). Software
+interrupt coalescing (`napi_defer_hard_irqs` + `gro_flush_timeout` at 50 µs)
+costs 12% — 37.6–38.7k, the tightest range of the run, not overlapping stock's —
+because the timer re-polls sooner than the interrupt path already did. Accelerated RFS cannot be configured on
 `virtio_net` at all. The kernel's own `Documentation/networking/scaling.rst`
 calls RPS "probably redundant and unnecessary" once each core has its own
 receive queue, and here each core does.
@@ -340,7 +345,7 @@ throughput and doubled p99 at 35% proxy CPU. Spreading one core's flows over
 *more* than one queue is what costs — the -28.8% above is exactly that. It is
 queues *per core* that matters, and one is the number.
 
-**Two limits appear under load, both per queue, neither in the guest.** At
+**Two limits appear under load, both per queue, neither in the guest's CPU.** At
 1,536 connections every eight-queue configuration (`stock`, the textbook,
 RPS) plateaus at 211–216k req/s with the proxy at 35–47% of its cores,
 receiving 34–38 packets per interrupt; the sixteen-queue recipe above reaches

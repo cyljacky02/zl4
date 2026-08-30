@@ -71,10 +71,13 @@ info)
   ;;
 
 # --- NIC locality tuning -----------------------------------------------------
-# ADR-0016 calls this the largest free win on real hardware and lists it as
-# untested. It needs no zl4 change at all, which is exactly why it is the
-# baseline that CBPF steering has to beat: steering is only worth code if it
-# buys something on TOP of putting the interrupts in the right place.
+# ADR-0016 called this the largest free win on real hardware and listed it as
+# untested. Measured since, on three rentals, it is not: a stock virtio-net
+# already has each worker's interrupts on that worker's core, and this
+# recipe's two queues per core costs about 30% per core against that (see the
+# queue-count note below). It needs no zl4 change at all, which is still why it
+# is the baseline that CBPF steering has to beat: steering is only worth code
+# if it buys something on TOP of putting the interrupts in the right place.
 #
 # Three separate things, and they are not interchangeable:
 #   ethtool -L   how many hardware receive queues exist
@@ -118,9 +121,20 @@ tune)
   # cost a whole scaling sweep, which ran on a one-queue NIC, reported 8-45%
   # proxy CPU and no scaling at all, and looked like a result about zl4.
   QWANT=${NIC_QUEUES:-$(ethtool -l "$IF" 2>/dev/null | awk '/^Combined/ { print $2; exit }')}
+  QNOW=""
   if [ -n "${QWANT:-}" ]; then
-    ethtool -L "$IF" combined "$QWANT" 2>&1 | sed 's/^/  ethtool -L: /' || true
+    ethtool -L "$IF" combined "$QWANT" 2>&1 | sed 's/^/  ethtool -L: /'
     ethtool -X "$IF" equal "$QWANT" 2>&1 | sed 's/^/  ethtool -X: /' || true
+    # Assert the count rather than trust the call. `ethtool -L` failing here
+    # leaves the previous case's count in place, and a `q8` run at sixteen
+    # queues is an `affinity` run reported under q8's name — the review of the
+    # third rental found this path unchecked. `-X` is allowed to fail: this
+    # virtio-net has no indirection table to reshape.
+    QNOW=$(ethtool -l "$IF" 2>/dev/null | awk '/^Current hardware settings:/ { cur = 1 } cur && /^Combined:/ { print $2; exit }')
+    if [ "${QNOW:-}" != "$QWANT" ]; then
+      echo "!! $IF: wanted combined=$QWANT, have ${QNOW:-unknown}: not tuned, do not read this run" >&2
+      exit 1
+    fi
   fi
 
   # Queue pairs pinned to CPUs 0..W-1: queue k's interrupt goes to cpu k%W, and
@@ -182,7 +196,10 @@ tune)
   for rq in /sys/class/net/"$IF"/queues/rx-*; do
     [ -w "$rq/rps_cpus" ] && echo 0 > "$rq/rps_cpus" 2>/dev/null
   done
-  echo "tuned $IF: $W queues, $n rx irqs pinned, xps set, rps off"
+  # The count printed is the one the interface HOLDS, not the worker count:
+  # a log line saying "8 queues" over a sixteen-queue NIC was how a wrong
+  # count would have stayed invisible.
+  echo "tuned $IF: combined=${QNOW:-unchanged}, $n rx irqs pinned onto cpus 0..$(( W - 1 )), xps set, rps off"
   ;;
 
 # Undo `tune`. This has to put the IRQ affinities back as well as the queue
@@ -396,7 +413,7 @@ snap)
   # Opening a new window drops the old closing one, so a later `report` cannot
   # pair this run's phase 0 with a stale phase 1 left behind by a dropped ssh.
   # It would not look like a failure: it would look like a CPU figure.
-  [ "$PH" = 0 ] && rm -f "/tmp/nic-$TAG".t1 "/tmp/nic-$TAG".cpu1 "/tmp/nic-$TAG".thr1 "/tmp/nic-$TAG".rx1 "/tmp/nic-$TAG".host1
+  [ "$PH" = 0 ] && rm -f "/tmp/nic-$TAG".t1 "/tmp/nic-$TAG".cpu1 "/tmp/nic-$TAG".thr1 "/tmp/nic-$TAG".rx1 "/tmp/nic-$TAG".host1 "/tmp/nic-$TAG".pkt1 "/tmp/nic-$TAG".irq1
   date +%s.%N > "/tmp/nic-$TAG.t$PH"
   # Whole-process user+system jiffies, summed over every proxy process.
   for P in $PIDS; do

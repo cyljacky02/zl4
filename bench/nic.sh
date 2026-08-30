@@ -57,8 +57,10 @@
 #              number recorded before 2026-08-30 is against it.
 #   affinity   same zl4, same group. Both halves of queue k's interrupt pinned
 #              to cpu k%W, XPS to match, RPS off. The queue COUNT is left
-#              alone — cutting it measured as harmful, see nic-proxy.sh's
-#              `tune`. No zl4 change at all.
+#              alone, so on a sixteen-queue NIC this is two queues per worker
+#              core — which is what `q8` below exists to separate, and what
+#              the third rental measured as the whole of this case's cost.
+#              No zl4 change at all.
 #   steer      same as `affinity`, plus the CBPF program: the kernel hands each
 #              connection to the worker on the CPU that took its interrupt.
 #   ports      W single-worker zl4s on W ports, generator i to port i. No
@@ -363,21 +365,29 @@ run_once() {
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
     # The textbook: as many queues as worker cores, then the same 1:1 pinning
     # `tune` always does — which with W queues IS 1:1 rather than two per core.
-    q8)       $SSH "$PROXY_SSH" "NIC_QUEUES=$W bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
-    *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
+    # `tune` asserts the count it set, and its confirmation line goes into the
+    # log, so the count a `q8` run actually ran at is on the record rather
+    # than assumed: a `q8` left at sixteen queues is an `affinity` run under
+    # q8's name, and the number would look perfectly plausible.
+    q8)       $SSH "$PROXY_SSH" "NIC_QUEUES=$W bash $RPROXY tune $IFACE $W" 2>&1 | grep -E '^tuned|^!!' | sed 's/^/    /'
+              [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! q8: tune failed on $IFACE — dropping this run" >&2; return 1; } ;;
+    *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 \
+                || { echo "    !! $mode: tune failed on $IFACE — dropping this run" >&2; return 1; } ;;
   esac
   # The one knob each software case adds. Its confirmation line goes into the
   # log rather than /dev/null, so the run records the values it ran under, and
   # a failed write drops the run: a `rps` whose mask did not take is a `stock`
   # run under another name.
+  local knob=""
   case "$mode" in
-    rps)   $SSH "$PROXY_SSH" "bash $RPROXY rps $IFACE $RPS_MASK" 2>&1 | sed 's/^/    /'
-           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! rps: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
-    rfs)   $SSH "$PROXY_SSH" "bash $RPROXY rfs $IFACE $RFS_SOCK $RFS_FLOW" 2>&1 | sed 's/^/    /'
-           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! rfs: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
-    defer) $SSH "$PROXY_SSH" "bash $RPROXY defer $IFACE $DEFER_IRQS $DEFER_USECS" 2>&1 | sed 's/^/    /'
-           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! defer: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
+    rps)   knob="rps $IFACE $RPS_MASK" ;;
+    rfs)   knob="rfs $IFACE $RFS_SOCK $RFS_FLOW" ;;
+    defer) knob="defer $IFACE $DEFER_IRQS $DEFER_USECS" ;;
   esac
+  if [ -n "$knob" ]; then
+    $SSH "$PROXY_SSH" "bash $RPROXY $knob" 2>&1 | sed 's/^/    /'
+    [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! $mode: setup failed on $IFACE — dropping this run" >&2; return 1; }
+  fi
 
   if [ "$mode" = ports ]; then
     $SSH "$PROXY_SSH" "bash $RPROXY startsplit nic $W /tmp/nic" >/dev/null || return 1
@@ -403,8 +413,8 @@ run_once() {
   rm -f /tmp/nic-rr-*.txt
   for i in $(seq 0 $(( LOADGENS - 1 ))); do
     # In `ports` each generator talks to its own proxy process, which is what
-    # gives that case its locality; in the other three they all share one port
-    # and the kernel decides which worker each connection reaches.
+    # gives that case its locality; in every other case they all share one
+    # port and the kernel decides which worker each connection reaches.
     local port=8400
     if [ "$mode" = ports ]; then port=$(( 8400 + (i % W) )); fi
     taskset -c $(( GEN_CORE0 + i )) "$BENCH" rr "$PROXY:$port" "$CONNS" "$SIZE" "$SECS" \
@@ -550,7 +560,16 @@ run_once() {
 # instead would let nic-rounds.sh count correlated repeats as independent
 # samples and report a min-max spread diluted by exactly the within-invocation
 # correlation it exists to see past.
-median_of() { printf '%s\n' "$@" | sort -n | awk '{a[NR] = $1} END {print a[int((NR + 1) / 2)]}'; }
+# The median proper: the middle value, or the mean of the two middle values
+# for an even count. Until 2026-08-30 this took the LOWER middle for an even
+# count, so every "median of 2 repeats" in a log recorded before that date —
+# both 2026-08-30 rentals ran REPEATS=2 — is the lower of the two. The
+# per-repeat values are in the full logs; the data READMEs say what moves when
+# they are recomputed (nothing, beyond two points).
+median_of() {
+  printf '%s\n' "$@" | sort -n | awk '{ a[NR] = $1 }
+    END { if (NR % 2) print a[(NR + 1) / 2]; else printf "%.0f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'
+}
 
 run_case() {
   local mode=$1 r totals=() effs=() p99s=() cpus=() med medeff medp99 medcpu

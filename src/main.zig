@@ -164,7 +164,7 @@ fn checkReceiveLocality(alloc: std.mem.Allocator, nworkers: usize, ncpu: u32) vo
         if (pct >= 50) return;
 
         sys.warn("only {d}% of this host's receive softirq since boot has run on cores 0-{d}, where the workers are pinned", .{ pct, nworkers - 1 });
-        sys.warn("pinning the NIC's queue interrupts onto those cores measured +32.6% requests per core; see \"Tuning\" in the README and docs/adr/0016", .{});
+        sys.warn("on a stock virtio-net they already land there; an all-zero xps_cpus map is the state that produces this, and clearing it measured -40.8% requests per core; see \"Tuning\" in the README and docs/adr/0016", .{});
         return;
     }
 }

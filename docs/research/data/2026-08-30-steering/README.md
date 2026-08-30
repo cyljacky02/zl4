@@ -124,7 +124,11 @@ tuning — measures tuning partly against damage the harness did to itself.
 opposite sign.
 
 Five fresh invocations, order rotated so each case leads once, two repeats each,
-requests per core-second of proxy CPU:
+requests per core-second of proxy CPU. *(One caveat found on the third rental:
+the harness's `median_of` took the lower middle for an even count when these
+logs were produced, so each `RESULT` here is the lower of its two repeats; the
+five-invocation median is a true median. Fixed in the harness afterwards; the
+per-repeat values are in `nic-rounds-full.log`.)*
 
 | case | median | min | max | spread |
 |---|---|---|---|---|
