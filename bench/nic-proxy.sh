@@ -199,8 +199,19 @@ startsplit)
 # denominator instead of leaving a couple of percent of skew in every CPU
 # figure.
 snap)
-  TAG=$1; PH=$2
+  TAG=$1; PH=$2; W=$3
   PIDS=$(tr '\n' ' ' < "/tmp/nic-$TAG.pids")
+  # Busy jiffies on the worker cores and on every other core. The proxy is
+  # masked to 0..W-1, but softirq is not: it runs wherever the interrupt landed.
+  # Untuned, receive processing spreads over all cores and half of it happens
+  # on cores the proxy cannot use — free capacity that `tune` then moves onto
+  # the worker cores. Without this pair, `baseline -> affinity` silently
+  # compares two different CPU budgets and reads as a verdict on tuning.
+  { cpu_busy 0 "$W"; cpu_busy "$W" $(( $(nproc) - W )); } > "/tmp/nic-$TAG.host$PH"
+  # Opening a new window drops the old closing one, so a later `report` cannot
+  # pair this run's phase 0 with a stale phase 1 left behind by a dropped ssh.
+  # It would not look like a failure: it would look like a CPU figure.
+  [ "$PH" = 0 ] && rm -f "/tmp/nic-$TAG".t1 "/tmp/nic-$TAG".cpu1 "/tmp/nic-$TAG".thr1 "/tmp/nic-$TAG".rx1 "/tmp/nic-$TAG".host1
   date +%s.%N > "/tmp/nic-$TAG.t$PH"
   # Whole-process user+system jiffies, summed over every proxy process.
   for P in $PIDS; do
@@ -224,6 +235,13 @@ report)
   echo "PROXYCPU $(awk -v u="$USED" -v w="$W" -v e="$EL" \
     'BEGIN { printf "%d %.0f %.0f", u, w * e * 100, (w * e * 100 ? u * 100 / (w * e * 100) : 0) }') $EL"
   echo "PROXYSPREAD $(thread_spread "/tmp/nic-$TAG.thr0" "/tmp/nic-$TAG.thr1" "$W")"
+  # Whole-host busy time, split at the worker-core boundary. Compare it across
+  # cases before reading any throughput gap: if `affinity` won while also
+  # consuming more of the cores the proxy is masked to, it won despite a
+  # smaller budget, and if it lost, the budget is the first thing to suspect.
+  paste -d' ' "/tmp/nic-$TAG.host0" "/tmp/nic-$TAG.host1" | awk -v e="$EL" '
+    NR == 1 { won = $2 - $1 } NR == 2 { off = $2 - $1 }
+    END { printf "PROXYHOST worker_cores=%d other_cores=%d jiffies over %ss\n", won, off, e }'
   # Per-CPU NET_RX deltas, and how concentrated they are on cores 0..W-1.
   # A run where receive softirqs land off the worker cores is a run where
   # steering cannot help, and that has to be visible rather than inferred.

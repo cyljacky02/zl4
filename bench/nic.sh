@@ -42,28 +42,58 @@
 #              pinned to CPU i, XPS to match, RPS off. No zl4 change at all.
 #   steer      same as `affinity`, plus the CBPF program: the kernel hands each
 #              connection to the worker on the CPU that took its interrupt.
-#   ports      W single-worker zl4s on W ports, generator i to port i. No group
-#              and perfect locality — the loopback `ports` case, over a NIC.
-#              NIC tuned exactly as `affinity` and `steer`, so the only thing
-#              that changes between it and them is the group, not the hardware.
+#   ports      W single-worker zl4s on W ports, generator i to port i. No
+#              reuseport group at all — the loopback `ports` case, over a NIC,
+#              and NIC-tuned exactly as `affinity` and `steer`.
 #
-# Read as three comparisons:
+# Read as three comparisons, and only the middle one is clean:
 #
 #   baseline -> affinity   what free NIC tuning is worth. ADR-0016 calls this
 #                          the largest free win on real hardware and lists it
 #                          as untested. It needs no code, so it is the bar any
 #                          code has to clear.
+#
+#                          Confounded by CPU budget, and the run prints what
+#                          you need to see it. zl4 is masked to cores 0..W-1
+#                          but softirq is not: untuned, receive processing
+#                          spreads over every core and much of it lands on
+#                          cores the proxy cannot use, which is free capacity
+#                          that tuning then moves ONTO the worker cores. So
+#                          `affinity` may be doing the same work with less of
+#                          the machine. Read the PROXYHOST line before the
+#                          throughput gap — it splits busy jiffies at the
+#                          worker-core boundary for exactly this reason.
+#
 #   affinity -> steer      what CBPF steering buys ON TOP of the interrupts
 #                          already being in the right place. This is the whole
-#                          ADR-0016 question, and it is deliberately not
-#                          measured against `baseline`: steering plus tuning
-#                          beating an untuned box would credit steering with
-#                          the tuning's win.
-#   steer -> ports         whether the group itself still costs anything once
-#                          locality is fixed. If they meet, the 11.3% was
-#                          locality and steering recovers it inside a group.
-#                          If `ports` still leads, the group mechanism costs
-#                          something steering cannot reach.
+#                          ADR-0016 question and the one comparison here where
+#                          a single thing moves: same processes, same group,
+#                          same NIC configuration, same CPU budget, and the
+#                          only difference is which worker the kernel picks.
+#                          It is deliberately not measured against `baseline`,
+#                          which would credit steering with the tuning's win.
+#
+#   steer -> ports         CONFOUNDED, and retained anyway as the comparator
+#                          against the loopback result rather than as evidence
+#                          about the group. Do not quote it without this.
+#
+#                          The tempting reading — "if steer meets ports, the
+#                          group costs nothing" — does not hold on a NIC. In
+#                          `ports` a connection reaches proxy i by destination
+#                          port, but its packets interrupt whichever CPU the
+#                          RSS hash chose, so about (W-1)/W of flows are
+#                          handled on a core other than the one that took
+#                          their interrupt. `ports` therefore removes the
+#                          group AND removes interrupt locality, while `steer`
+#                          keeps the group and has locality. Two things move,
+#                          in opposite directions.
+#
+#                          This is the same shape as `scatter` in
+#                          bench/shared.sh: a case kept for what it does say,
+#                          with the limitation stated rather than trusted.
+#                          Separating the group cleanly would need the NIC to
+#                          steer by destination port (ntuple filters), which
+#                          virtio-net does not offer.
 #
 # What this script cannot tell you. It reports one worker count per invocation,
 # and the numbers from a single invocation understate the error bar: repeats
@@ -72,9 +102,26 @@
 # six fresh ones. Drive it with `bench/nic-rounds.sh`, which resamples across
 # fresh invocations and rotates the case order, and quote that spread.
 #
+# Deploying. Nothing here provisions anything; both hosts are expected to
+# already hold the files below, and the paths are what RPROXY and nic-proxy.sh's
+# own ZL4 default to. Both binaries are libc-free, so they are built on the
+# workstation and copied — there is no toolchain on either host:
+#
+#   load host   /root/zl4-bench/{bench,lib.sh,nic.sh,nic-rounds.sh,nic-scale.sh}
+#               /root/zl4-bench/conf/zl4-scale.conf
+#   proxy host  /root/zl4-bench/{zl4,lib.sh,nic-proxy.sh}   + ethtool installed
+#
+#   zig build --release -Dtarget=x86_64-linux
+#   zig build-exe bench/bench.zig -target x86_64-linux -OReleaseFast -fstrip
+#
+# Copied from Windows, every one of these needs `sed -i 's/\r$//'` on arrival or
+# bash rejects each line. The load host also needs an ssh key on the proxy: this
+# script drives the proxy from here, not from the workstation.
+#
 # Usage: bench/nic.sh [workers]
 #   PROXY=<vpc-ip>    required, the proxy host's VPC address
 #   PROXY_SSH=<user@host>  ssh target for control traffic (default root@$PROXY)
+#   RPROXY=<path>     nic-proxy.sh on the proxy host (default as above)
 #   SELF=<vpc-ip>     this host's VPC address (default: autodetected)
 #   ORDER="..."       case order, for the rotation
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
@@ -96,6 +143,11 @@ done
 
 NPROC=$(nproc)
 W=${1:-4}
+# Bounded before anything divides by it or hands it to taskset as a range.
+case "$W" in
+  ''|*[!0-9]*) echo "workers must be a positive integer, got '$W'" >&2; exit 1 ;;
+esac
+[ "$W" -ge 1 ] || { echo "workers must be at least 1, got $W" >&2; exit 1; }
 # On the load host every core runs a backend or a generator, so the ceiling is
 # half what a single-host sweep allows: the proxy's workers are on the other
 # machine and cost nothing here.
@@ -128,7 +180,7 @@ echo "workers under test: $W"
 echo "layout (load host): backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  generators ${GEN_CORE0}-$(( NEEDED - 1 ))  spare $(( NPROC - NEEDED ))"
 echo "load: ${LOADGENS} generators x ${CONNS} conns x ${SIZE}B, ${SECS}s, ${REPEATS} repeats per case"
 echo "order: $ORDER"
-[ "$NEEDED" -le "$NPROC" ] || echo "!! $NEEDED cores of roles on a $NPROC-core host: results will not be interpretable" >&2
+layout_check "$NPROC" "$W" "$W"
 # Every case offers the same load — LOADGENS generators of CONNS connections —
 # and only the path from wire to worker moves. `ports` is the one case that
 # spreads those generators over W proxies rather than one, so an indivisible
@@ -149,7 +201,7 @@ done
 sleep 1
 
 cleanup() {
-  kill ${BE[@]} 2>/dev/null
+  kill "${BE[@]}" 2>/dev/null
   $SSH "$PROXY_SSH" "bash $RPROXY stop nic" >/dev/null 2>&1
 }
 trap cleanup EXIT INT TERM
@@ -192,7 +244,12 @@ run_once() {
   local BE0 GEN0 BE1 GEN1
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0" >/dev/null
+  # Every one of these is checked. `snap` and `report` pass state through files
+  # on the proxy, so a dropped ssh does not fail loudly — it leaves the previous
+  # case's phase-1 files in place and `report` happily subtracts this run's
+  # phase 0 from the last run's phase 1, printing a confident CPU and softirq
+  # line for a window that never existed.
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W" >/dev/null || return 1
 
   local P=()
   rm -f /tmp/nic-rr-*.txt
@@ -206,14 +263,14 @@ run_once() {
       >/tmp/nic-rr-$i.txt 2>&1 &
     P+=($!)
   done
-  wait ${P[@]}
+  wait "${P[@]}"
 
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1" >/dev/null
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W" >/dev/null || return 1
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
 
   local REP
-  REP=$($SSH "$PROXY_SSH" "bash $RPROXY report nic $W" 2>/dev/null)
+  REP=$($SSH "$PROXY_SSH" "bash $RPROXY report nic $W" 2>/dev/null) || return 1
   $SSH "$PROXY_SSH" "bash $RPROXY stop nic" >/dev/null 2>&1
 
   local TOTAL P99 ERRS BEPCT GENPCT
@@ -224,25 +281,34 @@ run_once() {
   BEPCT=$(( 100 * (BE1 - BE0) / (BACKENDS * SECS * 100) ))
   GENPCT=$(( 100 * (GEN1 - GEN0) / (LOADGENS * SECS * 100) ))
 
-  echo "RESULT $mode $TOTAL"
   echo "    rep $rep  total=$TOTAL req/s  worst_p99=${P99}us  errors=$ERRS"
   echo "$REP" | grep -E '^PROXYCPU' | awk '{printf "    proxy    %s/%s jiffies (%s%% of its cores) over %ss\n", $2, $3, $4, $5}'
   echo "$REP" | grep -E '^PROXYSPREAD' | sed 's/^PROXYSPREAD/    workers /'
+  echo "$REP" | grep -E '^PROXYHOST' | sed 's/^PROXYHOST/    hostcpu /'
   echo "$REP" | grep -E '^PROXYRX' | sed 's/^PROXYRX/    net_rx  /'
   echo "    backends ${BEPCT}% of ${BACKENDS} cores"
   echo "    gens     ${GENPCT}% of ${LOADGENS} cores"
 
-  # The guards. Each one describes a run that produced a number meaning
-  # something other than what the case name says.
-  [ "$ERRS" -gt 0 ] && echo "        !! $ERRS errors: the run is not clean, do not aggregate it"
+  # The guards, in two kinds. A DEFECT means this particular run measured
+  # something other than what the case name says, and it is dropped from the
+  # median rather than merely annotated — a printed "do not aggregate this"
+  # that the aggregator then aggregates is not a guard. A WARNING describes the
+  # whole configuration rather than one run, so it is surfaced and kept: if the
+  # backends are saturated they are saturated in every repeat, and silently
+  # dropping all of them would leave the case with no data and no explanation.
+  local DEFECT=0
+  if [ "$ERRS" -gt 0 ]; then
+    echo "        !! $ERRS errors: run dropped, not aggregated"
+    DEFECT=1
+  fi
   [ "$BEPCT" -ge 90 ] && echo "        !! backends saturated: this is a backend measurement, not a proxy one"
   [ "$GENPCT" -ge 90 ] && echo "        !! generators saturated: offered load may be harness-bound"
   local SPREAD
   SPREAD=$(echo "$REP" | sed -n 's/^PROXYSPREAD //p')
   spread_is_uneven "$SPREAD"
   case $? in
-    0) echo "        !! uneven: this run is measuring the connection hash, not the proxy" ;;
-    2) echo "        !! worker CPU snapshot failed: evenness unknown, do not trust this run" ;;
+    0) echo "        !! uneven: this run is measuring the connection hash, not the proxy"; DEFECT=1 ;;
+    2) echo "        !! worker CPU snapshot failed: evenness unknown, run dropped"; DEFECT=1 ;;
   esac
   # On a NIC the bytes have to fit through the link, which loopback never had to
   # do. At 64B round trips this is far from the cap; the check exists so that a
@@ -252,13 +318,37 @@ run_once() {
     if (gbps > 3) printf "        !! %.1f Gbps offered: approaching the link cap, not the proxy\n", gbps
   }'
   echo
+  [ "$DEFECT" = 0 ] || return 2
+  LAST_TOTAL=$TOTAL
 }
 
-for mode in $ORDER; do
+# --- one case: repeat, then emit a single median ----------------------------
+# One RESULT per case per INVOCATION, from the median of the repeats — the same
+# contract bench/shared.sh emits for bench/rounds.sh. Emitting one per repeat
+# instead would let nic-rounds.sh count correlated repeats as independent
+# samples and report a min-max spread diluted by exactly the within-invocation
+# correlation it exists to see past.
+run_case() {
+  local mode=$1 r totals=() med
   for r in $(seq 1 "$REPEATS"); do
-    # A case that fails to start must not look like a case that scored nothing:
-    # skip it loudly rather than emitting a RESULT line the aggregator averages.
-    run_once "$mode" "$r" || echo "!! $mode rep $r failed to start; no RESULT emitted" >&2
+    LAST_TOTAL=
+    run_once "$mode" "$r"
+    case $? in
+      0) totals+=("$LAST_TOTAL") ;;
+      1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
+      2) ;;  # a defect the run already explained on stdout
+    esac
   done
-done
+  if [ ${#totals[@]} -eq 0 ]; then
+    echo "!! $mode: every repeat was dropped; no RESULT emitted" >&2
+    echo
+    return
+  fi
+  med=$(printf '%s\n' "${totals[@]}" | sort -n | awk '{a[NR] = $1} END {print a[int((NR + 1) / 2)]}')
+  echo "    median total: $med req/s  (from ${#totals[@]}/$REPEATS clean repeats)"
+  echo "RESULT $mode $med"
+  echo
+}
+
+for mode in $ORDER; do run_case "$mode"; done
 echo "=== done ==="
