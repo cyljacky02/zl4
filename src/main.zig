@@ -491,4 +491,5 @@ comptime {
     _ = @import("worker.zig");
     _ = @import("tcp.zig");
     _ = @import("udp.zig");
+    _ = @import("sys.zig");
 }

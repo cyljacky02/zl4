@@ -13,9 +13,11 @@ in those paragraphs were re-checked on 2026-08-30: eleven of the twenty-five
 had drifted — every one exact when written, every one pushed down by code
 inserted above it over the following two days — and each was corrected in
 place with a dated note saying what it had drifted onto; two more were a line
-or two off as written and were tightened. ADRs 0002 and 0016 carry a further
-section dated 2026-08-30, recording the first measurements taken over a real
-NIC rather than loopback.
+or two off as written and were tightened. The notes are for drift found after
+the fact: a change that moves cited code updates the citation in the same
+commit, silently. ADRs 0002 and 0016 carry a further section dated
+2026-08-30, recording the first measurements taken over a real NIC rather than
+loopback.
 
 | # | Decision |
 |---|---|

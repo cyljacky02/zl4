@@ -742,3 +742,54 @@ pub fn eventFdPost(fd: fd_t) void {
     const bytes: [*]const u8 = @ptrCast(&one);
     _ = linux.write(fd, bytes, 8);
 }
+
+// ---------------------------------------------------------------------------
+// io_uring NAPI busy polling
+// ---------------------------------------------------------------------------
+
+/// `IORING_REGISTER_NAPI` (Linux 6.8+). Once registered, a wait on the ring
+/// with nothing to complete spends up to `usecs` polling the NAPI instances
+/// the ring's sockets were last seen on — the id is read from `sk->sk_napi_id`
+/// whenever a request arms poll, so a multishot receive keeps it fresh — before
+/// it sleeps on the interrupt (`__io_napi_busy_loop`, io_uring/napi.c; the
+/// budget is `busy_poll_to * NSEC_PER_USEC`, capped by any wait timeout, and
+/// an id goes stale after 60 s unseen). `prefer` asks the busy loop to leave a
+/// polled queue's interrupt masked and re-arm it from `gro_flush_timeout`,
+/// which `busy_poll_stop` (net/core/dev.c) only does when the device's
+/// `napi_defer_hard_irqs` and `gro_flush_timeout` are both set.
+///
+/// EINVAL from a kernel before 6.8 or an IOPOLL ring; EOPNOTSUPP from a kernel
+/// built without CONFIG_NET_RX_BUSY_POLL (the stubs in io_uring/napi.h). One
+/// quirk the test below leans on: the call writes the ring's PREVIOUS setting
+/// back into the struct it was given.
+pub fn registerNapi(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
+    var napi = std.mem.zeroes(linux.io_uring_napi);
+    napi.busy_poll_to = usecs;
+    napi.prefer_busy_poll = @intFromBool(prefer);
+    return check("io_uring_register(NAPI)", linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1));
+}
+
+test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer ring.deinit();
+    // Probed raw first, so a kernel without the op — EINVAL before 6.8,
+    // EOPNOTSUPP without CONFIG_NET_RX_BUSY_POLL — is a skip rather than an
+    // [error] line from `check` in the test output.
+    var probe = std.mem.zeroes(linux.io_uring_napi);
+    switch (linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &probe, 1))) {
+        .SUCCESS => {},
+        .INVAL, .OPNOTSUPP => return error.SkipZigTest,
+        else => return error.TestUnexpectedResult,
+    }
+    try registerNapi(ring.fd, 50, true);
+    // Registering again hands back what the ring had before the call: the
+    // 50 us and the flag it was just given, in the kernel's own unit.
+    var back = std.mem.zeroes(linux.io_uring_napi);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &back, 1)));
+    try std.testing.expectEqual(@as(u32, 50), back.busy_poll_to);
+    try std.testing.expectEqual(@as(u8, 1), back.prefer_busy_poll);
+    // Unregister takes the same struct and nr_args == 1 as register does (a
+    // null argument is refused with EINVAL) and hands the setting back too.
+    _ = linux.io_uring_register(ring.fd, .UNREGISTER_NAPI, &back, 1);
+}

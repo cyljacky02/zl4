@@ -115,6 +115,19 @@ pub const Config = struct {
     /// share one thread pool instead of one pool per ring.
     share_wq: bool = true,
     tick_ms: u32 = 250,
+    /// `IORING_REGISTER_NAPI`, Linux 6.8+: with nothing to complete, a worker's
+    /// `io_uring_enter` spends up to this many microseconds polling the NIC
+    /// queues its sockets were last seen on before it sleeps on the interrupt.
+    /// CPU for latency. 0 is off, and off is the default because it is
+    /// unmeasured here — ADR-0016 lists it as the half of the real-NIC work
+    /// that was never built, and ADR-0011's bar is a measured win.
+    napi_busy_poll_us: u32 = 0,
+    /// With `napi_busy_poll`: keep a polled queue's interrupt masked after the
+    /// poll and re-arm it from the device's `gro_flush_timeout` timer instead.
+    /// The kernel only honours that where `napi_defer_hard_irqs` and
+    /// `gro_flush_timeout` are both non-zero on the device (`busy_poll_stop`,
+    /// net/core/dev.c); with either at zero it changes nothing.
+    napi_prefer_busy_poll: bool = false,
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
     stats: ?Addr = null,
@@ -197,6 +210,13 @@ pub fn parseDuration(txt: []const u8) ParseError!u64 {
 
 fn parseU32(txt: []const u8) ParseError!u32 {
     return std.math.cast(u32, try parseSize(txt)) orelse error.BadValue;
+}
+
+/// `50us`, or a bare number of microseconds: the kernel's own unit for
+/// `busy_poll_to`, and finer than `parseDuration` resolves.
+fn parseMicros(txt: []const u8) ParseError!u32 {
+    const digits = if (std.mem.endsWith(u8, txt, "us")) txt[0 .. txt.len - 2] else txt;
+    return std.fmt.parseInt(u32, digits, 10) catch error.BadValue;
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +342,10 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.share_wq = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "tick")) {
             cfg.tick_ms = @intCast(try parseDuration(val));
+        } else if (std.mem.eql(u8, tok, "napi_busy_poll")) {
+            cfg.napi_busy_poll_us = try parseMicros(val);
+        } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
+            cfg.napi_prefer_busy_poll = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
             cfg.drain_timeout_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "stats")) {
@@ -476,6 +500,13 @@ fn validate(cfg: *Config) ParseError!void {
     cfg.sq_entries = std.math.ceilPowerOfTwo(u16, @max(cfg.sq_entries, 128)) catch 4096;
     if (cfg.max_conns < 16) cfg.max_conns = 16;
     if (cfg.tick_ms < 10) cfg.tick_ms = 10;
+    // Refused rather than ignored: the kernel would accept the flag with no
+    // poll to apply it to, and a knob that silently did nothing is the failure
+    // this repo keeps meeting.
+    if (cfg.napi_prefer_busy_poll and cfg.napi_busy_poll_us == 0) {
+        sys.err("napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer", .{});
+        return error.BadValue;
+    }
     for (cfg.listeners) |*l| {
         if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
         if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
@@ -493,6 +524,7 @@ test "parse a full config" {
         \\max_conns 100k
         \\buffer_size 64k
         \\stats 127.0.0.1:9600
+        \\napi_busy_poll 50us
         \\
         \\listen tcp 0.0.0.0:8080 {
         \\  balance p2c
@@ -511,6 +543,8 @@ test "parse a full config" {
     defer cfg.deinit();
     try std.testing.expectEqual(@as(u32, 4), cfg.workers);
     try std.testing.expectEqual(@as(u32, 100 * 1024), cfg.max_conns);
+    try std.testing.expectEqual(@as(u32, 50), cfg.napi_busy_poll_us);
+    try std.testing.expect(!cfg.napi_prefer_busy_poll);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
     try std.testing.expectEqual(@as(u16, 3), cfg.listeners[0].servers[0].weight);
@@ -528,4 +562,17 @@ test "scalar parsers" {
     try std.testing.expectEqual(@as(u64, 120_000), try parseDuration("2m"));
     try std.testing.expect(try parseBool("on"));
     try std.testing.expect(!try parseBool("off"));
+    try std.testing.expectEqual(@as(u32, 50), try parseMicros("50us"));
+    try std.testing.expectEqual(@as(u32, 200), try parseMicros("200"));
+    try std.testing.expectError(error.BadValue, parseMicros("50ms"));
+}
+
+test "prefer without a poll is refused" {
+    const text = "napi_prefer_busy_poll on\nlisten tcp :1 { server 127.0.0.1:2 }";
+    var cfg = parse(std.testing.allocator, text) catch |e| {
+        try std.testing.expectEqual(error.BadValue, e);
+        return;
+    };
+    cfg.deinit();
+    return error.TestUnexpectedResult;
 }
