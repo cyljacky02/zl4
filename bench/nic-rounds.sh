@@ -41,7 +41,7 @@ fi
 # when a run is dropped by a guard, the numbers that would say why — proxy CPU,
 # per-worker spread, per-CPU softirqs — are exactly what the filter removes, and
 # a round that drops every case leaves nothing to diagnose it with.
-FULL=${FULL:-nic-rounds-full.log}
+FULL=${FULL:-/tmp/nic-rounds-full.log}
 : > "$FULL"
 
 for r in $(seq 1 "$ROUNDS"); do

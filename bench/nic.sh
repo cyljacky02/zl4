@@ -38,8 +38,10 @@
 #              rather than realistic — irqbalance is stopped throughout, so
 #              this is where the kernel leaves things, not where irqbalance
 #              would drift them during a run.
-#   affinity   same zl4, same group. RSS queues cut to W, queue i's interrupt
-#              pinned to CPU i, XPS to match, RPS off. No zl4 change at all.
+#   affinity   same zl4, same group. Both halves of queue k's interrupt pinned
+#              to cpu k%W, XPS to match, RPS off. The queue COUNT is left
+#              alone — cutting it measured as harmful, see nic-proxy.sh's
+#              `tune`. No zl4 change at all.
 #   steer      same as `affinity`, plus the CBPF program: the kernel hands each
 #              connection to the worker on the CPU that took its interrupt.
 #   ports      W single-worker zl4s on W ports, generator i to port i. No
@@ -155,6 +157,13 @@ esac
 # machine and cost nothing here.
 BACKENDS=${BACKENDS:-$W}
 LOADGENS=${LOADGENS:-$W}
+# Bounded like W above: both divide a percentage denominator further down, and
+# a zero there aborts the run mid-measurement rather than at the argument.
+for v in BACKENDS LOADGENS; do
+  eval "n=\$$v"
+  case "$n" in ''|*[!0-9]*) echo "$v must be a positive integer, got '$n'" >&2; exit 1 ;; esac
+  [ "$n" -ge 1 ] || { echo "$v must be at least 1, got $n" >&2; exit 1; }
+done
 SECS=${SECS:-15}
 CONNS=${CONNS:-48}
 SIZE=${SIZE:-64}
@@ -227,6 +236,8 @@ gen_case_confs() {
   rm -rf "$tmp"
 }
 
+stop_proxy() { $SSH "$PROXY_SSH" "bash $RPROXY stop nic" >/dev/null 2>&1; }
+
 # --- one measurement --------------------------------------------------------
 run_once() {
   local mode=$1 rep=$2
@@ -251,7 +262,11 @@ run_once() {
   # case's phase-1 files in place and `report` happily subtracts this run's
   # phase 0 from the last run's phase 1, printing a confident CPU and softirq
   # line for a window that never existed.
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W" >/dev/null || return 1
+  # Every failure past this point must stop the proxy before returning. An
+  # orphaned zl4 keeps its socket in the SO_REUSEPORT group, and `start` then
+  # overwrites the pid file, so nothing would ever kill it — the next repeat
+  # would quietly run against 2xW workers and report the number as its case.
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W" >/dev/null || { stop_proxy; return 1; }
 
   local P=()
   rm -f /tmp/nic-rr-*.txt
@@ -267,13 +282,13 @@ run_once() {
   done
   wait "${P[@]}"
 
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W" >/dev/null || return 1
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
 
   local REP
-  REP=$($SSH "$PROXY_SSH" "bash $RPROXY report nic $W" 2>/dev/null) || return 1
-  $SSH "$PROXY_SSH" "bash $RPROXY stop nic" >/dev/null 2>&1
+  REP=$($SSH "$PROXY_SSH" "bash $RPROXY report nic $W" 2>/dev/null) || { stop_proxy; return 1; }
+  stop_proxy
 
   local TOTAL P99 ERRS BEPCT GENPCT
   TOTAL=$(cat /tmp/nic-rr-*.txt | awk '{for (i = 1; i < NF; i++) if ($(i+1) == "req/s") s += $i} END {printf "%.0f", s}')

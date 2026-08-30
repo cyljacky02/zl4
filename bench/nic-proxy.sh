@@ -12,12 +12,13 @@
 # Subcommands:
 #   iface <vpc-ip>              print the interface that owns that address
 #   info <iface>                RSS, IRQ and offload state, for the record
-#   tune <iface> <W>            RSS queues = W, IRQ i -> CPU i, XPS to match
+#   tune <iface> <W>            queue k's IRQ pair -> cpu k%W, XPS to match.
+#                               Queue count only changes if NIC_QUEUES is set.
 #   untune <iface>              undo `tune` as far as it can be undone
 #   start <tag> <conf> <W>      start one zl4, masked to cores 0..W-1
 #   startsplit <tag> <W> <conf-prefix>
 #                               start W single-worker zl4s, each taskset to one core
-#   snap <tag> <phase>          sample CPU, per-thread and softirq counters
+#   snap <tag> <phase> <W>      sample CPU, per-thread and softirq counters
 #   report <tag> <W>            print the deltas between phases 0 and 1
 #   stop <tag>                  kill whatever `start`/`startsplit` left running
 set -u
@@ -140,14 +141,21 @@ tune)
   # bit index stays under 32; past that the kernel wants comma-separated 32-bit
   # groups and a bare word would silently set the wrong CPUs. No host this
   # benchmark runs on is near that, so it is a guard rather than a code path.
+  # The CPU comes from the queue's own NAME, not from a counter over the glob.
+  # `tx-*` sorts lexically — tx-0 tx-1 tx-10 tx-11 … tx-15 tx-2 tx-3 … — so a
+  # counter assigns tx-2 the ninth slot. On the 16-queue NIC this benchmark ran
+  # on, that mismapped eight of the sixteen transmit queues onto a CPU other
+  # than the one their own completion IRQ was pinned to, breaking the queue-pair
+  # invariant the IRQ loop above exists to establish. Silently: the run still
+  # reported itself tuned.
   if [ "$W" -gt 32 ]; then
     echo "  !! W=$W exceeds the single-word xps_cpus mask this writes; skipping XPS" >&2
   else
-    q=0
     for tx in /sys/class/net/"$IF"/queues/tx-*; do
       [ -w "$tx/xps_cpus" ] || continue
+      q=$(basename "$tx"); q=${q#tx-}
+      case "$q" in ''|*[!0-9]*) continue ;; esac
       printf '%x\n' $(( 1 << (q % W) )) > "$tx/xps_cpus" 2>/dev/null
-      q=$(( q + 1 ))
     done
   fi
 
