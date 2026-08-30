@@ -65,10 +65,18 @@
 #
 # Read as three comparisons, and only the middle one is clean:
 #
-#   baseline -> affinity   what free NIC tuning is worth. ADR-0016 calls this
-#                          the largest free win on real hardware and lists it
-#                          as untested. It needs no code, so it is the bar any
-#                          code has to clear.
+#   stock -> affinity      what free NIC tuning is worth TO AN OPERATOR, and
+#                          the only one of these that answers that question.
+#                          `stock` is the state a machine boots in. It needs no
+#                          code, so it is the bar any code has to clear.
+#
+#   baseline -> affinity   the same gap measured against XPS-off instead, which
+#                          is the number ADR-0016 and every pre-2026-08-30 run
+#                          quoted as "the largest free win on real hardware".
+#                          It OVERSTATES the win: `untune` clears XPS and never
+#                          restores it, so part of what tuning appears to buy is
+#                          tuning undoing the harness's own damage. Retained
+#                          only so older numbers stay comparable.
 #
 #                          Confounded by CPU budget, and the run prints what
 #                          you need to see it. zl4 is masked to cores 0..W-1
@@ -125,8 +133,15 @@
 # workstation and copied — there is no toolchain on either host:
 #
 #   load host   /root/zl4-bench/{bench,lib.sh,nic.sh,nic-rounds.sh,nic-scale.sh}
+#               /root/zl4-bench/{nic-steer-probe.sh}
 #               /root/zl4-bench/conf/zl4-scale.conf
-#   proxy host  /root/zl4-bench/{zl4,lib.sh,nic-proxy.sh}   + ethtool installed
+#   proxy host  /root/zl4-bench/{zl4,lib.sh,nic-proxy.sh,nic-probe.sh}
+#               + ethtool installed
+#
+# nic-probe.sh is not optional. The `stock` case sets the NIC through it, and a
+# missing copy would leave `stock` running on whatever state the previous case
+# left — tuned, in three of the five rotations — and reporting that as the
+# untuned box. The run checks for it rather than trusting the deploy.
 #
 #   zig build --release -Dtarget=x86_64-linux
 #   zig build-exe bench/bench.zig -target x86_64-linux -OReleaseFast -fstrip
@@ -264,7 +279,14 @@ run_once() {
     # run. Setting the count to the value it already holds is a no-op and would
     # leave whatever the previous case wrote — which is exactly how `untune`
     # came to leave XPS off permanently rather than restoring it.
-    stock)    $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 ;;
+    # Checked, unlike the two below, because this one can fail in a way that
+    # still produces a plausible number: a missing nic-probe.sh or a driver that
+    # declined to reinstall its map leaves the NIC in whatever state the
+    # PREVIOUS case set, and three of the five rotations put a tuned case
+    # immediately before `stock`. That would report the tuned box as the untuned
+    # one and shrink the gap this case exists to measure, silently.
+    stock)    $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
+                || { echo "    !! stock: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
     *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
   esac
