@@ -36,16 +36,32 @@ if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
   echo "!! bias the rotation exists to remove. Use a multiple of $NORDERS." >&2
 fi
 
+# The filtered view goes to the terminal; the FULL output of every round goes to
+# this file. Filtering in the pipeline alone was a mistake worth not repeating:
+# when a run is dropped by a guard, the numbers that would say why — proxy CPU,
+# per-worker spread, per-CPU softirqs — are exactly what the filter removes, and
+# a round that drops every case leaves nothing to diagnose it with.
+FULL=${FULL:-nic-rounds-full.log}
+: > "$FULL"
+
 for r in $(seq 1 "$ROUNDS"); do
   O=${ORDERS[$(( (r - 1) % NORDERS ))]}
   echo "--- round $r/$ROUNDS   order: $O ---"
+  echo "--- round $r/$ROUNDS   order: $O ---" >> "$FULL"
   ORDER="$O" REPEATS="$REPEATS" bash "$B/nic.sh" "$W" 2>&1 \
-    | grep -E '^RESULT|^        !!|^!!' | tee -a "$OUT" | sed 's/^RESULT /    /'
+    | tee -a "$FULL" \
+    | grep -E '^RESULT|^RESULTEFF|^        !!|^!!' | tee -a "$OUT" | sed 's/^RESULT /    /'
 done
+echo "(full per-run detail in $FULL)"
 
 echo
 echo "=== $ROUNDS fresh invocations at $W workers, over a NIC ==="
-grep '^RESULT' "$OUT" | awk '
+for METRIC in RESULT RESULTEFF; do
+case $METRIC in
+  RESULT)    echo "--- throughput (req/s) at this load point ---" ;;
+  RESULTEFF) echo; echo "--- per-core efficiency (req/s per core of proxy cpu) ---" ;;
+esac
+grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
   { k = $2; c = ++n[k]; v[k SUBSEP c] = $3 }
   END {
     split("baseline affinity steer ports", order, " ")
@@ -71,22 +87,32 @@ grep '^RESULT' "$OUT" | awk '
       (M["steer"] ? (M["ports"] - M["steer"]) * 100 / M["steer"] : 0)
     printf "baseline -> ports     %+.1f%%   <- everything together\n", \
       (M["baseline"] ? (M["ports"] - M["baseline"]) * 100 / M["baseline"] : 0)
-    print ""
-    print "Only affinity -> steer isolates one thing. Same processes, same group,"
-    print "same NIC configuration and the same cores; the only difference is which"
-    print "worker the kernel hands each connection to. That gap, against the spread"
-    print "above, is what ADR-0016 has been waiting for."
-    print ""
-    print "baseline -> affinity also moves the CPU budget: untuned, receive softirq"
-    print "runs on cores the proxy is masked out of, and tuning moves that work onto"
-    print "the worker cores. Check the hostcpu lines before reading this gap."
-    print ""
-    print "steer -> ports does NOT isolate the reuseport group. Removing the port"
-    print "also removes interrupt locality, since a flow reaches proxy i by port"
-    print "while its packets interrupt whichever CPU the RSS hash chose. Two things"
-    print "move in opposite directions, so this gap bounds nothing on its own. It is"
-    print "kept as the comparator against the loopback ports result, the way scatter"
-    print "is kept in shared.sh: quote it with the caveat or not at all."
   }
 '
+done
+
+cat <<'NOTES'
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
+NOTES
 rm -f "$OUT"

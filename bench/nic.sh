@@ -124,6 +124,8 @@
 #   RPROXY=<path>     nic-proxy.sh on the proxy host (default as above)
 #   SELF=<vpc-ip>     this host's VPC address (default: autodetected)
 #   ORDER="..."       case order, for the rotation
+#   NIC_QUEUES=n      also cut the NIC to n receive queues in the tuned cases.
+#                     Off by default — see the note in nic-proxy.sh's `tune`.
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
 set -u
 
@@ -232,7 +234,7 @@ run_once() {
 
   case "$mode" in
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
-    *)        $SSH "$PROXY_SSH" "bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
+    *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
   esac
 
   if [ "$mode" = ports ]; then
@@ -286,16 +288,43 @@ run_once() {
   echo "$REP" | grep -E '^PROXYSPREAD' | sed 's/^PROXYSPREAD/    workers /'
   echo "$REP" | grep -E '^PROXYHOST' | sed 's/^PROXYHOST/    hostcpu /'
   echo "$REP" | grep -E '^PROXYRX' | sed 's/^PROXYRX/    net_rx  /'
+  # Per-CPU receive softirqs, on one line. This is the evidence for whether
+  # steering had anything even to inherit: it hands each connection to the
+  # worker on the interrupt's CPU, so if the NIC spreads interrupts unevenly
+  # across cores 0..W-1 then steering reproduces that imbalance in the workers,
+  # while the 4-tuple hash it replaces would have evened it out. An uneven
+  # worker spread in the `steer` case means nothing without this line next to
+  # it — it is the difference between "steering is bad" and "this NIC's RSS is".
+  echo "$REP" | sed -n 's/^  rx cpu\([0-9]*\) \([0-9]*\)/\1:\2/p' | tr '\n' ' ' \
+    | sed 's/^/    rx_cpu  /; s/$/\n/'
   echo "    backends ${BEPCT}% of ${BACKENDS} cores"
   echo "    gens     ${GENPCT}% of ${LOADGENS} cores"
 
-  # The guards, in two kinds. A DEFECT means this particular run measured
-  # something other than what the case name says, and it is dropped from the
-  # median rather than merely annotated — a printed "do not aggregate this"
-  # that the aggregator then aggregates is not a guard. A WARNING describes the
-  # whole configuration rather than one run, so it is surfaced and kept: if the
-  # backends are saturated they are saturated in every repeat, and silently
-  # dropping all of them would leave the case with no data and no explanation.
+  # Requests per core-second of proxy CPU: throughput normalised by the CPU it
+  # actually cost. This is the primary comparison here, and the throughput
+  # figure above is not, for a reason worth stating plainly.
+  #
+  # `rr` holds a fixed number of connections open, so throughput is concurrency
+  # over latency. A configuration that does the same work with less CPU shows up
+  # as spare capacity rather than as more requests, and cannot be pushed to its
+  # ceiling without raising the load — and raising the load past the knee makes
+  # every case worse (measured: 223k at 128 connections per generator against
+  # 187k at 256, with p99 going from 18ms to 58ms). So comparing throughput at
+  # one load point ranks configurations by latency at that point, while this
+  # ranks them by how much work they get out of a core. Both are reported; only
+  # this one is safe to compare across cases that differ in efficiency.
+  local EFF
+  EFF=$(echo "$REP" | awk -v t="$TOTAL" '
+    /^PROXYCPU/ { used = $2; el = $5 }
+    END { printf "%.0f", (used > 0 && el > 0 ? t * el * 100 / used : 0) }')
+  echo "    per_core ${EFF} req/s per core of proxy cpu"
+
+  # The guards, in two kinds, and which kind each one is took a measurement to
+  # settle. A DEFECT means this run did not measure its own case and is dropped
+  # from the median — a printed "do not aggregate this" that the aggregator then
+  # aggregates is not a guard. A WARNING describes a property of the
+  # configuration rather than a fault in the run, and dropping those would
+  # delete whole cases and, worse, delete them selectively.
   local DEFECT=0
   if [ "$ERRS" -gt 0 ]; then
     echo "        !! $ERRS errors: run dropped, not aggregated"
@@ -303,11 +332,41 @@ run_once() {
   fi
   [ "$BEPCT" -ge 90 ] && echo "        !! backends saturated: this is a backend measurement, not a proxy one"
   [ "$GENPCT" -ge 90 ] && echo "        !! generators saturated: offered load may be harness-bound"
+
+  # The guard this bench needed and loopback did not. `rr` holds a fixed number
+  # of connections in flight, so throughput is concurrency divided by latency:
+  # a case with spare CPU and worse latency loses on throughput while having
+  # MORE capacity, not less. Loopback never showed this because its latency
+  # barely moved between cases; a NIC's does — cutting the queue count batches
+  # harder, which trades latency for CPU and was measured at 35% proxy CPU with
+  # throughput halved. Unless the proxy is near its ceiling in EVERY case, the
+  # comparison ranks latency at one concurrency and says nothing about capacity.
+  # A WARNING, not a defect — and it started as a defect until the runs showed
+  # why that was wrong. The tuned cases sit at 82-83% of their cores while
+  # delivering MORE throughput than the untuned case at 96%, because tuning made
+  # the proxy cheaper per request rather than faster. Dropping unsaturated runs
+  # would therefore have discarded exactly the configurations that won, and kept
+  # the one that burned the most CPU. What it does mean is that the throughput
+  # number is specific to this load point; the per_core figure above is not.
+  local PCPU
+  PCPU=$(echo "$REP" | sed -n 's/^PROXYCPU [0-9]* [0-9]* \([0-9]*\).*/\1/p')
+  PCPU=${PCPU:-0}
+  [ "$PCPU" -lt 85 ] && echo "        !! proxy at ${PCPU}% of its cores: compare per_core, not throughput"
   local SPREAD
   SPREAD=$(echo "$REP" | sed -n 's/^PROXYSPREAD //p')
+  # Unevenness is a WARNING here and a defect in shared.sh, and the difference
+  # is the NIC. On loopback an uneven spread meant the connection hash landed
+  # badly — a fluke of one run. Here it is systematic and expected in the tuned
+  # cases: receive softirq runs on the worker cores, so a worker whose core also
+  # carries more interrupts gets less of its own work done. Measured at 0.8%
+  # untuned against 25-27% tuned, in runs that were faster, not slower. Dropping
+  # those would delete every tuned case. Read it beside the rx_cpu line, which
+  # says whether the imbalance came from the NIC.
+  #
+  # A failed snapshot is still a defect: that is missing evidence, not a result.
   spread_is_uneven "$SPREAD"
   case $? in
-    0) echo "        !! uneven: this run is measuring the connection hash, not the proxy"; DEFECT=1 ;;
+    0) echo "        !! uneven worker load: expected when tuned, check rx_cpu below" ;;
     2) echo "        !! worker CPU snapshot failed: evenness unknown, run dropped"; DEFECT=1 ;;
   esac
   # On a NIC the bytes have to fit through the link, which loopback never had to
@@ -320,6 +379,7 @@ run_once() {
   echo
   [ "$DEFECT" = 0 ] || return 2
   LAST_TOTAL=$TOTAL
+  LAST_EFF=$EFF
 }
 
 # --- one case: repeat, then emit a single median ----------------------------
@@ -328,13 +388,15 @@ run_once() {
 # instead would let nic-rounds.sh count correlated repeats as independent
 # samples and report a min-max spread diluted by exactly the within-invocation
 # correlation it exists to see past.
+median_of() { printf '%s\n' "$@" | sort -n | awk '{a[NR] = $1} END {print a[int((NR + 1) / 2)]}'; }
+
 run_case() {
-  local mode=$1 r totals=() med
+  local mode=$1 r totals=() effs=() med medeff
   for r in $(seq 1 "$REPEATS"); do
-    LAST_TOTAL=
+    LAST_TOTAL=; LAST_EFF=
     run_once "$mode" "$r"
     case $? in
-      0) totals+=("$LAST_TOTAL") ;;
+      0) totals+=("$LAST_TOTAL"); effs+=("$LAST_EFF") ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
     esac
@@ -344,9 +406,11 @@ run_case() {
     echo
     return
   fi
-  med=$(printf '%s\n' "${totals[@]}" | sort -n | awk '{a[NR] = $1} END {print a[int((NR + 1) / 2)]}')
-  echo "    median total: $med req/s  (from ${#totals[@]}/$REPEATS clean repeats)"
+  med=$(median_of "${totals[@]}")
+  medeff=$(median_of "${effs[@]}")
+  echo "    median total: $med req/s, $medeff req/s per core  (from ${#totals[@]}/$REPEATS clean repeats)"
   echo "RESULT $mode $med"
+  echo "RESULTEFF $mode $medeff"
   echo
 }
 
