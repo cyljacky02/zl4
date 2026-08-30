@@ -1,0 +1,367 @@
+--- round 1/6   order: stock affinity q8 rps rfs defer ---
+        !! proxy at 52% of its cores: compare per_core, not throughput
+        !! proxy at 56% of its cores: compare per_core, not throughput
+    stock 197072
+RESULTEFF stock 46855
+RESULTP99 stock 5936
+RESULTCPU stock 52
+        !! proxy at 80% of its cores: compare per_core, not throughput
+    affinity 199399
+RESULTEFF affinity 31107
+RESULTP99 affinity 8278
+RESULTCPU affinity 80
+        !! proxy at 56% of its cores: compare per_core, not throughput
+        !! proxy at 57% of its cores: compare per_core, not throughput
+    q8 202722
+RESULTEFF q8 44424
+RESULTP99 q8 11487
+RESULTCPU q8 56
+        !! proxy at 55% of its cores: compare per_core, not throughput
+        !! proxy at 61% of its cores: compare per_core, not throughput
+    rps 180410
+RESULTEFF rps 37595
+RESULTP99 rps 12705
+RESULTCPU rps 55
+        !! proxy at 54% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    rfs 190083
+RESULTEFF rfs 43030
+RESULTP99 rfs 9922
+RESULTCPU rfs 54
+        !! proxy at 67% of its cores: compare per_core, not throughput
+        !! proxy at 67% of its cores: compare per_core, not throughput
+    defer 203104
+RESULTEFF defer 38018
+RESULTP99 defer 10890
+RESULTCPU defer 67
+--- round 2/6   order: affinity q8 rps rfs defer stock ---
+        !! proxy at 82% of its cores: compare per_core, not throughput
+        !! proxy at 83% of its cores: compare per_core, not throughput
+    affinity 199054
+RESULTEFF affinity 30369
+RESULTP99 affinity 10171
+RESULTCPU affinity 82
+        !! proxy at 47% of its cores: compare per_core, not throughput
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    q8 175474
+RESULTEFF q8 46550
+RESULTP99 q8 10619
+RESULTCPU q8 47
+        !! proxy at 60% of its cores: compare per_core, not throughput
+        !! proxy at 62% of its cores: compare per_core, not throughput
+    rps 183516
+RESULTEFF rps 38246
+RESULTP99 rps 8162
+RESULTCPU rps 60
+        !! proxy at 48% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    rfs 181746
+RESULTEFF rfs 46304
+RESULTP99 rfs 9267
+RESULTCPU rfs 48
+        !! proxy at 64% of its cores: compare per_core, not throughput
+        !! proxy at 64% of its cores: compare per_core, not throughput
+    defer 196877
+RESULTEFF defer 38314
+RESULTP99 defer 9976
+RESULTCPU defer 64
+        !! proxy at 55% of its cores: compare per_core, not throughput
+        !! proxy at 57% of its cores: compare per_core, not throughput
+    stock 189581
+RESULTEFF stock 42886
+RESULTP99 stock 9390
+RESULTCPU stock 55
+--- round 3/6   order: q8 rps rfs defer stock affinity ---
+        !! proxy at 57% of its cores: compare per_core, not throughput
+        !! proxy at 56% of its cores: compare per_core, not throughput
+    q8 201906
+RESULTEFF q8 44847
+RESULTP99 q8 10318
+RESULTCPU q8 56
+        !! proxy at 56% of its cores: compare per_core, not throughput
+        !! proxy at 59% of its cores: compare per_core, not throughput
+    rps 182184
+RESULTEFF rps 40482
+RESULTP99 rps 10956
+RESULTCPU rps 56
+        !! proxy at 48% of its cores: compare per_core, not throughput
+        !! proxy at 49% of its cores: compare per_core, not throughput
+    rfs 182354
+RESULTEFF rfs 46464
+RESULTP99 rfs 11475
+RESULTCPU rfs 48
+        !! proxy at 61% of its cores: compare per_core, not throughput
+        !! proxy at 63% of its cores: compare per_core, not throughput
+    defer 190451
+RESULTEFF defer 37558
+RESULTP99 defer 9979
+RESULTCPU defer 61
+        !! proxy at 57% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    stock 201321
+RESULTEFF stock 44844
+RESULTP99 stock 10569
+RESULTCPU stock 55
+        !! proxy at 76% of its cores: compare per_core, not throughput
+    affinity 189463
+RESULTEFF affinity 30801
+RESULTP99 affinity 10111
+RESULTCPU affinity 76
+--- round 4/6   order: rps rfs defer stock affinity q8 ---
+        !! proxy at 64% of its cores: compare per_core, not throughput
+        !! proxy at 62% of its cores: compare per_core, not throughput
+    rps 179028
+RESULTEFF rps 36310
+RESULTP99 rps 10172
+RESULTCPU rps 62
+        !! proxy at 57% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    rfs 201508
+RESULTEFF rfs 45892
+RESULTP99 rfs 9071
+RESULTCPU rfs 55
+        !! proxy at 55% of its cores: compare per_core, not throughput
+        !! proxy at 66% of its cores: compare per_core, not throughput
+    defer 166992
+RESULTEFF defer 37790
+RESULTP99 defer 10553
+RESULTCPU defer 55
+        !! proxy at 54% of its cores: compare per_core, not throughput
+        !! proxy at 48% of its cores: compare per_core, not throughput
+    stock 180798
+RESULTEFF stock 46028
+RESULTP99 stock 10757
+RESULTCPU stock 48
+        !! proxy at 76% of its cores: compare per_core, not throughput
+        !! proxy at 81% of its cores: compare per_core, not throughput
+    affinity 191244
+RESULTEFF affinity 31410
+RESULTP99 affinity 10554
+RESULTCPU affinity 76
+        !! proxy at 58% of its cores: compare per_core, not throughput
+        !! proxy at 48% of its cores: compare per_core, not throughput
+    q8 169627
+RESULTEFF q8 44211
+RESULTP99 q8 9599
+RESULTCPU q8 48
+--- round 5/6   order: rfs defer stock affinity q8 rps ---
+        !! proxy at 55% of its cores: compare per_core, not throughput
+        !! proxy at 53% of its cores: compare per_core, not throughput
+    rfs 193628
+RESULTEFF rfs 45378
+RESULTP99 rfs 9782
+RESULTCPU rfs 53
+        !! proxy at 65% of its cores: compare per_core, not throughput
+        !! proxy at 66% of its cores: compare per_core, not throughput
+    defer 200968
+RESULTEFF defer 38099
+RESULTP99 defer 9079
+RESULTCPU defer 65
+        !! proxy at 57% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    stock 189165
+RESULTEFF stock 43254
+RESULTP99 stock 10070
+RESULTCPU stock 55
+        !! proxy at 84% of its cores: compare per_core, not throughput
+        !! proxy at 61% of its cores: compare per_core, not throughput
+    affinity 151891
+RESULTEFF affinity 31072
+RESULTP99 affinity 10029
+RESULTCPU affinity 61
+        !! proxy at 56% of its cores: compare per_core, not throughput
+        !! proxy at 51% of its cores: compare per_core, not throughput
+    q8 185518
+RESULTEFF q8 44901
+RESULTP99 q8 10938
+RESULTCPU q8 51
+        !! proxy at 56% of its cores: compare per_core, not throughput
+        !! proxy at 57% of its cores: compare per_core, not throughput
+    rps 190649
+RESULTEFF rps 41647
+RESULTP99 rps 10808
+RESULTCPU rps 56
+--- round 6/6   order: defer stock affinity q8 rps rfs ---
+        !! proxy at 60% of its cores: compare per_core, not throughput
+        !! proxy at 61% of its cores: compare per_core, not throughput
+    defer 185576
+RESULTEFF defer 38668
+RESULTP99 defer 11225
+RESULTCPU defer 60
+        !! proxy at 53% of its cores: compare per_core, not throughput
+        !! proxy at 56% of its cores: compare per_core, not throughput
+    stock 181850
+RESULTEFF stock 42609
+RESULTP99 stock 10972
+RESULTCPU stock 53
+        !! proxy at 69% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    affinity 175091
+RESULTEFF affinity 29808
+RESULTP99 affinity 10669
+RESULTCPU affinity 69
+        !! proxy at 57% of its cores: compare per_core, not throughput
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    q8 199848
+RESULTEFF q8 45139
+RESULTP99 q8 9641
+RESULTCPU q8 55
+        !! proxy at 60% of its cores: compare per_core, not throughput
+        !! proxy at 61% of its cores: compare per_core, not throughput
+    rps 182173
+RESULTEFF rps 37862
+RESULTP99 rps 10215
+RESULTCPU rps 60
+        !! proxy at 55% of its cores: compare per_core, not throughput
+        !! proxy at 56% of its cores: compare per_core, not throughput
+    rfs 196730
+RESULTEFF rfs 44159
+RESULTP99 rfs 10780
+RESULTCPU rfs 55
+(full per-run detail in /root/zl4-bench/logs/main-full.log)
+
+=== 6 fresh invocations at 8 workers, over a NIC ===
+cases: stock affinity q8 rps rfs defer
+--- throughput (req/s) at this load point ---
+stock      n=6  median   189165  min   180798  max   201321  spread 10.2%
+affinity   n=6  median   189463  min   151891  max   199399  spread 23.8%
+q8         n=6  median   185518  min   169627  max   202722  spread 16.3%
+rps        n=6  median   182173  min   179028  max   190649  spread 6.1%
+rfs        n=6  median   190083  min   181746  max   201508  spread 9.8%
+defer      n=6  median   190451  min   166992  max   203104  spread 17.8%
+
+stock    -> affinity  +0.2%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        -1.9%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  +2.1%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       -3.7%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs       +0.5%   <- RFS on top of stock: steer to the recvmsg CPU
+stock    -> defer     +0.7%   <- deferred IRQs on top of stock: more batching, more latency
+AGG RESULT stock 6 189165 180798 201321
+AGG RESULT affinity 6 189463 151891 199399
+AGG RESULT q8 6 185518 169627 202722
+AGG RESULT rps 6 182173 179028 190649
+AGG RESULT rfs 6 190083 181746 201508
+AGG RESULT defer 6 190451 166992 203104
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=6  median    43254  min    42609  max    46855  spread 9.1%
+affinity   n=6  median    30801  min    29808  max    31410  spread 5.1%
+q8         n=6  median    44847  min    44211  max    46550  spread 5.0%
+rps        n=6  median    37862  min    36310  max    41647  spread 12.8%
+rfs        n=6  median    45378  min    43030  max    46464  spread 7.4%
+defer      n=6  median    38018  min    37558  max    38668  spread 2.9%
+
+stock    -> affinity  -28.8%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        +3.7%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  -31.3%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       -12.5%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs       +4.9%   <- RFS on top of stock: steer to the recvmsg CPU
+stock    -> defer     -12.1%   <- deferred IRQs on top of stock: more batching, more latency
+AGG RESULTEFF stock 6 43254 42609 46855
+AGG RESULTEFF affinity 6 30801 29808 31410
+AGG RESULTEFF q8 6 44847 44211 46550
+AGG RESULTEFF rps 6 37862 36310 41647
+AGG RESULTEFF rfs 6 45378 43030 46464
+AGG RESULTEFF defer 6 38018 37558 38668
+
+--- worst p99 (us) at this load point: lower is better, a positive gap is a latency COST ---
+stock      n=6  median    10070  min     5936  max    10972  spread 45.9%
+affinity   n=6  median    10111  min     8278  max    10669  spread 22.4%
+q8         n=6  median    10318  min     9599  max    11487  spread 16.4%
+rps        n=6  median    10215  min     8162  max    12705  spread 35.8%
+rfs        n=6  median     9782  min     9071  max    11475  spread 20.9%
+defer      n=6  median     9979  min     9079  max    11225  spread 19.1%
+
+stock    -> affinity  +0.4%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        +2.5%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  -2.0%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       +1.4%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs       -2.9%   <- RFS on top of stock: steer to the recvmsg CPU
+stock    -> defer     -0.9%   <- deferred IRQs on top of stock: more batching, more latency
+AGG RESULTP99 stock 6 10070 5936 10972
+AGG RESULTP99 affinity 6 10111 8278 10669
+AGG RESULTP99 q8 6 10318 9599 11487
+AGG RESULTP99 rps 6 10215 8162 12705
+AGG RESULTP99 rfs 6 9782 9071 11475
+AGG RESULTP99 defer 6 9979 9079 11225
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+stock      n=6  median       53  min       48  max       55  spread 12.7%
+affinity   n=6  median       76  min       61  max       82  spread 25.6%
+q8         n=6  median       51  min       47  max       56  spread 16.1%
+rps        n=6  median       56  min       55  max       62  spread 11.3%
+rfs        n=6  median       53  min       48  max       55  spread 12.7%
+defer      n=6  median       61  min       55  max       67  spread 17.9%
+
+stock    -> affinity  +43.4%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        -3.8%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  +49.0%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       +5.7%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs       +0.0%   <- RFS on top of stock: steer to the recvmsg CPU
+stock    -> defer     +15.1%   <- deferred IRQs on top of stock: more batching, more latency
+AGG RESULTCPU stock 6 53 48 55
+AGG RESULTCPU affinity 6 76 61 82
+AGG RESULTCPU q8 6 51 47 56
+AGG RESULTCPU rps 6 56 55 62
+AGG RESULTCPU rfs 6 53 48 55
+AGG RESULTCPU defer 6 61 55 67
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
+
+q8 is the textbook configuration — as many queues as cores that service them,
+each queue's interrupt on its own core — and affinity is NOT: affinity keeps all
+sixteen queues and maps them two per worker core. stock -> q8 is therefore the
+question "does the textbook beat doing nothing", and stock -> affinity never was.
+If q8 lands at stock, stock IS the textbook configuration reached without a
+command: the proxy transmits on W queues, receive mirrors onto them, and the
+driver's own hints put them on the worker cores. q8 -> affinity then isolates
+the queue count at equal locality.
+
+rps, rfs and defer are each stock plus one software knob, so each gap against
+stock isolates that knob. RPS and RFS are the steering the guides add on top of
+RSS; on this device receive already lands on the owning worker's core, so RPS
+can only move packets away from it and RFS can only agree with where they are.
+defer is the batching lever without the queue count: if stock wins on polls per
+packet, deferring the interrupt should win more, and the p99 table shows what
+that costs.

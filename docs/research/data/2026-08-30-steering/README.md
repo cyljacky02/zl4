@@ -135,7 +135,10 @@ requests per core-second of proxy CPU:
 | `baseline` | 27,851 | 26,052 | 29,348 | 11.2% |
 
 - `stock -> affinity` **−28.9%** — tuning costs nearly a third of per-core
-  efficiency against the state the box boots in
+  efficiency against the state the box boots in. *(Narrowed by the third
+  rental, `../2026-08-30-textbook/`: `affinity` is two queues per core, not the
+  textbook's one, and the textbook configuration itself measures the same as
+  `stock`. This gap is the cost of the queue split, not of tuning.)*
 - `baseline -> affinity` **+20.2%** — the old headline, reproduced in kind, and
   measured against a state nobody is in
 - `affinity -> steer` **−1.8%** — the CBPF gap, previously +5.5%, now slightly

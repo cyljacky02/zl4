@@ -237,24 +237,33 @@ fallback; the proxy will fail to start and say so.
 
 ## Tuning
 
-**On a virtio-net guest, do nothing. Check, then leave the NIC alone.**
+**On a virtio-net guest the box boots in the textbook configuration. Check it,
+then leave the NIC alone.**
 
 An earlier version of this section recommended pinning the NIC's queue
 interrupts to the worker cores and called it the largest single factor measured,
-worth +32.6% requests per core. **That was measured against the wrong baseline
-and the advice was backwards.** Re-measured on 2026-08-30 against a stock NIC —
-the box exactly as it boots, no commands run — the same pinning is **-28.9%
-requests per core**, over five fresh invocations with non-overlapping ranges
-(ADR-0016, and `docs/research/data/2026-08-30-steering/`).
+worth +32.6% requests per core. **That was measured against the wrong baseline,
+and the recipe it recommended is not the textbook's.** Re-measured on 2026-08-30
+against a stock NIC — the box exactly as it boots, no commands run — that
+recipe, which maps all sixteen queues two per worker core, is **-28.8% requests
+per core**, on two rentals with non-overlapping ranges. The textbook
+configuration itself — as many queues as worker cores, each queue's interrupt on
+its own core, `ethtool -L combined $W` plus 1:1 pinning — measures **the same as
+stock** (+3.7%, inside stock's own spread). ADR-0016 has both;
+`docs/research/data/2026-08-30-textbook/` has the logs, and
+`docs/research/2026-08-30-textbook-nic-tuning-on-virtio-net.md` has the
+kernel-source explanation.
 
-The reason is that the locality is already there. Without `VIRTIO_NET_F_RSS`
-this device does not hash: it steers each flow's packets back to the queue the
-guest transmitted that flow on. `virtio_net` installs a 1:1 CPU-to-queue XPS map
-and matching IRQ hints at boot, so a proxy whose workers sit on cores `0..W-1`
-already transmits on exactly *W* queues and already receives their interrupts on
-exactly those cores. Pinning all sixteen queues onto eight cores does not add
-locality — it halves the traffic per queue and so halves the NAPI batching, and
-costs three times as many receive softirqs for the same work.
+The reason is that stock already *is* that configuration. Without
+`VIRTIO_NET_F_RSS` this device does not hash: it steers each flow's packets back
+to the queue the guest transmitted that flow on. `virtio_net` installs a 1:1
+CPU-to-queue XPS map and matching IRQ hints at boot, so a proxy whose workers
+sit on cores `0..W-1` already transmits on exactly *W* queues and already
+receives their interrupts on exactly those cores. And because this device
+negotiates no interrupt moderation, how much each interrupt batches is set by
+the per-queue packet rate alone: two queues per core halves it, and each
+interrupt then carries 2.4 packets instead of 6.8 — 2.8x the interrupts for the
+same 1.97 receive packets per request.
 
 **What to actually do.** Confirm your workers are on cores `0..W-1` (`affinity
 on`, which is the default) and that the NIC has at least as many queues as you
@@ -279,10 +288,14 @@ channel count does not re-run the driver's affinity setup. Bounce it:
 <details>
 <summary>The pinning recipe this section used to recommend, kept for the record</summary>
 
-Measured at -28.9% requests per core against leaving the NIC alone. It is here
-because it is still the right thing on a NIC whose XPS map has been cleared, and
-because ADR-0016's `baseline -> affinity` figure of +20.2% is real against that
-state. Stop `irqbalance` first or it will drift the affinities back:
+Measured at -28.9% and -28.8% requests per core against leaving the NIC alone:
+it pins sixteen queues two per worker core, and the cost is the split, not the
+pinning. It is here because it is still the right thing on a NIC whose XPS map
+has been cleared, and because ADR-0016's `baseline -> affinity` figure of +20.2%
+is real against that state. For the textbook 1:1 layout run `ethtool -L $IF
+combined $W` first — and note the driver's own map after that is two CPUs per
+queue on a 16-vCPU guest, so the loops below are still what makes it 1:1. Stop
+`irqbalance` first or it will drift the affinities back:
 
 ```sh
 systemctl stop irqbalance
@@ -308,18 +321,57 @@ zl4 warns at startup when this host has been doing its receive processing
 somewhere other than the worker cores, so you do not have to remember to check.
 That warning is still the right one: it fires on the state that actually hurts.
 
-**Do not cut the RSS queue count to match the worker count**, which is the
-advice usually given alongside the above. Measured here it was actively harmful:
-`ethtool -L combined 2` at two workers cost 45% of throughput and doubled p99,
-because fewer queues make each poll drain more packets — better CPU efficiency,
-worse latency. It is interrupt *placement* that pays, not queue count.
+**What not to bother with, measured (2026-08-30, third rental).** RPS
+(`rps_cpus` over the worker cores) costs 12.5% per core: the device's interrupt
+rate is unchanged and every redirected packet pays a backlog queue and an IPI,
+to spread work that was already spread. RFS (`rps_sock_flow_entries` +
+`rps_flow_cnt`) measures the same as stock: it records the core that is already
+taking the interrupt. Software interrupt coalescing (`napi_defer_hard_irqs` +
+`gro_flush_timeout` at 50 µs) costs 12%: the timer re-polls sooner than the
+interrupt path already did. Accelerated RFS cannot be configured on
+`virtio_net` at all. The kernel's own `Documentation/networking/scaling.rst`
+calls RPS "probably redundant and unnecessary" once each core has its own
+receive queue, and here each core does.
 
-**`reuseport_steer cpu`** goes one step further, handing each connection to the
-worker on the core that took its interrupt. It is off by default: on top of the
-IRQ pinning above it measured +5.5% requests per core, which did not clear that
-configuration's own 12.6% run-to-run spread. It is only correct where the
-interrupts are already on the worker cores, so do the pinning first or it will
-steer worse than the default hash.
+**Queue count.** Cutting to the worker count with 1:1 pinning is the textbook
+case above and measures the same as stock. Cutting far below it batches harder
+and trades latency for CPU: `ethtool -L combined 2` at two workers cost 45% of
+throughput and doubled p99 at 35% proxy CPU. Spreading one core's flows over
+*more* than one queue is what costs — the -28.8% above is exactly that. It is
+queues *per core* that matters, and one is the number.
+
+**Two limits appear under load, both per queue, neither in the guest.** At
+1,536 connections every eight-queue configuration (`stock`, the textbook,
+RPS) plateaus at 211–216k req/s with the proxy at 35–47% of its cores,
+receiving 34–38 packets per interrupt; the sixteen-queue recipe above reaches
+261k at 83%. The device hands each queue about 53k packets/s each way and no
+more, whatever the guest does — so on this host **the queues your workers
+transmit on are a throughput ceiling**, roughly 27k req/s of this workload per
+queue, and past it more queues buy throughput at about twice the CPU per
+request. And at 3,072 client connections the proxy carries 6,144 flows through
+its tap, past the Linux `tun` driver's 4,096-flow table: the unrecorded third
+falls back to a hash over every queue, `stock` starts taking interrupts on
+cores 8–15 and drops from 72k to 47k per core. A proxy that must hold more than
+~2,000 client connections on this host should expect that; the sixteen-on-eight
+recipe is the one layout immune to it. Both are inferred about the host from
+guest-side symptoms (`docs/research/data/2026-08-30-textbook/`); the reference
+backend runs one `vhost` thread per queue pair and a 4,096-entry flow table,
+which is the parsimonious reading.
+
+**On a physical NIC none of this transfers unchanged.** An RSS NIC hashes each
+flow to a queue regardless of which core owns the socket, so the locality this
+device gives away for free has to be built there — accelerated RFS, ntuple
+filters, or `reuseport_steer cpu` below — and its hardware interrupt moderation
+batches by time, so splitting queues costs far less. The same experiment there
+may well have the opposite sign; it has not been run.
+
+**`reuseport_steer cpu`** hands each connection to the worker on the core that
+took its interrupt. It is off by default: measured on top of a NIC whose
+interrupts already sit on the worker cores it was +5.5% and then -1.8% requests
+per core, both inside the run-to-run spread. It is only correct where each
+worker's core already takes the interrupts for its own connections — which
+stock does here — and on an RSS NIC it is the mechanism that would create that
+alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
 plus about 136 bytes per connection slot and 92 per UDP session slot. Default
@@ -548,14 +600,17 @@ The design is built for shared-nothing scaling and demonstrably scales to eight
 workers, on loopback and over a real NIC. Two things below are now measured, one
 remains unverified, and one is still unimplemented:
 
-* **NIC interrupt locality — measured twice, and the second measurement
-  reversed it.** Reported here as +32.6% requests per core for no zl4 change at
-  all; re-measured 2026-08-30 against a stock NIC rather than against one whose
-  XPS map the benchmark had itself cleared, the same tuning is **-28.9%**. On
-  virtio-net the driver's own defaults already put each worker's receive
-  interrupts on that worker's core, because the device mirrors the transmit
-  queue rather than hashing. **Tuning** above now says to check and leave it
-  alone; ADR-0016 has both measurements and why they differ.
+* **NIC interrupt locality — measured three times.** Reported here as +32.6%
+  requests per core for no zl4 change at all; re-measured 2026-08-30 against a
+  stock NIC rather than against one whose XPS map the benchmark had itself
+  cleared, the same recipe is **-28.9%**; measured a third time the same day
+  against the textbook configuration it was standing in for, the recipe is two
+  queues per core and *that* is the whole cost — the textbook's one queue per
+  core measures the same as stock. On virtio-net the driver's own defaults
+  already put each worker's receive interrupts on that worker's core, because
+  the device mirrors the transmit queue rather than hashing. **Tuning** above
+  now says to check and leave it alone; ADR-0016 has all three measurements
+  and why they differ.
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering — built, measured, off by
   default.** A classic BPF program returning `raw_smp_processor_id()` makes the
   kernel hand each connection to the worker already running on the CPU that took
