@@ -69,6 +69,18 @@ case $METRIC in
   RESULTEFF) echo; echo "--- per-core efficiency (req/s per core of proxy cpu) ---" ;;
 esac
 grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
+  # A gap whose two sides did not both run is NOT zero, and printing it as
+  # "+0.0%" next to the label "WHAT TUNING IS WORTH" would be this harness
+  # reporting an empty result as a measurement — the failure ADR-0010 was
+  # written against ("fails loudly rather than reporting an empty median").
+  function gap(a, b, note) {
+    if (!(a in M) || !(b in M)) {
+      printf "%-8s -> %-9s   n/a     !! %s did not run; this gap was NOT measured\n", \
+        a, b, (a in M) ? b : a
+      return
+    }
+    printf "%-8s -> %-9s %+.1f%%   <- %s\n", a, b, (M[b] - M[a]) * 100 / M[a], note
+  }
   { k = $2; c = ++n[k]; v[k SUBSEP c] = $3 }
   END {
     split("stock baseline affinity steer ports", order, " ")
@@ -86,18 +98,13 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
         m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \
         (v[m SUBSEP c] ? (v[m SUBSEP c] - v[m SUBSEP 1]) * 100 / v[m SUBSEP c] : 0)
     }
-    printf "\nstock    -> affinity  %+.1f%%   <- WHAT TUNING IS WORTH to an operator\n", \
-      (M["stock"] ? (M["affinity"] - M["stock"]) * 100 / M["stock"] : 0)
-    printf "baseline -> affinity  %+.1f%%   <- same, against XPS-off; OVERSTATES the win\n", \
-      (M["baseline"] ? (M["affinity"] - M["baseline"]) * 100 / M["baseline"] : 0)
-    printf "stock    -> baseline  %+.1f%%   <- cost of `untune` clearing XPS; not a tuning result\n", \
-      (M["stock"] ? (M["baseline"] - M["stock"]) * 100 / M["stock"] : 0)
-    printf "affinity -> steer     %+.1f%%   <- what the CBPF program adds on top  [CLEAN]\n", \
-      (M["affinity"] ? (M["steer"] - M["affinity"]) * 100 / M["affinity"] : 0)
-    printf "steer    -> ports     %+.1f%%   <- CONFOUNDED, see below\n", \
-      (M["steer"] ? (M["ports"] - M["steer"]) * 100 / M["steer"] : 0)
-    printf "baseline -> ports     %+.1f%%   <- everything together\n", \
-      (M["baseline"] ? (M["ports"] - M["baseline"]) * 100 / M["baseline"] : 0)
+    printf "\n"
+    gap("stock",    "affinity", "WHAT TUNING IS WORTH to an operator")
+    gap("baseline", "affinity", "same, against XPS-off; OVERSTATES the win")
+    gap("stock",    "baseline", "cost of `untune` clearing XPS; not a tuning result")
+    gap("affinity", "steer",    "what the CBPF program adds on top  [CLEAN]")
+    gap("steer",    "ports",    "CONFOUNDED, see below")
+    gap("baseline", "ports",    "everything together")
   }
 '
 done

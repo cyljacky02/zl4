@@ -7,8 +7,8 @@
 # 2026-08-30 logs, where "cores 8-15 take zero" read as "queues 8-15 are idle"
 # and the IRQ dump showed all sixteen carrying millions.
 #
-# Everything here is read-only except `driverdefault` and `xpsoff`, which are
-# named for what they write.
+# Everything here is read-only except `driverdefault`, `xpsoff` and `xpson`,
+# which are named for what they write.
 #
 # Snapshots keep the RAW text of /proc/interrupts and `ethtool -S` rather than a
 # parsed summary, because the parse is the part most likely to be wrong and the
@@ -17,14 +17,15 @@
 # Subcommands:
 #   feat                        virtio feature bitmap + whether RSS is negotiated
 #   state <iface>               XPS map, IRQ affinity wanted vs effective, RPS
-#   driverdefault <iface>       ethtool -L combined MAX and NOTHING else, so the
-#                               driver's own virtnet_set_affinity map is what
-#                               gets observed. This is NOT what nic-proxy.sh's
-#                               `untune` leaves behind: that calls the same
-#                               ethtool and then overwrites the affinities and
-#                               clears XPS, so `baseline` runs with XPS OFF, not
-#                               with XPS at the driver default.
+#   driverdefault <iface>       bounce the channel count so virtnet_set_affinity
+#                               reinstalls the driver's own IRQ hints and 1:1
+#                               XPS map, then ASSERT the map is back. This is
+#                               NOT what nic-proxy.sh's `untune` leaves behind:
+#                               that clears XPS by hand and never restores it,
+#                               so `baseline` runs with XPS OFF rather than at
+#                               the driver default.
 #   xpsoff <iface>              clear every tx queue's xps_cpus
+#   xpson <iface>               install a 1:1 cpu-to-queue xps map
 #   qsnap <tag> <phase> <iface> raw per-queue counters
 #   qreport <tag> <iface>       deltas between phase 0 and phase 1
 set -u
@@ -36,6 +37,20 @@ shift || true
 # interface's queues counted into this one's. nic-proxy.sh scopes its IRQ writes
 # the same way and for the same reason.
 vdev() { basename "$(readlink -f "/sys/class/net/$1/device" 2>/dev/null)" 2>/dev/null; }
+
+# Transmit queue indices in NUMERIC order. Every caller here needs this and none
+# of them may use glob order: `tx-*` sorts tx-0 tx-1 tx-10 ... tx-2, and a
+# counter over that order mismaps half the queues. That defect survived a whole
+# measured run of this benchmark once, so it gets one implementation rather than
+# four spellings.
+txq() { ls -d /sys/class/net/"$1"/queues/tx-* 2>/dev/null | sed 's/.*tx-//' | sort -n; }
+rxq() { ls -d /sys/class/net/"$1"/queues/rx-* 2>/dev/null | sed 's/.*rx-//' | sort -n; }
+
+# The queue count the interface is CURRENTLY set to, which is the second
+# `Combined:` in `ethtool -l` output — the first is the pre-set maximum. Taking
+# the first would let a "restore" silently raise the queue count on any host
+# running below its maximum.
+curq() { ethtool -l "$1" 2>/dev/null | awk '/^Current hardware settings:/ { cur = 1 } cur && /^Combined:/ { print $2; exit }'; }
 
 case "$cmd" in
 
@@ -75,12 +90,12 @@ state)
   # Sorted numerically, not by glob order: `tx-*` sorts tx-0 tx-1 tx-10 ... tx-2,
   # and reading them in that order is how the mismap that spoiled the last run's
   # `affinity` case stayed invisible in the logs it was recorded in.
-  for q in $(ls -d /sys/class/net/"$IF"/queues/tx-* 2>/dev/null | sed 's/.*tx-//' | sort -n); do
+  for q in $(txq "$IF"); do
     p=/sys/class/net/$IF/queues/tx-$q
     echo "  tx-$q xps_cpus=$(cat "$p/xps_cpus" 2>/dev/null) xps_rxqs=$(cat "$p/xps_rxqs" 2>/dev/null)"
   done
   echo "--- rps ---"
-  for q in $(ls -d /sys/class/net/"$IF"/queues/rx-* 2>/dev/null | sed 's/.*rx-//' | sort -n); do
+  for q in $(rxq "$IF"); do
     echo "  rx-$q rps_cpus=$(cat /sys/class/net/"$IF"/queues/rx-$q/rps_cpus 2>/dev/null)"
   done
   echo "--- irq affinity (wanted vs effective) ---"
@@ -109,19 +124,36 @@ driverdefault)
   # and an earlier version of THIS subcommand had the same bug — it reported
   # "driver default restored" over four measured runs that were all XPS-off.
   IF=$1
-  MAXQ=$(ethtool -l "$IF" 2>/dev/null | awk '/^Combined/ { print $2; exit }')
-  if [ -n "${MAXQ:-}" ] && [ "$MAXQ" -gt 1 ]; then
-    ethtool -L "$IF" combined $(( MAXQ - 1 )) 2>&1 | sed 's/^/  /'
-    ethtool -L "$IF" combined "$MAXQ" 2>&1 | sed 's/^/  /'
-  else
-    echo "  !! combined=${MAXQ:-unknown}: cannot bounce the channel count, XPS not reinstalled" >&2
+  # irqbalance is stopped here as well as in `tune`, so the `stock` case does
+  # not differ from the tuned cases in whether a daemon is drifting IRQs
+  # underneath it. `tune` stops it and never restarts it, so without this line
+  # only a `stock` that ran before the session's first `tune` would see it
+  # running — which is one case in one round of the rotation, and the kind of
+  # asymmetry that shows up as an unexplained outlier in exactly one round.
+  if pgrep -x irqbalance >/dev/null; then
+    systemctl stop irqbalance 2>/dev/null || pkill -x irqbalance 2>/dev/null
+    echo "  stopped irqbalance"
   fi
-  echo "driver default restored on $IF (combined=${MAXQ:-unknown}): IRQ affinity and XPS are now the driver's own"
-  echo -n "  xps now: "
-  for q in $(ls -d /sys/class/net/"$IF"/queues/tx-* 2>/dev/null | sed 's/.*tx-//' | sort -n); do
-    printf 'tx-%s=%s ' "$q" "$(cat /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null)"
+  CURQ=$(curq "$IF")
+  if [ -z "${CURQ:-}" ] || [ "$CURQ" -le 1 ]; then
+    echo "!! combined=${CURQ:-unknown} on $IF: cannot bounce the channel count, XPS NOT reinstalled" >&2
+    exit 1
+  fi
+  ethtool -L "$IF" combined $(( CURQ - 1 )) 2>&1 | sed 's/^/  /'
+  ethtool -L "$IF" combined "$CURQ" 2>&1 | sed 's/^/  /'
+  # Assert rather than announce. "driver default restored" printed over a NIC
+  # that was still XPS-off is precisely how four runs of this experiment came to
+  # be labelled as something they were not.
+  MAP=""
+  for q in $(txq "$IF"); do
+    MAP="$MAP tx-$q=$(cat /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null)"
   done
-  echo
+  case "$MAP" in
+    *[1-9a-f]*) echo "driver default restored on $IF (combined=$CURQ); xps:$MAP" ;;
+    *) echo "!! $IF: bounced the channel count and XPS is still empty:$MAP" >&2
+       echo "!! the driver did not reinstall its map — do not read any run made in this state" >&2
+       exit 1 ;;
+  esac
   ;;
 
 xpsoff)
@@ -133,11 +165,15 @@ xpsoff)
   echo "xps cleared on $n tx queues of $IF"
   ;;
 
-# Install a 1:1 CPU-to-queue XPS map explicitly. Needed because the driver's own
-# map is NOT what a fresh interface carries here — measured 2026-08-30: every
-# tx-*/xps_cpus reads 0000 on this host both at boot and after `ethtool -L`.
+# Install a 1:1 CPU-to-queue XPS map explicitly.
 #
-# Without this, transmit-queue selection falls through to `skb_tx_hash`, which
+# NOT because the driver lacks one — it installs exactly this map at boot
+# (measured 2026-08-30: a fresh boot reads tx-0=0001 ... tx-15=8000). This
+# exists because once anything has cleared XPS by hand, `driverdefault` is the
+# only way back, and an experiment should be able to state the map it ran under
+# rather than inherit whatever the previous case left.
+#
+# Without a map, transmit-queue selection falls through to `skb_tx_hash`, which
 # hashes the socket's random `sk_txhash`. That makes the transmit queue
 # independent of the sending CPU, which silently voids any experiment that
 # moves the senders between cores to see where transmit goes — the queue was
@@ -149,7 +185,7 @@ xpson)
   NC=$(nproc)
   [ "$NC" -gt 32 ] && { echo "!! $NC cpus exceeds the single-word mask this writes" >&2; exit 1; }
   n=0
-  for q in $(ls -d /sys/class/net/"$IF"/queues/tx-* 2>/dev/null | sed 's/.*tx-//' | sort -n); do
+  for q in $(txq "$IF"); do
     p=/sys/class/net/$IF/queues/tx-$q
     [ -w "$p/xps_cpus" ] || continue
     # Indexed by the queue's own NAME, never by glob order: `tx-*` sorts tx-0
@@ -163,7 +199,12 @@ xpson)
 qsnap)
   TAG=$1; PH=$2; IF=$3
   V=$(vdev "$IF")
-  grep -E "$V-(input|output)\." /proc/interrupts > "/tmp/probe-$TAG.irq$PH"
+  # The CPU-column header is kept with the rows. The row format is
+  # "<irq>: <one count per CPU> <chip> <name>", so the delta arithmetic needs to
+  # know where the counts stop, and deriving that from `nproc` is wrong on any
+  # host where the shell's affinity mask is narrower than the online set — the
+  # sum would silently truncate while the shares still totalled 100%.
+  { head -1 /proc/interrupts; grep -E "$V-(input|output)\." /proc/interrupts; } > "/tmp/probe-$TAG.irq$PH"
   ethtool -S "$IF" 2>/dev/null > "/tmp/probe-$TAG.eths$PH"
   date +%s.%N > "/tmp/probe-$TAG.t$PH"
   # Phase 0 opens a window, so drop any phase 1 left behind by a previous run:
@@ -188,8 +229,9 @@ qreport)
   # so the counts are fields 2..NCPU+1 and everything after that is text. NCPU
   # comes from nproc, not from NF, which would sweep the trailing chip name into
   # the sum.
-  NCPU=$(nproc) awk '
-    BEGIN { ncpu = ENVIRON["NCPU"] + 0 }
+  awk '
+    # First line of each file is the CPU header: one field per online CPU.
+    FNR == 1 { if (NR == 1) ncpu = NF; next }
     function key(  n, a) { n = split($0, a, " "); return a[n] }
     function total(  i, t) { t = 0; for (i = 2; i <= ncpu + 1; i++) t += $i + 0; return t }
     FNR == NR { p[key()] = total(); seen[key()] = 1; next }
@@ -231,7 +273,7 @@ qreport)
   ;;
 
 *)
-  echo "usage: nic-probe.sh <feat|state|driverdefault|xpsoff|qsnap|qreport> ..." >&2
+  echo "usage: nic-probe.sh <feat|state|driverdefault|xpsoff|xpson|qsnap|qreport> ..." >&2
   exit 2
   ;;
 esac

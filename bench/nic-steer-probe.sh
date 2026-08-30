@@ -79,6 +79,12 @@ BE_HOST=$SELF gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 off "$TMP/probe.conf"
 scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP/probe.conf" "$PROXY_SSH:/tmp/probe.conf"
 rm -rf "$TMP"
 
+# Runs that failed outright. Counted rather than ignored, because a `run_load`
+# that returns non-zero still leaves the surrounding block printing its heading,
+# and a reader skimming for tables would see a missing one as a formatting
+# quirk rather than as a dropped experiment.
+FAILED=0
+
 # run_load <label> <core-mask>
 #
 # The NIC state is set by the caller BEFORE this runs, and deliberately not
@@ -138,40 +144,50 @@ $SSH "$PROXY_SSH" "bash $RPROBE state $IFACE" 2>&1 | sed 's/^/  /'
 echo
 fi
 
-# --- the four runs with XPS at whatever the host leaves it -------------------
+# --- the four runs with XPS at whatever the preceding phase left -------------
 #
-# Read the TX distribution in these before reading the RX distribution. On this
-# host XPS is off, so `netdev_pick_tx` falls through to `skb_tx_hash` and the
-# transmit queue comes from the socket's random `sk_txhash` — NOT from the
-# sending CPU. Every run below therefore transmits across all 16 queues no
-# matter which cores the workers sit on, which means these runs CANNOT test
-# whether receive follows transmit. They establish the baseline shape and they
-# document why the D1-xps pair below had to be added.
+# READ THE TX DISTRIBUTION IN THESE BEFORE READING THE RX DISTRIBUTION.
+#
+# Whether these runs can answer anything depends on a state they do not set
+# themselves. If XPS is off — which is what the `xps` phase above leaves behind
+# whenever `driverdefault` fails to restore it — then `netdev_pick_tx` falls
+# through to `skb_tx_hash`, the transmit queue comes from the socket's random
+# `sk_txhash` rather than from the sending CPU, and every run below transmits
+# across all 16 queues no matter which cores the workers sit on. Under those
+# conditions these runs CANNOT test whether receive follows transmit, and their
+# RX tables read as a confident refutation of exactly the hypothesis they failed
+# to test.
+#
+# That is not hypothetical: it is what the first recorded pass did, and
+# docs/research/data/2026-08-30-steering/ keeps that log as the worked example.
+# The TX table is the check — if transmit did not move when the senders moved,
+# stop reading. The D1a-xps/D1b-xps pair below states its own map rather than
+# inheriting one, and is the pair to trust.
 
 if want B-D1a; then
 echo "############ B + D1a. XPS as found, senders spread over $W cores ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
-run_load "B/D1a xps-as-found, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))"
+run_load "B/D1a xps-as-found, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 if want D1b; then
 echo "############ D1b. XPS as found, ALL senders collapsed onto cpu0 ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
-run_load "D1b xps-as-found, cpu0 only" "0"
+run_load "D1b xps-as-found, cpu0 only" "0" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 if want D2; then
 echo "############ D2. XPS explicitly cleared, senders over $W cores ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
 $SSH "$PROXY_SSH" "bash $RPROBE xpsoff $IFACE" 2>&1 | sed 's/^/  /'
-run_load "D2 xps-off, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))"
+run_load "D2 xps-off, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 if want D1b-control; then
 echo "############ D1b-control. XPS explicitly cleared, senders on cpu0 ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
 $SSH "$PROXY_SSH" "bash $RPROBE xpsoff $IFACE" >/dev/null 2>&1
-run_load "D1b-control xps-off, cpu0 only" "0"
+run_load "D1b-control xps-off, cpu0 only" "0" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 # --- D1 done properly, with XPS actually installed --------------------------
@@ -195,16 +211,22 @@ echo "############ D1a-xps. XPS 1:1, senders spread over $W cores ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
 $SSH "$PROXY_SSH" "bash $RPROBE xpson $IFACE" 2>&1 | sed 's/^/  /'
 $SSH "$PROXY_SSH" "bash $RPROBE state $IFACE" 2>&1 | grep -E 'tx-[0-9]+ xps' | sed 's/^/  /'
-run_load "D1a-xps xps-1:1, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))"
+run_load "D1a-xps xps-1:1, cpus 0-$(( W - 1 ))" "0-$(( W - 1 ))" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 if want D1b-xps; then
 echo "############ D1b-xps. XPS 1:1, ALL senders collapsed onto cpu0 ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1
 $SSH "$PROXY_SSH" "bash $RPROBE xpson $IFACE" 2>&1 | sed 's/^/  /'
-run_load "D1b-xps xps-1:1, cpu0 only" "0"
+run_load "D1b-xps xps-1:1, cpu0 only" "0" || { FAILED=$(( FAILED + 1 )); echo "  !! ${LINENO}: run_load failed, no table below" >&2; }
 fi
 
 echo "############ restoring the driver default ############"
 $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" 2>&1 | sed 's/^/  /'
+if [ "$FAILED" -gt 0 ]; then
+  echo "!! $FAILED of the load runs above FAILED and printed no table. The blocks"
+  echo "!! they belong to are incomplete; do not read the surviving tables as a"
+  echo "!! comparison against a run that did not happen."
+  exit 1
+fi
 echo "done"
