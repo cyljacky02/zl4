@@ -15,6 +15,10 @@
 #   tune <iface> <W>            queue k's IRQ pair -> cpu k%W, XPS to match.
 #                               Queue count only changes if NIC_QUEUES is set.
 #   untune <iface>              undo `tune` as far as it can be undone
+#   swreset <iface>             RPS, RFS and IRQ deferral all off (the boot state)
+#   rps <iface> <hexmask>       RPS: rps_cpus on every receive queue
+#   rfs <iface> <sock> <flow>   RFS: rps_sock_flow_entries and per-queue rps_flow_cnt
+#   defer <iface> <irqs> <us>   napi_defer_hard_irqs and gro_flush_timeout
 #   start <tag> <conf> <W>      start one zl4, masked to cores 0..W-1
 #   startsplit <tag> <W> <conf-prefix>
 #                               start W single-worker zl4s, each taskset to one core
@@ -58,6 +62,12 @@ info)
   for q in /sys/class/net/"$IF"/queues/rx-*; do
     [ -e "$q/rps_cpus" ] && echo "  $(basename "$q") rps_cpus=$(cat "$q/rps_cpus")"
   done
+  # The rest of the software-steering state, so a run's log says what every
+  # case started from. All zero at boot on this kernel; `swreset` puts them back.
+  echo "--- rfs / irq deferral ---"
+  echo "  rps_sock_flow_entries=$(sysctl -n net.core.rps_sock_flow_entries 2>/dev/null)"
+  echo "  rps_flow_cnt (distinct values over rx queues): $(cat /sys/class/net/"$IF"/queues/rx-*/rps_flow_cnt 2>/dev/null | sort -u | tr '\n' ' ')"
+  echo "  napi_defer_hard_irqs=$(cat /sys/class/net/"$IF"/napi_defer_hard_irqs 2>/dev/null) gro_flush_timeout=$(cat /sys/class/net/"$IF"/gro_flush_timeout 2>/dev/null)"
   ;;
 
 # --- NIC locality tuning -----------------------------------------------------
@@ -90,6 +100,14 @@ tune)
   # loss. Locality is what steering needs, and locality comes from where the
   # IRQs are pinned, not from how many queues exist. So the default keeps every
   # queue and pins them onto the worker cores.
+  #
+  # Measured again 2026-08-30 (third rental) at eight workers: the default —
+  # sixteen queues, two per worker core — is what costs 31% of per-core
+  # efficiency against one queue per core, because each queue then batches
+  # 2.4 packets per interrupt instead of 6.8. `NIC_QUEUES=W` (the `q8` case in
+  # nic.sh) measures the same as `stock`. The default is still every queue,
+  # because `affinity` is the case every earlier number was recorded against;
+  # it is no longer the configuration to recommend.
   #
   # `ethtool -X` is not supported by this virtio-net at all ("Operation not
   # supported"), so the indirection table cannot be reshaped either way; the
@@ -219,6 +237,73 @@ untune)
   echo "untuned $IF: combined=${MAXQ:-unknown}, $n rx irqs back to $ALL, xps OFF (not the driver default)"
   ;;
 
+# --- software steering: RPS, RFS, deferred IRQs -----------------------------
+# The knobs the tuning guides add on top of queue placement, each as its own
+# case in bench/nic.sh so that what it costs on this device is measured rather
+# than assumed. All three are OFF at boot on this kernel — rps_cpus=0, no flow
+# tables, napi_defer_hard_irqs=0, gro_flush_timeout=0, recorded by `info` — so
+# `stock` means "all of these off", and every case starts from `swreset`.
+#
+# Each of these exits non-zero if it wrote nothing, because a case whose setup
+# silently failed is a `stock` run reported under another name.
+swreset)
+  IF=$1
+  n=0
+  for rq in /sys/class/net/"$IF"/queues/rx-*; do
+    [ -w "$rq/rps_cpus" ] && echo 0 > "$rq/rps_cpus" 2>/dev/null && n=$(( n + 1 ))
+    [ -w "$rq/rps_flow_cnt" ] && echo 0 > "$rq/rps_flow_cnt" 2>/dev/null
+  done
+  sysctl -q -w net.core.rps_sock_flow_entries=0 2>/dev/null
+  echo 0 > /sys/class/net/"$IF"/napi_defer_hard_irqs 2>/dev/null
+  echo 0 > /sys/class/net/"$IF"/gro_flush_timeout 2>/dev/null
+  [ "$n" -gt 0 ] || { echo "!! swreset: no rx queue of $IF was writable" >&2; exit 1; }
+  echo "swreset $IF: rps off on $n rx queues, rfs off, irq deferral off"
+  ;;
+
+# RPS: protocol processing for each packet moves to a CPU in the mask chosen by
+# flow hash (get_rps_cpu, net/core/dev.c). On this device the hash is computed
+# in software per packet — nothing negotiated HASH_REPORT — and a packet bound
+# for another CPU goes through that CPU's backlog queue and an IPI. Which CPUs
+# is the caller's choice; nic.sh passes the worker cores, so the CPU budget
+# stays equal to `stock` and only the choice of core moves.
+rps)
+  IF=$1; MASK=$2
+  n=0
+  for rq in /sys/class/net/"$IF"/queues/rx-*; do
+    [ -w "$rq/rps_cpus" ] && echo "$MASK" > "$rq/rps_cpus" 2>/dev/null && n=$(( n + 1 ))
+  done
+  [ "$n" -gt 0 ] || { echo "!! rps: could not write rps_cpus=$MASK on any rx queue of $IF" >&2; exit 1; }
+  echo "rps on $IF: rps_cpus=$(cat /sys/class/net/"$IF"/queues/rx-0/rps_cpus) on $n rx queues"
+  ;;
+
+# RFS: the global socket flow table records the CPU that last called recvmsg
+# on each socket, and get_rps_cpu steers the socket's packets there through
+# the same backlog path. No RPS mask — RFS does not need one, and leaving it
+# off keeps this case one knob away from `stock`.
+rfs)
+  IF=$1; SOCK=$2; FLOW=$3
+  sysctl -q -w net.core.rps_sock_flow_entries="$SOCK" || { echo "!! rfs: sysctl rps_sock_flow_entries=$SOCK failed" >&2; exit 1; }
+  n=0
+  for rq in /sys/class/net/"$IF"/queues/rx-*; do
+    [ -w "$rq/rps_flow_cnt" ] && echo "$FLOW" > "$rq/rps_flow_cnt" 2>/dev/null && n=$(( n + 1 ))
+  done
+  [ "$n" -gt 0 ] || { echo "!! rfs: could not write rps_flow_cnt=$FLOW on any rx queue of $IF" >&2; exit 1; }
+  echo "rfs on $IF: rps_sock_flow_entries=$(sysctl -n net.core.rps_sock_flow_entries), rps_flow_cnt=$(cat /sys/class/net/"$IF"/queues/rx-0/rps_flow_cnt) on $n rx queues"
+  ;;
+
+# Software interrupt coalescing. After a poll that found work, NAPI leaves the
+# interrupt masked and re-polls from an hrtimer every <us> microseconds until
+# <irqs> consecutive polls find nothing (napi_complete_done, net/core/dev.c).
+# It is the one batching knob that exists for a device with no coalescing of
+# its own, and it costs up to <us> of latency per packet to get it.
+defer)
+  IF=$1; IRQS=$2; US=$3
+  echo "$IRQS" > /sys/class/net/"$IF"/napi_defer_hard_irqs 2>/dev/null \
+    && echo $(( US * 1000 )) > /sys/class/net/"$IF"/gro_flush_timeout 2>/dev/null \
+    || { echo "!! defer: could not write napi_defer_hard_irqs/gro_flush_timeout on $IF" >&2; exit 1; }
+  echo "defer on $IF: napi_defer_hard_irqs=$(cat /sys/class/net/"$IF"/napi_defer_hard_irqs) gro_flush_timeout=$(cat /sys/class/net/"$IF"/gro_flush_timeout)ns"
+  ;;
+
 # --- running the proxy -------------------------------------------------------
 # Masked to cores 0..W-1, matching what `startsplit` gets from its per-process
 # `taskset`. zl4's `affinity on` pins each worker to cpu i, but its main, stats
@@ -278,8 +363,29 @@ startsplit)
 # denominator instead of leaving a couple of percent of skew in every CPU
 # figure.
 snap)
-  TAG=$1; PH=$2; W=$3
+  TAG=$1; PH=$2; W=$3; IF=${4:-}
   PIDS=$(tr '\n' ' ' < "/tmp/nic-$TAG.pids")
+  # Packets and receive interrupts over the window, when the caller names the
+  # interface. NET_RX softirq counts alone cannot separate "fewer polls per
+  # packet" from "fewer packets" — a configuration that coalesces ACKs moves
+  # both — and interrupts are the poll count that softirq invocations only
+  # approximate. Both are cheap to read and the ratio between them is the
+  # batching claim in one number.
+  if [ -n "$IF" ]; then
+    rm -f "/tmp/nic-$TAG.pkt$PH" "/tmp/nic-$TAG.irq$PH"
+    if [ -r "/sys/class/net/$IF/statistics/rx_packets" ]; then
+      echo "$(cat "/sys/class/net/$IF/statistics/rx_packets") $(cat "/sys/class/net/$IF/statistics/tx_packets")" > "/tmp/nic-$TAG.pkt$PH"
+    fi
+    VDEV=$(basename "$(readlink -f "/sys/class/net/$IF/device" 2>/dev/null)" 2>/dev/null)
+    if [ -n "${VDEV:-}" ]; then
+      # Sum of every CPU column of every `<vdev>-input.N` row: the counts are
+      # fields 2..NCPU+1 and the trailing fields are text, so the CPU count
+      # comes from the header line rather than from NF.
+      awk -v d="$VDEV" 'NR == 1 { ncpu = NF; next }
+        $0 ~ d "-input\\." { for (i = 2; i <= ncpu + 1; i++) s += $i }
+        END { print s + 0 }' /proc/interrupts > "/tmp/nic-$TAG.irq$PH"
+    fi
+  fi
   # Busy jiffies on the worker cores and on every other core. The proxy is
   # masked to 0..W-1, but softirq is not: it runs wherever the interrupt landed.
   # Untuned, receive processing spreads over all cores and half of it happens
@@ -335,6 +441,17 @@ report)
       }
       printf "PROXYRX total=%d on_worker_cores=%.1f%%\n", tot, (tot ? on * 100 / tot : 0)
     }'
+  # Packets and receive interrupts over the same window, if `snap` was given
+  # the interface. Printed only when both phases have them: a missing side is
+  # missing evidence, not a zero.
+  if [ -s "/tmp/nic-$TAG.pkt0" ] && [ -s "/tmp/nic-$TAG.pkt1" ]; then
+    paste -d' ' "/tmp/nic-$TAG.pkt0" "/tmp/nic-$TAG.pkt1" \
+      | awk '{ printf "PROXYPKT rx=%d tx=%d\n", $3 - $1, $4 - $2 }'
+  fi
+  if [ -s "/tmp/nic-$TAG.irq0" ] && [ -s "/tmp/nic-$TAG.irq1" ]; then
+    paste -d' ' "/tmp/nic-$TAG.irq0" "/tmp/nic-$TAG.irq1" \
+      | awk '{ printf "PROXYIRQ rx_irqs=%d\n", $2 - $1 }'
+  fi
   ;;
 
 stop)

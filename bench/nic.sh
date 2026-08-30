@@ -30,8 +30,10 @@
 #      and measures nothing. Here it steers by the core that took the NIC
 #      interrupt, which is the mechanism as designed.
 #
-# The five cases, at one worker count, same offered load, only the path from
-# wire to worker moving:
+# The cases, at one worker count, same offered load, only the path from wire to
+# worker moving. Five of them as of the second 2026-08-30 rental; the third
+# rental the same day added four more — the textbook configuration itself, and
+# the software steering the textbook adds on top of it:
 #
 #   stock      one zl4, W workers, one reuseport group, and the NIC exactly as
 #              the driver leaves it at boot: virtnet_set_affinity's own IRQ
@@ -62,8 +64,25 @@
 #   ports      W single-worker zl4s on W ports, generator i to port i. No
 #              reuseport group at all — the loopback `ports` case, over a NIC,
 #              and NIC-tuned exactly as `affinity` and `steer`.
+#   q8         `affinity` with the queue count cut to W: `ethtool -L combined
+#              W`, then queue k's IRQ pair to cpu k and XPS to match — 1:1.
+#              THIS is what the tuning guides actually prescribe: as many
+#              queues as cores that will service them, one interrupt per core.
+#              `affinity` is not that — it keeps all sixteen queues and maps
+#              them two per worker core. Named for the eight workers it was
+#              measured at; it is `NIC_QUEUES=W` at any W.
+#   rps        `stock` plus RPS: rps_cpus on every receive queue set to the
+#              worker cores, so protocol processing is spread over them by
+#              flow hash. The worker cores rather than every CPU, so the CPU
+#              budget stays equal to `stock` and only the choice of core moves.
+#   rfs        `stock` plus RFS: net.core.rps_sock_flow_entries and per-queue
+#              rps_flow_cnt, no RPS mask. Each packet is steered to the CPU
+#              that last called recvmsg on its socket.
+#   defer      `stock` plus software interrupt coalescing:
+#              napi_defer_hard_irqs and gro_flush_timeout, the kernel's own
+#              time-based batching for a device that has none of its own.
 #
-# Read as three comparisons, and only the middle one is clean:
+# Read as comparisons, and only some of them are clean:
 #
 #   stock -> affinity      what free NIC tuning is worth TO AN OPERATOR, and
 #                          the only one of these that answers that question.
@@ -120,6 +139,31 @@
 #                          steer by destination port (ntuple filters), which
 #                          virtio-net does not offer.
 #
+#   stock -> q8            whether the textbook, done as written, beats
+#                          leaving the NIC alone. `affinity` was never that
+#                          question. If q8 lands at stock, then stock IS the
+#                          textbook configuration, reached without a command:
+#                          a proxy on cores 0..W-1 transmits on W queues,
+#                          receive mirrors onto those W, and the driver's own
+#                          hints put them on those cores — and stock ->
+#                          affinity was measuring two queues per core against
+#                          one, not tuning against none.
+#
+#   q8 -> affinity         the same locality with one queue per core against
+#                          two. The batching claim, isolated.
+#
+#   stock -> rps, rfs      what the software steering costs on a device where
+#                          receive already lands on the owning worker's core.
+#                          RPS moves about (W-1)/W of packets to a different
+#                          core by hash and pays a backlog queue and an IPI for
+#                          each; RFS should find the packet already on the
+#                          right core and pay only the per-packet lookup.
+#
+#   stock -> defer         whether batching is the lever at all. If stock wins
+#                          on polls per packet, deferring the interrupt should
+#                          win more — and cost latency, which the p99 line
+#                          shows.
+#
 # What this script cannot tell you. It reports one worker count per invocation,
 # and the numbers from a single invocation understate the error bar: repeats
 # inside one invocation share a process, pre-faulted arenas and one page
@@ -133,15 +177,15 @@
 # workstation and copied — there is no toolchain on either host:
 #
 #   load host   /root/zl4-bench/{bench,lib.sh,nic.sh,nic-rounds.sh,nic-scale.sh}
-#               /root/zl4-bench/{nic-steer-probe.sh}
+#               /root/zl4-bench/{nic-load.sh,nic-steer-probe.sh}
 #               /root/zl4-bench/conf/zl4-scale.conf
 #   proxy host  /root/zl4-bench/{zl4,lib.sh,nic-proxy.sh,nic-probe.sh}
 #               + ethtool installed
 #
 # nic-probe.sh is not optional. The `stock` case sets the NIC through it, and a
 # missing copy would leave `stock` running on whatever state the previous case
-# left — tuned, in three of the five rotations — and reporting that as the
-# untuned box. The run checks for it rather than trusting the deploy.
+# left — tuned, in most rotations — and reporting that as the untuned box. The
+# run checks for it rather than trusting the deploy.
 #
 #   zig build --release -Dtarget=x86_64-linux
 #   zig build-exe bench/bench.zig -target x86_64-linux -OReleaseFast -fstrip
@@ -155,9 +199,18 @@
 #   PROXY_SSH=<user@host>  ssh target for control traffic (default root@$PROXY)
 #   RPROXY=<path>     nic-proxy.sh on the proxy host (default as above)
 #   SELF=<vpc-ip>     this host's VPC address (default: autodetected)
-#   ORDER="..."       case order, for the rotation
+#   ORDER="..."       case order, for the rotation; any of the cases above
 #   NIC_QUEUES=n      also cut the NIC to n receive queues in the tuned cases.
 #                     Off by default — see the note in nic-proxy.sh's `tune`.
+#                     `q8` is this at n=W, as its own case.
+#   RPS_MASK=hex      rps_cpus for the `rps` case (default: the worker cores)
+#   RFS_SOCK=n RFS_FLOW=n
+#                     rps_sock_flow_entries and per-queue rps_flow_cnt for
+#                     `rfs` (default 32768 and 2048 — entries over 16 queues,
+#                     the split Documentation/networking/scaling.rst suggests)
+#   DEFER_IRQS=n DEFER_USECS=n
+#                     napi_defer_hard_irqs and gro_flush_timeout for `defer`
+#                     (default 2 and 50)
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
 set -u
 
@@ -200,6 +253,14 @@ CONNS=${CONNS:-48}
 SIZE=${SIZE:-64}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"stock baseline affinity steer ports"}
+# The software-steering cases' knobs. The RPS mask is the worker cores, as a
+# single hex word — correct while W stays under 32, which nic-proxy.sh's `tune`
+# guards for the same reason and no host here approaches.
+RPS_MASK=${RPS_MASK:-$(printf '%x' $(( (1 << (W < 32 ? W : 31)) - 1 )))}
+RFS_SOCK=${RFS_SOCK:-32768}
+RFS_FLOW=${RFS_FLOW:-2048}
+DEFER_IRQS=${DEFER_IRQS:-2}
+DEFER_USECS=${DEFER_USECS:-50}
 
 # This host's VPC address: what the proxy's `server` lines must point at. Taken
 # from the route to the proxy rather than guessed, because these hosts also have
@@ -274,21 +335,48 @@ run_once() {
   local mode=$1 rep=$2
   gen_case_confs "$mode"
 
+  # Every case starts from software steering OFF, whatever the previous case
+  # set. RPS masks, RFS flow tables and IRQ deferral are the boot state on this
+  # kernel (all zero — `info` records it at the top of the run) and nothing in
+  # the NIC setup below touches them, so without this an `rps` case would leak
+  # its mask into the `stock` that follows it in the rotation — and
+  # `driverdefault` would not notice, since it asserts the queue count and the
+  # XPS map, not these.
+  $SSH "$PROXY_SSH" "bash $RPROXY swreset $IFACE" >/dev/null 2>&1 \
+    || { echo "    !! $mode: swreset failed on $IFACE — dropping this run" >&2; return 1; }
+
   case "$mode" in
     # `driverdefault` bounces the channel count to force virtnet_set_affinity to
     # run. Setting the count to the value it already holds is a no-op and would
     # leave whatever the previous case wrote — which is exactly how `untune`
     # came to leave XPS off permanently rather than restoring it.
-    # Checked, unlike the two below, because this one can fail in a way that
-    # still produces a plausible number: a missing nic-probe.sh or a driver that
-    # declined to reinstall its map leaves the NIC in whatever state the
-    # PREVIOUS case set, and three of the five rotations put a tuned case
+    # Checked, unlike `baseline` and the tuned cases, because this one can fail
+    # in a way that still produces a plausible number: a missing nic-probe.sh
+    # or a driver that declined to reinstall its map leaves the NIC in whatever
+    # state the PREVIOUS case set, and most rotations put a tuned case
     # immediately before `stock`. That would report the tuned box as the untuned
     # one and shrink the gap this case exists to measure, silently.
-    stock)    $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
-                || { echo "    !! stock: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
+    # `rps`, `rfs` and `defer` are `stock` plus one knob, so they start here too.
+    stock|rps|rfs|defer)
+              $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
+                || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
+    # The textbook: as many queues as worker cores, then the same 1:1 pinning
+    # `tune` always does — which with W queues IS 1:1 rather than two per core.
+    q8)       $SSH "$PROXY_SSH" "NIC_QUEUES=$W bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
     *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
+  esac
+  # The one knob each software case adds. Its confirmation line goes into the
+  # log rather than /dev/null, so the run records the values it ran under, and
+  # a failed write drops the run: a `rps` whose mask did not take is a `stock`
+  # run under another name.
+  case "$mode" in
+    rps)   $SSH "$PROXY_SSH" "bash $RPROXY rps $IFACE $RPS_MASK" 2>&1 | sed 's/^/    /'
+           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! rps: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
+    rfs)   $SSH "$PROXY_SSH" "bash $RPROXY rfs $IFACE $RFS_SOCK $RFS_FLOW" 2>&1 | sed 's/^/    /'
+           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! rfs: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
+    defer) $SSH "$PROXY_SSH" "bash $RPROXY defer $IFACE $DEFER_IRQS $DEFER_USECS" 2>&1 | sed 's/^/    /'
+           [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! defer: setup failed on $IFACE — dropping this run" >&2; return 1; } ;;
   esac
 
   if [ "$mode" = ports ]; then
@@ -309,7 +397,7 @@ run_once() {
   # orphaned zl4 keeps its socket in the SO_REUSEPORT group, and `start` then
   # overwrites the pid file, so nothing would ever kill it — the next repeat
   # would quietly run against 2xW workers and report the number as its case.
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W" >/dev/null || { stop_proxy; return 1; }
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
 
   local P=()
   rm -f /tmp/nic-rr-*.txt
@@ -325,7 +413,7 @@ run_once() {
   done
   wait "${P[@]}"
 
-  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W" >/dev/null || { stop_proxy; return 1; }
+  $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
 
@@ -355,6 +443,20 @@ run_once() {
   # it — it is the difference between "steering is bad" and "this NIC's RSS is".
   echo "$REP" | sed -n 's/^  rx cpu\([0-9]*\) \([0-9]*\)/\1:\2/p' | tr '\n' ' ' \
     | sed 's/^/    rx_cpu  /; s/$/\n/'
+  # The batching claim in one line: receive packets, hardware receive
+  # interrupts and NET_RX invocations over the window, and packets per
+  # interrupt. Packets per REQUEST is beside it because a configuration that
+  # changes how ACKs coalesce changes the packet count itself, and the softirq
+  # and interrupt counts would follow it for a reason that is not batching.
+  echo "$REP" | awk -v t="$TOTAL" -v el="$(echo "$REP" | awk '/^PROXYCPU/ { print $5 }')" '
+    /^PROXYPKT/ { sub(/rx=/, "", $2); sub(/tx=/, "", $3); rx = $2; tx = $3 }
+    /^PROXYIRQ/ { sub(/rx_irqs=/, "", $2); irq = $2 }
+    /^PROXYRX/  { sub(/total=/, "", $2); nrx = $2 }
+    END {
+      if (rx == "") exit
+      printf "    packets  rx=%d tx=%d over %ss; rx_irqs=%d net_rx=%d; per rx irq: %.1f packets; per request: %.2f rx packets\n", \
+        rx, tx, el, irq, nrx, (irq ? rx / irq : 0), (t * el ? rx / (t * el) : 0)
+    }'
   echo "    backends ${BEPCT}% of ${BACKENDS} cores"
   echo "    gens     ${GENPCT}% of ${LOADGENS} cores"
 
@@ -438,6 +540,8 @@ run_once() {
   [ "$DEFECT" = 0 ] || return 2
   LAST_TOTAL=$TOTAL
   LAST_EFF=$EFF
+  LAST_P99=$P99
+  LAST_CPU=$PCPU
 }
 
 # --- one case: repeat, then emit a single median ----------------------------
@@ -449,12 +553,16 @@ run_once() {
 median_of() { printf '%s\n' "$@" | sort -n | awk '{a[NR] = $1} END {print a[int((NR + 1) / 2)]}'; }
 
 run_case() {
-  local mode=$1 r totals=() effs=() med medeff
+  local mode=$1 r totals=() effs=() p99s=() cpus=() med medeff medp99 medcpu
+  # Named in the full log, so the per-repeat lines below can be attributed to
+  # their case by a reader or a script without inferring it from the RESULT
+  # line that follows them.
+  echo "  case $mode"
   for r in $(seq 1 "$REPEATS"); do
-    LAST_TOTAL=; LAST_EFF=
+    LAST_TOTAL=; LAST_EFF=; LAST_P99=; LAST_CPU=
     run_once "$mode" "$r"
     case $? in
-      0) totals+=("$LAST_TOTAL"); effs+=("$LAST_EFF") ;;
+      0) totals+=("$LAST_TOTAL"); effs+=("$LAST_EFF"); p99s+=("$LAST_P99"); cpus+=("$LAST_CPU") ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
     esac
@@ -466,9 +574,16 @@ run_case() {
   fi
   med=$(median_of "${totals[@]}")
   medeff=$(median_of "${effs[@]}")
-  echo "    median total: $med req/s, $medeff req/s per core  (from ${#totals[@]}/$REPEATS clean repeats)"
+  # Latency and proxy CPU travel with the throughput and per-core figures, as
+  # medians of the same clean repeats: the load sweep needs both to say where
+  # a case saturates and what it pays in p99 to get there.
+  medp99=$(median_of "${p99s[@]}")
+  medcpu=$(median_of "${cpus[@]}")
+  echo "    median total: $med req/s, $medeff req/s per core, worst p99 ${medp99}us, proxy ${medcpu}% of its cores  (from ${#totals[@]}/$REPEATS clean repeats)"
   echo "RESULT $mode $med"
   echo "RESULTEFF $mode $medeff"
+  echo "RESULTP99 $mode $medp99"
+  echo "RESULTCPU $mode $medcpu"
   echo
 }
 

@@ -14,6 +14,7 @@
 # A gap is only real if it is large against the min-max spread reported here.
 #
 # Usage: bench/nic-rounds.sh [workers]    ROUNDS=n REPEATS=n, PROXY=<ip> required.
+#   CASES="..."   which nic.sh cases to rotate (default: the original five)
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,14 +24,25 @@ OUT=$(mktemp)
 
 : "${PROXY:?set PROXY to the VPC address of the proxy host}"
 
-# One rotation per case, so every case leads exactly once per cycle. Adding a
-# case without adding its rotation would leave the new case never leading and
-# one old case leading twice — a position bias in the shape of a result.
-ORDERS=("stock baseline affinity steer ports" \
-        "baseline affinity steer ports stock" \
-        "affinity steer ports stock baseline" \
-        "steer ports stock baseline affinity" \
-        "ports stock baseline affinity steer")
+# One rotation per case, so every case leads exactly once per cycle. The
+# rotations are derived from the list rather than written out: adding a case
+# without adding its rotation would leave the new case never leading and one
+# old case leading twice — a position bias in the shape of a result — and the
+# aggregation below reads the same list, so a case cannot be run and then
+# silently left out of the table. The default is the five cases every number
+# before the third 2026-08-30 rental was recorded against; `q8`, `rps`, `rfs`
+# and `defer` are opt-in, since nine cases at two repeats is most of an hour
+# per cycle.
+CASES=${CASES:-"stock baseline affinity steer ports"}
+read -r -a CASEARR <<< "$CASES"
+NCASES=${#CASEARR[@]}
+[ "$NCASES" -ge 1 ] || { echo "CASES is empty" >&2; exit 1; }
+ORDERS=()
+for (( i = 0; i < NCASES; i++ )); do
+  rot=""
+  for (( j = 0; j < NCASES; j++ )); do rot="$rot ${CASEARR[(i + j) % NCASES]}"; done
+  ORDERS+=("${rot# }")
+done
 NORDERS=${#ORDERS[@]}
 
 # One full cycle by default. The rotation only cancels position bias if every
@@ -63,17 +75,22 @@ echo "(full per-run detail in $FULL)"
 
 echo
 echo "=== $ROUNDS fresh invocations at $W workers, over a NIC ==="
-for METRIC in RESULT RESULTEFF; do
+echo "cases: $CASES"
+for METRIC in RESULT RESULTEFF RESULTP99 RESULTCPU; do
 case $METRIC in
   RESULT)    echo "--- throughput (req/s) at this load point ---" ;;
   RESULTEFF) echo; echo "--- per-core efficiency (req/s per core of proxy cpu) ---" ;;
+  RESULTP99) echo; echo "--- worst p99 (us) at this load point: lower is better, a positive gap is a latency COST ---" ;;
+  RESULTCPU) echo; echo "--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---" ;;
 esac
-grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
-  # A gap whose two sides did not both run is NOT zero, and printing it as
-  # "+0.0%" next to the label "WHAT TUNING IS WORTH" would be this harness
+grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CASES" '
+  # A gap between two cases that were not asked for is not printed. A gap whose
+  # two sides were asked for but did not both run is NOT zero, and printing it
+  # as "+0.0%" next to the label "WHAT TUNING IS WORTH" would be this harness
   # reporting an empty result as a measurement — the failure ADR-0010 was
   # written against ("fails loudly rather than reporting an empty median").
   function gap(a, b, note) {
+    if (!(a in R) && !(b in R)) return
     if (!(a in M) || !(b in M)) {
       printf "%-8s -> %-9s   n/a     !! %s did not run; this gap was NOT measured\n", \
         a, b, (a in M) ? b : a
@@ -83,9 +100,9 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
   }
   { k = $2; c = ++n[k]; v[k SUBSEP c] = $3 }
   END {
-    split("stock baseline affinity steer ports", order, " ")
-    for (o = 1; o <= 5; o++) {
-      m = order[o]; c = n[m]
+    nc = split(cases, order, " ")
+    for (o = 1; o <= nc; o++) {
+      m = order[o]; R[m] = 1; c = n[m]
       if (!c) continue
       for (i = 1; i <= c; i++)
         for (j = i + 1; j <= c; j++)
@@ -97,6 +114,9 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
       printf "%-10s n=%d  median %8d  min %8d  max %8d  spread %.1f%%\n", \
         m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \
         (v[m SUBSEP c] ? (v[m SUBSEP c] - v[m SUBSEP 1]) * 100 / v[m SUBSEP c] : 0)
+      # The same row, machine-readable, for bench/nic-load.sh to collect across
+      # load points. Printed after the gaps so the table reads as a table.
+      agg[++na] = sprintf("AGG %s %s %d %d %d %d", metric, m, c, med, v[m SUBSEP 1], v[m SUBSEP c])
     }
     printf "\n"
     gap("stock",    "affinity", "WHAT TUNING IS WORTH to an operator")
@@ -105,6 +125,12 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
     gap("affinity", "steer",    "what the CBPF program adds on top  [CLEAN]")
     gap("steer",    "ports",    "CONFOUNDED, see below")
     gap("baseline", "ports",    "everything together")
+    gap("stock",    "q8",       "THE TEXTBOOK ITSELF: queues = worker cores, 1:1")
+    gap("q8",       "affinity", "one queue per core -> two, same locality  [CLEAN]")
+    gap("stock",    "rps",      "RPS on top of stock: hash-spread over the worker cores")
+    gap("stock",    "rfs",      "RFS on top of stock: steer to the recvmsg CPU")
+    gap("stock",    "defer",    "deferred IRQs on top of stock: more batching, more latency")
+    for (i = 1; i <= na; i++) print agg[i]
   }
 '
 done
@@ -141,5 +167,22 @@ packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
 directions, so this gap bounds nothing on its own. It is kept as the comparator
 against the loopback ports result, the way scatter is kept in shared.sh: quote
 it with the caveat or not at all.
+
+q8 is the textbook configuration — as many queues as cores that service them,
+each queue's interrupt on its own core — and affinity is NOT: affinity keeps all
+sixteen queues and maps them two per worker core. stock -> q8 is therefore the
+question "does the textbook beat doing nothing", and stock -> affinity never was.
+If q8 lands at stock, stock IS the textbook configuration reached without a
+command: the proxy transmits on W queues, receive mirrors onto them, and the
+driver's own hints put them on the worker cores. q8 -> affinity then isolates
+the queue count at equal locality.
+
+rps, rfs and defer are each stock plus one software knob, so each gap against
+stock isolates that knob. RPS and RFS are the steering the guides add on top of
+RSS; on this device receive already lands on the owning worker's core, so RPS
+can only move packets away from it and RFS can only agree with where they are.
+defer is the batching lever without the queue count: if stock wins on polls per
+packet, deferring the interrupt should win more, and the p99 table shows what
+that costs.
 NOTES
 rm -f "$OUT"
