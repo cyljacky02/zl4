@@ -1,0 +1,255 @@
+#!/bin/bash
+# The proxy half of the two-host NIC benchmark. Runs ON the proxy host; every
+# subcommand is invoked over ssh by `bench/nic.sh`, which runs on the load host.
+#
+# Why a separate script rather than a pile of inline ssh commands: the quoting
+# survives. Bash heredocs and PowerShell here-strings both mangle over ssh, so
+# this is written once, copied with scp, and called with plain arguments.
+#
+# State between subcommands lives in /tmp/nic-<tag>.*, because each ssh call is
+# a fresh shell and the proxy has to outlive the call that started it.
+#
+# Subcommands:
+#   iface <vpc-ip>              print the interface that owns that address
+#   info <iface>                RSS, IRQ and offload state, for the record
+#   tune <iface> <W>            RSS queues = W, IRQ i -> CPU i, XPS to match
+#   untune <iface>              undo `tune` as far as it can be undone
+#   start <tag> <conf> <W>      start one zl4, masked to cores 0..W-1
+#   startsplit <tag> <W> <conf-prefix>
+#                               start W single-worker zl4s, each taskset to one core
+#   snap <tag> <phase>          sample CPU, per-thread and softirq counters
+#   report <tag> <W>            print the deltas between phases 0 and 1
+#   stop <tag>                  kill whatever `start`/`startsplit` left running
+set -u
+
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$B/lib.sh"
+# Everything the proxy half needs is deployed into one directory: this script,
+# lib.sh for the sampling helpers, and the zl4 binary itself.
+ZL4=${ZL4:-$B/zl4}
+
+cmd=${1:-}
+shift || true
+
+# --- interface discovery ----------------------------------------------------
+# The VPC address is the one that matters; the public interface is irrelevant
+# to the measurement and must not be the one that gets tuned.
+case "$cmd" in
+iface)
+  ip -o -4 addr show | awk -v want="$1" '$4 ~ "^"want"/" { print $2; found = 1; exit }
+    END { if (!found) { print "no interface owns " want > "/dev/stderr"; exit 1 } }'
+  ;;
+
+# --- state worth recording next to any number this host produces -------------
+info)
+  IF=$1
+  echo "kernel: $(uname -r)"
+  echo "cores: $(nproc)"
+  echo "iface: $IF"
+  echo "--- ethtool -l ---"; ethtool -l "$IF" 2>&1 | sed 's/^/  /'
+  echo "--- ethtool -x (indirection table) ---"; ethtool -x "$IF" 2>&1 | head -12 | sed 's/^/  /'
+  echo "--- ethtool -k (offloads, abridged) ---"
+  ethtool -k "$IF" 2>/dev/null | grep -E 'tcp-segmentation|generic-receive|large-receive|scatter-gather' | sed 's/^/  /'
+  echo "--- irqs ---"; grep -E "$IF|virtio[0-9]+-(input|output)" /proc/interrupts | sed 's/^/  /'
+  echo "--- irqbalance ---"
+  if pgrep -x irqbalance >/dev/null; then echo "  RUNNING — will fight IRQ pinning"; else echo "  not running"; fi
+  echo "--- rps ---"
+  for q in /sys/class/net/"$IF"/queues/rx-*; do
+    [ -e "$q/rps_cpus" ] && echo "  $(basename "$q") rps_cpus=$(cat "$q/rps_cpus")"
+  done
+  ;;
+
+# --- NIC locality tuning -----------------------------------------------------
+# ADR-0016 calls this the largest free win on real hardware and lists it as
+# untested. It needs no zl4 change at all, which is exactly why it is the
+# baseline that CBPF steering has to beat: steering is only worth code if it
+# buys something on TOP of putting the interrupts in the right place.
+#
+# Three separate things, and they are not interchangeable:
+#   ethtool -L   how many hardware receive queues exist
+#   ethtool -X   which of them the RSS hash actually spreads across
+#   smp_affinity which CPU takes each queue's interrupt
+# Setting only the first leaves the indirection table spreading over queues
+# whose interrupts still land wherever irqbalance last put them.
+tune)
+  IF=$1; W=$2
+  # irqbalance moves IRQs back on its own timer, so pinning without stopping it
+  # decays partway through a run and the result is a mix of two configurations.
+  if pgrep -x irqbalance >/dev/null; then
+    systemctl stop irqbalance 2>/dev/null || pkill -x irqbalance 2>/dev/null
+    echo "stopped irqbalance"
+  fi
+  ethtool -L "$IF" combined "$W" 2>&1 | sed 's/^/  ethtool -L: /' || true
+  ethtool -X "$IF" equal "$W" 2>&1 | sed 's/^/  ethtool -X: /' || true
+
+  # Receive IRQs in queue order, pinned to CPUs 0..W-1 so queue i interrupts
+  # CPU i — which is the correspondence `SO_ATTACH_REUSEPORT_CBPF` then relies
+  # on, since its program returns the CPU that took the interrupt.
+  n=0
+  for irq in $(grep -E "$IF-rx|$IF-input|virtio[0-9]+-input" /proc/interrupts | awk -F: '{gsub(/ /, "", $1); print $1}'); do
+    [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+    echo $(( n % W )) > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null \
+      && echo "  irq $irq -> cpu $(( n % W ))"
+    n=$(( n + 1 ))
+  done
+  [ "$n" = 0 ] && echo "  !! no receive IRQs matched: steering has nothing to be affine to" >&2
+
+  # Transmit side: let each CPU use its own queue, so the reply leaves on the
+  # core that produced it and does not bounce a completion to another core.
+  #
+  # The mask is written as a single hex word, which is only correct while the
+  # bit index stays under 32; past that the kernel wants comma-separated 32-bit
+  # groups and a bare word would silently set the wrong CPUs. No host this
+  # benchmark runs on is near that, so it is a guard rather than a code path.
+  if [ "$W" -gt 32 ]; then
+    echo "  !! W=$W exceeds the single-word xps_cpus mask this writes; skipping XPS" >&2
+  else
+    q=0
+    for tx in /sys/class/net/"$IF"/queues/tx-*; do
+      [ -w "$tx/xps_cpus" ] || continue
+      printf '%x\n' $(( 1 << (q % W) )) > "$tx/xps_cpus" 2>/dev/null
+      q=$(( q + 1 ))
+    done
+  fi
+
+  # RPS is software steering: it would redistribute packets in the kernel and
+  # hide whatever the hardware did, which is the thing being measured.
+  for rq in /sys/class/net/"$IF"/queues/rx-*; do
+    [ -w "$rq/rps_cpus" ] && echo 0 > "$rq/rps_cpus" 2>/dev/null
+  done
+  echo "tuned $IF: $W queues, $n rx irqs pinned, xps set, rps off"
+  ;;
+
+# Undo `tune`. This has to put the IRQ affinities back as well as the queue
+# count, and that is not a detail: `bench/nic-rounds.sh` rotates the case order,
+# so `baseline` runs after `affinity` in three rounds out of four. An untune
+# that restored only the queue count would leave every receive IRQ still pinned
+# to cores 0..W-1, and those three rounds would measure a tuned box under the
+# name `baseline` — the comparison the whole script exists for, quietly
+# reporting that tuning is worth nothing.
+#
+# irqbalance stays stopped on purpose. Restarting it would have it drift the
+# affinities during the run, so `baseline` here means "IRQs spread across every
+# CPU, as the kernel leaves them", not "whatever irqbalance decides minute to
+# minute" — a reproducible baseline rather than a realistic one, and the `info`
+# output records whether irqbalance was running before any of this started.
+untune)
+  IF=$1
+  MAXQ=$(ethtool -l "$IF" 2>/dev/null | awk '/^Combined/ { print $2; exit }')
+  [ -n "${MAXQ:-}" ] && ethtool -L "$IF" combined "$MAXQ" 2>/dev/null
+  [ -n "${MAXQ:-}" ] && ethtool -X "$IF" equal "$MAXQ" 2>/dev/null
+  ALL="0-$(( $(nproc) - 1 ))"
+  n=0
+  for irq in $(grep -E "$IF-rx|$IF-input|virtio[0-9]+-input" /proc/interrupts | awk -F: '{gsub(/ /, "", $1); print $1}'); do
+    [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+    echo "$ALL" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null && n=$(( n + 1 ))
+  done
+  # XPS back to unset, so transmit queue selection returns to the default.
+  for tx in /sys/class/net/"$IF"/queues/tx-*; do
+    [ -w "$tx/xps_cpus" ] && echo 0 > "$tx/xps_cpus" 2>/dev/null
+  done
+  echo "untuned $IF: combined=${MAXQ:-unknown}, $n rx irqs back to $ALL, xps cleared"
+  ;;
+
+# --- running the proxy -------------------------------------------------------
+# Masked to cores 0..W-1, matching what `startsplit` gets from its per-process
+# `taskset`. zl4's `affinity on` pins each worker to cpu i, but its main, stats
+# and health threads would otherwise float across every idle core — so the
+# grouped case would be running on W cores plus change against the split case's
+# W. On loopback that difference alone reversed the verdict at eight workers.
+start)
+  TAG=$1; CONF=$2; W=$3
+  taskset -c "0-$(( W - 1 ))" "$ZL4" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
+  echo $! > "/tmp/nic-$TAG.pids"
+  sleep 2
+  P=$(cat "/tmp/nic-$TAG.pids")
+  kill -0 "$P" 2>/dev/null || { echo "zl4 failed to start:" >&2; cat "/tmp/nic-$TAG.log" >&2; exit 1; }
+  echo "started pid $P"
+  ;;
+
+# The `ports` case: W separate single-worker processes, no reuseport group.
+# Each is taskset to one core because a single-worker zl4 with `affinity on`
+# would pin its one worker to cpu 0 — every process to the same core.
+#
+# taskset pins the WHOLE process, so each proxy's main, stats and health threads
+# land on that same core. That is deliberate and it is what the grouped case
+# must be matched against: on loopback, leaving the grouped case unmasked gave
+# it W cores plus change against the split case's W, and at eight workers that
+# alone reversed the verdict. `start` above is masked to 0..W-1 by its caller
+# for the same reason.
+startsplit)
+  TAG=$1; W=$2; PRE=$3
+  : > "/tmp/nic-$TAG.pids"
+  for i in $(seq 0 $(( W - 1 ))); do
+    taskset -c "$i" "$ZL4" -c "${PRE}-$i.conf" > "/tmp/nic-$TAG-$i.log" 2>&1 &
+    echo $! >> "/tmp/nic-$TAG.pids"
+  done
+  sleep 2
+  while read -r P; do
+    kill -0 "$P" 2>/dev/null || { echo "a split zl4 failed to start:" >&2; cat "/tmp/nic-$TAG"-*.log >&2; exit 1; }
+  done < "/tmp/nic-$TAG.pids"
+  echo "started $(wc -l < "/tmp/nic-$TAG.pids") pids"
+  ;;
+
+# --- sampling ----------------------------------------------------------------
+# Each snapshot records the proxy host's own monotonic clock. The load runs on
+# the other host, so the sampling window is bracketed by two ssh round-trips and
+# is NOT exactly SECS long; `report` divides by the elapsed time recorded here
+# rather than by the requested SECS, which removes the round-trip from the
+# denominator instead of leaving a couple of percent of skew in every CPU
+# figure.
+snap)
+  TAG=$1; PH=$2
+  PIDS=$(tr '\n' ' ' < "/tmp/nic-$TAG.pids")
+  date +%s.%N > "/tmp/nic-$TAG.t$PH"
+  # Whole-process user+system jiffies, summed over every proxy process.
+  for P in $PIDS; do
+    [ -r "/proc/$P/stat" ] && awk '{print $14 + $15}' "/proc/$P/stat"
+  done | awk '{ s += $1 } END { print s + 0 }' > "/tmp/nic-$TAG.cpu$PH"
+  thread_snapshot $PIDS > "/tmp/nic-$TAG.thr$PH"
+  # NET_RX softirqs per CPU: the direct evidence for where the NIC's receive
+  # work actually landed, which is the whole question a loopback run cannot ask.
+  awk '/^ *NET_RX:/ { for (i = 2; i <= NF; i++) printf "%s ", $i; print "" }' /proc/softirqs \
+    > "/tmp/nic-$TAG.rx$PH"
+  echo "snap $PH ok"
+  ;;
+
+report)
+  TAG=$1; W=$2
+  T0=$(cat "/tmp/nic-$TAG.t0"); T1=$(cat "/tmp/nic-$TAG.t1")
+  C0=$(cat "/tmp/nic-$TAG.cpu0"); C1=$(cat "/tmp/nic-$TAG.cpu1")
+  EL=$(awk -v a="$T0" -v b="$T1" 'BEGIN { printf "%.2f", b - a }')
+  USED=$(( C1 - C0 ))
+  # Ceiling is W cores fully busy for the sampled window, in jiffies.
+  echo "PROXYCPU $(awk -v u="$USED" -v w="$W" -v e="$EL" \
+    'BEGIN { printf "%d %.0f %.0f", u, w * e * 100, (w * e * 100 ? u * 100 / (w * e * 100) : 0) }') $EL"
+  echo "PROXYSPREAD $(thread_spread "/tmp/nic-$TAG.thr0" "/tmp/nic-$TAG.thr1" "$W")"
+  # Per-CPU NET_RX deltas, and how concentrated they are on cores 0..W-1.
+  # A run where receive softirqs land off the worker cores is a run where
+  # steering cannot help, and that has to be visible rather than inferred.
+  paste -d' ' "/tmp/nic-$TAG.rx0" "/tmp/nic-$TAG.rx1" | awk -v w="$W" '
+    {
+      n = NF / 2
+      for (i = 1; i <= n; i++) {
+        d = $(n + i) - $i
+        tot += d
+        if (i <= w) on += d
+        if (d > 0) printf "  rx cpu%d %d\n", i - 1, d
+      }
+      printf "PROXYRX total=%d on_worker_cores=%.1f%%\n", tot, (tot ? on * 100 / tot : 0)
+    }'
+  ;;
+
+stop)
+  TAG=$1
+  [ -r "/tmp/nic-$TAG.pids" ] && while read -r P; do kill "$P" 2>/dev/null; done < "/tmp/nic-$TAG.pids"
+  sleep 1
+  pkill -x zl4 2>/dev/null
+  echo "stopped"
+  ;;
+
+*)
+  echo "usage: nic-proxy.sh <iface|info|tune|untune|start|startsplit|snap|report|stop> ..." >&2
+  exit 2
+  ;;
+esac
