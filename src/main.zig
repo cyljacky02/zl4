@@ -107,12 +107,21 @@ fn eq(a: []const u8, b: []const u8) bool {
 /// Warn when this host has been doing its receive processing somewhere other
 /// than the cores the workers run on.
 ///
-/// This is the largest single throughput factor measured on real hardware and
-/// it is entirely outside zl4: pinning the NIC's queue interrupts onto the
-/// worker cores was worth +32.6% requests per core on a 16-vCPU box at eight
-/// workers, against no zl4 change at all (docs/adr/0016). An operator who has
-/// not done it is leaving about a third of their per-core throughput on the
-/// floor, and nothing in the proxy's output would otherwise tell them.
+/// The condition is worth warning about; the fix is usually "stop having
+/// broken it" rather than "go and tune".
+///
+/// On the virtio-net box this was measured on, a stock NIC already puts each
+/// worker's receive interrupts on that worker's core: the device mirrors the
+/// queue the guest transmitted a flow on, and the driver installs a 1:1
+/// CPU-to-queue XPS map at boot. So a host that trips this warning has usually
+/// had that map cleared by something — and clearing it cost 40.8% of requests
+/// per core when measured directly (docs/adr/0016, second rental).
+///
+/// Deliberately not a nudge towards pinning the interrupts by hand. An earlier
+/// version of this comment cited +32.6% for doing exactly that; re-measured
+/// against a stock NIC rather than against one the benchmark had itself
+/// un-tuned, the same pinning is -28.9%. What this warning detects is the
+/// broken state, not an untapped optimisation.
 ///
 /// `NET_RX` in `/proc/softirqs` is used rather than hunting the NIC's IRQs
 /// through `/proc/interrupts`, for two reasons. It needs no guessing at driver
