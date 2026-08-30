@@ -237,6 +237,50 @@ fallback; the proxy will fail to start and say so.
 
 ## Tuning
 
+**Put the NIC's interrupts on the worker cores. This is the largest single
+factor measured, and it is not a zl4 setting at all** — it was worth **+32.6%
+requests per core** on a 16-vCPU host at eight workers, against no change to the
+proxy whatsoever (ADR-0016). With `affinity on`, worker *i* runs on CPU *i*; if
+the NIC delivers its packets to some other core, every connection pays a
+cross-core hop that no amount of proxy tuning recovers.
+
+Pin both halves of each queue pair — receive *and* transmit completion — to the
+cores your workers use, and stop `irqbalance` first or it will drift them back:
+
+```sh
+systemctl stop irqbalance
+W=8                                   # your worker count
+IF=eth0                               # the interface serving your traffic
+DEV=$(basename "$(readlink -f /sys/class/net/$IF/device)")
+awk -F: -v d="$DEV" '$0 ~ d "-(input|output)\\." { gsub(/ /,"",$1); print $1, $NF }' \
+  /proc/interrupts |
+while read -r irq name; do
+    k=${name##*.}                     # queue index, so input.3 and output.3 pair up
+    echo $(( k % W )) > /proc/irq/$irq/smp_affinity_list
+done
+for tx in /sys/class/net/$IF/queues/tx-*; do
+    q=$(basename "$tx"); q=${q#tx-}   # from the NAME: tx-* sorts tx-1 tx-10 tx-2
+    printf '%x\n' $(( 1 << (q % W) )) > "$tx/xps_cpus"
+done
+for rx in /sys/class/net/$IF/queues/rx-*; do echo 0 > "$rx/rps_cpus"; done
+```
+
+zl4 warns at startup when this host has been doing its receive processing
+somewhere other than the worker cores, so you do not have to remember to check.
+
+**Do not cut the RSS queue count to match the worker count**, which is the
+advice usually given alongside the above. Measured here it was actively harmful:
+`ethtool -L combined 2` at two workers cost 45% of throughput and doubled p99,
+because fewer queues make each poll drain more packets — better CPU efficiency,
+worse latency. It is interrupt *placement* that pays, not queue count.
+
+**`reuseport_steer cpu`** goes one step further, handing each connection to the
+worker on the core that took its interrupt. It is off by default: on top of the
+IRQ pinning above it measured +5.5% requests per core, which did not clear that
+configuration's own 12.6% run-to-run spread. It is only correct where the
+interrupts are already on the worker cores, so do the pinning first or it will
+steer worse than the default hash.
+
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
 plus about 136 bytes per connection slot and 92 per UDP session slot. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
@@ -464,14 +508,10 @@ The design is built for shared-nothing scaling and demonstrably scales to eight
 workers, on loopback and over a real NIC. Two things below are now measured, one
 remains unverified, and one is still unimplemented:
 
-* **NIC interrupt locality — measured, and the largest win here by a distance.**
-  Pinning both halves of each of the NIC's queue-pair interrupts onto the worker
-  cores is worth **+32.6% requests per core of proxy CPU** on a 16-vCPU box at
-  eight workers. It needs no zl4 change at all: `ethtool -L` and
-  `/proc/irq/*/smp_affinity_list`. Note it is IRQ *placement* that pays —
-  cutting the RSS queue count, which is the advice usually given alongside,
-  measured as actively harmful (45% of throughput at two workers, because fewer
-  queues batch harder and trade latency for CPU). See ADR-0016.
+* **NIC interrupt locality — measured, and the largest win here by a distance**,
+  at +32.6% requests per core for no zl4 change at all. It is deployment
+  guidance rather than unfinished work, so it lives in **Tuning** above with the
+  commands; ADR-0016 has the measurement.
 * **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering — built, measured, off by
   default.** A classic BPF program returning `raw_smp_processor_id()` makes the
   kernel hand each connection to the worker already running on the CPU that took

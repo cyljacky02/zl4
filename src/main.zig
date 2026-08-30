@@ -104,6 +104,62 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// Warn when this host has been doing its receive processing somewhere other
+/// than the cores the workers run on.
+///
+/// This is the largest single throughput factor measured on real hardware and
+/// it is entirely outside zl4: pinning the NIC's queue interrupts onto the
+/// worker cores was worth +32.6% requests per core on a 16-vCPU box at eight
+/// workers, against no zl4 change at all (docs/adr/0016). An operator who has
+/// not done it is leaving about a third of their per-core throughput on the
+/// floor, and nothing in the proxy's output would otherwise tell them.
+///
+/// `NET_RX` in `/proc/softirqs` is used rather than hunting the NIC's IRQs
+/// through `/proc/interrupts`, for two reasons. It needs no guessing at driver
+/// naming — `virtio1-input.3`, `eth0-TxRx-0`, `mlx5_comp0@pci...` are all the
+/// same thing and none of them parses the same way — and it measures the
+/// quantity that actually matters, which is where the receive work ran, not
+/// where an affinity mask said it was allowed to.
+///
+/// Two things it deliberately will not do. It says nothing when the counters
+/// are small, because they are cumulative since boot and a freshly booted host
+/// has no history to judge. And it never fails the start: every error path
+/// returns quietly, since a diagnostic that can stop a proxy from booting is a
+/// worse bug than the one it reports.
+fn checkReceiveLocality(alloc: std.mem.Allocator, nworkers: usize, ncpu: u32) void {
+    // With a worker on every CPU there is nowhere else for the interrupts to
+    // be, and the advice would be vacuous.
+    if (nworkers == 0 or nworkers >= ncpu) return;
+
+    const text = readFile(alloc, "/proc/softirqs") catch return;
+    defer alloc.free(text);
+
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const row = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, row, "NET_RX:")) continue;
+
+        var cols = std.mem.tokenizeAny(u8, row["NET_RX:".len..], " \t");
+        var total: u64 = 0;
+        var on_worker: u64 = 0;
+        var cpu: usize = 0;
+        while (cols.next()) |tok| : (cpu += 1) {
+            const v = std.fmt.parseInt(u64, tok, 10) catch continue;
+            total +|= v;
+            if (cpu < nworkers) on_worker +|= v;
+        }
+
+        // Too little history to draw a conclusion from.
+        if (total < 100_000) return;
+        const pct = on_worker * 100 / total;
+        if (pct >= 50) return;
+
+        sys.warn("only {d}% of this host's receive softirq since boot has run on cores 0-{d}, where the workers are pinned", .{ pct, nworkers - 1 });
+        sys.warn("pinning the NIC's queue interrupts onto those cores measured +32.6% requests per core; see \"Tuning\" in the README and docs/adr/0016", .{});
+        return;
+    }
+}
+
 fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     var pathz: [4096]u8 = undefined;
     if (path.len >= pathz.len) return error.NameTooLong;
@@ -289,6 +345,10 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         return error.NoWorkers;
     }
     sys.info("{d}/{d} workers running", .{ live, started });
+
+    // Only meaningful when the workers are actually on cores 0..live-1;
+    // unpinned, "the worker cores" names nothing.
+    if (cfg.affinity) checkReceiveLocality(gpa, live, ncpu);
 
     // ADR-0016's steering, attached once per reuseport group. Deliberately
     // after the readiness barrier: the check below reads what each worker
