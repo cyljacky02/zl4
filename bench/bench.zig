@@ -5,11 +5,24 @@
 //! with the thing it is measuring, and a Python client would measure Python.
 //!
 //! Modes:
-//!   bench server <port>                        epoll echo server (the backend)
-//!   bench rr     <port> <conns> <size> <secs>  request/response, latency
-//!   bench bulk   <port> <conns> <bytes>        bulk transfer, throughput
-//!   bench churn  <port> <conns> <secs>         connect/request/close rate
-//!   bench idle   <port> <conns>                hold N idle connections
+//!   bench server <[host:]port>                        epoll echo server (the backend)
+//!   bench rr     <[host:]port> <conns> <size> <secs>  request/response, latency
+//!   bench bulk   <[host:]port> <conns> <bytes>        bulk transfer, throughput
+//!   bench churn  <[host:]port> <conns> <secs>         connect/request/close rate
+//!   bench idle   <[host:]port> <conns>                hold N idle connections
+//!
+//! The address is what `server` binds and what every other mode connects to.
+//! It defaults to 127.0.0.1, which is every single-host sweep in this
+//! directory; a two-host run over a real NIC (`bench/nic.sh`) needs the
+//! backends bound to `0.0.0.0:` and the generators pointed at the proxy's
+//! address, which is the only reason the argument exists.
+//!
+//! Dotted-quad only — there is no resolver here, deliberately. This binary is
+//! libc-free, so DNS would mean writing one, and every address a benchmark
+//! points at is a numeric VPC or loopback address anyway. A name is rejected
+//! at startup rather than silently falling back to loopback, because a
+//! generator that quietly measures loopback while you believe it is crossing a
+//! NIC produces a plausible number and no error.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -39,13 +52,52 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+/// The address every mode uses, in network order: what `server` binds and what
+/// the client modes connect to. Set once from argv before any mode runs, so
+/// there is a single target and no way for the two halves to disagree.
+var g_addr: u32 = std.mem.nativeToBig(u32, 0x7f000001); // 127.0.0.1
+
 fn addrOf(port: u16) posix.sockaddr.in {
     return .{
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7f000001), // 127.0.0.1
+        .addr = g_addr,
         .zero = [_]u8{0} ** 8,
     };
+}
+
+/// Dotted-quad to network order. Rejects anything else — see the note at the
+/// top on why this does not fall back to loopback.
+fn parseIpv4(s: []const u8) ?u32 {
+    var host: u32 = 0;
+    var octets: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '.');
+    while (it.next()) |part| {
+        if (octets == 4) return null;
+        if (part.len == 0 or part.len > 3) return null;
+        var v: u32 = 0;
+        for (part) |c| {
+            if (c < '0' or c > '9') return null;
+            v = v * 10 + (c - '0');
+        }
+        if (v > 255) return null;
+        host = (host << 8) | v;
+        octets += 1;
+    }
+    if (octets != 4) return null;
+    return std.mem.nativeToBig(u32, host);
+}
+
+/// Parse the `[host:]port` argument, setting `g_addr` when a host is given.
+/// A bare port keeps the loopback default, so every existing caller in this
+/// directory and in CI is unaffected.
+fn parseTarget(s: []const u8) u16 {
+    var port_s = s;
+    if (std.mem.lastIndexOfScalar(u8, s, ':')) |i| {
+        g_addr = parseIpv4(s[0..i]) orelse die("bad address {s}: dotted-quad only, no names", .{s[0..i]});
+        port_s = s[i + 1 ..];
+    }
+    return std.fmt.parseInt(u16, port_s, 10) catch die("bad port {s}", .{port_s});
 }
 
 fn tcpSocket() i32 {
@@ -449,10 +501,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle> ...", .{});
+    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle> <[host:]port> ...", .{});
 
-    const port_s = args.next() orelse die("missing port", .{});
-    const port = std.fmt.parseInt(u16, port_s, 10) catch die("bad port", .{});
+    const port = parseTarget(args.next() orelse die("missing [host:]port", .{}));
 
     if (std.mem.eql(u8, mode, "server")) runServer(port);
 

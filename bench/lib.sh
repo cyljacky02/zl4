@@ -137,8 +137,14 @@ layout_check() {
 #   stats       per-process, so split cases do not fight over one port
 #   listen      the TCP listener's port, likewise
 #   server      replaced by one entry per backend actually started
+#
+# BE_HOST is the address those `server` lines point at, default 127.0.0.1 —
+# every single-host sweep here. `bench/nic.sh` sets it to the load host's VPC
+# address so the proxy reaches its backends over the NIC. It is an environment
+# variable rather than an eighth positional because the three existing callers
+# pass seven and none of them needs it.
 gen_conf() {
-  awk -v w="$2" -v nb="$3" -v port="$4" -v stats="$5" -v aff="$6" '
+  awk -v w="$2" -v nb="$3" -v port="$4" -v stats="$5" -v aff="$6" -v be="${BE_HOST:-127.0.0.1}" '
     /^workers /   { print "workers " w; next }
     /^affinity /  { print "affinity " aff; next }
     /^max_conns / { print "max_conns " ($2 * w); next }
@@ -146,7 +152,7 @@ gen_conf() {
     /^listen tcp/ { print "listen tcp 0.0.0.0:" port " {"; next }
     /^[[:space:]]*server 127\.0\.0\.1:/ {
       if (!seen) {
-        for (i = 0; i < nb; i++) printf "    server 127.0.0.1:%d\n", 9500 + i
+        for (i = 0; i < nb; i++) printf "    server %s:%d\n", be, 9500 + i
         seen = 1
       }
       next
