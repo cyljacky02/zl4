@@ -47,10 +47,25 @@ txq() { ls -d /sys/class/net/"$1"/queues/tx-* 2>/dev/null | sed 's/.*tx-//' | so
 rxq() { ls -d /sys/class/net/"$1"/queues/rx-* 2>/dev/null | sed 's/.*rx-//' | sort -n; }
 
 # The queue count the interface is CURRENTLY set to, which is the second
-# `Combined:` in `ethtool -l` output — the first is the pre-set maximum. Taking
-# the first would let a "restore" silently raise the queue count on any host
-# running below its maximum.
+# `Combined:` in `ethtool -l` output — the first is the pre-set maximum.
 curq() { ethtool -l "$1" 2>/dev/null | awk '/^Current hardware settings:/ { cur = 1 } cur && /^Combined:/ { print $2; exit }'; }
+maxq() { ethtool -l "$1" 2>/dev/null | awk '/^Pre-set maximums:/ { pre = 1 } pre && /^Combined:/ { print $2; exit }'; }
+
+# The queue count the driver picks at boot: the device's maximum, capped at the
+# online CPU count — virtnet_probe, "Enable multiqueue by default"
+# (drivers/net/virtio_net.c:6966-6970 at master 08dbfad3; identical at v6.12).
+#
+# `driverdefault` restores THIS, not the current count. An earlier version
+# restored the current count, which was right only while no case ever changed
+# it: with a case that cuts the count to the worker count (`q8`), restoring
+# "current" would leave `stock` at eight queues under the driver's
+# two-CPUs-per-queue map and report that as the untouched box.
+bootq() {
+  local m n
+  m=$(maxq "$1"); n=$(nproc)
+  [ -n "${m:-}" ] || return 1
+  if [ "$m" -le "$n" ]; then echo "$m"; else echo "$n"; fi
+}
 
 case "$cmd" in
 
@@ -114,8 +129,13 @@ driverdefault)
   # Setting the count to the value it already holds does NOT run it. Measured on
   # this host 2026-08-30: XPS cleared by hand, `ethtool -L eth1 combined 16` on
   # an interface already at 16, XPS still all zeros; `combined 8` then `combined
-  # 16` brought the 1:1 map straight back. So the count is bounced through
-  # MAXQ-1 to force the reinstall.
+  # 16` brought the 1:1 map straight back. The skip is not the driver's —
+  # `virtnet_set_channels` calls `virtnet_set_affinity` unconditionally — it is
+  # the ethtool core's, on both user-space paths: netlink `ethnl_set_channels`
+  # returns 0 when nothing changed (net/ethtool/channels.c:134 at master
+  # 08dbfad3) and the ioctl path `ethtool_set_channels` does the same
+  # (net/ethtool/ioctl.c:2279-2283). An unchanged count never reaches the
+  # driver. So the count is bounced through BOOTQ-1 to force the reinstall.
   #
   # This is not a detail. `nic-proxy.sh untune` calls `ethtool -L combined
   # $MAXQ` on an interface already at $MAXQ and then clears XPS by hand, so its
@@ -135,25 +155,35 @@ driverdefault)
     echo "  stopped irqbalance"
   fi
   CURQ=$(curq "$IF")
-  if [ -z "${CURQ:-}" ] || [ "$CURQ" -le 1 ]; then
-    echo "!! combined=${CURQ:-unknown} on $IF: cannot bounce the channel count, XPS NOT reinstalled" >&2
+  BOOTQ=$(bootq "$IF")
+  if [ -z "${BOOTQ:-}" ] || [ "$BOOTQ" -le 1 ]; then
+    echo "!! boot queue count ${BOOTQ:-unknown} on $IF (current ${CURQ:-unknown}): cannot bounce the channel count, XPS NOT reinstalled" >&2
     exit 1
   fi
-  ethtool -L "$IF" combined $(( CURQ - 1 )) 2>&1 | sed 's/^/  /'
-  ethtool -L "$IF" combined "$CURQ" 2>&1 | sed 's/^/  /'
+  # Whatever the current count, the second call is a change: from BOOTQ the
+  # pair is BOOTQ-1 then BOOTQ; from a cut count it is a step up to BOOTQ-1
+  # (a no-op only if already there) and then the step to BOOTQ.
+  ethtool -L "$IF" combined $(( BOOTQ - 1 )) 2>&1 | sed 's/^/  /'
+  ethtool -L "$IF" combined "$BOOTQ" 2>&1 | sed 's/^/  /'
   # Assert rather than announce. "driver default restored" printed over a NIC
   # that was still XPS-off is precisely how four runs of this experiment came to
-  # be labelled as something they were not.
-  MAP=""
+  # be labelled as something they were not. Every queue up to BOOTQ must carry
+  # a map: after a case that cut the count, the queues above it were removed
+  # from sysfs and come back only if the driver really re-ran its setup.
+  MAP=""; EMPTY=0; SEEN=0
   for q in $(txq "$IF"); do
-    MAP="$MAP tx-$q=$(cat /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null)"
+    m=$(cat /sys/class/net/"$IF"/queues/tx-"$q"/xps_cpus 2>/dev/null)
+    MAP="$MAP tx-$q=$m"
+    SEEN=$(( SEEN + 1 ))
+    case "$m" in *[1-9a-f]*) ;; *) EMPTY=$(( EMPTY + 1 )) ;; esac
   done
-  case "$MAP" in
-    *[1-9a-f]*) echo "driver default restored on $IF (combined=$CURQ); xps:$MAP" ;;
-    *) echo "!! $IF: bounced the channel count and XPS is still empty:$MAP" >&2
-       echo "!! the driver did not reinstall its map — do not read any run made in this state" >&2
-       exit 1 ;;
-  esac
+  if [ "$SEEN" -eq "$BOOTQ" ] && [ "$EMPTY" -eq 0 ]; then
+    echo "driver default restored on $IF (combined=$BOOTQ, was $CURQ); xps:$MAP"
+  else
+    echo "!! $IF: bounced the channel count to $BOOTQ and the map is not the driver's ($SEEN tx queues, $EMPTY empty):$MAP" >&2
+    echo "!! the driver did not reinstall its map — do not read any run made in this state" >&2
+    exit 1
+  fi
   ;;
 
 xpsoff)
