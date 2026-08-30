@@ -226,6 +226,17 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     const nlisteners = cfg.listeners.len;
     const listener_fds = try gpa.alloc(sys.fd_t, nworkers * nlisteners);
     const ncpu = sys.cpuCount();
+    // Worker 0's row of listening sockets, copied before its thread starts.
+    // The attach below needs one member of each reuseport group and cannot read
+    // it out of `listener_fds`: `Worker.init` moves each entry into its
+    // `Listener` and leaves -1 behind, on the worker's own thread, so by then
+    // the read races the worker and would intermittently attach to nothing.
+    // The descriptors themselves stay open and stay in the group, so a copy of
+    // the numbers taken here is good for the life of the process.
+    var steer_fds: []sys.fd_t = &.{};
+    if (cfg.reuseport_steer == .cpu) steer_fds = try gpa.alloc(sys.fd_t, nlisteners);
+    defer if (steer_fds.len > 0) gpa.free(steer_fds);
+
     var started: usize = 0;
     for (threads, 0..) |*t, i| {
         t.* = .{ .worker = .{
@@ -238,6 +249,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
             sys.err("worker {d} failed to start: {s}", .{ i, @errorName(e) });
             break;
         };
+        if (i == 0 and steer_fds.len > 0) @memcpy(steer_fds, listener_fds[0..nlisteners]);
         g_wake[i] = t.worker.wake_fd;
         g_wake_n = i + 1;
         t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
@@ -252,6 +264,31 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         started += 1;
     }
     if (started == 0) return error.NoWorkers;
+
+    // ADR-0016's steering, attached once per reuseport group now that every
+    // member is bound and the surviving worker count is known. `started`, not
+    // `nworkers`: if a worker failed to start, the group is that much smaller,
+    // and a program taking the CPU id modulo the wrong number would index past
+    // the end of the group — which the kernel answers by falling back to the
+    // hash, i.e. by silently not steering.
+    if (cfg.reuseport_steer == .cpu) {
+        // Both preconditions are checked rather than assumed. The kernel
+        // indexes the group by CPU id, so steering reaches the worker running
+        // on that CPU only if worker i is in fact on CPU i. Refusing to start
+        // is the deliberate choice: an operator who asked for steering and
+        // silently got every connection on the wrong worker has a slower proxy
+        // and nothing to tell them why.
+        if (!cfg.affinity) {
+            sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
+            return error.SteerPreconditions;
+        }
+        if (started > ncpu) {
+            sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ started, ncpu, ncpu });
+            return error.SteerPreconditions;
+        }
+        for (steer_fds) |fd| try sys.attachReuseportCbpf(fd, @intCast(started));
+        sys.info("reuseport steering: cpu -> worker, {d} slots across {d} listener(s)", .{ started, nlisteners });
+    }
 
     // Wait for every worker to finish binding its ring before declaring the
     // proxy up, so a startup failure is reported as one instead of as traffic

@@ -9,6 +9,15 @@
 
 workers        auto          # one worker thread per online CPU
 affinity       on            # pin each worker to its CPU (NUMA-local memory)
+
+# Steer new connections to the worker on the core that took the NIC interrupt,
+# instead of hashing them across the reuseport group (SO_ATTACH_REUSEPORT_CBPF).
+# Off, and left off until it is measured — see docs/adr/0016. It is only right
+# on a host whose receive interrupts are pinned to cores 0..workers-1; where
+# they are not, it steers worse than the hash does. Requires `affinity on` and
+# no more workers than CPUs, and refuses to start without them.
+# reuseport_steer cpu
+
 max_conns      262144        # global cap, divided evenly across workers
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer

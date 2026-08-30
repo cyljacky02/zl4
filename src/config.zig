@@ -85,11 +85,25 @@ pub const Listener = struct {
     }
 };
 
+pub const SteerMode = enum { none, cpu };
+
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
 
     workers: u32 = 0, // 0 = one per online CPU
     affinity: bool = true,
+    /// `SO_ATTACH_REUSEPORT_CBPF` steering — ADR-0016. `cpu` attaches a classic
+    /// BPF program returning `raw_smp_processor_id()`, so the kernel hands each
+    /// connection to the worker already running on the core that took the NIC
+    /// interrupt, instead of hashing the 4-tuple across the group.
+    ///
+    /// Off by default, and it is an opt-in rather than a default because it is
+    /// only ever right on a box whose receive interrupts have been pinned to
+    /// cores 0..workers-1. Nothing here can check that, and where it does not
+    /// hold, steering is worse than hashing rather than merely useless. Its
+    /// other two preconditions — `affinity on`, and no more workers than CPUs —
+    /// this process CAN check, and `main` refuses to start without them.
+    reuseport_steer: SteerMode = .none,
     max_conns: u32 = 65536,
     /// Number of relay buffers per worker.
     buffers: u32 = 8192,
@@ -285,6 +299,13 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.workers = if (std.mem.eql(u8, val, "auto")) 0 else try parseU32(val);
         } else if (std.mem.eql(u8, tok, "affinity")) {
             cfg.affinity = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "reuseport_steer")) {
+            cfg.reuseport_steer = if (std.mem.eql(u8, val, "cpu"))
+                .cpu
+            else if (std.mem.eql(u8, val, "none") or std.mem.eql(u8, val, "off"))
+                .none
+            else
+                return error.BadValue;
         } else if (std.mem.eql(u8, tok, "max_conns")) {
             cfg.max_conns = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "buffers")) {
