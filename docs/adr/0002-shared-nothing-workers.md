@@ -6,7 +6,7 @@ Only a handful of backend counters (`upstream.ServerState`, 64-byte aligned) are
 
 **Status: verified 2026-08-29.** The premise held. Throughput scales 1.92x at two workers and 3.67x at four on a 16-vCPU host, and 5.58x at eight on a 32-vCPU one, with the proxy CPU-saturated in every case. Per-core efficiency falls as workers are added — on the 16-vCPU host, 8% by four workers; on the 32-vCPU host, 19% by four and 30% by eight — so the figure is a property of the host as much as of the worker count. State shared between zl4's workers was tested directly as the cause and did not show up. Details below.
 
-**Revalidated 2026-08-28.** The design is confirmed in code: `Worker` owns its `ring`, `br`, `conns`, `sessions`, `sendctx`, both wheels, the UDP bucket table and its own `Listener` array (`src/worker.zig:128-160`), each listener binding with `reuseport = true` (`src/worker.zig:218`, `src/sys.zig:596-607`).
+**Revalidated 2026-08-28.** The design is confirmed in code: `Worker` owns its `ring`, `br`, `conns`, `sessions`, `sendctx`, both wheels, the UDP bucket table and its own `Listener` array (`src/worker.zig:128-160`), each listener binding with `reuseport = true` (in `Worker.prepare` as of 2026-08-30, `src/sys.zig:596-607`).
 
 **First multi-worker data, 2026-08-29 — and it does not settle the question.** The workflow ran for the first time on `ubuntu-24.04`, kernel 6.17, Zig 0.16.0:
 

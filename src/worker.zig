@@ -181,32 +181,37 @@ pub const Worker = struct {
 
     const CQE_BATCH = 256;
 
-    /// Called on the parent thread: only the wakeup descriptor, so the parent
-    /// can signal a worker that has not finished starting up yet.
-    /// Called on the MAIN thread, once per worker, in worker order.
+    /// Called on the MAIN thread, once per worker, in worker order. Binds the
+    /// worker's listening sockets and the wakeup descriptor the parent uses to
+    /// signal a worker that has not finished starting up yet.
     ///
-    /// The listening sockets are bound here rather than on the worker's own
-    /// thread because a `SO_REUSEPORT` group orders its sockets by bind order,
-    /// and that order is the only handle anything has on which worker owns
-    /// which group slot. Bound from the workers themselves — as this used to
-    /// be — the order is whatever the scheduler produced, so slot *i* belonged
-    /// to an arbitrary worker. Bound from the loop that spawns the workers,
-    /// slot *i* belongs to worker *i*, which is pinned to CPU *i*.
+    /// The sockets are bound here rather than on the worker's own thread
+    /// because a `SO_REUSEPORT` group orders its sockets by bind order, and
+    /// that order is the only handle anything has on which worker owns which
+    /// group slot. Bound from the workers themselves — as this used to be —
+    /// the order was whatever the scheduler produced, so slot *i* belonged to
+    /// an arbitrary worker. Bound from the loop that spawns them, group slot
+    /// *i* belongs to worker *i*.
     ///
-    /// That correspondence is the precondition ADR-0016 is waiting on:
-    /// `SO_ATTACH_REUSEPORT_CBPF` steering runs a classic BPF program that
-    /// returns `raw_smp_processor_id()`, and the kernel uses the result to
-    /// index the group. It only lands on the worker already running on that
-    /// CPU if the group is ordered this way. Nothing attaches such a program
-    /// yet, and this function does not change how connections are distributed
-    /// today — it makes the distribution addressable.
+    /// That is the precondition ADR-0016 is waiting on: its BPF program
+    /// returns `raw_smp_processor_id()` and the kernel indexes the group with
+    /// it. Note what this does NOT establish. Steering reaches the worker
+    /// already running on that CPU only if worker *i* is in fact on CPU *i*,
+    /// which needs `affinity on` and no more workers than CPUs — `main`
+    /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
+    /// correspondence breaks. Ordering the group is necessary for steering to
+    /// be correct, not sufficient. Nothing attaches such a program yet, and
+    /// connection distribution is unchanged today.
     ///
     /// Only descriptors move. Every allocation the worker will touch stays in
     /// `init`, on the worker's own thread, for NUMA first-touch (ADR-0003);
     /// descriptors are process-wide and cost nothing to hand down.
     pub fn prepare(self: *Worker, fds: []sys.fd_t) !void {
         const cfg = self.shared.cfg;
-        std.debug.assert(fds.len == cfg.listeners.len);
+        // A real check, not `assert`: this is compiled out in the ReleaseFast
+        // build the proxy actually ships, which is where a mismatched row
+        // would do its damage rather than be caught.
+        if (fds.len != cfg.listeners.len) return error.ListenersNotPrepared;
         self.listener_fds = fds;
         for (fds) |*fd| fd.* = -1;
         errdefer self.closePrepared();
