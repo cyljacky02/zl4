@@ -1,0 +1,130 @@
+--- round 1/4   order: baseline affinity steer ports ---
+    baseline 217207
+RESULTEFF baseline 28054
+        !! proxy at 49% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 82% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    affinity 165733
+RESULTEFF affinity 37204
+        !! proxy at 76% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 48% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    steer 171806
+RESULTEFF steer 39636
+        !! proxy at 76% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    ports 243650
+RESULTEFF ports 36335
+--- round 2/4   order: affinity steer ports baseline ---
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 84% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    affinity 251300
+RESULTEFF affinity 35871
+        !! proxy at 81% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 79% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    steer 248124
+RESULTEFF steer 39240
+        !! proxy at 84% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 77% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    ports 237151
+RESULTEFF ports 37384
+        !! proxy at 77% of its cores: compare per_core, not throughput
+    baseline 205439
+RESULTEFF baseline 29033
+--- round 3/4   order: steer ports baseline affinity ---
+        !! proxy at 71% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 77% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    steer 237164
+RESULTEFF steer 38622
+        !! proxy at 75% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 79% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    ports 241430
+RESULTEFF ports 38839
+        !! proxy at 66% of its cores: compare per_core, not throughput
+    baseline 168983
+RESULTEFF baseline 30453
+        !! proxy at 68% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 73% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    affinity 237541
+RESULTEFF affinity 41027
+--- round 4/4   order: ports baseline affinity steer ---
+        !! proxy at 41% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 74% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    ports 153290
+RESULTEFF ports 38653
+    baseline 212506
+RESULTEFF baseline 27964
+        !! proxy at 82% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 69% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    affinity 225738
+RESULTEFF affinity 37286
+        !! proxy at 78% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+        !! proxy at 79% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    steer 255683
+RESULTEFF steer 40640
+(full per-run detail in nic-rounds-full.log)
+
+=== 4 fresh invocations at 8 workers, over a NIC ===
+--- throughput (req/s) at this load point ---
+baseline   n=4  median   205439  min   168983  max   217207  spread 22.2%
+affinity   n=4  median   225738  min   165733  max   251300  spread 34.0%
+steer      n=4  median   237164  min   171806  max   255683  spread 32.8%
+ports      n=4  median   237151  min   153290  max   243650  spread 37.1%
+
+baseline -> affinity  +9.9%   <- free NIC tuning, no code (CPU budget moves too)
+affinity -> steer     +5.1%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     -0.0%   <- CONFOUNDED, see below
+baseline -> ports     +15.4%   <- everything together
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+baseline   n=4  median    28054  min    27964  max    30453  spread 8.2%
+affinity   n=4  median    37204  min    35871  max    41027  spread 12.6%
+steer      n=4  median    39240  min    38622  max    40640  spread 5.0%
+ports      n=4  median    37384  min    36335  max    38839  spread 6.4%
+
+baseline -> affinity  +32.6%   <- free NIC tuning, no code (CPU budget moves too)
+affinity -> steer     +5.5%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     -4.7%   <- CONFOUNDED, see below
+baseline -> ports     +33.3%   <- everything together
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
