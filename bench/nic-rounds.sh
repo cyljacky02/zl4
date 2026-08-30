@@ -23,7 +23,14 @@ OUT=$(mktemp)
 
 : "${PROXY:?set PROXY to the VPC address of the proxy host}"
 
-ORDERS=("baseline affinity steer ports" "affinity steer ports baseline" "steer ports baseline affinity" "ports baseline affinity steer")
+# One rotation per case, so every case leads exactly once per cycle. Adding a
+# case without adding its rotation would leave the new case never leading and
+# one old case leading twice — a position bias in the shape of a result.
+ORDERS=("stock baseline affinity steer ports" \
+        "baseline affinity steer ports stock" \
+        "affinity steer ports stock baseline" \
+        "steer ports stock baseline affinity" \
+        "ports stock baseline affinity steer")
 NORDERS=${#ORDERS[@]}
 
 # One full cycle by default. The rotation only cancels position bias if every
@@ -64,8 +71,8 @@ esac
 grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
   { k = $2; c = ++n[k]; v[k SUBSEP c] = $3 }
   END {
-    split("baseline affinity steer ports", order, " ")
-    for (o = 1; o <= 4; o++) {
+    split("stock baseline affinity steer ports", order, " ")
+    for (o = 1; o <= 5; o++) {
       m = order[o]; c = n[m]
       if (!c) continue
       for (i = 1; i <= c; i++)
@@ -79,8 +86,12 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" '
         m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \
         (v[m SUBSEP c] ? (v[m SUBSEP c] - v[m SUBSEP 1]) * 100 / v[m SUBSEP c] : 0)
     }
-    printf "\nbaseline -> affinity  %+.1f%%   <- free NIC tuning, no code (CPU budget moves too)\n", \
+    printf "\nstock    -> affinity  %+.1f%%   <- WHAT TUNING IS WORTH to an operator\n", \
+      (M["stock"] ? (M["affinity"] - M["stock"]) * 100 / M["stock"] : 0)
+    printf "baseline -> affinity  %+.1f%%   <- same, against XPS-off; OVERSTATES the win\n", \
       (M["baseline"] ? (M["affinity"] - M["baseline"]) * 100 / M["baseline"] : 0)
+    printf "stock    -> baseline  %+.1f%%   <- cost of `untune` clearing XPS; not a tuning result\n", \
+      (M["stock"] ? (M["baseline"] - M["stock"]) * 100 / M["stock"] : 0)
     printf "affinity -> steer     %+.1f%%   <- what the CBPF program adds on top  [CLEAN]\n", \
       (M["affinity"] ? (M["steer"] - M["affinity"]) * 100 / M["affinity"] : 0)
     printf "steer    -> ports     %+.1f%%   <- CONFOUNDED, see below\n", \
@@ -107,6 +118,15 @@ has been waiting for.
 baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
 cores the proxy is masked out of, and tuning moves that work onto the worker
 cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
 
 steer -> ports does NOT isolate the reuseport group. Removing the port also
 removes interrupt locality, since a flow reaches proxy i by port while its

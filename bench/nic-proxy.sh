@@ -195,11 +195,28 @@ untune)
     done < <(awk -F: -v d="$VDEV" '
       $0 ~ d "-(input|output)\\." { gsub(/ /, "", $1); print $1, $NF }' /proc/interrupts)
   fi
-  # XPS back to unset, so transmit queue selection returns to the default.
+  # XPS OFF. Not "back to the default" — this is strictly less than the state
+  # the box boots in, and the difference is not small.
+  #
+  # Measured 2026-08-30: a fresh boot of this instance has the driver's own 1:1
+  # map already installed (tx-k -> cpu k, read straight out of sysfs before
+  # anything touched the NIC). The `ethtool -L` above does NOT put it back after
+  # this loop clears it, because the channel count it sets is the count the
+  # interface already has, and an unchanged count does not re-run
+  # virtnet_set_affinity. Verified directly: clear XPS by hand, `ethtool -L
+  # combined 16` on an interface already at 16 leaves it cleared; `combined 8`
+  # then `combined 16` brings the 1:1 map straight back.
+  #
+  # So `baseline` is "XPS off", and no operator's machine is in that state.
+  # Left as it is on purpose — every number recorded before 2026-08-30 is
+  # against this case, and changing it would silently make them incomparable.
+  # The honest comparison lives in the `stock` case instead, which restores the
+  # driver default via nic-probe.sh and is what bench/nic-rounds.sh now quotes
+  # as the value of tuning.
   for tx in /sys/class/net/"$IF"/queues/tx-*; do
     [ -w "$tx/xps_cpus" ] && echo 0 > "$tx/xps_cpus" 2>/dev/null
   done
-  echo "untuned $IF: combined=${MAXQ:-unknown}, $n rx irqs back to $ALL, xps cleared"
+  echo "untuned $IF: combined=${MAXQ:-unknown}, $n rx irqs back to $ALL, xps OFF (not the driver default)"
   ;;
 
 # --- running the proxy -------------------------------------------------------
@@ -208,9 +225,20 @@ untune)
 # and health threads would otherwise float across every idle core — so the
 # grouped case would be running on W cores plus change against the split case's
 # W. On loopback that difference alone reversed the verdict at eight workers.
+#
+# `startmask` is the same thing with the mask given literally, for experiments
+# that need to vary the core mask independently of the worker count — putting
+# eight workers on one core, say, which is the D1 discriminator in
+# docs/research/2026-08-30-virtio-net-receive-steering-without-rss.md. `start`
+# is `startmask` with the mask the worker count implies, and is kept as its own
+# name because every existing caller passes W.
 start)
   TAG=$1; CONF=$2; W=$3
-  taskset -c "0-$(( W - 1 ))" "$ZL4" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
+  set -- "$TAG" "$CONF" "0-$(( W - 1 ))"
+  ;&
+startmask)
+  TAG=$1; CONF=$2; MASK=$3
+  taskset -c "$MASK" "$ZL4" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
   echo $! > "/tmp/nic-$TAG.pids"
   sleep 2
   P=$(cat "/tmp/nic-$TAG.pids")
