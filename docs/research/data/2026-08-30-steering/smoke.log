@@ -1,0 +1,78 @@
+!! ROUNDS=1 is not a multiple of the 5 case orders: the first
+!! 1 case(s) lead more often than the rest, which is the
+!! bias the rotation exists to remove. Use a multiple of 5.
+--- round 1/1   order: stock baseline affinity steer ports ---
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    stock 208808
+RESULTEFF stock 48009
+    baseline 218171
+RESULTEFF baseline 28838
+        !! proxy at 75% of its cores: compare per_core, not throughput
+    affinity 187923
+RESULTEFF affinity 31183
+    steer 223179
+RESULTEFF steer 32570
+        !! proxy at 74% of its cores: compare per_core, not throughput
+    ports 205620
+RESULTEFF ports 34585
+(full per-run detail in /root/zl4-bench/smoke-full.log)
+
+=== 1 fresh invocations at 8 workers, over a NIC ===
+--- throughput (req/s) at this load point ---
+stock      n=1  median   208808  min   208808  max   208808  spread 0.0%
+baseline   n=1  median   218171  min   218171  max   218171  spread 0.0%
+affinity   n=1  median   187923  min   187923  max   187923  spread 0.0%
+steer      n=1  median   223179  min   223179  max   223179  spread 0.0%
+ports      n=1  median   205620  min   205620  max   205620  spread 0.0%
+
+stock    -> affinity  -10.0%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity  -13.9%   <- same, against XPS-off; OVERSTATES the win
+stock    -> baseline  +4.5%   <- cost of `untune` clearing XPS; not a tuning result
+affinity -> steer     +18.8%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     -7.9%   <- CONFOUNDED, see below
+baseline -> ports     -5.8%   <- everything together
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=1  median    48009  min    48009  max    48009  spread 0.0%
+baseline   n=1  median    28838  min    28838  max    28838  spread 0.0%
+affinity   n=1  median    31183  min    31183  max    31183  spread 0.0%
+steer      n=1  median    32570  min    32570  max    32570  spread 0.0%
+ports      n=1  median    34585  min    34585  max    34585  spread 0.0%
+
+stock    -> affinity  -35.0%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity  +8.1%   <- same, against XPS-off; OVERSTATES the win
+stock    -> baseline  -39.9%   <- cost of `untune` clearing XPS; not a tuning result
+affinity -> steer     +4.4%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     +6.2%   <- CONFOUNDED, see below
+baseline -> ports     +19.9%   <- everything together
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
