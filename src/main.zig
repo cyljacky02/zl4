@@ -151,7 +151,6 @@ fn summarise(cfg: *const config.Config) void {
 const WorkerThread = struct {
     worker: wrk.Worker,
     thread: std.Thread = undefined,
-    ok: bool = false,
 };
 
 fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
@@ -221,8 +220,9 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     const threads = try gpa.alloc(WorkerThread, nworkers);
     // One row of listening sockets per worker. `prepare` binds them from this
     // loop, so each `SO_REUSEPORT` group receives worker 0's socket first,
-    // then worker 1's, and so on: group slot i belongs to worker i, which is
-    // pinned to CPU i. See `Worker.prepare` and ADR-0016.
+    // then worker 1's, and so on: group slot i belongs to worker i. Whether
+    // that slot is also *on* CPU i depends on `affinity` and on nworkers not
+    // exceeding ncpu, since `cpu` below wraps. See `Worker.prepare`, ADR-0016.
     const nlisteners = cfg.listeners.len;
     const listener_fds = try gpa.alloc(sys.fd_t, nworkers * nlisteners);
     const ncpu = sys.cpuCount();
@@ -240,13 +240,11 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         };
         g_wake[i] = t.worker.wake_fd;
         g_wake_n = i + 1;
-        t.ok = true;
         t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
             sys.err("worker {d} thread spawn failed: {s}", .{ i, @errorName(e) });
             // This worker is not in threads[0..started], so nothing else will
             // ever call its deinit: release what prepare bound here, or the
             // sockets and its eventfd leak for the life of the process.
-            t.ok = false;
             g_wake_n = i;
             t.worker.closePrepared();
             break;
