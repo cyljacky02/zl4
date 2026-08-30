@@ -8,9 +8,14 @@ were measured and turned out to be worthless or actively harmful, and that is
 only knowable because it was measured.
 
 Every ADR here was revalidated against the source on 2026-08-28 and ends with a
-paragraph saying what was checked and what it found. ADRs 0002 and 0016 carry a
-further section dated 2026-08-30, recording the first measurements taken over a
-real NIC rather than loopback.
+paragraph saying what was checked and what it found. The source line references
+in those paragraphs were re-checked on 2026-08-30: eleven of the twenty-five
+had drifted — every one exact when written, every one pushed down by code
+inserted above it over the following two days — and each was corrected in
+place with a dated note saying what it had drifted onto; two more were a line
+or two off as written and were tightened. ADRs 0002 and 0016 carry a further
+section dated 2026-08-30, recording the first measurements taken over a real
+NIC rather than loopback.
 
 | # | Decision |
 |---|---|
