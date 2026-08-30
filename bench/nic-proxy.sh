@@ -295,8 +295,9 @@ rps)
 
 # RFS: the global socket flow table records the CPU that last called recvmsg
 # on each socket, and get_rps_cpu steers the socket's packets there through
-# the same backlog path. No RPS mask — RFS does not need one, and leaving it
-# off keeps this case one knob away from `stock`.
+# the same backlog path. No RPS mask here — RFS does not need one; the `rfs`
+# case leaves it off to stay one knob from `stock`, and `rpsrfs` sets it with
+# the `rps` subcommand first.
 rfs)
   IF=$1; SOCK=$2; FLOW=$3
   sysctl -q -w net.core.rps_sock_flow_entries="$SOCK" || { echo "!! rfs: sysctl rps_sock_flow_entries=$SOCK failed" >&2; exit 1; }
