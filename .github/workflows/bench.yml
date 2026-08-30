@@ -112,6 +112,25 @@ jobs:
           echo "=== summary ==="
           cat /tmp/results.txt
 
+      # The busy-poll knob can only be measured over a NIC, but that it
+      # registers on a SINGLE_ISSUER ring from the worker's own thread and the
+      # proxy comes up with it on is checkable here; the unit test covers a
+      # plain ring only. Reuses the last /tmp/w.conf the loop above wrote.
+      - name: Start with napi_busy_poll on
+        working-directory: bench
+        run: |
+          set -eu
+          echo 'napi_busy_poll 50us' >> /tmp/w.conf
+          ../zig-out/bin/zl4 -c /tmp/w.conf > /tmp/napi.log 2>&1 &
+          ZP=$!
+          sleep 2
+          # `kill` fails if zl4 already exited, which is the failure this step
+          # exists to catch; under `set -e` that would end the step before the
+          # log is printed.
+          kill $ZP 2>/dev/null || true; wait $ZP 2>/dev/null || true
+          grep -q "napi busy poll: 50 us per ring, prefer_busy_poll=off" /tmp/napi.log || { echo "zl4 did not report the poll registered:"; cat /tmp/napi.log; exit 1; }
+          grep -q "$(nproc)/$(nproc) workers running" /tmp/napi.log || { echo "not every worker came up with napi_busy_poll on:"; cat /tmp/napi.log; exit 1; }
+
       - uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.zig }}

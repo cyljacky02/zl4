@@ -397,6 +397,24 @@ around 64k if your traffic is large objects.
 removes the `io_uring_enter` syscall from the hot path but burns a core per
 worker. Worth it only at very high submission rates.
 
+**`napi_busy_poll`** registers each worker's ring for NAPI busy polling
+(`IORING_REGISTER_NAPI`, Linux 6.8+): a worker with nothing to complete polls
+the NIC queues its sockets were last seen on for up to that many microseconds
+before it sleeps on the interrupt. That is CPU spent to take the
+interrupt-to-wakeup path out of each request's latency, and on this device it
+should also cost batching, since a packet a poll finds is one fewer in the next
+interrupt's batch. **Unmeasured over a NIC, and off by default for that reason**
+— it was the one item on ADR-0016's list that was never built, and
+`bench/nic.sh`'s `napi` and `napidefer` cases exist so the next rental can put
+it in the same rotation as `stock`. Refused at startup, not ignored, on a
+kernel that cannot do it. The value is microseconds, bare or with `us`.
+
+**`napi_prefer_busy_poll`** asks the kernel to keep a polled queue's interrupt
+masked after the poll and re-arm it from `gro_flush_timeout` instead, which it
+only does where the device's `napi_defer_hard_irqs` and `gro_flush_timeout`
+are both set — the `defer` knobs above; `napidefer` is that combination. Needs
+`napi_busy_poll`, and is refused without it.
+
 **System limits** worth raising for large deployments:
 
 ```
@@ -603,7 +621,7 @@ these are figures at one load point rather than capacity ceilings.
 
 The design is built for shared-nothing scaling and demonstrably scales to eight
 workers, on loopback and over a real NIC. Two things below are now measured, one
-remains unverified, and one is still unimplemented:
+remains unverified, and one is built but not yet measured:
 
 * **NIC interrupt locality — measured three times.** Reported here as +32.6%
   requests per core for no zl4 change at all; re-measured 2026-08-30 against a
@@ -629,7 +647,12 @@ remains unverified, and one is still unimplemented:
   +5.5% against 12.6% on the first rental, and -1.8% against 5-6% on the second
   with five fresh invocations. Unresolved rather than disproved, and not enough
   to make it a default either way. See ADR-0016.
-* **`IORING_REGISTER_NAPI` busy-poll.** Still unimplemented and untested.
+* **`IORING_REGISTER_NAPI` busy-poll — built, not yet measured.** Behind
+  `napi_busy_poll` and `napi_prefer_busy_poll`, both off by default, since
+  2026-08-30, with `bench/nic.sh` cases `napi` and `napidefer` ready for the
+  next rental. Loopback cannot measure it — there is no NIC queue to poll — so
+  CI proves only that the registration works and the proxy starts with it on;
+  **Tuning** above says what it should cost and buy, and that is a prediction.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
 * **Cross-worker contention — tested, and the loss tracks the port instead.**

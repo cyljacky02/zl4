@@ -33,7 +33,8 @@
 # The cases, at one worker count, same offered load, only the path from wire to
 # worker moving. Five of them as of the second 2026-08-30 rental; the third
 # rental the same day added four more — the textbook configuration itself, and
-# the software steering the textbook adds on top of it:
+# the software steering the textbook adds on top of it — and two were added
+# after it for zl4's io_uring busy-poll knob, not yet run:
 #
 #   stock      one zl4, W workers, one reuseport group, and the NIC exactly as
 #              the driver leaves it at boot: virtnet_set_affinity's own IRQ
@@ -83,6 +84,15 @@
 #   defer      `stock` plus software interrupt coalescing:
 #              napi_defer_hard_irqs and gro_flush_timeout, the kernel's own
 #              time-based batching for a device that has none of its own.
+#   napi       `stock` plus zl4's `napi_busy_poll`: a worker with nothing to
+#              complete polls its sockets' NIC queues for NAPI_USECS before it
+#              sleeps on the interrupt (IORING_REGISTER_NAPI). CPU for latency,
+#              and on this device plausibly batching for latency too — a
+#              packet a poll finds is one fewer in the next interrupt's batch.
+#   napidefer  `defer` plus `napi_busy_poll` with `napi_prefer_busy_poll on`:
+#              the kernel's IRQ-mitigation mode (napi.rst), where the busy poll
+#              keeps the queue's interrupt masked and gro_flush_timeout re-arms
+#              it. Two knobs on top of stock, so read it against `defer`.
 #
 # Read as comparisons, and only some of them are clean:
 #
@@ -166,6 +176,15 @@
 #                          win more — and cost latency, which the p99 line
 #                          shows.
 #
+#   stock -> napi          what io_uring busy polling is worth on its own.
+#                          per_core should fall — spin time is proxy CPU — and
+#                          p99 should fall with it; which moves more is the
+#                          result.
+#
+#   defer -> napidefer     the same with the interrupt kept masked, against
+#                          the deferral it needs. Clean against defer only;
+#                          against stock two knobs move.
+#
 # What this script cannot tell you. It reports one worker count per invocation,
 # and the numbers from a single invocation understate the error bar: repeats
 # inside one invocation share a process, pre-faulted arenas and one page
@@ -213,6 +232,8 @@
 #   DEFER_IRQS=n DEFER_USECS=n
 #                     napi_defer_hard_irqs and gro_flush_timeout for `defer`
 #                     (default 2 and 50)
+#   NAPI_USECS=n      zl4's napi_busy_poll for `napi` and `napidefer`
+#                     (default 50)
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
 set -u
 
@@ -263,6 +284,7 @@ RFS_SOCK=${RFS_SOCK:-32768}
 RFS_FLOW=${RFS_FLOW:-2048}
 DEFER_IRQS=${DEFER_IRQS:-2}
 DEFER_USECS=${DEFER_USECS:-50}
+NAPI_USECS=${NAPI_USECS:-50}
 
 # This host's VPC address: what the proxy's `server` lines must point at. Taken
 # from the route to the proxy rather than guessed, because these hosts also have
@@ -325,6 +347,14 @@ gen_case_confs() {
     # that the only difference between those two cases is the BPF program.
     BE_HOST=$SELF gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 on "$tmp/nic.conf"
     [ "$mode" = steer ] && echo "reuseport_steer cpu" >> "$tmp/nic.conf"
+    # `napi` is `stock` plus one directive. `napidefer` adds the prefer flag;
+    # its NIC-side half, the `defer` knob, is applied in run_once. zl4 refuses
+    # to start if the kernel cannot register the poll, so a `napi` run on the
+    # wrong kernel fails loudly rather than measuring `stock` under its name.
+    case "$mode" in
+      napi)      echo "napi_busy_poll ${NAPI_USECS}us" >> "$tmp/nic.conf" ;;
+      napidefer) printf 'napi_busy_poll %sus\nnapi_prefer_busy_poll on\n' "$NAPI_USECS" >> "$tmp/nic.conf" ;;
+    esac
   fi
   scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$tmp"/*.conf "$PROXY_SSH:/tmp/" 2>/dev/null
   rm -rf "$tmp"
@@ -358,8 +388,9 @@ run_once() {
     # state the PREVIOUS case set, and most rotations put a tuned case
     # immediately before `stock`. That would report the tuned box as the untuned
     # one and shrink the gap this case exists to measure, silently.
-    # `rps`, `rfs` and `defer` are `stock` plus one knob, so they start here too.
-    stock|rps|rfs|defer)
+    # `rps`, `rfs`, `defer`, `napi` and `napidefer` are `stock` plus a knob or
+    # two, so they start here too.
+    stock|rps|rfs|defer|napi|napidefer)
               $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
                 || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
@@ -382,7 +413,7 @@ run_once() {
   case "$mode" in
     rps)   knob="rps $IFACE $RPS_MASK" ;;
     rfs)   knob="rfs $IFACE $RFS_SOCK $RFS_FLOW" ;;
-    defer) knob="defer $IFACE $DEFER_IRQS $DEFER_USECS" ;;
+    defer|napidefer) knob="defer $IFACE $DEFER_IRQS $DEFER_USECS" ;;
   esac
   if [ -n "$knob" ]; then
     $SSH "$PROXY_SSH" "bash $RPROXY $knob" 2>&1 | sed 's/^/    /'
@@ -394,6 +425,15 @@ run_once() {
   else
     $SSH "$PROXY_SSH" "bash $RPROXY start nic /tmp/nic.conf $W" >/dev/null || return 1
   fi
+  # The busy-poll cases' only proof of application is zl4's own log line — the
+  # NIC state says nothing about it — so it is read back into this log, the
+  # way every other case's knob line is, and a run without it is dropped.
+  case "$mode" in
+    napi|napidefer)
+      $SSH "$PROXY_SSH" "grep -m1 'napi busy poll:' /tmp/nic-nic.log" 2>/dev/null | sed 's/^/    /'
+      [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! $mode: zl4 did not report the poll registered; dropping this run" >&2; stop_proxy; return 1; }
+      ;;
+  esac
 
   local BE0 GEN0 BE1 GEN1
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
