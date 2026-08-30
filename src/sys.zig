@@ -516,6 +516,65 @@ pub const IPV6_TRANSPARENT: u32 = 75;
 pub const IP_FREEBIND: u32 = 15;
 pub const SO_REUSEPORT: u32 = linux.SO.REUSEPORT;
 pub const SO_REUSEADDR: u32 = linux.SO.REUSEADDR;
+pub const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+
+// Classic BPF, as `SO_ATTACH_REUSEPORT_CBPF` still takes. Only the handful of
+// opcodes the steering program needs are named here; the full instruction set
+// is in the kernel's linux/filter.h and linux/bpf_common.h.
+const BPF_LD_W_ABS: u16 = 0x20; // A = *(u32 *)(pkt + k)
+const BPF_ALU_MOD_K: u16 = 0x94; // A %= k
+const BPF_RET_A: u16 = 0x16; // return A
+// Negative offsets index the "ancillary data" pseudo-packet rather than the
+// packet, which is how a classic program reads things the wire never carried.
+const SKF_AD_OFF: u32 = 0xffff_f000; // -4096
+const SKF_AD_CPU: u32 = 36;
+
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+
+comptime {
+    // setsockopt hands these straight to the kernel, so the layout has to match
+    // `struct sock_filter` and `struct sock_fprog` exactly. The one that is easy
+    // to get wrong is `sock_fprog`: a 2-byte length followed by six bytes of
+    // padding before the pointer, on any 64-bit target. Getting it wrong would
+    // not fail loudly — the kernel would read a garbage length.
+    std.debug.assert(@sizeOf(SockFilter) == 8);
+    std.debug.assert(@sizeOf(SockFprog) == 16);
+    std.debug.assert(@offsetOf(SockFprog, "filter") == 8);
+}
+
+/// Attach the ADR-0016 steering program to a `SO_REUSEPORT` group: the kernel
+/// indexes the group with the value the program returns, so returning the CPU
+/// that took the interrupt hands each connection to the listener belonging to
+/// the worker already running there.
+///
+/// `slots` is the number of sockets actually in the group, and the program takes
+/// the CPU id modulo it. The modulo is not a formality, and the alternative is
+/// worse in a specific way: the kernel treats an out-of-range index as "no
+/// opinion" and falls back to the 4-tuple hash. So a program returning a bare
+/// CPU id on a box whose receive interrupts land above `slots` would steer
+/// nothing, distribute perfectly evenly, and look exactly like a correctly
+/// attached program that simply did not help — a wrong configuration reading as
+/// a result, which is the failure this repo keeps meeting. With the modulo the
+/// same misconfiguration piles connections onto the wrong workers instead, and
+/// the per-worker spread the benchmarks already check goes visibly bad.
+///
+/// Attach once per group, after every member has been bound. The prog lives on
+/// the group rather than the socket, and the kernel carries it across as the
+/// group grows, so attaching to any one member covers all of them.
+pub fn attachReuseportCbpf(fd: fd_t, slots: u32) Error!void {
+    // BPF_MOD by a literal zero is rejected by the kernel's filter checker, and
+    // a group with no members is meaningless anyway.
+    if (slots == 0) return error.Sys;
+    const prog = [_]SockFilter{
+        .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = SKF_AD_OFF +% SKF_AD_CPU },
+        .{ .code = BPF_ALU_MOD_K, .jt = 0, .jf = 0, .k = slots },
+        .{ .code = BPF_RET_A, .jt = 0, .jf = 0, .k = 0 },
+    };
+    const fprog = SockFprog{ .len = prog.len, .filter = &prog };
+    const bytes: [*]const u8 = @ptrCast(&fprog);
+    return check("setsockopt(SO_ATTACH_REUSEPORT_CBPF)", linux.setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, bytes, @sizeOf(SockFprog)));
+}
 
 pub fn socket(family: u16, stype: u32, proto: u32) Error!fd_t {
     return checkFd("socket", linux.socket(family, stype, proto));
