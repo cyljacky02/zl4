@@ -157,16 +157,27 @@ pub fn cpuCount() u32 {
     return @intCast(std.Thread.getCpuCount() catch 1);
 }
 
-pub fn pinToCpu(cpu: u32) void {
+/// Pin the calling thread to one CPU. Returns whether it actually happened:
+/// a failed pin is a warning for an ordinary run, but `reuseport_steer` is only
+/// correct when worker *i* really is on CPU *i*, and it has no other way to find
+/// out. `cpu` here is an id, and a process confined to a cpuset that does not
+/// start at 0 will fail every one of these while `cpuCount` still reports a
+/// plausible number.
+pub fn pinToCpu(cpu: u32) bool {
     var set: linux.cpu_set_t = std.mem.zeroes(linux.cpu_set_t);
     const Elem = @typeInfo(linux.cpu_set_t).array.child;
     const bits = @bitSizeOf(Elem);
     const idx = cpu / bits;
-    if (idx >= set.len) return;
+    if (idx >= set.len) {
+        warn("cpu {d} is outside the affinity mask this kernel accepts", .{cpu});
+        return false;
+    }
     set[idx] |= @as(Elem, 1) << @intCast(cpu % bits);
     linux.sched_setaffinity(0, &set) catch {
         warn("could not pin thread to cpu {d}", .{cpu});
+        return false;
     };
+    return true;
 }
 
 /// Raise RLIMIT_NOFILE to the hard limit. A million-connection proxy is
@@ -565,7 +576,10 @@ comptime {
 pub fn attachReuseportCbpf(fd: fd_t, slots: u32) Error!void {
     // BPF_MOD by a literal zero is rejected by the kernel's filter checker, and
     // a group with no members is meaningless anyway.
-    if (slots == 0) return error.Sys;
+    if (slots == 0) {
+        err("attachReuseportCbpf: empty group", .{});
+        return error.Sys;
+    }
     const prog = [_]SockFilter{
         .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = SKF_AD_OFF +% SKF_AD_CPU },
         .{ .code = BPF_ALU_MOD_K, .jt = 0, .jf = 0, .k = slots },

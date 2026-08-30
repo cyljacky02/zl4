@@ -63,19 +63,30 @@ grep '^RESULT' "$OUT" | awk '
         m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \
         (v[m SUBSEP c] ? (v[m SUBSEP c] - v[m SUBSEP 1]) * 100 / v[m SUBSEP c] : 0)
     }
-    printf "\nbaseline -> affinity  %+.1f%%   <- free NIC tuning, no code\n", \
+    printf "\nbaseline -> affinity  %+.1f%%   <- free NIC tuning, no code (CPU budget moves too)\n", \
       (M["baseline"] ? (M["affinity"] - M["baseline"]) * 100 / M["baseline"] : 0)
-    printf "affinity -> steer     %+.1f%%   <- what the CBPF program adds on top\n", \
+    printf "affinity -> steer     %+.1f%%   <- what the CBPF program adds on top  [CLEAN]\n", \
       (M["affinity"] ? (M["steer"] - M["affinity"]) * 100 / M["affinity"] : 0)
-    printf "steer    -> ports     %+.1f%%   <- what removing the group still buys\n", \
+    printf "steer    -> ports     %+.1f%%   <- CONFOUNDED, see below\n", \
       (M["steer"] ? (M["ports"] - M["steer"]) * 100 / M["steer"] : 0)
     printf "baseline -> ports     %+.1f%%   <- everything together\n", \
       (M["baseline"] ? (M["ports"] - M["baseline"]) * 100 / M["baseline"] : 0)
     print ""
-    print "If steer ~ ports, the reuseport group costs nothing once flows reach the"
-    print "right worker, and ADR-0002s 11.3% was locality. If ports still leads by"
-    print "more than the spread above, the group mechanism costs something steering"
-    print "cannot reach, because CBPF steers within a group and cannot remove one."
+    print "Only affinity -> steer isolates one thing. Same processes, same group,"
+    print "same NIC configuration and the same cores; the only difference is which"
+    print "worker the kernel hands each connection to. That gap, against the spread"
+    print "above, is what ADR-0016 has been waiting for."
+    print ""
+    print "baseline -> affinity also moves the CPU budget: untuned, receive softirq"
+    print "runs on cores the proxy is masked out of, and tuning moves that work onto"
+    print "the worker cores. Check the hostcpu lines before reading this gap."
+    print ""
+    print "steer -> ports does NOT isolate the reuseport group. Removing the port"
+    print "also removes interrupt locality, since a flow reaches proxy i by port"
+    print "while its packets interrupt whichever CPU the RSS hash chose. Two things"
+    print "move in opposite directions, so this gap bounds nothing on its own. It is"
+    print "kept as the comparator against the loopback ports result, the way scatter"
+    print "is kept in shared.sh: quote it with the caveat or not at all."
   }
 '
 rm -f "$OUT"

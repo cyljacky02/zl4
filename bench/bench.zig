@@ -88,16 +88,22 @@ fn parseIpv4(s: []const u8) ?u32 {
     return std.mem.nativeToBig(u32, host);
 }
 
-/// Parse the `[host:]port` argument, setting `g_addr` when a host is given.
-/// A bare port keeps the loopback default, so every existing caller in this
-/// directory and in CI is unaffected.
-fn parseTarget(s: []const u8) u16 {
+const Target = struct { addr: u32, port: u16 };
+
+/// Parse the `[host:]port` argument. A bare port keeps the loopback default,
+/// so every existing caller in this directory and in CI is unaffected.
+/// Pure — `main` is the one place that installs the result into `g_addr`.
+fn parseTarget(s: []const u8) Target {
     var port_s = s;
+    var addr = g_addr;
     if (std.mem.lastIndexOfScalar(u8, s, ':')) |i| {
-        g_addr = parseIpv4(s[0..i]) orelse die("bad address {s}: dotted-quad only, no names", .{s[0..i]});
+        addr = parseIpv4(s[0..i]) orelse die("bad address {s}: dotted-quad only, no names", .{s[0..i]});
         port_s = s[i + 1 ..];
     }
-    return std.fmt.parseInt(u16, port_s, 10) catch die("bad port {s}", .{port_s});
+    return .{
+        .addr = addr,
+        .port = std.fmt.parseInt(u16, port_s, 10) catch die("bad port {s}", .{port_s}),
+    };
 }
 
 fn tcpSocket() i32 {
@@ -503,7 +509,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = args.skip();
     const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle> <[host:]port> ...", .{});
 
-    const port = parseTarget(args.next() orelse die("missing [host:]port", .{}));
+    const target = parseTarget(args.next() orelse die("missing [host:]port", .{}));
+    g_addr = target.addr;
+    const port = target.port;
 
     if (std.mem.eql(u8, mode, "server")) runServer(port);
 

@@ -265,31 +265,6 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     }
     if (started == 0) return error.NoWorkers;
 
-    // ADR-0016's steering, attached once per reuseport group now that every
-    // member is bound and the surviving worker count is known. `started`, not
-    // `nworkers`: if a worker failed to start, the group is that much smaller,
-    // and a program taking the CPU id modulo the wrong number would index past
-    // the end of the group — which the kernel answers by falling back to the
-    // hash, i.e. by silently not steering.
-    if (cfg.reuseport_steer == .cpu) {
-        // Both preconditions are checked rather than assumed. The kernel
-        // indexes the group by CPU id, so steering reaches the worker running
-        // on that CPU only if worker i is in fact on CPU i. Refusing to start
-        // is the deliberate choice: an operator who asked for steering and
-        // silently got every connection on the wrong worker has a slower proxy
-        // and nothing to tell them why.
-        if (!cfg.affinity) {
-            sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
-            return error.SteerPreconditions;
-        }
-        if (started > ncpu) {
-            sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ started, ncpu, ncpu });
-            return error.SteerPreconditions;
-        }
-        for (steer_fds) |fd| try sys.attachReuseportCbpf(fd, @intCast(started));
-        sys.info("reuseport steering: cpu -> worker, {d} slots across {d} listener(s)", .{ started, nlisteners });
-    }
-
     // Wait for every worker to finish binding its ring before declaring the
     // proxy up, so a startup failure is reported as one instead of as traffic
     // errors later.
@@ -314,6 +289,56 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         return error.NoWorkers;
     }
     sys.info("{d}/{d} workers running", .{ live, started });
+
+    // ADR-0016's steering, attached once per reuseport group. Deliberately
+    // after the readiness barrier: the check below reads what each worker
+    // actually managed to do, and that is only settled once it has run `init`.
+    //
+    // `started`, not `nworkers`, is the modulus — a worker that failed to start
+    // leaves a smaller group, and a program indexing past the end of one is
+    // answered by the kernel with a fallback to the 4-tuple hash, i.e. by
+    // silently not steering.
+    if (cfg.reuseport_steer == .cpu) {
+        // Checked as outcome, not as intent. `affinity on` is a request:
+        // `sys.pinToCpu` warns and carries on, so a process confined to a
+        // cpuset that does not start at 0 fails every pin while `cpuCount`
+        // still reports a plausible number. Asking the workers whether they
+        // landed is the only way to tell that apart from a healthy start, and
+        // the failure it prevents is the silent one — every connection steered
+        // to a worker that is not on the interrupt's CPU.
+        if (!cfg.affinity) {
+            sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
+            return error.SteerPreconditions;
+        }
+        if (started > ncpu) {
+            sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ started, ncpu, ncpu });
+            return error.SteerPreconditions;
+        }
+        for (threads[0..started], 0..) |*t, i| {
+            if (t.worker.ready.load(.acquire) == 1 and t.worker.pinned.load(.acquire) == 0) {
+                sys.err("reuseport_steer cpu: worker {d} is not pinned to cpu {d}, so steering would send its share of the traffic to whichever worker is", .{ i, i });
+                return error.SteerPreconditions;
+            }
+        }
+        // TCP only. ADR-0002 rests the lock-free, worker-private UDP session
+        // table on the kernel hashing a 4-tuple to one worker for the flow's
+        // lifetime; steering by `raw_smp_processor_id()` replaces that with
+        // "wherever this datagram's interrupt landed", which is not a property
+        // of the flow. ADR-0016 asks for none of this on UDP, and taking the
+        // pinning guarantee away from the session table is not something to do
+        // as a side effect of a TCP experiment.
+        var attached: usize = 0;
+        for (cfg.listeners, 0..) |*lc, j| {
+            if (lc.proto != .tcp) continue;
+            try sys.attachReuseportCbpf(steer_fds[j], @intCast(started));
+            attached += 1;
+        }
+        if (attached == 0) {
+            sys.err("reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP", .{});
+            return error.SteerPreconditions;
+        }
+        sys.info("reuseport steering: cpu -> worker, {d} slots across {d} tcp listener(s)", .{ started, attached });
+    }
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };

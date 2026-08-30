@@ -178,6 +178,10 @@ pub const Worker = struct {
     drain_deadline: u64 = 0,
     /// Set by the worker thread once `init` has run (or failed).
     ready: std.atomic.Value(u8) = .init(0),
+    /// Set by `init` to whether this worker's pin to `cpu` succeeded. Only
+    /// meaningful once `ready` has been observed, and only consulted when
+    /// `reuseport_steer` is on.
+    pinned: std.atomic.Value(u8) = .init(0),
 
     const CQE_BATCH = 256;
 
@@ -253,7 +257,11 @@ pub const Worker = struct {
     /// is set up here rather than by the parent.
     pub fn init(self: *Worker) !void {
         const cfg = self.shared.cfg;
-        if (cfg.affinity) sys.pinToCpu(self.cpu);
+        // Recorded, not just attempted. `reuseport_steer` needs worker i to be
+        // on CPU i, and `affinity on` is a request rather than a guarantee —
+        // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
+        // refuses to attach a steering program if any worker did not land.
+        if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
 
         for (cfg.listeners) |*l| {
             if (l.proto == .tcp) self.has_tcp = true else self.has_udp = true;

@@ -302,7 +302,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         } else if (std.mem.eql(u8, tok, "reuseport_steer")) {
             cfg.reuseport_steer = if (std.mem.eql(u8, val, "cpu"))
                 .cpu
-            else if (std.mem.eql(u8, val, "none") or std.mem.eql(u8, val, "off"))
+            else if (std.mem.eql(u8, val, "none"))
                 .none
             else
                 return error.BadValue;
