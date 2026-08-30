@@ -1,0 +1,108 @@
+=== load sweep at 8 workers: 16 generators x {24 96 192} conns, 12s, 4 fresh invocations x 1 repeats per point ===
+cases: stock affinity q8 rps
+
+--- load: 16 x 24 conns ---
+        2 !! proxy at 46% of its cores: compare per_core, not throughput
+        1 !! proxy at 52% of its cores: compare per_core, not throughput
+        4 !! proxy at 53% of its cores: compare per_core, not throughput
+        2 !! proxy at 54% of its cores: compare per_core, not throughput
+        2 !! proxy at 55% of its cores: compare per_core, not throughput
+        1 !! proxy at 62% of its cores: compare per_core, not throughput
+        1 !! proxy at 79% of its cores: compare per_core, not throughput
+        1 !! proxy at 81% of its cores: compare per_core, not throughput
+        1 !! proxy at 83% of its cores: compare per_core, not throughput
+  RESULT     stock     n=4  median   196058  min   189690  max   203924
+  RESULT     affinity  n=4  median   202070  min   197753  max   214245
+  RESULT     q8        n=4  median   190242  min   167297  max   206073
+  RESULT     rps       n=4  median   167390  min   160921  max   195765
+  RESULTEFF  stock     n=4  median    46007  min    44581  max    46260
+  RESULTEFF  affinity  n=4  median    31234  min    30661  max    31358
+  RESULTEFF  q8        n=4  median    45938  min    44975  max    46772
+  RESULTEFF  rps       n=4  median    39470  min    39418  max    43878
+  RESULTP99  stock     n=4  median    10737  min    10616  max    11639
+  RESULTP99  affinity  n=4  median    10970  min    10926  max    11678
+  RESULTP99  q8        n=4  median    10417  min    10111  max    14743
+  RESULTP99  rps       n=4  median    13485  min    11059  max    14916
+  RESULTCPU  stock     n=4  median       53  min       53  max       55
+  RESULTCPU  affinity  n=4  median       81  min       79  max       86
+  RESULTCPU  q8        n=4  median       53  min       46  max       55
+  RESULTCPU  rps       n=4  median       52  min       46  max       62
+
+--- load: 16 x 96 conns ---
+        1 !! proxy at 34% of its cores: compare per_core, not throughput
+        1 !! proxy at 35% of its cores: compare per_core, not throughput
+        1 !! proxy at 36% of its cores: compare per_core, not throughput
+        3 !! proxy at 37% of its cores: compare per_core, not throughput
+        2 !! proxy at 38% of its cores: compare per_core, not throughput
+        1 !! proxy at 43% of its cores: compare per_core, not throughput
+        3 !! proxy at 47% of its cores: compare per_core, not throughput
+        1 !! proxy at 80% of its cores: compare per_core, not throughput
+        1 !! proxy at 83% of its cores: compare per_core, not throughput
+  RESULT     stock     n=4  median   216260  min   186000  max   218536
+  RESULT     affinity  n=4  median   261489  min   252024  max   264956
+  RESULT     q8        n=4  median   210527  min   205691  max   214874
+  RESULT     rps       n=4  median   213935  min   210768  max   225951
+  RESULTEFF  stock     n=4  median    72215  min    62409  max    74465
+  RESULTEFF  affinity  n=4  median    37951  min    37492  max    39585
+  RESULTEFF  q8        n=4  median    73039  min    69776  max    74830
+  RESULTEFF  rps       n=4  median    59114  min    57117  max    61508
+  RESULTP99  stock     n=4  median    18797  min    18483  max    30219
+  RESULTP99  affinity  n=4  median    18739  min    17985  max    20023
+  RESULTP99  q8        n=4  median    19480  min    19472  max    19668
+  RESULTP99  rps       n=4  median    18759  min    18215  max    24268
+  RESULTCPU  stock     n=4  median       37  min       36  max       38
+  RESULTCPU  affinity  n=4  median       83  min       80  max       88
+  RESULTCPU  q8        n=4  median       35  min       34  max       38
+  RESULTCPU  rps       n=4  median       47  min       43  max       47
+
+--- load: 16 x 192 conns ---
+        1 !! proxy at 53% of its cores: compare per_core, not throughput
+        1 !! proxy at 55% of its cores: compare per_core, not throughput
+        1 !! proxy at 56% of its cores: compare per_core, not throughput
+        1 !! proxy at 57% of its cores: compare per_core, not throughput
+        1 !! proxy at 59% of its cores: compare per_core, not throughput
+        1 !! proxy at 64% of its cores: compare per_core, not throughput
+        2 !! proxy at 65% of its cores: compare per_core, not throughput
+        1 !! proxy at 77% of its cores: compare per_core, not throughput
+        1 !! proxy at 78% of its cores: compare per_core, not throughput
+        2 !! proxy at 79% of its cores: compare per_core, not throughput
+        1 !! proxy at 81% of its cores: compare per_core, not throughput
+        1 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=4  median   226565  min   223611  max   245564
+  RESULT     affinity  n=4  median   260635  min   254015  max   264745
+  RESULT     q8        n=4  median   224426  min   219180  max   239074
+  RESULT     rps       n=4  median   238528  min   234126  max   244789
+  RESULTEFF  stock     n=4  median    46949  min    43198  max    47912
+  RESULTEFF  affinity  n=4  median    36339  min    35457  max    40326
+  RESULTEFF  q8        n=4  median    50449  min    49370  max    54096
+  RESULTEFF  rps       n=4  median    37988  min    37931  max    38120
+  RESULTP99  stock     n=4  median    27366  min    26982  max    47802
+  RESULTP99  affinity  n=4  median    26855  min    26593  max    35049
+  RESULTP99  q8        n=4  median    44366  min    28278  max    72315
+  RESULTP99  rps       n=4  median    29342  min    29273  max    30900
+  RESULTCPU  stock     n=4  median       64  min       59  max       65
+  RESULTCPU  affinity  n=4  median       90  min       79  max       92
+  RESULTCPU  q8        n=4  median       55  min       53  max       57
+  RESULTCPU  rps       n=4  median       78  min       77  max       81
+
+=== summary: medians over 4 fresh invocations per point (per-load detail in /root/zl4-bench/logs/sweep) ===
+conns  case            req/s   per_core    p99_us  cpu%
+24     stock          196058      46007     10737    53
+24     affinity       202070      31234     10970    81
+24     q8             190242      45938     10417    53
+24     rps            167390      39470     13485    52
+96     stock          216260      72215     18797    37
+96     affinity       261489      37951     18739    83
+96     q8             210527      73039     19480    35
+96     rps            213935      59114     18759    47
+192    stock          226565      46949     27366    64
+192    affinity       260635      36339     26855    90
+192    q8             224426      50449     44366    55
+192    rps            238528      37988     29342    78
+
+Read cpu% first. Below about 85% a case is not saturated and its req/s is a
+statement about latency at that concurrency, not about capacity; the per_core
+column is the one that compares across such points. Where two cases both sit
+near 100%, their req/s compare directly and their p99 compares at the same
+throughput only. A case whose per_core lead shrinks as cpu% rises is one whose
+advantage was headroom, not efficiency.

@@ -6,13 +6,13 @@ A classic BPF program returning `raw_smp_processor_id()` makes the kernel hand e
 
 **The headline is that the free thing won by far the most.** Pinning the NIC's queue interrupts to the worker cores — no code at all, `ethtool` and `/proc/irq` — is worth **+32.6% requests per core**, six times the steering figure and comfortably clear of every spread measured. This ADR predicted that ("the largest free win on real hardware") and it was right. Anyone reaching for the BPF program before doing the IRQ pinning has the order backwards.
 
-> **Superseded 2026-08-30 (second rental). This paragraph is wrong, and it is wrong in the direction that matters: the tuning it recommends is worse than doing nothing.** The +32.6% was measured against a `baseline` that runs with XPS switched off — a state produced by the harness's own `untune` and present on no operator's machine. Measured against `stock`, the NIC exactly as the driver leaves it at boot, the same tuning is **-28.9%** requests per core. The free win was already there by default. See [What the second rental measured](#what-the-second-rental-measured-2026-08-30) at the end.
+> **Superseded 2026-08-30 (second rental). This paragraph is wrong, and it is wrong in the direction that matters: the tuning it recommends is worse than doing nothing.** The +32.6% was measured against a `baseline` that runs with XPS switched off — a state produced by the harness's own `untune` and present on no operator's machine. Measured against `stock`, the NIC exactly as the driver leaves it at boot, the same tuning is **-28.9%** requests per core. The free win was already there by default. See [What the second rental measured](#what-the-second-rental-measured-2026-08-30) at the end. *(Narrowed on the third rental, same day: "the same tuning" is the harness's — sixteen queues mapped two per worker core — not the textbook's. The textbook configuration, eight queues pinned 1:1, measures the same as `stock`; the −28.9% is the cost of the queue split, isolated at −31.3%. "Worse than doing nothing" was the wrong sentence: on this device doing nothing already is the textbook configuration. See [What the third rental measured](#what-the-third-rental-measured-2026-08-30).)*
 
 **Precondition for revisiting.** Ordered listener creation, plus a multi-core box to measure on (the same one ADR-0002 is waiting for). **Both are now met.** *(Superseded 2026-08-30: the deferral no longer stands — the program is built and measured. See the final section.)*
 
 **Revalidated 2026-08-28.** Confirmed on both the absence and the blocker. No `SO_ATTACH_REUSEPORT_CBPF` anywhere in the tree. The nondeterminism is real: each worker calls `sys.makeListener` from its own `Worker.init` on its own thread (`src/worker.zig:216-228`), so group join order is whatever the scheduler produces, and nothing records which group slot a worker took. The refactor described is still the right shape — note it would need to move listener creation out of `Worker.init`, which ADR-0003 deliberately put on the worker thread for NUMA first-touch; descriptors are cheap to hand down, so the two constraints do not actually conflict, but the ordering change touches startup either way. *(Superseded 2026-08-30: both halves of that "confirmed" have since changed. The program is in the tree — `sys.attachReuseportCbpf` (`src/sys.zig:576`), attached behind `reuseport_steer` — and listener creation moved out of `Worker.init` to `Worker.prepare` on the main thread, so group join order is now worker order rather than whatever the scheduler produced. The `src/worker.zig:216-228` reference describes the tree as of 2026-08-28 and did not survive that move. See "Ordered listener creation built" below, and ADR-0003's own 2026-08-30 amendment.)*
 
-Also worth pairing with this when the multi-core box appears: `IORING_REGISTER_NAPI` busy-poll (worth 10-30us on a real NIC, nothing on loopback) and NIC/IRQ locality tuning — RSS queues equal to worker count, IRQ affinity, XPS. Those need no code and are the largest free win on real hardware. *(2026-08-30: "largest free win" confirmed at +32.6% per core — **and withdrawn on 2026-08-30's second rental, where the same tuning measured -28.9% against a stock NIC; see the final section**. "RSS queues equal to worker count" was wrong — cutting the queue count hurt; the win is entirely in IRQ placement. `IORING_REGISTER_NAPI` was not built and remains untested. See the final section.)*
+Also worth pairing with this when the multi-core box appears: `IORING_REGISTER_NAPI` busy-poll (worth 10-30us on a real NIC, nothing on loopback) and NIC/IRQ locality tuning — RSS queues equal to worker count, IRQ affinity, XPS. Those need no code and are the largest free win on real hardware. *(2026-08-30: "largest free win" confirmed at +32.6% per core — **and withdrawn on 2026-08-30's second rental, where the same tuning measured -28.9% against a stock NIC; see the final section**. "RSS queues equal to worker count" was wrong — cutting the queue count hurt; the win is entirely in IRQ placement. `IORING_REGISTER_NAPI` was not built and remains untested. See the final section.)* *(Third rental: "cutting the queue count hurt" was two queues at two workers. At eight workers, queues equal to the worker count with 1:1 pinning measures the same as `stock` — neither a win nor a loss, because `stock` already transmits and receives on exactly eight queues.)*
 
 **Still deferred, but the case for it strengthened, 2026-08-29.** Half the precondition is now met: the multi-core box happened, and ADR-0002's scaling loss was measured and attributed. It is *not* state shared between zl4's workers — splitting the process into one worker each changes throughput by −2.3% at four workers and +3.5% at eight, inside the noise. What does move the number is the listening port: four processes on four ports beat four processes in one reuseport group by 11.3%, with no overlap between the two sets of runs.
 
@@ -55,7 +55,7 @@ Four cases, at one worker count, with only the path from wire to worker moving. 
 
 **What the run says about ADR-0002's open question — less than hoped.** On loopback, processes on separate ports beat one reuseport group by 11.3%, and which half of that was the group and which was flow locality is the question. Over a NIC, `ports` and `affinity` come out level (+0.5%, deep inside both spreads): removing the group bought nothing. But that is not a clean answer, because on a NIC `ports` also *loses* interrupt locality — a flow reaches process *i* by destination port while its packets interrupt whichever CPU the device steered them to *(2026-08-30: written as "the RSS hash"; there is no RSS on this device — see the ceiling caveat below)* — so the case removes the group and the locality together, and two effects moving in opposite directions can cancel. `steer -> ports` is confounded in exactly the way `scatter` was on loopback, and is recorded with the caveat rather than quoted. `affinity -> steer` is the one comparison here where a single thing moves.
 
-**What made the tuning worth 32.6% is not what this ADR guessed.** The suggestion was RSS queues equal to the worker count. Cutting the queue count is the one part that turned out to *hurt*: on this NIC `ethtool -L combined 2` at two workers cost 45% of throughput and doubled p99, because fewer queues means each NAPI poll drains more packets — 28x fewer receive softirqs, much better CPU efficiency, and more latency. The whole win is in *where the interrupts land*, not how many queues there are, and it needs both halves of each queue pair pinned: pinning only `-input` left transmit completion firing elsewhere and 18% of receive softirq still landing off the worker cores in a run that called itself tuned. `ethtool -X` is not supported by this virtio-net at all, so the indirection table cannot be reshaped regardless.
+**What made the tuning worth 32.6% is not what this ADR guessed.** The suggestion was RSS queues equal to the worker count. Cutting the queue count is the one part that turned out to *hurt*: on this NIC `ethtool -L combined 2` at two workers cost 45% of throughput and doubled p99, because fewer queues means each NAPI poll drains more packets — 28x fewer receive softirqs, much better CPU efficiency, and more latency. The whole win is in *where the interrupts land*, not how many queues there are, and it needs both halves of each queue pair pinned: pinning only `-input` left transmit completion firing elsewhere and 18% of receive softirq still landing off the worker cores in a run that called itself tuned. `ethtool -X` is not supported by this virtio-net at all, so the indirection table cannot be reshaped regardless. *(Third rental, 2026-08-30: the queue count does matter, in the other direction — it is the number of queues **per core** that sets how much each poll batches. Two queues at two workers batched so hard it cost latency; sixteen queues on eight cores batched so little it cost 31% of per-core efficiency; eight queues on eight cores, the textbook's count, measures the same as `stock`. See the final section.)*
 
 **The tuning that was measured had a defect in it, and the +32.6% is a lower bound because of it.** *(Falsified 2026-08-30, second rental: with the glob-order defect fixed the same comparison measured **+20.2%**, not more than 32.6%. It was an upper bound, and the reasoning below — that a mispaired transmit side must understate correct tuning — assumed the pairing helps. On this NIC the pairing is what costs, because it is what spreads sixteen queues over eight cores.)* XPS was written by counting over the `tx-*` glob, which sorts lexically — `tx-0 tx-1 tx-10 tx-11 ... tx-15 tx-2 tx-3` — so eight of the sixteen transmit queues were pointed at a CPU other than the one their own completion interrupt was pinned to, breaking the queue-pair invariant the receive side had just established. Found by review after the hardware was released, and fixed in the harness; it cannot be re-measured without another rental. Two consequences, and they differ. The `baseline -> affinity` figure understates correct tuning, since half the transmit side was mispaired in the tuned case only. The `affinity -> steer` comparison — the one this ADR turns on — is unaffected: both sides carried the identical XPS mapping, and steering changes which worker receives a connection, not which queue transmits its reply.
 
@@ -127,3 +127,90 @@ not start at cpu0, or which has fewer queues than workers, is not covered by any
 measurement here. And `baseline -> affinity` remains a real +20.2% — pinning
 genuinely does rescue a box whose XPS has been switched off. Nothing measured
 here says what to do on a NIC that does negotiate RSS.
+
+---
+
+## What the third rental measured (2026-08-30)
+
+The second rental's headline — "the tuning is worse than doing nothing" — was
+broader than what it measured, and the user asked the right question before
+merging it: the textbook says RSS, RPS, RFS, XPS; why would the untouched box
+beat that, and is it because this is a KVM guest on virtio-net? A sourced
+answer is in
+`docs/research/2026-08-30-textbook-nic-tuning-on-virtio-net.md`; the third
+rental measured the parts of it that could be measured. Raw logs:
+`docs/research/data/2026-08-30-textbook/`. Same load point as the second
+rental, six fresh invocations per case, rotated, two repeats each.
+
+**`affinity` was never the textbook.** It keeps all sixteen queues and maps
+them two per worker core. The textbook prescribes one queue per core that
+services it, so a sixth case, `q8`, does exactly that — `ethtool -L combined
+8`, queue *k*'s interrupt pair on cpu *k*, XPS to match, verified before the
+run — and it measures the same as leaving the NIC alone:
+
+| case | req/core-second | spread | vs `stock` |
+|---|---|---|---|
+| `q8` — the textbook, done as written | 44,847 | 5.0% | +3.7% |
+| `stock` | 43,254 | 9.1% | — |
+| `affinity` — two queues per core | 30,801 | 5.1% | **−28.8%** |
+
+`stock -> affinity` reproduces the second rental to a tenth of a point;
+`q8 -> affinity` isolates the queue split at **−31.3%** with locality held
+equal. So the corrected claim is: **on this device the driver's defaults plus
+the proxy's core mask already produce the textbook configuration** — eight
+cores transmit on eight queues, receive mirrors onto them, the driver's hints
+land them on those cores — **and mapping two queues onto each core instead
+costs a third of the per-core efficiency, because each queue then batches
+2.4 packets per interrupt instead of 6.8.** Receive packets per request were
+1.97 in every case, so nothing but the poll count moved.
+
+**RPS, RFS and software interrupt coalescing, measured for the first time,
+each on top of `stock`.** RPS over the worker cores: −12.5%, the device's
+interrupt rate unchanged and 2.4x the softirq entries, one per IPI'd backlog
+run. RFS (32768 / 2048 per queue): indistinguishable from `stock` on every
+column — it records the core that is already interrupting. Deferred IRQs
+(`napi_defer_hard_irqs=2`, `gro_flush_timeout=50µs`): −12.1%; hardware
+interrupts fell 2.6x but the 50 µs timer re-polled sooner than the ~140 µs
+interrupt turnaround, so it polled more often, not less. Accelerated RFS
+cannot be configured on this driver at all (no `ndo_rx_flow_steer`), so it was
+not measured.
+
+**Is it because it is virtio? For the sign, yes — three ways this device
+differs from a physical RSS NIC, all sourced in the research note:** there is
+no receive-side hash, so the receive queue is the transmit queue and locality
+comes free from the guest's own core mask; there is no interrupt moderation
+(no `NOTF_COAL`, no `VQ_NOTF_COAL`), so batching is self-clocked by poll
+turnaround and collapses when a fixed stream is split across more queues; and
+aRFS does not exist for it. On an RSS NIC with hardware moderation, `stock`
+would not have had the locality and a 2:1 mapping would have cost far less —
+the same experiment there plausibly has the opposite sign, and that is
+inference, not a measurement. For RPS and RFS the answer is no: their costs
+are the same on any NIC, and the kernel's own documentation has said since
+2.6.35 that RPS is redundant when each servicing core already owns a receive
+queue.
+
+**Under load, the queue count matters after all — twice, and for reasons the
+textbook does not name.** A sweep of `stock`, `affinity`, `q8` and `rps` at
+384, 1,536 and 3,072 client connections found two per-queue limits, neither in
+the guest's CPU. At 1,536 connections every eight-queue configuration plateaus
+at 211–216k req/s with the proxy at 35–47% of its cores, receiving 34–38
+packets per interrupt — the device delivers each queue ~53k packets/s each way
+and no more — while the sixteen-queue `affinity` goes on to 261k at 83%. Per
+core, `stock` and `q8` are still 1.9x ahead there (72k against 38k); on
+throughput past the ceiling, the extra queues win, at twice the guest CPU per
+request. And at 3,072 connections the proxy carries 6,144 flows through its
+tap, past the Linux `tun` driver's 4,096-flow table: the unrecorded third
+falls back to a hash over all sixteen queues, `stock` starts taking receive
+interrupts on cores 8–15 and drops from 72k to 47k per core, `q8` keeps its
+efficiency but posts a 44 ms p99, and `affinity` — all sixteen queues already
+on worker cores — is immune. The first rental's unexplained "knee" at 4,096
+connections is this. Host mechanisms are inference from guest-side symptoms;
+the symptoms and the ceiling are measured.
+
+**The decision this ADR records is unchanged.** `reuseport_steer cpu` stays
+off by default; `affinity -> steer` was not re-run and stands at −1.8%
+against a 5–6% spread. What changes is the advice around it: the README no
+longer says tuning is harmful, it says the textbook configuration is what the
+box boots with, what to check, and where — past eight queues' worth of
+throughput or ~2,000 client connections on this host — the extra queues start
+to pay.

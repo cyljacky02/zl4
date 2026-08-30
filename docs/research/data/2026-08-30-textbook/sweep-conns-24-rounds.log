@@ -1,0 +1,214 @@
+--- round 1/4   order: stock affinity q8 rps ---
+        !! proxy at 53% of its cores: compare per_core, not throughput
+    stock 196058
+RESULTEFF stock 46176
+RESULTP99 stock 11639
+RESULTCPU stock 53
+        !! proxy at 81% of its cores: compare per_core, not throughput
+    affinity 202070
+RESULTEFF affinity 31265
+RESULTP99 affinity 11436
+RESULTCPU affinity 81
+        !! proxy at 53% of its cores: compare per_core, not throughput
+    q8 190242
+RESULTEFF q8 44975
+RESULTP99 q8 11486
+RESULTCPU q8 53
+        !! proxy at 46% of its cores: compare per_core, not throughput
+    rps 160921
+RESULTEFF rps 43878
+RESULTP99 rps 14916
+RESULTCPU rps 46
+--- round 2/4   order: affinity q8 rps stock ---
+        !! proxy at 79% of its cores: compare per_core, not throughput
+    affinity 197753
+RESULTEFF affinity 31358
+RESULTP99 affinity 11678
+RESULTCPU affinity 79
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    q8 206073
+RESULTEFF q8 46772
+RESULTP99 q8 10111
+RESULTCPU q8 55
+        !! proxy at 52% of its cores: compare per_core, not throughput
+    rps 173480
+RESULTEFF rps 42004
+RESULTP99 rps 13485
+RESULTCPU rps 52
+        !! proxy at 55% of its cores: compare per_core, not throughput
+    stock 203924
+RESULTEFF stock 46007
+RESULTP99 stock 10908
+RESULTCPU stock 55
+--- round 3/4   order: q8 rps stock affinity ---
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    q8 201853
+RESULTEFF q8 46511
+RESULTP99 q8 10417
+RESULTCPU q8 54
+        !! proxy at 62% of its cores: compare per_core, not throughput
+    rps 195765
+RESULTEFF rps 39470
+RESULTP99 rps 11059
+RESULTCPU rps 62
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    stock 199248
+RESULTEFF stock 46260
+RESULTP99 stock 10616
+RESULTCPU stock 54
+    affinity 214245
+RESULTEFF affinity 31234
+RESULTP99 affinity 10926
+RESULTCPU affinity 86
+--- round 4/4   order: rps stock affinity q8 ---
+        !! proxy at 53% of its cores: compare per_core, not throughput
+    rps 167390
+RESULTEFF rps 39418
+RESULTP99 rps 13743
+RESULTCPU rps 53
+        !! proxy at 53% of its cores: compare per_core, not throughput
+    stock 189690
+RESULTEFF stock 44581
+RESULTP99 stock 10737
+RESULTCPU stock 53
+        !! proxy at 83% of its cores: compare per_core, not throughput
+    affinity 203970
+RESULTEFF affinity 30661
+RESULTP99 affinity 10970
+RESULTCPU affinity 83
+        !! proxy at 46% of its cores: compare per_core, not throughput
+    q8 167297
+RESULTEFF q8 45938
+RESULTP99 q8 14743
+RESULTCPU q8 46
+(full per-run detail in /root/zl4-bench/logs/sweep/conns-24-full.log)
+
+=== 4 fresh invocations at 8 workers, over a NIC ===
+cases: stock affinity q8 rps
+--- throughput (req/s) at this load point ---
+stock      n=4  median   196058  min   189690  max   203924  spread 7.0%
+affinity   n=4  median   202070  min   197753  max   214245  spread 7.7%
+q8         n=4  median   190242  min   167297  max   206073  spread 18.8%
+rps        n=4  median   167390  min   160921  max   195765  spread 17.8%
+
+stock    -> affinity  +3.1%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        -3.0%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  +6.2%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       -14.6%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+AGG RESULT stock 4 196058 189690 203924
+AGG RESULT affinity 4 202070 197753 214245
+AGG RESULT q8 4 190242 167297 206073
+AGG RESULT rps 4 167390 160921 195765
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=4  median    46007  min    44581  max    46260  spread 3.6%
+affinity   n=4  median    31234  min    30661  max    31358  spread 2.2%
+q8         n=4  median    45938  min    44975  max    46772  spread 3.8%
+rps        n=4  median    39470  min    39418  max    43878  spread 10.2%
+
+stock    -> affinity  -32.1%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        -0.1%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  -32.0%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       -14.2%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTEFF stock 4 46007 44581 46260
+AGG RESULTEFF affinity 4 31234 30661 31358
+AGG RESULTEFF q8 4 45938 44975 46772
+AGG RESULTEFF rps 4 39470 39418 43878
+
+--- worst p99 (us) at this load point: lower is better, a positive gap is a latency COST ---
+stock      n=4  median    10737  min    10616  max    11639  spread 8.8%
+affinity   n=4  median    10970  min    10926  max    11678  spread 6.4%
+q8         n=4  median    10417  min    10111  max    14743  spread 31.4%
+rps        n=4  median    13485  min    11059  max    14916  spread 25.9%
+
+stock    -> affinity  +2.2%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        -3.0%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  +5.3%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       +25.6%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTP99 stock 4 10737 10616 11639
+AGG RESULTP99 affinity 4 10970 10926 11678
+AGG RESULTP99 q8 4 10417 10111 14743
+AGG RESULTP99 rps 4 13485 11059 14916
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+stock      n=4  median       53  min       53  max       55  spread 3.6%
+affinity   n=4  median       81  min       79  max       86  spread 8.1%
+q8         n=4  median       53  min       46  max       55  spread 16.4%
+rps        n=4  median       52  min       46  max       62  spread 25.8%
+
+stock    -> affinity  +52.8%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+affinity -> steer       n/a     !! steer did not run; this gap was NOT measured
+stock    -> q8        +0.0%   <- THE TEXTBOOK ITSELF: queues = worker cores, 1:1
+q8       -> affinity  +52.8%   <- one queue per core -> two, same locality  [CLEAN]
+stock    -> rps       -1.9%   <- RPS on top of stock: hash-spread over the worker cores
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTCPU stock 4 53 53 55
+AGG RESULTCPU affinity 4 81 79 86
+AGG RESULTCPU q8 4 53 46 55
+AGG RESULTCPU rps 4 52 46 62
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
+
+q8 is the textbook configuration — as many queues as cores that service them,
+each queue's interrupt on its own core — and affinity is NOT: affinity keeps all
+sixteen queues and maps them two per worker core. stock -> q8 is therefore the
+question "does the textbook beat doing nothing", and stock -> affinity never was.
+If q8 lands at stock, stock IS the textbook configuration reached without a
+command: the proxy transmits on W queues, receive mirrors onto them, and the
+driver's own hints put them on the worker cores. q8 -> affinity then isolates
+the queue count at equal locality.
+
+rps, rfs and defer are each stock plus one software knob, so each gap against
+stock isolates that knob. RPS and RFS are the steering the guides add on top of
+RSS; on this device receive already lands on the owning worker's core, so RPS
+can only move packets away from it and RFS can only agree with where they are.
+defer is the batching lever without the queue count: if stock wins on polls per
+packet, deferring the interrupt should win more, and the p99 table shows what
+that costs.

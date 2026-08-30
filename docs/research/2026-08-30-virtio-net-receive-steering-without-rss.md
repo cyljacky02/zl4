@@ -293,6 +293,15 @@ expire and the hash fallback is essentially never used after the first packet of
 each connection. *(That last sentence is an inference from the constants plus the
 workload description, not a measurement.)*
 
+*(Third rental, 2026-08-30: the count that matters is flows through the tap,
+and a proxy has two per connection. At 3,072 client connections — 6,144 flows —
+the guest showed exactly the symptom this table predicts: receive interrupts
+appearing on the eight queues the guest never transmits on, batching
+collapsing, and the first rental's "knee" at 4,096 connections explained. At
+1,536 connections — 3,072 flows — none of it. See
+`docs/research/2026-08-30-textbook-nic-tuning-on-virtio-net.md` §"Under
+load". Host mechanism still inferred; the symptom is measured.)*
+
 ### 2.5 End to end
 
 Established by the sources, for a `tun`/`tap` + `vhost-net` backend:
@@ -1049,7 +1058,10 @@ half the traffic and half the NAPI batching, while at `stock` the proxy's own
 core mask already confines transmit to eight queues, receive mirrors onto those
 eight, and the driver's 1:1 IRQ hints put them on the worker cores. **The
 locality the tuning exists to create is already there by default, and the tuning
-pays for it by halving the batching.**
+pays for it by halving the batching.** *(Third rental, same day: the textbook
+configuration itself — eight queues, 1:1 — measures the same as `stock`, and
+`q8 → affinity` isolates the queue split at −31.3%. See
+`docs/research/2026-08-30-textbook-nic-tuning-on-virtio-net.md`.)*
 
 ### What is still not established
 

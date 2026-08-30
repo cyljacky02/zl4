@@ -1,0 +1,123 @@
+### tune NIC_QUEUES=8 W=8
+  ethtool -X: Cannot set RX flow hash configuration: Operation not supported
+  04.0   1-edge      virtio2-input.0 (irq 77) -> cpu 0
+  04.0   2-edge      virtio2-output.0 (irq 78) -> cpu 0
+  04.0   3-edge      virtio2-input.1 (irq 79) -> cpu 1
+  04.0   4-edge      virtio2-output.1 (irq 80) -> cpu 1
+  04.0   5-edge      virtio2-input.2 (irq 81) -> cpu 2
+  04.0   6-edge      virtio2-output.2 (irq 82) -> cpu 2
+  04.0   7-edge      virtio2-input.3 (irq 83) -> cpu 3
+  04.0   8-edge      virtio2-output.3 (irq 84) -> cpu 3
+  04.0   9-edge      virtio2-input.4 (irq 85) -> cpu 4
+  04.0  10-edge      virtio2-output.4 (irq 86) -> cpu 4
+  04.0  11-edge      virtio2-input.5 (irq 87) -> cpu 5
+  04.0  12-edge      virtio2-output.5 (irq 88) -> cpu 5
+  04.0  13-edge      virtio2-input.6 (irq 89) -> cpu 6
+  04.0  14-edge      virtio2-output.6 (irq 90) -> cpu 6
+  04.0  15-edge      virtio2-input.7 (irq 91) -> cpu 7
+  04.0  16-edge      virtio2-output.7 (irq 92) -> cpu 7
+  04.0  17-edge      virtio2-input.8 (irq 93) -> cpu 0
+  04.0  18-edge      virtio2-output.8 (irq 94) -> cpu 0
+  04.0  19-edge      virtio2-input.9 (irq 95) -> cpu 1
+  04.0  20-edge      virtio2-output.9 (irq 96) -> cpu 1
+  04.0  21-edge      virtio2-input.10 (irq 97) -> cpu 2
+  04.0  22-edge      virtio2-output.10 (irq 98) -> cpu 2
+  04.0  23-edge      virtio2-input.11 (irq 99) -> cpu 3
+  04.0  24-edge      virtio2-output.11 (irq 100) -> cpu 3
+  04.0  25-edge      virtio2-input.12 (irq 101) -> cpu 4
+  04.0  26-edge      virtio2-output.12 (irq 102) -> cpu 4
+  04.0  27-edge      virtio2-input.13 (irq 103) -> cpu 5
+  04.0  28-edge      virtio2-output.13 (irq 104) -> cpu 5
+  04.0  29-edge      virtio2-input.14 (irq 105) -> cpu 6
+  04.0  30-edge      virtio2-output.14 (irq 106) -> cpu 6
+  04.0  31-edge      virtio2-input.15 (irq 107) -> cpu 7
+  04.0  32-edge      virtio2-output.15 (irq 108) -> cpu 7
+tuned eth1: 8 queues, 32 rx irqs pinned, xps set, rps off
+### state after q8
+  Combined:	16
+  Combined:	8
+  tx-0 xps_cpus=0001 xps_rxqs=0000
+  tx-1 xps_cpus=0002 xps_rxqs=0000
+  tx-2 xps_cpus=0004 xps_rxqs=0000
+  tx-3 xps_cpus=0008 xps_rxqs=0000
+  tx-4 xps_cpus=0010 xps_rxqs=0000
+  tx-5 xps_cpus=0020 xps_rxqs=0000
+  tx-6 xps_cpus=0040 xps_rxqs=0000
+  tx-7 xps_cpus=0080 xps_rxqs=0000
+  rx-0 rps_cpus=0000
+  rx-1 rps_cpus=0000
+  rx-2 rps_cpus=0000
+  rx-3 rps_cpus=0000
+  rx-4 rps_cpus=0000
+  rx-5 rps_cpus=0000
+  rx-6 rps_cpus=0000
+  rx-7 rps_cpus=0000
+  04.0   1-edge      virtio2-input.0 irq=77 want=0 eff=0
+  04.0   3-edge      virtio2-input.1 irq=79 want=1 eff=14
+  04.0   5-edge      virtio2-input.2 irq=81 want=2 eff=0
+  04.0   7-edge      virtio2-input.3 irq=83 want=3 eff=2
+  04.0   9-edge      virtio2-input.4 irq=85 want=4 eff=4
+  04.0  11-edge      virtio2-input.5 irq=87 want=5 eff=6
+  04.0  13-edge      virtio2-input.6 irq=89 want=6 eff=6
+  04.0  15-edge      virtio2-input.7 irq=91 want=7 eff=10
+  04.0  17-edge      virtio2-input.8 irq=93 want=0 eff=12
+  04.0  19-edge      virtio2-input.9 irq=95 want=1 eff=9
+  04.0  21-edge      virtio2-input.10 irq=97 want=2 eff=0
+  04.0  23-edge      virtio2-input.11 irq=99 want=3 eff=2
+  04.0  25-edge      virtio2-input.12 irq=101 want=4 eff=12
+  04.0  27-edge      virtio2-input.13 irq=103 want=5 eff=6
+  04.0  29-edge      virtio2-input.14 irq=105 want=6 eff=14
+  04.0  31-edge      virtio2-input.15 irq=107 want=7 eff=15
+### driverdefault
+driver default restored on eth1 (combined=16, was 8); xps: tx-0=0001 tx-1=0002 tx-2=0004 tx-3=0008 tx-4=0010 tx-5=0020 tx-6=0040 tx-7=0080 tx-8=0100 tx-9=0200 tx-10=0400 tx-11=0800 tx-12=1000 tx-13=2000 tx-14=4000 tx-15=8000
+exit=0
+### state after restore
+  Combined:	16
+  Combined:	16
+  tx-0 xps_cpus=0001 xps_rxqs=0000
+  tx-1 xps_cpus=0002 xps_rxqs=0000
+  tx-2 xps_cpus=0004 xps_rxqs=0000
+  tx-3 xps_cpus=0008 xps_rxqs=0000
+  tx-4 xps_cpus=0010 xps_rxqs=0000
+  tx-5 xps_cpus=0020 xps_rxqs=0000
+  tx-6 xps_cpus=0040 xps_rxqs=0000
+  tx-7 xps_cpus=0080 xps_rxqs=0000
+  tx-8 xps_cpus=0100 xps_rxqs=0000
+  tx-9 xps_cpus=0200 xps_rxqs=0000
+  tx-10 xps_cpus=0400 xps_rxqs=0000
+  tx-11 xps_cpus=0800 xps_rxqs=0000
+  tx-12 xps_cpus=1000 xps_rxqs=0000
+  tx-13 xps_cpus=2000 xps_rxqs=0000
+  tx-14 xps_cpus=4000 xps_rxqs=0000
+  tx-15 xps_cpus=8000 xps_rxqs=0000
+  04.0   1-edge      virtio2-input.0 irq=77 want=0 eff=0
+  04.0   3-edge      virtio2-input.1 irq=79 want=1 eff=14
+  04.0   5-edge      virtio2-input.2 irq=81 want=2 eff=0
+  04.0   7-edge      virtio2-input.3 irq=83 want=3 eff=2
+  04.0   9-edge      virtio2-input.4 irq=85 want=4 eff=4
+  04.0  11-edge      virtio2-input.5 irq=87 want=5 eff=6
+  04.0  13-edge      virtio2-input.6 irq=89 want=6 eff=6
+  04.0  15-edge      virtio2-input.7 irq=91 want=7 eff=10
+  04.0  17-edge      virtio2-input.8 irq=93 want=8 eff=12
+  04.0  19-edge      virtio2-input.9 irq=95 want=9 eff=9
+  04.0  21-edge      virtio2-input.10 irq=97 want=10 eff=0
+  04.0  23-edge      virtio2-input.11 irq=99 want=11 eff=2
+  04.0  25-edge      virtio2-input.12 irq=101 want=12 eff=12
+  04.0  27-edge      virtio2-input.13 irq=103 want=13 eff=6
+  04.0  29-edge      virtio2-input.14 irq=105 want=14 eff=14
+  04.0  31-edge      virtio2-input.15 irq=107 want=15 eff=15
+### rps/rfs/defer round trip
+rps on eth1: rps_cpus=00ff on 16 rx queues
+rfs on eth1: rps_sock_flow_entries=32768, rps_flow_cnt=2048 on 16 rx queues
+defer on eth1: napi_defer_hard_irqs=2 gro_flush_timeout=50000ns
+      1   rx-9 rps_cpus=00ff
+      1   rx-8 rps_cpus=00ff
+      1   rx-7 rps_cpus=00ff
+      1   rx-6 rps_cpus=00ff
+      1   rx-5 rps_cpus=00ff
+swreset eth1: rps off on 16 rx queues, rfs off, irq deferral off
+      1   rx-9 rps_cpus=0000
+      1   rx-8 rps_cpus=0000
+      1   rx-7 rps_cpus=0000
+      1   rx-6 rps_cpus=0000
+      1   rx-5 rps_cpus=0000
