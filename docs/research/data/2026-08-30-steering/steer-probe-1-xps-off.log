@@ -1,0 +1,509 @@
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy host 10.7.0.2, iface eth1
+load: 16 generators x 48 conns x 64B for 20s; proxy runs 8 workers, affinity off
+
+############ A. is RSS negotiated on this host? ############
+  == virtio0  device=0x0008  bits=64
+     0110000000000000000000000000110010000000100000000000000000000000
+     MQ(22)=0 NOTF_COAL(53)=0 HASH_REPORT(57)=0 RSS(60)=0
+  == virtio1  device=0x0001  bits=64
+     1110010111111111111101110000110010000000000000000000000000000000
+     MQ(22)=1 NOTF_COAL(53)=0 HASH_REPORT(57)=0 RSS(60)=0
+  == virtio2  device=0x0001  bits=64
+     1110010111111111111101110000110010000000000000000000000000000000
+     MQ(22)=1 NOTF_COAL(53)=0 HASH_REPORT(57)=0 RSS(60)=0
+
+############ XPS: what the driver's own default actually is ############
+-- after nic-proxy.sh untune (what bench/nic.sh's `baseline` case runs) --
+  untuned eth1: combined=16, 32 rx irqs back to 0-15, xps cleared
+  iface=eth1 vdev=virtio2 cores=16
+  --- ethtool -i ---
+    driver: virtio_net
+    version: 1.0.0
+    firmware-version: 
+    expansion-rom-version: 
+    bus-info: 0000:00:04.0
+    supports-statistics: yes
+    supports-test: no
+    supports-eeprom-access: no
+    supports-register-dump: no
+    supports-priv-flags: no
+  --- ethtool -l ---
+    Channel parameters for eth1:
+    Pre-set maximums:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+    Current hardware settings:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+  --- ethtool -x (FULL) ---
+    
+    RX flow hash indirection table for eth1 with 16 RX ring(s):
+    Operation not supported
+    RSS hash key:
+    Operation not supported
+    RSS hash function:
+        toeplitz: on
+        xor: off
+        crc32: off
+    RSS input transformation:
+        symmetric-xor: off
+  --- ethtool -n rx-flow-hash tcp4 ---
+    TCP over IPV4 flows use these fields for computing Hash flow key:
+    None
+  --- ethtool -c (coalescing) ---
+    Coalesce parameters for eth1:
+    Adaptive RX: off  TX: n/a
+    stats-block-usecs:	n/a
+    sample-interval:	n/a
+    pkt-rate-low:		n/a
+    pkt-rate-high:		n/a
+    
+    rx-usecs:	0
+    rx-frames:	1
+    rx-usecs-irq:	n/a
+    rx-frames-irq:	n/a
+    
+    tx-usecs:	0
+    tx-frames:	1
+    tx-usecs-irq:	n/a
+    tx-frames-irq:	n/a
+    
+    rx-usecs-low:	n/a
+    rx-frame-low:	n/a
+    tx-usecs-low:	n/a
+  --- xps ---
+    tx-0 xps_cpus=0000 xps_rxqs=0000
+    tx-1 xps_cpus=0000 xps_rxqs=0000
+    tx-2 xps_cpus=0000 xps_rxqs=0000
+    tx-3 xps_cpus=0000 xps_rxqs=0000
+    tx-4 xps_cpus=0000 xps_rxqs=0000
+    tx-5 xps_cpus=0000 xps_rxqs=0000
+    tx-6 xps_cpus=0000 xps_rxqs=0000
+    tx-7 xps_cpus=0000 xps_rxqs=0000
+    tx-8 xps_cpus=0000 xps_rxqs=0000
+    tx-9 xps_cpus=0000 xps_rxqs=0000
+    tx-10 xps_cpus=0000 xps_rxqs=0000
+    tx-11 xps_cpus=0000 xps_rxqs=0000
+    tx-12 xps_cpus=0000 xps_rxqs=0000
+    tx-13 xps_cpus=0000 xps_rxqs=0000
+    tx-14 xps_cpus=0000 xps_rxqs=0000
+    tx-15 xps_cpus=0000 xps_rxqs=0000
+  --- rps ---
+    rx-0 rps_cpus=0000
+    rx-1 rps_cpus=0000
+    rx-2 rps_cpus=0000
+    rx-3 rps_cpus=0000
+    rx-4 rps_cpus=0000
+    rx-5 rps_cpus=0000
+    rx-6 rps_cpus=0000
+    rx-7 rps_cpus=0000
+    rx-8 rps_cpus=0000
+    rx-9 rps_cpus=0000
+    rx-10 rps_cpus=0000
+    rx-11 rps_cpus=0000
+    rx-12 rps_cpus=0000
+    rx-13 rps_cpus=0000
+    rx-14 rps_cpus=0000
+    rx-15 rps_cpus=0000
+  --- irq affinity (wanted vs effective) ---
+    04.0   1-edge      virtio2-input.0 irq=77 want=0-15 eff=0
+    04.0   2-edge      virtio2-output.0 irq=78 want=0-15 eff=0
+    04.0   3-edge      virtio2-input.1 irq=79 want=0-15 eff=1
+    04.0   4-edge      virtio2-output.1 irq=80 want=0-15 eff=1
+    04.0   5-edge      virtio2-input.2 irq=81 want=0-15 eff=0
+    04.0   6-edge      virtio2-output.2 irq=82 want=0-15 eff=2
+    04.0   7-edge      virtio2-input.3 irq=83 want=0-15 eff=3
+    04.0   8-edge      virtio2-output.3 irq=84 want=0-15 eff=3
+    04.0   9-edge      virtio2-input.4 irq=85 want=0-15 eff=4
+    04.0  10-edge      virtio2-output.4 irq=86 want=0-15 eff=4
+    04.0  11-edge      virtio2-input.5 irq=87 want=0-15 eff=6
+    04.0  12-edge      virtio2-output.5 irq=88 want=0-15 eff=7
+    04.0  13-edge      virtio2-input.6 irq=89 want=0-15 eff=8
+    04.0  14-edge      virtio2-output.6 irq=90 want=0-15 eff=6
+    04.0  15-edge      virtio2-input.7 irq=91 want=0-15 eff=7
+    04.0  16-edge      virtio2-output.7 irq=92 want=0-15 eff=7
+    04.0  17-edge      virtio2-input.8 irq=93 want=0-15 eff=12
+    04.0  18-edge      virtio2-output.8 irq=94 want=0-15 eff=8
+    04.0  19-edge      virtio2-input.9 irq=95 want=0-15 eff=9
+    04.0  20-edge      virtio2-output.9 irq=96 want=0-15 eff=9
+    04.0  21-edge      virtio2-input.10 irq=97 want=0-15 eff=10
+    04.0  22-edge      virtio2-output.10 irq=98 want=0-15 eff=10
+    04.0  23-edge      virtio2-input.11 irq=99 want=0-15 eff=11
+    04.0  24-edge      virtio2-output.11 irq=100 want=0-15 eff=11
+    04.0  25-edge      virtio2-input.12 irq=101 want=0-15 eff=4
+    04.0  26-edge      virtio2-output.12 irq=102 want=0-15 eff=12
+    04.0  27-edge      virtio2-input.13 irq=103 want=0-15 eff=13
+    04.0  28-edge      virtio2-output.13 irq=104 want=0-15 eff=13
+    04.0  29-edge      virtio2-input.14 irq=105 want=0-15 eff=14
+    04.0  30-edge      virtio2-output.14 irq=106 want=0-15 eff=14
+    04.0  31-edge      virtio2-input.15 irq=107 want=0-15 eff=15
+    04.0  32-edge      virtio2-output.15 irq=108 want=0-15 eff=15
+  --- irqbalance ---
+    not running
+
+-- after nic-probe.sh driverdefault (ethtool -L only: virtnet_set_affinity's own map) --
+  driver default restored on eth1 (combined=16): IRQ affinity and XPS are now the driver's own
+  iface=eth1 vdev=virtio2 cores=16
+  --- ethtool -i ---
+    driver: virtio_net
+    version: 1.0.0
+    firmware-version: 
+    expansion-rom-version: 
+    bus-info: 0000:00:04.0
+    supports-statistics: yes
+    supports-test: no
+    supports-eeprom-access: no
+    supports-register-dump: no
+    supports-priv-flags: no
+  --- ethtool -l ---
+    Channel parameters for eth1:
+    Pre-set maximums:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+    Current hardware settings:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+  --- ethtool -x (FULL) ---
+    
+    RX flow hash indirection table for eth1 with 16 RX ring(s):
+    Operation not supported
+    RSS hash key:
+    Operation not supported
+    RSS hash function:
+        toeplitz: on
+        xor: off
+        crc32: off
+    RSS input transformation:
+        symmetric-xor: off
+  --- ethtool -n rx-flow-hash tcp4 ---
+    TCP over IPV4 flows use these fields for computing Hash flow key:
+    None
+  --- ethtool -c (coalescing) ---
+    Coalesce parameters for eth1:
+    Adaptive RX: off  TX: n/a
+    stats-block-usecs:	n/a
+    sample-interval:	n/a
+    pkt-rate-low:		n/a
+    pkt-rate-high:		n/a
+    
+    rx-usecs:	0
+    rx-frames:	1
+    rx-usecs-irq:	n/a
+    rx-frames-irq:	n/a
+    
+    tx-usecs:	0
+    tx-frames:	1
+    tx-usecs-irq:	n/a
+    tx-frames-irq:	n/a
+    
+    rx-usecs-low:	n/a
+    rx-frame-low:	n/a
+    tx-usecs-low:	n/a
+  --- xps ---
+    tx-0 xps_cpus=0000 xps_rxqs=0000
+    tx-1 xps_cpus=0000 xps_rxqs=0000
+    tx-2 xps_cpus=0000 xps_rxqs=0000
+    tx-3 xps_cpus=0000 xps_rxqs=0000
+    tx-4 xps_cpus=0000 xps_rxqs=0000
+    tx-5 xps_cpus=0000 xps_rxqs=0000
+    tx-6 xps_cpus=0000 xps_rxqs=0000
+    tx-7 xps_cpus=0000 xps_rxqs=0000
+    tx-8 xps_cpus=0000 xps_rxqs=0000
+    tx-9 xps_cpus=0000 xps_rxqs=0000
+    tx-10 xps_cpus=0000 xps_rxqs=0000
+    tx-11 xps_cpus=0000 xps_rxqs=0000
+    tx-12 xps_cpus=0000 xps_rxqs=0000
+    tx-13 xps_cpus=0000 xps_rxqs=0000
+    tx-14 xps_cpus=0000 xps_rxqs=0000
+    tx-15 xps_cpus=0000 xps_rxqs=0000
+  --- rps ---
+    rx-0 rps_cpus=0000
+    rx-1 rps_cpus=0000
+    rx-2 rps_cpus=0000
+    rx-3 rps_cpus=0000
+    rx-4 rps_cpus=0000
+    rx-5 rps_cpus=0000
+    rx-6 rps_cpus=0000
+    rx-7 rps_cpus=0000
+    rx-8 rps_cpus=0000
+    rx-9 rps_cpus=0000
+    rx-10 rps_cpus=0000
+    rx-11 rps_cpus=0000
+    rx-12 rps_cpus=0000
+    rx-13 rps_cpus=0000
+    rx-14 rps_cpus=0000
+    rx-15 rps_cpus=0000
+  --- irq affinity (wanted vs effective) ---
+    04.0   1-edge      virtio2-input.0 irq=77 want=0-15 eff=0
+    04.0   2-edge      virtio2-output.0 irq=78 want=0-15 eff=0
+    04.0   3-edge      virtio2-input.1 irq=79 want=0-15 eff=1
+    04.0   4-edge      virtio2-output.1 irq=80 want=0-15 eff=1
+    04.0   5-edge      virtio2-input.2 irq=81 want=0-15 eff=0
+    04.0   6-edge      virtio2-output.2 irq=82 want=0-15 eff=2
+    04.0   7-edge      virtio2-input.3 irq=83 want=0-15 eff=3
+    04.0   8-edge      virtio2-output.3 irq=84 want=0-15 eff=3
+    04.0   9-edge      virtio2-input.4 irq=85 want=0-15 eff=4
+    04.0  10-edge      virtio2-output.4 irq=86 want=0-15 eff=4
+    04.0  11-edge      virtio2-input.5 irq=87 want=0-15 eff=6
+    04.0  12-edge      virtio2-output.5 irq=88 want=0-15 eff=7
+    04.0  13-edge      virtio2-input.6 irq=89 want=0-15 eff=8
+    04.0  14-edge      virtio2-output.6 irq=90 want=0-15 eff=6
+    04.0  15-edge      virtio2-input.7 irq=91 want=0-15 eff=7
+    04.0  16-edge      virtio2-output.7 irq=92 want=0-15 eff=7
+    04.0  17-edge      virtio2-input.8 irq=93 want=0-15 eff=12
+    04.0  18-edge      virtio2-output.8 irq=94 want=0-15 eff=8
+    04.0  19-edge      virtio2-input.9 irq=95 want=0-15 eff=9
+    04.0  20-edge      virtio2-output.9 irq=96 want=0-15 eff=9
+    04.0  21-edge      virtio2-input.10 irq=97 want=0-15 eff=10
+    04.0  22-edge      virtio2-output.10 irq=98 want=0-15 eff=10
+    04.0  23-edge      virtio2-input.11 irq=99 want=0-15 eff=11
+    04.0  24-edge      virtio2-output.11 irq=100 want=0-15 eff=11
+    04.0  25-edge      virtio2-input.12 irq=101 want=0-15 eff=4
+    04.0  26-edge      virtio2-output.12 irq=102 want=0-15 eff=12
+    04.0  27-edge      virtio2-input.13 irq=103 want=0-15 eff=13
+    04.0  28-edge      virtio2-output.13 irq=104 want=0-15 eff=13
+    04.0  29-edge      virtio2-input.14 irq=105 want=0-15 eff=14
+    04.0  30-edge      virtio2-output.14 irq=106 want=0-15 eff=14
+    04.0  31-edge      virtio2-input.15 irq=107 want=0-15 eff=15
+    04.0  32-edge      virtio2-output.15 irq=108 want=0-15 eff=15
+  --- irqbalance ---
+    not running
+
+############ B + D1a. driver default, senders spread over 8 cores ############
+--- B/D1a driver-default, cpus 0-7: proxy masked to cpus [0-7] ---
+started pid 1927
+  throughput 222850 req/s, errors=0  (NOT comparable across these runs — the proxy's core budget changes)
+  PROBEWINDOW 20.44s
+  IRQD-RX virtio2-input.0                  164782    5.6%
+  IRQD-RX virtio2-input.1                  182785    6.2%
+  IRQD-RX virtio2-input.2                  168345    5.7%
+  IRQD-RX virtio2-input.3                  180998    6.1%
+  IRQD-RX virtio2-input.4                  168265    5.7%
+  IRQD-RX virtio2-input.5                  184373    6.2%
+  IRQD-RX virtio2-input.6                  196920    6.7%
+  IRQD-RX virtio2-input.7                  173313    5.9%
+  IRQD-RX virtio2-input.8                  205617    7.0%
+  IRQD-RX virtio2-input.9                  195518    6.6%
+  IRQD-RX virtio2-input.10                 187118    6.3%
+  IRQD-RX virtio2-input.11                 191218    6.5%
+  IRQD-RX virtio2-input.12                 173117    5.9%
+  IRQD-RX virtio2-input.13                 203973    6.9%
+  IRQD-RX virtio2-input.14                 186955    6.3%
+  IRQD-RX virtio2-input.15                 193194    6.5%
+  IRQD-TX virtio2-output.0                 156683    5.7%
+  IRQD-TX virtio2-output.1                 159784    5.8%
+  IRQD-TX virtio2-output.2                 174898    6.4%
+  IRQD-TX virtio2-output.3                 166812    6.1%
+  IRQD-TX virtio2-output.4                 158882    5.8%
+  IRQD-TX virtio2-output.5                 170443    6.2%
+  IRQD-TX virtio2-output.6                 169168    6.2%
+  IRQD-TX virtio2-output.7                 161121    5.9%
+  IRQD-TX virtio2-output.8                 187873    6.9%
+  IRQD-TX virtio2-output.9                 178362    6.5%
+  IRQD-TX virtio2-output.10                172808    6.3%
+  IRQD-TX virtio2-output.11                176951    6.5%
+  IRQD-TX virtio2-output.12                175685    6.4%
+  IRQD-TX virtio2-output.13                187103    6.8%
+  IRQD-TX virtio2-output.14                175701    6.4%
+  IRQD-TX virtio2-output.15                165460    6.0%
+  IRQTOTAL rx=2956491 over 16 queues, tx=2737734 over 16 queues
+  IRQSPREAD rx max=205617 (virtio2-input.8) min=164782 (virtio2-input.0) ratio=1.25x
+  PKTD rx0_xdp_packets                         0
+  PKTD rx1_xdp_packets                         0
+  PKTD rx2_xdp_packets                         0
+  PKTD rx3_xdp_packets                         0
+  PKTD rx4_xdp_packets                         0
+  PKTD rx5_xdp_packets                         0
+  PKTD rx6_xdp_packets                         0
+  PKTD rx7_xdp_packets                         0
+  PKTD rx8_xdp_packets                         0
+  PKTD rx9_xdp_packets                         0
+  PKTD rx10_xdp_packets                        0
+  PKTD rx11_xdp_packets                        0
+  PKTD rx12_xdp_packets                        0
+  PKTD rx13_xdp_packets                        0
+  PKTD rx14_xdp_packets                        0
+  PKTD rx15_xdp_packets                        0
+
+############ D1b. driver default, ALL senders collapsed onto cpu0 ############
+--- D1b driver-default, cpu0 only: proxy masked to cpus [0] ---
+started pid 2044
+  throughput 43132 req/s, errors=0  (NOT comparable across these runs — the proxy's core budget changes)
+  PROBEWINDOW 20.21s
+  IRQD-RX virtio2-input.0                   84895    5.9%
+  IRQD-RX virtio2-input.1                   95343    6.6%
+  IRQD-RX virtio2-input.2                   96366    6.7%
+  IRQD-RX virtio2-input.3                   89135    6.2%
+  IRQD-RX virtio2-input.4                   84305    5.8%
+  IRQD-RX virtio2-input.5                   95070    6.6%
+  IRQD-RX virtio2-input.6                   90110    6.2%
+  IRQD-RX virtio2-input.7                   90853    6.3%
+  IRQD-RX virtio2-input.8                   85200    5.9%
+  IRQD-RX virtio2-input.9                   92139    6.4%
+  IRQD-RX virtio2-input.10                 101462    7.0%
+  IRQD-RX virtio2-input.11                  84914    5.9%
+  IRQD-RX virtio2-input.12                  84681    5.9%
+  IRQD-RX virtio2-input.13                  91069    6.3%
+  IRQD-RX virtio2-input.14                  86707    6.0%
+  IRQD-RX virtio2-input.15                  93193    6.4%
+  IRQD-TX virtio2-output.0                  87444    5.9%
+  IRQD-TX virtio2-output.1                  97612    6.6%
+  IRQD-TX virtio2-output.2                  98454    6.6%
+  IRQD-TX virtio2-output.3                  91760    6.2%
+  IRQD-TX virtio2-output.4                  87200    5.9%
+  IRQD-TX virtio2-output.5                  98708    6.6%
+  IRQD-TX virtio2-output.6                  92852    6.2%
+  IRQD-TX virtio2-output.7                  93397    6.3%
+  IRQD-TX virtio2-output.8                  88027    5.9%
+  IRQD-TX virtio2-output.9                  94895    6.4%
+  IRQD-TX virtio2-output.10                104571    7.0%
+  IRQD-TX virtio2-output.11                 87154    5.9%
+  IRQD-TX virtio2-output.12                 87700    5.9%
+  IRQD-TX virtio2-output.13                 93710    6.3%
+  IRQD-TX virtio2-output.14                 89477    6.0%
+  IRQD-TX virtio2-output.15                 96063    6.5%
+  IRQTOTAL rx=1445442 over 16 queues, tx=1489024 over 16 queues
+  IRQSPREAD rx max=101462 (virtio2-input.10) min=84305 (virtio2-input.4) ratio=1.20x
+  PKTD rx0_xdp_packets                         0
+  PKTD rx1_xdp_packets                         0
+  PKTD rx2_xdp_packets                         0
+  PKTD rx3_xdp_packets                         0
+  PKTD rx4_xdp_packets                         0
+  PKTD rx5_xdp_packets                         0
+  PKTD rx6_xdp_packets                         0
+  PKTD rx7_xdp_packets                         0
+  PKTD rx8_xdp_packets                         0
+  PKTD rx9_xdp_packets                         0
+  PKTD rx10_xdp_packets                        0
+  PKTD rx11_xdp_packets                        0
+  PKTD rx12_xdp_packets                        0
+  PKTD rx13_xdp_packets                        0
+  PKTD rx14_xdp_packets                        0
+  PKTD rx15_xdp_packets                        0
+
+############ D2. XPS off, IRQs left at the driver default ############
+  xps cleared on 16 tx queues of eth1
+--- D2 xps-off, cpus 0-7: proxy masked to cpus [0-7] ---
+started pid 2171
+  throughput 232971 req/s, errors=0  (NOT comparable across these runs — the proxy's core budget changes)
+  PROBEWINDOW 20.24s
+  IRQD-RX virtio2-input.0                  183996    5.5%
+  IRQD-RX virtio2-input.1                  205762    6.2%
+  IRQD-RX virtio2-input.2                  186787    5.6%
+  IRQD-RX virtio2-input.3                  205898    6.2%
+  IRQD-RX virtio2-input.4                  179387    5.4%
+  IRQD-RX virtio2-input.5                  197945    6.0%
+  IRQD-RX virtio2-input.6                  214666    6.5%
+  IRQD-RX virtio2-input.7                  206807    6.2%
+  IRQD-RX virtio2-input.8                  229904    6.9%
+  IRQD-RX virtio2-input.9                  226140    6.8%
+  IRQD-RX virtio2-input.10                 218188    6.6%
+  IRQD-RX virtio2-input.11                 226217    6.8%
+  IRQD-RX virtio2-input.12                 191188    5.8%
+  IRQD-RX virtio2-input.13                 217240    6.5%
+  IRQD-RX virtio2-input.14                 217790    6.6%
+  IRQD-RX virtio2-input.15                 211009    6.4%
+  IRQD-TX virtio2-output.0                 173785    5.6%
+  IRQD-TX virtio2-output.1                 188665    6.1%
+  IRQD-TX virtio2-output.2                 195794    6.3%
+  IRQD-TX virtio2-output.3                 192074    6.2%
+  IRQD-TX virtio2-output.4                 173635    5.6%
+  IRQD-TX virtio2-output.5                 182933    5.9%
+  IRQD-TX virtio2-output.6                 198536    6.4%
+  IRQD-TX virtio2-output.7                 183815    6.0%
+  IRQD-TX virtio2-output.8                 209416    6.8%
+  IRQD-TX virtio2-output.9                 200242    6.5%
+  IRQD-TX virtio2-output.10                201531    6.5%
+  IRQD-TX virtio2-output.11                206038    6.7%
+  IRQD-TX virtio2-output.12                187354    6.1%
+  IRQD-TX virtio2-output.13                191844    6.2%
+  IRQD-TX virtio2-output.14                202683    6.6%
+  IRQD-TX virtio2-output.15                197301    6.4%
+  IRQTOTAL rx=3318924 over 16 queues, tx=3085646 over 16 queues
+  IRQSPREAD rx max=229904 (virtio2-input.8) min=179387 (virtio2-input.4) ratio=1.28x
+  PKTD rx0_xdp_packets                         0
+  PKTD rx1_xdp_packets                         0
+  PKTD rx2_xdp_packets                         0
+  PKTD rx3_xdp_packets                         0
+  PKTD rx4_xdp_packets                         0
+  PKTD rx5_xdp_packets                         0
+  PKTD rx6_xdp_packets                         0
+  PKTD rx7_xdp_packets                         0
+  PKTD rx8_xdp_packets                         0
+  PKTD rx9_xdp_packets                         0
+  PKTD rx10_xdp_packets                        0
+  PKTD rx11_xdp_packets                        0
+  PKTD rx12_xdp_packets                        0
+  PKTD rx13_xdp_packets                        0
+  PKTD rx14_xdp_packets                        0
+  PKTD rx15_xdp_packets                        0
+
+############ D1b-control. XPS off, senders collapsed onto cpu0 ############
+--- D1b-control xps-off, cpu0 only: proxy masked to cpus [0] ---
+started pid 2298
+  throughput 43045 req/s, errors=0  (NOT comparable across these runs — the proxy's core budget changes)
+  PROBEWINDOW 20.22s
+  IRQD-RX virtio2-input.0                  100765    7.1%
+  IRQD-RX virtio2-input.1                   95590    6.7%
+  IRQD-RX virtio2-input.2                   81444    5.7%
+  IRQD-RX virtio2-input.3                   81530    5.7%
+  IRQD-RX virtio2-input.4                   87421    6.2%
+  IRQD-RX virtio2-input.5                   82826    5.8%
+  IRQD-RX virtio2-input.6                   93854    6.6%
+  IRQD-RX virtio2-input.7                   87679    6.2%
+  IRQD-RX virtio2-input.8                   90460    6.4%
+  IRQD-RX virtio2-input.9                   78208    5.5%
+  IRQD-RX virtio2-input.10                  89345    6.3%
+  IRQD-RX virtio2-input.11                  94557    6.7%
+  IRQD-RX virtio2-input.12                  75115    5.3%
+  IRQD-RX virtio2-input.13                  89126    6.3%
+  IRQD-RX virtio2-input.14                  88467    6.2%
+  IRQD-RX virtio2-input.15                 102320    7.2%
+  IRQD-TX virtio2-output.0                 102716    7.1%
+  IRQD-TX virtio2-output.1                  97974    6.7%
+  IRQD-TX virtio2-output.2                  82546    5.7%
+  IRQD-TX virtio2-output.3                  83545    5.8%
+  IRQD-TX virtio2-output.4                  89942    6.2%
+  IRQD-TX virtio2-output.5                  85233    5.9%
+  IRQD-TX virtio2-output.6                  96051    6.6%
+  IRQD-TX virtio2-output.7                  89874    6.2%
+  IRQD-TX virtio2-output.8                  93367    6.4%
+  IRQD-TX virtio2-output.9                  79641    5.5%
+  IRQD-TX virtio2-output.10                 91745    6.3%
+  IRQD-TX virtio2-output.11                 96253    6.6%
+  IRQD-TX virtio2-output.12                 77236    5.3%
+  IRQD-TX virtio2-output.13                 91206    6.3%
+  IRQD-TX virtio2-output.14                 90877    6.3%
+  IRQD-TX virtio2-output.15                104662    7.2%
+  IRQTOTAL rx=1418707 over 16 queues, tx=1452868 over 16 queues
+  IRQSPREAD rx max=102320 (virtio2-input.15) min=75115 (virtio2-input.12) ratio=1.36x
+  PKTD rx0_xdp_packets                         0
+  PKTD rx1_xdp_packets                         0
+  PKTD rx2_xdp_packets                         0
+  PKTD rx3_xdp_packets                         0
+  PKTD rx4_xdp_packets                         0
+  PKTD rx5_xdp_packets                         0
+  PKTD rx6_xdp_packets                         0
+  PKTD rx7_xdp_packets                         0
+  PKTD rx8_xdp_packets                         0
+  PKTD rx9_xdp_packets                         0
+  PKTD rx10_xdp_packets                        0
+  PKTD rx11_xdp_packets                        0
+  PKTD rx12_xdp_packets                        0
+  PKTD rx13_xdp_packets                        0
+  PKTD rx14_xdp_packets                        0
+  PKTD rx15_xdp_packets                        0
+
+############ restoring the driver default ############
+  driver default restored on eth1 (combined=16): IRQ affinity and XPS are now the driver's own
+done

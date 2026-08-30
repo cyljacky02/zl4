@@ -1,0 +1,157 @@
+--- round 1/5   order: stock baseline affinity steer ports ---
+        !! proxy at 53% of its cores: compare per_core, not throughput
+        !! proxy at 50% of its cores: compare per_core, not throughput
+    stock 182026
+RESULTEFF stock 45462
+    baseline 205879
+RESULTEFF baseline 29348
+        !! proxy at 67% of its cores: compare per_core, not throughput
+        !! proxy at 66% of its cores: compare per_core, not throughput
+    affinity 182959
+RESULTEFF affinity 34194
+        !! proxy at 76% of its cores: compare per_core, not throughput
+        !! proxy at 74% of its cores: compare per_core, not throughput
+    steer 198470
+RESULTEFF steer 32573
+        !! proxy at 75% of its cores: compare per_core, not throughput
+        !! proxy at 76% of its cores: compare per_core, not throughput
+    ports 205078
+RESULTEFF ports 33785
+--- round 2/5   order: baseline affinity steer ports stock ---
+    baseline 187261
+RESULTEFF baseline 26052
+        !! proxy at 80% of its cores: compare per_core, not throughput
+        !! proxy at 78% of its cores: compare per_core, not throughput
+    affinity 207473
+RESULTEFF affinity 32710
+        !! proxy at 81% of its cores: compare per_core, not throughput
+        !! proxy at 81% of its cores: compare per_core, not throughput
+    steer 213594
+RESULTEFF steer 33140
+        !! proxy at 72% of its cores: compare per_core, not throughput
+        !! proxy at 70% of its cores: compare per_core, not throughput
+    ports 191387
+RESULTEFF ports 34104
+        !! proxy at 50% of its cores: compare per_core, not throughput
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    stock 192191
+RESULTEFF stock 46978
+--- round 3/5   order: affinity steer ports stock baseline ---
+        !! proxy at 72% of its cores: compare per_core, not throughput
+        !! proxy at 84% of its cores: compare per_core, not throughput
+    affinity 196386
+RESULTEFF affinity 32498
+        !! proxy at 81% of its cores: compare per_core, not throughput
+    steer 214348
+RESULTEFF steer 32201
+        !! proxy at 80% of its cores: compare per_core, not throughput
+        !! proxy at 80% of its cores: compare per_core, not throughput
+    ports 210090
+RESULTEFF ports 32817
+        !! proxy at 56% of its cores: compare per_core, not throughput
+        !! proxy at 54% of its cores: compare per_core, not throughput
+    stock 209580
+RESULTEFF stock 48278
+        !! proxy at 73% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    baseline 162779
+RESULTEFF baseline 27851
+--- round 4/5   order: steer ports stock baseline affinity ---
+        !! proxy at 82% of its cores: compare per_core, not throughput
+        !! proxy at 76% of its cores: compare per_core, not throughput
+    steer 213818
+RESULTEFF steer 32877
+        !! proxy at 61% of its cores: compare per_core, not throughput
+        !! proxy at 73% of its cores: compare per_core, not throughput
+    ports 169335
+RESULTEFF ports 34719
+        !! proxy at 50% of its cores: compare per_core, not throughput
+        !! proxy at 45% of its cores: compare per_core, not throughput
+    stock 168055
+RESULTEFF stock 47084
+    baseline 208592
+RESULTEFF baseline 28570
+        !! proxy at 79% of its cores: compare per_core, not throughput
+        !! proxy at 81% of its cores: compare per_core, not throughput
+    affinity 213116
+RESULTEFF affinity 33512
+--- round 5/5   order: ports stock baseline affinity steer ---
+        !! proxy at 67% of its cores: compare per_core, not throughput
+        !! proxy at 76% of its cores: compare per_core, not throughput
+    ports 194267
+RESULTEFF ports 32546
+        !! proxy at 53% of its cores: compare per_core, not throughput
+        !! proxy at 47% of its cores: compare per_core, not throughput
+    stock 180061
+RESULTEFF stock 48103
+    baseline 202167
+RESULTEFF baseline 27518
+        !! proxy at 80% of its cores: compare per_core, not throughput
+        !! proxy at 69% of its cores: compare per_core, not throughput
+    affinity 195361
+RESULTEFF affinity 33476
+        !! proxy at 72% of its cores: compare per_core, not throughput
+        !! proxy at 73% of its cores: compare per_core, not throughput
+    steer 196574
+RESULTEFF steer 34353
+(full per-run detail in /root/zl4-bench/nic-rounds-full.log)
+
+=== 5 fresh invocations at 8 workers, over a NIC ===
+--- throughput (req/s) at this load point ---
+stock      n=5  median   182026  min   168055  max   209580  spread 19.8%
+baseline   n=5  median   202167  min   162779  max   208592  spread 22.0%
+affinity   n=5  median   196386  min   182959  max   213116  spread 14.2%
+steer      n=5  median   213594  min   196574  max   214348  spread 8.3%
+ports      n=5  median   194267  min   169335  max   210090  spread 19.4%
+
+stock    -> affinity  +7.9%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity  -2.9%   <- same, against XPS-off; OVERSTATES the win
+stock    -> baseline  +11.1%   <- cost of `untune` clearing XPS; not a tuning result
+affinity -> steer     +8.8%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     -9.0%   <- CONFOUNDED, see below
+baseline -> ports     -3.9%   <- everything together
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=5  median    47084  min    45462  max    48278  spread 5.8%
+baseline   n=5  median    27851  min    26052  max    29348  spread 11.2%
+affinity   n=5  median    33476  min    32498  max    34194  spread 5.0%
+steer      n=5  median    32877  min    32201  max    34353  spread 6.3%
+ports      n=5  median    33785  min    32546  max    34719  spread 6.3%
+
+stock    -> affinity  -28.9%   <- WHAT TUNING IS WORTH to an operator
+baseline -> affinity  +20.2%   <- same, against XPS-off; OVERSTATES the win
+stock    -> baseline  -40.8%   <- cost of `untune` clearing XPS; not a tuning result
+affinity -> steer     -1.8%   <- what the CBPF program adds on top  [CLEAN]
+steer    -> ports     +2.8%   <- CONFOUNDED, see below
+baseline -> ports     +21.3%   <- everything together
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.

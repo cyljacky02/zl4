@@ -1,0 +1,20 @@
+# What ethtool -L does and does not reinstall, on eth1 (virtio_net, 16 queues).
+# Captured after the 2026-08-30 measurement run, on the same boot as the run.
+# The NIC was put back to the driver default first, because the run ended on
+# its `affinity` case and that case leaves tune(8) map behind, not the default.
+# kernel: 6.12.88+deb13-amd64  cores: 16
+
+driver default (bounced back to it):            tx-0=0001 tx-1=0002 tx-2=0004 tx-8=0100 tx-15=8000 
+  ^ 1:1, tx-k -> cpu k. Identical to what a fresh boot carries; that was read
+    out of sysfs on this instance after a reboot, before anything touched the NIC.
+after clearing every xps_cpus by hand:           tx-0=0000 tx-1=0000 tx-2=0000 tx-8=0000 tx-15=0000 
+after ethtool -L combined 16 (UNCHANGED count):  tx-0=0000 tx-1=0000 tx-2=0000 tx-8=0000 tx-15=0000 
+  ^ STILL EMPTY. An unchanged channel count does not re-run virtnet_set_affinity,
+    so this call reinstalls nothing. That is why nic-proxy.sh untune leaves XPS
+    off for the rest of the boot, and why bench/nic.sh baseline is XPS-off.
+after ethtool -L combined 8 (CHANGED count):     tx-0=0003 tx-1=000c tx-2=0030 tx-8= tx-15= 
+  ^ reinstalled, 2 cpus per queue: virtnet_set_affinity spreading 16 cpus over
+    8 queue pairs. tx-15 is gone because there are only 8 queues now.
+after ethtool -L combined 16 (CHANGED back):     tx-0=0001 tx-1=0002 tx-2=0004 tx-8=0100 tx-15=8000 
+  ^ 1:1 again. Bouncing the count is the only way back, which is what
+    nic-probe.sh driverdefault does.
