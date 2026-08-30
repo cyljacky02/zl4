@@ -314,6 +314,18 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
             sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ started, ncpu, ncpu });
             return error.SteerPreconditions;
         }
+        // Every worker that bound a socket must still be running. `started`
+        // counts workers whose sockets joined the group, and it is the modulus
+        // the program divides by; a worker that bound and then failed `init`
+        // has had its socket closed again, leaving a group smaller than that
+        // modulus. The kernel answers an index past the end of a group by
+        // falling back to the 4-tuple hash — so the proxy would run with
+        // steering configured, no error anywhere, and a share of connections
+        // quietly not steered at all.
+        if (live != started) {
+            sys.err("reuseport_steer cpu requires every worker to be running ({d} of {d} started): the group is smaller than the program's modulus, so some connections would fall back to the hash", .{ live, started });
+            return error.SteerPreconditions;
+        }
         for (threads[0..started], 0..) |*t, i| {
             if (t.worker.ready.load(.acquire) == 1 and t.worker.pinned.load(.acquire) == 0) {
                 sys.err("reuseport_steer cpu: worker {d} is not pinned to cpu {d}, so steering would send its share of the traffic to whichever worker is", .{ i, i });

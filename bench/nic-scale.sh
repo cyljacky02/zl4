@@ -33,10 +33,6 @@
 # were never going to: GPW is 2 here rather than 1, the host is different, and
 # there is now a wire in the path.
 #
-# Usage: bench/nic-scale.sh [workers ...]     (default: powers of two to WMAX)
-#   PROXY=<vpc-ip>   required, as for nic.sh
-#   CASE=baseline    which nic.sh case to sweep (baseline | affinity | steer)
-#
 # CASE defaults to `baseline`, and that is the point rather than laziness. The
 # tuned cases pin queue k's interrupt to cpu k%W, so the NIC's configuration
 # CHANGES WITH W: at one worker all sixteen queues collapse onto the single
@@ -45,8 +41,13 @@
 # 11.4x at eight workers -- which is not zl4 scaling, it is the one-worker case
 # being crippled. `baseline` leaves the interrupts spread across every CPU
 # whatever W is, so the only thing moving across the sweep is the worker count.
+#
+# Usage: bench/nic-scale.sh [workers ...]     (default: powers of two to WMAX)
+#   PROXY=<vpc-ip>   required, as for nic.sh
+#   CASE=baseline    which nic.sh case to sweep (baseline | affinity | steer)
 #   WMAX=n           largest worker count; also fixes BACKENDS
 #   GPW=n            generators per worker, constant across the sweep (default 2)
+#   FULL=<path>      full per-run detail (default /tmp/nic-scale-full.log)
 #   REPEATS=n SECS=n CONNS=n SIZE=n
 set -u
 
@@ -69,6 +70,13 @@ NPROC=$(nproc)
 # ratio measured against it — the precise flaw ADR-0002 records from the first
 # CI runs. Two keeps the generators near half-loaded at both ends.
 GPW=${GPW:-2}
+case "$GPW" in ''|*[!0-9]*) echo "GPW must be a positive integer, got '$GPW'" >&2; exit 1 ;; esac
+[ "$GPW" -ge 1 ] || { echo "GPW must be at least 1, got $GPW" >&2; exit 1; }
+
+# Same argument nic-rounds.sh makes: when a worker count drops every repeat, the
+# filtered view keeps nothing that says why. Both call sites now keep a log.
+FULL=${FULL:-/tmp/nic-scale-full.log}
+: > "$FULL"
 
 # Default sweep: powers of two. WMAX is bounded by the LOAD host, which needs a
 # backend and a generator core for every worker under test; the proxy host's own
@@ -105,7 +113,8 @@ OUT=$(mktemp)
 for W in $CASES; do
   echo "--- workers=$W ---"
   PROXY="$PROXY" ORDER="$CASE" BACKENDS="$BACKENDS" LOADGENS="$(( W * GPW ))" REPEATS="$REPEATS" \
-    bash "$B/nic.sh" "$W" 2>&1 | tee /dev/stderr | grep '^RESULT ' | awk -v w="$W" '{print w, $3}' >> "$OUT"
+    bash "$B/nic.sh" "$W" 2>&1 | tee -a "$FULL" | tee /dev/stderr \
+      | grep '^RESULT ' | awk -v w="$W" '{print w, $3}' >> "$OUT"
 done
 
 echo
@@ -114,20 +123,30 @@ awk '
   { w[++n] = $1; v[n] = $2 }
   END {
     if (!n) { print "no clean results"; exit }
-    base = v[1]
-    printf "%-9s %12s %10s %12s %8s\n", "workers", "req/s", "vs 1", "per core", "eff"
+    # The ratio column is against the SMALLEST worker count that produced a
+    # clean result, and the header names it rather than assuming it is 1. It is
+    # not always 1: the sweep takes an explicit worker list, and a case whose
+    # every repeat was dropped emits nothing at all. Printing those ratios under
+    # a "vs 1" heading would be a harness fault reading as a result.
+    bi = 1
+    for (i = 2; i <= n; i++) if (w[i] < w[bi]) bi = i
+    base = v[bi]; bw = w[bi]
+    perbase = base / bw
+    printf "%-9s %12s %10s %12s %8s\n", "workers", "req/s", "vs " bw, "per worker", "eff"
+    if (bw != 1) print "!! no clean 1-worker result: ratios are against " bw " workers"
     for (i = 1; i <= n; i++) {
       ratio = (base ? v[i] / base : 0)
       per = v[i] / w[i]
-      eff = (base ? per / base * 100 : 0)
+      eff = (perbase ? per / perbase * 100 : 0)
       printf "%-9d %12d %9.2fx %12.0f %7.0f%%\n", w[i], v[i], ratio, per, eff
     }
     print ""
-    print "eff is per-core throughput as a percentage of the one-worker figure."
+    print "eff is per-worker throughput as a percentage of the base row above."
     print "ADR-0002 measured, on loopback: 1.92x at 2, 3.67x at 4, 5.58x at 8,"
     print "with per-core efficiency down 19% by four workers and 30% by eight on"
     print "a 32-vCPU host. Compare the RATIOS to those, not the absolute req/s:"
     print "different host, different generator count, and a wire in the path."
   }
 ' "$OUT"
+echo "(full per-run detail in $FULL)"
 rm -f "$OUT"

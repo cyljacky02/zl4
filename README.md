@@ -435,6 +435,29 @@ It keeps scaling to eight workers, but the per-core loss grows with them, and
 some of it belongs to the host rather than to the worker count: the same
 four-worker case is 92% efficient on the 16-vCPU host above and 81% here.
 
+### Scaling over a real NIC
+
+The figures above are loopback. Measured on 2026-08-30 across two hosts on a
+Linode VPC — zl4 alone on a 16-vCPU box, backends and generators each on their
+own core of a 32-vCPU box — the same design scales less well with a wire in the
+path, which is what you would expect and had never been checked:
+
+| workers | req/s | vs 1 worker | per worker | efficiency |
+|---|---|---|---|---|
+| 1 | 45,775 | 1.00x | 45,775 | 100% |
+| 2 | 69,447 | 1.52x | 34,724 | 76% |
+| 4 | 124,709 | 2.72x | 31,177 | 68% |
+| 8 | 200,876 | 4.39x | 25,110 | 55% |
+
+Against loopback's 1.92x / 3.67x / 5.58x and 70% efficiency at eight workers.
+The premise holds — throughput still rises monotonically, nothing about the
+worker-private structure broke — but the loopback numbers were the optimistic
+end. This sweep is the NIC left untuned, which is the configuration that stays
+constant as the worker count changes; tuned, the same eight-worker point is
+about a third more efficient per core. ADR-0002 has the detail and the caveats,
+including that the proxy was at 63-75% of its cores at the low worker counts, so
+these are figures at one load point rather than capacity ceilings.
+
 ### The multi-core work that is still not done
 
 The design is built for shared-nothing scaling and demonstrably scales to eight
