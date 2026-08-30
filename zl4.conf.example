@@ -14,15 +14,18 @@ affinity       on            # pin each worker to its CPU (NUMA-local memory)
 # instead of hashing them across the reuseport group (SO_ATTACH_REUSEPORT_CBPF).
 # TCP listeners only.
 #
-# Measured at +5.5% requests per core on a 16-vCPU box at eight workers, which
-# did not clear that configuration's own 12.6% run-to-run spread — so it is off
-# by default rather than disproved. See docs/adr/0016.
+# Off by default. Measured on top of a NIC whose interrupts already sit on the
+# worker cores it was +5.5% requests per core on one rental and -1.8% on the
+# next, both inside the run-to-run spread — unresolved rather than disproved.
+# It is only correct where each worker's core already takes the interrupts for
+# its own connections, which a stock virtio-net does by itself; where that does
+# not hold it steers worse than the hash does. Requires `affinity on` and no
+# more workers than CPUs, and refuses to start without them. See docs/adr/0016.
 #
-# Do the free thing first. Pinning the NIC's queue interrupts to cores
-# 0..workers-1 was worth +32.6% on the same box and needs no zl4 setting at all;
-# this knob is only worth anything on top of that, and where the interrupts are
-# NOT on the worker cores it steers worse than the hash does. Requires
-# `affinity on` and no more workers than CPUs, and refuses to start without them.
+# An earlier version of this comment said to pin the NIC's queue interrupts to
+# the worker cores first, quoting +32.6%. That was measured against a NIC the
+# benchmark had itself un-tuned; against the box as it boots the same recipe is
+# -28.8%, and the README's "Tuning" section says what to check instead.
 # reuseport_steer cpu
 
 max_conns      262144        # global cap, divided evenly across workers
