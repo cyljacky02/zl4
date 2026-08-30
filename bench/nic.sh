@@ -33,8 +33,9 @@
 # The cases, at one worker count, same offered load, only the path from wire to
 # worker moving. Five of them as of the second 2026-08-30 rental; the third
 # rental the same day added four more — the textbook configuration itself, and
-# the software steering the textbook adds on top of it — and two were added
-# after it for zl4's io_uring busy-poll knob, not yet run:
+# the software steering the textbook adds on top of it — and three were added
+# after it, not yet run: two for zl4's io_uring busy-poll knob, and RFS with
+# an RPS mask beside its flow tables:
 #
 #   stock      one zl4, W workers, one reuseport group, and the NIC exactly as
 #              the driver leaves it at boot: virtnet_set_affinity's own IRQ
@@ -81,6 +82,19 @@
 #   rfs        `stock` plus RFS: net.core.rps_sock_flow_entries and per-queue
 #              rps_flow_cnt, no RPS mask. Each packet is steered to the CPU
 #              that last called recvmsg on its socket.
+#   rpsrfs     `rfs` plus the `rps` mask: the flow tables AND rps_cpus on the
+#              worker cores. The guides enable RFS with the two flow-table
+#              files alone and describe it as riding on RPS's backlog path;
+#              the third rental set the tables alone, and the mask beside
+#              them is the untested half of that pairing. In get_rps_cpu
+#              (net/core/dev.c) the socket flow table is consulted first and
+#              the map is the fallback, so the two cases differ only for a
+#              packet whose flow the table does not know: the SYN and the
+#              handshake ACK on the listening side and the SYN-ACK on the
+#              upstream side, since accept() and the first sendmsg record a
+#              flow before any recvmsg, plus the odd flow sharing a slot of
+#              the 32768-entry socket table. Those take the mask here and
+#              stay on the interrupt's CPU in `rfs`.
 #   defer      `stock` plus software interrupt coalescing:
 #              napi_defer_hard_irqs and gro_flush_timeout, the kernel's own
 #              time-based batching for a device that has none of its own.
@@ -171,6 +185,22 @@
 #                          each; RFS should find the packet already on the
 #                          right core and pay only the per-packet lookup.
 #
+#   rfs -> rpsrfs          what the mask adds beside the flow tables. Under
+#                          `rr`'s held-open connections only the handshake
+#                          packets are unknown to the socket table, so this
+#                          should be zero by construction; a gap here means
+#                          flows the table does not know, or a mask beyond
+#                          the worker cores (see RPS_MASK). What the mask is
+#                          worth under connection churn, this load cannot say.
+#   rps -> rpsrfs          whether RFS engages at all, which stock -> rfs
+#                          cannot show: on this device an RFS that agrees with
+#                          where packets already are and one that never
+#                          engaged both measure as stock, and the third rental
+#                          read no softnet_stat. With the map set, a known
+#                          flow overrides it, so an engaged RFS recovers what
+#                          rps lost and an unengaged one leaves rpsrfs at rps.
+#                          One knob apart in each direction, so both clean.
+#
 #   stock -> defer         whether batching is the lever at all. If stock wins
 #                          on polls per packet, deferring the interrupt should
 #                          win more — and cost latency, which the p99 line
@@ -224,11 +254,16 @@
 #   NIC_QUEUES=n      also cut the NIC to n receive queues in the tuned cases.
 #                     Off by default — see the note in nic-proxy.sh's `tune`.
 #                     `q8` is this at n=W, as its own case.
-#   RPS_MASK=hex      rps_cpus for the `rps` case (default: the worker cores)
+#   RPS_MASK=hex      rps_cpus for `rps` and `rpsrfs` (default: the worker
+#                     cores, which keeps the CPU budget equal to `stock`; a
+#                     wider mask moves packets off the worker cores in BOTH
+#                     cases — every hashed packet in `rps`, the unknown ones
+#                     in `rpsrfs` — so run `rpsrfs` at the default)
 #   RFS_SOCK=n RFS_FLOW=n
 #                     rps_sock_flow_entries and per-queue rps_flow_cnt for
-#                     `rfs` (default 32768 and 2048 — entries over 16 queues,
-#                     the split Documentation/networking/scaling.rst suggests)
+#                     `rfs` and `rpsrfs` (default 32768 and 2048 — entries over
+#                     16 queues, the split Documentation/networking/scaling.rst
+#                     suggests)
 #   DEFER_IRQS=n DEFER_USECS=n
 #                     napi_defer_hard_irqs and gro_flush_timeout for `defer`
 #                     (default 2 and 50)
@@ -388,9 +423,9 @@ run_once() {
     # state the PREVIOUS case set, and most rotations put a tuned case
     # immediately before `stock`. That would report the tuned box as the untuned
     # one and shrink the gap this case exists to measure, silently.
-    # `rps`, `rfs`, `defer`, `napi` and `napidefer` are `stock` plus a knob or
-    # two, so they start here too.
-    stock|rps|rfs|defer|napi|napidefer)
+    # `rps`, `rfs`, `rpsrfs`, `defer`, `napi` and `napidefer` are `stock` plus
+    # a knob or two, so they start here too.
+    stock|rps|rfs|rpsrfs|defer|napi|napidefer)
               $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
                 || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
@@ -405,20 +440,24 @@ run_once() {
     *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 \
                 || { echo "    !! $mode: tune failed on $IFACE — dropping this run" >&2; return 1; } ;;
   esac
-  # The one knob each software case adds. Its confirmation line goes into the
+  # The knobs each software case adds — one each, or for `rpsrfs` the `rps`
+  # and `rfs` subcommands back to back. Every confirmation line goes into the
   # log rather than /dev/null, so the run records the values it ran under, and
   # a failed write drops the run: a `rps` whose mask did not take is a `stock`
-  # run under another name.
-  local knob=""
+  # run under another name, and a `rpsrfs` that got one of its two knobs is a
+  # `rps` or an `rfs` under another name.
+  local rps_knob="rps $IFACE $RPS_MASK" rfs_knob="rfs $IFACE $RFS_SOCK $RFS_FLOW"
+  local knobs=() knob
   case "$mode" in
-    rps)   knob="rps $IFACE $RPS_MASK" ;;
-    rfs)   knob="rfs $IFACE $RFS_SOCK $RFS_FLOW" ;;
-    defer|napidefer) knob="defer $IFACE $DEFER_IRQS $DEFER_USECS" ;;
+    rps)    knobs=("$rps_knob") ;;
+    rfs)    knobs=("$rfs_knob") ;;
+    rpsrfs) knobs=("$rps_knob" "$rfs_knob") ;;
+    defer|napidefer) knobs=("defer $IFACE $DEFER_IRQS $DEFER_USECS") ;;
   esac
-  if [ -n "$knob" ]; then
+  for knob in "${knobs[@]}"; do
     $SSH "$PROXY_SSH" "bash $RPROXY $knob" 2>&1 | sed 's/^/    /'
     [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! $mode: setup failed on $IFACE — dropping this run" >&2; return 1; }
-  fi
+  done
 
   if [ "$mode" = ports ]; then
     $SSH "$PROXY_SSH" "bash $RPROXY startsplit nic $W /tmp/nic" >/dev/null || return 1

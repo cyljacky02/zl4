@@ -31,8 +31,9 @@ OUT=$(mktemp)
 # aggregation below reads the same list, so a case cannot be run and then
 # silently left out of the table. The default is the five cases every number
 # before the third 2026-08-30 rental was recorded against; `q8`, `rps`, `rfs`,
-# `defer`, `napi` and `napidefer` are opt-in, since all eleven at two repeats
-# is about an hour per cycle.
+# `rpsrfs`, `defer`, `napi` and `napidefer` are opt-in: a cycle is NCASES
+# rounds of every case, 288 runs for all twelve at two repeats — near two
+# hours at the ~22 s a run took on the third rental (72 runs in 27 min).
 CASES=${CASES:-"stock baseline affinity steer ports"}
 read -r -a CASEARR <<< "$CASES"
 NCASES=${#CASEARR[@]}
@@ -132,6 +133,8 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CASES" '
     gap("q8",       "affinity", "one queue per core -> two, same locality  [CLEAN]")
     gap("stock",    "rps",      "RPS on top of stock: hash-spread over the worker cores")
     gap("stock",    "rfs",      "RFS on top of stock: steer to the recvmsg CPU")
+    gap("rfs",      "rpsrfs",   "the RPS mask beside the flow tables: zero by construction, see below  [CLEAN]")
+    gap("rps",      "rpsrfs",   "the flow tables on top of RPS: an engaged RFS overrides the map  [CLEAN]")
     gap("stock",    "defer",    "deferred IRQs on top of stock: more batching, more latency")
     gap("stock",    "napi",     "io_uring busy-poll on top of stock: CPU for latency")
     gap("defer",    "napidefer", "busy-poll with the interrupt kept masked, on top of defer")
@@ -189,6 +192,16 @@ can only move packets away from it and RFS can only agree with where they are.
 defer is the batching lever without the queue count: if stock wins on polls per
 packet, deferring the interrupt should win more, and the p99 table shows what
 that costs.
+
+rpsrfs is rfs with the rps mask beside it — the flow tables AND rps_cpus, where
+the guides enable RFS with the tables alone. A known flow overrides the map,
+and under rr's held-open connections only the handshake packets (and the odd
+flow sharing a socket-table slot) are unknown, so rfs -> rpsrfs should be zero
+by construction; rps -> rpsrfs is the useful one.
+It shows whether RFS engaged at all, which stock -> rfs cannot: on this device
+an RFS that agrees with where packets already are and one that never engaged
+both measure as stock. An engaged RFS recovers what rps lost; an unengaged one
+leaves rpsrfs at rps. One knob apart in each direction.
 
 napi and napidefer are zl4's io_uring busy-poll knob, built 2026-08-30 and not
 yet run. napi is stock plus one zl4 directive; napidefer is defer plus two, so
