@@ -12,10 +12,17 @@ affinity       on            # pin each worker to its CPU (NUMA-local memory)
 
 # Steer new connections to the worker on the core that took the NIC interrupt,
 # instead of hashing them across the reuseport group (SO_ATTACH_REUSEPORT_CBPF).
-# Off, and left off until it is measured — see docs/adr/0016. It is only right
-# on a host whose receive interrupts are pinned to cores 0..workers-1; where
-# they are not, it steers worse than the hash does. Requires `affinity on` and
-# no more workers than CPUs, and refuses to start without them.
+# TCP listeners only.
+#
+# Measured at +5.5% requests per core on a 16-vCPU box at eight workers, which
+# did not clear that configuration's own 12.6% run-to-run spread — so it is off
+# by default rather than disproved. See docs/adr/0016.
+#
+# Do the free thing first. Pinning the NIC's queue interrupts to cores
+# 0..workers-1 was worth +32.6% on the same box and needs no zl4 setting at all;
+# this knob is only worth anything on top of that, and where the interrupts are
+# NOT on the worker cores it steers worse than the hash does. Requires
+# `affinity on` and no more workers than CPUs, and refuses to start without them.
 # reuseport_steer cpu
 
 max_conns      262144        # global cap, divided evenly across workers

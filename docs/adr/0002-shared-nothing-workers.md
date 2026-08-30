@@ -4,7 +4,7 @@ One worker per core, each with its own ring, buffer pool, connection table, timi
 
 Only a handful of backend counters (`upstream.ServerState`, 64-byte aligned) are shared between workers.
 
-**Status: verified 2026-08-29.** The premise held. Throughput scales 1.92x at two workers and 3.67x at four on a 16-vCPU host, and 5.58x at eight on a 32-vCPU one, with the proxy CPU-saturated in every case. Per-core efficiency falls as workers are added — on the 16-vCPU host, 8% by four workers; on the 32-vCPU host, 19% by four and 30% by eight — so the figure is a property of the host as much as of the worker count. State shared between zl4's workers was tested directly as the cause and did not show up. Details below.
+**Status: verified 2026-08-29 on loopback, re-verified 2026-08-30 over a real NIC.** The premise held in both, and holds less well over a NIC: 4.39x at eight workers against loopback's 5.58x, with per-core efficiency down 45% rather than 30%. The final section has that sweep. Throughput scales 1.92x at two workers and 3.67x at four on a 16-vCPU host, and 5.58x at eight on a 32-vCPU one, with the proxy CPU-saturated in every case. Per-core efficiency falls as workers are added — on the 16-vCPU host, 8% by four workers; on the 32-vCPU host, 19% by four and 30% by eight — so the figure is a property of the host as much as of the worker count. State shared between zl4's workers was tested directly as the cause and did not show up. Details below.
 
 **Revalidated 2026-08-28.** The design is confirmed in code: `Worker` owns its `ring`, `br`, `conns`, `sessions`, `sendctx`, both wheels, the UDP bucket table and its own `Listener` array (`src/worker.zig:128-160`), each listener binding with `reuseport = true` (in `Worker.prepare` as of 2026-08-30, `src/sys.zig:596-607`).
 
@@ -72,4 +72,30 @@ A fourth case (`scatter` — separate ports, but every generator spread across a
 
 **Two methodological corrections, both of which changed a verdict.** Repeats inside one invocation share a process, a set of pre-faulted arenas and one NUMA placement, and understate the error bar: five repeats in one invocation put the cost of zl4's shared state at 8.2%, which six fresh invocations then put at −2.3%. And `taskset -c i` pins a whole process, so the split cases had each proxy's main, stats and health threads on its worker's core while the joint case's floated across every idle core on the box — enough, at eight workers, to reverse the result. Both are fixed in the harness; neither was visible in the numbers themselves.
 
-**What is still open.** Whether the ~10% belongs to the reuseport group or to flow locality. Behaviour over a real NIC rather than loopback, where per-queue interrupt locality (ADR-0016) starts to matter, remains unmeasured — and only a NIC can test the mechanism ADR-0016 actually proposes, since loopback has no interrupt to be affine to.
+**What is still open.** Whether the ~10% belongs to the reuseport group or to flow locality. *(Behaviour over a real NIC was measured on 2026-08-30 — see the final section. It did not settle the group-versus-locality question, and says why.)*
+
+
+---
+
+**Measured over a real NIC, 2026-08-30 — the premise holds, and it costs more than loopback said.** Two Linode instances in one datacentre on a VPC private network: zl4 alone on a 16-vCPU `g6-dedicated-16`, twelve echo backends and up to sixteen load generators each on their own core of a 32-vCPU `g6-dedicated-32`. Debian 13, kernel 6.12, virtio-net. `bench/nic-scale.sh`, two generators per worker so per-worker offered load is constant, three repeats per point, medians.
+
+The NIC configuration is deliberately left untuned across this sweep, because the tuned one is not constant in the worker count: pinning queue *k* to cpu *k%W* puts all sixteen queues on the single worker's core at W=1, which makes that case carry the whole NIC's softirq as well as the proxy's work and turns the curve superlinear (11.4x at eight workers). That is the one-worker case being crippled, not zl4 scaling.
+
+| workers | req/s | vs 1 | per worker | efficiency |
+|---|---|---|---|---|
+| 1 | 45,775 | 1.00x | 45,775 | 100% |
+| 2 | 69,447 | 1.52x | 34,724 | 76% |
+| 4 | 124,709 | 2.72x | 31,177 | 68% |
+| 8 | 200,876 | 4.39x | 25,110 | 55% |
+
+**Shared-nothing still scales over a NIC, and the loss is roughly half again as large.** 4.39x at eight workers against 5.58x on loopback; per-core efficiency down 45% by eight workers against 30%. The design premise is not in question — throughput still rises monotonically and nothing about the worker-private structure broke — but the loopback figures were the optimistic end, which is the answer this question was asked to get.
+
+Read the ratios, not the absolute req/s: different host, a different generator count, and a wire in the path. And note the proxy was at 63-75% of its cores at the low worker counts, so these are throughput at one load point rather than capacity ceilings; the per-core-CPU figures in ADR-0016 are the saturation-independent ones.
+
+**The group-versus-locality question is still open, and a NIC did not close it as hoped.** The plan was that interrupt locality would be switchable on a NIC in a way loopback had no analogue for, separating "the reuseport group costs something" from "a fixed flow-to-worker pairing was what `ports` really measured". Over a NIC, `ports` (no group) and `affinity` (group, interrupts pinned) come out level — +0.5%, deep inside both spreads — so removing the group bought nothing, and loopback's 11.3% did not reproduce.
+
+That is not the clean answer it looks like. On a NIC, `ports` also *loses* interrupt locality: a flow reaches process *i* by destination port while its packets interrupt whichever CPU the RSS hash chose, so about (W−1)/W of flows are handled on a core other than the one that took their interrupt. The case removes the group and the locality together, and two effects in opposite directions can cancel to nothing. It is confounded in exactly the way `scatter` is on loopback, and is recorded with the caveat rather than quoted. Separating them cleanly would need the NIC to steer by destination port; virtio-net offers no ntuple filters, so not on this hardware.
+
+**What did move the number is where the interrupts land.** Pinning both halves of each queue pair to the worker cores is worth +32.6% requests per core — larger than anything in this ADR's loopback work, and it needs no code. ADR-0016 has the detail. It also means the per-core efficiency figures above are the *untuned* floor: the same eight-worker configuration tuned reaches 37,204 requests per core against this sweep's 28,054.
+
+**One property of the hardware bounds all of it.** This NIC's RSS spreads receive interrupts across the eight worker cores by roughly a factor of three (cpu3 43k against cpu0 164k in one run). Since softirq runs on the worker cores once pinned, a worker sharing its core with more interrupts gets less of its own work done — visible as 25-28% worker spread in every tuned case against 0.8% untuned. That is the NIC's hash, not zl4's structure, and on this hardware it sets a ceiling on how even any worker-per-core scheme can be.
