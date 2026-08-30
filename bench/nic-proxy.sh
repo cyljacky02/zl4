@@ -93,9 +93,15 @@ tune)
   # `ethtool -X` is not supported by this virtio-net at all ("Operation not
   # supported"), so the indirection table cannot be reshaped either way; the
   # queue count is the only RSS lever the driver offers.
-  if [ -n "${NIC_QUEUES:-}" ]; then
-    ethtool -L "$IF" combined "$NIC_QUEUES" 2>&1 | sed 's/^/  ethtool -L: /' || true
-    ethtool -X "$IF" equal "$NIC_QUEUES" 2>&1 | sed 's/^/  ethtool -X: /' || true
+  # Set unconditionally — to NIC_QUEUES when asked, otherwise back to the
+  # hardware maximum. `tune` has to leave the NIC in the same state whatever it
+  # was in before, and an earlier `NIC_QUEUES=1` run otherwise persists: it
+  # cost a whole scaling sweep, which ran on a one-queue NIC, reported 8-45%
+  # proxy CPU and no scaling at all, and looked like a result about zl4.
+  QWANT=${NIC_QUEUES:-$(ethtool -l "$IF" 2>/dev/null | awk '/^Combined/ { print $2; exit }')}
+  if [ -n "${QWANT:-}" ]; then
+    ethtool -L "$IF" combined "$QWANT" 2>&1 | sed 's/^/  ethtool -L: /' || true
+    ethtool -X "$IF" equal "$QWANT" 2>&1 | sed 's/^/  ethtool -X: /' || true
   fi
 
   # Queue pairs pinned to CPUs 0..W-1: queue k's interrupt goes to cpu k%W, and
