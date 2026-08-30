@@ -1,7 +1,8 @@
 # zl4 example configuration
 #
 # Directives are line oriented. Comments run to end of line.
-# Sizes accept k/m/g suffixes; durations accept ms/s/m/h (bare number = seconds).
+# Sizes accept k/m/g suffixes; durations accept ms/s/m/h (bare number = seconds),
+# except napi_busy_poll, which is microseconds (bare, or with a `us` suffix).
 
 # ---------------------------------------------------------------------------
 # global
@@ -33,6 +34,14 @@ buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer
 sq_entries     4096          # io_uring submission queue depth per worker
 sqpoll         off           # kernel-side submission polling (burns a core)
+# io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.8+): a worker with
+# nothing to complete polls its sockets' NIC queues for this long before it
+# sleeps on the interrupt. CPU for latency; unmeasured here and off by default.
+# `napi_prefer_busy_poll on` also keeps a polled queue's interrupt masked and
+# re-arms it from the device's gro_flush_timeout, which needs the device's
+# napi_defer_hard_irqs and gro_flush_timeout set. See "Tuning" in the README.
+# napi_busy_poll         50us
+# napi_prefer_busy_poll  off
 tick           250ms         # timer granularity
 drain_timeout  10s           # how long established connections survive SIGTERM
 stats          127.0.0.1:9600

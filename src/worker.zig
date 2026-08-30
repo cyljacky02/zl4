@@ -269,6 +269,18 @@ pub const Worker = struct {
 
         try self.initRing();
         errdefer self.ring.deinit();
+        // Opt-in, so a kernel that cannot do it is a startup failure rather
+        // than a fallback: a knob that silently did not apply would make two
+        // runs of the same configuration read as a measured difference.
+        if (cfg.napi_busy_poll_us != 0) {
+            sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
+                sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
+                return e;
+            };
+            if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}", .{
+                cfg.napi_busy_poll_us, if (cfg.napi_prefer_busy_poll) "on" else "off",
+            });
+        }
 
         try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers), cfg.buffer_size);
         errdefer self.br.deinit();
