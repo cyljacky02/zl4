@@ -437,22 +437,31 @@ four-worker case is 92% efficient on the 16-vCPU host above and 81% here.
 
 ### The multi-core work that is still not done
 
-The design is built for shared-nothing scaling and now demonstrably scales to
-eight workers. One thing below is now measured, one remains unverified, and one
-is still unimplemented:
+The design is built for shared-nothing scaling and demonstrably scales to eight
+workers, on loopback and over a real NIC. Two things below are now measured, one
+remains unverified, and one is still unimplemented:
 
-* **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering.** Attaching a classic BPF
-  program that returns `raw_smp_processor_id()` makes the kernel hand each
-  connection to the worker already running on the CPU that took the interrupt,
-  removing a cross-CPU wakeup per connection. It needs socket *i* in the
-  reuseport group to belong to the worker on CPU *i*. Half of that now holds:
-  listeners are bound by `Worker.prepare` on the main thread, in the loop that
-  spawns the workers, so each group receives worker 0's socket first, then
-  worker 1's, and slot *i* is worker *i*. The other half is conditional —
-  worker *i* sits on CPU *i* only with `affinity on` and no more workers than
-  CPUs, since worker CPUs wrap at `nproc`. Attaching the program is still not
-  done, and deliberately so: it needs a real NIC to show up at all, since
-  loopback has no interrupt to be affine to.
+* **NIC interrupt locality — measured, and the largest win here by a distance.**
+  Pinning both halves of each of the NIC's queue-pair interrupts onto the worker
+  cores is worth **+32.6% requests per core of proxy CPU** on a 16-vCPU box at
+  eight workers. It needs no zl4 change at all: `ethtool -L` and
+  `/proc/irq/*/smp_affinity_list`. Note it is IRQ *placement* that pays —
+  cutting the RSS queue count, which is the advice usually given alongside,
+  measured as actively harmful (45% of throughput at two workers, because fewer
+  queues batch harder and trade latency for CPU). See ADR-0016.
+* **`SO_ATTACH_REUSEPORT_CBPF` CPU-affine steering — built, measured, off by
+  default.** A classic BPF program returning `raw_smp_processor_id()` makes the
+  kernel hand each connection to the worker already running on the CPU that took
+  the interrupt. It is implemented behind `reuseport_steer cpu`, refuses to
+  start unless `affinity on` and every worker actually landed on its CPU, and is
+  applied to TCP listeners only — UDP's worker-private session table depends on
+  the 4-tuple hash pinning a flow for its lifetime, which steering would break.
+  Verified to steer: with the NIC cut to one receive queue on CPU 0, one worker
+  took all the load and the other seven took none. It stays **off** because the
+  gain it measured, +5.5% requests per core on top of the IRQ pinning above,
+  does not clear that configuration's own 12.6% run-to-run spread — unresolved
+  rather than disproved, and not enough to make it a default. See ADR-0016.
+* **`IORING_REGISTER_NAPI` busy-poll.** Still unimplemented and untested.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
 * **Cross-worker contention — tested, and the loss tracks the port instead.**
@@ -466,8 +475,10 @@ is still unimplemented:
   processes in one reuseport group by 11.3% at four workers, which is the one
   gap here that clears the noise. The loss lives in the kernel's shared
   listener path and in how flows map onto workers. Whether it is the reuseport
-  group itself or flow locality is still open, and it is the difference between
-  CBPF steering being able to recover it and not. See ADR-0002.
+  group itself or flow locality is still open. A real NIC was expected to
+  separate them and did not: over a NIC the two configurations come out level
+  (+0.5%, inside the spread), but removing the listening port there also removes
+  interrupt locality, so both move at once and can cancel. See ADR-0002.
 
 ### What benchmarking found
 

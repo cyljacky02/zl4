@@ -8,7 +8,9 @@ were measured and turned out to be worthless or actively harmful, and that is
 only knowable because it was measured.
 
 Every ADR here was revalidated against the source on 2026-08-28 and ends with a
-paragraph saying what was checked and what it found.
+paragraph saying what was checked and what it found. ADRs 0002 and 0016 carry a
+further section dated 2026-08-30, recording the first measurements taken over a
+real NIC rather than loopback.
 
 | # | Decision |
 |---|---|
@@ -27,7 +29,7 @@ paragraph saying what was checked and what it found.
 | [0013](0013-tuning-knobs-with-no-effect.md) | Tuning knobs measured and found inert |
 | [0014](0014-reject-bpf-sockmap-splicing.md) | Reject BPF sockmap splicing |
 | [0015](0015-terminate-tcp-xdp-is-a-different-product.md) | zl4 terminates TCP; XDP forwarding is a different product |
-| [0016](0016-defer-reuseport-cbpf-steering.md) | Defer `SO_ATTACH_REUSEPORT_CBPF` steering until listener creation is ordered |
+| [0016](0016-defer-reuseport-cbpf-steering.md) | `SO_ATTACH_REUSEPORT_CBPF` steering: built, measured on a NIC, off by default |
 
 ## Reading the numbers
 
