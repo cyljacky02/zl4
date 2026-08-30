@@ -79,20 +79,53 @@ tune)
     systemctl stop irqbalance 2>/dev/null || pkill -x irqbalance 2>/dev/null
     echo "stopped irqbalance"
   fi
-  ethtool -L "$IF" combined "$W" 2>&1 | sed 's/^/  ethtool -L: /' || true
-  ethtool -X "$IF" equal "$W" 2>&1 | sed 's/^/  ethtool -X: /' || true
+  # Cutting the queue count is OPT-IN, and that is a change from what ADR-0016
+  # suggested ("RSS queues equal to worker count"). Measured here at two
+  # workers, `ethtool -L combined 2` on a 16-queue virtio NIC cost 45% of
+  # throughput and doubled p99 while leaving the proxy at 35% CPU: fewer queues
+  # means each NAPI poll drains more packets, which is 28x fewer NET_RX
+  # softirqs and much better CPU efficiency, but more latency — and at a fixed
+  # connection count throughput is concurrency over latency, so it reads as a
+  # loss. Locality is what steering needs, and locality comes from where the
+  # IRQs are pinned, not from how many queues exist. So the default keeps every
+  # queue and pins them onto the worker cores.
+  #
+  # `ethtool -X` is not supported by this virtio-net at all ("Operation not
+  # supported"), so the indirection table cannot be reshaped either way; the
+  # queue count is the only RSS lever the driver offers.
+  if [ -n "${NIC_QUEUES:-}" ]; then
+    ethtool -L "$IF" combined "$NIC_QUEUES" 2>&1 | sed 's/^/  ethtool -L: /' || true
+    ethtool -X "$IF" equal "$NIC_QUEUES" 2>&1 | sed 's/^/  ethtool -X: /' || true
+  fi
 
-  # Receive IRQs in queue order, pinned to CPUs 0..W-1 so queue i interrupts
-  # CPU i — which is the correspondence `SO_ATTACH_REUSEPORT_CBPF` then relies
-  # on, since its program returns the CPU that took the interrupt.
+  # Queue pairs pinned to CPUs 0..W-1: queue k's interrupt goes to cpu k%W, and
+  # BOTH halves of the pair go to the same core. That is the correspondence
+  # `SO_ATTACH_REUSEPORT_CBPF` relies on, since its program returns the CPU that
+  # took the interrupt.
+  #
+  # Both halves, because pinning only `-input` leaves transmit completion for
+  # the same queue firing on whatever core the kernel picked, and on this driver
+  # that accounted for 18% of receive softirqs still landing off the worker
+  # cores while the run claimed to be tuned.
+  #
+  # Scoped to THIS interface's own PCI device, because the host has two virtio
+  # NICs and a bare `virtio[0-9]+-input` match repins the public interface's
+  # queues as well — silently, and with the enumeration index running across
+  # both devices.
+  VDEV=$(basename "$(readlink -f "/sys/class/net/$IF/device" 2>/dev/null)" 2>/dev/null)
   n=0
-  for irq in $(grep -E "$IF-rx|$IF-input|virtio[0-9]+-input" /proc/interrupts | awk -F: '{gsub(/ /, "", $1); print $1}'); do
-    [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
-    echo $(( n % W )) > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null \
-      && echo "  irq $irq -> cpu $(( n % W ))"
-    n=$(( n + 1 ))
-  done
-  [ "$n" = 0 ] && echo "  !! no receive IRQs matched: steering has nothing to be affine to" >&2
+  if [ -n "${VDEV:-}" ]; then
+    while read -r irq name; do
+      [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+      # Queue index from the IRQ name, so input.3 and output.3 share a core.
+      k=${name##*.}
+      case "$k" in ''|*[!0-9]*) k=$n ;; esac
+      echo $(( k % W )) > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null \
+        && { echo "  $name (irq $irq) -> cpu $(( k % W ))"; n=$(( n + 1 )); }
+    done < <(awk -F: -v d="$VDEV" '
+      $0 ~ d "-(input|output)\\." { gsub(/ /, "", $1); print $1, $NF }' /proc/interrupts)
+  fi
+  [ "$n" = 0 ] && echo "  !! no queue IRQs matched for $IF: steering has nothing to be affine to" >&2
 
   # Transmit side: let each CPU use its own queue, so the reply leaves on the
   # core that produced it and does not bounce a completion to another core.
@@ -139,11 +172,15 @@ untune)
   [ -n "${MAXQ:-}" ] && ethtool -L "$IF" combined "$MAXQ" 2>/dev/null
   [ -n "${MAXQ:-}" ] && ethtool -X "$IF" equal "$MAXQ" 2>/dev/null
   ALL="0-$(( $(nproc) - 1 ))"
+  VDEV=$(basename "$(readlink -f "/sys/class/net/$IF/device" 2>/dev/null)" 2>/dev/null)
   n=0
-  for irq in $(grep -E "$IF-rx|$IF-input|virtio[0-9]+-input" /proc/interrupts | awk -F: '{gsub(/ /, "", $1); print $1}'); do
-    [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
-    echo "$ALL" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null && n=$(( n + 1 ))
-  done
+  if [ -n "${VDEV:-}" ]; then
+    while read -r irq name; do
+      [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue
+      echo "$ALL" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null && n=$(( n + 1 ))
+    done < <(awk -F: -v d="$VDEV" '
+      $0 ~ d "-(input|output)\\." { gsub(/ /, "", $1); print $1, $NF }' /proc/interrupts)
+  fi
   # XPS back to unset, so transmit queue selection returns to the default.
   for tx in /sys/class/net/"$IF"/queues/tx-*; do
     [ -w "$tx/xps_cpus" ] && echo 0 > "$tx/xps_cpus" 2>/dev/null
