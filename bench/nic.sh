@@ -30,14 +30,29 @@
 #      and measures nothing. Here it steers by the core that took the NIC
 #      interrupt, which is the mechanism as designed.
 #
-# The four cases, at one worker count, same offered load, only the path from
+# The five cases, at one worker count, same offered load, only the path from
 # wire to worker moving:
 #
+#   stock      one zl4, W workers, one reuseport group, and the NIC exactly as
+#              the driver leaves it at boot: virtnet_set_affinity's own IRQ
+#              hints and its own 1:1 CPU-to-queue XPS map. THIS is the state an
+#              operator who has run no tuning is actually in, and it is the
+#              honest denominator for "what is tuning worth".
+#
+#              It is a different state from `baseline`, which is strictly worse
+#              than stock: `untune` clears XPS by hand and never puts it back
+#              (measured 2026-08-30 — its `ethtool -L combined $MAXQ` runs on an
+#              interface already at $MAXQ, and an unchanged channel count does
+#              not re-run virtnet_set_affinity, so nothing reinstalls the map).
+#              Quoting `baseline -> affinity` as the value of tuning therefore
+#              credits tuning with re-enabling an XPS map that was never off on
+#              anyone's real machine.
 #   baseline   one zl4, W workers, one reuseport group. NIC untuned: default
-#              queue count, receive IRQs spread over every CPU. Reproducible
-#              rather than realistic — irqbalance is stopped throughout, so
-#              this is where the kernel leaves things, not where irqbalance
-#              would drift them during a run.
+#              queue count, receive IRQs spread over every CPU, AND XPS off.
+#              Reproducible rather than realistic — irqbalance is stopped
+#              throughout, so this is where the kernel leaves things, not where
+#              irqbalance would drift them during a run. Retained because every
+#              number recorded before 2026-08-30 is against it.
 #   affinity   same zl4, same group. Both halves of queue k's interrupt pinned
 #              to cpu k%W, XPS to match, RPS off. The queue COUNT is left
 #              alone — cutting it measured as harmful, see nic-proxy.sh's
@@ -140,6 +155,7 @@ SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
 : "${PROXY:?set PROXY to the VPC address of the proxy host}"
 PROXY_SSH=${PROXY_SSH:-root@$PROXY}
 RPROXY=${RPROXY:-/root/zl4-bench/nic-proxy.sh}
+RPROBE=${RPROBE:-/root/zl4-bench/nic-probe.sh}
 
 for f in "$BENCH" "$CONF"; do
   [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
@@ -168,7 +184,7 @@ SECS=${SECS:-15}
 CONNS=${CONNS:-48}
 SIZE=${SIZE:-64}
 REPEATS=${REPEATS:-3}
-ORDER=${ORDER:-"baseline affinity steer ports"}
+ORDER=${ORDER:-"stock baseline affinity steer ports"}
 
 # This host's VPC address: what the proxy's `server` lines must point at. Taken
 # from the route to the proxy rather than guessed, because these hosts also have
@@ -244,6 +260,11 @@ run_once() {
   gen_case_confs "$mode"
 
   case "$mode" in
+    # `driverdefault` bounces the channel count to force virtnet_set_affinity to
+    # run. Setting the count to the value it already holds is a no-op and would
+    # leave whatever the previous case wrote — which is exactly how `untune`
+    # came to leave XPS off permanently rather than restoring it.
+    stock)    $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
     *)        $SSH "$PROXY_SSH" "NIC_QUEUES='${NIC_QUEUES:-}' bash $RPROXY tune $IFACE $W" >/dev/null 2>&1 ;;
   esac
