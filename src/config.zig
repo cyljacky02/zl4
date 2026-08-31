@@ -118,9 +118,9 @@ pub const Config = struct {
     /// `IORING_REGISTER_NAPI`, Linux 6.8+: with nothing to complete, a worker's
     /// `io_uring_enter` spends up to this many microseconds polling the NIC
     /// queues its sockets were last seen on before it sleeps on the interrupt.
-    /// CPU for latency. 0 is off, and off is the default because it is
-    /// unmeasured here — ADR-0016 lists it as the half of the real-NIC work
-    /// that was never built, and ADR-0011's bar is a measured win.
+    /// CPU for latency. 0 is off, and off is the default because measured
+    /// (2026-08-31) it costs 23-29% of per-core efficiency and buys p99 only
+    /// near the interrupt turnaround - ADR-0011's bar is unmet. See ADR-0016.
     napi_busy_poll_us: u32 = 0,
     /// With `napi_busy_poll`: keep a polled queue's interrupt masked after the
     /// poll and re-arm it from the device's `gro_flush_timeout` timer instead.

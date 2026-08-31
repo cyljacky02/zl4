@@ -333,7 +333,7 @@ already taking the interrupt. Whether it engaged at all was not checked then;
 it has been since (2026-08-31, fourth rental): with an RPS mask beside the
 flow tables the socket table overrides the map for every known flow — `rps ->
 rpsrfs` is +33.7% per core, and NET_RX invocations stay at stock's count where
-RPS triples them. RFS engages; there is simply nothing left for it to move.
+RPS more than doubles them. RFS engages; there is simply nothing left for it to move.
 The same rental put RPS over all sixteen CPUs at −31.4%, worse than the
 worker-core mask, despite recruiting eight idle cores for 39% of the softirq.
 Software

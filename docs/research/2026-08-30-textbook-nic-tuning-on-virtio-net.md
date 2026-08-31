@@ -1624,7 +1624,10 @@ already interrupting, and the local backlog detour of §3.3 costs less than
 this harness resolves — is consistent with that and not verified by it: a
 same-CPU backlog run inside one `net_rx_action` adds no `NET_RX` entry, so the
 entry counts cannot separate "engaged and cheap" from "never engaged", and the
-`/proc/net/softnet_stat` check §3.4 named was not read. The mask for `rps` was the eight worker cores, not all
+`/proc/net/softnet_stat` check §3.4 named was not read. *(Settled 2026-08-31,
+fourth rental: engaged — with `rps_cpus` beside the flow tables the socket
+table overrides the map, `rps -> rpsrfs` +33.7% per core with NET_RX at
+`stock`'s count; see `2026-08-31-software-knobs-on-virtio-net.md`.)* The mask for `rps` was the eight worker cores, not all
 sixteen, so the CPU budget stayed equal to `stock`'s; a mask over every CPU
 would have added the budget confound `baseline` suffers from on top.
 
@@ -1642,7 +1645,9 @@ taking, so §4.6's knob, at that value, polled *more* often, not less — and
 each timer poll arms an hrtimer, which on a KVM guest is a trap the interrupt
 path did not pay (inference, as §2.3). To batch more than `stock` the timeout
 must exceed the interrupt turnaround, at that much added latency per packet;
-not measured.
+not measured. *(Measured 2026-08-31, fourth rental: at 200 µs, +7.1% per core
+with disjoint ranges, 78 packets per interrupt against stock's 7 — the sign
+flips above the turnaround. See `2026-08-31-software-knobs-on-virtio-net.md`.)*
 
 ### Under load: two per-queue limits, neither in the guest
 
