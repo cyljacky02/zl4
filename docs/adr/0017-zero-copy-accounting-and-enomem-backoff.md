@@ -55,6 +55,55 @@ past the prediction. Decision 2 has no abandonment case short of the
 fallback itself failing — killing connections on transient pressure is not
 defensible once seen.
 
-## Results
+## Results (before = run 33400639053 at `776fb58`, after = 33400743187 at `ec93638`)
 
-*(To be appended from the before/after `zc-rig` runs.)*
+**Prediction 3 was wrong in the good direction: +22.8% bulk throughput.**
+Phase E before: 2033 MB/s median with `errors=1` on every pass — the ENOMEM
+kill was claiming one of four *well-behaved* bulk connections, so the
+baseline was both slower and flattered by a dead stream. After: 2496 MB/s,
+`errors=0`, `zc_enomem=65` backoffs handled invisibly. The predicted
+accounting "price" was negative because the before number was paying #26's
+tax.
+
+**Prediction 2 half held, and the half that failed found a new defect.**
+The decoupled victims more than doubled (25.1k → 53.4k req/s, p50 629 →
+274 µs, p99 1305 → 714 µs, zero errors both sides) *through* the very
+exhaustion the fix unmasked: with the pressured connections no longer
+culled, `bufs_held` sat at 504–511 of 512 for five seconds — the arena
+genuinely gone — and per-connection isolation held anyway, which is the
+outcome `recv_high` exists to buy. But `buf_exhausted` hit 541,267 in
+fifteen seconds: the park/re-arm loop re-arms every parked receive each
+iteration and takes a fresh `ENOBUFS` completion per conn per loop while
+the arena stays dry. A backstop that spins ~100k no-op completions a
+second under sustained exhaustion is its own small defect (#28).
+
+**Prediction 1 failed for a reason outside this ADR's two fixes.** The
+ENOMEM kills are gone (`io_errors` send-path lines: zero; the only warn is
+the drain deadline), but every slow reader still died — now by
+`idle_timeout` reap, because the pipeline-hostage freeze (`zc_held_up` =
+827,506 bytes dead-static for six seconds while the blocked backend
+withholds the notifications) starves their streams past the idle bound.
+Surviving ENOMEM was necessary, not sufficient; the hostage cluster (#21's
+territory) is what actually kills them.
+
+**The abandonment criterion for Decision 1 does not bind.** Fin-mode
+streams that escaped the freeze completed, and phase E's well-behaved
+relays completed 23% faster than before; the streams that stopped
+completing were frozen by withheld notifications on both sides of the A/B
+— a pre-existing condition, not a pause the new accounting fails to
+un-pause.
+
+**One #21 sharpening, and one honest cost.** Phase D released the drain
+the moment the peers died (~0 s), but phase C — where `beginClose` ran at
+the reap *before* the peers died — stayed stuck at `conns_live=4` even
+after killing them, only one of four in-flight sends completing with
+`CONNRESET`, and the drain then re-ran its forced close every second
+forever. Whether teardown began before or after peer death decides whether
+the connection can ever free; recorded on #21. The cost: this fix keeps
+pins alive longer (that is what honest accounting does), so #21's stuck
+states are *more* reachable than before — the defect is older than this
+change, but its window is wider until #21 is fixed.
+
+Phases B (clean, 3.07 s) and the #24 window (128 corrupted bytes
+reappeared, `zc_partial=178`) behaved as predicted: out of scope,
+unchanged. Both decisions stand.
