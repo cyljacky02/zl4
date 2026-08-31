@@ -19,6 +19,7 @@ const bufring = @import("bufring.zig");
 const upstream = @import("upstream.zig");
 const proxyproto = @import("proxyproto.zig");
 const wrk = @import("worker.zig");
+const metrics = @import("metrics.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -100,6 +101,17 @@ inline fn recvUd(ci: u32, dir: u1, gen: u16) u64 {
 inline fn sendUd(ci: u32, dir: u1, gen: u16, aux: u16) u64 {
     return (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = gen, .aux = aux }).pack();
 }
+/// The zero-copy hold gauge for this direction: 0 is client→upstream
+/// (`zc_held_up`). Semantics on the field docs in metrics.zig.
+inline fn zcHeld(w: *Worker, dir: u1) *metrics.Gauge {
+    return if (dir == 0) &w.stats.zc_held_up else &w.stats.zc_held_down;
+}
+/// Release a zero-copy slot chain and settle its direction's hold gauge in
+/// the one place — `releaseChain` consumes the chain, so its byte total
+/// cannot be recovered afterwards.
+fn releaseHeldChain(w: *Worker, dir: u1, head: u16) void {
+    zcHeld(w, dir).add(-@as(i64, @intCast(w.br.releaseChain(head))));
+}
 
 // ---------------------------------------------------------------------------
 // completion dispatch
@@ -109,9 +121,11 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
     const ci: u32 = ud.idx;
     const c = w.conns.at(ci);
     if (c.gen != ud.gen or c.state == .free) {
-        // A completion for an object that has already been recycled. This is
-        // only reachable if a submission escaped reference counting; return
-        // any buffer it carries so the pool cannot bleed.
+        // A completion for an object that has already been recycled — the
+        // one signal that the refcount invariant (ADR-0006) has failed.
+        // Counted and logged in noteStale; return any buffer it carries so
+        // the pool cannot bleed.
+        wrk.noteStale(w, "conn", ci, ud, c.gen, c.state == .free, @tagName(c.state));
         if (wrk.bufferOf(cqe)) |bid| {
             w.br.take(bid, 0, 0);
             w.br.release(bid);
@@ -413,6 +427,12 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     const lc = w.listeners[c.lid].cfg;
     var slot: u16 = 0xFFFF;
     if (lc.zerocopy_min != 0 and total >= lc.zerocopy_min) {
+        // A slot found free here is genuinely free only because `send_busy`
+        // serialises one in-flight send per direction: the slot is not
+        // written until `consume` runs at completion time, so that flag is
+        // its whole reservation. A second concurrent send per direction
+        // would alias a slot and leak its chain (issue #22); `consume`
+        // asserts the invariant at the fill site.
         for (d.zc, 0..) |h, i| {
             if (h == NILB) {
                 slot = @intCast(i);
@@ -476,7 +496,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     // Second completion of a zero-copy send: the kernel is done with the pages.
     if ((cqe.flags & linux.IORING_CQE_F_NOTIF) != 0) {
         if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
-            w.br.releaseChain(d.zc[slot]);
+            releaseHeldChain(w, dir, d.zc[slot]);
             d.zc[slot] = NILB;
         }
         if (!wrk.hasMore(cqe)) c.refs -= 1;
@@ -510,7 +530,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     // A zero-copy submission that reported no pending notification owns
     // nothing, so its buffers are reclaimed inline like an ordinary send.
     const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
-    consume(w, d, @intCast(cqe.res), hold);
+    zcHeld(w, dir).add(consume(w, d, @intCast(cqe.res), hold));
     c.last_ms = w.now;
 
     const lc = w.listeners[c.lid].cfg;
@@ -522,9 +542,14 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     maybeFree(w, ci);
 }
 
-fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) void {
+/// Returns the payload bytes parked on the hold slot's chain, so the caller
+/// can settle the zero-copy hold gauge for its direction.
+fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) u32 {
+    // `send_busy` is the slot's reservation — the pick site in `kick` (#22).
+    if (hold) |s| std.debug.assert(d.zc[s] == NILB);
     var n = n0;
     var zhead: u16 = if (hold) |s| d.zc[s] else NILB;
+    var parked: u32 = 0;
     while (n > 0 and d.head != NILB) {
         const b = d.head;
         const avail = w.br.len[b];
@@ -536,6 +561,7 @@ fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) void {
             if (hold != null) {
                 w.br.next[b] = zhead;
                 zhead = b;
+                parked += avail;
             } else {
                 w.br.release(b);
             }
@@ -547,6 +573,7 @@ fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) void {
         }
     }
     if (hold) |s| d.zc[s] = zhead;
+    return parked;
 }
 
 /// Propagate a half-close once everything already received has been forwarded.
@@ -616,12 +643,12 @@ fn maybeFree(w: *Worker, ci: u32) void {
 
     // Safe now, and only now: no submission still names this object, so no
     // buffer it holds can still be under kernel control.
-    for (&c.dirs) |*d| {
-        if (d.head != NILB) w.br.releaseChain(d.head);
+    for (&c.dirs, 0..) |*d, di| {
+        if (d.head != NILB) _ = w.br.releaseChain(d.head);
         d.head = NILB;
         d.tail = NILB;
         for (&d.zc) |*h| {
-            if (h.* != NILB) w.br.releaseChain(h.*);
+            if (h.* != NILB) releaseHeldChain(w, @intCast(di), h.*);
             h.* = NILB;
         }
         if (d.sctx != NIL) {

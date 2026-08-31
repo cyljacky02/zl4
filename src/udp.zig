@@ -120,6 +120,8 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
     const si: u32 = ud.idx;
     const s = w.sessions.at(si);
     if (s.gen != ud.gen or s.state == .free) {
+        // Same second line of defence as tcp.dispatch; see noteStale.
+        wrk.noteStale(w, "session", si, ud, s.gen, s.state == .free, @tagName(s.state));
         if (wrk.bufferOf(cqe)) |bid| dropBuffer(w, bid);
         return;
     }

@@ -115,13 +115,21 @@ pub const BufRing = struct {
         self.held -= 1;
     }
 
-    pub inline fn releaseChain(self: *BufRing, head: u16) void {
+    /// Give back a whole chain. The walk consumes the chain — each buffer's
+    /// link is dead once it returns to the kernel — so the payload bytes it
+    /// held are summed here and returned: a caller settling its own
+    /// accounting (the zero-copy hold gauges) has no way to recover them
+    /// afterwards.
+    pub inline fn releaseChain(self: *BufRing, head: u16) u64 {
         var b = head;
+        var bytes: u64 = 0;
         while (b != NIL) {
             const nxt = self.next[b];
+            bytes += self.len[b];
             self.release(b);
             b = nxt;
         }
+        return bytes;
     }
 
     pub inline fn flush(self: *BufRing) bool {

@@ -72,6 +72,22 @@ pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
     return @intCast(cqe.flags >> linux.IORING_CQE_BUFFER_SHIFT);
 }
 
+/// The lifetime machinery's second line of defence firing: a completion named
+/// an object that is no longer the one it was submitted against. Only
+/// reachable if a submission escaped reference counting, so it is counted —
+/// checked free-first, because a free bumps the generation too and testing
+/// the generation first would fold both events into one. `stale_free` is a
+/// completion for an object back on the freelist: an operation that outlived
+/// its free. `stale_gen` is a completion from an earlier life of a slot that
+/// is live again — the pool's LIFO freelist makes that the likely case, which
+/// is exactly why the generation field is load-bearing. Both must stay zero.
+pub fn noteStale(w: *Worker, comptime noun: []const u8, idx: u32, ud: UD, obj_gen: u16, obj_free: bool, state_name: []const u8) void {
+    if (obj_free) w.stats.stale_free.inc() else w.stats.stale_gen.inc();
+    sys.debug(noun ++ " {d}: stale {s} completion: cqe gen {d}, object gen {d}, state {s}", .{
+        idx, @tagName(ud.op), ud.gen, obj_gen, state_name,
+    });
+}
+
 /// True for the errnos that mean "the peer went away", as distinct from "an
 /// operation failed unexpectedly". A client that vanishes mid-relay is routine
 /// at any scale — every abandoned connection produces one of these on the next
