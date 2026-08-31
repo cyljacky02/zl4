@@ -38,15 +38,18 @@ ZL4=../zig-out/bin/zl4
 BENCH=./bench
 STATS=http://127.0.0.1:9702/metrics
 PORT=8402
+VPORT=8403     # the victims' listener: no zerocopy, its own backend
 BACK=9502
+VBACK=9503
 LOGS=${LOGS:-/tmp/zc-rig}
 mkdir -p "$LOGS"
 
-SRV= ZLP=
+SRV= VSRV= ZLP=
 cleanup() {
     [ -n "${HOLDPID:-}" ] && kill -9 "$HOLDPID" 2>/dev/null
     [ -n "$ZLP" ] && kill "$ZLP" 2>/dev/null
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
+    [ -n "$VSRV" ] && kill "$VSRV" 2>/dev/null
     wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -86,10 +89,13 @@ stop_zl4() {
 
 $BENCH server $BACK > "$LOGS/server.log" 2>&1 &
 SRV=$!
-for i in $(seq 1 25); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$BACK") 2>/dev/null && break
-    kill -0 $SRV 2>/dev/null || fail "echo server exited at startup"
-    sleep 0.2
+$BENCH server $VBACK > "$LOGS/vserver.log" 2>&1 &
+VSRV=$!
+for p in $BACK $VBACK; do
+    for i in $(seq 1 25); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break
+        sleep 0.2
+    done
 done
 
 # --- Phase A: isolation and corruption -------------------------------------
@@ -99,7 +105,9 @@ echo "=== phase A: 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ==="
 start_zl4 a
 $BENCH slowread $PORT 10 8388608 6000 fin > "$LOGS/a-slow.log" 2>&1 &
 SLOW=$!
-$BENCH rr $PORT 16 64 14 > "$LOGS/a-rr.log" 2>&1 &
+# Victims on their own listener and backend: they share only the worker and
+# its arena with the slow readers — the coupling #20 is actually about.
+$BENCH rr $VPORT 16 64 14 > "$LOGS/a-rr.log" 2>&1 &
 RR=$!
 
 : > "$LOGS/a-metrics.log"
