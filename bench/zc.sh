@@ -214,4 +214,18 @@ fi
 wait "$ZLP" 2>/dev/null; ZLP=
 grep -A 40 "final counters" "$LOGS/zl4-d.log" | head -12 || true
 
+# --- Phase E: the zero-copy throughput gauge --------------------------------
+# Three well-behaved bulk transfers through the ZC listener, so the price of
+# any accounting change (#20's fix pauses receives earlier) is a number on
+# the same conf, comparable across commits.
+echo "=== phase E: bulk x3 through the ZC listener ==="
+start_zl4 e
+for i in 1 2 3; do $BENCH bulk $PORT 4 134217728; done | tee "$LOGS/e-bulk.log"
+MED=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' "$LOGS/e-bulk.log" \
+      | sort -n | awk '{v[NR] = $0} END {print v[int((NR + 1) / 2)]}')
+[ -n "$MED" ] || fail "bulk produced no rate"
+ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem)
+echo "FINDING #20-price: bulk median of 3 = ${MED} MB/s through the zerocopy listener (zerocopy_sends=$ZCS zc_enomem=${ZEN:-n/a})"
+stop_zl4 e
+
 echo "zc rig complete; logs in $LOGS"
