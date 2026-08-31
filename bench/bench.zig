@@ -601,9 +601,14 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                 (now - t0) / 1_000_000_000, sent, got, stalled, held, done, errors,
             });
         }
-        if (end == .hold and held == nconns and !announced) {
+        // Announce once every connection has reached an end state — held, or
+        // dead. Requiring all of them to hold was wrong: a connection whose
+        // stream the proxy freezes below PRE (seen live: upstream zero-copy
+        // pins backpressuring the whole pipeline) never stalls, and the
+        // experiment on the ones that did hold is still the experiment.
+        if (end == .hold and !announced and held > 0 and held + done == nconns) {
             announced = true;
-            out("slowread holding {d} conns", .{nconns});
+            out("slowread holding {d} conns", .{held});
         }
 
         // Stall expiry is time-driven, not event-driven.
