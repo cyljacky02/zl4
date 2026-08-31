@@ -122,8 +122,10 @@ submissions. It returns to the pool only when every SQE that named it has
 produced its final completion, which makes use-after-free structurally
 impossible even with multishot receives, zero-copy notifications and
 cancellations racing each other. The generation field is a second line of
-defence: a completion naming a recycled slot is detected and its buffer
-returned rather than leaked.
+defence: a completion naming a recycled slot is detected, counted
+(`zl4_stale_gen` / `zl4_stale_free` — any non-zero value means the first
+line failed and should be reported) and its buffer returned rather than
+leaked.
 
 Teardown cancels **by `user_data`, never by descriptor**. Cancelling by
 descriptor would make correctness depend on the order in which cancels and
@@ -463,6 +465,12 @@ across workers. Counters worth watching:
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
+| `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
+| `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. This footprint is *not* counted against `recv_high` (see issue #20), so it is the gauge to watch when slow receivers and zero-copy meet. |
+
+`zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
+worker, so a skewed deal from the reuseport hash shows up in the metrics
+rather than only under external CPU sampling.
 
 ---
 

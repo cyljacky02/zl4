@@ -51,6 +51,14 @@ pub const Stats = struct {
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
     zerocopy_sends: Counter = .{},
+    /// Payload bytes pinned by in-flight zero-copy sends, parked on a slot
+    /// chain awaiting the kernel's notification; `up` is client→upstream.
+    /// These bytes sit outside `recv_high`'s backlog accounting (issue #20),
+    /// and this gauge is the accounting's only view of them. A
+    /// partially-sent buffer's still-pinned prefix escapes even this
+    /// (issue #24).
+    zc_held_up: Gauge = .{},
+    zc_held_down: Gauge = .{},
 
     cq_overflow: Gauge = .{},
     sq_full: Counter = .{},
@@ -62,6 +70,16 @@ pub const Stats = struct {
     /// `io_errors` so that counter stays usable as an alert signal.
     peer_resets: Counter = .{},
     io_errors: Counter = .{},
+    /// Completions from an earlier life of an object slot that is live
+    /// again: generation mismatch on a non-free object. This is the second
+    /// line of defence (ADR-0006) actually firing — it must stay zero, and
+    /// any nonzero value means a submission escaped reference counting.
+    stale_gen: Counter = .{},
+    /// Completions naming an object that is back on the freelist — an
+    /// operation that outlived its free. Checked before the generation
+    /// (worker.noteStale), because a free bumps the generation too. Must
+    /// stay zero.
+    stale_free: Counter = .{},
 
     loop_iterations: Counter = .{},
     cqes: Counter = .{},
@@ -70,7 +88,7 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    _pad: [64 - ((26 * 8) % 64)]u8 = undefined,
+    _pad: [64 - ((30 * 8) % 64)]u8 = undefined,
 };
 
 pub const Registry = struct {
@@ -131,6 +149,19 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         const kind_txt = if (f.kind == .counter) "counter" else "gauge";
         n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_{s} {s}\nzl4_{s} {d}\n", .{
             f.name, kind_txt, f.name, total,
+        }) catch return buf[0..n]).len;
+    }
+
+    // Per-worker series for the one figure whose distribution matters as
+    // much as its total: the reuseport hash deals connections to workers,
+    // and a skewed deal is invisible in the aggregate. ADR-0002 measured
+    // worker CPU as even at saturation; this exposes the connection-count
+    // view that measurement did not have. Kept to this one field so the
+    // exposition stays small.
+    n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_worker_conns_active gauge\n", .{}) catch return buf[0..n]).len;
+    for (reg.workers, 0..) |*w, i| {
+        n += (std.fmt.bufPrint(buf[n..], "zl4_worker_conns_active{{worker=\"{d}\"}} {d}\n", .{
+            i, w.conns_active.get(),
         }) catch return buf[0..n]).len;
     }
     return buf[0..n];
@@ -226,4 +257,28 @@ test "render produces one line per counter" {
     const out = render(&reg, &buf);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_accepted 12\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 3\n") != null);
+}
+
+test "stale counters stay distinct series; per-worker conns_active agrees with the aggregate" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].stale_gen.inc();
+    workers[1].stale_free.add(2);
+    workers[0].conns_active.add(4);
+    workers[1].conns_active.add(1);
+    workers[0].zc_held_up.add(9);
+    workers[0].zc_held_up.add(-3);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16384]u8 = undefined;
+    const out = render(&reg, &buf);
+    // The two stale counters must stay distinct series: gen-mismatch and
+    // freed-slot are different failures, and merging them destroys the
+    // resolution needed when one fires.
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_stale_gen 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_stale_free 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_up 6\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_down 0\n") != null);
+    // Aggregate and per-worker views of the same gauge must agree.
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 5\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_worker_conns_active{worker=\"0\"} 4\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_worker_conns_active{worker=\"1\"} 1\n") != null);
 }
