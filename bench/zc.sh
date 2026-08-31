@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # zc.sh — the zero-copy defect rig (issues #20, #21, #24).
 #
-# Three phases against conf/zl4-zc.conf (one worker, 16 MiB arena, ZC forced
-# above 4k, 6 s idle timeout), each on a fresh zl4 so counters read from zero:
+# Four phases against conf/zl4-zc.conf (one worker, 16 MiB arena, ZC above
+# 64k, 6 s idle timeout, 3 s drain timeout), each on a fresh zl4 so counters
+# read from zero:
 #
 #   A  isolation (#20) and corruption (#24): ten byte-verifying slow readers
 #      pin the arena through stalled ZC notifications while rr victims run
@@ -67,8 +68,18 @@ start_zl4() {
     fail "stats endpoint never came up ($1)"
 }
 
+# Never trust the thing under test to exit: SIGTERM starts ADR-0008's drain,
+# and a connection stuck in .closing (#21) can hold the drain open forever.
+# A zl4 that outlives its drain deadline here is a FINDING, not a hang.
 stop_zl4() {
+    local phase=$1 i
     kill "$ZLP" 2>/dev/null
+    for i in $(seq 1 20); do
+        kill -0 "$ZLP" 2>/dev/null || { wait "$ZLP" 2>/dev/null; ZLP=; return 0; }
+        sleep 0.5
+    done
+    echo "FINDING #21-drain($phase): zl4 did not exit within 10 s of SIGTERM (drain_timeout 3 s) with no peers left — forced close cannot free something; killing it"
+    kill -9 "$ZLP" 2>/dev/null
     wait "$ZLP" 2>/dev/null
     ZLP=
 }
@@ -123,7 +134,7 @@ if [ "${CORRUPT:-0}" -gt 0 ]; then
 else
     echo "FINDING #24: no corruption observed this run (corrupt=0; the window needs the partial's remainder released before its notification)"
 fi
-stop_zl4
+stop_zl4 a
 
 # --- Phase B: abortive teardown --------------------------------------------
 echo "=== phase B: 4 slowread(rst) x 4 MiB, stall 3 s ==="
@@ -133,7 +144,7 @@ sleep 8
 LIVE=$(metric conns_live); ACT=$(metric conns_active); HELD=$(metric bufs_held)
 cat "$LOGS/b-slow.log"
 echo "FINDING #21-rst: conns_live=$LIVE conns_active=$ACT bufs_held=$HELD after RST teardown and 8 s idle (all should be 0)"
-stop_zl4
+stop_zl4 b
 
 # --- Phase C: silent peer ---------------------------------------------------
 echo "=== phase C: 4 slowread(hold) x 4 MiB, idle_timeout must reap ==="
@@ -158,7 +169,7 @@ elif [ "${LIVE1:-0}" -gt 0 ]; then
 else
     echo "FINDING #21-hold: not reproduced — teardown drained despite the silent peer"
 fi
-stop_zl4
+stop_zl4 c
 
 # --- Phase D: graceful shutdown under a stuck ZC send -----------------------
 echo "=== phase D: 4 slowread(hold), SIGTERM mid-hold, drain_timeout 3 s ==="

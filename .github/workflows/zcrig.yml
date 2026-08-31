@@ -15,6 +15,9 @@ on:
 jobs:
   zcrig:
     runs-on: ubuntu-24.04
+    # The rig's waits are individually bounded, but the thing under test is
+    # a proxy with a known way to hang its own drain (#21) — belt and braces.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
