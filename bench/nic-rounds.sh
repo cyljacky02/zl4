@@ -209,8 +209,8 @@ napi and napidefer are zl4's io_uring busy-poll knob, measured 2026-08-31
 one zl4 directive; napidefer is defer plus two, so its clean comparator is
 defer. Measured: per_core falls 23-29% at every window tried; p99 is bought
 only near the ~140 µs interrupt turnaround (−25% at NAPI_USECS=100, nothing at
-50); napidefer removes the interrupts as designed and still lands at napi's
-per_core — the spin replaces the cost it saved — earning its CPU only past the
+50); napidefer removes the interrupts as designed and still lands at or just
+below napi's per_core — the spin replaces the cost it saved — earning its CPU only past the
 per-queue delivery ceiling, where it posted the load sweep's best throughput.
 NOTES
 rm -f "$OUT"
