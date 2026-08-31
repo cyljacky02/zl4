@@ -570,6 +570,13 @@ headroom is. Batching is already at 63 completions per `io_uring_enter` and
 4 completions + 2 submissions per relayed request, which is the floor for a
 proxy that copies.
 
+A kernel-side profile of both benchmark loads (2026-08-31,
+`docs/research/data/2026-08-31-kernel-profile/`) breaks the system share
+down: under request/response it is TCP transmit machinery with the loopback
+receive inlined into it, with copies and io_uring's own dispatch both in the
+noise; under bulk the copies are the largest single component (~37% of zl4's
+CPU). ADR-0011 and ADR-0005 carry the consequences.
+
 Measurements that ruled optimisations *out*, so they are not attempted:
 
 | Idea | Result |

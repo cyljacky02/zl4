@@ -1,0 +1,1291 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+# comm: zl4
+#
+# Total Lost Samples: 0
+#
+# Samples: 19K of event 'cpu-clock:ppp'
+# Event count (approx.): 20008023532
+#
+# Overhead  Shared Object      Symbol                                             
+# ........  .................  ...................................................
+#
+     2.27%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+            |
+            ---_raw_spin_unlock_irqrestore
+               |          
+               |--1.20%--sock_def_readable
+               |          tcp_data_ready
+               |          tcp_rcv_established
+               |          tcp_v4_do_rcv
+               |          tcp_v4_rcv
+               |          ip_protocol_deliver_rcu
+               |          ip_local_deliver_finish
+               |          ip_local_deliver
+               |          ip_rcv
+               |          __netif_receive_skb_one_core
+               |          __netif_receive_skb
+               |          process_backlog
+               |          __napi_poll
+               |          net_rx_action
+               |          handle_softirqs
+               |          __do_softirq
+               |          do_softirq
+               |          __local_bh_enable_ip
+               |          __dev_queue_xmit
+               |          neigh_hh_output
+               |          ip_finish_output2
+               |          __ip_finish_output
+               |          ip_finish_output
+               |          ip_output
+               |          __ip_queue_xmit
+               |          ip_queue_xmit
+               |          __tcp_transmit_skb
+               |          tcp_write_xmit
+               |          __tcp_push_pending_frames
+               |          tcp_push
+               |          tcp_sendmsg_locked
+               |          tcp_sendmsg
+               |          inet_sendmsg
+               |          sock_sendmsg
+               |          io_send
+               |          __io_issue_sqe
+               |          io_issue_sqe
+               |          io_submit_sqes
+               |          __do_sys_io_uring_enter
+               |          __x64_sys_io_uring_enter
+               |          x64_sys_call
+               |          do_syscall_64
+               |          entry_SYSCALL_64_after_hwframe
+               |          0x102457a
+               |          0x101c302
+               |          
+               |--0.72%--mod_timer
+               |          sk_reset_timer
+               |          |          
+               |          |--0.51%--tcp_send_delayed_ack
+               |          |          __tcp_ack_snd_check
+               |          |          tcp_rcv_established
+               |          |          tcp_v4_do_rcv
+               |          |          tcp_v4_rcv
+               |          |          ip_protocol_deliver_rcu
+               |          |          ip_local_deliver_finish
+               |          |          ip_local_deliver
+               |          |          ip_rcv
+               |          |          __netif_receive_skb_one_core
+               |          |          __netif_receive_skb
+               |          |          process_backlog
+               |          |          __napi_poll
+               |          |          net_rx_action
+               |          |          handle_softirqs
+               |          |          __do_softirq
+               |          |          do_softirq
+               |          |          __local_bh_enable_ip
+               |          |          __dev_queue_xmit
+               |          |          neigh_hh_output
+               |          |          ip_finish_output2
+               |          |          __ip_finish_output
+               |          |          ip_finish_output
+               |          |          ip_output
+               |          |          __ip_queue_xmit
+               |          |          ip_queue_xmit
+               |          |          __tcp_transmit_skb
+               |          |          tcp_write_xmit
+               |          |          __tcp_push_pending_frames
+               |          |          tcp_push
+               |          |          tcp_sendmsg_locked
+               |          |          tcp_sendmsg
+               |          |          inet_sendmsg
+               |          |          sock_sendmsg
+               |          |          io_send
+               |          |          __io_issue_sqe
+               |          |          io_issue_sqe
+               |          |          io_submit_sqes
+               |          |          __do_sys_io_uring_enter
+               |          |          __x64_sys_io_uring_enter
+               |          |          x64_sys_call
+               |          |          do_syscall_64
+               |          |          entry_SYSCALL_64_after_hwframe
+               |          |          0x102457a
+               |          |          0x101c302
+               |          |          
+               |           --0.21%--tcp_rearm_rto
+               |                     tcp_event_new_data_sent
+               |                     tcp_write_xmit
+               |                     __tcp_push_pending_frames
+               |                     tcp_push
+               |                     tcp_sendmsg_locked
+               |                     tcp_sendmsg
+               |                     inet_sendmsg
+               |                     sock_sendmsg
+               |                     io_send
+               |                     __io_issue_sqe
+               |                     io_issue_sqe
+               |                     io_submit_sqes
+               |                     __do_sys_io_uring_enter
+               |                     __x64_sys_io_uring_enter
+               |                     x64_sys_call
+               |                     do_syscall_64
+               |                     entry_SYSCALL_64_after_hwframe
+               |                     0x102457a
+               |                     0x101c302
+               |          
+                --0.32%--netif_rx_internal
+                          __netif_rx
+                          loopback_xmit
+                          xmit_one.constprop.0
+                          dev_hard_start_xmit
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.99%  [kernel.kallsyms]  [k] __tcp_transmit_skb
+            |
+            ---__tcp_transmit_skb
+               |          
+                --0.96%--tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.98%  [kernel.kallsyms]  [k] srso_alias_safe_ret
+            |
+            ---srso_alias_safe_ret
+
+     0.80%  [kernel.kallsyms]  [k] tcp_clean_rtx_queue.constprop.0
+            |
+            ---tcp_clean_rtx_queue.constprop.0
+               |          
+                --0.78%--tcp_ack
+                          tcp_rcv_established
+                          tcp_v4_do_rcv
+                          tcp_v4_rcv
+                          ip_protocol_deliver_rcu
+                          ip_local_deliver_finish
+                          ip_local_deliver
+                          ip_rcv
+                          __netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.74%  [kernel.kallsyms]  [k] tcp_sendmsg_locked
+            |
+            ---tcp_sendmsg_locked
+               |          
+                --0.71%--tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.65%  [kernel.kallsyms]  [k] tcp_v4_rcv
+            |
+            ---tcp_v4_rcv
+               |          
+                --0.64%--ip_protocol_deliver_rcu
+                          ip_local_deliver_finish
+                          ip_local_deliver
+                          ip_rcv
+                          __netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.63%  [kernel.kallsyms]  [k] tcp_ack
+            |
+            ---tcp_ack
+               |          
+                --0.62%--tcp_rcv_established
+                          tcp_v4_do_rcv
+                          tcp_v4_rcv
+                          ip_protocol_deliver_rcu
+                          ip_local_deliver_finish
+                          ip_local_deliver
+                          ip_rcv
+                          __netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.63%  [kernel.kallsyms]  [k] tcp_rcv_established
+            |
+            ---tcp_rcv_established
+               |          
+                --0.58%--tcp_v4_do_rcv
+                          tcp_v4_rcv
+                          ip_protocol_deliver_rcu
+                          ip_local_deliver_finish
+                          ip_local_deliver
+                          ip_rcv
+                          __netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.61%  [kernel.kallsyms]  [k] nf_hook_slow
+            |
+            ---nf_hook_slow
+               |          
+                --0.24%--__ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.58%  [kernel.kallsyms]  [k] tcp_write_xmit
+            |
+            ---tcp_write_xmit
+               |          
+                --0.57%--__tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.52%  [kernel.kallsyms]  [k] nft_do_chain
+            |
+            ---nft_do_chain
+               |          
+                --0.51%--nft_do_chain_ipv4
+                          nf_hook_slow
+                          __ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.50%  [kernel.kallsyms]  [k] __dev_queue_xmit
+            |
+            ---__dev_queue_xmit
+               |          
+                --0.49%--neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.50%  [kernel.kallsyms]  [k] read_tsc
+            |
+            ---read_tsc
+               |          
+                --0.25%--tcp_mstamp_refresh
+
+     0.48%  [kernel.kallsyms]  [k] nf_conntrack_tcp_packet
+            |
+            ---nf_conntrack_tcp_packet
+               |          
+                --0.47%--nf_conntrack_in
+                          ipv4_conntrack_local
+                          nf_hook_slow
+                          __ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.48%  [kernel.kallsyms]  [k] process_backlog
+            |
+            ---process_backlog
+               |          
+                --0.41%--__napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.47%  [kernel.kallsyms]  [k] tcp_recvmsg_locked
+            |
+            ---tcp_recvmsg_locked
+               |          
+                --0.46%--tcp_recvmsg
+                          inet_recvmsg
+                          sock_recvmsg
+                          io_recv
+                          __io_issue_sqe
+                          io_poll_issue
+                          io_poll_check_events
+                          io_poll_task_func
+                          __io_run_local_work_loop
+                          __io_run_local_work
+                          |          
+                           --0.40%--__do_sys_io_uring_enter
+                                     __x64_sys_io_uring_enter
+                                     x64_sys_call
+                                     do_syscall_64
+                                     entry_SYSCALL_64_after_hwframe
+                                     0x102457a
+                                     0x101c302
+
+     0.45%  [kernel.kallsyms]  [k] net_rx_action
+            |
+            ---net_rx_action
+               |          
+                --0.42%--handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.43%  [kernel.kallsyms]  [k] kmem_cache_alloc_node_noprof
+            |
+            ---kmem_cache_alloc_node_noprof
+               |          
+                --0.26%--__alloc_skb
+                          tcp_stream_alloc_skb
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.40%  [kernel.kallsyms]  [k] _copy_to_iter
+            |
+            ---_copy_to_iter
+               |          
+                --0.38%--simple_copy_to_iter
+                          __skb_datagram_iter
+                          skb_copy_datagram_iter
+                          tcp_recvmsg_locked
+                          tcp_recvmsg
+                          inet_recvmsg
+                          sock_recvmsg
+                          io_recv
+                          __io_issue_sqe
+                          io_poll_issue
+                          io_poll_check_events
+                          io_poll_task_func
+                          __io_run_local_work_loop
+                          __io_run_local_work
+                          |          
+                           --0.32%--__do_sys_io_uring_enter
+                                     __x64_sys_io_uring_enter
+                                     x64_sys_call
+                                     do_syscall_64
+                                     entry_SYSCALL_64_after_hwframe
+                                     0x102457a
+                                     0x101c302
+
+     0.38%  [kernel.kallsyms]  [k] __alloc_skb
+            |
+            ---__alloc_skb
+               |          
+                --0.36%--tcp_stream_alloc_skb
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.38%  [kernel.kallsyms]  [k] nf_conntrack_in
+            |
+            ---nf_conntrack_in
+               |          
+                --0.32%--ipv4_conntrack_local
+                          nf_hook_slow
+                          __ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.36%  [kernel.kallsyms]  [k] kmem_cache_free
+            |
+            ---kmem_cache_free
+               |          
+                --0.22%--skb_free_head
+                          skb_release_data
+                          |          
+                           --0.20%--__kfree_skb
+                                     tcp_clean_rtx_queue.constprop.0
+                                     tcp_ack
+                                     tcp_rcv_established
+                                     tcp_v4_do_rcv
+                                     tcp_v4_rcv
+                                     ip_protocol_deliver_rcu
+                                     ip_local_deliver_finish
+                                     ip_local_deliver
+                                     ip_rcv
+                                     __netif_receive_skb_one_core
+                                     __netif_receive_skb
+                                     process_backlog
+                                     __napi_poll
+                                     net_rx_action
+                                     handle_softirqs
+                                     __do_softirq
+                                     do_softirq
+                                     __local_bh_enable_ip
+                                     __dev_queue_xmit
+                                     neigh_hh_output
+                                     ip_finish_output2
+                                     __ip_finish_output
+                                     ip_finish_output
+                                     ip_output
+                                     __ip_queue_xmit
+                                     ip_queue_xmit
+                                     __tcp_transmit_skb
+                                     tcp_write_xmit
+                                     __tcp_push_pending_frames
+                                     tcp_push
+                                     tcp_sendmsg_locked
+                                     tcp_sendmsg
+                                     inet_sendmsg
+                                     sock_sendmsg
+                                     io_send
+                                     __io_issue_sqe
+                                     io_issue_sqe
+                                     io_submit_sqes
+                                     __do_sys_io_uring_enter
+                                     __x64_sys_io_uring_enter
+                                     x64_sys_call
+                                     do_syscall_64
+                                     entry_SYSCALL_64_after_hwframe
+                                     0x102457a
+                                     0x101c302
+
+     0.36%  [kernel.kallsyms]  [k] sock_sendmsg
+            |
+            ---sock_sendmsg
+               io_send
+               __io_issue_sqe
+               io_issue_sqe
+               io_submit_sqes
+               __do_sys_io_uring_enter
+               __x64_sys_io_uring_enter
+               x64_sys_call
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               0x102457a
+               0x101c302
+
+     0.33%  [kernel.kallsyms]  [k] tcp_in_window
+            |
+            ---tcp_in_window
+               |          
+                --0.32%--nf_conntrack_tcp_packet
+                          nf_conntrack_in
+                          ipv4_conntrack_local
+                          nf_hook_slow
+                          __ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.32%  [kernel.kallsyms]  [k] __ip_queue_xmit
+            |
+            ---__ip_queue_xmit
+               |          
+                --0.32%--ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.32%  [kernel.kallsyms]  [k] __nf_conntrack_find_get
+            |
+            ---__nf_conntrack_find_get
+               |          
+                --0.30%--resolve_normal_ct
+                          nf_conntrack_in
+                          ipv4_conntrack_local
+                          nf_hook_slow
+                          __ip_local_out
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.31%  [kernel.kallsyms]  [k] fget
+            |
+            ---fget
+               |          
+                --0.22%--io_file_get_normal
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.29%  [kernel.kallsyms]  [k] __netif_receive_skb_core.constprop.0
+            |
+            ---__netif_receive_skb_core.constprop.0
+               |          
+                --0.29%--__netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.29%  [kernel.kallsyms]  [k] mod_memcg_state
+            |
+            ---mod_memcg_state
+
+     0.28%  [kernel.kallsyms]  [k] release_sock
+            |
+            ---release_sock
+
+     0.28%  [kernel.kallsyms]  [k] _raw_spin_unlock_bh
+            |
+            ---_raw_spin_unlock_bh
+
+     0.28%  [kernel.kallsyms]  [k] ip_finish_output2
+            |
+            ---ip_finish_output2
+               __ip_finish_output
+               ip_finish_output
+               ip_output
+               __ip_queue_xmit
+               ip_queue_xmit
+               __tcp_transmit_skb
+               tcp_write_xmit
+               __tcp_push_pending_frames
+               tcp_push
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               inet_sendmsg
+               sock_sendmsg
+               io_send
+               __io_issue_sqe
+               io_issue_sqe
+               io_submit_sqes
+               __do_sys_io_uring_enter
+               __x64_sys_io_uring_enter
+               x64_sys_call
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               0x102457a
+               0x101c302
+
+     0.27%  [kernel.kallsyms]  [k] aa_inet_msg_perm
+            |
+            ---aa_inet_msg_perm
+
+     0.27%  [kernel.kallsyms]  [k] io_recv
+            |
+            ---io_recv
+               |          
+                --0.23%--__io_issue_sqe
+                          io_poll_issue
+                          io_poll_check_events
+                          io_poll_task_func
+                          __io_run_local_work_loop
+                          __io_run_local_work
+
+     0.27%  [kernel.kallsyms]  [k] io_submit_sqes
+            |
+            ---io_submit_sqes
+               |          
+                --0.26%--__do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.27%  [kernel.kallsyms]  [k] tcp_recvmsg
+            |
+            ---tcp_recvmsg
+               |          
+                --0.27%--inet_recvmsg
+                          sock_recvmsg
+                          io_recv
+                          __io_issue_sqe
+                          io_poll_issue
+                          io_poll_check_events
+                          io_poll_task_func
+                          __io_run_local_work_loop
+                          __io_run_local_work
+                          |          
+                           --0.23%--__do_sys_io_uring_enter
+                                     __x64_sys_io_uring_enter
+                                     x64_sys_call
+                                     do_syscall_64
+                                     entry_SYSCALL_64_after_hwframe
+                                     0x102457a
+                                     0x101c302
+
+     0.26%  [kernel.kallsyms]  [k] tcp_schedule_loss_probe.part.0
+            |
+            ---tcp_schedule_loss_probe.part.0
+               |          
+                --0.24%--tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.25%  [kernel.kallsyms]  [k] finish_task_switch.isra.0
+            |
+            ---finish_task_switch.isra.0
+               __schedule
+
+     0.24%  [kernel.kallsyms]  [k] __mod_timer
+            |
+            ---__mod_timer
+               |          
+                --0.22%--mod_timer
+                          sk_reset_timer
+
+     0.24%  [kernel.kallsyms]  [k] tcp_event_new_data_sent
+            |
+            ---tcp_event_new_data_sent
+               |          
+                --0.22%--tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.23%  [kernel.kallsyms]  [k] __local_bh_enable_ip
+            |
+            ---__local_bh_enable_ip
+
+     0.23%  [kernel.kallsyms]  [k] nf_nat_inet_fn
+            |
+            ---nf_nat_inet_fn
+
+     0.23%  [kernel.kallsyms]  [k] __inet_lookup_established
+            |
+            ---__inet_lookup_established
+               tcp_v4_rcv
+               ip_protocol_deliver_rcu
+               ip_local_deliver_finish
+               ip_local_deliver
+               ip_rcv
+               __netif_receive_skb_one_core
+               __netif_receive_skb
+               process_backlog
+               __napi_poll
+               net_rx_action
+               handle_softirqs
+               __do_softirq
+               do_softirq
+               __local_bh_enable_ip
+               __dev_queue_xmit
+               neigh_hh_output
+               ip_finish_output2
+               __ip_finish_output
+               ip_finish_output
+               ip_output
+               __ip_queue_xmit
+               ip_queue_xmit
+               __tcp_transmit_skb
+               tcp_write_xmit
+               __tcp_push_pending_frames
+               tcp_push
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               inet_sendmsg
+               sock_sendmsg
+               io_send
+               __io_issue_sqe
+               io_issue_sqe
+               io_submit_sqes
+               __do_sys_io_uring_enter
+               __x64_sys_io_uring_enter
+               x64_sys_call
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               0x102457a
+               0x101c302
+
+     0.23%  [kernel.kallsyms]  [k] __virt_addr_valid
+            |
+            ---__virt_addr_valid
+
+     0.23%  [kernel.kallsyms]  [k] do_softirq
+            |
+            ---do_softirq
+               |          
+                --0.21%--__local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.22%  [kernel.kallsyms]  [k] lock_sock_nested
+            |
+            ---lock_sock_nested
+
+     0.22%  [kernel.kallsyms]  [k] check_heap_object
+            |
+            ---check_heap_object
+
+     0.21%  [kernel.kallsyms]  [k] _copy_from_iter
+            |
+            ---_copy_from_iter
+
+     0.21%  [kernel.kallsyms]  [k] validate_xmit_skb
+            |
+            ---validate_xmit_skb
+               __dev_queue_xmit
+               neigh_hh_output
+               ip_finish_output2
+               __ip_finish_output
+               ip_finish_output
+               ip_output
+               __ip_queue_xmit
+               ip_queue_xmit
+               __tcp_transmit_skb
+               tcp_write_xmit
+               __tcp_push_pending_frames
+               tcp_push
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               inet_sendmsg
+               sock_sendmsg
+               io_send
+               __io_issue_sqe
+               io_issue_sqe
+               io_submit_sqes
+               __do_sys_io_uring_enter
+               __x64_sys_io_uring_enter
+               x64_sys_call
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               0x102457a
+               0x101c302
+
+     0.21%  [kernel.kallsyms]  [k] ip_finish_output
+            |
+            ---ip_finish_output
+
+     0.21%  [kernel.kallsyms]  [k] ip_rcv
+            |
+            ---ip_rcv
+               |          
+                --0.20%--__netif_receive_skb_one_core
+                          __netif_receive_skb
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          __do_softirq
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          neigh_hh_output
+                          ip_finish_output2
+                          __ip_finish_output
+                          ip_finish_output
+                          ip_output
+                          __ip_queue_xmit
+                          ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_push
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          inet_sendmsg
+                          sock_sendmsg
+                          io_send
+                          __io_issue_sqe
+                          io_issue_sqe
+                          io_submit_sqes
+                          __do_sys_io_uring_enter
+                          __x64_sys_io_uring_enter
+                          x64_sys_call
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          0x102457a
+                          0x101c302
+
+     0.20%  [kernel.kallsyms]  [k] ip_rcv_finish_core
+            |
+            ---ip_rcv_finish_core
+
+     0.20%  [kernel.kallsyms]  [k] loopback_xmit
+            |
+            ---loopback_xmit
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#
