@@ -59,10 +59,10 @@ pub const Stats = struct {
     zerocopy_sends: Counter = .{},
     /// Payload bytes pinned by in-flight zero-copy sends, parked on a slot
     /// chain awaiting the kernel's notification; `up` is client→upstream.
-    /// These bytes sit outside `recv_high`'s backlog accounting (issue #20),
-    /// and this gauge is the accounting's only view of them. A
-    /// partially-sent buffer's still-pinned prefix escapes even this
-    /// (issue #24).
+    /// Counted inside `recv_high`'s backlog bound since the issue #20 fix,
+    /// so this gauge shows how much of a direction's bound is pins rather
+    /// than unsent backlog. A partially-sent buffer's still-pinned prefix
+    /// escapes both the bound and this gauge (issue #24).
     zc_held_up: Gauge = .{},
     zc_held_down: Gauge = .{},
     /// Zero-copy sends that consumed part of a buffer: its sent prefix stays
@@ -106,10 +106,11 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    // 33 counter/gauge fields — this pad excluded — padded up to five cache
-    // lines; the mod keeps a perfectly-aligned count at zero pad. The count
-    // is by hand because the struct cannot introspect itself mid-definition;
-    // the size test below is the guard.
+    // 33 counter/gauge fields — this pad excluded — cost the fifth cache
+    // line: 56 bytes of pad, paid knowingly for the 33rd counter
+    // (zc_enomem). The mod keeps a perfectly-aligned count at zero pad. The
+    // count is by hand because the struct cannot introspect itself
+    // mid-definition; the size test below is the guard.
     _pad: [(64 - ((33 * 8) % 64)) % 64]u8 = undefined,
 };
 

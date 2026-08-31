@@ -51,7 +51,9 @@ pub const Flags = packed struct(u8) {
     in_rearm: bool = false,
     /// A zero-copy send on this direction failed with ENOMEM — the kernel's
     /// optmem accounting refusing more pinned pages (#26). Sends fall back
-    /// to copying until a notification frees the accounting.
+    /// to copying until a notification frees the accounting, or, with every
+    /// slot already empty (nothing pending to notify), until the next kick
+    /// clears the flag itself.
     zc_backoff: bool = false,
     _rsv: u1 = 0,
 };
@@ -432,6 +434,21 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
 
     const lc = w.listeners[c.lid].cfg;
+    // A backoff is cleared by the next notification — but a failed send
+    // produces none, so with every slot empty there is nothing left to
+    // clear it and nothing left charged to this socket's accounting either:
+    // trying zero-copy again is safe, and the alternative is copying
+    // forever.
+    if (d.flags.zc_backoff) {
+        var any = false;
+        for (d.zc) |h| {
+            if (h != NILB) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) d.flags.zc_backoff = false;
+    }
     var slot: u16 = 0xFFFF;
     if (lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min) {
         // A slot found free here is genuinely free only because `send_busy`
@@ -514,11 +531,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
         if (!wrk.hasMore(cqe)) c.refs -= 1;
         // Draining `queued` here means this is now also an un-pause site,
         // not just a slot-reuse one.
-        const lc = w.listeners[c.lid].cfg;
-        if (d.flags.paused and d.queued <= lc.recv_high / 2) {
-            d.flags.paused = false;
-            armRecv(w, ci, dir);
-        }
+        maybeUnpause(w, ci, dir);
         kick(w, ci, dir);
         maybeFree(w, ci);
         return;
@@ -540,10 +553,11 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
                 // MSG_ZEROCOPY's optmem accounting refusing more pinned
                 // pages: transient pressure, the moral equivalent of
                 // ENOBUFS, not a socket failure — closing here killed
-                // healthy connections under load (#26). No bytes moved, the
-                // backlog is intact and the slot was never filled, so fall
-                // back to copying sends for this direction until a
-                // notification frees the accounting.
+                // healthy connections under load (#26). No bytes moved (a
+                // failed zero-copy send is all-or-nothing), the backlog is
+                // intact and the slot was never filled, so fall back to
+                // copying sends for this direction until a notification —
+                // or, slots all empty, the next kick — clears the backoff.
                 w.stats.zc_enomem.inc();
                 d.flags.zc_backoff = true;
                 kick(w, ci, dir);
@@ -570,13 +584,23 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     zcHeld(w, dir).add(consume(w, d, @intCast(cqe.res), hold));
     c.last_ms = w.now;
 
+    maybeUnpause(w, ci, dir);
+    kick(w, ci, dir);
+    maybeFree(w, ci);
+}
+
+/// The one home for the un-pause policy: re-arm a paused receive once the
+/// backlog — zero-copy pins included — has drained to half the bound. Two
+/// completion paths drain `queued` (ordinary sends and zero-copy
+/// notifications), and both must apply the same hysteresis.
+fn maybeUnpause(w: *Worker, ci: u32, dir: u1) void {
+    const c = w.conns.at(ci);
+    const d = &c.dirs[dir];
     const lc = w.listeners[c.lid].cfg;
     if (d.flags.paused and d.queued <= lc.recv_high / 2) {
         d.flags.paused = false;
         armRecv(w, ci, dir);
     }
-    kick(w, ci, dir);
-    maybeFree(w, ci);
 }
 
 /// Returns the payload bytes parked on the hold slot's chain, so the caller

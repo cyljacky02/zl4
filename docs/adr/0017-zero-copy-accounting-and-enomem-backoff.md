@@ -12,9 +12,10 @@ finish exhausting the arena.
 `queued` with the released bytes and becomes an un-pause site. Previously
 the bytes left `queued` at the byte-count completion — pinned relay memory
 invisible to `recv_high`, up to 4 slots x 16 chunks x `buffer_size` = 2 MiB
-per direction outside the bound, a 5x understatement of the documented
-sizing rule. The rig photographed it: 1.48 MB pinned dead-static for five
-seconds holding 278 of 512 arena buffers while `zl4_backpressure` read 17
+per direction outside the bound: a 5x understatement of the documented
+sizing rule at the shipped defaults, 8x at the rig's tighter `recv_high`.
+The rig photographed it: 1.48 MB pinned dead-static for five seconds
+holding 278 of 512 arena buffers while `zl4_backpressure` read 17
 (run 33397480566).
 
 **Decision 2 (#26).** A zero-copy send completing with `-ENOMEM` — the
@@ -59,11 +60,24 @@ defensible once seen.
 
 **Prediction 3 was wrong in the good direction: +22.8% bulk throughput.**
 Phase E before: 2033 MB/s median with `errors=1` on every pass — the ENOMEM
-kill was claiming one of four *well-behaved* bulk connections, so the
-baseline was both slower and flattered by a dead stream. After: 2496 MB/s,
-`errors=0`, `zc_enomem=65` backoffs handled invisibly. The predicted
-accounting "price" was negative because the before number was paying #26's
-tax.
+kill was claiming one of four *well-behaved* bulk connections. After:
+2496 MB/s, `errors=0`, `zc_enomem=65` backoffs handled invisibly. Read the
+number precisely: `runBulk` computes its rate from *intended* bytes, so the
+before figure is inflated by its dead stream — the true before was lower
+still, and the isolated accounting price prediction 3 named is strictly
+unmeasurable in this A/B. What the A/B does measure is the end-to-end
+difference with #26's tax in versus out, and that is at least +22.8%.
+
+**Two of the original review predictions came out wrong, and both are
+stated here rather than folded.** The driving instruction predicted
+`zl4_backpressure` would *rise* and `zl4_buf_exhausted` would *fall*.
+Backpressure came out flat — 46 before, 45 after — because the fix
+lengthens each pause rather than adding pauses; the counter counts entries,
+not duration, and the pin-bounding evidence is the `zc_held` ceiling, not
+the pause count. `buf_exhausted` did the opposite of falling (73 →
+541,267), for two stacked reasons: the un-culled connections now genuinely
+exhaust the arena, and the re-arm loop under exhaustion counts retries, not
+waits (#28).
 
 **Prediction 2 half held, and the half that failed found a new defect.**
 The decoupled victims more than doubled (25.1k → 53.4k req/s, p50 629 →
@@ -75,7 +89,7 @@ outcome `recv_high` exists to buy. But `buf_exhausted` hit 541,267 in
 fifteen seconds: the park/re-arm loop re-arms every parked receive each
 iteration and takes a fresh `ENOBUFS` completion per conn per loop while
 the arena stays dry. A backstop that spins ~100k no-op completions a
-second under sustained exhaustion is its own small defect (#28).
+second (over the ~5 s the arena stayed dry) is its own small defect (#28).
 
 **Prediction 1 failed for a reason outside this ADR's two fixes.** The
 ENOMEM kills are gone (`io_errors` send-path lines: zero; the only warn is
