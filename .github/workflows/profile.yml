@@ -1,0 +1,124 @@
+name: profile
+
+# A2 of the research handoff: there is no kernel-side profile anywhere in the
+# repo, yet "87% system time" bounds every optimisation argument. This captures
+# one: `perf record -a -g` under the 50-connection request/response load and
+# again under bulk, on the same loopback workload the 87/13 split was measured
+# under. The distribution across tcp_sendmsg / skb alloc / io_issue_sqe
+# dispatch / softirq discriminates between mutually exclusive optimisation
+# strategies, and it gates C7 (the BPF event loop) — see issue tracker and
+# docs/research.
+#
+# Caveats, so the numbers are read honestly:
+#   - The runner's cores are shared by the generator, the backend and the
+#     proxy, like the original 87/13 measurement. The *distribution* of kernel
+#     time attributed to zl4 is what travels; absolute percentages of the
+#     whole box do not.
+#   - This is loopback: no virtio tx path, no NIC interrupts. The NIC-side
+#     picture needs a rental; this profile answers where zl4's syscall-side
+#     kernel time goes, which is the part zl4's op shape controls.
+#
+# Lives on the research branch only (push-triggered there) so main's CI is
+# untouched. Not meant to merge.
+
+on:
+  push:
+    branches: [research/a2-kernel-profile]
+  workflow_dispatch:
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same pinned toolchain path as bench.yml: mirrors are untrusted,
+      # signature verification is mandatory.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Toolchain, kernel, perf
+        run: |
+          set -eu
+          zig version
+          uname -r
+          nproc
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          # The exact-version package usually exists for the azure kernel; the
+          # generic fallback binary works for record/report either way.
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          PERF=$(command -v perf || true)
+          if ! sudo "$PERF" version 2>/dev/null; then
+            PERF=$(ls -d /usr/lib/linux-tools/*/perf | sort -V | tail -1)
+          fi
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo "$PERF" version
+          # Kernel symbols for -a profiles.
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Build
+        run: |
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      - name: Profile rr and bulk
+        working-directory: bench
+        run: |
+          set -eu
+          sudo sysctl -w net.core.somaxconn=8192 >/dev/null
+          mkdir -p /tmp/profile
+
+          ./bench server 9500 &
+          sleep 1
+          ../zig-out/bin/zl4 -c conf/zl4.conf &
+          ZP=$!
+          sleep 2
+
+          # --- rr: 50 connections, 64 B, the workload of the 87/13 split ---
+          read U0 S0 < <(awk '{print $14, $15}' /proc/$ZP/stat)
+          ./bench rr 8400 50 64 30 > /tmp/profile/rr-bench.txt &
+          LG=$!
+          sleep 5   # past connection setup, into steady state
+          sudo "$PERF" record -a -g -F 997 -o /tmp/profile/perf-rr.data -- sleep 10
+          wait $LG
+          read U1 S1 < <(awk '{print $14, $15}' /proc/$ZP/stat)
+          echo "rr zl4 utime=$((U1-U0)) stime=$((S1-S0)) jiffies" | tee /tmp/profile/rr-cpusplit.txt
+          cat /tmp/profile/rr-bench.txt
+
+          # --- bulk: repeated 4 x 128 MiB transfers under the recorder ---
+          ( for R in 1 2 3 4 5 6; do ./bench bulk 8400 4 134217728; done ) > /tmp/profile/bulk-bench.txt &
+          LG=$!
+          sleep 3
+          sudo "$PERF" record -a -g -F 997 -o /tmp/profile/perf-bulk.data -- sleep 10
+          wait $LG
+          cat /tmp/profile/bulk-bench.txt
+
+          kill $ZP; wait $ZP 2>/dev/null || true
+
+      - name: Reports
+        run: |
+          set -eu
+          cd /tmp/profile
+          for W in rr bulk; do
+            # Flat self-time by symbol: what the CPU was actually in.
+            sudo "$PERF" report -i perf-$W.data --stdio --no-children \
+              --percent-limit 0.2 > $W-flat.txt
+            # Same, zl4's threads only.
+            sudo "$PERF" report -i perf-$W.data --stdio --no-children \
+              --comms zl4 --percent-limit 0.2 > $W-flat-zl4.txt || true
+            # Rolled-up call graph, zl4 only: where the time enters the kernel.
+            sudo "$PERF" report -i perf-$W.data --stdio --children \
+              --comms zl4 --percent-limit 1 > $W-graph-zl4.txt || true
+            # Who was on CPU at all, for the contention caveat.
+            sudo "$PERF" report -i perf-$W.data --stdio --sort comm > $W-comms.txt
+          done
+          sudo chmod a+r perf-*.data
+          head -40 rr-flat-zl4.txt || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-profile
+          path: /tmp/profile/
