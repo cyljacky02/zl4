@@ -72,6 +72,11 @@ pub const Stats = struct {
     /// every partial, not only those whose remainder then left zero-copy.
     /// Zero means the hazard never armed at all.
     zc_partial: Counter = .{},
+    /// Zero-copy sends refused by the kernel's optmem accounting (ENOMEM)
+    /// and retried as copying sends (#26). Sustained growth means the
+    /// workload pins pages faster than notifications return them —
+    /// zero-copy is being paid for and not delivered.
+    zc_enomem: Counter = .{},
 
     cq_overflow: Gauge = .{},
     sq_full: Counter = .{},
@@ -101,11 +106,11 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    // 32 counter/gauge fields — this pad excluded — is exactly four cache
-    // lines; the mod keeps the pad zero instead of padding a wasted fifth.
-    // The count is by hand because the struct cannot introspect itself
-    // mid-definition; the size test below is the guard.
-    _pad: [(64 - ((32 * 8) % 64)) % 64]u8 = undefined,
+    // 33 counter/gauge fields — this pad excluded — padded up to five cache
+    // lines; the mod keeps a perfectly-aligned count at zero pad. The count
+    // is by hand because the struct cannot introspect itself mid-definition;
+    // the size test below is the guard.
+    _pad: [(64 - ((33 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {
