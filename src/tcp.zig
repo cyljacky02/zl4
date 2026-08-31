@@ -67,6 +67,11 @@ pub const Dir = struct {
     /// Scatter/gather context borrowed for a multi-chunk send.
     sctx: u32 = NIL,
     queued: u32 = 0,
+    /// The in-flight send's aux word — the zero-copy slot, or 0xFFFF for a
+    /// plain send. `user_data` carries it, so teardown must echo it exactly
+    /// for a cancel to match; guessing 0xFFFF left every zero-copy send
+    /// uncancellable (#21). Meaningful only while `send_busy`.
+    send_aux: u16 = 0xFFFF,
     flags: Flags = .{},
 };
 
@@ -509,6 +514,7 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
 
     s.user_data = sendUd(ci, dir, c.gen, slot);
     if (slot != 0xFFFF) w.stats.zerocopy_sends.inc();
+    d.send_aux = slot;
     d.flags.send_busy = true;
     c.refs += 1;
 }
@@ -682,11 +688,14 @@ pub fn beginClose(w: *Worker, ci: u32) void {
 
     // Cancel by user_data rather than by descriptor: it is independent of the
     // order in which the cancels and closes are issued, and it leaves the
-    // zero-copy notifications (which must still arrive) untouched.
+    // zero-copy notifications (which must still arrive) untouched. The send
+    // cancel echoes the send's recorded aux word — a zero-copy send carries
+    // its slot there, and a cancel guessing 0xFFFF never matched one, which
+    // left the connection hostage to the peer draining the send (#21).
     if (c.dirs[0].flags.recv_armed) w.cancelByUserData(recvUd(ci, 0, c.gen));
     if (c.dirs[1].flags.recv_armed) w.cancelByUserData(recvUd(ci, 1, c.gen));
-    if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, 0xFFFF));
-    if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, 0xFFFF));
+    if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, c.dirs[0].send_aux));
+    if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, c.dirs[1].send_aux));
     if (!was_active)
         w.cancelByUserData((UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack());
 
