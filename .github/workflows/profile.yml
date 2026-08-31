@@ -89,11 +89,16 @@ jobs:
           cat /tmp/profile/rr-bench.txt
 
           # --- bulk: repeated 4 x 128 MiB transfers under the recorder ---
-          ( for R in 1 2 3 4 5 6; do ./bench bulk 8400 4 134217728; done ) > /tmp/profile/bulk-bench.txt &
+          # Each transfer takes ~0.6 s on this runner — the first capture put
+          # six of them inside the warmup sleep and recorded an idle box — so
+          # loop far past the record window and stop the loop when the
+          # recorder is done.
+          ( for R in $(seq 1 40); do ./bench bulk 8400 4 134217728; done ) > /tmp/profile/bulk-bench.txt &
           LG=$!
-          sleep 3
+          sleep 2
           sudo "$PERF" record -a -g -F 997 -o /tmp/profile/perf-bulk.data -- sleep 10
-          wait $LG
+          kill $LG 2>/dev/null || true
+          wait $LG 2>/dev/null || true
           cat /tmp/profile/bulk-bench.txt
 
           kill $ZP; wait $ZP 2>/dev/null || true
