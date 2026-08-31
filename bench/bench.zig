@@ -573,6 +573,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
     var held: usize = 0;
     var announced = false;
     const t0 = nowNs();
+    var last_beat = t0;
     // Safety net so a wedged run cannot hang CI; `hold` legitimately blocks
     // and is expected to be killed by its driver well before this.
     const deadline = t0 + 300 * 1_000_000_000;
@@ -583,6 +584,22 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
             errors += nconns - done;
             out("slowread: deadline hit with {d}/{d} unfinished", .{ nconns - done, nconns });
             break;
+        }
+        // Once-a-second aggregate heartbeat: where the state machine actually
+        // is, so a silent run is diagnosable from its log alone.
+        if (now - last_beat >= 1_000_000_000) {
+            last_beat = now;
+            var sent: usize = 0;
+            var got: usize = 0;
+            var stalled: usize = 0;
+            for (conns) |*c| {
+                sent += c.sent;
+                got += c.got;
+                if (c.fd >= 0 and !c.held and !c.resumed and c.stall_until != 0) stalled += 1;
+            }
+            out("slowread t={d}s sent={d} got={d} stalled={d} held={d} done={d} errors={d}", .{
+                (now - t0) / 1_000_000_000, sent, got, stalled, held, done, errors,
+            });
         }
         if (end == .hold and held == nconns and !announced) {
             announced = true;
