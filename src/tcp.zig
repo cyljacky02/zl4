@@ -49,7 +49,11 @@ pub const Flags = packed struct(u8) {
     paused: bool = false,
     /// Parked on the worker's buffer-starvation list.
     in_rearm: bool = false,
-    _rsv: u2 = 0,
+    /// A zero-copy send on this direction failed with ENOMEM — the kernel's
+    /// optmem accounting refusing more pinned pages (#26). Sends fall back
+    /// to copying until a notification frees the accounting.
+    zc_backoff: bool = false,
+    _rsv: u1 = 0,
 };
 
 pub const Dir = struct {
@@ -108,9 +112,12 @@ inline fn zcHeld(w: *Worker, dir: u1) *metrics.Gauge {
 }
 /// Release a zero-copy slot chain and settle its direction's hold gauge in
 /// the one place — `releaseChain` consumes the chain, so its byte total
-/// cannot be recovered afterwards.
-fn releaseHeldChain(w: *Worker, dir: u1, head: u16) void {
-    zcHeld(w, dir).add(-@as(i64, @intCast(w.br.releaseChain(head))));
+/// cannot be recovered afterwards. Returned so the notification path can
+/// settle `queued` with the same figure.
+fn releaseHeldChain(w: *Worker, dir: u1, head: u16) u64 {
+    const bytes = w.br.releaseChain(head);
+    zcHeld(w, dir).add(-@as(i64, @intCast(bytes)));
+    return bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +433,7 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
 
     const lc = w.listeners[c.lid].cfg;
     var slot: u16 = 0xFFFF;
-    if (lc.zerocopy_min != 0 and total >= lc.zerocopy_min) {
+    if (lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min) {
         // A slot found free here is genuinely free only because `send_busy`
         // serialises one in-flight send per direction: the slot is not
         // written until `consume` runs at completion time, so that flag is
@@ -496,10 +503,22 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     // Second completion of a zero-copy send: the kernel is done with the pages.
     if ((cqe.flags & linux.IORING_CQE_F_NOTIF) != 0) {
         if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
-            releaseHeldChain(w, dir, d.zc[slot]);
+            // The released bytes leave the backlog bound only now (#20):
+            // until this notification they were pinned relay memory exactly
+            // like unsent backlog, and `recv_high` must see them.
+            d.queued -= @intCast(releaseHeldChain(w, dir, d.zc[slot]));
             d.zc[slot] = NILB;
         }
+        // The accounting these pages were charged to has room again.
+        d.flags.zc_backoff = false;
         if (!wrk.hasMore(cqe)) c.refs -= 1;
+        // Draining `queued` here means this is now also an un-pause site,
+        // not just a slot-reuse one.
+        const lc = w.listeners[c.lid].cfg;
+        if (d.flags.paused and d.queued <= lc.recv_high / 2) {
+            d.flags.paused = false;
+            armRecv(w, ci, dir);
+        }
         kick(w, ci, dir);
         maybeFree(w, ci);
         return;
@@ -517,6 +536,24 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     if (cqe.res < 0) {
         switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
             .CANCELED, .INTR => {},
+            .NOMEM => if (slot < ZC_SLOTS) {
+                // MSG_ZEROCOPY's optmem accounting refusing more pinned
+                // pages: transient pressure, the moral equivalent of
+                // ENOBUFS, not a socket failure — closing here killed
+                // healthy connections under load (#26). No bytes moved, the
+                // backlog is intact and the slot was never filled, so fall
+                // back to copying sends for this direction until a
+                // notification frees the accounting.
+                w.stats.zc_enomem.inc();
+                d.flags.zc_backoff = true;
+                kick(w, ci, dir);
+            } else {
+                // A plain send has no zero-copy accounting to blame; treat
+                // ENOMEM there as the genuine failure it is.
+                sys.debug("conn {d} dir {d} send failed: NOMEM (plain)", .{ ci, dir });
+                w.stats.io_errors.inc();
+                beginClose(w, ci);
+            },
             else => |e| {
                 sys.debug("conn {d} dir {d} send failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
@@ -555,14 +592,18 @@ fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) u32 {
         const avail = w.br.len[b];
         if (n >= avail) {
             n -= avail;
-            d.queued -= avail;
             d.head = w.br.next[b];
             if (d.head == NILB) d.tail = NILB;
             if (hold != null) {
+                // Parked bytes stay in `queued` until the notification:
+                // pinned relay memory is exactly the footprint `recv_high`
+                // exists to bound, and excluding it was issue #20. The
+                // notification path settles it.
                 w.br.next[b] = zhead;
                 zhead = b;
                 parked += avail;
             } else {
+                d.queued -= avail;
                 w.br.release(b);
             }
         } else {
@@ -653,7 +694,7 @@ fn maybeFree(w: *Worker, ci: u32) void {
         d.head = NILB;
         d.tail = NILB;
         for (&d.zc) |*h| {
-            if (h.* != NILB) releaseHeldChain(w, @intCast(di), h.*);
+            if (h.* != NILB) _ = releaseHeldChain(w, @intCast(di), h.*);
             h.* = NILB;
         }
         if (d.sctx != NIL) {

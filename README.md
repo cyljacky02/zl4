@@ -98,10 +98,13 @@ acknowledgements.
 
 Two independent mechanisms, both necessary:
 
-* **Per-connection.** When a direction's unsent backlog crosses `recv_high`
-  the multishot receive is cancelled, and re-armed once the backlog drains
-  below half that. One slow destination cannot pin the worker's whole buffer
-  pool.
+* **Per-connection.** When a direction's backlog crosses `recv_high` the
+  multishot receive is cancelled, and re-armed once the backlog drains below
+  half that. The backlog counts everything the connection pins: unsent
+  buffers and, since 2026-08-31, bytes held by in-flight zero-copy sends
+  awaiting their notification — excluding those was issue #20, and it let a
+  slow zero-copy receiver hold 5x what the bound admitted. One slow
+  destination cannot pin the worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
   with `ENOBUFS`. Those connections are parked on an intrusive list and
   re-armed the moment buffers are published back to the ring, which happens
@@ -396,10 +399,11 @@ settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.
 
-**`recv_high`** bounds how much one connection can hold. The product of
-`recv_high` and your expected number of simultaneously-backlogged connections
-should stay well under the arena size, or connections will spend their time
-parked on buffer exhaustion.
+**`recv_high`** bounds how much one connection can hold — unsent backlog and
+zero-copy-pinned bytes both, so the sizing rule is honest with `zerocopy_min`
+set. The product of `recv_high` and your expected number of
+simultaneously-backlogged connections should stay well under the arena size,
+or connections will spend their time parked on buffer exhaustion.
 
 **`zerocopy_min`** is off by default. Zero-copy transmit wins on bulk transfer
 and loses on small writes, where page pinning costs more than the copy. Start
@@ -467,8 +471,9 @@ across workers. Counters worth watching:
 | `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
-| `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. This footprint is *not* counted against `recv_high` (see issue #20), so it is the gauge to watch when slow receivers and zero-copy meet. |
+| `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog — the precondition of issue #24. Watch it whenever zero-copy meets a slow receiver. |
+| `zl4_zc_enomem` | Zero-copy sends the kernel's optmem accounting refused (ENOMEM), retried as copying sends. Sustained growth means zero-copy is being paid for and not delivered: raise `net.core.optmem_max` or `zerocopy_min`. |
 
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
 worker, so a skewed deal from the reuseport hash shows up in the metrics
