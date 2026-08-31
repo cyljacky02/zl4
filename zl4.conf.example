@@ -36,7 +36,9 @@ sq_entries     4096          # io_uring submission queue depth per worker
 sqpoll         off           # kernel-side submission polling (burns a core)
 # io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.8+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it
-# sleeps on the interrupt. CPU for latency; unmeasured here and off by default.
+# sleeps on the interrupt. CPU for latency; measured 2026-08-31 over
+# virtio-net: it costs 23-29% of per-core efficiency at 50/100/200 us and buys
+# p99 only near the device's interrupt turnaround, so it stays off.
 # `napi_prefer_busy_poll on` also keeps a polled queue's interrupt masked and
 # re-arms it from the device's gro_flush_timeout, which needs the device's
 # napi_defer_hard_irqs and gro_flush_timeout set. See "Tuning" in the README.
