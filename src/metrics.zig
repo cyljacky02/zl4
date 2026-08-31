@@ -41,6 +41,12 @@ pub const Stats = struct {
     connect_failed: Counter = .{},
     connect_retried: Counter = .{},
     conns_active: Gauge = .{},
+    /// TCP connection objects the pool has not reclaimed, `.closing` ones
+    /// included. `conns_active` is decremented the moment close *begins*, so
+    /// a connection stuck in `.closing` — an uncancellable zero-copy send
+    /// against a dead receiver, issue #21 — can never drift it; this gauge
+    /// is the one that returns to zero only when everything actually freed.
+    conns_live: Gauge = .{},
 
     udp_sessions_opened: Counter = .{},
     udp_sessions_active: Gauge = .{},
@@ -59,6 +65,13 @@ pub const Stats = struct {
     /// (issue #24).
     zc_held_up: Gauge = .{},
     zc_held_down: Gauge = .{},
+    /// Zero-copy sends that consumed part of a buffer: its sent prefix stays
+    /// kernel-referenced until the notification, but the buffer stays in the
+    /// backlog where a later plain send can release it early — the
+    /// precondition of issue #24. An upper bound on armed hazards: it counts
+    /// every partial, not only those whose remainder then left zero-copy.
+    /// Zero means the hazard never armed at all.
+    zc_partial: Counter = .{},
 
     cq_overflow: Gauge = .{},
     sq_full: Counter = .{},
@@ -88,7 +101,11 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    _pad: [64 - ((30 * 8) % 64)]u8 = undefined,
+    // 32 counter/gauge fields — this pad excluded — is exactly four cache
+    // lines; the mod keeps the pad zero instead of padding a wasted fifth.
+    // The count is by hand because the struct cannot introspect itself
+    // mid-definition; the size test below is the guard.
+    _pad: [(64 - ((32 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {

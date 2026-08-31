@@ -5,11 +5,14 @@
 //! with the thing it is measuring, and a Python client would measure Python.
 //!
 //! Modes:
-//!   bench server <[host:]port>                        epoll echo server (the backend)
-//!   bench rr     <[host:]port> <conns> <size> <secs>  request/response, latency
-//!   bench bulk   <[host:]port> <conns> <bytes>        bulk transfer, throughput
-//!   bench churn  <[host:]port> <conns> <secs>         connect/request/close rate
-//!   bench idle   <[host:]port> <conns>                hold N idle connections
+//!   bench server   <[host:]port>                        epoll echo server (the backend)
+//!   bench rr       <[host:]port> <conns> <size> <secs>  request/response, latency
+//!   bench bulk     <[host:]port> <conns> <bytes>        bulk transfer, throughput
+//!   bench churn    <[host:]port> <conns> <secs>         connect/request/close rate
+//!   bench idle     <[host:]port> <conns>                hold N idle connections
+//!   bench slowread <[host:]port> <conns> <bytes> <stall_ms> <fin|rst|hold>
+//!                                                       slow receiver: byte-verified
+//!                                                       echo, reads paused mid-stream
 //!
 //! The address is what `server` binds and what every other mode connects to.
 //! It defaults to 127.0.0.1, which is every single-host sweep in this
@@ -499,6 +502,203 @@ fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
 }
 
 // ---------------------------------------------------------------------------
+// slow reader — the zero-copy defect rig (issues #20, #21, #24)
+// ---------------------------------------------------------------------------
+//
+// Each connection writes `total` bytes of a position-dependent pattern and
+// verifies the echo byte-for-byte, so any buffer-reuse corruption in the
+// proxy (issue #24) is caught at the exact offset, not inferred from counts.
+// After `PRE` bytes of echo have been read, the connection stops reading for
+// `stall_ms` while the writes continue — the shape that pins the proxy's
+// zero-copy slots (notifications wait on a receiver that is not draining)
+// and backs its buffers up against `recv_high`. What happens when the stall
+// ends is the experiment:
+//
+//   fin   resume reading, verify to the end, close cleanly — the #20/#24
+//         measurement run.
+//   rst   SO_LINGER(0) close mid-stall — the abortive-teardown arm of #21.
+//   hold  never read and never close, until this process is killed — the
+//         silent-peer arm of #21: the proxy's idle timeout will try to tear
+//         the connection down while a zero-copy send it cannot cancel is
+//         still in flight.
+
+const End = enum { fin, rst, hold };
+
+const SlowConn = struct {
+    fd: i32 = -1,
+    sent: usize = 0,
+    got: usize = 0,
+    /// 0 while pre-stall; set when `PRE` bytes have been read.
+    stall_until: u64 = 0,
+    resumed: bool = false,
+    held: bool = false,
+    corrupt: u64 = 0,
+    first_bad: u64 = std.math.maxInt(u64),
+
+    inline fn reading(c: *const SlowConn) bool {
+        return c.stall_until == 0 or c.resumed;
+    }
+};
+
+fn failConn(c: *SlowConn, errors: *u64, done: *usize) void {
+    errors.* += 1;
+    _ = linux.close(c.fd);
+    c.fd = -1;
+    done.* += 1;
+}
+
+/// Position-dependent, connection-dependent byte: corruption from a reused
+/// buffer or a crossed stream cannot reproduce it by accident.
+inline fn pat(seed: usize, off: usize) u8 {
+    return @truncate((off *% 131) ^ (off >> 13) ^ (seed *% 251));
+}
+
+fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, gpa: std.mem.Allocator) !void {
+    const PRE: usize = 128 << 10;
+    if (total <= PRE) die("slowread bytes must exceed the {d}-byte pre-stall read", .{PRE});
+    const conns = try gpa.alloc(SlowConn, nconns);
+    const chunk = try gpa.alloc(u8, 256 << 10);
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    var sa = addrOf(port);
+    for (conns, 0..) |*c, i| {
+        c.* = .{ .fd = tcpSocket() };
+        _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+        epollAdd(ep, c.fd, EPOLLIN | EPOLLOUT, i);
+    }
+
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+    var errors: u64 = 0;
+    var done: usize = 0;
+    var held: usize = 0;
+    var announced = false;
+    const t0 = nowNs();
+    // Safety net so a wedged run cannot hang CI; `hold` legitimately blocks
+    // and is expected to be killed by its driver well before this.
+    const deadline = t0 + 300 * 1_000_000_000;
+
+    while (done < nconns) {
+        const now = nowNs();
+        if (now > deadline) {
+            errors += nconns - done;
+            out("slowread: deadline hit with {d}/{d} unfinished", .{ nconns - done, nconns });
+            break;
+        }
+        if (end == .hold and held == nconns and !announced) {
+            announced = true;
+            out("slowread holding {d} conns", .{nconns});
+        }
+
+        // Stall expiry is time-driven, not event-driven.
+        for (conns, 0..) |*c, i| {
+            if (c.fd < 0 or c.held or c.resumed or c.stall_until == 0) continue;
+            if (now < c.stall_until) continue;
+            switch (end) {
+                .fin => {
+                    c.resumed = true;
+                    rearm(ep, c, i, total);
+                },
+                .rst => {
+                    const lg = extern struct { onoff: i32, linger: i32 }{ .onoff = 1, .linger = 0 };
+                    _ = linux.setsockopt(c.fd, linux.SOL.SOCKET, linux.SO.LINGER, @ptrCast(&lg), @sizeOf(@TypeOf(lg)));
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    done += 1;
+                },
+                .hold => {
+                    c.held = true;
+                    held += 1;
+                    // Deleted, not masked to 0: EPOLLERR/EPOLLHUP are
+                    // delivered regardless of the mask, so once the proxy
+                    // reaps the connection a masked fd would busy-spin the
+                    // wait loop for the rest of the hold.
+                    _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, c.fd, null);
+                },
+            }
+        }
+
+        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 50);
+        if (linux.errno(n) != .SUCCESS) continue;
+        for (events[0..n]) |ev| {
+            const idx: usize = @intCast(ev.data.@"u64");
+            const c = &conns[idx];
+            if (c.fd < 0 or c.held) continue;
+            if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                failConn(c, &errors, &done);
+                continue;
+            }
+            if ((ev.events & EPOLLOUT) != 0) {
+                while (c.sent < total) {
+                    const want = @min(chunk.len, total - c.sent);
+                    for (chunk[0..want], 0..) |*b, j| b.* = pat(idx, c.sent + j);
+                    const w = linux.write(c.fd, chunk.ptr, want);
+                    const we = linux.errno(w);
+                    if (we == .AGAIN) break;
+                    if (we != .SUCCESS) {
+                        failConn(c, &errors, &done);
+                        break;
+                    }
+                    c.sent += w;
+                }
+                if (c.fd < 0) continue;
+            }
+            if (c.reading() and (ev.events & EPOLLIN) != 0) {
+                while (c.got < total) {
+                    const r = linux.read(c.fd, &buf, @min(buf.len, total - c.got));
+                    const re = linux.errno(r);
+                    if (re == .AGAIN) break;
+                    if (re != .SUCCESS or r == 0) {
+                        failConn(c, &errors, &done);
+                        break;
+                    }
+                    for (buf[0..r], 0..) |b, j| {
+                        if (b != pat(idx, c.got + j)) {
+                            c.corrupt += 1;
+                            if (c.first_bad == std.math.maxInt(u64)) c.first_bad = c.got + j;
+                        }
+                    }
+                    c.got += r;
+                    if (c.stall_until == 0 and c.got >= PRE) {
+                        c.stall_until = nowNs() + stall_ms * 1_000_000;
+                        break;
+                    }
+                }
+                if (c.fd < 0) continue;
+            }
+            if (c.resumed and c.got >= total) {
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                done += 1;
+                continue;
+            }
+            rearm(ep, c, idx, total);
+        }
+    }
+
+    var corrupt: u64 = 0;
+    var first_bad: u64 = std.math.maxInt(u64);
+    var verified: u64 = 0;
+    for (conns) |*c| {
+        corrupt += c.corrupt;
+        verified += c.got;
+        if (c.first_bad < first_bad) first_bad = c.first_bad;
+    }
+    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    out("slowread conns={d} bytes={d} mode={s}: verified={d} corrupt={d} first_bad={d} errors={d} in {d:.2}s", .{
+        nconns, total, @tagName(end), verified, corrupt,
+        if (first_bad == std.math.maxInt(u64)) 0 else first_bad,
+        errors, el,
+    });
+}
+
+fn rearm(ep: i32, c: *SlowConn, idx: usize, total: usize) void {
+    var mask: u32 = 0;
+    if (c.reading() and c.got < total) mask |= EPOLLIN;
+    if (c.sent < total) mask |= EPOLLOUT;
+    epollMod(ep, c.fd, mask, idx);
+}
+
+// ---------------------------------------------------------------------------
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -527,6 +727,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         runChurn(port, a1, a2, gpa) catch die("churn failed", .{});
     } else if (std.mem.eql(u8, mode, "idle")) {
         runIdle(port, a1, gpa) catch die("idle failed", .{});
+    } else if (std.mem.eql(u8, mode, "slowread")) {
+        const end_s = args.next() orelse "fin";
+        const end: End = if (std.mem.eql(u8, end_s, "rst"))
+            .rst
+        else if (std.mem.eql(u8, end_s, "hold"))
+            .hold
+        else if (std.mem.eql(u8, end_s, "fin"))
+            .fin
+        else
+            die("slowread mode must be fin, rst or hold, not {s}", .{end_s});
+        runSlowread(port, a1, a2, a3, end, gpa) catch die("slowread failed", .{});
     } else die("unknown mode {s}", .{mode});
     return 0;
 }

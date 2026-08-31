@@ -566,6 +566,11 @@ fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) u32 {
                 w.br.release(b);
             }
         } else {
+            // A zero-copy send that ends inside a buffer leaves its sent
+            // prefix kernel-referenced while the buffer stays in the backlog
+            // — the precondition of issue #24. Counted so the hazard's
+            // frequency is measurable before the fix is designed.
+            if (hold != null) w.stats.zc_partial.inc();
             w.br.off[b] += n;
             w.br.len[b] -= n;
             d.queued -= n;
