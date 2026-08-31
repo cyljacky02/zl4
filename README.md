@@ -329,11 +329,21 @@ device's interrupt rate is unchanged and every redirected packet pays a backlog
 queue and an IPI, to spread work that was already spread. RFS
 (`rps_sock_flow_entries` + `rps_flow_cnt`) measures the same as stock, inside
 its spread — consistent with the sourced prediction that it records the core
-already taking the interrupt, though whether it engaged at all was not checked
-(`/proc/net/softnet_stat` was not read). Software
+already taking the interrupt. Whether it engaged at all was not checked then;
+it has been since (2026-08-31, fourth rental): with an RPS mask beside the
+flow tables the socket table overrides the map for every known flow — `rps ->
+rpsrfs` is +33.7% per core, and NET_RX invocations stay at stock's count where
+RPS triples them. RFS engages; there is simply nothing left for it to move.
+The same rental put RPS over all sixteen CPUs at −31.4%, worse than the
+worker-core mask, despite recruiting eight idle cores for 39% of the softirq.
+Software
 interrupt coalescing (`napi_defer_hard_irqs` + `gro_flush_timeout` at 50 µs)
 costs 12% — 37.6–38.7k, the tightest range of the run, not overlapping stock's —
-because the timer re-polls sooner than the interrupt path already did. Accelerated RFS cannot be configured on
+because the timer re-polls sooner than the interrupt path already did. At
+200 µs — above the ~140 µs turnaround — the same pair turns around
+(2026-08-31): **+7.1% per core**, ranges disjoint, 78 packets per interrupt
+against stock's 7. The one software knob measured to beat stock, priced in
+latency at a fixed connection count (−8.6% throughput). Accelerated RFS cannot be configured on
 `virtio_net` at all. The kernel's own `Documentation/networking/scaling.rst`
 calls RPS "probably redundant and unnecessary" once each core has its own
 receive queue, and here each core does.
@@ -401,19 +411,26 @@ worker. Worth it only at very high submission rates.
 (`IORING_REGISTER_NAPI`, Linux 6.8+): a worker with nothing to complete polls
 the NIC queues its sockets were last seen on for up to that many microseconds
 before it sleeps on the interrupt. That is CPU spent to take the
-interrupt-to-wakeup path out of each request's latency, and on this device it
-should also cost batching, since a packet a poll finds is one fewer in the next
-interrupt's batch. **Unmeasured over a NIC, and off by default for that reason**
-— it was the one item on ADR-0016's list that was never built, and
-`bench/nic.sh`'s `napi` and `napidefer` cases exist so the next rental can put
-it in the same rotation as `stock`. Refused at startup, not ignored, on a
-kernel that cannot do it. The value is microseconds, bare or with `us`.
+interrupt-to-wakeup path out of each request's latency. **Measured over
+virtio-net (2026-08-31, fourth rental) and off by default because it loses**:
+23–29% of per-core throughput at 50/100/200 µs, buying worst-p99 only when the
+window nears the device's ~140 µs interrupt turnaround — −25% at 100 µs,
+nothing at 50, −3% at 200, where stock's own p99 had tightened. The poll
+consumes packets in task context but barely lowers the interrupt count, so the
+spin costs more than the wakeups it skips at any unsaturated point; see
+`docs/research/2026-08-31-software-knobs-on-virtio-net.md`. Refused at
+startup, not ignored, on a kernel that cannot do it. The value is
+microseconds, bare or with `us`.
 
 **`napi_prefer_busy_poll`** asks the kernel to keep a polled queue's interrupt
 masked after the poll and re-arm it from `gro_flush_timeout` instead, which it
 only does where the device's `napi_defer_hard_irqs` and `gro_flush_timeout`
 are both set — the `defer` knobs above; `napidefer` is that combination. Needs
-`napi_busy_poll`, and is refused without it.
+`napi_busy_poll`, and is refused without it. Measured: it does remove the
+interrupts (100–180 packets per one) and per-core lands at plain
+`napi_busy_poll`'s level anyway — the spin replaces the cost it saved. Its one
+measured win is a few percent of throughput on a box already saturated past
+the per-queue delivery ceiling.
 
 **System limits** worth raising for large deployments:
 
@@ -620,8 +637,8 @@ these are figures at one load point rather than capacity ceilings.
 ### The multi-core work that is still not done
 
 The design is built for shared-nothing scaling and demonstrably scales to eight
-workers, on loopback and over a real NIC. Two things below are now measured, one
-remains unverified, and one is built but not yet measured:
+workers, on loopback and over a real NIC. Three things below are now measured,
+and one remains unverified:
 
 * **NIC interrupt locality — measured three times.** Reported here as +32.6%
   requests per core for no zl4 change at all; re-measured 2026-08-30 against a
@@ -647,12 +664,14 @@ remains unverified, and one is built but not yet measured:
   +5.5% against 12.6% on the first rental, and -1.8% against 5-6% on the second
   with five fresh invocations. Unresolved rather than disproved, and not enough
   to make it a default either way. See ADR-0016.
-* **`IORING_REGISTER_NAPI` busy-poll — built, not yet measured.** Behind
-  `napi_busy_poll` and `napi_prefer_busy_poll`, both off by default, since
-  2026-08-30, with `bench/nic.sh` cases `napi` and `napidefer` ready for the
-  next rental. Loopback cannot measure it — there is no NIC queue to poll — so
-  CI proves only that the registration works and the proxy starts with it on;
-  **Tuning** above says what it should cost and buy, and that is a prediction.
+* **`IORING_REGISTER_NAPI` busy-poll — measured 2026-08-31, stays off.** It
+  costs 23–29% of per-core efficiency at every poll window tried (50, 100,
+  200 µs) and buys worst-p99 only near the device's ~140 µs interrupt
+  turnaround; the prefer variant removes the interrupts and keeps the cost,
+  earning its spin only past the per-queue delivery ceiling. Loopback cannot
+  measure it — there is no NIC queue to poll — so CI proves only that the
+  registration works and the proxy starts with it on; **Tuning** above has
+  the numbers.
 * **NUMA behaviour.** Each worker allocates and pre-faults its own memory on
   its own thread, which should give first-touch locality, but this is untested.
 * **Cross-worker contention — tested, and the loss tracks the port instead.**

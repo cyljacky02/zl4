@@ -34,8 +34,9 @@
 # worker moving. Five of them as of the second 2026-08-30 rental; the third
 # rental the same day added four more — the textbook configuration itself, and
 # the software steering the textbook adds on top of it — and three were added
-# after it, not yet run: two for zl4's io_uring busy-poll knob, and RFS with
-# an RPS mask beside its flow tables:
+# after it for the fourth rental (2026-08-31), which ran all three: two for
+# zl4's io_uring busy-poll knob, and RFS with an RPS mask beside its flow
+# tables:
 #
 #   stock      one zl4, W workers, one reuseport group, and the NIC exactly as
 #              the driver leaves it at boot: virtnet_set_affinity's own IRQ
@@ -192,6 +193,7 @@
 #                          flows the table does not know, or a mask beyond
 #                          the worker cores (see RPS_MASK). What the mask is
 #                          worth under connection churn, this load cannot say.
+#                          (Measured 2026-08-31: −2.1%, inside spread.)
 #   rps -> rpsrfs          whether RFS engages at all, which stock -> rfs
 #                          cannot show: on this device an RFS that agrees with
 #                          where packets already are and one that never
@@ -200,20 +202,26 @@
 #                          flow overrides it, so an engaged RFS recovers what
 #                          rps lost and an unengaged one leaves rpsrfs at rps.
 #                          One knob apart in each direction, so both clean.
+#                          (Measured 2026-08-31: +33.7% — RFS engages.)
 #
 #   stock -> defer         whether batching is the lever at all. If stock wins
 #                          on polls per packet, deferring the interrupt should
 #                          win more — and cost latency, which the p99 line
-#                          shows.
+#                          shows. (Measured: −12.1% per core at 50 µs, +7.1%
+#                          at 200 µs — the timeout must clear the ~140 µs
+#                          turnaround.)
 #
 #   stock -> napi          what io_uring busy polling is worth on its own.
 #                          per_core should fall — spin time is proxy CPU — and
 #                          p99 should fall with it; which moves more is the
-#                          result.
+#                          result. (Measured 2026-08-31: per_core −23% to −29%
+#                          at 50/100/200 µs; p99 only at 100 µs, −25%.)
 #
 #   defer -> napidefer     the same with the interrupt kept masked, against
 #                          the deferral it needs. Clean against defer only;
-#                          against stock two knobs move.
+#                          against stock two knobs move. (Measured 2026-08-31:
+#                          −32.7% per core — the interrupts go, the spin costs
+#                          more than they did.)
 #
 # What this script cannot tell you. It reports one worker count per invocation,
 # and the numbers from a single invocation understate the error bar: repeats

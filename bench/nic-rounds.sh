@@ -201,13 +201,16 @@ by construction; rps -> rpsrfs is the useful one.
 It shows whether RFS engaged at all, which stock -> rfs cannot: on this device
 an RFS that agrees with where packets already are and one that never engaged
 both measure as stock. An engaged RFS recovers what rps lost; an unengaged one
-leaves rpsrfs at rps. One knob apart in each direction.
+leaves rpsrfs at rps. One knob apart in each direction. Measured 2026-08-31:
+-2.1% (inside spread) and +33.7% — RFS engages, and the mask is inert.
 
-napi and napidefer are zl4's io_uring busy-poll knob, built 2026-08-30 and not
-yet run. napi is stock plus one zl4 directive; napidefer is defer plus two, so
-its clean comparator is defer. Expect per_core to fall in both — spinning is
-proxy CPU — and p99 to fall with it; the question is whether the latency bought
-is worth the efficiency spent, and whether keeping the interrupt masked
-(napidefer) keeps the batching that the plain poll gives up.
+napi and napidefer are zl4's io_uring busy-poll knob, measured 2026-08-31
+(docs/research/2026-08-31-software-knobs-on-virtio-net.md). napi is stock plus
+one zl4 directive; napidefer is defer plus two, so its clean comparator is
+defer. Measured: per_core falls 23-29% at every window tried; p99 is bought
+only near the ~140 µs interrupt turnaround (−25% at NAPI_USECS=100, nothing at
+50); napidefer removes the interrupts as designed and still lands at napi's
+per_core — the spin replaces the cost it saved — earning its CPU only past the
+per-queue delivery ceiling, where it posted the load sweep's best throughput.
 NOTES
 rm -f "$OUT"

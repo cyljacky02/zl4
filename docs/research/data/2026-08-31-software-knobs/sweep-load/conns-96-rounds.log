@@ -1,0 +1,184 @@
+--- round 1/3   order: stock napi napidefer ---
+        !! proxy at 38% of its cores: compare per_core, not throughput
+    stock 238310
+RESULTEFF stock 77722
+RESULTP99 stock 8880
+RESULTCPU stock 38
+        !! proxy at 44% of its cores: compare per_core, not throughput
+    napi 235258
+RESULTEFF napi 66504
+RESULTP99 napi 10216
+RESULTCPU napi 44
+        !! proxy at 72% of its cores: compare per_core, not throughput
+    napidefer 255985
+RESULTEFF napidefer 44418
+RESULTP99 napidefer 10337
+RESULTCPU napidefer 72
+--- round 2/3   order: napi napidefer stock ---
+        !! proxy at 46% of its cores: compare per_core, not throughput
+    napi 241838
+RESULTEFF napi 65785
+RESULTP99 napi 9040
+RESULTCPU napi 46
+        !! proxy at 72% of its cores: compare per_core, not throughput
+    napidefer 248193
+RESULTEFF napidefer 43164
+RESULTP99 napidefer 9871
+RESULTCPU napidefer 72
+        !! proxy at 41% of its cores: compare per_core, not throughput
+    stock 241388
+RESULTEFF stock 73989
+RESULTP99 stock 10663
+RESULTCPU stock 41
+--- round 3/3   order: napidefer stock napi ---
+        !! proxy at 70% of its cores: compare per_core, not throughput
+    napidefer 253110
+RESULTEFF napidefer 45247
+RESULTP99 napidefer 9335
+RESULTCPU napidefer 70
+        !! proxy at 40% of its cores: compare per_core, not throughput
+    stock 240542
+RESULTEFF stock 75941
+RESULTP99 stock 8864
+RESULTCPU stock 40
+        !! proxy at 45% of its cores: compare per_core, not throughput
+    napi 240283
+RESULTEFF napi 67086
+RESULTP99 napi 9059
+RESULTCPU napi 45
+(full per-run detail in logs/sweep-load/conns-96-full.log)
+
+=== 3 fresh invocations at 8 workers, over a NIC ===
+cases: stock napi napidefer
+--- throughput (req/s) at this load point ---
+stock      n=3  median   240542  min   238310  max   241388  spread 1.3%
+napi       n=3  median   240283  min   235258  max   241838  spread 2.7%
+napidefer  n=3  median   253110  min   248193  max   255985  spread 3.0%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      -0.1%   <- io_uring busy-poll on top of stock: CPU for latency
+defer    -> napidefer   n/a     !! defer did not run; this gap was NOT measured
+AGG RESULT stock 3 240542 238310 241388
+AGG RESULT napi 3 240283 235258 241838
+AGG RESULT napidefer 3 253110 248193 255985
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=3  median    75941  min    73989  max    77722  spread 4.8%
+napi       n=3  median    66504  min    65785  max    67086  spread 1.9%
+napidefer  n=3  median    44418  min    43164  max    45247  spread 4.6%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      -12.4%   <- io_uring busy-poll on top of stock: CPU for latency
+defer    -> napidefer   n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTEFF stock 3 75941 73989 77722
+AGG RESULTEFF napi 3 66504 65785 67086
+AGG RESULTEFF napidefer 3 44418 43164 45247
+
+--- worst p99 (us) at this load point: lower is better, a positive gap is a latency COST ---
+stock      n=3  median     8880  min     8864  max    10663  spread 16.9%
+napi       n=3  median     9059  min     9040  max    10216  spread 11.5%
+napidefer  n=3  median     9871  min     9335  max    10337  spread 9.7%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      +2.0%   <- io_uring busy-poll on top of stock: CPU for latency
+defer    -> napidefer   n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTP99 stock 3 8880 8864 10663
+AGG RESULTP99 napi 3 9059 9040 10216
+AGG RESULTP99 napidefer 3 9871 9335 10337
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+stock      n=3  median       40  min       38  max       41  spread 7.3%
+napi       n=3  median       45  min       44  max       46  spread 4.3%
+napidefer  n=3  median       72  min       70  max       72  spread 2.8%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      +12.5%   <- io_uring busy-poll on top of stock: CPU for latency
+defer    -> napidefer   n/a     !! defer did not run; this gap was NOT measured
+AGG RESULTCPU stock 3 40 38 41
+AGG RESULTCPU napi 3 45 44 46
+AGG RESULTCPU napidefer 3 72 70 72
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
+
+q8 is the textbook configuration — as many queues as cores that service them,
+each queue's interrupt on its own core — and affinity is NOT: affinity keeps all
+sixteen queues and maps them two per worker core. stock -> q8 is therefore the
+question "does the textbook beat doing nothing", and stock -> affinity never was.
+If q8 lands at stock, stock IS the textbook configuration reached without a
+command: the proxy transmits on W queues, receive mirrors onto them, and the
+driver's own hints put them on the worker cores. q8 -> affinity then isolates
+the queue count at equal locality.
+
+rps, rfs and defer are each stock plus one software knob, so each gap against
+stock isolates that knob. RPS and RFS are the steering the guides add on top of
+RSS; on this device receive already lands on the owning worker's core, so RPS
+can only move packets away from it and RFS can only agree with where they are.
+defer is the batching lever without the queue count: if stock wins on polls per
+packet, deferring the interrupt should win more, and the p99 table shows what
+that costs.
+
+rpsrfs is rfs with the rps mask beside it — the flow tables AND rps_cpus, where
+the guides enable RFS with the tables alone. A known flow overrides the map,
+and under rr's held-open connections only the handshake packets (and the odd
+flow sharing a socket-table slot) are unknown, so rfs -> rpsrfs should be zero
+by construction; rps -> rpsrfs is the useful one.
+It shows whether RFS engaged at all, which stock -> rfs cannot: on this device
+an RFS that agrees with where packets already are and one that never engaged
+both measure as stock. An engaged RFS recovers what rps lost; an unengaged one
+leaves rpsrfs at rps. One knob apart in each direction.
+
+napi and napidefer are zl4's io_uring busy-poll knob, built 2026-08-30 and not
+yet run. napi is stock plus one zl4 directive; napidefer is defer plus two, so
+its clean comparator is defer. Expect per_core to fall in both — spinning is
+proxy CPU — and p99 to fall with it; the question is whether the latency bought
+is worth the efficiency spent, and whether keeping the interrupt masked
+(napidefer) keeps the batching that the plain poll gives up.

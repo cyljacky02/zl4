@@ -1,0 +1,83 @@
+=== load sweep at 8 workers: 16 generators x {24 96 192} conns, 12s, 3 fresh invocations x 1 repeats per point ===
+cases: stock napi napidefer
+
+--- load: 16 x 24 conns ---
+        1 !! proxy at 58% of its cores: compare per_core, not throughput
+        1 !! proxy at 62% of its cores: compare per_core, not throughput
+        1 !! proxy at 65% of its cores: compare per_core, not throughput
+        1 !! proxy at 79% of its cores: compare per_core, not throughput
+        2 !! proxy at 82% of its cores: compare per_core, not throughput
+        1 !! proxy at 83% of its cores: compare per_core, not throughput
+  RESULT     stock     n=3  median   241712  min   224418  max   244202
+  RESULT     napi      n=3  median   246728  min   243053  max   246874
+  RESULT     napidefer n=3  median   234300  min   226001  max   242470
+  RESULTEFF  stock     n=3  median    48267  min    47030  max    48645
+  RESULTEFF  napi      n=3  median    37482  min    37178  max    38868
+  RESULTEFF  napidefer n=3  median    34521  min    34063  max    35476
+  RESULTP99  stock     n=3  median     2580  min     2561  max     4389
+  RESULTP99  napi      n=3  median     2628  min     2524  max     2637
+  RESULTP99  napidefer n=3  median     2836  min     2566  max     3491
+  RESULTCPU  stock     n=3  median       62  min       58  max       65
+  RESULTCPU  napi      n=3  median       82  min       79  max       82
+  RESULTCPU  napidefer n=3  median       85  min       83  max       85
+
+--- load: 16 x 96 conns ---
+        1 !! proxy at 38% of its cores: compare per_core, not throughput
+        1 !! proxy at 40% of its cores: compare per_core, not throughput
+        1 !! proxy at 41% of its cores: compare per_core, not throughput
+        1 !! proxy at 44% of its cores: compare per_core, not throughput
+        1 !! proxy at 45% of its cores: compare per_core, not throughput
+        1 !! proxy at 46% of its cores: compare per_core, not throughput
+        1 !! proxy at 70% of its cores: compare per_core, not throughput
+        2 !! proxy at 72% of its cores: compare per_core, not throughput
+  RESULT     stock     n=3  median   240542  min   238310  max   241388
+  RESULT     napi      n=3  median   240283  min   235258  max   241838
+  RESULT     napidefer n=3  median   253110  min   248193  max   255985
+  RESULTEFF  stock     n=3  median    75941  min    73989  max    77722
+  RESULTEFF  napi      n=3  median    66504  min    65785  max    67086
+  RESULTEFF  napidefer n=3  median    44418  min    43164  max    45247
+  RESULTP99  stock     n=3  median     8880  min     8864  max    10663
+  RESULTP99  napi      n=3  median     9059  min     9040  max    10216
+  RESULTP99  napidefer n=3  median     9871  min     9335  max    10337
+  RESULTCPU  stock     n=3  median       40  min       38  max       41
+  RESULTCPU  napi      n=3  median       45  min       44  max       46
+  RESULTCPU  napidefer n=3  median       72  min       70  max       72
+
+--- load: 16 x 192 conns ---
+        1 !! proxy at 76% of its cores: compare per_core, not throughput
+        1 !! proxy at 77% of its cores: compare per_core, not throughput
+        1 !! proxy at 78% of its cores: compare per_core, not throughput
+        1 !! proxy at 84% of its cores: compare per_core, not throughput
+        2 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=3  median   269817  min   265893  max   282155
+  RESULT     napi      n=3  median   263062  min   258555  max   270067
+  RESULT     napidefer n=3  median   285308  min   276111  max   292772
+  RESULTEFF  stock     n=3  median    43780  min    43502  max    45552
+  RESULTEFF  napi      n=3  median    38342  min    37154  max    38437
+  RESULTEFF  napidefer n=3  median    37989  min    36614  max    38498
+  RESULTP99  stock     n=3  median    18978  min    17565  max    22377
+  RESULTP99  napi      n=3  median    20175  min    20153  max    22702
+  RESULTP99  napidefer n=3  median    18426  min    17358  max    19851
+  RESULTCPU  stock     n=3  median       77  min       76  max       78
+  RESULTCPU  napi      n=3  median       86  min       84  max       91
+  RESULTCPU  napidefer n=3  median       94  min       94  max       95
+
+=== summary: medians over 3 fresh invocations per point (per-load detail in logs/sweep-load) ===
+conns  case        n      req/s   per_core    p99_us  cpu%
+24     stock       3     241712      48267      2580    62
+24     napi        3     246728      37482      2628    82
+24     napidefer   3     234300      34521      2836    85
+96     stock       3     240542      75941      8880    40
+96     napi        3     240283      66504      9059    45
+96     napidefer   3     253110      44418      9871    72
+192    stock       3     269817      43780     18978    77
+192    napi        3     263062      38342     20175    86
+192    napidefer   3     285308      37989     18426    94
+
+Read cpu% first. Below about 85% a case is not saturated and its req/s is a
+statement about latency at that concurrency, not about capacity; the per_core
+column is the one that compares across such points. Where two cases both sit
+near 100%, their req/s compare directly and their p99 compares at the same
+throughput only. A case whose per_core lead shrinks as cpu% rises is one whose
+advantage was headroom, not efficiency.
+=== sweep exit 0 at 2026-08-31T08:44:54Z ===
