@@ -1,0 +1,52 @@
+name: zc-rig
+
+# Runs bench/zc.sh — the zero-copy defect rig for issues #20, #21, #24 — on
+# loopback. Loopback is the right host for this: MSG_ZEROCOPY over loopback
+# holds page references in the receiver's socket queue until the receiver
+# reads, so a stalled reader withholds notifications exactly the way a slow
+# remote peer does, with no netem required. FINDING lines in the output are
+# results either way; the job fails only when the rig itself is broken.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/zc-rig]
+
+jobs:
+  zcrig:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Build
+        run: |
+          uname -r
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      - name: Unit tests
+        run: zig build test
+
+      - name: Run the rig
+        working-directory: bench
+        run: |
+          # Without pipefail the step's status is tee's, and a RIG-BROKEN
+          # exit — including a stale-counter invariant break — goes green.
+          set -o pipefail
+          sudo sysctl -w net.core.somaxconn=8192 >/dev/null
+          bash zc.sh | tee /tmp/zc-out.txt
+
+      - name: Findings
+        if: always()
+        run: |
+          { echo '## zc rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/zc-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zc-rig-logs
+          path: /tmp/zc-rig/

@@ -583,6 +583,7 @@ pub const Worker = struct {
             // that stalled waiting for them.
             if (self.br.flush() and self.rearm_head != NIL) self.drainRearm();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
+            self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel
             // rather than dropped (IORING_FEAT_NODROP), but it costs an extra
             // copy and signals the ring is undersized for the load.
