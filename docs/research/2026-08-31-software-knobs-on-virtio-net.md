@@ -21,23 +21,24 @@ The four answers, headline first:
    connection count is throughput (−8.6%) — batching is latency, and `rr`'s
    throughput is concurrency over latency.
 2. **The busy poll is CPU for latency at exactly one width, and the latency
-   is real but narrow.** −22.9% to −28.7% per core at 50/100/200 µs. The only
-   clean p99 win of the rental is at 100 µs: worst p99 2,944 µs against
-   stock's 3,930 (−25.1%, outside both spreads). At 50 µs it buys nothing —
+   is real but narrow.** −22.9% to −28.7% per core at 50/100/200 µs. The
+   rental's only clean p99 wins are both in the 100 µs rotation: `napi`
+   2,944 µs against stock's 3,930 (−25.1%) and `napidefer` 2,860 beside it,
+   each outside the spreads. At 50 µs it buys nothing —
    the poll expires before the next event — and at 200 µs stock's own p99
    in that rotation came down to 2,922, leaving −3.1%.
 3. **`napidefer` keeps the batching, and the batching was not the point.**
-   With prefer + the defer knobs the interrupts are essentially gone (49k-70k
-   per window against stock's 1.0-1.3M; 100-180 packets per interrupt), but
-   per-core lands at plain `napi`'s level: the spin replaces the interrupt
-   cost it saved. It earns its CPU in one place — saturation past the
+   With prefer + the defer knobs the interrupts are essentially gone (39k-70k
+   per window against stock's 0.9-1.3M; 100-180 packets per interrupt), but
+   per-core lands at plain `napi`'s level or a shade below: the spin replaces
+   the interrupt cost it saved. It earns its CPU in one place — saturation past the
    tap-flow knee, where it posts the best throughput of the load sweep
    (285,308 req/s, +5.7% over stock, p99 parity, 94% CPU).
 4. **RFS engages, and the mask beside it is inert; a wider mask is worse.**
    `rpsrfs` = `rfs` = `stock` (`rfs -> rpsrfs` −2.1%, inside spread), and the
    engagement is now proven two ways: `rps -> rpsrfs` +33.7% — the socket
    flow table overrides the map for every known flow — and NET_RX invocations
-   stay at stock's count where `rps` triples it. RPS over all sixteen CPUs is
+   stay at stock's count where `rps` more than doubles them. RPS over all sixteen CPUs is
    −31.4% against −24.1% for the worker-core mask the same day, despite
    pushing 39% of receive softirq onto eight otherwise idle cores.
 
@@ -54,8 +55,8 @@ It does:
 | `stock` | 47,883 | 45,338–48,912 | 7.0–7.7 |
 | `defer` 2/200 µs | **51,292** | 51,072–51,564 | 78–79 |
 
-The two ranges do not touch, and `defer`'s 1.0% spread is the tightest of the
-rental. The costs: −8.6% throughput at this fixed concurrency, and a p99 gap
+The two ranges do not touch, and `defer`'s 1.0% spread is the tightest of its
+rotation. The costs: −8.6% throughput at this fixed concurrency, and a p99 gap
 (+29.8% median) that sits inside 34–48% p99 spreads and so is not readable at
 this load point. Per request the packet count is 1.97 everywhere — the gain
 is polls per packet, not fewer packets, the same decomposition as the queue
@@ -82,21 +83,22 @@ same rotation:
 | 200 µs (n=3) | −28.7% | 2,831 vs 2,922 = −3.1% | 66% → 95% |
 
 Mechanism, from the counters: plain `napi` barely reduces interrupts
-(851k–1.05M per 15 s window against stock's 1.0–1.3M) — the poll is usually
+(0.70–1.05M per 15 s window against stock's 0.90–1.32M) — the poll is usually
 empty-handed at 50 µs and even at 200 µs most deliveries still interrupt.
-What halves is NET_RX invocations (1.2–1.5M → 0.6–0.7M), because a packet
+What falls is NET_RX invocations (1.03–1.51M → 0.59–0.78M), because a packet
 the poll does find is processed in task context. So the knob's cost is spin
-(+25–30 points of CPU at this load) and its benefit is skipping the
+(+16, +24 and +29 points of CPU at 50, 100 and 200 µs) and its benefit is skipping the
 interrupt-to-wakeup path for the fraction of packets the poll catches —
 which only becomes a visible p99 win when the window is wide enough to
 usually cover the gap to the next packet (~140 µs at this rate), and
 saturates away once stock's own turnaround tightens.
 
 `napidefer` (prefer + the 200 µs defer pair) is the IRQ-mitigation mode
-napi.rst describes, and it does what it says: 49k–70k interrupts per window,
+napi.rst describes, and it does what it says: 39k–70k interrupts per window,
 100–180 packets per interrupt. The hoped-for outcome — keep `defer`'s
 batching win while polling away its latency — does not happen: per-core is
-−32.7% against `defer`, indistinguishable from plain `napi`. The spin costs
+−32.7% against `defer`, at plain `napi`'s level or a shade below it (−6.6%
+under `napi` in the same rotation, ranges apart). The spin costs
 what the interrupts had cost, and then some. Its one win is the load sweep's
 top row: at 16×192 connections (6,144 flows, past `MAX_TAP_FLOWS`) it turns
 the spin into +5.7% throughput over stock at equal p99, by running its cores
@@ -152,5 +154,7 @@ gaps are not comparable; every gap quoted here is within one rotation.
 
 Still open, unchanged: a physical NIC with real RSS and hardware moderation
 (every result in this family is one virtio-net device); the busy-poll
-windows under load (the sweep ran 50 µs only); and `defer`'s latency price
-at saturation.
+windows under load (the sweep ran 50 µs only); `defer`'s latency price at
+saturation; and `napidefer` against its clean comparator `defer`, which
+exists only at the 50 µs window — the 100 and 200 µs rotations ran without
+`defer`.
