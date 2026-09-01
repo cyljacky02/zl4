@@ -594,7 +594,7 @@ Measurements that ruled optimisations *out*, so they are not attempted:
 | Larger buffer pool | Actively harmful before the pre-fault fix; neutral after. |
 | BPF sockmap socket splicing | Proven to work, then measured **2-5x slower** than a plain userspace relay at every message size (1 KiB: 935 vs 194 MB/s). It replaces one batched 64 KiB read/write pair with a per-skb BPF invocation plus `sk_psock` queueing. Probe and benchmark kept in `bench/`. |
 | `splice` zero-copy relay | `IORING_OP_SPLICE` has no fast-poll path, so idle connections park an io-wq thread each, and it costs four extra descriptors plus pinned pipe memory per connection. Bulk is already at parity with nginx, so the copies are not the limit. |
-| Direct descriptors (fixed files) | Would remove one `fget`/`fput` pair per operation, but `getpeername` is unavailable on direct descriptors, which breaks PROXY protocol and source-hash balancing. Not worth the feature loss for a few percent. |
+| Direct descriptors (fixed files) | Would remove one `fget`/`fput` pair per fd-bearing operation — the two sends per relayed request, since multishot ops hold their file reference — which the kernel profile prices at ~0.8% of zl4's CPU. The obstacle is not `getpeername` (accept fills the peer address fine) but multishot accept's single address buffer, which many completions would race; ADR-0012 has the corrected reasoning. Under 1% is not worth designing around. |
 
 ### Multi-core scaling
 
