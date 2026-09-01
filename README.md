@@ -472,7 +472,7 @@ across workers. Counters worth watching:
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
-| `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog — the precondition of issue #24. Watch it whenever zero-copy meets a slow receiver. |
+| `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |
 | `zl4_zc_enomem` | Zero-copy sends the kernel's optmem accounting refused (ENOMEM), retried as copying sends. Sustained growth means zero-copy is being paid for and not delivered: raise `net.core.optmem_max` or `zerocopy_min`. |
 
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per

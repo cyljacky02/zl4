@@ -62,15 +62,16 @@ pub const Stats = struct {
     /// Counted inside `recv_high`'s backlog bound since the issue #20 fix,
     /// so this gauge shows how much of a direction's bound is pins rather
     /// than unsent backlog. A partially-sent buffer's still-pinned prefix
-    /// escapes both the bound and this gauge (issue #24).
+    /// escapes both the bound and this gauge — an accounting residual only,
+    /// since issue #24's fix defers that buffer's release to the
+    /// notification.
     zc_held_up: Gauge = .{},
     zc_held_down: Gauge = .{},
-    /// Zero-copy sends that consumed part of a buffer: its sent prefix stays
-    /// kernel-referenced until the notification, but the buffer stays in the
-    /// backlog where a later plain send can release it early — the
-    /// precondition of issue #24. An upper bound on armed hazards: it counts
-    /// every partial, not only those whose remainder then left zero-copy.
-    /// Zero means the hazard never armed at all.
+    /// Zero-copy sends that consumed part of a buffer, leaving its sent
+    /// prefix kernel-referenced while the buffer stays in the backlog —
+    /// issue #24's hazard. Since the fix, arming it also pins the buffer so
+    /// its release defers to the notification; the counter keeps measuring
+    /// how often that happens.
     zc_partial: Counter = .{},
     /// Zero-copy sends refused by the kernel's optmem accounting (ENOMEM)
     /// and retried as copying sends (#26). Sustained growth means the
