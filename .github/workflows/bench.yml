@@ -131,6 +131,15 @@ jobs:
           grep -q "napi busy poll: 50 us per ring, prefer_busy_poll=off" /tmp/napi.log || { echo "zl4 did not report the poll registered:"; cat /tmp/napi.log; exit 1; }
           grep -q "$(nproc)/$(nproc) workers running" /tmp/napi.log || { echo "not every worker came up with napi_busy_poll on:"; cat /tmp/napi.log; exit 1; }
 
+      # The IPv6 socket path was listed as unproven for as long as the repo
+      # has existed, on the grounds that the dev sandbox had no IPv6 stack —
+      # but these runners have ::1, so prove it here: v6 accept, v6 upstream,
+      # and the PROXY v2 IPv6 header decoded by a receiver that is not zl4's
+      # own encoder. See bench/ipv6.sh (research handoff B3).
+      - name: IPv6 end to end
+        working-directory: bench
+        run: bash ipv6.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.zig }}
