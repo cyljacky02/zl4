@@ -438,6 +438,15 @@ interrupts (100–180 packets per one) and per-core lands at plain
 measured win is a few percent of throughput on a box already saturated past
 the per-queue delivery ceiling.
 
+**`min_wait`** (Linux 6.12+, `IORING_FEAT_MIN_TIMEOUT`) holds each worker's
+wait open that many microseconds to collect a batch of completions before
+returning, with the maintenance tick as the wait's outer bound instead of a
+permanently armed timeout op. Latency for syscalls: every completion can sit
+up to the window before userspace sees it. Off by default pending the
+measurements predicted on issue #36; refused with `sqpoll` (the worker is not
+the one waiting) and above 10ms. A kernel without the feature is a startup
+error, not a silent fallback.
+
 **System limits** worth raising for large deployments:
 
 ```
@@ -470,6 +479,7 @@ across workers. Counters worth watching:
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
+| `zl4_wait_timeouts` | `min_wait` waits that ran to their outer bound with nothing to deliver — the tick firing at idle. Always zero with the knob off, where the tick lands in `zl4_cqes` instead. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |

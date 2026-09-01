@@ -793,3 +793,98 @@ test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
     // null argument is refused with EINVAL) and hands the setting back too.
     _ = linux.io_uring_register(ring.fd, .UNREGISTER_NAPI, &back, 1);
 }
+
+// ---------------------------------------------------------------------------
+// io_uring two-stage wait (min_wait)
+// ---------------------------------------------------------------------------
+
+/// `io_uring_params.features` bit for the two-stage wait, Linux 6.12
+/// (`IORING_FEAT_MIN_TIMEOUT`). Not yet in std's feature list, which stops at
+/// `LINKED_FILE` (1 << 12).
+pub const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
+
+/// `io_uring_getevents_arg` as of 6.12, where the old `pad` field became
+/// `min_wait_usec`. Same size and offsets as std's declaration; redeclared so
+/// the field carries its meaning. `ts` is a userspace *pointer* to a
+/// `kernel_timespec`, squeezed through a u64.
+pub const GetEventsArg = extern struct {
+    sigmask: u64 = 0,
+    sigmask_sz: u32 = 0,
+    min_wait_usec: u32 = 0,
+    ts: u64 = 0,
+};
+
+/// `io_uring_enter(GETEVENTS | EXT_ARG)`: the kernel waits up to
+/// `min_wait_usec` for `wait_nr` completions; when that expires with at least
+/// one completion pending it returns, otherwise it keeps waiting for the
+/// *first* completion until `*ts`, with no context switch on the transition.
+/// A batching window in front of a bounded sleep. Returns the raw syscall
+/// result — the interesting errnos (TIME for an empty wait that ran to `*ts`,
+/// INTR, BUSY) are the caller's business, not errors to log.
+///
+/// Raw `syscall6` rather than std's `io_uring_enter`, because with EXT_ARG the
+/// final argument is the size of `GetEventsArg`, not the `NSIG / 8` std
+/// hardcodes for the plain-sigmask form.
+pub fn enterExt(ring_fd: fd_t, to_submit: u32, wait_nr: u32, min_wait_usec: u32, ts: *const linux.kernel_timespec) usize {
+    var arg: GetEventsArg = .{
+        .min_wait_usec = min_wait_usec,
+        .ts = @intFromPtr(ts),
+    };
+    return linux.syscall6(
+        .io_uring_enter,
+        @as(usize, @bitCast(@as(isize, ring_fd))),
+        to_submit,
+        wait_nr,
+        linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
+        @intFromPtr(&arg),
+        @sizeOf(GetEventsArg),
+    );
+}
+
+test "two-stage wait: full batch returns now, a partial batch at t, nothing at T" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var params = std.mem.zeroInit(linux.io_uring_params, .{});
+    var ring = linux.IoUring.init_params(8, &params) catch return error.SkipZigTest;
+    defer ring.deinit();
+    if (params.features & IORING_FEAT_MIN_TIMEOUT == 0) return error.SkipZigTest;
+
+    // MONOTONIC proper, not the coarse clock the proxy uses: the assertions
+    // below cut between 0, ~60 and ~250 ms, and coarse granularity is a
+    // scheduler tick.
+    const mono = struct {
+        fn ms() u64 {
+            var t: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &t);
+            return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+        }
+    };
+    const outer: linux.kernel_timespec = .{ .sec = 0, .nsec = 250_000_000 };
+
+    // Stage 0: wait_nr already satisfied — returns without engaging either
+    // stage. Two nops, then ask for two with a 60 ms window and 250 ms bound.
+    _ = try ring.nop(0);
+    _ = try ring.nop(0);
+    _ = try ring.submit();
+    var t0 = mono.ms();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(enterExt(ring.fd, 0, 2, 60_000, &outer)));
+    try std.testing.expect(mono.ms() - t0 < 50);
+    var cqes: [8]linux.io_uring_cqe = undefined;
+    try std.testing.expectEqual(@as(u32, 2), try ring.copy_cqes(&cqes, 0));
+
+    // Stage 1: one completion pending, two asked for — the wait holds the
+    // full 60 ms window open, then returns what it has rather than running
+    // to the 250 ms bound.
+    _ = try ring.nop(0);
+    _ = try ring.submit();
+    t0 = mono.ms();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(enterExt(ring.fd, 0, 2, 60_000, &outer)));
+    const elapsed1 = mono.ms() - t0;
+    try std.testing.expect(elapsed1 >= 50 and elapsed1 < 200);
+    try std.testing.expectEqual(@as(u32, 1), try ring.copy_cqes(&cqes, 0));
+
+    // Stage 2: nothing pending — the window expires empty, the wait carries
+    // on to the outer bound and reports ETIME.
+    t0 = mono.ms();
+    try std.testing.expectEqual(linux.E.TIME, linux.errno(enterExt(ring.fd, 0, 2, 60_000, &outer)));
+    try std.testing.expect(mono.ms() - t0 >= 200);
+}

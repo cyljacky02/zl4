@@ -128,6 +128,15 @@ pub const Config = struct {
     /// `gro_flush_timeout` are both non-zero on the device (`busy_poll_stop`,
     /// net/core/dev.c); with either at zero it changes nothing.
     napi_prefer_busy_poll: bool = false,
+    /// `IORING_FEAT_MIN_TIMEOUT`, Linux 6.12+: hold each worker's wait open
+    /// this many microseconds to collect a batch of completions before
+    /// returning, with the tick as the wait's outer bound instead of a
+    /// permanently armed IORING_OP_TIMEOUT. Syscalls for latency: every
+    /// completion can sit up to this long before userspace sees it. 0 is off
+    /// (the armed-tick path, unchanged), and off is the default pending the
+    /// measurements predicted on issue #36. Opt-in and fail-loud like
+    /// `napi_busy_poll`: a kernel without the feature is a startup error.
+    min_wait_us: u32 = 0,
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
     stats: ?Addr = null,
@@ -346,6 +355,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.napi_busy_poll_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
             cfg.napi_prefer_busy_poll = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "min_wait")) {
+            cfg.min_wait_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
             cfg.drain_timeout_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "stats")) {
@@ -507,6 +518,20 @@ fn validate(cfg: *Config) ParseError!void {
         sys.err("napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer", .{});
         return error.BadValue;
     }
+    // The two-stage wait happens inside the worker's own io_uring_enter;
+    // with sqpoll the worker is not the one waiting, so the knob would be
+    // accepted and change nothing — the failure this repo keeps meeting.
+    if (cfg.min_wait_us != 0 and cfg.sqpoll) {
+        sys.err("min_wait needs the worker waiting in io_uring_enter itself; sqpoll waits elsewhere", .{});
+        return error.BadValue;
+    }
+    // The window is a latency floor on every completion; a wait longer than
+    // a tick could also starve the tick's outer bound. 10ms is already far
+    // beyond any sane batching window.
+    if (cfg.min_wait_us > 10_000) {
+        sys.err("min_wait {d}us: batching windows are tens to hundreds of microseconds, max 10ms", .{cfg.min_wait_us});
+        return error.BadValue;
+    }
     for (cfg.listeners) |*l| {
         if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
         if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
@@ -525,6 +550,7 @@ test "parse a full config" {
         \\buffer_size 64k
         \\stats 127.0.0.1:9600
         \\napi_busy_poll 50us
+        \\min_wait 200us
         \\
         \\listen tcp 0.0.0.0:8080 {
         \\  balance p2c
@@ -545,6 +571,7 @@ test "parse a full config" {
     try std.testing.expectEqual(@as(u32, 100 * 1024), cfg.max_conns);
     try std.testing.expectEqual(@as(u32, 50), cfg.napi_busy_poll_us);
     try std.testing.expect(!cfg.napi_prefer_busy_poll);
+    try std.testing.expectEqual(@as(u32, 200), cfg.min_wait_us);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
     try std.testing.expectEqual(@as(u16, 3), cfg.listeners[0].servers[0].weight);
@@ -575,4 +602,20 @@ test "prefer without a poll is refused" {
     };
     cfg.deinit();
     return error.TestUnexpectedResult;
+}
+
+test "min_wait is refused with sqpoll and above the window cap" {
+    // Two rejections, same reason in the end: a knob that would be accepted
+    // and then not do what it says.
+    for ([_][]const u8{
+        "sqpoll on\nmin_wait 200us\nlisten tcp :1 { server 127.0.0.1:2 }",
+        "min_wait 20000us\nlisten tcp :1 { server 127.0.0.1:2 }",
+    }) |text| {
+        var cfg = parse(std.testing.allocator, text) catch |e| {
+            try std.testing.expectEqual(error.BadValue, e);
+            continue;
+        };
+        cfg.deinit();
+        return error.TestUnexpectedResult;
+    }
 }

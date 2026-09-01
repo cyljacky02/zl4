@@ -1,0 +1,53 @@
+name: minwait
+
+# Runs bench/minwait.sh — the two-stage wait rig for issue #36 — on a
+# kernel with IORING_FEAT_MIN_TIMEOUT (the ubuntu-24.04 runners boot 6.17;
+# the feature is 6.12). All three variants run in one job, so every
+# comparison in the findings is same-population; FINDING lines are results
+# either way and the job fails only when the rig itself is broken.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/min-wait]
+
+jobs:
+  minwait:
+    runs-on: ubuntu-24.04
+    # Every wait in the rig is individually bounded — belt and braces.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Build
+        run: |
+          uname -r
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      # The two-stage timing test in sys.zig runs for real here: the runner
+      # kernel has the feature, so a skip would mean the probe is wrong.
+      - name: Unit tests
+        run: zig build test
+
+      - name: Run the rig
+        working-directory: bench
+        run: |
+          set -o pipefail
+          sudo sysctl -w net.core.somaxconn=8192 >/dev/null
+          bash minwait.sh | tee /tmp/minwait-out.txt
+
+      - name: Findings
+        if: always()
+        run: |
+          { echo '## minwait rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/minwait-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: minwait-rig-logs
+          path: /tmp/minwait-rig/

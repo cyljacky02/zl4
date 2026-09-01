@@ -104,15 +104,20 @@ pub const Stats = struct {
     cqes: Counter = .{},
     sqes: Counter = .{},
     enters: Counter = .{},
+    /// Two-stage waits (`min_wait`, issue #36) that ran to their outer
+    /// timeout and returned no completion: the tick firing at idle. Stays
+    /// zero with the knob off, where the armed IORING_OP_TIMEOUT's
+    /// completion lands in `cqes` instead.
+    wait_timeouts: Counter = .{},
 
     bufs_held: Gauge = .{},
 
-    // 33 counter/gauge fields — this pad excluded — cost the fifth cache
-    // line: 56 bytes of pad, paid knowingly for the 33rd counter
+    // 34 counter/gauge fields — this pad excluded — cost the fifth cache
+    // line: 48 bytes of pad, paid knowingly since the 33rd counter
     // (zc_enomem). The mod keeps a perfectly-aligned count at zero pad. The
     // count is by hand because the struct cannot introspect itself
     // mid-definition; the size test below is the guard.
-    _pad: [(64 - ((33 * 8) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((34 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {

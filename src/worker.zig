@@ -185,6 +185,11 @@ pub const Worker = struct {
     wake_fd: sys.fd_t = -1,
     wake_buf: u64 = 0,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
+    /// `io_uring_params.features` the kernel reported at ring setup.
+    ring_features: u32 = 0,
+    /// Next tick deadline when `min_wait` drives the tick off the wait's
+    /// outer bound instead of an armed IORING_OP_TIMEOUT. Unused at 0.
+    next_tick: u64 = 0,
 
     /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
     rearm_head: u32 = NIL,
@@ -288,6 +293,12 @@ pub const Worker = struct {
         // Opt-in, so a kernel that cannot do it is a startup failure rather
         // than a fallback: a knob that silently did not apply would make two
         // runs of the same configuration read as a measured difference.
+        if (cfg.min_wait_us != 0 and (self.ring_features & sys.IORING_FEAT_MIN_TIMEOUT) == 0) {
+            sys.err("worker {d}: min_wait needs IORING_FEAT_MIN_TIMEOUT (Linux 6.12+)", .{self.id});
+            return error.MinWaitUnsupported;
+        }
+        if (cfg.min_wait_us != 0 and self.id == 0)
+            sys.info("two-stage wait: min_wait {d} us per ring, tick as outer bound", .{cfg.min_wait_us});
         if (cfg.napi_busy_poll_us != 0) {
             sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
                 sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
@@ -386,8 +397,10 @@ pub const Worker = struct {
                 .sq_thread_idle = cfg.sqpoll_idle_ms,
             });
             self.ring = try linux.IoUring.init_params(cfg.sq_entries, &basic);
+            self.ring_features = basic.features;
             return;
         };
+        self.ring_features = params.features;
     }
 
     pub fn deinit(self: *Worker) void {
@@ -569,30 +582,33 @@ pub const Worker = struct {
 
     pub fn run(self: *Worker) void {
         var cqes: [CQE_BATCH]linux.io_uring_cqe = undefined;
+        const min_wait = self.shared.cfg.min_wait_us;
 
         for (self.listeners, 0..) |_, i| self.armListener(@intCast(i));
-        self.armTick();
+        if (min_wait == 0) self.armTick() else self.next_tick = sys.nowMs() + self.shared.cfg.tick_ms;
         self.armWake();
 
         var enter_errors: u32 = 0;
         while (true) {
             self.stats.loop_iterations.inc();
             self.stats.enters.inc();
-            if (self.ring.submit_and_wait(1)) |_| {
-                enter_errors = 0;
-            } else |e| switch (e) {
-                error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
-                else => {
-                    enter_errors += 1;
-                    if (enter_errors <= 3 or enter_errors % 4096 == 0)
-                        sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
-                    if (enter_errors > 64) {
-                        sys.err("worker {d}: ring unusable, stopping", .{self.id});
-                        self.shared.stop.store(true, .release);
-                        return;
-                    }
-                    sys.sleepMs(5);
+            if (min_wait == 0) {
+                if (self.ring.submit_and_wait(1)) |_| {
+                    enter_errors = 0;
+                } else |e| switch (e) {
+                    error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
+                    else => if (self.noteEnterError(&enter_errors, @errorName(e))) return,
+                }
+            } else switch (self.enterTwoStage(min_wait)) {
+                .SUCCESS => enter_errors = 0,
+                // The window expired empty and the wait ran to its outer
+                // bound: the tick at idle, counted rather than an error.
+                .TIME => {
+                    self.stats.wait_timeouts.inc();
+                    enter_errors = 0;
                 },
+                .INTR, .BUSY => {},
+                else => |errn| if (self.noteEnterError(&enter_errors, @tagName(errn))) return,
             }
             self.now = sys.nowMs();
 
@@ -625,10 +641,51 @@ pub const Worker = struct {
             const ovf: i64 = @intCast(@atomicLoad(u32, self.ring.cq.overflow, .monotonic));
             self.stats.cq_overflow.add(ovf - self.stats.cq_overflow.get());
 
+            // With `min_wait` there is no tick completion to dispatch: the
+            // wait's outer bound lands here at the deadline (as SUCCESS or
+            // TIME), and under load this clock check fires the tick on time
+            // because every iteration passes through it.
+            if (min_wait != 0 and self.now >= self.next_tick) {
+                self.runTick();
+                self.next_tick = self.now + self.shared.cfg.tick_ms;
+            }
+
             if (self.draining and self.conns.live == 0 and self.sessions.live == 0) break;
         }
 
         _ = self.ring.submit() catch {};
+    }
+
+    /// The escalation half of the enter error paths, shared by both wait
+    /// modes. True means the ring is unusable and the worker must stop.
+    fn noteEnterError(self: *Worker, enter_errors: *u32, name: []const u8) bool {
+        enter_errors.* += 1;
+        if (enter_errors.* <= 3 or enter_errors.* % 4096 == 0)
+            sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, name });
+        if (enter_errors.* > 64) {
+            sys.err("worker {d}: ring unusable, stopping", .{self.id});
+            self.shared.stop.store(true, .release);
+            return true;
+        }
+        sys.sleepMs(5);
+        return false;
+    }
+
+    /// Flush and wait with the 6.12 two-stage arg: hold the wait open
+    /// `min_wait_us` to collect up to a batch, then hold for the first
+    /// completion until the next tick deadline. Returns the raw errno;
+    /// `run` decides what each value means.
+    fn enterTwoStage(self: *Worker, min_wait_us: u32) linux.E {
+        const to_submit = self.ring.flush_sq();
+        // Freshly read rather than `self.now`, which is one wait stale. A
+        // deadline already passed gives a zero timespec: an immediate TIME
+        // return, and the clock check below the wait runs the tick.
+        const remain = self.next_tick -| sys.nowMs();
+        self.tick_ts = .{
+            .sec = @intCast(remain / 1000),
+            .nsec = @intCast((remain % 1000) * 1_000_000),
+        };
+        return linux.errno(sys.enterExt(self.ring.fd, to_submit, CQE_BATCH, min_wait_us, &self.tick_ts));
     }
 
     fn dispatch(self: *Worker, cqe: linux.io_uring_cqe) void {
@@ -668,6 +725,14 @@ pub const Worker = struct {
 
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
+        self.runTick();
+        self.armTick();
+    }
+
+    /// The tick's work, apart from how the tick fires: an armed
+    /// IORING_OP_TIMEOUT completing (`onTick`), or `run`'s clock check when
+    /// `min_wait` makes the tick the wait's outer bound.
+    fn runTick(self: *Worker) void {
         if (self.has_tcp) {
             var idx = self.conn_wheel.advance(self.conns.items, self.now);
             while (idx != NIL) {
@@ -691,7 +756,6 @@ pub const Worker = struct {
         }
         // Connections that outlive the drain window are cut off.
         if (self.draining and self.now >= self.drain_deadline) self.forceClose();
-        self.armTick();
     }
 
     fn onWake(self: *Worker, cqe: linux.io_uring_cqe) void {
