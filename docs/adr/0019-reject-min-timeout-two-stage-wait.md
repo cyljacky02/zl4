@@ -13,8 +13,11 @@ the tick at idle.
 **Decision: rejected.** The mechanism works exactly as designed — that was
 never the question after the kernel profile. It fails because the syscalls it
 removes were already free, so its latency window buys nothing and costs the
-closed loop real throughput. ADR-0011's bar — a measured win — was set as the
-criterion in advance and was not met at any window tried.
+closed loop real throughput. The criterion, committed on issue #36 before the
+first run: adopt only if some window gives cqes/enters ≥1.5x AND a p99 penalty
+≤10% AND CPU per request down ≥5%. Both windows pass the first two (15.7x; no
+p99 penalty at all) and fail the third by its whole margin (−0.4% / +0.3%) —
+and that third gate is ADR-0011's bar, which is the one that matters.
 
 ## The measurement
 
@@ -24,7 +27,14 @@ tally. Implementation and rig are archived on branch `bench/min-wait`
 sigmask-size argument that `EXT_ARG` repurposes), a unit test pinning the
 kernel's three wait behaviors, and `bench/minwait.sh` running off/200µs/50µs
 in one CI job so every comparison is same-population. Three runs on kernel
-6.17, one worker, 50 conns × 64 B rr, medians:
+6.17, one worker, 50 conns × 64 B rr, medians. Two deviations from the plan as
+committed on the issue, stated: the issue's setup said `workers = nproc`, and
+the rig ran **one worker** (the zc-rig precedent — it concentrates every
+completion on one ring, which is the cleanest batching signal and the
+strictest test of the latency cost; the per-worker mechanism is
+worker-count-independent); and the issue said the measurement workflow would
+merge with this ADR, but `minwait.yml` references a knob `main` does not
+carry, so it stays on the branch with everything else.
 
 | | off | `min_wait 200us` | `min_wait 50us` |
 |---|---|---|---|
@@ -51,8 +61,9 @@ that was verified per-variant, not assumed.
   budget is the TCP packet path the window cannot touch.
 - **Two predictions failed, and they failed in opposite directions.** p99 was
   predicted to degrade with p50; it *tightened* instead (batching smooths the
-  tail while shifting the whole distribution right), so the Track C question
-  "does it hurt p99" gets a clean no. Bulk was predicted to drop 0–15% and
+  tail while shifting the whole distribution right), so the Track C question —
+  the kernel-feature table this experiment came from, quoted on issue #36 —
+  of "does it hurt p99" gets a clean no. Bulk was predicted to drop 0–15% and
   dropped 24–28% — at ~60k CQEs/s the window stalls the send pipeline on
   every wake, and that price alone would sink the default even if rr broke
   even.
