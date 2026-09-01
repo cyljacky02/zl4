@@ -742,7 +742,10 @@ Exercised end to end against real backends on Linux 6.18:
   byte-exact in each direction, every buffer returned
 * No descriptor leak after a thousand connections (13 fds at rest)
 
-Not yet exercised: **IPv6 end to end** — parsing, formatting and PROXY
-protocol v6 encoding are unit-tested, but the test environment has no IPv6
-stack, so the socket path is unproven. There is no epoll fallback and no
-runtime configuration reload.
+IPv6 TCP is exercised end to end in CI (2026-09-01, `bench/ipv6.sh`): a
+`[::1]` listener with PROXY v2 relaying to a `[::1]` upstream, echoes
+byte-exact, and the v2 IPv6 header — family byte, 36-byte address block,
+both addresses, destination port — decoded by an independent receiver
+rather than zl4's own encoder. IPv6 UDP, v6 `hash` balancing and PROXY v1's
+v6 form remain unit-tested only. There is no epoll fallback and no runtime
+configuration reload.
