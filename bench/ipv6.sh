@@ -25,6 +25,9 @@ trap cleanup EXIT
 fail() { echo "IPV6-FAIL: $*"; exit 1; }
 
 # The receiver: decode PROXY v2 independently of zl4's encoder, then echo.
+# Note the loopback limit: src == dst == ::1, so a swapped address pair
+# would pass — the port fields, the 36-byte length and the family byte are
+# what actually pin the layout here.
 python3 - > "$LOGS/receiver.log" 2>&1 <<'EOF' &
 import socket, struct, sys
 
@@ -84,6 +87,7 @@ for i in $(seq 1 25); do
     kill -0 $SRV 2>/dev/null || { cat "$LOGS/receiver.log"; fail "receiver exited at startup"; }
     sleep 0.2
 done
+grep -q "^ready" "$LOGS/receiver.log" || fail "receiver never became ready"
 
 $ZL4 -c conf/zl4-v6.conf > "$LOGS/zl4.log" 2>&1 &
 ZLP=$!
@@ -96,9 +100,12 @@ done
 grep -qE 'listen tcp \[[0-9a-fA-F:]+\]:8404' "$LOGS/zl4.log" || { cat "$LOGS/zl4.log"; fail "zl4 did not report the v6 listener"; }
 
 # Three round trips over real v6 sockets, echo verified byte-for-byte.
+# /dev/tcp is a bash-only feature and takes the bare address (getaddrinfo
+# resolves "::1"); the bracketed form would not work. `timeout` bounds the
+# read so a relay stall fails the test instead of idling out the CI job.
 for i in 1 2 3; do
     msg="ipv6 end to end $i $(date +%s%N)"
-    reply=$(exec 3<>"/dev/tcp/::1/8404" && printf '%s\n' "$msg" >&3 && head -1 <&3 && exec 3<&- 3>&-)
+    reply=$(timeout 10 bash -c 'exec 3<>"/dev/tcp/::1/8404" && printf "%s\n" "$1" >&3 && head -1 <&3' _ "$msg")
     [ "$reply" = "$msg" ] || fail "echo mismatch on conn $i: sent '$msg' got '$reply'"
 done
 
