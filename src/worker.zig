@@ -524,6 +524,31 @@ pub const Worker = struct {
         self.stats.buf_exhausted.inc();
     }
 
+    /// Remove every parked entry naming `ci` before its slot is recycled.
+    /// The list is singly linked *through the connections themselves*, so a
+    /// freed slot's zeroed link would truncate the chain and strand every
+    /// entry behind it with `in_rearm` still set — never re-armed, never
+    /// re-parkable. ADR-0007 learned the same lesson for the timer wheel;
+    /// the close path is cold, so a walk is the cheap correct answer here.
+    pub fn unparkConn(self: *Worker, ci: u32) void {
+        var node = self.rearm_head;
+        var prev: u32 = NIL;
+        while (node != NIL) {
+            const nc = self.conns.at(node >> 1);
+            const ndir: u1 = @intCast(node & 1);
+            const next = nc.rearm_next[ndir];
+            if (node >> 1 == ci) {
+                nc.dirs[ndir].flags.in_rearm = false;
+                nc.rearm_next[ndir] = NIL;
+                if (prev == NIL)
+                    self.rearm_head = next
+                else
+                    self.conns.at(prev >> 1).rearm_next[@intCast(prev & 1)] = next;
+            } else prev = node;
+            node = next;
+        }
+    }
+
     fn drainRearm(self: *Worker) void {
         var node = self.rearm_head;
         self.rearm_head = NIL;
@@ -581,7 +606,17 @@ pub const Worker = struct {
 
             // Publish reclaimed buffers once per iteration, then wake anyone
             // that stalled waiting for them.
-            if (self.br.flush() and self.rearm_head != NIL) self.drainRearm();
+            // Re-arm buffer-starved receives only once the ring has real
+            // headroom: re-arming into a still-dry arena completes ENOBUFS
+            // and re-parks, one no-op submission and completion per parked
+            // connection per loop — ~100k/s of pure spin derived from
+            // ADR-0017's exhaustion window (#28). `starved()` exists for
+            // exactly this judgement. Every availability increase passes
+            // through a flush, so a skipped re-arm is always retried on the
+            // flush that crosses the threshold; the wait is bounded by the
+            // holders' own recv_high pauses and, at worst, the idle reap
+            // releasing them.
+            if (self.br.flush() and self.rearm_head != NIL and !self.br.starved()) self.drainRearm();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel

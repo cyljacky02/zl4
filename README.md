@@ -466,7 +466,7 @@ across workers. Counters worth watching:
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, no session, or backlogged. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, no session, backlogged, or lost to a signal on send. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |

@@ -378,7 +378,10 @@ fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
     if (s.inflight > 0) s.inflight -= 1;
     if (cqe.res < 0) {
         switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
-            .CANCELED, .INTR => {},
+            .CANCELED => {},
+            // A datagram lost to a signal is a shed datagram like any
+            // other: UDP's honest answer is to count it, not retry (#30).
+            .INTR => w.stats.udp_dropped.inc(),
             else => w.stats.io_errors.inc(),
         }
     }
