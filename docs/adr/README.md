@@ -39,6 +39,7 @@ loopback.
 | [0016](0016-defer-reuseport-cbpf-steering.md) | `SO_ATTACH_REUSEPORT_CBPF` steering: built, measured on a NIC, off by default |
 | [0017](0017-zero-copy-accounting-and-enomem-backoff.md) | Zero-copy pins count against `recv_high`; ENOMEM means back off, not close |
 | [0018](0018-partial-zero-copy-prefix-pins-its-buffer.md) | Zero-copy corruption: pin the partial prefix; a slot is busy until its notification |
+| [0019](0019-reject-min-timeout-two-stage-wait.md) | Reject the 6.12 two-stage wait: a 19x syscall cut that buys zero CPU |
 
 ## Reading the numbers
 
