@@ -58,6 +58,17 @@ a pin or pending bit exists only while a notification is owed, and
 What would make us abandon this: a post-fix run with `corrupt > 0` — and
 the corrupt-id line it prints now says where to look next.
 
-## Results
+## Results (runs 33463555610, 33463561900, 33463568397, 33463574753, 33463581401)
 
-*(To be appended from the runs.)*
+All four predictions met, five runs for five. `corrupt=0` in every
+phase A and phase B verification — against a nine-of-nineteen base rate,
+~4% likely by luck. `zl4_zc_partial` armed 246–1,122 times per run: the
+hazards keep happening and keep being defused, which is the counter doing
+its job. Phase E sat at 1602–1749 MB/s, straddling
+the floor of the runner era's 1617–1951 band (a 0.9% undershoot at the
+low end, which two samples cannot resolve — prediction 3 asked for
+nothing resolvable, and nothing is). `bufs_held` returned to zero after every hold phase — no
+deferred release leaked — and the stale counters stayed zero throughout.
+The corrupt-id classifier never had anything to name. Both mechanisms are
+closed; the verifier that found them stays in the rig as their permanent
+regression test.
