@@ -64,6 +64,17 @@ pub const Dir = struct {
     tail: u16 = NILB,
     /// Buffers owned by an in-flight zero-copy send, released on notification.
     zc: [ZC_SLOTS]u16 = [_]u16{NILB} ** ZC_SLOTS,
+    /// The buffer whose *sent prefix* each slot's send left kernel-referenced
+    /// while the buffer itself stayed in the backlog — pinned in the ring
+    /// until that slot's notification unpins it (#24).
+    zc_pin: [ZC_SLOTS]u16 = [_]u16{NILB} ** ZC_SLOTS,
+    /// Bit i set while slot i's notification is owed. This — not the chain —
+    /// is what makes a slot busy: a send that parks no whole buffer leaves
+    /// `zc[i] == NILB` with its notification still pending, and re-picking
+    /// that slot aliases it, so notification 1 releases send 2's in-flight
+    /// chain. That aliasing predates the #24 pin work and was reachable the
+    /// whole time zero-copy has existed here.
+    zc_pending: u8 = 0,
     /// Scatter/gather context borrowed for a multi-chunk send.
     sctx: u32 = NIL,
     queued: u32 = 0,
@@ -456,14 +467,17 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
     var slot: u16 = 0xFFFF;
     if (lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min) {
-        // A slot found free here is genuinely free only because `send_busy`
-        // serialises one in-flight send per direction: the slot is not
-        // written until `consume` runs at completion time, so that flag is
-        // its whole reservation. A second concurrent send per direction
-        // would alias a slot and leak its chain (issue #22); `consume`
-        // asserts the invariant at the fill site.
-        for (d.zc, 0..) |h, i| {
-            if (h == NILB) {
+        // A slot is free only when no notification is owed on it. Picking on
+        // the chain instead (`zc[i] == NILB`) aliased any slot whose send
+        // parked no whole buffer — the single-buffer partial, the common
+        // case — and its notification then released the next send's
+        // in-flight chain. `send_busy` still serialises the window between
+        // submission and the byte-count completion that sets the bit
+        // (issue #22); `consume` asserts the chain invariant at the fill
+        // site.
+        for (0..ZC_SLOTS) |i| {
+            if ((d.zc_pending >> @intCast(i)) & 1 == 0) {
+                std.debug.assert(d.zc[i] == NILB and d.zc_pin[i] == NILB);
                 slot = @intCast(i);
                 break;
             }
@@ -532,6 +546,14 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             d.queued -= @intCast(releaseHeldChain(w, dir, d.zc[slot]));
             d.zc[slot] = NILB;
         }
+        // The partially-sent buffer this send left in the backlog is safe to
+        // recycle now; the unpin performs any release that was deferred.
+        if (slot < ZC_SLOTS and d.zc_pin[slot] != NILB) {
+            w.br.unpin(d.zc_pin[slot]);
+            d.zc_pin[slot] = NILB;
+        }
+        // Only now is the slot free for the next send.
+        if (slot < ZC_SLOTS) d.zc_pending &= ~(@as(u8, 1) << @intCast(slot));
         // The accounting these pages were charged to has room again.
         d.flags.zc_backoff = false;
         if (!wrk.hasMore(cqe)) c.refs -= 1;
@@ -545,6 +567,9 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     const more = wrk.hasMore(cqe);
     if (!more) c.refs -= 1;
+    // Any zero-copy completion that owes a notification — success, partial,
+    // or error — keeps its slot busy until that notification arrives.
+    if (slot < ZC_SLOTS and more) d.zc_pending |= @as(u8, 1) << @intCast(slot);
 
     d.flags.send_busy = false;
     if (d.sctx != NIL) {
@@ -638,10 +663,17 @@ fn consume(w: *Worker, d: *Dir, n0: u32, hold: ?u16) u32 {
             }
         } else {
             // A zero-copy send that ends inside a buffer leaves its sent
-            // prefix kernel-referenced while the buffer stays in the backlog
-            // — the precondition of issue #24. Counted so the hazard's
-            // frequency is measurable before the fix is designed.
-            if (hold != null) w.stats.zc_partial.inc();
+            // prefix kernel-referenced while the buffer stays in the
+            // backlog. Pin it: whatever chain the buffer moves through from
+            // here, its release to the kernel defers until this slot's
+            // notification says the prefix is off the wire (#24). The
+            // counter keeps measuring how often the hazard arms.
+            if (hold) |s2| {
+                std.debug.assert(d.zc_pin[s2] == NILB);
+                w.br.pin(b);
+                d.zc_pin[s2] = b;
+                w.stats.zc_partial.inc();
+            }
             w.br.off[b] += n;
             w.br.len[b] -= n;
             d.queued -= n;
@@ -729,6 +761,15 @@ fn maybeFree(w: *Worker, ci: u32) void {
         for (&d.zc) |*h| {
             if (h.* != NILB) _ = releaseHeldChain(w, @intCast(di), h.*);
             h.* = NILB;
+        }
+        // refs == 0 means every notification arrived, each notification
+        // unpins its slot's partial buffer and clears its pending bit — so
+        // neither can survive to here.
+        std.debug.assert(d.zc_pending == 0);
+        d.zc_pending = 0;
+        for (&d.zc_pin) |*p| {
+            std.debug.assert(p.* == NILB);
+            p.* = NILB;
         }
         if (d.sctx != NIL) {
             w.sendctx.free(d.sctx);

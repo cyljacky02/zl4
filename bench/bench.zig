@@ -534,11 +534,43 @@ const SlowConn = struct {
     held: bool = false,
     corrupt: u64 = 0,
     first_bad: u64 = std.math.maxInt(u64),
+    /// The first corrupt bytes as received, for source identification: the
+    /// pattern is invertible, so whatever stream the bytes actually belong
+    /// to can be named rather than guessed at.
+    bad_actual: [32]u8 = undefined,
+    bad_len: usize = 0,
 
     inline fn reading(c: *const SlowConn) bool {
         return c.stall_until == 0 or c.resumed;
     }
 };
+
+/// Name the source of a corrupt region: brute-match the captured bytes
+/// against every connection's pattern at every offset. A 16-byte match is
+/// conclusive (collision odds are negligible against ~10^8 candidates).
+fn classifyBad(conns: []SlowConn, total: usize, victim: usize) void {
+    const c = &conns[victim];
+    if (c.bad_len < 16) return;
+    var seed: usize = 0;
+    while (seed < conns.len) : (seed += 1) {
+        var o: usize = 0;
+        while (o + 16 <= total) : (o += 1) {
+            if (c.bad_actual[0] != pat(seed, o)) continue;
+            var j: usize = 1;
+            while (j < 16) : (j += 1) {
+                if (c.bad_actual[j] != pat(seed, o + j)) break;
+            }
+            if (j == 16) {
+                out("slowread corrupt-id: conn {d} at {d} carries conn {d}'s bytes for offset {d} (delta {d})", .{
+                    victim, c.first_bad, seed, o,
+                    @as(i64, @intCast(o)) - @as(i64, @intCast(c.first_bad)),
+                });
+                return;
+            }
+        }
+    }
+    out("slowread corrupt-id: conn {d} at {d} carries bytes matching no connection's pattern", .{ victim, c.first_bad });
+}
 
 fn failConn(c: *SlowConn, errors: *u64, done: *usize) void {
     errors.* += 1;
@@ -676,7 +708,12 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                     for (buf[0..r], 0..) |b, j| {
                         if (b != pat(idx, c.got + j)) {
                             c.corrupt += 1;
-                            if (c.first_bad == std.math.maxInt(u64)) c.first_bad = c.got + j;
+                            if (c.first_bad == std.math.maxInt(u64)) {
+                                c.first_bad = c.got + j;
+                                const take = @min(@as(usize, 32), r - j);
+                                @memcpy(c.bad_actual[0..take], buf[j..][0..take]);
+                                c.bad_len = take;
+                            }
                         }
                     }
                     c.got += r;
@@ -700,10 +737,11 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
     var corrupt: u64 = 0;
     var first_bad: u64 = std.math.maxInt(u64);
     var verified: u64 = 0;
-    for (conns) |*c| {
+    for (conns, 0..) |*c, ci| {
         corrupt += c.corrupt;
         verified += c.got;
         if (c.first_bad < first_bad) first_bad = c.first_bad;
+        if (c.corrupt > 0) classifyBad(conns, total, ci);
     }
     const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
     out("slowread conns={d} bytes={d} mode={s}: verified={d} corrupt={d} first_bad={d} errors={d} in {d:.2}s", .{

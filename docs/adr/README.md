@@ -38,6 +38,7 @@ loopback.
 | [0015](0015-terminate-tcp-xdp-is-a-different-product.md) | zl4 terminates TCP; XDP forwarding is a different product |
 | [0016](0016-defer-reuseport-cbpf-steering.md) | `SO_ATTACH_REUSEPORT_CBPF` steering: built, measured on a NIC, off by default |
 | [0017](0017-zero-copy-accounting-and-enomem-backoff.md) | Zero-copy pins count against `recv_high`; ENOMEM means back off, not close |
+| [0018](0018-partial-zero-copy-prefix-pins-its-buffer.md) | Zero-copy corruption: pin the partial prefix; a slot is busy until its notification |
 
 ## Reading the numbers
 
