@@ -579,7 +579,12 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     if (cqe.res < 0) {
         switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
-            .CANCELED, .INTR => {},
+            .CANCELED => {},
+            // Nothing was consumed and the backlog is intact, but nothing
+            // else re-kicks a direction whose send just vanished — without
+            // this the relay stalls until an unrelated completion or the
+            // idle reap (#30).
+            .INTR => kick(w, ci, dir),
             .NOMEM => if (slot < ZC_SLOTS) {
                 // MSG_ZEROCOPY's optmem accounting refusing more pinned
                 // pages: transient pressure, the moral equivalent of
@@ -781,6 +786,10 @@ fn maybeFree(w: *Worker, ci: u32) void {
         c.acquired = false;
     }
     w.conn_wheel.remove(w.conns.items, ci);
+    // A slot must leave the buffer-starvation list before it can be
+    // recycled, or the reused slot's zeroed link truncates the chain and
+    // strands everything parked behind it (#28's review).
+    if (c.dirs[0].flags.in_rearm or c.dirs[1].flags.in_rearm) w.unparkConn(ci);
     c.state = .free;
     w.conns.free(ci);
 }
