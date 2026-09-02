@@ -447,6 +447,16 @@ interrupts (100–180 packets per one) and per-core lands at plain
 measured win is a few percent of throughput on a box already saturated past
 the per-queue delivery ceiling.
 
+**`napi_tracking`** picks who maintains the busy poll's list of NIC queues
+(`dynamic`, the 6.8 default: the kernel re-learns an id on every poll arm and
+expires it after 60 s idle; `static`, Linux 6.13+: the worker registers the
+ids itself, probed via `SO_INCOMING_NAPI_ID` on each accept and upstream
+connect). The poll loop is identical either way — static removes the
+per-event bookkeeping and makes the polled set independent of traffic
+history. Needs `napi_busy_poll`; refused at startup, not ignored, on a
+pre-6.13 kernel. Mechanics verified; the performance A/B against `dynamic`
+is pending a rental (issue #47).
+
 **System limits** worth raising for large deployments:
 
 ```
