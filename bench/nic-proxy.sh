@@ -547,18 +547,19 @@ sssummary)
   TAG=$1
   for f in "/tmp/nic-$TAG".ss[0-9]*; do
     [ -s "$f" ] || continue
-    # `ss -i` prints each socket's tcp_info on the line after its ESTAB line
-    # (or on the same line, in some iproute2 versions); the field patterns
-    # below are matched on every line, so either layout parses.
+    # `ss -i` prints each socket's tcp_info on the line after its address
+    # line (or on the same line, in some iproute2 versions), and with a
+    # state filter it omits the State column entirely — so sockets are
+    # counted by their `rto:` field, which every tcp_info line carries, and
+    # the field patterns are matched on every line so either layout parses.
     awk -v n="${f##*.ss}" '
-      /^ESTAB/ { socks++ }
       {
         for (i = 1; i <= NF; i++) {
           if ($i ~ /^retrans:/) { split(substr($i, 9), r, "/"); cur += r[1]; tot += r[2]; if (r[2] > 0) sr++ }
           else if ($i ~ /^lost:/) lost += substr($i, 6)
           else if ($i ~ /^unacked:/) { if (substr($i, 9) > 0) un++ }
           else if ($i ~ /^backoff:/) { if (substr($i, 9) > 0) bo++ }
-          else if ($i ~ /^rto:/) { v = substr($i, 5) + 0; if (v > rtomax) rtomax = v; if (v >= 400) rtohi++ }
+          else if ($i ~ /^rto:/) { socks++; v = substr($i, 5) + 0; if (v > rtomax) rtomax = v; if (v >= 400) rtohi++ }
           else if ($i ~ /^cwnd:/) { v = substr($i, 6) + 0; if (cwmin == "" || v < cwmin) cwmin = v }
         }
       }
