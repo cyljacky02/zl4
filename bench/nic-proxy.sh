@@ -22,6 +22,9 @@
 #   start <tag> <conf> <W>      start one zl4, masked to cores 0..W-1
 #   startsplit <tag> <W> <conf-prefix>
 #                               start W single-worker zl4s, each taskset to one core
+#   startproc <tag> <W> <cmd...>
+#                               start any other contender masked to cores 0..W-1,
+#                               collecting its forked children into the pid file
 #   snap <tag> <phase> <W>      sample CPU, per-thread and softirq counters
 #   report <tag> <W>            print the deltas between phases 0 and 1
 #   stop <tag>                  kill whatever `start`/`startsplit` left running
@@ -373,6 +376,28 @@ startsplit)
   echo "started $(wc -l < "/tmp/nic-$TAG.pids") pids"
   ;;
 
+# A contender that is not zl4, under the same mask and the same accounting.
+# `snap`/`report` read /tmp/nic-<tag>.pids and do not care what the pids are,
+# so the three-way comparison reuses the whole sampling path unchanged — the
+# only thing this adds is starting an arbitrary command and collecting the
+# processes it forked. One level of children is enough for every contender
+# used so far: nginx forks its workers directly from the master, haproxy and
+# zl4 stay single-process (threads are inside the pid). Collected AFTER the
+# settle sleep, because nginx forks workers during startup and a list taken
+# too early would leave the workers out of the CPU accounting — the per-core
+# efficiency figure would then divide by the master's near-zero jiffies and
+# report a contender several times cheaper than it is.
+startproc)
+  TAG=$1; W=$2; shift 2
+  taskset -c "0-$(( W - 1 ))" "$@" > "/tmp/nic-$TAG.log" 2>&1 &
+  echo $! > "/tmp/nic-$TAG.pids"
+  sleep 2
+  P=$(cat "/tmp/nic-$TAG.pids")
+  kill -0 "$P" 2>/dev/null || { echo "$1 failed to start:" >&2; cat "/tmp/nic-$TAG.log" >&2; exit 1; }
+  pgrep -P "$P" >> "/tmp/nic-$TAG.pids" 2>/dev/null
+  echo "started $(wc -l < "/tmp/nic-$TAG.pids") pids"
+  ;;
+
 # --- sampling ----------------------------------------------------------------
 # Each snapshot records the proxy host's own monotonic clock. The load runs on
 # the other host, so the sampling window is bracketed by two ssh round-trips and
@@ -476,12 +501,17 @@ stop)
   TAG=$1
   [ -r "/tmp/nic-$TAG.pids" ] && while read -r P; do kill "$P" 2>/dev/null; done < "/tmp/nic-$TAG.pids"
   sleep 1
+  # The safety net covers every contender `startproc` is used for, for the
+  # same reason it covers zl4: an orphaned proxy keeps the listen port and the
+  # next start would run against two of them, reporting the number as one.
   pkill -x zl4 2>/dev/null
+  pkill -x nginx 2>/dev/null
+  pkill -x haproxy 2>/dev/null
   echo "stopped"
   ;;
 
 *)
-  echo "usage: nic-proxy.sh <iface|info|tune|untune|start|startsplit|snap|report|stop> ..." >&2
+  echo "usage: nic-proxy.sh <iface|info|tune|untune|start|startsplit|startproc|snap|report|stop> ..." >&2
   exit 2
   ;;
 esac

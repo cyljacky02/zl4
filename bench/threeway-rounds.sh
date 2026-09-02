@@ -1,0 +1,128 @@
+#!/bin/bash
+# Drive threeway.sh across several fresh invocations and aggregate — the same
+# correction nic-rounds.sh applies to nic.sh, for the same reason: repeats
+# inside one invocation share process state and page placement, and their
+# spread understates the real error bar. Each round is a fresh invocation with
+# the contender order rotated, so drift over the life of the box does not land
+# on whichever contender always runs first.
+#
+# A gap is only real if it is large against the min-max spread reported here.
+#
+# Usage: bench/threeway-rounds.sh [workers]   PROXY=<ip> required.
+#   WORKLOAD=rr|churn|bulk, ROUNDS=n, REPEATS=n, CONNS/SIZE/BULK_MB/SECS
+#   pass through to threeway.sh.
+set -u
+
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+W=${1:-8}
+REPEATS=${REPEATS:-1}
+WORKLOAD=${WORKLOAD:-rr}
+OUT=$(mktemp)
+
+: "${PROXY:?set PROXY to the VPC address of the proxy host}"
+
+CONTENDERS=${CONTENDERS:-"zl4 nginx haproxy"}
+read -r -a CARR <<< "$CONTENDERS"
+NC=${#CARR[@]}
+[ "$NC" -ge 1 ] || { echo "CONTENDERS is empty" >&2; exit 1; }
+ORDERS=()
+for (( i = 0; i < NC; i++ )); do
+  rot=""
+  for (( j = 0; j < NC; j++ )); do rot="$rot ${CARR[(i + j) % NC]}"; done
+  ORDERS+=("${rot# }")
+done
+NORDERS=${#ORDERS[@]}
+
+ROUNDS=${ROUNDS:-$NORDERS}
+if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
+  echo "!! ROUNDS=$ROUNDS is not a multiple of the $NORDERS contender orders: the first" >&2
+  echo "!! $(( ROUNDS % NORDERS )) contender(s) lead more often than the rest, which is the" >&2
+  echo "!! bias the rotation exists to remove. Use a multiple of $NORDERS." >&2
+fi
+
+# Full output preserved for diagnosis, filtered view to the terminal — the
+# same split nic-rounds.sh makes, for the same reason.
+FULL=${FULL:-/tmp/threeway-rounds-full.log}
+: > "$FULL"
+
+for r in $(seq 1 "$ROUNDS"); do
+  O=${ORDERS[$(( (r - 1) % NORDERS ))]}
+  echo "--- round $r/$ROUNDS   order: $O ---"
+  echo "--- round $r/$ROUNDS   order: $O ---" >> "$FULL"
+  ORDER="$O" REPEATS="$REPEATS" WORKLOAD="$WORKLOAD" bash "$B/threeway.sh" "$W" 2>&1 \
+    | tee -a "$FULL" \
+    | grep -E '^RESULT|^        !!|^!!' | tee -a "$OUT" | sed 's/^RESULT /    /'
+done
+echo "(full per-run detail in $FULL)"
+
+case "$WORKLOAD" in
+  rr)    UNIT="req/s" ;;
+  churn) UNIT="conn/s" ;;
+  bulk)  UNIT="MB/s" ;;
+esac
+
+echo
+echo "=== $ROUNDS fresh invocations, $WORKLOAD at $W workers, over a NIC ==="
+echo "contenders: $CONTENDERS"
+for METRIC in RESULT RESULTEFF RESULTP99 RESULTCPU; do
+case $METRIC in
+  RESULT)    echo "--- throughput ($UNIT) at this load point ---" ;;
+  RESULTEFF) echo; echo "--- per-core efficiency ($UNIT per core of proxy cpu): the primary figure ---" ;;
+  RESULTP99) [ "$WORKLOAD" = bulk ] && continue
+             echo; echo "--- worst p99 (us) at this load point: lower is better ---" ;;
+  RESULTCPU) echo; echo "--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---" ;;
+esac
+grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CONTENDERS" '
+  # Same rules as nic-rounds.sh: a gap between contenders not asked for is not
+  # printed; a gap whose two sides were asked for but did not both run is NOT
+  # zero and says so.
+  function gap(a, b, note) {
+    if (!(a in R) && !(b in R)) return
+    if (!(a in M) || !(b in M)) {
+      printf "%-8s -> %-9s   n/a     !! %s did not run; this gap was NOT measured\n", \
+        a, b, (a in M) ? b : a
+      return
+    }
+    printf "%-8s -> %-9s %+.1f%%   <- %s\n", a, b, (M[b] - M[a]) * 100 / M[a], note
+  }
+  { k = $2; c = ++n[k]; v[k SUBSEP c] = $3 }
+  END {
+    nc = split(cases, order, " ")
+    for (o = 1; o <= nc; o++) {
+      m = order[o]; R[m] = 1; c = n[m]
+      if (!c) continue
+      for (i = 1; i <= c; i++)
+        for (j = i + 1; j <= c; j++)
+          if (v[m SUBSEP j] < v[m SUBSEP i]) {
+            t = v[m SUBSEP i]; v[m SUBSEP i] = v[m SUBSEP j]; v[m SUBSEP j] = t
+          }
+      med = (c % 2) ? v[m SUBSEP (c + 1) / 2] : int((v[m SUBSEP c / 2] + v[m SUBSEP c / 2 + 1]) / 2 + 0.5)
+      M[m] = med
+      printf "%-10s n=%d  median %8d  min %8d  max %8d  spread %.1f%%\n", \
+        m, c, med, v[m SUBSEP 1], v[m SUBSEP c], \
+        (v[m SUBSEP c] ? (v[m SUBSEP c] - v[m SUBSEP 1]) * 100 / v[m SUBSEP c] : 0)
+      agg[++na] = sprintf("AGG %s %s %d %d %d %d", metric, m, c, med, v[m SUBSEP 1], v[m SUBSEP c])
+    }
+    printf "\n"
+    gap("zl4",   "nginx",   "nginx against zl4")
+    gap("zl4",   "haproxy", "haproxy against zl4")
+    gap("nginx", "haproxy", "haproxy against nginx")
+    for (i = 1; i <= na; i++) print agg[i]
+  }
+'
+done
+
+cat <<'NOTES'
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.
+NOTES
+rm -f "$OUT"
