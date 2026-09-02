@@ -6,9 +6,11 @@ window expires empty — keep waiting for the first completion until an outer
 bound `T`, with no context switch on the transition. Folded into zl4's loop
 (`min_wait <us>`), the window becomes a batching stage in front of every wait
 and the maintenance tick becomes the outer bound, replacing the permanently
-armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:497`) — one SQE, CQE and
+armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:508`) — one SQE, CQE and
 dispatch per `tick_ms` per worker gone, an empty wait's ETIME standing in for
-the tick at idle.
+the tick at idle. *(Line reference corrected 2026-09-02: `:497` was exact
+when written, pushed down by the recv-bundle work for issue #43; `armTick`
+itself is unchanged.)*
 
 **Decision: rejected.** The mechanism works exactly as designed — that was
 never the question after the kernel profile. It fails because the syscalls it
@@ -78,4 +80,8 @@ terms the only reopening evidence would be a profile showing enter overhead
 grown to real single digits, and the 2026-08-31 kernel profile shows the
 opposite. `IORING_RECVSEND_BUNDLE` (Track C, 6.10) remains the structural
 change that could actually move the packet-path budget; it is unrelated to
-this wait shape and unaffected by this rejection.
+this wait shape and unaffected by this rejection. *(Measured 2026-09-02:
+it does — a 13x CQE cut and double-digit CPU-per-byte savings on bulk,
+where this ADR's 19x enter cut bought nothing. ADR-0020 has the numbers;
+the contrast between the two results is the cleanest evidence yet for
+which per-op costs are real.)*
