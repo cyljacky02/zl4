@@ -48,7 +48,7 @@ fn nowNs() u64 {
 }
 
 fn setupBpf(a: i32, b: i32) !void {
-    var attr: [128]u8 align(8) = [_]u8{0} ** 128;
+    var attr: [128]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, attr[0..4], BPF_MAP_TYPE_SOCKMAP, .little);
     std.mem.writeInt(u32, attr[4..8], 4, .little);
     std.mem.writeInt(u32, attr[8..12], 4, .little);
@@ -101,7 +101,7 @@ fn tcpPair(port: u16) !Pair {
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, 0x7f000001),
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
     if (linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in))) != .SUCCESS)
         return error.Bind;

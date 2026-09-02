@@ -216,7 +216,7 @@ pub fn ignoreSigpipe() void {
 /// Compact, copyable socket address: 24 bytes instead of the 128-byte
 /// `sockaddr_storage`. At a million UDP sessions that difference is 100 MiB.
 pub const Addr = extern struct {
-    ip: [16]u8 align(8) = [_]u8{0} ** 16,
+    ip: [16]u8 align(8) = @splat(0),
     port: u16 = 0,
     family: u16 = 0,
     scope: u32 = 0,
@@ -276,7 +276,7 @@ pub const Addr = extern struct {
                 .family = AF_INET,
                 .port = std.mem.nativeToBig(u16, self.port),
                 .addr = @bitCast(self.ip[0..4].*),
-                .zero = [_]u8{0} ** 8,
+                .zero = @splat(0),
             };
             return @sizeOf(posix.sockaddr.in);
         }
@@ -301,7 +301,7 @@ pub const Addr = extern struct {
                 .family = AF_INET,
                 .port = std.mem.nativeToBig(u16, self.port),
                 .addr = @bitCast(self.ip[0..4].*),
-                .zero = [_]u8{0} ** 8,
+                .zero = @splat(0),
             };
             return @sizeOf(posix.sockaddr.in);
         }
@@ -459,9 +459,9 @@ pub const Addr = extern struct {
             }
         }
 
-        var head: [16]u8 = [_]u8{0} ** 16;
+        var head: [16]u8 = @splat(0);
         var head_len: usize = 0;
-        var tail_buf: [16]u8 = [_]u8{0} ** 16;
+        var tail_buf: [16]u8 = @splat(0);
         var tail_len: usize = 0;
         var after_gap = false;
 

@@ -63,11 +63,11 @@ pub const Dir = struct {
     head: u16 = NILB,
     tail: u16 = NILB,
     /// Buffers owned by an in-flight zero-copy send, released on notification.
-    zc: [ZC_SLOTS]u16 = [_]u16{NILB} ** ZC_SLOTS,
+    zc: [ZC_SLOTS]u16 = @splat(NILB),
     /// The buffer whose *sent prefix* each slot's send left kernel-referenced
     /// while the buffer itself stayed in the backlog — pinned in the ring
     /// until that slot's notification unpins it (#24).
-    zc_pin: [ZC_SLOTS]u16 = [_]u16{NILB} ** ZC_SLOTS,
+    zc_pin: [ZC_SLOTS]u16 = @splat(NILB),
     /// Bit i set while slot i's notification is owed. This — not the chain —
     /// is what makes a slot busy: a send that parks no whole buffer leaves
     /// `zc[i] == NILB` with its notification still pending, and re-picking

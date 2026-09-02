@@ -66,7 +66,7 @@ fn errName(rc: isize) []const u8 {
 // ---------------------------------------------------------------------------
 
 fn createSockmap(entries: u32) !i32 {
-    var attr: [64]u8 align(8) = [_]u8{0} ** 64;
+    var attr: [64]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, attr[0..4], BPF_MAP_TYPE_SOCKMAP, .little); // map_type
     std.mem.writeInt(u32, attr[4..8], 4, .little); // key_size
     std.mem.writeInt(u32, attr[8..12], 4, .little); // value_size (fd)
@@ -96,7 +96,7 @@ fn loadVerdict(map_fd: i32, attach_type: u32, log: []u8) !i32 {
     };
 
     const license = "Dual BSD/GPL";
-    var attr: [128]u8 align(8) = [_]u8{0} ** 128;
+    var attr: [128]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, attr[0..4], BPF_PROG_TYPE_SK_SKB, .little);
     std.mem.writeInt(u32, attr[4..8], @intCast(prog.len), .little);
     std.mem.writeInt(u64, attr[8..16], @intFromPtr(&prog), .little);
@@ -119,7 +119,7 @@ fn loadVerdict(map_fd: i32, attach_type: u32, log: []u8) !i32 {
 }
 
 fn attachProg(map_fd: i32, prog_fd: i32, attach_type: u32) !void {
-    var attr: [32]u8 align(8) = [_]u8{0} ** 32;
+    var attr: [32]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, attr[0..4], @intCast(map_fd), .little); // target_fd
     std.mem.writeInt(u32, attr[4..8], @intCast(prog_fd), .little); // attach_bpf_fd
     std.mem.writeInt(u32, attr[8..12], attach_type, .little);
@@ -131,7 +131,7 @@ fn attachProg(map_fd: i32, prog_fd: i32, attach_type: u32) !void {
 fn addSock(map_fd: i32, slot: u32, sock: i32) !void {
     var key = slot;
     var val = sock;
-    var attr: [40]u8 align(8) = [_]u8{0} ** 40;
+    var attr: [40]u8 align(8) = @splat(0);
     std.mem.writeInt(u32, attr[0..4], @intCast(map_fd), .little);
     std.mem.writeInt(u64, attr[8..16], @intFromPtr(&key), .little);
     std.mem.writeInt(u64, attr[16..24], @intFromPtr(&val), .little);
@@ -155,7 +155,7 @@ fn tcpPair(port: u16) !Pair {
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = std.mem.nativeToBig(u32, 0x7f000001),
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
     if (linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in))) != .SUCCESS)
         return error.Bind;
@@ -175,7 +175,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     const map_fd = createSockmap(64) catch return 1;
 
-    var log: [16384]u8 = [_]u8{0} ** 16384;
+    var log: [16384]u8 = @splat(0);
     var attach_type: u32 = BPF_SK_SKB_VERDICT;
     var prog_fd = loadVerdict(map_fd, attach_type, &log) catch blk: {
         // Older kernels only accept the parser-paired STREAM_VERDICT type.

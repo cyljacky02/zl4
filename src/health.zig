@@ -20,7 +20,7 @@ const MAX_BATCH = 256;
 
 pub const Checker = struct {
     shared: *wrk.Shared,
-    next_due: [config.MAX_LISTENERS_HINT]u64 = [_]u64{0} ** config.MAX_LISTENERS_HINT,
+    next_due: [config.MAX_LISTENERS_HINT]u64 = @splat(0),
 
     pub fn run(self: *Checker) void {
         const cfg = self.shared.cfg;
