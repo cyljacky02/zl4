@@ -19,12 +19,18 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     # 0.16.0 is the supported toolchain and must stay green. The 0.17-dev entry
-    # is exploratory and is expected to break as upstream moves: as of
-    # 0.17.0-dev.1884 build.zig does not compile against it, because the
-    # optimize enum was renamed (std.builtin.OptimizeMode -> std.builtin.Optimize,
-    # with lowercase fields) and release_mode moved from Build to Build.Graph.
-    # Fixing that needs a version-conditional build.zig, which is not worth
-    # carrying until 0.17 settles, so its failure does not redden the run.
+    # is exploratory and is expected to break as upstream moves, so its failure
+    # does not redden the run. As of 0.17.0-dev.1884 the column builds: build.zig
+    # carries two @hasField shims (the optimize enum renamed to
+    # std.builtin.Optimize with fields debug/safe/fast/small; `b.args` replaced
+    # by Run.addPassthruArgs), and src/ and bench/ spell array repeats as
+    # @splat and the metrics field walk via std.meta.fieldNames, because
+    # 0.17-dev dropped the `**` operator and reshaped Type.Struct; both
+    # spellings are plain 0.16 Zig. That is what yields the cross-version
+    # utime/stime split ADR-0011 waited on (its 2026-09-03 note has the first
+    # result). The other 0.17 move, release_mode from Build to Build.Graph, does not
+    # touch build.zig (it never reads release_mode). The next upstream rename
+    # will break the column again and that is accepted.
     continue-on-error: ${{ matrix.zig != '0.16.0' }}
     strategy:
       fail-fast: false

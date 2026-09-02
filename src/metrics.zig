@@ -151,18 +151,22 @@ const Field = struct {
 
 fn fields() []const Field {
     comptime var list: []const Field = &.{};
-    inline for (@typeInfo(Stats).@"struct".fields) |f| {
-        if (f.type == Counter) {
+    // Walk names + @FieldType rather than @typeInfo(...).@"struct".fields:
+    // 0.17-dev reshaped Type.Struct (field_names/field_types/field_attrs) and
+    // this form reads the same on both toolchains bench.yml runs.
+    inline for (std.meta.fieldNames(Stats)) |name| {
+        const T = @FieldType(Stats, name);
+        if (T == Counter) {
             list = list ++ [_]Field{.{
-                .name = f.name,
+                .name = name,
                 .kind = .counter,
-                .offset = @offsetOf(Stats, f.name),
+                .offset = @offsetOf(Stats, name),
             }};
-        } else if (f.type == Gauge) {
+        } else if (T == Gauge) {
             list = list ++ [_]Field{.{
-                .name = f.name,
+                .name = name,
                 .kind = .gauge,
-                .offset = @offsetOf(Stats, f.name),
+                .offset = @offsetOf(Stats, name),
             }};
         }
     }

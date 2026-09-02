@@ -65,7 +65,7 @@ fn addrOf(port: u16) posix.sockaddr.in {
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
         .addr = g_addr,
-        .zero = [_]u8{0} ** 8,
+        .zero = @splat(0),
     };
 }
 

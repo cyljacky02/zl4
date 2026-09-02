@@ -59,7 +59,7 @@ pub const Session = struct {
     key: sys.Addr = .{},
     /// Same address in kernel form: the destination of every reply, and it
     /// must stay put for as long as a send references it.
-    sa: [28]u8 align(8) = [_]u8{0} ** 28,
+    sa: [28]u8 align(8) = @splat(0),
     sa_len: u32 = 0,
 };
 

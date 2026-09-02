@@ -23,7 +23,7 @@ pub const ServerState = struct {
     /// Owned by the health-check thread.
     rise_n: u8 = 0,
     fall_n: u8 = 0,
-    _pad: [37]u8 = [_]u8{0} ** 37,
+    _pad: [37]u8 = @splat(0),
 
     comptime {
         std.debug.assert(@sizeOf(ServerState) == 64);
@@ -313,7 +313,7 @@ test "round robin honours weights" {
     defer sel.deinit();
     var rng = pool.Rng.init(1);
 
-    var counts = [_]u32{0} ** 3;
+    var counts: [3]u32 = @splat(0);
     for (0..500) |_| counts[sel.pick(&rng, 0, NO_SERVER).?] += 1;
     try std.testing.expectEqual(@as(u32, 300), counts[0]);
     try std.testing.expectEqual(@as(u32, 100), counts[1]);

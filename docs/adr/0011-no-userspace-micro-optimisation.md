@@ -16,7 +16,7 @@ That is exactly four packet-stack traversals per proxied request — client→pr
 
 **Second measurement, 2026-08-29, on different hardware.** The workflow's first successful run (`ubuntu-24.04`, kernel 6.17, 2 vCPUs, one worker, 58,005 req/s) split **17 user / 833 system jiffies — 2.0% user**, against the 13% recorded above. The conclusion does not merely survive a change of machine; it gets stronger. Halving all userspace work would buy about 1% here.
 
-That cross-version comparison is pending, not merely unrun: as of `0.17.0-dev.1884` the build does not compile against 0.17, because the optimize enum was renamed (`std.builtin.OptimizeMode` → `std.builtin.Optimize`, lowercase fields) and `release_mode` moved from `Build` to `Build.Graph`. Supporting both would need a version-conditional `build.zig`, which is not worth carrying until 0.17 settles, so that matrix entry is allowed to fail and only the 0.16.0 column produces data.
+That cross-version comparison was pending, not merely unrun, until 2026-09-03: as of `0.17.0-dev.1884` the build did not compile against 0.17, because the optimize enum was renamed (`std.builtin.OptimizeMode` → `std.builtin.Optimize`, fields `debug/safe/fast/small`) and `release_mode` moved from `Build` to `Build.Graph`. The version-conditional `build.zig` this paragraph once called not worth carrying turned out to be two `@hasField` shims plus twenty `**` → `@splat` rewrites and one `std.meta.fieldNames` walk, all plain 0.16 Zig (PR #49); `release_mode` never mattered because `build.zig` does not read it. The matrix entry is still allowed to fail, since the next upstream rename will break it again, but it now produces data; the first result is the dated note at the end of this file.
 
 **First kernel-side profile, 2026-08-31** (`perf record -a -g` in CI under both benchmark loads; raw reports and caveats in `docs/research/data/2026-08-31-kernel-profile/`). Until now the system-time split was arithmetic over counters; this is the direct view, and it confirms the decision while sharpening what the kernel time *is* — which turns out to depend on the load:
 
@@ -26,3 +26,14 @@ That cross-version comparison is pending, not merely unrun: as of `0.17.0-dev.18
 Consequence for the 7.1 BPF event loop (research handoff C7): the userspace round trip it removes is ~2% of zl4's CPU here, plus syscall entry/exit; the TCP work it cannot remove is ~95%. Its ceiling on this workload shape is small, and this profile is the measurement that says so.
 
 **The syscall half isolated, 2026-09-01.** Until now "it is not syscall overhead" rested on arithmetic and the profile's low single digits; the min-wait experiment (issue #36, rejected in ADR-0019) gave it a direct A/B. Kernel 6.12's two-stage wait cut `io_uring_enter` calls **19x** under the same rr load — 272k to 14.3k per 10 s, completions per enter from 6.3 to 99.7 — and CPU per request moved −0.4%, inside the noise. Removing 95% of the wait syscalls changes nothing, because the budget is the packet path. The decision's bar did its job in the intended direction too: the experiment was run *because* it came with a measurement plan, and the measurement is what rejected it.
+
+**Cross-version measurement, 2026-09-03** (bench.yml run 33657252609, first run with both columns green; each column on its own `ubuntu-24.04` runner, so absolute throughput is not comparable across columns — the 0.16 runner happened to be the faster box this time — but the user/system split within a column is the instrument):
+
+| Zig | workers | utime | stime | user share | rr req/s |
+|---|---|---|---|---|---|
+| 0.16.0 | 1 | 17 | 853 | 2.0% | 66,429 |
+| 0.16.0 | 2 | 18 | 875 | 2.0% | 66,391 |
+| 0.17.0-dev.1884 | 1 | 16 | 784 | 2.0% | 43,675 |
+| 0.17.0-dev.1884 | 2 | 21 | 873 | 2.3% | 46,010 |
+
+The doc-only re-run of the same code (run 33657598986) is the calibration: 0.16.0 came out 36/809 and 34/844 jiffies (4.3%, 3.9%) while 0.17-dev came out 16/834 and 16/878 (1.9%, 1.8%). The same toolchain therefore spans 2.0–4.3% user share across two runners in one afternoon, wider than any gap between the two toolchains in either run. The honest reading is that the comparison resolves to roughly ±2 points and both compilers sit inside that band at the low single digits: whatever codegen changes lie between 0.16.0 and a 0.17 dev snapshot, the userspace share stays where this ADR put it. The lever a compiler upgrade pulls is the one a userspace micro-optimisation would also pull, and pulling it moved nothing that the runner-to-runner noise does not move more.
