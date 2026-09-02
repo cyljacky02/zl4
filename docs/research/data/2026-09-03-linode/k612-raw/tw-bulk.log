@@ -1,0 +1,134 @@
+--- round 1/3   order: zl4 zl4b nginx haproxy zl4last ---
+        !! proxy at 18% of its cores: compare per_core, not throughput
+    zl4 884
+RESULTEFF zl4 624
+RESULTCPU zl4 18
+        !! proxy at 16% of its cores: compare per_core, not throughput
+    zl4b 884
+RESULTEFF zl4b 690
+RESULTCPU zl4b 16
+        !! proxy at 21% of its cores: compare per_core, not throughput
+    nginx 890
+RESULTEFF nginx 532
+RESULTCPU nginx 21
+        !! proxy at 13% of its cores: compare per_core, not throughput
+    haproxy 880
+RESULTEFF haproxy 821
+RESULTCPU haproxy 13
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    zl4last 881
+RESULTEFF zl4last 663
+RESULTCPU zl4last 17
+--- round 2/3   order: zl4 nginx haproxy zl4b zl4last ---
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    zl4 884
+RESULTEFF zl4 655
+RESULTCPU zl4 17
+        !! proxy at 21% of its cores: compare per_core, not throughput
+    nginx 881
+RESULTEFF nginx 531
+RESULTCPU nginx 21
+        !! proxy at 14% of its cores: compare per_core, not throughput
+    haproxy 880
+RESULTEFF haproxy 774
+RESULTCPU haproxy 14
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    zl4b 883
+RESULTEFF zl4b 646
+RESULTCPU zl4b 17
+        !! proxy at 18% of its cores: compare per_core, not throughput
+    zl4last 885
+RESULTEFF zl4last 627
+RESULTCPU zl4last 18
+--- round 3/3   order: zl4 haproxy zl4b nginx zl4last ---
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    zl4 885
+RESULTEFF zl4 639
+RESULTCPU zl4 17
+        !! proxy at 14% of its cores: compare per_core, not throughput
+    haproxy 879
+RESULTEFF haproxy 791
+RESULTCPU haproxy 14
+        !! proxy at 16% of its cores: compare per_core, not throughput
+    zl4b 885
+RESULTEFF zl4b 680
+RESULTCPU zl4b 16
+        !! proxy at 21% of its cores: compare per_core, not throughput
+    nginx 888
+RESULTEFF nginx 538
+RESULTCPU nginx 21
+        !! proxy at 18% of its cores: compare per_core, not throughput
+    zl4last 888
+RESULTEFF zl4last 622
+RESULTCPU zl4last 18
+(full per-run detail in /root/logs/tw-bulk-full.log)
+
+=== 3 fresh invocations, bulk at 8 workers, over a NIC ===
+contenders: zl4 zl4b nginx haproxy zl4last
+--- throughput (MB/s) at this load point ---
+zl4        n=3  median      884  min      884  max      885  spread 0.1%
+zl4b       n=3  median      884  min      883  max      885  spread 0.2%
+nginx      n=3  median      888  min      881  max      890  spread 1.0%
+haproxy    n=3  median      880  min      879  max      880  spread 0.1%
+zl4last    n=3  median      885  min      881  max      888  spread 0.8%
+
+zl4      -> nginx     +0.5%   <- nginx against zl4
+zl4      -> haproxy   -0.5%   <- haproxy against zl4
+nginx    -> haproxy   -0.9%   <- haproxy against nginx
+zl4      -> zl4b      +0.0%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   -0.5%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   +0.1%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULT zl4 3 884 884 885
+AGG RESULT zl4b 3 884 883 885
+AGG RESULT nginx 3 888 881 890
+AGG RESULT haproxy 3 880 879 880
+AGG RESULT zl4last 3 885 881 888
+
+--- per-core efficiency (MB/s per core of proxy cpu): the primary figure ---
+zl4        n=3  median      639  min      624  max      655  spread 4.7%
+zl4b       n=3  median      680  min      646  max      690  spread 6.4%
+nginx      n=3  median      532  min      531  max      538  spread 1.3%
+haproxy    n=3  median      791  min      774  max      821  spread 5.7%
+zl4last    n=3  median      627  min      622  max      663  spread 6.2%
+
+zl4      -> nginx     -16.7%   <- nginx against zl4
+zl4      -> haproxy   +23.8%   <- haproxy against zl4
+nginx    -> haproxy   +48.7%   <- haproxy against nginx
+zl4      -> zl4b      +6.4%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   +16.3%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   -1.9%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTEFF zl4 3 639 624 655
+AGG RESULTEFF zl4b 3 680 646 690
+AGG RESULTEFF nginx 3 532 531 538
+AGG RESULTEFF haproxy 3 791 774 821
+AGG RESULTEFF zl4last 3 627 622 663
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+zl4        n=3  median       17  min       17  max       18  spread 5.6%
+zl4b       n=3  median       16  min       16  max       17  spread 5.9%
+nginx      n=3  median       21  min       21  max       21  spread 0.0%
+haproxy    n=3  median       14  min       13  max       14  spread 7.1%
+zl4last    n=3  median       18  min       17  max       18  spread 5.6%
+
+zl4      -> nginx     +23.5%   <- nginx against zl4
+zl4      -> haproxy   -17.6%   <- haproxy against zl4
+nginx    -> haproxy   -33.3%   <- haproxy against nginx
+zl4      -> zl4b      -5.9%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   -12.5%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   +5.9%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTCPU zl4 3 17 17 18
+AGG RESULTCPU zl4b 3 16 16 17
+AGG RESULTCPU nginx 3 21 21 21
+AGG RESULTCPU haproxy 3 14 13 14
+AGG RESULTCPU zl4last 3 18 17 18
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.

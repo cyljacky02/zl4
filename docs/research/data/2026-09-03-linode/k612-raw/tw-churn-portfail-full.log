@@ -1,0 +1,536 @@
+--- round 1/3   order: zl4 zl4b nginx haproxy zl4last ---
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy      kernel: 6.12.88+deb13-amd64
+proxy      cores: 16
+proxy      iface: eth1
+proxy      --- ethtool -l ---
+proxy        Channel parameters for eth1:
+proxy        Pre-set maximums:
+proxy        RX:		n/a
+proxy        TX:		n/a
+proxy        Other:		n/a
+proxy        Combined:	16
+proxy        Current hardware settings:
+proxy        RX:		n/a
+proxy        TX:		n/a
+proxy        Other:		n/a
+proxy        Combined:	16
+proxy      --- ethtool -x (indirection table) ---
+proxy        
+proxy        RX flow hash indirection table for eth1 with 16 RX ring(s):
+proxy        Operation not supported
+proxy        RSS hash key:
+proxy        Operation not supported
+proxy        RSS hash function:
+proxy            toeplitz: on
+proxy            xor: off
+proxy            crc32: off
+proxy        RSS input transformation:
+proxy            symmetric-xor: off
+proxy      --- ethtool -k (offloads, abridged) ---
+proxy        scatter-gather: on
+proxy        	tx-scatter-gather: on
+proxy        	tx-scatter-gather-fraglist: off [fixed]
+proxy        tcp-segmentation-offload: on
+proxy        	tx-tcp-segmentation: on
+proxy        generic-receive-offload: on
+proxy        large-receive-offload: off [fixed]
+proxy      --- irqs ---
+proxy         25:        230          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   1-edge      virtio1-input.0
+proxy         26:        240          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   2-edge      virtio1-output.0
+proxy         27:          0        191          0          0          0          0          0          0          0          0          1          0          0          0          0          0  PCI-MSIX-0000:00:03.0   3-edge      virtio1-input.1
+proxy         28:          0        209          0          0          0          0          0          0          0          0          0          1          0          0          0          0  PCI-MSIX-0000:00:03.0   4-edge      virtio1-output.1
+proxy         29:          0          0        217          0          0          0          0          0          0          0          0          0          1          0          0          0  PCI-MSIX-0000:00:03.0   5-edge      virtio1-input.2
+proxy         30:          0          0        125          0          0          0          0          0          0          0          0          0          0          1          0          0  PCI-MSIX-0000:00:03.0   6-edge      virtio1-output.2
+proxy         31:          0          0          0        151          0          0          0          0          0          0          0          0          0          0          1          0  PCI-MSIX-0000:00:03.0   7-edge      virtio1-input.3
+proxy         32:          0          0          0        130          0          0          0          0          0          0          0          0          0          0          0          1  PCI-MSIX-0000:00:03.0   8-edge      virtio1-output.3
+proxy         33:          1          0          0          0        363          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   9-edge      virtio1-input.4
+proxy         34:          0          1          0          0        304          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  10-edge      virtio1-output.4
+proxy         35:          0          0          1          0          0        191          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  11-edge      virtio1-input.5
+proxy         36:          0          0          0          1          0        155          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  12-edge      virtio1-output.5
+proxy         37:          0          0          0          0          1          0        152          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  13-edge      virtio1-input.6
+proxy         38:          0          0          0          0          0          1        103          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  14-edge      virtio1-output.6
+proxy         39:          0          0          0          0          0          0          1        166          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  15-edge      virtio1-input.7
+proxy         40:          0          0          0          0          0          0          0        127          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  16-edge      virtio1-output.7
+proxy         41:          0          0          0          0          0          0          0          0        172          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  17-edge      virtio1-input.8
+proxy         42:          0          0          0          0          0          0          0          0        143          1          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  18-edge      virtio1-output.8
+proxy         43:          0          0          0          0          0          0          0          0          0        291          1          0          0          0          0          0  PCI-MSIX-0000:00:03.0  19-edge      virtio1-input.9
+proxy         44:          0          0          0          0          0          0          0          0          0        278          0          1          0          0          0          0  PCI-MSIX-0000:00:03.0  20-edge      virtio1-output.9
+proxy         45:          0          0          0          0          0          0          0          0          0          0        304          0          1          0          0          0  PCI-MSIX-0000:00:03.0  21-edge      virtio1-input.10
+proxy         46:          0          0          0          0          0          0          0          0          0          0        279          0          0          1          0          0  PCI-MSIX-0000:00:03.0  22-edge      virtio1-output.10
+proxy         47:          0          0          0          0          0          0          0          0          0          0          0        995          0          0          1          0  PCI-MSIX-0000:00:03.0  23-edge      virtio1-input.11
+proxy         48:          0          0          0          0          0          0          0          0          0          0          0        590          0          0          0          1  PCI-MSIX-0000:00:03.0  24-edge      virtio1-output.11
+proxy         49:          1          0          0          0          0          0          0          0          0          0          0          0        246          0          0          0  PCI-MSIX-0000:00:03.0  25-edge      virtio1-input.12
+proxy         50:          0          1          0          0          0          0          0          0          0          0          0          0        230          0          0          0  PCI-MSIX-0000:00:03.0  26-edge      virtio1-output.12
+proxy         51:          0          0          1          0          0          0          0          0          0          0          0          0          0        244          0          0  PCI-MSIX-0000:00:03.0  27-edge      virtio1-input.13
+proxy         52:          0          0          0          1          0          0          0          0          0          0          0          0          0        176          0          0  PCI-MSIX-0000:00:03.0  28-edge      virtio1-output.13
+proxy         53:          0          0          0          0          1          0          0          0          0          0          0          0          0          0       1238          0  PCI-MSIX-0000:00:03.0  29-edge      virtio1-input.14
+proxy         54:          0          0          0          0          0          1          0          0          0          0          0          0          0          0       1162          0  PCI-MSIX-0000:00:03.0  30-edge      virtio1-output.14
+proxy         55:          0          0          0          0          0          0          1          0          0          0          0          0          0          0          0        156  PCI-MSIX-0000:00:03.0  31-edge      virtio1-input.15
+proxy         56:          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0        116  PCI-MSIX-0000:00:03.0  32-edge      virtio1-output.15
+proxy         58:   19283398          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   1-edge      virtio2-input.0
+proxy         59:   20591100          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0  PCI-MSIX-0000:00:04.0   2-edge      virtio2-output.0
+proxy         60:          0   19611778          0          0          0          0          0          0          0          0          0          1          0          0          0          0  PCI-MSIX-0000:00:04.0   3-edge      virtio2-input.1
+proxy         61:          0   20285442          0          0          0          0          0          0          0          0          0          0          0          0          1          0  PCI-MSIX-0000:00:04.0   4-edge      virtio2-output.1
+proxy         62:          0          0   18610565          0          0          0          0          0          0          0          0          0          1          0          0          0  PCI-MSIX-0000:00:04.0   5-edge      virtio2-input.2
+proxy         63:          0          0   19182977          5          0          0          0          0          0          0          0          0          0          0          0          1  PCI-MSIX-0000:00:04.0   6-edge      virtio2-output.2
+proxy         64:          0          1          0   19567737          0          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   7-edge      virtio2-input.3
+proxy         65:          0          0          0   20092964          8          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   8-edge      virtio2-output.3
+proxy         66:          0          0          0          0   19226217          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   9-edge      virtio2-input.4
+proxy         67:          0          0          0          0   19493621          1          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  10-edge      virtio2-output.4
+proxy         68:          0          0          0          0          0   19020543          1          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  11-edge      virtio2-input.5
+proxy         69:          0          0          0          0          0   19780296          2          1          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  12-edge      virtio2-output.5
+proxy         70:          0          0          0          0          0          0   18357762          0          1          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  13-edge      virtio2-input.6
+proxy         71:          0          0          0          0          0          0   19411369         34          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  14-edge      virtio2-output.6
+proxy         72:          0          0          0          0          0          0          0   18422000          0          0          1          0          0          0          0          0  PCI-MSIX-0000:00:04.0  15-edge      virtio2-input.7
+proxy         73:          0          0          0          0          0          0          0   19086269         38          0          0          1          0          0          0          0  PCI-MSIX-0000:00:04.0  16-edge      virtio2-output.7
+proxy         74:          0          0          0          0          0          0          0          0    1970340          0          0          0          1          0          0          0  PCI-MSIX-0000:00:04.0  17-edge      virtio2-input.8
+proxy         75:          0          0          0          0          0          0          0          0      45590          0          0          0          0          1          0          0  PCI-MSIX-0000:00:04.0  18-edge      virtio2-output.8
+proxy         76:          0          0          0          0          0          0          0          0          0    1986222          0          0          0          0          1          0  PCI-MSIX-0000:00:04.0  19-edge      virtio2-input.9
+proxy         77:          0          0          0          0          0          0          0          0          0      44910          0          0          0          0          0          1  PCI-MSIX-0000:00:04.0  20-edge      virtio2-output.9
+proxy         78:          1          0          0          0          0          0          0          0          0          0    1955065          0          0          0          0          0  PCI-MSIX-0000:00:04.0  21-edge      virtio2-input.10
+proxy         79:          0          1          0          0          0          0          0          0          0          0      45709          2          0          0          0          0  PCI-MSIX-0000:00:04.0  22-edge      virtio2-output.10
+proxy         80:          0          0          1          0          0          0          0          0          0          0          0    2013172          0          0          0          0  PCI-MSIX-0000:00:04.0  23-edge      virtio2-input.11
+proxy         81:          0          0          0          1          0          0          0          0          0          0          0      45521          0          0          0          0  PCI-MSIX-0000:00:04.0  24-edge      virtio2-output.11
+proxy         82:          0          0          0          0          1          0          0          0          0          0          0          0    1933005          0          0          0  PCI-MSIX-0000:00:04.0  25-edge      virtio2-input.12
+proxy         83:          0          0          0          0          0          1          0          0          0          0          0          0      45810          8          0          0  PCI-MSIX-0000:00:04.0  26-edge      virtio2-output.12
+proxy         84:          0          0          0          0          0          0          1          0          0          0          0          0          0    2013772          0          0  PCI-MSIX-0000:00:04.0  27-edge      virtio2-input.13
+proxy         85:          0          0          0          0          0          0          0          1          0          0          0          0          0      45605          0          0  PCI-MSIX-0000:00:04.0  28-edge      virtio2-output.13
+proxy         86:          0          0          0          0          0          0          0          0          1          0          0          0          0          0    1948316          0  PCI-MSIX-0000:00:04.0  29-edge      virtio2-input.14
+proxy         87:          0          0          0          0          0          0          0          0          0          1          0          0          0          0      44727         22  PCI-MSIX-0000:00:04.0  30-edge      virtio2-output.14
+proxy         88:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0    2024566  PCI-MSIX-0000:00:04.0  31-edge      virtio2-input.15
+proxy         89:          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0      45503  PCI-MSIX-0000:00:04.0  32-edge      virtio2-output.15
+proxy      --- irqbalance ---
+proxy        not running
+proxy      --- rps ---
+proxy        rx-0 rps_cpus=0000
+proxy        rx-1 rps_cpus=0000
+proxy        rx-10 rps_cpus=0000
+proxy        rx-11 rps_cpus=0000
+proxy        rx-12 rps_cpus=0000
+proxy        rx-13 rps_cpus=0000
+proxy        rx-14 rps_cpus=0000
+proxy        rx-15 rps_cpus=0000
+proxy        rx-2 rps_cpus=0000
+proxy        rx-3 rps_cpus=0000
+proxy        rx-4 rps_cpus=0000
+proxy        rx-5 rps_cpus=0000
+proxy        rx-6 rps_cpus=0000
+proxy        rx-7 rps_cpus=0000
+proxy        rx-8 rps_cpus=0000
+proxy        rx-9 rps_cpus=0000
+proxy      --- rfs / irq deferral ---
+proxy        rps_sock_flow_entries=0
+proxy        rps_flow_cnt (distinct values over rx queues): 0 
+proxy        napi_defer_hard_irqs=0 gro_flush_timeout=0
+contender  nginx version: nginx/1.26.3
+contender  HAProxy version 3.0.11-1+deb13u3 2026/05/20 - https://haproxy.org/
+boot       load=092e9d5a-369d-42f8-8312-5b07aa6c5224  proxy=f665d00a-2757-450f-a5bd-a31a43044d8f
+layout (load host): backends 0-11  generators 12-27  spare 4
+load: churn, 16 generators x 16 conns, 12s, 1 repeats per contender
+
+  contender zl4 (churn)
+zl4 failed to start:
+[info ] listen tcp 0.0.0.0:8400  balance=round_robin servers=12
+[info ]     server 10.7.0.3:9500 weight=1
+[info ]     server 10.7.0.3:9501 weight=1
+[info ]     server 10.7.0.3:9502 weight=1
+[info ]     server 10.7.0.3:9503 weight=1
+[info ]     server 10.7.0.3:9504 weight=1
+[info ]     server 10.7.0.3:9505 weight=1
+[info ]     server 10.7.0.3:9506 weight=1
+[info ]     server 10.7.0.3:9507 weight=1
+[info ]     server 10.7.0.3:9508 weight=1
+[info ]     server 10.7.0.3:9509 weight=1
+[info ]     server 10.7.0.3:9510 weight=1
+[info ]     server 10.7.0.3:9511 weight=1
+[info ] zl4 1.0.0: 8 workers, 2048 x 32768B buffers per worker, max 160000 conns, nofile=524288
+[info ] 8/8 workers running
+[error] bind: ADDRINUSE
+[error] stats endpoint disabled: cannot bind
+[info ] shutting down
+[info ] worker 1: draining 0 connections, 0 udp[info ] shutting down
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] worker 2: draining 0 connections, 0 udp sessions
+[info ] worker 7: draining 0 connections, 0 udp sessions
+[info ] worker 5: draining 0 connections, 0 udp sessions
+[info ] worker 4: draining 0 connections, 0 udp sessions
+[info ] worker 3: draining 0 connections, 0 udp sessions
+[info ] worker 6: draining 0 connections, 0 udp sessions
+[info ] worker 1: draining 0 connections, 0 udp sessions
+!! zl4 rep 1 did not run to completion; dropped
+!! zl4: every repeat was dropped; no RESULT emitted
+
+  contender zl4b (churn)
+    !! zl4b: zl4 did not report recv bundles enabled; dropping this run
+!! zl4b rep 1 did not run to completion; dropped
+!! zl4b: every repeat was dropped; no RESULT emitted
+
+  contender nginx (churn)
+      gen churn parallel=16: 751 conn/s  p50=4221us p99=124676us  errors=59341
+      gen churn parallel=16: 737 conn/s  p50=4377us p99=125330us  errors=56039
+      gen churn parallel=16: 726 conn/s  p50=4369us p99=126874us  errors=57226
+      gen churn parallel=16: 750 conn/s  p50=4300us p99=124898us  errors=57314
+      gen churn parallel=16: 745 conn/s  p50=4203us p99=126657us  errors=58313
+      gen churn parallel=16: 740 conn/s  p50=4279us p99=124891us  errors=63515
+      gen churn parallel=16: 746 conn/s  p50=4263us p99=126324us  errors=65714
+      gen churn parallel=16: 738 conn/s  p50=4284us p99=125482us  errors=64678
+      gen churn parallel=16: 736 conn/s  p50=4331us p99=125308us  errors=55732
+      gen churn parallel=16: 744 conn/s  p50=4253us p99=125500us  errors=58692
+      gen churn parallel=16: 760 conn/s  p50=4151us p99=125211us  errors=58891
+      gen churn parallel=16: 742 conn/s  p50=4219us p99=125212us  errors=62486
+      gen churn parallel=16: 745 conn/s  p50=4190us p99=125246us  errors=59440
+      gen churn parallel=16: 749 conn/s  p50=4212us p99=125343us  errors=59325
+      gen churn parallel=16: 751 conn/s  p50=4097us p99=125561us  errors=60036
+      gen churn parallel=16: 721 conn/s  p50=4369us p99=126317us  errors=59115
+    rep 1  total=11881 conn/s  worst p50=4377us p99=126874us p99.9=0us  errors=955857
+    ops      n/a
+    tcp_proxy TcpRetransSegs=4 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=4 TCPLossProbeRecovery=1 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=10 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=1 TCPLossProbes=9 TCPLossProbeRecovery=0 TCPDSACKRecv=9 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    -2428/10024 jiffies (-24% of its cores) over 12.53s
+    workers  n/a
+    hostcpu  worker_cores=7343 other_cores=1864 jiffies over 12.53s
+    net_rx   total=3437646 on_worker_cores=57.9%
+    backends 31% of 12 cores
+    gens     56% of 16 cores
+    per_core 0 conn/s per core of proxy cpu
+        !! 955857 errors: run dropped, not aggregated
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! nginx: every repeat was dropped; no RESULT emitted
+
+  contender haproxy (churn)
+      gen churn parallel=16: 1704 conn/s  p50=9201us p99=11522us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9206us p99=11546us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9205us p99=11512us  errors=0
+      gen churn parallel=16: 1701 conn/s  p50=9211us p99=11510us  errors=0
+      gen churn parallel=16: 1701 conn/s  p50=9208us p99=11594us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9207us p99=11494us  errors=0
+      gen churn parallel=16: 1701 conn/s  p50=9212us p99=11605us  errors=0
+      gen churn parallel=16: 1704 conn/s  p50=9201us p99=11504us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9203us p99=11600us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9213us p99=11535us  errors=0
+      gen churn parallel=16: 1700 conn/s  p50=9218us p99=11530us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9213us p99=11584us  errors=0
+      gen churn parallel=16: 1702 conn/s  p50=9212us p99=11515us  errors=0
+      gen churn parallel=16: 1703 conn/s  p50=9205us p99=11565us  errors=0
+      gen churn parallel=16: 1701 conn/s  p50=9211us p99=11512us  errors=0
+      gen churn parallel=16: 1699 conn/s  p50=9218us p99=11495us  errors=0
+    rep 1  total=27228 conn/s  worst p50=9218us p99=11605us p99.9=0us  errors=0
+    ops      n/a
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    9431/9880 jiffies (95% of its cores) over 12.35s
+    workers  1178-1179 jiffies over 8 threads, spread 0.1%
+    hostcpu  worker_cores=9527 other_cores=1335 jiffies over 12.35s
+    net_rx   total=3168289 on_worker_cores=60.3%
+    backends 38% of 12 cores
+    gens     37% of 16 cores
+    per_core 3566 conn/s per core of proxy cpu
+RESULT haproxy 27228
+RESULTEFF haproxy 3566
+RESULTP50 haproxy 9218
+RESULTP99 haproxy 11605
+RESULTCPU haproxy 95
+
+  contender zl4last (churn)
+      gen churn parallel=16: 2020 conn/s  p50=4726us p99=46984us  errors=0
+      gen churn parallel=16: 2000 conn/s  p50=4769us p99=46310us  errors=0
+      gen churn parallel=16: 1988 conn/s  p50=4795us p99=47437us  errors=0
+      gen churn parallel=16: 2013 conn/s  p50=4725us p99=48046us  errors=0
+      gen churn parallel=16: 2019 conn/s  p50=4697us p99=46896us  errors=0
+      gen churn parallel=16: 2034 conn/s  p50=4685us p99=46938us  errors=0
+      gen churn parallel=16: 2003 conn/s  p50=4746us p99=47225us  errors=0
+      gen churn parallel=16: 2034 conn/s  p50=4694us p99=47242us  errors=0
+      gen churn parallel=16: 2020 conn/s  p50=4739us p99=46589us  errors=0
+      gen churn parallel=16: 2031 conn/s  p50=4686us p99=46140us  errors=0
+      gen churn parallel=16: 2042 conn/s  p50=4694us p99=46849us  errors=0
+      gen churn parallel=16: 2016 conn/s  p50=4752us p99=47116us  errors=0
+      gen churn parallel=16: 2007 conn/s  p50=4691us p99=48684us  errors=0
+      gen churn parallel=16: 2027 conn/s  p50=4700us p99=47345us  errors=0
+      gen churn parallel=16: 2022 conn/s  p50=4716us p99=46505us  errors=0
+      gen churn parallel=16: 2025 conn/s  p50=4722us p99=45644us  errors=0
+    rep 1  total=32301 conn/s  worst p50=4795us p99=48684us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8267/9896 jiffies (84% of its cores) over 12.37s
+    workers  1019-1059 jiffies over 8 threads, spread 3.8%
+    hostcpu  worker_cores=8504 other_cores=1224 jiffies over 12.37s
+    net_rx   total=2601576 on_worker_cores=51.1%
+    backends 46% of 12 cores
+    gens     57% of 16 cores
+    per_core 4833 conn/s per core of proxy cpu
+        !! proxy at 84% of its cores: compare per_core, not throughput
+RESULT zl4last 32301
+RESULTEFF zl4last 4833
+RESULTP50 zl4last 4795
+RESULTP99 zl4last 48684
+RESULTCPU zl4last 84
+
+--- round 2/3   order: zl4 nginx haproxy zl4b zl4last ---
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy      kernel: 6.12.88+deb13-amd64
+proxy      cores: 16
+proxy      iface: eth1
+proxy      --- ethtool -l ---
+proxy        Channel parameters for eth1:
+proxy        Pre-set maximums:
+proxy        RX:		n/a
+proxy        TX:		n/a
+proxy        Other:		n/a
+proxy        Combined:	16
+proxy        Current hardware settings:
+proxy        RX:		n/a
+proxy        TX:		n/a
+proxy        Other:		n/a
+proxy        Combined:	16
+proxy      --- ethtool -x (indirection table) ---
+proxy        
+proxy        RX flow hash indirection table for eth1 with 16 RX ring(s):
+proxy        Operation not supported
+proxy        RSS hash key:
+proxy        Operation not supported
+proxy        RSS hash function:
+proxy            toeplitz: on
+proxy            xor: off
+proxy            crc32: off
+proxy        RSS input transformation:
+proxy            symmetric-xor: off
+proxy      --- ethtool -k (offloads, abridged) ---
+proxy        scatter-gather: on
+proxy        	tx-scatter-gather: on
+proxy        	tx-scatter-gather-fraglist: off [fixed]
+proxy        tcp-segmentation-offload: on
+proxy        	tx-tcp-segmentation: on
+proxy        generic-receive-offload: on
+proxy        large-receive-offload: off [fixed]
+proxy      --- irqs ---
+proxy         25:        235          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   1-edge      virtio1-input.0
+proxy         26:        243          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   2-edge      virtio1-output.0
+proxy         27:          0        192          0          0          0          0          0          0          0          0          1          0          0          0          0          0  PCI-MSIX-0000:00:03.0   3-edge      virtio1-input.1
+proxy         28:          0        210          0          0          0          0          0          0          0          0          0          1          0          0          0          0  PCI-MSIX-0000:00:03.0   4-edge      virtio1-output.1
+proxy         29:          0          0        220          0          0          0          0          0          0          0          0          0          1          0          0          0  PCI-MSIX-0000:00:03.0   5-edge      virtio1-input.2
+proxy         30:          0          0        127          0          0          0          0          0          0          0          0          0          0          1          0          0  PCI-MSIX-0000:00:03.0   6-edge      virtio1-output.2
+proxy         31:          0          0          0        160          0          0          0          0          0          0          0          0          0          0          1          0  PCI-MSIX-0000:00:03.0   7-edge      virtio1-input.3
+proxy         32:          0          0          0        138          0          0          0          0          0          0          0          0          0          0          0          1  PCI-MSIX-0000:00:03.0   8-edge      virtio1-output.3
+proxy         33:          1          0          0          0        364          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0   9-edge      virtio1-input.4
+proxy         34:          0          1          0          0        305          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  10-edge      virtio1-output.4
+proxy         35:          0          0          1          0          0        196          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  11-edge      virtio1-input.5
+proxy         36:          0          0          0          1          0        159          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  12-edge      virtio1-output.5
+proxy         37:          0          0          0          0          1          0        153          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  13-edge      virtio1-input.6
+proxy         38:          0          0          0          0          0          1        104          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  14-edge      virtio1-output.6
+proxy         39:          0          0          0          0          0          0          1        169          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  15-edge      virtio1-input.7
+proxy         40:          0          0          0          0          0          0          0        131          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  16-edge      virtio1-output.7
+proxy         41:          0          0          0          0          0          0          0          0        173          0          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  17-edge      virtio1-input.8
+proxy         42:          0          0          0          0          0          0          0          0        145          1          0          0          0          0          0          0  PCI-MSIX-0000:00:03.0  18-edge      virtio1-output.8
+proxy         43:          0          0          0          0          0          0          0          0          0        297          1          0          0          0          0          0  PCI-MSIX-0000:00:03.0  19-edge      virtio1-input.9
+proxy         44:          0          0          0          0          0          0          0          0          0        283          0          1          0          0          0          0  PCI-MSIX-0000:00:03.0  20-edge      virtio1-output.9
+proxy         45:          0          0          0          0          0          0          0          0          0          0        311          0          1          0          0          0  PCI-MSIX-0000:00:03.0  21-edge      virtio1-input.10
+proxy         46:          0          0          0          0          0          0          0          0          0          0        285          0          0          1          0          0  PCI-MSIX-0000:00:03.0  22-edge      virtio1-output.10
+proxy         47:          0          0          0          0          0          0          0          0          0          0          0        997          0          0          1          0  PCI-MSIX-0000:00:03.0  23-edge      virtio1-input.11
+proxy         48:          0          0          0          0          0          0          0          0          0          0          0        592          0          0          0          1  PCI-MSIX-0000:00:03.0  24-edge      virtio1-output.11
+proxy         49:          1          0          0          0          0          0          0          0          0          0          0          0        250          0          0          0  PCI-MSIX-0000:00:03.0  25-edge      virtio1-input.12
+proxy         50:          0          1          0          0          0          0          0          0          0          0          0          0        233          0          0          0  PCI-MSIX-0000:00:03.0  26-edge      virtio1-output.12
+proxy         51:          0          0          1          0          0          0          0          0          0          0          0          0          0        248          0          0  PCI-MSIX-0000:00:03.0  27-edge      virtio1-input.13
+proxy         52:          0          0          0          1          0          0          0          0          0          0          0          0          0        183          0          0  PCI-MSIX-0000:00:03.0  28-edge      virtio1-output.13
+proxy         53:          0          0          0          0          1          0          0          0          0          0          0          0          0          0       1246          0  PCI-MSIX-0000:00:03.0  29-edge      virtio1-input.14
+proxy         54:          0          0          0          0          0          1          0          0          0          0          0          0          0          0       1169          0  PCI-MSIX-0000:00:03.0  30-edge      virtio1-output.14
+proxy         55:          0          0          0          0          0          0          1          0          0          0          0          0          0          0          0        163  PCI-MSIX-0000:00:03.0  31-edge      virtio1-input.15
+proxy         56:          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0        124  PCI-MSIX-0000:00:03.0  32-edge      virtio1-output.15
+proxy         58:   19736015          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   1-edge      virtio2-input.0
+proxy         59:   21202749          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0  PCI-MSIX-0000:00:04.0   2-edge      virtio2-output.0
+proxy         60:          0   20070504        221          0          0          0          0          0          0          0          0          1          0          0          0          0  PCI-MSIX-0000:00:04.0   3-edge      virtio2-input.1
+proxy         61:          0   20928964        212          0          0          0          0          0          0          0          0          0          0          0          1          0  PCI-MSIX-0000:00:04.0   4-edge      virtio2-output.1
+proxy         62:          0          0   19061431        121          0          0          0          0          0          0          0          0          1          0          0          0  PCI-MSIX-0000:00:04.0   5-edge      virtio2-input.2
+proxy         63:          0          0   19824269        117          0          0          0          0          0          0          0          0          0          0          0          1  PCI-MSIX-0000:00:04.0   6-edge      virtio2-output.2
+proxy         64:          0          1          0   20024497        252          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   7-edge      virtio2-input.3
+proxy         65:          0          0          0   20733991        242          0          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   8-edge      virtio2-output.3
+proxy         66:          0          0          0          0   19662919        219          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0   9-edge      virtio2-input.4
+proxy         67:          0          0          0          0   20107211        228          0          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  10-edge      virtio2-output.4
+proxy         68:          0          0          0          0          0   19477636        194          0          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  11-edge      virtio2-input.5
+proxy         69:          0          0          0          0          0   20426778        207          1          0          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  12-edge      virtio2-output.5
+proxy         70:          0          0          0          0          0          0   18811418        152          1          0          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  13-edge      virtio2-input.6
+proxy         71:          0          0          0          0          0          0   20031998        179          0          1          0          0          0          0          0          0  PCI-MSIX-0000:00:04.0  14-edge      virtio2-output.6
+proxy         72:          0          0          0          0          0          0          0   18875707        234          0          1          0          0          0          0          0  PCI-MSIX-0000:00:04.0  15-edge      virtio2-input.7
+proxy         73:          0          0          0          0          0          0          0   19727078        275          0          0          1          0          0          0          0  PCI-MSIX-0000:00:04.0  16-edge      virtio2-output.7
+proxy         74:          0          0          0          0          0          0          0          0    2410626        234          0          0          1          0          0          0  PCI-MSIX-0000:00:04.0  17-edge      virtio2-input.8
+proxy         75:          0          0          0          0          0          0          0          0     342439        242          0          0          0          1          0          0  PCI-MSIX-0000:00:04.0  18-edge      virtio2-output.8
+proxy         76:          0          0          0          0          0          0          0          0          0    2432678        261          0          0          0          1          0  PCI-MSIX-0000:00:04.0  19-edge      virtio2-input.9
+proxy         77:          0          0          0          0          0          0          0          0          0     343933        264          0          0          0          0          1  PCI-MSIX-0000:00:04.0  20-edge      virtio2-output.9
+proxy         78:          1          0          0          0          0          0          0          0          0          0    2401789        233          0          0          0          0  PCI-MSIX-0000:00:04.0  21-edge      virtio2-input.10
+proxy         79:          0          1          0          0          0          0          0          0          0          0     347409        225          0          0          0          0  PCI-MSIX-0000:00:04.0  22-edge      virtio2-output.10
+proxy         80:          0          0          1          0          0          0          0          0          0          0          0    2451030        247          0          0          0  PCI-MSIX-0000:00:04.0  23-edge      virtio2-input.11
+proxy         81:          0          0          0          1          0          0          0          0          0          0          0     339719        229          0          0          0  PCI-MSIX-0000:00:04.0  24-edge      virtio2-output.11
+proxy         82:          0          0          0          0          1          0          0          0          0          0          0          0    2371084        226          0          0  PCI-MSIX-0000:00:04.0  25-edge      virtio2-input.12
+proxy         83:          0          0          0          0          0          1          0          0          0          0          0          0     341762        223          0          0  PCI-MSIX-0000:00:04.0  26-edge      virtio2-output.12
+proxy         84:          0          0          0          0          0          0          1          0          0          0          0          0          0    2453603        226          0  PCI-MSIX-0000:00:04.0  27-edge      virtio2-input.13
+proxy         85:          0          0          0          0          0          0          0          1          0          0          0          0          0     344404        223          0  PCI-MSIX-0000:00:04.0  28-edge      virtio2-output.13
+proxy         86:          0          0          0          0          0          0          0          0          1          0          0          0          0          0    2393514        195  PCI-MSIX-0000:00:04.0  29-edge      virtio2-input.14
+proxy         87:          0          0          0          0          0          0          0          0          0          1          0          0          0          0     345710        238  PCI-MSIX-0000:00:04.0  30-edge      virtio2-output.14
+proxy         88:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0    2462726  PCI-MSIX-0000:00:04.0  31-edge      virtio2-input.15
+proxy         89:          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0     340868  PCI-MSIX-0000:00:04.0  32-edge      virtio2-output.15
+proxy      --- irqbalance ---
+proxy        not running
+proxy      --- rps ---
+proxy        rx-0 rps_cpus=0000
+proxy        rx-1 rps_cpus=0000
+proxy        rx-10 rps_cpus=0000
+proxy        rx-11 rps_cpus=0000
+proxy        rx-12 rps_cpus=0000
+proxy        rx-13 rps_cpus=0000
+proxy        rx-14 rps_cpus=0000
+proxy        rx-15 rps_cpus=0000
+proxy        rx-2 rps_cpus=0000
+proxy        rx-3 rps_cpus=0000
+proxy        rx-4 rps_cpus=0000
+proxy        rx-5 rps_cpus=0000
+proxy        rx-6 rps_cpus=0000
+proxy        rx-7 rps_cpus=0000
+proxy        rx-8 rps_cpus=0000
+proxy        rx-9 rps_cpus=0000
+proxy      --- rfs / irq deferral ---
+proxy        rps_sock_flow_entries=0
+proxy        rps_flow_cnt (distinct values over rx queues): 0 
+proxy        napi_defer_hard_irqs=0 gro_flush_timeout=0
+contender  nginx version: nginx/1.26.3
+contender  HAProxy version 3.0.11-1+deb13u3 2026/05/20 - https://haproxy.org/
+boot       load=092e9d5a-369d-42f8-8312-5b07aa6c5224  proxy=f665d00a-2757-450f-a5bd-a31a43044d8f
+layout (load host): backends 0-11  generators 12-27  spare 4
+load: churn, 16 generators x 16 conns, 12s, 1 repeats per contender
+
+  contender zl4 (churn)
+      gen churn parallel=16: 2017 conn/s  p50=4679us p99=47358us  errors=0
+      gen churn parallel=16: 1999 conn/s  p50=4702us p99=47753us  errors=0
+      gen churn parallel=16: 1999 conn/s  p50=4661us p99=49504us  errors=0
+      gen churn parallel=16: 2019 conn/s  p50=4653us p99=47945us  errors=0
+      gen churn parallel=16: 2023 conn/s  p50=4669us p99=46851us  errors=0
+      gen churn parallel=16: 2008 conn/s  p50=4702us p99=48880us  errors=0
+      gen churn parallel=16: 2022 conn/s  p50=4709us p99=48376us  errors=0
+      gen churn parallel=16: 2021 conn/s  p50=4631us p99=47382us  errors=0
+      gen churn parallel=16: 1998 conn/s  p50=4721us p99=48766us  errors=0
+      gen churn parallel=16: 2007 conn/s  p50=4679us p99=47663us  errors=0
+      gen churn parallel=16: 1999 conn/s  p50=4679us p99=47641us  errors=0
+      gen churn parallel=16: 2037 conn/s  p50=4614us p99=46647us  errors=0
+      gen churn parallel=16: 2006 conn/s  p50=4692us p99=48258us  errors=0
+      gen churn parallel=16: 2018 conn/s  p50=4660us p99=47155us  errors=0
+      gen churn parallel=16: 2000 conn/s  p50=4697us p99=48899us  errors=0
+      gen churn parallel=16: 2025 conn/s  p50=4664us p99=48088us  errors=0
+    rep 1  total=32198 conn/s  worst p50=4721us p99=49504us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8244/9896 jiffies (83% of its cores) over 12.37s
+    workers  1021-1058 jiffies over 8 threads, spread 3.5%
+    hostcpu  worker_cores=8451 other_cores=1145 jiffies over 12.37s
+    net_rx   total=2546606 on_worker_cores=49.7%
+    backends 45% of 12 cores
+    gens     58% of 16 cores
+    per_core 4831 conn/s per core of proxy cpu
+        !! proxy at 83% of its cores: compare per_core, not throughput
+RESULT zl4 32198
+RESULTEFF zl4 4831
+RESULTP50 zl4 4721
+RESULTP99 zl4 49504
+RESULTCPU zl4 83
+
+  contender nginx (churn)
+    !! FINDING nginx/churn: only 0 of 16 generators finished inside 180s — run dropped
+!! nginx rep 1 did not run to completion; dropped
+!! nginx: every repeat was dropped; no RESULT emitted
+
+  contender haproxy (churn)
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=48
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=48
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=48
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=48
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=49
+    rep 1  total=0 conn/s  worst p50=0us p99=0us p99.9=0us  errors=780
+    ops      n/a
+    tcp_proxy TcpRetransSegs=4 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=4 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    41/9928 jiffies (0% of its cores) over 12.41s
+    workers  3-6 jiffies over 8 threads, spread 50.0%
+    hostcpu  worker_cores=54 other_cores=20 jiffies over 12.41s
+    net_rx   total=9251 on_worker_cores=81.9%
+    backends 0% of 12 cores
+    gens     0% of 16 cores
+    per_core 0 conn/s per core of proxy cpu
+        !! 780 errors: run dropped, not aggregated
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! haproxy: every repeat was dropped; no RESULT emitted
+
+  contender zl4b (churn)
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27734
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27699
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27716
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27514
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27676
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27680
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27869
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27325
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27490
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27665
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27748
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27814
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27441
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27703
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27595
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27724
+    rep 1  total=0 conn/s  worst p50=0us p99=0us p99.9=0us  errors=442393
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=146 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=146 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=3 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=3 TCPLossProbeRecovery=0 TCPDSACKRecv=3 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    9069/9896 jiffies (92% of its cores) over 12.37s
+    workers  1099-1171 jiffies over 8 threads, spread 6.1%
+    hostcpu  worker_cores=9308 other_cores=604 jiffies over 12.37s
+    net_rx   total=2888052 on_worker_cores=61.7%
+    backends 2% of 12 cores
+    gens     33% of 16 cores
+    per_core 0 conn/s per core of proxy cpu
+        !! 442393 errors: run dropped, not aggregated
+!! zl4b: every repeat was dropped; no RESULT emitted
+
+  contender zl4last (churn)
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27899
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28067
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27985
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27984
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27975
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28046
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28090
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28110
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28035
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28288
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27866
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28274
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27985
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28261
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=28363
+      gen churn parallel=16: 0 conn/s  p50=0us p99=0us  errors=27928
+    rep 1  total=0 conn/s  worst p50=0us p99=0us p99.9=0us  errors=449156
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=3 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=3 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=1 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    9072/9904 jiffies (92% of its cores) over 12.38s
+    workers  1111-1148 jiffies over 8 threads, spread 3.2%
+    hostcpu  worker_cores=9307 other_cores=838 jiffies over 12.38s
+    net_rx   total=2841053 on_worker_cores=62.1%
+    backends 4% of 12 cores
+    gens     34% of 16 cores
+    per_core 0 conn/s per core of proxy cpu
+        !! 449156 errors: run dropped, not aggregated
+!! zl4last: every repeat was dropped; no RESULT emitted
+

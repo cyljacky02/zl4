@@ -456,8 +456,15 @@ per-event bookkeeping and makes the polled set independent of traffic
 history. Ids are learned from TCP connections only: a worker whose traffic
 is mostly UDP busy-polls whatever its TCP sockets taught it, where dynamic
 would have learned from every poll arm. Needs `napi_busy_poll`; refused at
-startup, not ignored, on a pre-6.13 kernel. Mechanics verified; the
-performance A/B against `dynamic` is pending a rental (issue #47).
+startup, not ignored, on a pre-6.13 kernel. Measured against `dynamic` on a
+7.1.8 virtio-net box (2026-09-03, issue #47): the same past-knee tail (c256
+p99 26 vs 25 ms), the same CPU per request (within 0.3% at c256), and
+`zl4_napi_ids_tracked` settling at 16 ids per worker — every RX queue,
+because RSS spreads each worker's connections over all of them. **Static is
+the recommended mode wherever `napi_busy_poll` is on and the kernel allows
+it**: nothing changes in the numbers and the polled set stops depending on
+traffic history. The default stays `dynamic` so a config that works on 6.8
+keeps working.
 
 **System limits** worth raising for large deployments:
 

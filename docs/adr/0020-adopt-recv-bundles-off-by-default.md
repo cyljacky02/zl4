@@ -84,13 +84,49 @@ CQE sequences, and forfeit `SEND_ZC` (bundle+zc is `-EINVAL` on every
 kernel). Reopen only if a rental shows the recv-side numbers translating
 and the send path measurably behind.
 
-## What flips the default
+## The rental row (2026-09-03): the default stays off
 
-A rental three-way with a bundle-on zl4 row. The specific number to watch:
-haproxy's splice holds an 8.4% per-core lead on link-bound bulk
-(2026-09-02 three-way); these CI numbers are the right order of magnitude
-to cover it, but only a real-NIC measurement counts. Kernel caveat for that
-rental, from the semantics research doc: current 6.12.y carries every
-bundle fix (better-patched than CI's EOL 6.17.13), but a 6.12.x image older
-than ~July 2025 has vanilla-6.10 bundle behavior — pin `uname -r` in the
-data README before comparing.
+The three-way was rerun with a bundle-on zl4 row (`zl4b`) inside the same
+rotation as zl4, nginx and haproxy, on the fleet kernel (6.12.88+deb13,
+virtio-net, W=8), with zl4 also run last in every round as a drift bracket.
+Issue #50 holds the predictions, committed before the instance existed, and
+the tally; raw logs in `docs/research/data/2026-09-03-linode/`. Per-core
+medians (min–max over three rounds):
+
+| point | zl4 | zl4b | haproxy | zl4b vs zl4 |
+|---|---|---|---|---|
+| bulk MB/s per core (link-bound, 884 MB/s all rows) | 639 (624–655) | 680 (646–690) | 791 (774–821) | **+6.4%** (per round +10.6 / −1.4 / +6.4) |
+| rr c48 req/s per core | 46,773 (43,166–47,480) | 44,972 (44,458–47,506) | 32,049 | −3.9% |
+| rr c256 req/s per core | 34,990 (34,426–35,767) | 34,761 (34,483–34,769) | 15,295 | −0.7% |
+| churn conn/s per core | 5,180 (4,827–5,227) | 4,823 (4,670–4,940) | 3,646 | −6.9% (zl4's own end-of-round drift: −11.6%) |
+
+- **The mechanism translates to the NIC.** Mean span 25–27 buffers per
+  completion on virtio (CI's 88 was a loopback figure), ~133k bundles per
+  16 GiB run, `bundle_desync`/`stale_*` zero throughout. Bulk per-core
+  +6.4% clears the ADR's +5% floor, under the +8–18% predicted, with one
+  round of three inverted — at the edge of what three rounds resolve.
+- **It does not close the splice gap.** haproxy is +16.3% per core over
+  `zl4b` this sitting (+23.8% over zl4; the 2026-09-02 figure was +8.4%,
+  a different boot). Bundles remove per-buffer machinery; splice removes
+  the copy, and the copy is the larger term.
+- **rr and churn show no bundling (`recv_bundles = 0`) and no clean
+  "within 3%"**: c256 −0.7%, c48 −3.9% inside a 9% zl4 spread, churn −6.9%
+  inside an 11.6% zl4-to-zl4last drift. No measured cost; no measured
+  equivalence either.
+- **Bulk parks receivers on this rig**, bundles or not: `backpressure`
+  ≈ 40k per run at `buffers 2048` on plain zl4, ≈ 28k with bundles, and
+  `buf_exhausted` 187–469 per run only with bundles (a 26-buffer span
+  drains the arena faster per completion). rr never parks. Relevant to
+  #45's H2 for bulk shapes, not for rr.
+- **Decision, by the rule committed on #50 before the run: the default
+  stays `off`.** The floor held and the invariants held; the rr/churn
+  parity gate did not hold within 3%. `recv_bundle on` is a documented,
+  measured choice for bulk-heavy deployments (+6% per core, 13x fewer
+  CQEs); it is not the default until a rotation with more rounds puts the
+  rr/churn parity inside 3% or shows the bulk gain with a margin.
+
+Kernel caveat, now measured rather than dated: the recv-bundle retry chain
+entered linux-6.12.y in **6.12.36** (kernel.org ChangeLog-6.12.36; the
+semantics doc's "~July 2025"), and the fleet image boots 6.12.88 — the span
+above is the behavioural proof. A 6.12.y below .36 would show a span of
+exactly 1.0 and the numbers above would not apply.

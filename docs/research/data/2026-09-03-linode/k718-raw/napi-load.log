@@ -1,0 +1,53 @@
+=== load sweep at 8 workers: 16 generators x {48 256} conns, 12s, 3 fresh invocations x 1 repeats per point ===
+cases: stock napi napistatic
+
+--- load: 16 x 48 conns ---
+        1 !! proxy at 72% of its cores: compare per_core, not throughput
+        1 !! proxy at 74% of its cores: compare per_core, not throughput
+        1 !! proxy at 76% of its cores: compare per_core, not throughput
+        1 !! proxy at 79% of its cores: compare per_core, not throughput
+        2 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=3  median   262924  min   243306  max   267206
+  RESULT     napi      n=3  median   253500  min   244996  max   262883
+  RESULT     napistatic n=3  median   255815  min   228433  max   261414
+  RESULTEFF  stock     n=3  median    43475  min    40871  max    46345
+  RESULTEFF  napi      n=3  median    35724  min    34166  max    37998
+  RESULTEFF  napistatic n=3  median    36621  min    36007  max    37794
+  RESULTP99  stock     n=3  median     4528  min     4386  max     8067
+  RESULTP99  napi      n=3  median     5241  min     4302  max    11834
+  RESULTP99  napistatic n=3  median     5008  min     4841  max     9835
+  RESULTCPU  stock     n=3  median       74  min       72  max       76
+  RESULTCPU  napi      n=3  median       89  min       86  max       90
+  RESULTCPU  napistatic n=3  median       86  min       79  max       87
+
+--- load: 16 x 256 conns ---
+        1 !! proxy at 84% of its cores: compare per_core, not throughput
+        1 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=3  median   235936  min   235694  max   239393
+  RESULT     napi      n=3  median   240764  min   230656  max   245183
+  RESULT     napistatic n=3  median   241576  min   226222  max   247545
+  RESULTEFF  stock     n=3  median    35153  min    33960  max    35328
+  RESULTEFF  napi      n=3  median    32209  min    30907  max    32528
+  RESULTEFF  napistatic n=3  median    32127  min    30451  max    32902
+  RESULTP99  stock     n=3  median    30678  min    24232  max    65936
+  RESULTP99  napi      n=3  median    25218  min    24715  max    34438
+  RESULTP99  napistatic n=3  median    26144  min    25189  max    46638
+  RESULTCPU  stock     n=3  median       85  min       84  max       87
+  RESULTCPU  napi      n=3  median       93  min       93  max       94
+  RESULTCPU  napistatic n=3  median       94  min       93  max       94
+
+=== summary: medians over 3 fresh invocations per point (per-load detail in /root/logs/nic-load) ===
+conns  case        n      req/s   per_core    p99_us  cpu%
+48     stock       3     262924      43475      4528    74
+48     napi        3     253500      35724      5241    89
+48     napistatic  3     255815      36621      5008    86
+256    stock       3     235936      35153     30678    85
+256    napi        3     240764      32209     25218    93
+256    napistatic  3     241576      32127     26144    94
+
+Read cpu% first. Below about 85% a case is not saturated and its req/s is a
+statement about latency at that concurrency, not about capacity; the per_core
+column is the one that compares across such points. Where two cases both sit
+near 100%, their req/s compare directly and their p99 compares at the same
+throughput only. A case whose per_core lead shrinks as cpu% rises is one whose
+advantage was headroom, not efficiency.
