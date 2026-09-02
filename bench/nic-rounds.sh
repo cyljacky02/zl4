@@ -31,7 +31,7 @@ OUT=$(mktemp)
 # aggregation below reads the same list, so a case cannot be run and then
 # silently left out of the table. The default is the five cases every number
 # before the third 2026-08-30 rental was recorded against; `q8`, `rps`, `rfs`,
-# `rpsrfs`, `defer`, `napi` and `napidefer` are opt-in: a cycle is NCASES
+# `rpsrfs`, `defer`, `napi`, `napidefer` and `napistatic` are opt-in: a cycle is NCASES
 # rounds of every case, 288 runs for all twelve at two repeats — near two
 # hours at the ~22 s a run took on the third rental (72 runs in 27 min).
 CASES=${CASES:-"stock baseline affinity steer ports"}
@@ -138,6 +138,7 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CASES" '
     gap("stock",    "defer",    "deferred IRQs on top of stock: more batching, more latency")
     gap("stock",    "napi",     "io_uring busy-poll on top of stock: CPU for latency")
     gap("defer",    "napidefer", "busy-poll with the interrupt kept masked, on top of defer")
+    gap("napi",     "napistatic", "the same busy-poll over a self-registered queue list (issue #47)  [CLEAN]")
     for (i = 1; i <= na; i++) print agg[i]
   }
 '

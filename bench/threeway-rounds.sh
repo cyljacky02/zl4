@@ -11,6 +11,15 @@
 # Usage: bench/threeway-rounds.sh [workers]   PROXY=<ip> required.
 #   WORKLOAD=rr|churn|bulk, ROUNDS=n, REPEATS=n, CONNS/SIZE/BULK_MB/SECS
 #   pass through to threeway.sh.
+#   CONTENDERS="zl4 nginx haproxy"   the rotated set (zl4b joins it for
+#                                    ADR-0020's rental row)
+#   BRACKET=zl4    run this contender FIRST in every round and again LAST
+#                  under the name `<it>last`, around the rotated set. The two
+#                  RESULTs bound the drift over each invocation (issue #45
+#                  step 2, item e); the rotation still cancels position bias
+#                  among the contenders inside the bracket, and the bracketed
+#                  contender's own position bias is the price — it is there
+#                  to be the drift gauge, not to be compared from that seat.
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -25,13 +34,22 @@ CONTENDERS=${CONTENDERS:-"zl4 nginx haproxy"}
 read -r -a CARR <<< "$CONTENDERS"
 NC=${#CARR[@]}
 [ "$NC" -ge 1 ] || { echo "CONTENDERS is empty" >&2; exit 1; }
+BRACKET=${BRACKET:-}
+case "$BRACKET" in
+  ''|zl4) ;;
+  *) echo "BRACKET must be zl4 or empty: only zl4 has a <it>last alias in threeway.sh" >&2; exit 1 ;;
+esac
 ORDERS=()
 for (( i = 0; i < NC; i++ )); do
   rot=""
   for (( j = 0; j < NC; j++ )); do rot="$rot ${CARR[(i + j) % NC]}"; done
+  [ -n "$BRACKET" ] && rot="$BRACKET$rot ${BRACKET}last"
   ORDERS+=("${rot# }")
 done
 NORDERS=${#ORDERS[@]}
+# The table lists everything that ran, bracket included, in run order.
+TABLE=$CONTENDERS
+[ -n "$BRACKET" ] && TABLE="$BRACKET $CONTENDERS ${BRACKET}last"
 
 ROUNDS=${ROUNDS:-$NORDERS}
 if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
@@ -68,7 +86,7 @@ esac
 
 echo
 echo "=== $ROUNDS fresh invocations, $WORKLOAD at $W workers, over a NIC ==="
-echo "contenders: $CONTENDERS"
+echo "contenders: $TABLE"
 for METRIC in RESULT RESULTEFF RESULTP50 RESULTP99 RESULTP999 RESULTCPU; do
 case $METRIC in
   RESULT)    echo "--- throughput ($UNIT) at this load point ---" ;;
@@ -81,7 +99,7 @@ case $METRIC in
              echo; echo "--- worst p99.9 (us) at this load point: lower is better ---" ;;
   RESULTCPU) echo; echo "--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---" ;;
 esac
-grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CONTENDERS" '
+grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$TABLE" '
   # Same rules as nic-rounds.sh: a gap between contenders not asked for is not
   # printed; a gap whose two sides were asked for but did not both run is NOT
   # zero and says so.
@@ -116,6 +134,9 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CONTENDERS" '
     gap("zl4",   "nginx",   "nginx against zl4")
     gap("zl4",   "haproxy", "haproxy against zl4")
     gap("nginx", "haproxy", "haproxy against nginx")
+    gap("zl4",   "zl4b",    "recv_bundle on, against zl4 as shipped (ADR-0020)")
+    gap("zl4b",  "haproxy", "haproxy against bundle-on zl4: the bulk gap ADR-0020 named")
+    gap("zl4",   "zl4last", "zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap")
     for (i = 1; i <= na; i++) print agg[i]
   }
 '

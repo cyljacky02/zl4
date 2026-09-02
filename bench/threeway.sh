@@ -18,7 +18,16 @@
 #
 # Usage: threeway.sh [workers]     PROXY=<vpc-ip> required.
 #   WORKLOAD=rr|churn|bulk   what the generators run (default rr)
-#   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation
+#   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation.
+#               Two more are accepted: `zl4b` is zl4 with `recv_bundle on`
+#               (ADR-0020's rental row — everything else identical), and
+#               `zl4last` is zl4 again under a second name, so that a
+#               rotation can run it first AND last and the two RESULTs
+#               bound the box's drift over the invocation (issue #45 H4)
+#   SS_SAMPLES=n  mid-run `ss -tin` samples of the proxy's relay sockets per
+#               run (default 3 for rr, 0 otherwise): issue #45 step 2's
+#               per-socket RTO evidence, beside the nstat deltas every run
+#               now prints for both hosts
 #   CONNS=n     connections per generator (rr, churn, bulk alike)
 #   SIZE=n      rr payload bytes
 #   BULK_MB=n   bulk bytes per generator, in MB — size it so a run lasts
@@ -70,8 +79,10 @@ BULK_MB=${BULK_MB:-256}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
 for m in $ORDER; do
-  case "$m" in zl4|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
+  case "$m" in zl4|zl4b|zl4last|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
 done
+if [ "$WORKLOAD" = rr ]; then SS_SAMPLES=${SS_SAMPLES:-3}; else SS_SAMPLES=${SS_SAMPLES:-0}; fi
+case "$SS_SAMPLES" in ''|*[!0-9]*) echo "SS_SAMPLES must be a non-negative integer, got '$SS_SAMPLES'" >&2; exit 1 ;; esac
 
 # This host's VPC address: what every contender's backend list points at.
 # Taken from the route to the proxy rather than guessed, because these hosts
@@ -90,6 +101,11 @@ $SSH "$PROXY_SSH" "bash $RPROXY info $IFACE" | sed 's/^/proxy      /'
 # The versions beside every number they produce. `nginx -v` and `haproxy -v`
 # print to stderr and stdout respectively; capture both.
 $SSH "$PROXY_SSH" "nginx -v 2>&1 | head -1; haproxy -v 2>&1 | head -1" | sed 's/^/contender  /'
+# Boot ids beside every number (issue #45 step 2, item d): boot-to-boot drift
+# on identical kernels reached 25-33% on the 2026-09-02 rental, so a table is
+# only comparable within one boot, and the id is what proves two logs share
+# one. The proxy's kernel is already in its `info` block above.
+echo "boot       load=$(cat /proc/sys/kernel/random/boot_id)  proxy=$($SSH "$PROXY_SSH" "cat /proc/sys/kernel/random/boot_id")"
 echo "layout (load host): backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  generators ${GEN_CORE0}-$(( NEEDED - 1 ))  spare $(( NPROC - NEEDED ))"
 echo "load: $WORKLOAD, ${LOADGENS} generators x ${CONNS} conns, ${SECS}s, ${REPEATS} repeats per contender"
 layout_check "$NPROC" "$W" "$W"
@@ -155,6 +171,10 @@ BE_HOST=$SELF gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 on "$TMP/threeway-zl4.
 # per-listener — rather than into the shared template, which every other
 # sweep also reads.
 sed -i '/^listen tcp/a\    backlog 16384' "$TMP/threeway-zl4.conf"
+# `zl4b` is that file plus one directive, so the only difference between the
+# two zl4 rows is the bundle flag — the same one-directive discipline nic.sh
+# applies to `steer` and `napi`.
+{ cat "$TMP/threeway-zl4.conf"; echo "recv_bundle on"; } > "$TMP/threeway-zl4b.conf"
 gen_nginx "$W" "$TMP/threeway-nginx.conf"
 gen_haproxy "$W" "$TMP/threeway-haproxy.cfg"
 scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP"/threeway-* "$PROXY_SSH:/tmp/" || { echo "scp of configs failed" >&2; exit 1; }
@@ -173,7 +193,14 @@ run_once() {
     || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; }
 
   case "$mode" in
-    zl4)     $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4.conf $W" >/dev/null || return 1 ;;
+    zl4|zl4last) $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4.conf $W" >/dev/null || return 1 ;;
+    zl4b)    $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4b.conf $W" >/dev/null || return 1
+             # The knob's proof of application is zl4's own log line, as for
+             # nic.sh's busy-poll cases: on rr the bundle counters stay zero by
+             # construction (64 B never spans a buffer), so without this a
+             # `zl4b` rr row could be a `zl4` row under another name.
+             $SSH "$PROXY_SSH" "grep -q 'recv bundles:' /tmp/nic-tw.log" 2>/dev/null \
+               || { echo "    !! zl4b: zl4 did not report recv bundles enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -190,6 +217,19 @@ run_once() {
   BE0=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN0=$(cpu_busy $GEN_CORE0 $LOADGENS)
   $SSH "$PROXY_SSH" "bash $RPROXY snap tw 0 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
+  # Issue #45 step 2's discriminators, items (b) and (c): host-global TCP
+  # counters on both hosts around the window, and mid-run socket samples on
+  # the proxy. Each ssh is bounded; a failed snapshot drops the run, because
+  # a tcp line missing from a past-knee row is the evidence the row exists
+  # to carry. The sampler is spaced so its samples fall inside the window
+  # (SECS is only the requested duration for rr and churn; bulk's window is
+  # the transfer's, which is why it defaults to no samples there).
+  timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap tw 0" >/dev/null || { stop_proxy; return 1; }
+  tcpsnap > /tmp/tw-tcp0
+  if [ "$SS_SAMPLES" -gt 0 ]; then
+    timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssample tw $SS_SAMPLES $(( SECS / (SS_SAMPLES + 1) ))" >/dev/null \
+      || { echo "    !! $mode: could not start the ss sampler — dropping this run" >&2; stop_proxy; return 1; }
+  fi
 
   # Bounded, all of them: rr and churn end themselves after SECS and bulk ends
   # at its byte count, but the bound is on the process under test and a hung
@@ -211,9 +251,23 @@ run_once() {
   $SSH "$PROXY_SSH" "bash $RPROXY snap tw 1 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap tw 1" >/dev/null || { stop_proxy; return 1; }
+  tcpsnap > /tmp/tw-tcp1
+  # zl4's own counters, scraped while it is still up: bundle engagement and
+  # span (ADR-0020's rental row; the fleet-kernel check reads the same
+  # number), the must-stay-zero invariants, and #45's arena counters. A
+  # failed scrape is `?` on the line, not a dropped run — the throughput
+  # figure does not depend on it — but it is never a zero.
+  local OPS="n/a"
+  case "$mode" in
+    zl4|zl4b|zl4last) OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?" ;;
+  esac
 
-  local REP
+  local REP TCPP SSS
   REP=$($SSH "$PROXY_SSH" "bash $RPROXY report tw $W" 2>/dev/null) || { stop_proxy; return 1; }
+  TCPP=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpdelta tw" 2>/dev/null) || TCPP="?"
+  SSS=
+  [ "$SS_SAMPLES" -gt 0 ] && { SSS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssummary tw" 2>/dev/null) || SSS="ss ?"; }
   stop_proxy
 
   # Every generator must have produced its result line; a timed-out or crashed
@@ -262,6 +316,10 @@ run_once() {
   # summary once /tmp is gone.
   sed 's/^/      gen /' /tmp/tw-gen-*.txt
   echo "    rep $rep  total=$VALUE $UNIT  worst p50=${P50}us p99=${P99}us p99.9=${P999}us  errors=$ERRS"
+  echo "    ops      $OPS"
+  echo "    tcp_proxy $TCPP"
+  echo "    tcp_load  $(tcpdelta /tmp/tw-tcp0 /tmp/tw-tcp1)"
+  [ -n "$SSS" ] && echo "$SSS" | sed 's/^/    /'
   echo "$REP" | grep -E '^PROXYCPU' | awk '{printf "    proxy    %s/%s jiffies (%s%% of its cores) over %ss\n", $2, $3, $4, $5}'
   echo "$REP" | grep -E '^PROXYSPREAD' | sed 's/^PROXYSPREAD/    workers /'
   echo "$REP" | grep -E '^PROXYHOST' | sed 's/^PROXYHOST/    hostcpu /'
