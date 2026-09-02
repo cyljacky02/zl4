@@ -41,6 +41,7 @@ loopback.
 | [0018](0018-partial-zero-copy-prefix-pins-its-buffer.md) | Zero-copy corruption: pin the partial prefix; a slot is busy until its notification |
 | [0019](0019-reject-min-timeout-two-stage-wait.md) | Reject the 6.12 two-stage wait: a 19x syscall cut that buys zero CPU |
 | [0020](0020-adopt-recv-bundles-off-by-default.md) | Adopt recv bundles behind `recv_bundle`, default off: a 13x CQE cut that buys real bulk CPU |
+| [0021](0021-reject-registered-wait-regions.md) | Reject 6.13 registered wait regions on paper: they optimise an enter path zl4 does not have |
 
 ## Reading the numbers
 

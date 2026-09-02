@@ -1,0 +1,52 @@
+# Reject registered wait regions on paper: they optimise an enter path zl4 does not have
+
+Kernel 6.13's registered wait regions let an application pre-register a pinned
+memory region holding `struct io_uring_reg_wait` entries (timeout, sigmask,
+`min_wait_usec`), so that `io_uring_enter(EXT_ARG | EXT_ARG_REG)` reads its
+wait arguments from kernel-mapped memory instead of copying them from
+userspace on every call. The shipped uAPI is `IORING_REGISTER_MEM_REGION` +
+`IORING_MEM_REGION_REG_WAIT_ARG` — the `IORING_REGISTER_CQWAIT_REG` opcode
+the Track C table named lived 24 days in the development tree and never
+appeared in any release, not even an rc; the region form is stable from
+v6.13 through current master. The full mechanism, source-verified at named
+tags, is in
+[docs/research/2026-09-02-wait-regions-and-napi-static-tracking.md](../research/2026-09-02-wait-regions-and-napi-static-tracking.md).
+
+**Decision: rejected without a rig.** Two source-verified facts close it:
+
+1. **Everything a wait region saves lives on the `IORING_ENTER_EXT_ARG`
+   path**: one 24-byte `struct io_uring_getevents_arg` uaccess plus one
+   16-byte `get_timespec64` copy-and-validate per enter. zl4 never takes
+   that path. The loop's wait is `submit_and_wait(1)`
+   (`src/worker.zig:603`), which enters with `argp = NULL` and no
+   `EXT_ARG`; the kernel's non-EXT_ARG argument handling is, in its
+   entirety, `ext_arg->sig = argp; return 0;`, and a NULL sig skips the
+   sigmask work in `io_cqring_wait` too. The timeout that would live in a
+   region entry is zl4's permanently armed `IORING_OP_TIMEOUT` tick
+   (ADR-0019's retained design), not an enter argument. There is nothing
+   to remove.
+2. **Even the enter category the copy belongs to is already measured
+   free.** ADR-0019 cut 95% of zl4's wait enters — the whole syscall, not
+   40 bytes of its argument handling — and CPU per request moved less
+   than half a percent. Wait regions are a second-order optimisation on a
+   path ADR-0019 rejected first-order.
+
+Adopting them anyway would not be neutral: the region must be registered
+while the ring is `IORING_SETUP_R_DISABLED` (a new ring-creation phase),
+it is permanent for the ring's life with no unregister, it pins a page per
+worker, and the feature is absent from the rental fleet's 6.12 boxes
+(never backported to 6.12.y, unlike the recv/send bundle machinery).
+liburing is no shortcut either: its `io_uring_register_wait_reg` helper is
+a dead `-EINVAL` stub with a stale man page.
+
+## What would reopen this
+
+Both conditions together, not either alone: a kernel profile showing
+enter-path overhead grown to real single digits of the budget (ADR-0019's
+reopening bar — the 2026-08-31 profile shows the opposite), **and** zl4
+having independently adopted an EXT_ARG wait shape (a per-enter timespec
+or `min_wait`) on its own merits. Only then does a per-enter argument copy
+exist to save. If that day comes, the research doc's §1 and §3 carry the
+implementation mechanics: register at setup on the disabled ring, byte
+offsets not indices with both `EXT_ARG` and `EXT_ARG_REG` set, and
+`argsz = 64`.
