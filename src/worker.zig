@@ -157,6 +157,9 @@ pub const Worker = struct {
     stats: *metrics.Stats,
 
     ring: linux.IoUring = undefined,
+    /// `io_uring_params.features` as reported at ring setup; consulted for
+    /// opt-in knobs that need a capability the kernel must confirm.
+    features: u32 = 0,
     br: bufring.BufRing = .{},
 
     conns: pool.Pool(tcp.Conn) = .{},
@@ -288,6 +291,12 @@ pub const Worker = struct {
         // Opt-in, so a kernel that cannot do it is a startup failure rather
         // than a fallback: a knob that silently did not apply would make two
         // runs of the same configuration read as a measured difference.
+        if (cfg.recv_bundle and (self.features & sys.IORING_FEAT_RECVSEND_BUNDLE) == 0) {
+            sys.err("worker {d}: recv_bundle needs IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10+)", .{self.id});
+            return error.Sys;
+        }
+        if (cfg.recv_bundle and self.id == 0)
+            sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
         if (cfg.napi_busy_poll_us != 0) {
             sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
                 sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
@@ -386,8 +395,10 @@ pub const Worker = struct {
                 .sq_thread_idle = cfg.sqpoll_idle_ms,
             });
             self.ring = try linux.IoUring.init_params(cfg.sq_entries, &basic);
+            self.features = basic.features;
             return;
         };
+        self.features = params.features;
     }
 
     pub fn deinit(self: *Worker) void {

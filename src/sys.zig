@@ -744,6 +744,17 @@ pub fn eventFdPost(fd: fd_t) void {
 }
 
 // ---------------------------------------------------------------------------
+// io_uring feature bits std does not carry yet
+// ---------------------------------------------------------------------------
+
+/// `IORING_FEAT_RECVSEND_BUNDLE` (Linux 6.10): recv/send may span multiple
+/// provided buffers per completion when the SQE sets `IORING_RECVSEND_BUNDLE`.
+/// std's feature list currently stops at `IORING_FEAT_LINKED_FILE` (1 << 12);
+/// bit 13 is `IORING_FEAT_REG_REG_RING`, this is bit 14
+/// (include/uapi/linux/io_uring.h, v6.10).
+pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
+
+// ---------------------------------------------------------------------------
 // io_uring NAPI busy polling
 // ---------------------------------------------------------------------------
 

@@ -152,8 +152,21 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         // the pool cannot bleed.
         wrk.noteStale(w, "conn", ci, ud, c.gen, c.state == .free, @tagName(c.state));
         if (wrk.bufferOf(cqe)) |bid| {
-            w.br.take(bid, 0, 0);
-            w.br.release(bid);
+            // A stale bundle completion consumed a whole span, not just the
+            // named buffer — releasing only the first would leak the rest
+            // out of both the kernel's and our accounting.
+            if (w.shared.cfg.recv_bundle and ud.op == .tcp_recv and cqe.res > 0) {
+                var it = w.br.span(bid, @intCast(cqe.res));
+                while (it.next()) |part| {
+                    w.br.take(part.bid, 0, 0);
+                    w.br.release(part.bid);
+                }
+                if (it.desync) w.stats.bundle_desync.inc();
+            } else {
+                w.br.noteConsumed(bid);
+                w.br.take(bid, 0, 0);
+                w.br.release(bid);
+            }
         }
         return;
     }
@@ -352,6 +365,10 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     s.prep_rw(.RECV, fd, 0, 0, 0);
     s.rw_flags = 0;
     s.ioprio |= linux.IORING_RECV_MULTISHOT;
+    // Opt-in (issue #43): one completion may then span several provided
+    // buffers, FIFO from the ring head; onRecv attributes them via the
+    // shadow head in BufRing.span. Feature-checked at worker init.
+    if (w.shared.cfg.recv_bundle) s.ioprio |= linux.IORING_RECVSEND_BUNDLE;
     s.flags |= linux.IOSQE_BUFFER_SELECT;
     s.buf_index = w.br.group;
     s.user_data = recvUd(ci, dir, c.gen);
@@ -376,11 +393,42 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             return;
         };
         const n: u32 = @intCast(cqe.res);
-        if (c.state != .active) {
-            w.br.take(bid, 0, n);
-            w.br.release(bid);
+        const active = c.state == .active;
+        if (!w.shared.cfg.recv_bundle) {
+            // Exactly today's single-buffer path; the shadow head just
+            // rides along so a later `recv_bundle on` run starts in sync.
+            w.br.noteConsumed(bid);
+            if (!active) {
+                w.br.take(bid, 0, n);
+                w.br.release(bid);
+            } else {
+                append(w, d, bid, n);
+            }
         } else {
-            append(w, d, bid, n);
+            // A bundle completion: `n` bytes across one or more buffers,
+            // FIFO from the shadow head, the CQE naming only the first.
+            // Parts arrive in stream order, so appending in walk order
+            // keeps the relay byte-exact; the inactive branch releases
+            // only the part just returned, which is the ordering the
+            // span contract requires.
+            var it = w.br.span(bid, n);
+            var k: u32 = 0;
+            while (it.next()) |part| {
+                k += 1;
+                if (!active) {
+                    w.br.take(part.bid, 0, part.len);
+                    w.br.release(part.bid);
+                } else {
+                    append(w, d, part.bid, part.len);
+                }
+            }
+            if (it.desync) w.stats.bundle_desync.inc();
+            if (k > 1) {
+                w.stats.recv_bundles.inc();
+                w.stats.recv_bundle_bufs.add(k);
+            }
+        }
+        if (active) {
             c.last_ms = w.now;
             if (dir == 0) w.stats.bytes_up.add(n) else w.stats.bytes_down.add(n);
             kick(w, ci, dir);

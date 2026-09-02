@@ -1,0 +1,61 @@
+name: bundle
+
+# Runs bench/bundle.sh — the recv-bundle rig for issue #43 — on a kernel
+# with IORING_FEAT_RECVSEND_BUNDLE (the ubuntu-24.04 runners boot 6.17;
+# the feature is 6.10). Both variants run in one job, so every comparison
+# in the findings is same-population; FINDING lines are results either way
+# and the job fails only when the rig itself is broken. Kernel caveat from
+# the semantics research doc: 6.17.y is EOL and missed the 2026 bundle
+# fixes, but none of them reach this rig's shape (non-incremental ring,
+# len=0, recv side only).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/bundle]
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    # Every wait in the rig is individually bounded — belt and braces.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Build
+        run: |
+          uname -r
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      # The bundle kernel-pinning test in bufring.zig runs for real here:
+      # the runner kernel has the feature, so a skip would mean the
+      # feature gate is wrong.
+      - name: Unit tests
+        run: zig build test
+
+      - name: Run the rig
+        working-directory: bench
+        run: |
+          set -o pipefail
+          sudo sysctl -w net.core.somaxconn=8192 >/dev/null
+          # The churn phase recycles connections fast enough to drown in
+          # TIME_WAIT on the default ephemeral range (2026-09-02 handoff).
+          sudo sysctl -w net.ipv4.tcp_tw_reuse=1 >/dev/null
+          sudo sysctl -w net.ipv4.ip_local_port_range="1025 65000" >/dev/null
+          bash bundle.sh | tee /tmp/bundle-out.txt
+
+      - name: Findings
+        if: always()
+        run: |
+          { echo '## bundle rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/bundle-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bundle-rig-logs
+          path: /tmp/bundle-rig/
