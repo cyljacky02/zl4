@@ -1,0 +1,180 @@
+--- round 1/3   order: stock napi napistatic ---
+    stock 235936
+RESULTEFF stock 33960
+RESULTP99 stock 30678
+RESULTCPU stock 87
+    napi 230656
+RESULTEFF napi 30907
+RESULTP99 napi 34438
+RESULTCPU napi 93
+    napistatic 247545
+RESULTEFF napistatic 32902
+RESULTP99 napistatic 26144
+RESULTCPU napistatic 94
+--- round 2/3   order: napi napistatic stock ---
+    napi 245183
+RESULTEFF napi 32528
+RESULTP99 napi 24715
+RESULTCPU napi 94
+    napistatic 226222
+RESULTEFF napistatic 30451
+RESULTP99 napistatic 46638
+RESULTCPU napistatic 93
+    stock 239393
+RESULTEFF stock 35328
+RESULTP99 stock 24232
+RESULTCPU stock 85
+--- round 3/3   order: napistatic stock napi ---
+    napistatic 241576
+RESULTEFF napistatic 32127
+RESULTP99 napistatic 25189
+RESULTCPU napistatic 94
+        !! proxy at 84% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+    stock 235694
+RESULTEFF stock 35153
+RESULTP99 stock 65936
+RESULTCPU stock 84
+    napi 240764
+RESULTEFF napi 32209
+RESULTP99 napi 25218
+RESULTCPU napi 93
+(full per-run detail in /root/logs/nic-load/conns-256-full.log)
+
+=== 3 fresh invocations at 8 workers, over a NIC ===
+cases: stock napi napistatic
+--- throughput (req/s) at this load point ---
+stock      n=3  median   235936  min   235694  max   239393  spread 1.5%
+napi       n=3  median   240764  min   230656  max   245183  spread 5.9%
+napistatic n=3  median   241576  min   226222  max   247545  spread 8.6%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      +2.0%   <- io_uring busy-poll on top of stock: CPU for latency
+napi     -> napistatic +0.3%   <- the same busy-poll over a self-registered queue list (issue #47)  [CLEAN]
+AGG RESULT stock 3 235936 235694 239393
+AGG RESULT napi 3 240764 230656 245183
+AGG RESULT napistatic 3 241576 226222 247545
+
+--- per-core efficiency (req/s per core of proxy cpu) ---
+stock      n=3  median    35153  min    33960  max    35328  spread 3.9%
+napi       n=3  median    32209  min    30907  max    32528  spread 5.0%
+napistatic n=3  median    32127  min    30451  max    32902  spread 7.4%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      -8.4%   <- io_uring busy-poll on top of stock: CPU for latency
+napi     -> napistatic -0.3%   <- the same busy-poll over a self-registered queue list (issue #47)  [CLEAN]
+AGG RESULTEFF stock 3 35153 33960 35328
+AGG RESULTEFF napi 3 32209 30907 32528
+AGG RESULTEFF napistatic 3 32127 30451 32902
+
+--- worst p99 (us) at this load point: lower is better, a positive gap is a latency COST ---
+stock      n=3  median    30678  min    24232  max    65936  spread 63.2%
+napi       n=3  median    25218  min    24715  max    34438  spread 28.2%
+napistatic n=3  median    26144  min    25189  max    46638  spread 46.0%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      -17.8%   <- io_uring busy-poll on top of stock: CPU for latency
+napi     -> napistatic +3.7%   <- the same busy-poll over a self-registered queue list (issue #47)  [CLEAN]
+AGG RESULTP99 stock 3 30678 24232 65936
+AGG RESULTP99 napi 3 25218 24715 34438
+AGG RESULTP99 napistatic 3 26144 25189 46638
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+stock      n=3  median       85  min       84  max       87  spread 3.4%
+napi       n=3  median       93  min       93  max       94  spread 1.1%
+napistatic n=3  median       94  min       93  max       94  spread 1.1%
+
+stock    -> affinity    n/a     !! affinity did not run; this gap was NOT measured
+stock    -> baseline    n/a     !! baseline did not run; this gap was NOT measured
+stock    -> q8          n/a     !! q8 did not run; this gap was NOT measured
+stock    -> rps         n/a     !! rps did not run; this gap was NOT measured
+stock    -> rfs         n/a     !! rfs did not run; this gap was NOT measured
+stock    -> defer       n/a     !! defer did not run; this gap was NOT measured
+stock    -> napi      +9.4%   <- io_uring busy-poll on top of stock: CPU for latency
+napi     -> napistatic +1.1%   <- the same busy-poll over a self-registered queue list (issue #47)  [CLEAN]
+AGG RESULTCPU stock 3 85 84 87
+AGG RESULTCPU napi 3 93 93 94
+AGG RESULTCPU napistatic 3 94 93 94
+
+Read the per-core table, not the throughput one, when comparing cases that
+differ in efficiency. `rr` holds a fixed number of connections open, so
+throughput is concurrency over latency: a configuration that does the same work
+on less CPU shows up as spare capacity, not as more requests, and the throughput
+column ranks configurations by latency at one load point.
+
+Only affinity -> steer isolates one thing. Same processes, same group, same NIC
+configuration and the same cores; the only difference is which worker the kernel
+hands each connection to. That gap, against the spread above, is what ADR-0016
+has been waiting for.
+
+baseline -> affinity also moves the CPU budget: untuned, receive softirq runs on
+cores the proxy is masked out of, and tuning moves that work onto the worker
+cores. Check the hostcpu lines before reading this gap.
+
+It is also the WRONG gap to quote as the value of tuning, and every number this
+benchmark recorded before 2026-08-30 quoted it. `baseline` runs `untune`, which
+clears XPS and — measured — never puts it back, because its `ethtool -L combined
+$MAXQ` runs on an interface already at $MAXQ and an unchanged channel count does
+not re-run virtnet_set_affinity. No operator's machine is in that state; a stock
+box boots with the driver's 1:1 XPS map already installed. `stock -> affinity`
+is the gap an operator would actually see, and `stock -> baseline` measures how
+much of the old number was tuning merely undoing the harness's own damage.
+
+steer -> ports does NOT isolate the reuseport group. Removing the port also
+removes interrupt locality, since a flow reaches proxy i by port while its
+packets interrupt whichever CPU the RSS hash chose. Two things move in opposite
+directions, so this gap bounds nothing on its own. It is kept as the comparator
+against the loopback ports result, the way scatter is kept in shared.sh: quote
+it with the caveat or not at all.
+
+q8 is the textbook configuration — as many queues as cores that service them,
+each queue's interrupt on its own core — and affinity is NOT: affinity keeps all
+sixteen queues and maps them two per worker core. stock -> q8 is therefore the
+question "does the textbook beat doing nothing", and stock -> affinity never was.
+If q8 lands at stock, stock IS the textbook configuration reached without a
+command: the proxy transmits on W queues, receive mirrors onto them, and the
+driver's own hints put them on the worker cores. q8 -> affinity then isolates
+the queue count at equal locality.
+
+rps, rfs and defer are each stock plus one software knob, so each gap against
+stock isolates that knob. RPS and RFS are the steering the guides add on top of
+RSS; on this device receive already lands on the owning worker's core, so RPS
+can only move packets away from it and RFS can only agree with where they are.
+defer is the batching lever without the queue count: if stock wins on polls per
+packet, deferring the interrupt should win more, and the p99 table shows what
+that costs.
+
+rpsrfs is rfs with the rps mask beside it — the flow tables AND rps_cpus, where
+the guides enable RFS with the tables alone. A known flow overrides the map,
+and under rr's held-open connections only the handshake packets (and the odd
+flow sharing a socket-table slot) are unknown, so rfs -> rpsrfs should be zero
+by construction; rps -> rpsrfs is the useful one.
+It shows whether RFS engaged at all, which stock -> rfs cannot: on this device
+an RFS that agrees with where packets already are and one that never engaged
+both measure as stock. An engaged RFS recovers what rps lost; an unengaged one
+leaves rpsrfs at rps. One knob apart in each direction. Measured 2026-08-31:
+-2.1% (inside spread) and +33.7% — RFS engages, and the mask is inert.
+
+napi and napidefer are zl4's io_uring busy-poll knob, measured 2026-08-31
+(docs/research/2026-08-31-software-knobs-on-virtio-net.md). napi is stock plus
+one zl4 directive; napidefer is defer plus two, so its clean comparator is
+defer. Measured: per_core falls 23-29% at every window tried; p99 is bought
+only near the ~140 µs interrupt turnaround (−25% at NAPI_USECS=100, nothing at
+50); napidefer removes the interrupts as designed and still lands at or just
+below napi's per_core — the spin replaces the cost it saved — earning its CPU only past the
+per-queue delivery ceiling, where it posted the load sweep's best throughput.

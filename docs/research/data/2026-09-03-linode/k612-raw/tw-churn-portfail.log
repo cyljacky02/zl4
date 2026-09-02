@@ -1,0 +1,35 @@
+--- round 1/3   order: zl4 zl4b nginx haproxy zl4last ---
+!! zl4 rep 1 did not run to completion; dropped
+!! zl4: every repeat was dropped; no RESULT emitted
+!! zl4b rep 1 did not run to completion; dropped
+!! zl4b: every repeat was dropped; no RESULT emitted
+        !! 955857 errors: run dropped, not aggregated
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! nginx: every repeat was dropped; no RESULT emitted
+    haproxy 27228
+RESULTEFF haproxy 3566
+RESULTP50 haproxy 9218
+RESULTP99 haproxy 11605
+RESULTCPU haproxy 95
+        !! proxy at 84% of its cores: compare per_core, not throughput
+    zl4last 32301
+RESULTEFF zl4last 4833
+RESULTP50 zl4last 4795
+RESULTP99 zl4last 48684
+RESULTCPU zl4last 84
+--- round 2/3   order: zl4 nginx haproxy zl4b zl4last ---
+        !! proxy at 83% of its cores: compare per_core, not throughput
+    zl4 32198
+RESULTEFF zl4 4831
+RESULTP50 zl4 4721
+RESULTP99 zl4 49504
+RESULTCPU zl4 83
+!! nginx rep 1 did not run to completion; dropped
+!! nginx: every repeat was dropped; no RESULT emitted
+        !! 780 errors: run dropped, not aggregated
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! haproxy: every repeat was dropped; no RESULT emitted
+        !! 442393 errors: run dropped, not aggregated
+!! zl4b: every repeat was dropped; no RESULT emitted
+        !! 449156 errors: run dropped, not aggregated
+!! zl4last: every repeat was dropped; no RESULT emitted

@@ -1,0 +1,600 @@
+--- round 1/3   order: stock napi napistatic ---
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy host 10.7.0.2 (control: root@10.7.0.2)
+  kernel: 7.1.8+deb13-amd64
+  cores: 16
+  iface: eth1
+  --- ethtool -l ---
+    Channel parameters for eth1:
+    Pre-set maximums:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+    Current hardware settings:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+  --- ethtool -x (indirection table) ---
+    
+    RX flow hash indirection table for eth1 with 16 RX ring(s):
+    Operation not supported
+    RSS hash key:
+    Operation not supported
+    RSS hash function:
+        toeplitz: on
+        xor: off
+        crc32: off
+    RSS input transformation:
+        symmetric-xor: off
+  --- ethtool -k (offloads, abridged) ---
+    scatter-gather: on
+    	tx-scatter-gather: on
+    	tx-scatter-gather-fraglist: off [fixed]
+    tcp-segmentation-offload: on
+    	tx-tcp-segmentation: on
+    generic-receive-offload: on
+    large-receive-offload: off [fixed]
+  --- irqs ---
+     25:          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   1-edge      virtio1-input.0
+     26:          1          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   2-edge      virtio1-output.0
+     27:          0          2          0          0          0          0          0          0          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0   3-edge      virtio1-input.1
+     28:          0          3          0          0          0          0          0          0          0          0          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0   4-edge      virtio1-output.1
+     29:          0          0          3          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:03.0   5-edge      virtio1-input.2
+     30:          0          0          2          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:03.0   6-edge      virtio1-output.2
+     31:          0          0          0          2          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:03.0   7-edge      virtio1-input.3
+     32:          0          0          0          2          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:03.0   8-edge      virtio1-output.3
+     33:          1          0          0          0          2          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   9-edge      virtio1-input.4
+     34:          0          1          0          0          5          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  10-edge      virtio1-output.4
+     35:          0          0          1          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  11-edge      virtio1-input.5
+     36:          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  12-edge      virtio1-output.5
+     37:          0          0          0          0          1          0          4          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  13-edge      virtio1-input.6
+     38:          0          0          0          0          0          1          2          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  14-edge      virtio1-output.6
+     39:          0          0          0          0          0          0          1          9          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  15-edge      virtio1-input.7
+     40:          0          0          0          0          0          0          0          5          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  16-edge      virtio1-output.7
+     41:          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  17-edge      virtio1-input.8
+     42:          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  18-edge      virtio1-output.8
+     43:          0          0          0          0          0          0          0          0          0         14          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0  19-edge      virtio1-input.9
+     44:          0          0          0          0          0          0          0          0          0         19          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0  20-edge      virtio1-output.9
+     45:          0          0          0          0          0          0          0          0          0          0         38          0          1          0          0          0 PCI-MSIX-0000:00:03.0  21-edge      virtio1-input.10
+     46:          0          0          0          0          0          0          0          0          0          0         37          0          0          1          0          0 PCI-MSIX-0000:00:03.0  22-edge      virtio1-output.10
+     47:          0          0          0          0          0          0          0          0          0          0          0         63          0          0          1          0 PCI-MSIX-0000:00:03.0  23-edge      virtio1-input.11
+     48:          1          0          0          0          0          0          0          0          0          0          0         62          0          0          0          0 PCI-MSIX-0000:00:03.0  24-edge      virtio1-output.11
+     49:          0          0          0          0          0          0          0          0          0          0          0          0          7          0          0          1 PCI-MSIX-0000:00:03.0  25-edge      virtio1-input.12
+     50:          0          0          1          0          0          0          0          0          0          0          0          0          4          0          0          0 PCI-MSIX-0000:00:03.0  26-edge      virtio1-output.12
+     51:          0          0          0          0          1          0          0          0          0          0          0          0          0         13          0          0 PCI-MSIX-0000:00:03.0  27-edge      virtio1-input.13
+     52:          0          0          0          0          0          0          1          0          0          0          0          0          0          8          0          0 PCI-MSIX-0000:00:03.0  28-edge      virtio1-output.13
+     53:          0          0          0          0          0          0          0          1          0          0          0          0          0          0         13          0 PCI-MSIX-0000:00:03.0  29-edge      virtio1-input.14
+     54:          0          0          0          0          0          0          0          0          1          0          0          0          0          0         11          0 PCI-MSIX-0000:00:03.0  30-edge      virtio1-output.14
+     55:          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0          7 PCI-MSIX-0000:00:03.0  31-edge      virtio1-input.15
+     56:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0          7 PCI-MSIX-0000:00:03.0  32-edge      virtio1-output.15
+     77:      36560          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0   1-edge      virtio2-input.0
+     78:      10075          0          0          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0   2-edge      virtio2-output.0
+     79:          0      22197          0          0          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0   3-edge      virtio2-input.1
+     80:          0       4139          0          0          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0   4-edge      virtio2-output.1
+     81:          1          0      25136          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   5-edge      virtio2-input.2
+     82:          0          1       4808          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   6-edge      virtio2-output.2
+     83:          0          0          1      33040          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   7-edge      virtio2-input.3
+     84:          0          0          0       9958          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   8-edge      virtio2-output.3
+     85:          0          0          0          0      27083          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   9-edge      virtio2-input.4
+     86:          0          0          0          0       5589          4          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  10-edge      virtio2-output.4
+     87:          0          0          0          0          0      21382          1          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  11-edge      virtio2-input.5
+     88:          0          0          0          0          0       3602          2          1          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  12-edge      virtio2-output.5
+     89:          0          0          0          0          0          0      21066          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  13-edge      virtio2-input.6
+     90:          0          0          0          0          0          0       3389          4          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  14-edge      virtio2-output.6
+     91:          0          0          0          0          0          0          0      25876          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:04.0  15-edge      virtio2-input.7
+     92:          0          0          0          0          0          0          0       5333          0          0          0          1          0          0          0          0 PCI-MSIX-0000:00:04.0  16-edge      virtio2-output.7
+     93:          0          0          0          0          0          0          0          0        362          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0  17-edge      virtio2-input.8
+     94:          0          0          0          0          0          0          0          0        242          0          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0  18-edge      virtio2-output.8
+     95:          0          0          0          0          0          0          0          0          0        385          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0  19-edge      virtio2-input.9
+     96:          0          0          0          0          0          0          0          0          0        285          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0  20-edge      virtio2-output.9
+     97:          1          0          0          0          0          0          0          0          0          0        340          0          0          0          0          0 PCI-MSIX-0000:00:04.0  21-edge      virtio2-input.10
+     98:          0          1          0          0          0          0          0          0          0          0        239          0          0          0          0          0 PCI-MSIX-0000:00:04.0  22-edge      virtio2-output.10
+     99:          0          0          1          0          0          0          0          0          0          0          0        325          0          0          0          0 PCI-MSIX-0000:00:04.0  23-edge      virtio2-input.11
+    100:          0          0          0          1          0          0          0          0          0          0          0        227          0          0          0          0 PCI-MSIX-0000:00:04.0  24-edge      virtio2-output.11
+    101:          0          0          0          0          1          0          0          0          0          0          0          0        216          0          0          0 PCI-MSIX-0000:00:04.0  25-edge      virtio2-input.12
+    102:          0          0          0          0          0          1          0          0          0          0          0          0        144          0          0          0 PCI-MSIX-0000:00:04.0  26-edge      virtio2-output.12
+    103:          0          0          0          0          0          0          1          0          0          0          0          0          0        373          0          0 PCI-MSIX-0000:00:04.0  27-edge      virtio2-input.13
+    104:          0          0          0          0          0          0          0          1          0          0          0          0          0        272          0          0 PCI-MSIX-0000:00:04.0  28-edge      virtio2-output.13
+    105:          0          0          0          0          0          0          0          0          1          0          0          0          0          0        360          0 PCI-MSIX-0000:00:04.0  29-edge      virtio2-input.14
+    106:          0          0          0          0          0          0          0          0          0          1          0          0          0          0        285          0 PCI-MSIX-0000:00:04.0  30-edge      virtio2-output.14
+    107:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0        360 PCI-MSIX-0000:00:04.0  31-edge      virtio2-input.15
+    108:          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0        254 PCI-MSIX-0000:00:04.0  32-edge      virtio2-output.15
+  --- irqbalance ---
+    not running
+  --- rps ---
+    rx-0 rps_cpus=0000
+    rx-1 rps_cpus=0000
+    rx-10 rps_cpus=0000
+    rx-11 rps_cpus=0000
+    rx-12 rps_cpus=0000
+    rx-13 rps_cpus=0000
+    rx-14 rps_cpus=0000
+    rx-15 rps_cpus=0000
+    rx-2 rps_cpus=0000
+    rx-3 rps_cpus=0000
+    rx-4 rps_cpus=0000
+    rx-5 rps_cpus=0000
+    rx-6 rps_cpus=0000
+    rx-7 rps_cpus=0000
+    rx-8 rps_cpus=0000
+    rx-9 rps_cpus=0000
+  --- rfs / irq deferral ---
+    rps_sock_flow_entries=0
+    rps_flow_cnt (distinct values over rx queues): 0 
+    napi_defer_hard_irqs=0 gro_flush_timeout=0
+workers under test: 8
+layout (load host): backends 0-11  generators 12-27  spare 4
+load: 16 generators x 48 conns x 64B, 12s, 1 repeats per case
+order: stock napi napistatic
+
+  case stock
+    rep 1  total=267206 req/s  worst_p99=4386us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=2 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=2 TCPLossProbeRecovery=0 TCPDSACKRecv=2 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    7132/9896 jiffies (72% of its cores) over 12.37s
+    workers  838-937 jiffies over 8 threads, spread 10.6%
+    hostcpu  worker_cores=7615 other_cores=18 jiffies over 12.37s
+    net_rx   total=254999 on_worker_cores=99.6%
+    rx_cpu  0:37015 1:29883 2:24442 3:44552 4:28960 5:31538 6:28540 7:29105 8:127 9:115 10:104 11:120 12:147 13:116 14:97 15:138 
+    packets  rx=6419887 tx=6420698 over 12.37s; rx_irqs=241144 net_rx=254999; per rx irq: 26.6 packets; per request: 1.94 rx packets
+    backends 68% of 12 cores
+    gens     62% of 16 cores
+    per_core 46345 req/s per core of proxy cpu
+        !! proxy at 72% of its cores: compare per_core, not throughput
+
+    median total: 267206 req/s, 46345 req/s per core, worst p99 4386us, proxy 72% of its cores  (from 1/1 clean repeats)
+RESULT stock 267206
+RESULTEFF stock 46345
+RESULTP99 stock 4386
+RESULTCPU stock 72
+
+  case napi
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=dynamic
+    rep 1  total=262883 req/s  worst_p99=4302us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8565/9904 jiffies (86% of its cores) over 12.38s
+    workers  1013-1161 jiffies over 8 threads, spread 12.7%
+    hostcpu  worker_cores=8711 other_cores=31 jiffies over 12.38s
+    net_rx   total=215987 on_worker_cores=99.5%
+    rx_cpu  0:25276 1:24354 2:26780 3:23943 4:28274 5:24061 6:33701 7:28625 8:134 9:123 10:140 11:138 12:104 13:91 14:111 15:132 
+    packets  rx=6316104 tx=6316925 over 12.38s; rx_irqs=180581 net_rx=215987; per rx irq: 35.0 packets; per request: 1.94 rx packets
+    backends 66% of 12 cores
+    gens     63% of 16 cores
+    per_core 37998 req/s per core of proxy cpu
+
+    median total: 262883 req/s, 37998 req/s per core, worst p99 4302us, proxy 86% of its cores  (from 1/1 clean repeats)
+RESULT napi 262883
+RESULTEFF napi 37998
+RESULTP99 napi 4302
+RESULTCPU napi 86
+
+  case napistatic
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=static
+    rep 1  total=228433 req/s  worst_p99=9835us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=127
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    7835/9880 jiffies (79% of its cores) over 12.35s
+    workers  935-1042 jiffies over 8 threads, spread 10.3%
+    hostcpu  worker_cores=8149 other_cores=117 jiffies over 12.35s
+    net_rx   total=202338 on_worker_cores=99.5%
+    rx_cpu  0:24266 1:23435 2:24188 3:24034 4:25705 5:28055 6:28075 7:23481 8:150 9:155 10:153 11:110 12:145 13:129 14:124 15:133 
+    packets  rx=5489336 tx=5490163 over 12.35s; rx_irqs=172371 net_rx=202338; per rx irq: 31.8 packets; per request: 1.95 rx packets
+    backends 61% of 12 cores
+    gens     56% of 16 cores
+    per_core 36007 req/s per core of proxy cpu
+        !! proxy at 79% of its cores: compare per_core, not throughput
+
+    median total: 228433 req/s, 36007 req/s per core, worst p99 9835us, proxy 79% of its cores  (from 1/1 clean repeats)
+RESULT napistatic 228433
+RESULTEFF napistatic 36007
+RESULTP99 napistatic 9835
+RESULTCPU napistatic 79
+
+=== done ===
+--- round 2/3   order: napi napistatic stock ---
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy host 10.7.0.2 (control: root@10.7.0.2)
+  kernel: 7.1.8+deb13-amd64
+  cores: 16
+  iface: eth1
+  --- ethtool -l ---
+    Channel parameters for eth1:
+    Pre-set maximums:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+    Current hardware settings:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+  --- ethtool -x (indirection table) ---
+    
+    RX flow hash indirection table for eth1 with 16 RX ring(s):
+    Operation not supported
+    RSS hash key:
+    Operation not supported
+    RSS hash function:
+        toeplitz: on
+        xor: off
+        crc32: off
+    RSS input transformation:
+        symmetric-xor: off
+  --- ethtool -k (offloads, abridged) ---
+    scatter-gather: on
+    	tx-scatter-gather: on
+    	tx-scatter-gather-fraglist: off [fixed]
+    tcp-segmentation-offload: on
+    	tx-tcp-segmentation: on
+    generic-receive-offload: on
+    large-receive-offload: off [fixed]
+  --- irqs ---
+     25:          1          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   1-edge      virtio1-input.0
+     26:          2          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   2-edge      virtio1-output.0
+     27:          0          4          0          0          0          0          0          0          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0   3-edge      virtio1-input.1
+     28:          0          5          0          0          0          0          0          0          0          0          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0   4-edge      virtio1-output.1
+     29:          0          0          5          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:03.0   5-edge      virtio1-input.2
+     30:          0          0          4          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:03.0   6-edge      virtio1-output.2
+     31:          0          0          0          5          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:03.0   7-edge      virtio1-input.3
+     32:          0          0          0          5          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:03.0   8-edge      virtio1-output.3
+     33:          1          0          0          0          3          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   9-edge      virtio1-input.4
+     34:          0          1          0          0          6          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  10-edge      virtio1-output.4
+     35:          0          0          1          0          0          1          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  11-edge      virtio1-input.5
+     36:          0          0          0          1          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  12-edge      virtio1-output.5
+     37:          0          0          0          0          1          0          4          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  13-edge      virtio1-input.6
+     38:          0          0          0          0          0          1          2          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  14-edge      virtio1-output.6
+     39:          0          0          0          0          0          0          1         11          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  15-edge      virtio1-input.7
+     40:          0          0          0          0          0          0          0          6          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  16-edge      virtio1-output.7
+     41:          0          0          0          0          0          0          0          0          3          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  17-edge      virtio1-input.8
+     42:          0          0          0          0          0          0          0          0          1          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  18-edge      virtio1-output.8
+     43:          0          0          0          0          0          0          0          0          0         18          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0  19-edge      virtio1-input.9
+     44:          0          0          0          0          0          0          0          0          0         22          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0  20-edge      virtio1-output.9
+     45:          0          0          0          0          0          0          0          0          0          0         40          0          1          0          0          0 PCI-MSIX-0000:00:03.0  21-edge      virtio1-input.10
+     46:          0          0          0          0          0          0          0          0          0          0         42          0          0          1          0          0 PCI-MSIX-0000:00:03.0  22-edge      virtio1-output.10
+     47:          0          0          0          0          0          0          0          0          0          0          0         78          0          0          1          0 PCI-MSIX-0000:00:03.0  23-edge      virtio1-input.11
+     48:          1          0          0          0          0          0          0          0          0          0          0         72          0          0          0          0 PCI-MSIX-0000:00:03.0  24-edge      virtio1-output.11
+     49:          0          0          0          0          0          0          0          0          0          0          0          0          9          0          0          1 PCI-MSIX-0000:00:03.0  25-edge      virtio1-input.12
+     50:          0          0          1          0          0          0          0          0          0          0          0          0          5          0          0          0 PCI-MSIX-0000:00:03.0  26-edge      virtio1-output.12
+     51:          0          0          0          0          1          0          0          0          0          0          0          0          0         14          0          0 PCI-MSIX-0000:00:03.0  27-edge      virtio1-input.13
+     52:          0          0          0          0          0          0          1          0          0          0          0          0          0          9          0          0 PCI-MSIX-0000:00:03.0  28-edge      virtio1-output.13
+     53:          0          0          0          0          0          0          0          1          0          0          0          0          0          0         18          0 PCI-MSIX-0000:00:03.0  29-edge      virtio1-input.14
+     54:          0          0          0          0          0          0          0          0          1          0          0          0          0          0         15          0 PCI-MSIX-0000:00:03.0  30-edge      virtio1-output.14
+     55:          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0          9 PCI-MSIX-0000:00:03.0  31-edge      virtio1-input.15
+     56:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0          8 PCI-MSIX-0000:00:03.0  32-edge      virtio1-output.15
+     77:     111775          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0   1-edge      virtio2-input.0
+     78:      25076          0          0          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0   2-edge      virtio2-output.0
+     79:          0      88009          0          0          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0   3-edge      virtio2-input.1
+     80:          0      16458          0          0          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0   4-edge      virtio2-output.1
+     81:          1          0      87286          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   5-edge      virtio2-input.2
+     82:          0          1      16993          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   6-edge      virtio2-output.2
+     83:          0          0          1     117312          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   7-edge      virtio2-input.3
+     84:          0          0          0      29940          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   8-edge      virtio2-output.3
+     85:          0          0          0          0     101218          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   9-edge      virtio2-input.4
+     86:          0          0          0          0      20571          4          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  10-edge      virtio2-output.4
+     87:          0          0          0          0          0      99369          1          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  11-edge      virtio2-input.5
+     88:          0          0          0          0          0      21201          2          1          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  12-edge      virtio2-output.5
+     89:          0          0          0          0          0          0     103835          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  13-edge      virtio2-input.6
+     90:          0          0          0          0          0          0      23155         39          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  14-edge      virtio2-output.6
+     91:          0          0          0          0          0          0          0      95606          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:04.0  15-edge      virtio2-input.7
+     92:          0          0          0          0          0          0          0      17849          0          0          0          1          0          0          0          0 PCI-MSIX-0000:00:04.0  16-edge      virtio2-output.7
+     93:          0          0          0          0          0          0          0          0        710          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0  17-edge      virtio2-input.8
+     94:          0          0          0          0          0          0          0          0        468          3          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0  18-edge      virtio2-output.8
+     95:          0          0          0          0          0          0          0          0          0        754          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0  19-edge      virtio2-input.9
+     96:          0          0          0          0          0          0          0          0          0        534          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0  20-edge      virtio2-output.9
+     97:          1          0          0          0          0          0          0          0          0          0        727          0          0          0          0          0 PCI-MSIX-0000:00:04.0  21-edge      virtio2-input.10
+     98:          0          1          0          0          0          0          0          0          0          0        519          0          0          0          0          0 PCI-MSIX-0000:00:04.0  22-edge      virtio2-output.10
+     99:          0          0          1          0          0          0          0          0          0          0          0        614          0          0          0          0 PCI-MSIX-0000:00:04.0  23-edge      virtio2-input.11
+    100:          0          0          0          1          0          0          0          0          0          0          0        410          0          0          0          0 PCI-MSIX-0000:00:04.0  24-edge      virtio2-output.11
+    101:          0          0          0          0          1          0          0          0          0          0          0          0        616          0          0          0 PCI-MSIX-0000:00:04.0  25-edge      virtio2-input.12
+    102:          0          0          0          0          0          1          0          0          0          0          0          0        425          0          0          0 PCI-MSIX-0000:00:04.0  26-edge      virtio2-output.12
+    103:          0          0          0          0          0          0          1          0          0          0          0          0          0        685          0          0 PCI-MSIX-0000:00:04.0  27-edge      virtio2-input.13
+    104:          0          0          0          0          0          0          0          1          0          0          0          0          0        481          0          0 PCI-MSIX-0000:00:04.0  28-edge      virtio2-output.13
+    105:          0          0          0          0          0          0          0          0          1          0          0          0          0          0        656          0 PCI-MSIX-0000:00:04.0  29-edge      virtio2-input.14
+    106:          0          0          0          0          0          0          0          0          0          1          0          0          0          0        489          0 PCI-MSIX-0000:00:04.0  30-edge      virtio2-output.14
+    107:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0        715 PCI-MSIX-0000:00:04.0  31-edge      virtio2-input.15
+    108:          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0        513 PCI-MSIX-0000:00:04.0  32-edge      virtio2-output.15
+  --- irqbalance ---
+    not running
+  --- rps ---
+    rx-0 rps_cpus=0000
+    rx-1 rps_cpus=0000
+    rx-10 rps_cpus=0000
+    rx-11 rps_cpus=0000
+    rx-12 rps_cpus=0000
+    rx-13 rps_cpus=0000
+    rx-14 rps_cpus=0000
+    rx-15 rps_cpus=0000
+    rx-2 rps_cpus=0000
+    rx-3 rps_cpus=0000
+    rx-4 rps_cpus=0000
+    rx-5 rps_cpus=0000
+    rx-6 rps_cpus=0000
+    rx-7 rps_cpus=0000
+    rx-8 rps_cpus=0000
+    rx-9 rps_cpus=0000
+  --- rfs / irq deferral ---
+    rps_sock_flow_entries=0
+    rps_flow_cnt (distinct values over rx queues): 0 
+    napi_defer_hard_irqs=0 gro_flush_timeout=0
+workers under test: 8
+layout (load host): backends 0-11  generators 12-27  spare 4
+load: 16 generators x 48 conns x 64B, 12s, 1 repeats per case
+order: napi napistatic stock
+
+  case napi
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=dynamic
+    rep 1  total=253500 req/s  worst_p99=5241us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=1 
+    tcp_load  TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8785/9904 jiffies (89% of its cores) over 12.38s
+    workers  1053-1178 jiffies over 8 threads, spread 10.6%
+    hostcpu  worker_cores=8921 other_cores=105 jiffies over 12.38s
+    net_rx   total=245408 on_worker_cores=99.6%
+    rx_cpu  0:26933 1:36587 2:29773 3:28390 4:39011 5:27746 6:29757 7:26125 8:125 9:140 10:163 11:118 12:154 13:101 14:148 15:137 
+    packets  rx=6090953 tx=6091753 over 12.38s; rx_irqs=223277 net_rx=245408; per rx irq: 27.3 packets; per request: 1.94 rx packets
+    backends 64% of 12 cores
+    gens     61% of 16 cores
+    per_core 35724 req/s per core of proxy cpu
+
+    median total: 253500 req/s, 35724 req/s per core, worst p99 5241us, proxy 89% of its cores  (from 1/1 clean repeats)
+RESULT napi 253500
+RESULTEFF napi 35724
+RESULTP99 napi 5241
+RESULTCPU napi 89
+
+  case napistatic
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=static
+    rep 1  total=255815 req/s  worst_p99=5008us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=128
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8634/9888 jiffies (87% of its cores) over 12.36s
+    workers  1016-1169 jiffies over 8 threads, spread 13.1%
+    hostcpu  worker_cores=8735 other_cores=19 jiffies over 12.36s
+    net_rx   total=233798 on_worker_cores=99.7%
+    rx_cpu  0:33326 1:32541 2:27324 3:26794 4:33730 5:25889 6:28224 7:25156 8:27 9:124 10:112 11:121 12:90 13:107 14:142 15:91 
+    packets  rx=6146511 tx=6147344 over 12.36s; rx_irqs=209120 net_rx=233798; per rx irq: 29.4 packets; per request: 1.94 rx packets
+    backends 65% of 12 cores
+    gens     61% of 16 cores
+    per_core 36621 req/s per core of proxy cpu
+
+    median total: 255815 req/s, 36621 req/s per core, worst p99 5008us, proxy 87% of its cores  (from 1/1 clean repeats)
+RESULT napistatic 255815
+RESULTEFF napistatic 36621
+RESULTP99 napistatic 5008
+RESULTCPU napistatic 87
+
+  case stock
+    rep 1  total=243306 req/s  worst_p99=8067us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=2 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=2 TCPLossProbeRecovery=0 TCPDSACKRecv=2 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    7358/9888 jiffies (74% of its cores) over 12.36s
+    workers  833-1114 jiffies over 8 threads, spread 25.2%
+    hostcpu  worker_cores=7836 other_cores=20 jiffies over 12.36s
+    net_rx   total=403831 on_worker_cores=99.7%
+    rx_cpu  0:42071 1:70454 2:42916 3:40194 4:48322 5:54987 6:58326 7:45453 8:121 9:129 10:153 11:151 12:155 13:127 14:134 15:138 
+    packets  rx=5846278 tx=5847205 over 12.36s; rx_irqs=385937 net_rx=403831; per rx irq: 15.1 packets; per request: 1.94 rx packets
+    backends 60% of 12 cores
+    gens     55% of 16 cores
+    per_core 40871 req/s per core of proxy cpu
+        !! proxy at 74% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+
+    median total: 243306 req/s, 40871 req/s per core, worst p99 8067us, proxy 74% of its cores  (from 1/1 clean repeats)
+RESULT stock 243306
+RESULTEFF stock 40871
+RESULTP99 stock 8067
+RESULTCPU stock 74
+
+=== done ===
+--- round 3/3   order: napistatic stock napi ---
+=== environment ===
+load host  6.12.88+deb13-amd64, 32 cores, vpc 10.7.0.3
+proxy host 10.7.0.2 (control: root@10.7.0.2)
+  kernel: 7.1.8+deb13-amd64
+  cores: 16
+  iface: eth1
+  --- ethtool -l ---
+    Channel parameters for eth1:
+    Pre-set maximums:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+    Current hardware settings:
+    RX:		n/a
+    TX:		n/a
+    Other:		n/a
+    Combined:	16
+  --- ethtool -x (indirection table) ---
+    
+    RX flow hash indirection table for eth1 with 16 RX ring(s):
+    Operation not supported
+    RSS hash key:
+    Operation not supported
+    RSS hash function:
+        toeplitz: on
+        xor: off
+        crc32: off
+    RSS input transformation:
+        symmetric-xor: off
+  --- ethtool -k (offloads, abridged) ---
+    scatter-gather: on
+    	tx-scatter-gather: on
+    	tx-scatter-gather-fraglist: off [fixed]
+    tcp-segmentation-offload: on
+    	tx-tcp-segmentation: on
+    generic-receive-offload: on
+    large-receive-offload: off [fixed]
+  --- irqs ---
+     25:          4          0          0          0          0          0          0          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   1-edge      virtio1-input.0
+     26:          4          0          0          0          0          0          0          0          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   2-edge      virtio1-output.0
+     27:          0          6          0          0          0          0          0          0          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0   3-edge      virtio1-input.1
+     28:          0          9          0          0          0          0          0          0          0          0          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0   4-edge      virtio1-output.1
+     29:          0          0          6          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:03.0   5-edge      virtio1-input.2
+     30:          0          0          4          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:03.0   6-edge      virtio1-output.2
+     31:          0          0          0          6          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:03.0   7-edge      virtio1-input.3
+     32:          0          0          0          6          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:03.0   8-edge      virtio1-output.3
+     33:          1          0          0          0          6          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0   9-edge      virtio1-input.4
+     34:          0          1          0          0          8          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  10-edge      virtio1-output.4
+     35:          0          0          1          0          0          2          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  11-edge      virtio1-input.5
+     36:          0          0          0          1          0          1          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  12-edge      virtio1-output.5
+     37:          0          0          0          0          1          0          8          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  13-edge      virtio1-input.6
+     38:          0          0          0          0          0          1          5          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  14-edge      virtio1-output.6
+     39:          0          0          0          0          0          0          1         18          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  15-edge      virtio1-input.7
+     40:          0          0          0          0          0          0          0         10          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  16-edge      virtio1-output.7
+     41:          0          0          0          0          0          0          0          0          8          0          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  17-edge      virtio1-input.8
+     42:          0          0          0          0          0          0          0          0          7          1          0          0          0          0          0          0 PCI-MSIX-0000:00:03.0  18-edge      virtio1-output.8
+     43:          0          0          0          0          0          0          0          0          0         24          1          0          0          0          0          0 PCI-MSIX-0000:00:03.0  19-edge      virtio1-input.9
+     44:          0          0          0          0          0          0          0          0          0         30          0          1          0          0          0          0 PCI-MSIX-0000:00:03.0  20-edge      virtio1-output.9
+     45:          0          0          0          0          0          0          0          0          0          0         53          0          1          0          0          0 PCI-MSIX-0000:00:03.0  21-edge      virtio1-input.10
+     46:          0          0          0          0          0          0          0          0          0          0         56          0          0          1          0          0 PCI-MSIX-0000:00:03.0  22-edge      virtio1-output.10
+     47:          0          0          0          0          0          0          0          0          0          0          0         90          0          0          1          0 PCI-MSIX-0000:00:03.0  23-edge      virtio1-input.11
+     48:          1          0          0          0          0          0          0          0          0          0          0         82          0          0          0          0 PCI-MSIX-0000:00:03.0  24-edge      virtio1-output.11
+     49:          0          0          0          0          0          0          0          0          0          0          0          0         16          0          0          1 PCI-MSIX-0000:00:03.0  25-edge      virtio1-input.12
+     50:          0          0          1          0          0          0          0          0          0          0          0          0         11          0          0          0 PCI-MSIX-0000:00:03.0  26-edge      virtio1-output.12
+     51:          0          0          0          0          1          0          0          0          0          0          0          0          0         16          0          0 PCI-MSIX-0000:00:03.0  27-edge      virtio1-input.13
+     52:          0          0          0          0          0          0          1          0          0          0          0          0          0         11          0          0 PCI-MSIX-0000:00:03.0  28-edge      virtio1-output.13
+     53:          0          0          0          0          0          0          0          1          0          0          0          0          0          0         20          0 PCI-MSIX-0000:00:03.0  29-edge      virtio1-input.14
+     54:          0          0          0          0          0          0          0          0          1          0          0          0          0          0         17          0 PCI-MSIX-0000:00:03.0  30-edge      virtio1-output.14
+     55:          0          0          0          0          0          0          0          0          0          1          0          0          0          0          0         13 PCI-MSIX-0000:00:03.0  31-edge      virtio1-input.15
+     56:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0         10 PCI-MSIX-0000:00:03.0  32-edge      virtio1-output.15
+     77:     202844          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0   1-edge      virtio2-input.0
+     78:      47238          0          0          0          0          0          0          0          0          0          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0   2-edge      virtio2-output.0
+     79:          0     237351          0          0          0          0          0          0          0          0          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0   3-edge      virtio2-input.1
+     80:          0      64894          0          0          0          0          0          0          0          0          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0   4-edge      virtio2-output.1
+     81:          1          0     174087          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   5-edge      virtio2-input.2
+     82:          0          1      36223          0          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   6-edge      virtio2-output.2
+     83:          0          0          1     200028          0          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   7-edge      virtio2-input.3
+     84:          0          0          0      47560         37          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   8-edge      virtio2-output.3
+     85:          0          0          0          0     230354          0          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0   9-edge      virtio2-input.4
+     86:          0          0          0          0      58771          4          0          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  10-edge      virtio2-output.4
+     87:          0          0          0          0          0     193736          1          0          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  11-edge      virtio2-input.5
+     88:          0          0          0          0          0      44247          2          1          0          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  12-edge      virtio2-output.5
+     89:          0          0          0          0          0          0     206719          0          1          0          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  13-edge      virtio2-input.6
+     90:          0          0          0          0          0          0      49135         39          0          1          0          0          0          0          0          0 PCI-MSIX-0000:00:04.0  14-edge      virtio2-output.6
+     91:          0          0          0          0          0          0          0     175677          0          0          1          0          0          0          0          0 PCI-MSIX-0000:00:04.0  15-edge      virtio2-input.7
+     92:          0          0          0          0          0          0          0      34517         37          0          0          1          0          0          0          0 PCI-MSIX-0000:00:04.0  16-edge      virtio2-output.7
+     93:          0          0          0          0          0          0          0          0        945          0          0          0          1          0          0          0 PCI-MSIX-0000:00:04.0  17-edge      virtio2-input.8
+     94:          0          0          0          0          0          0          0          0        622          3          0          0          0          1          0          0 PCI-MSIX-0000:00:04.0  18-edge      virtio2-output.8
+     95:          0          0          0          0          0          0          0          0          0       1118          0          0          0          0          1          0 PCI-MSIX-0000:00:04.0  19-edge      virtio2-input.9
+     96:          0          0          0          0          0          0          0          0          0        769          0          0          0          0          0          1 PCI-MSIX-0000:00:04.0  20-edge      virtio2-output.9
+     97:          1          0          0          0          0          0          0          0          0          0       1129          0          0          0          0          0 PCI-MSIX-0000:00:04.0  21-edge      virtio2-input.10
+     98:          0          1          0          0          0          0          0          0          0          0        780          0          0          0          0          0 PCI-MSIX-0000:00:04.0  22-edge      virtio2-output.10
+     99:          0          0          1          0          0          0          0          0          0          0          0        971          0          0          0          0 PCI-MSIX-0000:00:04.0  23-edge      virtio2-input.11
+    100:          0          0          0          1          0          0          0          0          0          0          0        672          0          0          0          0 PCI-MSIX-0000:00:04.0  24-edge      virtio2-output.11
+    101:          0          0          0          0          1          0          0          0          0          0          0          0        960          0          0          0 PCI-MSIX-0000:00:04.0  25-edge      virtio2-input.12
+    102:          0          0          0          0          0          1          0          0          0          0          0          0        658          0          0          0 PCI-MSIX-0000:00:04.0  26-edge      virtio2-output.12
+    103:          0          0          0          0          0          0          1          0          0          0          0          0          0       1001          0          0 PCI-MSIX-0000:00:04.0  27-edge      virtio2-input.13
+    104:          0          0          0          0          0          0          0          1          0          0          0          0          0        717          0          0 PCI-MSIX-0000:00:04.0  28-edge      virtio2-output.13
+    105:          0          0          0          0          0          0          0          0          1          0          0          0          0          0       1005          0 PCI-MSIX-0000:00:04.0  29-edge      virtio2-input.14
+    106:          0          0          0          0          0          0          0          0          0          1          0          0          0          0        724          0 PCI-MSIX-0000:00:04.0  30-edge      virtio2-output.14
+    107:          0          0          0          0          0          0          0          0          0          0          1          0          0          0          0       1021 PCI-MSIX-0000:00:04.0  31-edge      virtio2-input.15
+    108:          0          0          0          0          0          0          0          0          0          0          0          1          0          0          0        705 PCI-MSIX-0000:00:04.0  32-edge      virtio2-output.15
+  --- irqbalance ---
+    not running
+  --- rps ---
+    rx-0 rps_cpus=0000
+    rx-1 rps_cpus=0000
+    rx-10 rps_cpus=0000
+    rx-11 rps_cpus=0000
+    rx-12 rps_cpus=0000
+    rx-13 rps_cpus=0000
+    rx-14 rps_cpus=0000
+    rx-15 rps_cpus=0000
+    rx-2 rps_cpus=0000
+    rx-3 rps_cpus=0000
+    rx-4 rps_cpus=0000
+    rx-5 rps_cpus=0000
+    rx-6 rps_cpus=0000
+    rx-7 rps_cpus=0000
+    rx-8 rps_cpus=0000
+    rx-9 rps_cpus=0000
+  --- rfs / irq deferral ---
+    rps_sock_flow_entries=0
+    rps_flow_cnt (distinct values over rx queues): 0 
+    napi_defer_hard_irqs=0 gro_flush_timeout=0
+workers under test: 8
+layout (load host): backends 0-11  generators 12-27  spare 4
+load: 16 generators x 48 conns x 64B, 12s, 1 repeats per case
+order: napistatic stock napi
+
+  case napistatic
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=static
+    rep 1  total=261414 req/s  worst_p99=4841us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=126
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8556/9896 jiffies (86% of its cores) over 12.37s
+    workers  1025-1133 jiffies over 8 threads, spread 9.5%
+    hostcpu  worker_cores=8737 other_cores=189 jiffies over 12.37s
+    net_rx   total=232116 on_worker_cores=99.7%
+    rx_cpu  0:26687 1:32287 2:31858 3:27637 4:25461 5:25928 6:32827 7:28666 8:59 9:114 10:88 11:102 12:70 13:113 14:123 15:96 
+    packets  rx=6280903 tx=6281712 over 12.37s; rx_irqs=201914 net_rx=232116; per rx irq: 31.1 packets; per request: 1.94 rx packets
+    backends 66% of 12 cores
+    gens     62% of 16 cores
+    per_core 37794 req/s per core of proxy cpu
+
+    median total: 261414 req/s, 37794 req/s per core, worst p99 4841us, proxy 86% of its cores  (from 1/1 clean repeats)
+RESULT napistatic 261414
+RESULTEFF napistatic 37794
+RESULTP99 napistatic 4841
+RESULTCPU napistatic 86
+
+  case stock
+    rep 1  total=262924 req/s  worst_p99=4528us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    7475/9888 jiffies (76% of its cores) over 12.36s
+    workers  833-1122 jiffies over 8 threads, spread 25.8%
+    hostcpu  worker_cores=7967 other_cores=151 jiffies over 12.36s
+    net_rx   total=291336 on_worker_cores=99.6%
+    rx_cpu  0:45873 1:24918 2:27874 3:39000 4:35482 5:33471 6:28690 7:54918 8:129 9:156 10:145 11:84 12:163 13:165 14:151 15:117 
+    packets  rx=6317051 tx=6317862 over 12.36s; rx_irqs=279719 net_rx=291336; per rx irq: 22.6 packets; per request: 1.94 rx packets
+    backends 67% of 12 cores
+    gens     63% of 16 cores
+    per_core 43475 req/s per core of proxy cpu
+        !! proxy at 76% of its cores: compare per_core, not throughput
+        !! uneven worker load: expected when tuned, check rx_cpu below
+
+    median total: 262924 req/s, 43475 req/s per core, worst p99 4528us, proxy 76% of its cores  (from 1/1 clean repeats)
+RESULT stock 262924
+RESULTEFF stock 43475
+RESULTP99 stock 4528
+RESULTCPU stock 76
+
+  case napi
+    [info ] napi busy poll: 200 us per ring, prefer_busy_poll=off, tracking=dynamic
+    rep 1  total=244996 req/s  worst_p99=11834us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    proxy    8863/9888 jiffies (90% of its cores) over 12.36s
+    workers  1058-1160 jiffies over 8 threads, spread 8.8%
+    hostcpu  worker_cores=8955 other_cores=338 jiffies over 12.36s
+    net_rx   total=329334 on_worker_cores=99.7%
+    rx_cpu  0:42852 1:38188 2:40771 3:47710 4:48792 5:36632 6:37652 7:35728 8:116 9:137 10:120 11:145 12:148 13:143 14:98 15:102 
+    packets  rx=5886777 tx=5887715 over 12.36s; rx_irqs=399978 net_rx=329334; per rx irq: 14.7 packets; per request: 1.94 rx packets
+    backends 56% of 12 cores
+    gens     53% of 16 cores
+    per_core 34166 req/s per core of proxy cpu
+
+    median total: 244996 req/s, 34166 req/s per core, worst p99 11834us, proxy 90% of its cores  (from 1/1 clean repeats)
+RESULT napi 244996
+RESULTEFF napi 34166
+RESULTP99 napi 11834
+RESULTCPU napi 90
+
+=== done ===

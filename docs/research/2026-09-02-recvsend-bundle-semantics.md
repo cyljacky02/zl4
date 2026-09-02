@@ -52,8 +52,12 @@ Headline surprises, before the details:
    recv-bundle rework (internal retry/append), the 6.15 incremental+bundle
    enablement, the 6.16 fix chain, and the 2026 fixes — its bundle code is
    essentially master's, not v6.12's. The 7c71a0af81ba chain landed in
-   6.12.y in early July 2025 (stable committer date 2025-07-06). A frozen
-   6.12.x from before that behaves like vanilla 6.12. **[src: diff of
+   6.12.y in early July 2025 (stable committer date 2025-07-06) — released
+   as **6.12.36** (kernel.org ChangeLog-6.12.36 carries "io_uring/net: only
+   retry recv bundle for a full transfer" and "improve recv bundles";
+   checked 2026-09-03). A frozen 6.12.x below .36 behaves like vanilla
+   6.12; the fleet's 6.12.88 measured a 25–27-buffer mean span on virtio
+   (`docs/research/data/2026-09-03-linode/`). **[src: diff of
    `v6.12` vs `linux-6.12.y` net.c/kbuf.c; stable commits `399214d70304`,
    `0c07f2bf49f2` on linux-6.12.y]**
 4. **6.17.y is EOL and missed every 2026 bundle fix** (poll-gate for send
@@ -376,12 +380,13 @@ marked accordingly under "not verified" below. **[src + commit]**
   INC+bundle support, `806ae939c41e` (backport committed 2026-03-04),
   `b948f9d5d305` (2026-04-11), `3ecd3e03144b`/`418eab7a6f3c`,
   `ed46f39c47eb` (2026-06-19), `70f4886bcbb9`, and even the 6.18
-  `io_br_sel` refactor. A 6.12.y **older than ~July 2025** (backport
-  commit date 2025-07-06 for the 7c71 chain) instead has vanilla-6.12
-  bundle behavior: first-recv-single-buffer per completion, no internal
-  retry, INC rings capped at 1 segment, plus the bugs fixed later.
-  Behavior therefore differs meaningfully across 6.12.x sublevels — pin
-  and check `uname -r` per machine.
+  `io_br_sel` refactor. A 6.12.y **below 6.12.36** (the 7c71 chain's
+  stable release, 2025-07; backport commit date 2025-07-06) instead has
+  vanilla-6.12 bundle behavior: first-recv-single-buffer per completion,
+  no internal retry, INC rings capped at 1 segment, plus the bugs fixed
+  later. Behavior therefore differs meaningfully across 6.12.x sublevels —
+  pin and check `uname -r` per machine (the 2026-09-03 rental's 6.12.88
+  passed both the sublevel check and the behavioural one: span > 1).
 - **6.17 (CI runner): usable but frozen buggy.** v6.17 mainline contains
   everything through the 6.17 rows above. But 6.17.y ended at 6.17.13 and
   kernel.org no longer lists it; verified absent from 6.17.13 by marker

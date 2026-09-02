@@ -46,7 +46,8 @@ sqpoll         off           # kernel-side submission polling (burns a core)
 # RX-queue ids itself (probed on each TCP accept/connect; UDP teaches it
 # nothing) instead of the kernel re-learning them on every poll arm with a
 # 60 s expiry: same poll, fixed polled set. Fails at startup on older
-# kernels rather than falling back.
+# kernels rather than falling back. Measured equal to dynamic on tail and
+# CPU (2026-09-03, issue #47); the recommended mode when the kernel allows it.
 # napi_busy_poll         50us
 # napi_prefer_busy_poll  off
 # napi_tracking          dynamic

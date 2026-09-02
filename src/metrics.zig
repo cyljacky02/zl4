@@ -128,7 +128,9 @@ pub const Stats = struct {
     /// worker) summed over workers — up to queues x workers, not queues.
     /// Reached in the first seconds of load and flat after; zero on
     /// loopback, where `sk_napi_id` is never set and the whole napi
-    /// machinery is inert.
+    /// machinery is inert. Measured 2026-09-03 (issue #47): 128 on a
+    /// 16-queue virtio-net at 8 workers — every worker sees every queue,
+    /// because RSS spreads each worker's connections over all of them.
     napi_ids_tracked: Counter = .{},
 
     // 37 counter/gauge fields — this pad excluded — cost 24 bytes of pad

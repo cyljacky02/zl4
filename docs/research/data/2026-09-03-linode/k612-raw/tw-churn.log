@@ -1,0 +1,197 @@
+--- round 1/3   order: zl4 zl4b nginx haproxy zl4last ---
+        !! proxy at 67% of its cores: compare per_core, not throughput
+    zl4 27922
+RESULTEFF zl4 5227
+RESULTP50 zl4 5664
+RESULTP99 zl4 97098
+RESULTCPU zl4 67
+        !! proxy at 74% of its cores: compare per_core, not throughput
+    zl4b 28441
+RESULTEFF zl4b 4823
+RESULTP50 zl4b 4202
+RESULTP99 zl4b 95679
+RESULTCPU zl4b 74
+    nginx 26628
+RESULTEFF nginx 3783
+RESULTP50 nginx 3172
+RESULTP99 nginx 65126
+RESULTCPU nginx 88
+    haproxy 26801
+RESULTEFF haproxy 3698
+RESULTP50 haproxy 9209
+RESULTP99 haproxy 24443
+RESULTCPU haproxy 91
+        !! proxy at 75% of its cores: compare per_core, not throughput
+    zl4last 28286
+RESULTEFF zl4last 4690
+RESULTP50 zl4last 4823
+RESULTP99 zl4last 94377
+RESULTCPU zl4last 75
+--- round 2/3   order: zl4 nginx haproxy zl4b zl4last ---
+        !! proxy at 69% of its cores: compare per_core, not throughput
+    zl4 28717
+RESULTEFF zl4 5180
+RESULTP50 zl4 5777
+RESULTP99 zl4 105431
+RESULTCPU zl4 69
+    nginx 27514
+RESULTEFF nginx 3903
+RESULTP50 nginx 5553
+RESULTP99 nginx 52522
+RESULTCPU nginx 88
+    haproxy 27319
+RESULTEFF haproxy 3646
+RESULTP50 haproxy 9031
+RESULTP99 haproxy 19002
+RESULTCPU haproxy 94
+        !! proxy at 72% of its cores: compare per_core, not throughput
+    zl4b 28381
+RESULTEFF zl4b 4940
+RESULTP50 zl4b 4916
+RESULTP99 zl4b 98438
+RESULTCPU zl4b 72
+        !! proxy at 75% of its cores: compare per_core, not throughput
+    zl4last 27339
+RESULTEFF zl4last 4580
+RESULTP50 zl4last 5616
+RESULTP99 zl4last 79601
+RESULTCPU zl4last 75
+--- round 3/3   order: zl4 haproxy zl4b nginx zl4last ---
+        !! proxy at 70% of its cores: compare per_core, not throughput
+    zl4 26983
+RESULTEFF zl4 4827
+RESULTP50 zl4 5248
+RESULTP99 zl4 81331
+RESULTCPU zl4 70
+    haproxy 27216
+RESULTEFF haproxy 3592
+RESULTP50 haproxy 9160
+RESULTP99 haproxy 12158
+RESULTCPU haproxy 95
+        !! proxy at 75% of its cores: compare per_core, not throughput
+    zl4b 28205
+RESULTEFF zl4b 4670
+RESULTP50 zl4b 4786
+RESULTP99 zl4b 87328
+RESULTCPU zl4b 75
+        !! proxy at 80% of its cores: compare per_core, not throughput
+    nginx 26342
+RESULTEFF nginx 4094
+RESULTP50 nginx 4923
+RESULTP99 nginx 59267
+RESULTCPU nginx 80
+        !! proxy at 76% of its cores: compare per_core, not throughput
+    zl4last 27355
+RESULTEFF zl4last 4509
+RESULTP50 zl4last 4976
+RESULTP99 zl4last 76108
+RESULTCPU zl4last 76
+(full per-run detail in /root/logs/tw-churn-full.log)
+
+=== 3 fresh invocations, churn at 8 workers, over a NIC ===
+contenders: zl4 zl4b nginx haproxy zl4last
+--- throughput (conn/s) at this load point ---
+zl4        n=3  median    27922  min    26983  max    28717  spread 6.0%
+zl4b       n=3  median    28381  min    28205  max    28441  spread 0.8%
+nginx      n=3  median    26628  min    26342  max    27514  spread 4.3%
+haproxy    n=3  median    27216  min    26801  max    27319  spread 1.9%
+zl4last    n=3  median    27355  min    27339  max    28286  spread 3.3%
+
+zl4      -> nginx     -4.6%   <- nginx against zl4
+zl4      -> haproxy   -2.5%   <- haproxy against zl4
+nginx    -> haproxy   +2.2%   <- haproxy against nginx
+zl4      -> zl4b      +1.6%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   -4.1%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   -2.0%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULT zl4 3 27922 26983 28717
+AGG RESULT zl4b 3 28381 28205 28441
+AGG RESULT nginx 3 26628 26342 27514
+AGG RESULT haproxy 3 27216 26801 27319
+AGG RESULT zl4last 3 27355 27339 28286
+
+--- per-core efficiency (conn/s per core of proxy cpu): the primary figure ---
+zl4        n=3  median     5180  min     4827  max     5227  spread 7.7%
+zl4b       n=3  median     4823  min     4670  max     4940  spread 5.5%
+nginx      n=3  median     3903  min     3783  max     4094  spread 7.6%
+haproxy    n=3  median     3646  min     3592  max     3698  spread 2.9%
+zl4last    n=3  median     4580  min     4509  max     4690  spread 3.9%
+
+zl4      -> nginx     -24.7%   <- nginx against zl4
+zl4      -> haproxy   -29.6%   <- haproxy against zl4
+nginx    -> haproxy   -6.6%   <- haproxy against nginx
+zl4      -> zl4b      -6.9%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   -24.4%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   -11.6%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTEFF zl4 3 5180 4827 5227
+AGG RESULTEFF zl4b 3 4823 4670 4940
+AGG RESULTEFF nginx 3 3903 3783 4094
+AGG RESULTEFF haproxy 3 3646 3592 3698
+AGG RESULTEFF zl4last 3 4580 4509 4690
+
+--- worst p50 (us) at this load point: lower is better ---
+zl4        n=3  median     5664  min     5248  max     5777  spread 9.2%
+zl4b       n=3  median     4786  min     4202  max     4916  spread 14.5%
+nginx      n=3  median     4923  min     3172  max     5553  spread 42.9%
+haproxy    n=3  median     9160  min     9031  max     9209  spread 1.9%
+zl4last    n=3  median     4976  min     4823  max     5616  spread 14.1%
+
+zl4      -> nginx     -13.1%   <- nginx against zl4
+zl4      -> haproxy   +61.7%   <- haproxy against zl4
+nginx    -> haproxy   +86.1%   <- haproxy against nginx
+zl4      -> zl4b      -15.5%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   +91.4%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   -12.1%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTP50 zl4 3 5664 5248 5777
+AGG RESULTP50 zl4b 3 4786 4202 4916
+AGG RESULTP50 nginx 3 4923 3172 5553
+AGG RESULTP50 haproxy 3 9160 9031 9209
+AGG RESULTP50 zl4last 3 4976 4823 5616
+
+--- worst p99 (us) at this load point: lower is better ---
+zl4        n=3  median    97098  min    81331  max   105431  spread 22.9%
+zl4b       n=3  median    95679  min    87328  max    98438  spread 11.3%
+nginx      n=3  median    59267  min    52522  max    65126  spread 19.4%
+haproxy    n=3  median    19002  min    12158  max    24443  spread 50.3%
+zl4last    n=3  median    79601  min    76108  max    94377  spread 19.4%
+
+zl4      -> nginx     -39.0%   <- nginx against zl4
+zl4      -> haproxy   -80.4%   <- haproxy against zl4
+nginx    -> haproxy   -67.9%   <- haproxy against nginx
+zl4      -> zl4b      -1.5%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   -80.1%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   -18.0%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTP99 zl4 3 97098 81331 105431
+AGG RESULTP99 zl4b 3 95679 87328 98438
+AGG RESULTP99 nginx 3 59267 52522 65126
+AGG RESULTP99 haproxy 3 19002 12158 24443
+AGG RESULTP99 zl4last 3 79601 76108 94377
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+zl4        n=3  median       69  min       67  max       70  spread 4.3%
+zl4b       n=3  median       74  min       72  max       75  spread 4.0%
+nginx      n=3  median       88  min       80  max       88  spread 9.1%
+haproxy    n=3  median       94  min       91  max       95  spread 4.2%
+zl4last    n=3  median       75  min       75  max       76  spread 1.3%
+
+zl4      -> nginx     +27.5%   <- nginx against zl4
+zl4      -> haproxy   +36.2%   <- haproxy against zl4
+nginx    -> haproxy   +6.8%   <- haproxy against nginx
+zl4      -> zl4b      +7.2%   <- recv_bundle on, against zl4 as shipped (ADR-0020)
+zl4b     -> haproxy   +27.0%   <- haproxy against bundle-on zl4: the bulk gap ADR-0020 named
+zl4      -> zl4last   +8.7%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTCPU zl4 3 69 67 70
+AGG RESULTCPU zl4b 3 74 72 75
+AGG RESULTCPU nginx 3 88 80 88
+AGG RESULTCPU haproxy 3 94 91 95
+AGG RESULTCPU zl4last 3 75 75 76
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.

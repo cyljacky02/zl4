@@ -39,7 +39,12 @@ logs; two rows matter enough to quote here:
   there.
 - **past-the-knee tail: zl4 loses, badly.** At 256 conns/gen, worst-p99
   medians: zl4 161 ms (91–315, 71% spread) against nginx 64 ms and haproxy
-  61 ms. See the tally.
+  61 ms. See the tally. *(Did not reproduce on the 2026-09-03 rerun, same
+  rig shape, different boot: zl4 35.6 ms (23.8–38.2) against nginx 42.0
+  and haproxy 49.9, at 79–88% CPU. The p99 excursions that did occur were
+  retransmit bursts on the path; the ~200 ms mode survives only at p99.9.
+  Issue #45's step-2 comment has the per-run table; this row is one boot's
+  number, not the rig's.)*
 
 ## The predictions tally (issue #40)
 
@@ -70,7 +75,11 @@ logs; two rows matter enough to quote here:
 
 An honest one-line verdict: **zl4 is the most CPU-efficient of the three at
 request/connection work by a wide margin, loses bulk efficiency to
-haproxy's splice, and has the worst past-knee tail of the three.**
+haproxy's splice, and has the worst past-knee tail of the three.** *(The
+2026-09-03 rerun kept the first two clauses — rr per-core +46/+56% at c256,
+churn +25/+30%, haproxy +23.8% on bulk per core — and reversed the third at
+p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
+78 ms. "Worst past-knee tail" is boot-dependent at p99 and holds at p99.9.)*
 
 ## The rest of the batch (issue #39, tally in its comments)
 
@@ -118,7 +127,10 @@ haproxy's splice, and has the worst past-knee tail of the three.**
    and cq_overflow zero, arena 2% occupied, data in
    `docs/research/data/2026-09-02-tail/` — and network-path loss+RTO now
    leads. The rig is `bench/tail.sh`; the NIC-path test needs the next
-   rental.)*
+   rental.)* *(Rental done 2026-09-03: the p99 excursions are retransmit
+   bursts, bidirectional on the path, triggered only in zl4 rows (the
+   highest offered packet rate); the p99.9 ~200 ms mode is present in
+   retransmit-free rows and is the open item. #45's step-2 comment.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any
