@@ -1,6 +1,10 @@
 # 2026-09-02 Linode rental: A3, knobs leftovers, kernel A/B, and the three-way
 
-One rental, four programs (issues #39 and #40). Environment: Linode sg-sin-2,
+One rental, four programs (issues #39 and #40) — which is why this directory
+is named for the rental rather than #40's `<date>-threeway/`: the three-way
+shares the rental with the #39 programs, and splitting one sitting's logs
+across two directories would hide that every number came from the same box
+in the same hours. The harness is `bench/*.sh` at cc72440, not copied here. Environment: Linode sg-sin-2,
 `g6-dedicated-16` proxy (16 cores) + `g6-dedicated-32` load host (32 cores),
 Debian 13 (6.12.88+deb13; the A/B half boots trixie-backports 7.1.8+deb13),
 virtio-net over VPC (10.7.0.2 proxy, 10.7.0.3 load), W=8 workers, 12 backends
@@ -35,7 +39,7 @@ quote these files.
   (15–25k errors per run, p50 above 100 ms — `tw-churn-full.log` is the
   record). Applied identically for all contenders; zero drops after.
 - **bulk is link-bound on this rig**: all three contenders relay the same
-  ~883 MB/s (±2%) at 13–35% proxy CPU. Throughput cannot separate them; the
+  ~883 MB/s (±2%) at 16–22% proxy CPU (the aggregated `tw-bulk2` runs). Throughput cannot separate them; the
   per-core column is the whole comparison. Transfers must be sized so a run
   outlasts the 1-second reporting floor (`BULK_MB=1024`; 2 GB total tripped
   the guard, loudly, in `tw-bulk-full.log`).
@@ -43,6 +47,8 @@ quote these files.
   is required, `nginx` alone fails at `load_module`.
 - Proxy-host `somaxconn=16384` must be set (threeway.sh does; a reboot
   resets it) or Debian's 4096 silently clamps every contender's backlog.
-- Boot-to-boot drift on the SAME kernel reached 23% on per-core efficiency
-  (`ab612` vs `ab612b`). Nothing in this directory is comparable across
-  boots or hours; every quoted gap is within one interleaved rotation.
+- Boot-to-boot drift on the SAME kernel is large: the two 6.12 `stock`
+  anchors' per-core medians are 44,903 (`ab612`) and 33,719 (`ab612b`) —
+  25% apart measured downward, 33% upward. Nothing in this directory is
+  comparable across boots or hours; every quoted gap is within one
+  interleaved rotation.

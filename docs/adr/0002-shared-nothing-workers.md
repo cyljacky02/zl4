@@ -110,6 +110,8 @@ real: the joint group's per-worker counts match the multinomial prediction
 (σ≈9 on a mean of 96 at 48 conns/generator; `ports` exactly even, every
 round). The cost is not: joint↔ports per-core efficiency gaps were
 +2.1%/+1.6% — inside 7–12% spreads — at both 48 and 192 conns/generator. The
-unevenness this hypothesis blames is present and free on that rig, so it
-cannot carry the loopback gap either; the group-versus-locality question
-above stays open, minus one candidate.
+unevenness this hypothesis blames is present and free on that rig. That
+weakens it as the explanation for the loopback 11.3% without eliminating
+it — the loopback measurement was W=4 on a shared-core host, where the same
+draw could be priced differently — so the group-versus-locality question
+above stays open, with this candidate diminished rather than removed.

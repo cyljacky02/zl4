@@ -6,7 +6,10 @@ virtio-net over VPC, W=8), four programs: the final three-way comparison
 leftovers, and the 6.12→7.1.8 kernel A/B (all issue #39). Predictions were
 committed on both issues before any run; the tally below states the failures
 beside the confirmations. Raw logs, configs and the drop ledger:
-`docs/research/data/2026-09-02-linode/`.
+`docs/research/data/2026-09-02-linode/` — a stated deviation from #40's
+letter (`data/<date>-threeway/`): one rental ran all four programs, so the
+data landed in one directory named for the rental, and the harness lives in
+`bench/` at cc72440 rather than being copied beside the logs.
 
 Contenders: zl4 @ cc72440, nginx 1.26.3 (`stream`, dynamic module), haproxy
 3.0.11 (`mode tcp`, `splice-auto` on — the parity rule is documented
@@ -22,17 +25,18 @@ latency at one load point; per-core ranks how much work a core does).
 
 | workload | zl4 | nginx | haproxy |
 |---|---|---|---|
-| rr, 48 conns/gen (req/s/core) | **38,546** (37,397–38,979) | 25,422 (−34.0%) | 24,348 (−36.8%) |
-| rr, 256 conns/gen — past the knee | **34,322** (32,265–37,776) | 20,737 (−39.6%) | 15,819 (−53.9%) |
-| churn, 16/gen (conn/s/core) | **4,541** (4,443–4,835) | 3,919 (−13.7%) | 3,523 (−22.4%) |
-| bulk, link-bound (MB/s/core) | 608 (584–610) | 509 (−16.3%) | **659 (+8.4%)** |
+| rr, 48 conns/gen (req/s/core) | **38,546** (37,397–38,979) | 25,422 (23,992–25,843, −34.0%) | 24,348 (23,103–24,550, −36.8%) |
+| rr, 256 conns/gen — past the knee | **34,322** (32,265–37,776) | 20,737 (20,017–21,052, −39.6%) | 15,819 (15,328–16,098, −53.9%) |
+| churn, 16/gen (conn/s/core) | **4,541** (4,443–4,835) | 3,919 (3,754–3,929, −13.7%) | 3,523 (3,319–3,557, −22.4%) |
+| bulk, link-bound (MB/s/core) | 608 (584–610) | 509 (500–567, −16.3%) | **659 (655–673, +8.4%)** |
 
 Throughput and latency sit beside it in the data directory's aggregated
 logs; two rows matter enough to quote here:
 
 - **bulk throughput is identical by construction** — all three relay
-  ~883 MB/s ±2% because the virtio link is the ceiling (proxy CPU 13–35%).
-  The per-core column is the entire comparison there.
+  ~883 MB/s ±2% because the virtio link is the ceiling (proxy CPU 16–22%
+  in the aggregated runs). The per-core column is the entire comparison
+  there.
 - **past-the-knee tail: zl4 loses, badly.** At 256 conns/gen, worst-p99
   medians: zl4 161 ms (91–315, 71% spread) against nginx 64 ms and haproxy
   61 ms. See the tally.
@@ -62,12 +66,14 @@ haproxy's splice, and has the worst past-knee tail of the three.**
 
 - **A3 (P1 CONFIRMED / P2 premise failed).** Mid-run per-worker
   `conns_active`: the joint reuseport group's distribution is exactly the
-  multinomial draw (c48: 80–106 per worker against σ≈9.2 predicted; `ports`
-  exactly 96 everywhere) — and it costs nothing here: joint↔ports per-core
-  gaps are +2.1%/+1.6%, inside 7–12% spreads, at both connection counts.
-  There is no gap for the law of large numbers to shrink, so the
-  distribution hypothesis cannot explain ADR-0002's loopback 11.3% either —
-  the unevenness it blames is present on this rig and free (ADR-0002
+  multinomial draw (c48: 80–111 per worker over the four rounds against
+  σ≈9.2 predicted on a mean of 96; `ports` exactly 96 everywhere) — and it
+  costs nothing here: joint↔ports per-core gaps are +2.1%/+1.6%, inside
+  7–12% spreads, at both connection counts. There is no gap for the law of
+  large numbers to shrink. On this rig the unevenness the hypothesis blames
+  is present and free, which weakens it as the explanation for ADR-0002's
+  loopback 11.3% without eliminating it — loopback at W=4 with roles
+  sharing cores could price the same unevenness differently (ADR-0002
   addendum).
 - **Knobs leftovers (P3 per-core half FAILED, P4 uninformative, P5's
   finding clause fired).** `napidefer` does not read as `defer` on
@@ -84,9 +90,10 @@ haproxy's splice, and has the worst past-knee tail of the three.**
   below this rig's boot-to-boot variance — and no structural move in either
   direction exists. The three-way rr gaps reproduce on 7.1.8 (−30%/−35%),
   so zl4's lead is not kernel-version-specific. `SO_INCOMING_NAPI_ID`
-  returns non-zero on this virtio-net on both kernels (8215 / 8193): NAPI
-  static tracking (6.13) is implementable against this device family, and
-  every Track C feature is present by version on 7.1.8.
+  returns non-zero on this virtio-net on both kernels (napi_id 8215 on
+  6.12, 8193 on 7.1.8 — probe script and outputs in the data directory):
+  NAPI static tracking (6.13) is implementable against this device family,
+  and every Track C feature is present by version on 7.1.8.
 
 ## What this points at next
 
