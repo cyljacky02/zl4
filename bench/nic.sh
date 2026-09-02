@@ -278,6 +278,8 @@
 #   NAPI_USECS=n      zl4's napi_busy_poll for `napi` and `napidefer`
 #                     (default 50)
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
+#   CONNDIST=1        sample per-worker zl4_worker_conns_active at mid-run and
+#                     print DIST lines (issue #39's A3 evidence). zl4 cases only.
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -508,7 +510,35 @@ run_once() {
       >/tmp/nic-rr-$i.txt 2>&1 &
     P+=($!)
   done
+  # A3's discriminating evidence (issue #39): per-worker active-connection
+  # counts, sampled at mid-run when every generator's connections are up and
+  # none have begun tearing down. A joint case serves every worker's gauge on
+  # one stats port; `ports` serves worker="0" on each process's own, so the
+  # worker index there is the process index. Scraped over ssh because the
+  # stats listener binds loopback on the proxy. Launched in the background so
+  # the sample lands mid-window rather than after it, and waited on below so
+  # its DIST lines are in the log before this run's summary.
+  local DISTPID=
+  if [ "${CONNDIST:-0}" = 1 ]; then
+    (
+      sleep $(( SECS / 2 ))
+      if [ "$mode" = ports ]; then
+        for d in $(seq 0 $(( W - 1 ))); do
+          $SSH "$PROXY_SSH" "curl -sf http://127.0.0.1:$(( 9700 + d ))/metrics" \
+            | awk -v m="$mode" -v w="$d" \
+              '/^zl4_worker_conns_active/ { print "DIST " m " worker=" w " conns=" $2 }'
+        done
+      else
+        $SSH "$PROXY_SSH" "curl -sf http://127.0.0.1:9700/metrics" \
+          | awk -v m="$mode" '/^zl4_worker_conns_active\{/ {
+              t = $1; sub(/.*worker="/, "", t); sub(/".*/, "", t)
+              print "DIST " m " worker=" t " conns=" $2 }'
+      fi
+    ) &
+    DISTPID=$!
+  fi
   wait "${P[@]}"
+  [ -n "$DISTPID" ] && wait "$DISTPID" 2>/dev/null
 
   $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
