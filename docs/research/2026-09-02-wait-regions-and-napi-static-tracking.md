@@ -307,7 +307,8 @@ Registration op semantics (`io_register_napi`, v6.13 napi.c:291–324)
 - Every `IORING_REGISTER_NAPI` call first copies the struct in, requires
   `pad`/`resv` zero, and **writes the ring's previous settings back into
   the user struct** (busy_poll_to, prefer, and now the tracking mode in
-  `op_param`) — the quirk zl4's `sys.zig:776` test already pins.
+  `op_param`) — the quirk zl4's read-back test (`src/sys.zig:850`) already
+  pins.
 - `opcode = IO_URING_NAPI_REGISTER_OP` (0): sets mode (`op_param` ∈
   {DYNAMIC, STATIC}, else `-EINVAL`), busy_poll_to, prefer — and **clears
   the existing id list** (`io_napi_free`) so a mode switch starts empty.
@@ -453,7 +454,7 @@ src: v6.17-vs-master diff of napi.c]**
 short and every link is source-verified above:
 
 1. zl4's enter is `submit_and_wait(1)` with NULL argp and no
-   `IORING_ENTER_EXT_ARG` (`src/worker.zig:603`; the tick is a
+   `IORING_ENTER_EXT_ARG` (`src/worker.zig:623`; the tick is a
    permanently-armed `IORING_OP_TIMEOUT`, not a wait timeout). That path
    pays none of the costs wait regions remove (§2, row 1). Adopting
    regions on the current design would change measured work by zero
