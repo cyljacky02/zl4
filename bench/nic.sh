@@ -518,27 +518,40 @@ run_once() {
   # stats listener binds loopback on the proxy. Launched in the background so
   # the sample lands mid-window rather than after it, and waited on below so
   # its DIST lines are in the log before this run's summary.
+  # Bounded like every other wait on the process under test: each ssh gets a
+  # timeout and the curl its own --max-time, so a wedged proxy cannot hang
+  # the harness from inside its measurement window (the workflow-hang
+  # lesson). The lines go through a file rather than straight to stdout so
+  # that an empty scrape is visible as an empty file — absent A3 evidence is
+  # a FINDING, not a silently thinner data set.
   local DISTPID=
   if [ "${CONNDIST:-0}" = 1 ]; then
     (
       sleep $(( SECS / 2 ))
       if [ "$mode" = ports ]; then
         for d in $(seq 0 $(( W - 1 ))); do
-          $SSH "$PROXY_SSH" "curl -sf http://127.0.0.1:$(( 9700 + d ))/metrics" \
+          timeout 20 $SSH "$PROXY_SSH" "curl -sf --max-time 5 http://127.0.0.1:$(( 9700 + d ))/metrics" \
             | awk -v m="$mode" -v w="$d" \
               '/^zl4_worker_conns_active/ { print "DIST " m " worker=" w " conns=" $2 }'
         done
       else
-        $SSH "$PROXY_SSH" "curl -sf http://127.0.0.1:9700/metrics" \
+        timeout 20 $SSH "$PROXY_SSH" "curl -sf --max-time 5 http://127.0.0.1:9700/metrics" \
           | awk -v m="$mode" '/^zl4_worker_conns_active\{/ {
               t = $1; sub(/.*worker="/, "", t); sub(/".*/, "", t)
               print "DIST " m " worker=" t " conns=" $2 }'
       fi
-    ) &
+    ) > /tmp/nic-dist.txt &
     DISTPID=$!
   fi
   wait "${P[@]}"
-  [ -n "$DISTPID" ] && wait "$DISTPID" 2>/dev/null
+  if [ -n "$DISTPID" ]; then
+    wait "$DISTPID" 2>/dev/null
+    if [ -s /tmp/nic-dist.txt ]; then
+      cat /tmp/nic-dist.txt
+    else
+      echo "    !! FINDING $mode: CONNDIST scrape returned nothing — A3 evidence missing from this run"
+    fi
+  fi
 
   $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)

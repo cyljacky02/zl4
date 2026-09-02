@@ -24,6 +24,13 @@
 #   BULK_MB=n   bulk bytes per generator, in MB — size it so a run lasts
 #               about SECS at the throughput you expect
 #   SECS=n REPEATS=n BACKENDS=n LOADGENS=n   as in nic.sh
+#
+# Issue #40 requires at least one past-the-knee load point: run one full set
+# of rotations at the standard CONNS and one at a CONNS known to sit past the
+# knee (measured on the Linode rig: 128/generator was at the knee, 256 past
+# it — re-find it on the box at hand, the knee moves with the hardware).
+# Quote both; the "<85%: compare per_core" guard applies to the normal point,
+# and the past-knee point is where the p99 tables earn their keep.
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -66,6 +73,11 @@ for m in $ORDER; do
   case "$m" in zl4|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
 done
 
+# This host's VPC address: what every contender's backend list points at.
+# Taken from the route to the proxy rather than guessed, because these hosts
+# also have a public interface and pointing the backends at that one would
+# send every relayed byte out through the internet-facing path and quietly
+# measure it.
 SELF=${SELF:-$(ip -o -4 route get "$PROXY" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i+1)}')}
 [ -n "${SELF:-}" ] || { echo "could not determine this host's address toward $PROXY; set SELF" >&2; exit 1; }
 
@@ -85,6 +97,13 @@ echo
 
 ulimit -n 65535 2>/dev/null
 sysctl -w net.core.somaxconn=16384 >/dev/null 2>&1
+# On the PROXY host too, and checked: every contender's listen backlog is
+# 16384 (the templates', and the `backlog 16384` appended to the zl4 config
+# below), and somaxconn silently clamps whatever exceeds it — on stock Debian
+# that is 4096, which would cap all three listeners and make the templates'
+# parity claim a fiction. Load-host somaxconn matters only for the backends.
+$SSH "$PROXY_SSH" "sysctl -w net.core.somaxconn=16384" >/dev/null \
+  || { echo "could not set somaxconn on the proxy host" >&2; exit 1; }
 
 # --- backends ----------------------------------------------------------------
 BE=()
@@ -130,6 +149,12 @@ gen_haproxy() { # W OUT
 
 TMP=$(mktemp -d)
 BE_HOST=$SELF gen_conf "$CONF" "$W" "$BACKENDS" 8400 9700 on "$TMP/threeway-zl4.conf"
+# zl4's listener defaults to backlog 8192 (src/config.zig:55) where the other
+# two templates say 16384; parity is by explicit directive, not by hoping the
+# clamp evens it out. Inserted into the listen block — the directive is
+# per-listener — rather than into the shared template, which every other
+# sweep also reads.
+sed -i '/^listen tcp/a\    backlog 16384' "$TMP/threeway-zl4.conf"
 gen_nginx "$W" "$TMP/threeway-nginx.conf"
 gen_haproxy "$W" "$TMP/threeway-haproxy.cfg"
 scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP"/threeway-* "$PROXY_SSH:/tmp/" || { echo "scp of configs failed" >&2; exit 1; }
@@ -205,20 +230,38 @@ run_once() {
     return 1
   fi
   VALUE=$(cat /tmp/tw-gen-*.txt | awk -v u="$UNIT" '{for (i = 1; i < NF; i++) if ($(i+1) == u) s += $i} END {printf "%.0f", s}')
+  # Worst over the generators, each percentile separately. #40 wants
+  # p50/p99/p99.9 beside the throughput; rr prints all three, churn has no
+  # p99.9, bulk has none. The `p99=` pattern cannot match inside `p99.9=` —
+  # the next character there is a dot, not the equals the pattern requires.
   P99=$(cat /tmp/tw-gen-*.txt | sed -n 's/.*p99=\([0-9]*\)us.*/\1/p' | sort -n | tail -1)
   P99=${P99:-0}
+  P50=$(cat /tmp/tw-gen-*.txt | sed -n 's/.*p50=\([0-9]*\)us.*/\1/p' | sort -n | tail -1)
+  P50=${P50:-0}
+  P999=$(cat /tmp/tw-gen-*.txt | sed -n 's/.*p99\.9=\([0-9]*\)us.*/\1/p' | sort -n | tail -1)
+  P999=${P999:-0}
   ERRS=$(cat /tmp/tw-gen-*.txt | sed -n 's/.*errors=\([0-9]*\).*/\1/p' | awk '{s += $1} END {print s + 0}')
 
   local BEPCT GENPCT ELS
   # bulk's window is however long the transfer took, not SECS; the load-side
-  # percentages use the proxy's measured window for every workload so a slow
-  # bulk run does not overstate its own load-host business.
+  # percentages use the proxy's measured window for every workload. A report
+  # that did not carry a usable window is missing evidence, not a window of
+  # SECS — substituting the requested duration would fabricate exactly the
+  # denominator the per-core figure divides by.
   ELS=$(echo "$REP" | awk '/^PROXYCPU/ { printf "%d", $5 }')
-  [ "${ELS:-0}" -ge 1 ] || ELS=$SECS
+  if [ "${ELS:-0}" -lt 1 ]; then
+    echo "    !! FINDING $mode/$WORKLOAD: report carried no usable window (elapsed '$ELS') — run dropped" >&2
+    return 1
+  fi
   BEPCT=$(( 100 * (BE1 - BE0) / (BACKENDS * ELS * 100) ))
   GENPCT=$(( 100 * (GEN1 - GEN0) / (LOADGENS * ELS * 100) ))
 
-  echo "    rep $rep  total=$VALUE $UNIT  worst_p99=${P99}us  errors=$ERRS"
+  # The generators' own lines, verbatim, into this invocation's log: they are
+  # the raw evidence (#40 wants the raw logs landed with the data), and the
+  # per-generator p50/p99/p99.9 cannot be recomputed from the worst-of
+  # summary once /tmp is gone.
+  sed 's/^/      gen /' /tmp/tw-gen-*.txt
+  echo "    rep $rep  total=$VALUE $UNIT  worst p50=${P50}us p99=${P99}us p99.9=${P999}us  errors=$ERRS"
   echo "$REP" | grep -E '^PROXYCPU' | awk '{printf "    proxy    %s/%s jiffies (%s%% of its cores) over %ss\n", $2, $3, $4, $5}'
   echo "$REP" | grep -E '^PROXYSPREAD' | sed 's/^PROXYSPREAD/    workers /'
   echo "$REP" | grep -E '^PROXYHOST' | sed 's/^PROXYHOST/    hostcpu /'
@@ -248,19 +291,58 @@ run_once() {
   PCPU=${PCPU:-0}
   [ "$PCPU" -lt 85 ] && echo "        !! proxy at ${PCPU}% of its cores: compare per_core, not throughput"
 
-  if [ "$DEFECT" = 0 ]; then
-    echo "RESULT $mode $VALUE"
-    echo "RESULTEFF $mode $EFF"
-    [ "$WORKLOAD" != bulk ] && echo "RESULTP99 $mode $P99"
-    echo "RESULTCPU $mode $PCPU"
-  fi
+  [ "$DEFECT" = 0 ] || return 2
+  LAST_VALUE=$VALUE
+  LAST_EFF=$EFF
+  LAST_P50=$P50
+  LAST_P99=$P99
+  LAST_P999=$P999
+  LAST_CPU=$PCPU
   return 0
 }
 
-# --- the rotation ------------------------------------------------------------
-for rep in $(seq 1 "$REPEATS"); do
-  for mode in $ORDER; do
-    echo "--- $mode ($WORKLOAD) rep $rep/$REPEATS ---"
-    run_once "$mode" "$rep" || echo "    (run dropped)"
+# --- one contender: repeat, then emit a single median ------------------------
+# One RESULT per contender per INVOCATION, from the median of the repeats —
+# the contract nic.sh emits for nic-rounds.sh, for the same reason: one per
+# repeat would let threeway-rounds.sh count correlated repeats as independent
+# samples and report a min-max spread diluted by exactly the
+# within-invocation correlation it exists to see past.
+median_of() {
+  printf '%s\n' "$@" | sort -n | awk '{ a[NR] = $1 }
+    END { if (NR % 2) print a[(NR + 1) / 2]; else printf "%.0f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'
+}
+
+run_case() {
+  local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=()
+  echo "  contender $mode ($WORKLOAD)"
+  for r in $(seq 1 "$REPEATS"); do
+    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=
+    run_once "$mode" "$r"
+    case $? in
+      0) values+=("$LAST_VALUE"); effs+=("$LAST_EFF"); p50s+=("$LAST_P50")
+         p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU") ;;
+      1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
+      2) ;;  # a defect the run already explained on stdout
+    esac
   done
+  if [ ${#values[@]} -eq 0 ]; then
+    echo "!! $mode: every repeat was dropped; no RESULT emitted" >&2
+    echo
+    return
+  fi
+  echo "RESULT $mode $(median_of "${values[@]}")"
+  echo "RESULTEFF $mode $(median_of "${effs[@]}")"
+  if [ "$WORKLOAD" != bulk ]; then
+    echo "RESULTP50 $mode $(median_of "${p50s[@]}")"
+    echo "RESULTP99 $mode $(median_of "${p99s[@]}")"
+    # churn prints no p99.9; an all-zero median would read as a superb tail.
+    [ "$WORKLOAD" = rr ] && echo "RESULTP999 $mode $(median_of "${p999s[@]}")"
+  fi
+  echo "RESULTCPU $mode $(median_of "${cpus[@]}")"
+  echo
+}
+
+# --- the rotation ------------------------------------------------------------
+for mode in $ORDER; do
+  run_case "$mode"
 done
