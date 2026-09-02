@@ -1,0 +1,5 @@
+# SO_INCOMING_NAPI_ID probe (issue #39 P7), run on the proxy against the
+# load host's sshd over the VPC, once per kernel half. Script: napi-probe.py
+# in this directory. Verbatim outputs:
+kernel=6.12.88+deb13-amd64 received=41B napi_id=8215 (non-zero: NAPI-backed)
+kernel=7.1.8+deb13-amd64 received=41B napi_id=8193 (non-zero: NAPI-backed)
