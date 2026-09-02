@@ -30,8 +30,8 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
 2. **Where p99 did spike, it was retransmits, every time.** Three of nine
    zl4-family rows spiked to 35–40 ms; each carried 1,351–2,715 proxy-side
    retransmits and a matching load-side count (bidirectional path loss);
-   the twelve rows under 25 ms carried ≤ 100; nginx and haproxy never
-   burst. H1 holds at p99 for the bursts that occur, and only the
+   the other twelve rows — the six zl4-family rows under 25 ms and all six
+   nginx/haproxy rows — carried ≤ 100; nginx and haproxy never burst. H1 holds at p99 for the bursts that occur, and only the
    highest-throughput contender (~240k req/s against 145k/117k) triggers
    them — offered packet rate is the simplest reading, and a throughput
    cap on zl4 would test it.
@@ -43,26 +43,38 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
    nothing elsewhere** — a 25–27-buffer mean span (loopback CI's 88 was
    never going to survive a NIC), every invariant zero, one of three
    rounds inverted. haproxy's splice stays ahead, +16.3% over the bundle
-   row. rr and churn sit −0.7 / −3.9 / −6.9% inside spreads of 9–12%. By
-   the rule committed before the run, the default stays off (ADR-0020's
-   rental section).
+   row. rr and churn sit −0.7 / −3.9 / −6.9%, each inside its point's own
+   spread (zl4's c256 spread 3.7%, c48 9.1%, churn's zl4-to-zl4last drift
+   11.6%). By the rule committed before the run, the default stays off
+   (ADR-0020's rental section). One clause of Pb5 missed quietly:
+   `bufs_held` was predicted "tens" on rr and read 0 — the scrape runs
+   after the generators finish, when the arena is home, so the prediction
+   was unobservable as rigged, not wrong.
 5. **The fleet kernel is post-6.15 for bundles.** The retry chain entered
    stable in 6.12.36; the image boots 6.12.88; the span above is the
    behavioural proof.
 6. **Static NAPI tracking is dynamic's equal**, and the fleet's queue count
    is 16, not 1–2: c256 p99 26.1 vs 25.2 ms, CPU per request within 0.3%,
    `napi_ids_tracked` 128 = 16 queues × 8 workers because RSS spreads each
-   worker's connections over every queue. Static becomes the documented
-   recommendation under `napi_busy_poll` (README). The 2026-09-02 "napi
-   halves the tail" premise did not reproduce either: stock's burst-free
-   c256 p99 on this boot is 24–31 ms, and the 112 ms it was halved from
-   carried the loss episodes of finding 2.
+   worker's connections over every queue (126–128 over the six static
+   rows; the id *values* were not captured — `ops` prints a count — so
+   #47's "ids in the 8193–8215 range" clause rests on the 2026-09-02 probe,
+   not on this run). Static becomes the documented recommendation under
+   `napi_busy_poll` (README). The 2026-09-02 "napi halves the tail"
+   premise did not reproduce either: stock's burst-free c256 p99 on this
+   boot is 24–31 ms, and the 112 ms it was halved from carried the loss
+   episodes of finding 2. Two departures from #47's rig section, stated:
+   program (d) ran plain three-case rotations without the zl4 bracket
+   (`nic-rounds.sh` has no bracket; the sweep's drift is bounded only by
+   its rotation), and `nic.sh` printed no boot id at the time — the 7.1.8
+   boot id in the data README comes from the session's verify step over
+   ssh, not from a committed log (the rig prints it now).
 7. **Drift is real and the bracket sees it.** zl4 → zl4last per core:
    +0.9% (c256), −0.7% (c48), −1.9% (bulk), **−11.6% (churn)**. Every gap
    quoted here is within-round; the churn bundle gap (−6.9%) is smaller
    than the drift it sits in.
 8. **Bulk on this rig is lossy at the ceiling for everyone**: ~8 million
-   proxy-side fast retransmits and ~45k RTO timeouts per 16 GiB run, every
+   proxy-side fast retransmits and 43–50k RTO timeouts per 16 GiB run, every
    contender alike, and zl4 parks receivers there (`backpressure` ≈ 40k
    per run at `buffers 2048`; ≈ 28k with bundles plus `buf_exhausted`
    187–469). rr never parks. #45's H2 is a bulk-shape concern, not an rr

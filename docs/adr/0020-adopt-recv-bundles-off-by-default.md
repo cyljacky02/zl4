@@ -95,10 +95,10 @@ medians (min–max over three rounds):
 
 | point | zl4 | zl4b | haproxy | zl4b vs zl4 |
 |---|---|---|---|---|
-| bulk MB/s per core (link-bound, 884 MB/s all rows) | 639 (624–655) | 680 (646–690) | 791 (774–821) | **+6.4%** (per round +10.6 / −1.4 / +6.4) |
-| rr c48 req/s per core | 46,773 (43,166–47,480) | 44,972 (44,458–47,506) | 32,049 | −3.9% |
-| rr c256 req/s per core | 34,990 (34,426–35,767) | 34,761 (34,483–34,769) | 15,295 | −0.7% |
-| churn conn/s per core | 5,180 (4,827–5,227) | 4,823 (4,670–4,940) | 3,646 | −6.9% (zl4's own end-of-round drift: −11.6%) |
+| bulk MB/s per core (link-bound, 879–890 MB/s every row) | 639 (624–655) | 680 (646–690) | 791 (774–821) | **+6.4%** (per round +10.6 / −1.4 / +6.4) |
+| rr c48 req/s per core | 46,773 (43,166–47,480) | 44,972 (44,458–47,506) | 32,049 (30,297–33,140) | −3.9% |
+| rr c256 req/s per core | 34,990 (34,426–35,767) | 34,761 (34,483–34,769) | 15,295 (14,874–15,387) | −0.7% |
+| churn conn/s per core | 5,180 (4,827–5,227) | 4,823 (4,670–4,940) | 3,646 (3,592–3,698) | −6.9% (zl4's own end-of-round drift: −11.6%) |
 
 - **The mechanism translates to the NIC.** Mean span 25–27 buffers per
   completion on virtio (CI's 88 was a loopback figure), ~133k bundles per
@@ -121,9 +121,10 @@ medians (min–max over three rounds):
 - **Decision, by the rule committed on #50 before the run: the default
   stays `off`.** The floor held and the invariants held; the rr/churn
   parity gate did not hold within 3%. `recv_bundle on` is a documented,
-  measured choice for bulk-heavy deployments (+6% per core, 13x fewer
-  CQEs); it is not the default until a rotation with more rounds puts the
-  rr/churn parity inside 3% or shows the bulk gain with a margin.
+  measured choice for bulk-heavy deployments (+6% per core on the NIC; the
+  13x CQE cut is CI's figure above — the rental scraped spans, not CQE
+  counts); it is not the default until a rotation with more rounds puts
+  the rr/churn parity inside 3% or shows the bulk gain with a margin.
 
 Kernel caveat, now measured rather than dated: the recv-bundle retry chain
 entered linux-6.12.y in **6.12.36** (kernel.org ChangeLog-6.12.36; the

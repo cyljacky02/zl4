@@ -230,6 +230,12 @@
 #                          −32.7% per core — the interrupts go, the spin costs
 #                          more than they did.)
 #
+#   napi -> napistatic     the same poll over a queue list zl4 registers itself
+#                          (issue #47). Clean: one directive moves. (Measured
+#                          2026-09-03 on 7.1.8: per_core −0.3% at c256, p99
+#                          26.1 vs 25.2 ms — equal within the round spread;
+#                          ids settle at every RX queue per worker.)
+#
 # What this script cannot tell you. It reports one worker count per invocation,
 # and the numbers from a single invocation understate the error bar: repeats
 # inside one invocation share a process, pre-faulted arenas and one page
@@ -352,6 +358,10 @@ layout_init 0 "$BACKENDS" "$LOADGENS"
 echo "=== environment ==="
 echo "load host  $(uname -r), $NPROC cores, vpc $SELF"
 echo "proxy host $PROXY (control: $PROXY_SSH)"
+# Boot ids beside every number (issue #45 step 2, item d), as threeway.sh
+# prints them: a table is only comparable within one boot, and the id is
+# what proves two logs share one. The proxy's kernel is in `info` below.
+echo "boot       load=$(cat /proc/sys/kernel/random/boot_id)  proxy=$($SSH "$PROXY_SSH" "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')"
 IFACE=$($SSH "$PROXY_SSH" "bash $RPROXY iface $PROXY" 2>/dev/null | tr -d '\r')
 [ -n "$IFACE" ] || { echo "could not determine the proxy's VPC interface" >&2; exit 1; }
 $SSH "$PROXY_SSH" "bash $RPROXY info $IFACE" 2>&1 | sed 's/^/  /'
@@ -516,6 +526,7 @@ run_once() {
   # this script produces too, not only the three-way's.
   timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap nic 0" >/dev/null || { stop_proxy; return 1; }
   tcpsnap > /tmp/nic-tcp0
+  [ -s /tmp/nic-tcp0 ] || { echo "    !! $mode: nstat produced nothing on the load host — dropping this run" >&2; stop_proxy; return 1; }
 
   local P=()
   rm -f /tmp/nic-rr-*.txt
@@ -580,6 +591,7 @@ run_once() {
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
   timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap nic 1" >/dev/null || { stop_proxy; return 1; }
   tcpsnap > /tmp/nic-tcp1
+  [ -s /tmp/nic-tcp1 ] || { echo "    !! $mode: nstat produced nothing on the load host — dropping this run" >&2; stop_proxy; return 1; }
   # zl4's own counters, while it is still up: the static-tracking coverage
   # count is #47's P5 and only exists in the process. Joint cases only — the
   # `ports` case runs W processes on W stats ports and its per-process

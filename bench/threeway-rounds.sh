@@ -39,6 +39,13 @@ case "$BRACKET" in
   ''|zl4) ;;
   *) echo "BRACKET must be zl4 or empty: only zl4 has a <it>last alias in threeway.sh" >&2; exit 1 ;;
 esac
+# The bracket wraps the rotated set; a contender in both would run twice per
+# round and be counted twice in the table under one name.
+if [ -n "$BRACKET" ]; then
+  case " $CONTENDERS " in
+    *" $BRACKET "*) echo "BRACKET=$BRACKET is also in CONTENDERS=\"$CONTENDERS\"; remove it from CONTENDERS" >&2; exit 1 ;;
+  esac
+fi
 ORDERS=()
 for (( i = 0; i < NC; i++ )); do
   rot=""
