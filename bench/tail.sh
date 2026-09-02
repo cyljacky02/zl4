@@ -27,7 +27,9 @@
 #          as deltas over a quiet runner, not as absolutes
 #
 # P4 everywhere (rig health): zl4_bundle_desync, zl4_stale_gen,
-# zl4_stale_free stay zero; zl4_bufs_held returns to zero after each rep.
+# zl4_stale_free stay zero; zl4_bufs_held returns to zero after each rep;
+# a rep whose generator reports errors>0 is discarded with a FINDING —
+# its histogram counted failed exchanges' absences.
 #
 # Output contract: FINDING lines are experimental results either way; the
 # script exits nonzero only when the rig itself broke (a proxy died, a
@@ -59,8 +61,12 @@ else
     PIN_PROXY=""; PIN_BE=("" ""); PIN_GEN=""
 fi
 
-SRV_PIDS=() PROXY=
+SRV_PIDS=() PROXY= SAMPLER=
 cleanup() {
+    # The sampler first: its loop never exits on its own, and the trap's
+    # bare `wait` below would otherwise block on it forever — a RIG-BROKEN
+    # exit must not burn the job timeout (review of f7b9c98).
+    [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null
     [ -n "$PROXY" ] && kill "$PROXY" 2>/dev/null
     [ "${#SRV_PIDS[@]}" -gt 0 ] && kill "${SRV_PIDS[@]}" 2>/dev/null
     wait 2>/dev/null
@@ -71,6 +77,18 @@ fail() { echo "RIG-BROKEN: $*"; exit 1; }
 
 scrape() { curl -sf "$STATS" 2>/dev/null; }
 metric() { scrape | awk -v k="zl4_$1" '$1==k {print $2}'; }
+
+# A phase that cannot scrape has nothing to difference: RIG-BROKEN, never
+# a silent zero or a negative delta (bundle.sh's rule).
+require_stats() {
+    scrape > /dev/null || fail "stats endpoint unreachable ($1)"
+}
+
+# The proxy must be alive at both ends of a rep, or its /proc CPU read
+# comes back empty and biases the cpu FINDING.
+require_proxy() {
+    kill -0 "$PROXY" 2>/dev/null || fail "proxy died mid-rep ($1)"
+}
 
 # One snapshot line of every counter the deltas need, in a fixed order.
 snap() {
@@ -135,8 +153,15 @@ start_proxy() { # variant tag
         haproxy)
             $PIN_PROXY haproxy -f conf/haproxy-tail.cfg -db > "$LOGS/proxy-$tag.log" 2>&1 &
             PROXY=$!
-            sleep 0.5
-            kill -0 $PROXY 2>/dev/null || { cat "$LOGS/proxy-$tag.log"; fail "haproxy exited at startup ($tag)"; }
+            # Bounded poll on the listen port, like the backend loop — a
+            # slow bind must not be reported as a failed smoke test.
+            local i up=
+            for i in $(seq 1 25); do
+                (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { up=1; break; }
+                kill -0 $PROXY 2>/dev/null || { cat "$LOGS/proxy-$tag.log"; fail "haproxy exited at startup ($tag)"; }
+                sleep 0.2
+            done
+            [ -n "$up" ] || { cat "$LOGS/proxy-$tag.log"; fail "haproxy never came up on :$PORT ($tag)"; }
             ;;
     esac
     # A proxy that is up but not relaying would spend the rep producing a
@@ -188,8 +213,10 @@ for V in zl4-2048 zl4-8192 haproxy; do
 
             IS_ZL4=; case "$V" in zl4-*) IS_ZL4=1 ;; esac
             tcpsnap > "$LOGS/$TAG-tcp0.txt"
+            require_proxy "$TAG start"
             read U0 SY0 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
             if [ -n "$IS_ZL4" ]; then
+                require_stats "$TAG start"
                 read A0 B0 C0 D0 E0 F0 G0 H0 I0 < <(snap)
                 # 0.5 s sampler: peak arena occupancy and live conns. The
                 # gauge updates once per worker loop, so the peak is a floor
@@ -202,14 +229,23 @@ for V in zl4-2048 zl4-8192 haproxy; do
             fi
 
             LINE=$($PIN_GEN timeout $((SECS * 10 + 60)) $BENCH rr $PORT "$C" $SIZE "$SECS" | tee "$LOGS/$TAG-gen.txt")
+            if [ -n "$IS_ZL4" ]; then
+                kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null; SAMPLER=
+            fi
             [ -n "$LINE" ] || { stop_proxy "$TAG"; fail "generator produced no output ($TAG)"; }
 
+            require_proxy "$TAG end"
             if [ -n "$IS_ZL4" ]; then
-                kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
+                require_stats "$TAG end"
                 read A1 B1 C1 D1 E1 F1 G1 H1 I1 < <(snap)
             fi
             read U1 SY1 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
             tcpsnap > "$LOGS/$TAG-tcp1.txt"
+
+            # P4: a rep whose generator saw errors is discarded, loudly —
+            # its latency histogram counted failed exchanges' absences.
+            ERRS=$(sed -n 's/.*errors=\([0-9]*\).*/\1/p' <<< "$LINE")
+            [ "${ERRS:-1}" -eq 0 ] || echo "FINDING discard($TAG): generator errors=$ERRS — rep discarded per P4, its lines below are not comparable"
 
             echo "FINDING point($TAG): $LINE"
             echo "FINDING cpu($TAG): utime=$((U1-U0)) stime=$((SY1-SY0)) jiffies over ${SECS}s"
