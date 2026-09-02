@@ -111,10 +111,13 @@ pub const Stats = struct {
     /// engaged. Single-buffer completions count in neither.
     recv_bundles: Counter = .{},
     recv_bundle_bufs: Counter = .{},
-    /// Bundle completions whose first buffer id disagreed with the shadow
-    /// of the kernel's ring head (bufring.Span). The FIFO-consumption
-    /// invariant broken — must stay zero; any nonzero value means buffer
-    /// attribution can no longer be trusted (issue #43).
+    /// Completions whose buffer id disagreed with the shadow of the
+    /// kernel's ring head — the first bid of a bundle span (bufring.Span)
+    /// or the single bid of any other buffer-select completion
+    /// (noteConsumed). The FIFO-consumption invariant broken — must stay
+    /// zero; any nonzero value means buffer attribution can no longer be
+    /// trusted (issue #43). Verified on every consumption in every build,
+    /// whether or not `recv_bundle` is on.
     bundle_desync: Counter = .{},
 
     bufs_held: Gauge = .{},

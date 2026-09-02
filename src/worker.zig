@@ -160,6 +160,12 @@ pub const Worker = struct {
     /// `io_uring_params.features` as reported at ring setup; consulted for
     /// opt-in knobs that need a capability the kernel must confirm.
     features: u32 = 0,
+    /// The modern-flags setup was rejected and the ring runs the basic
+    /// fallback. Opt-in knobs refuse this configuration outright: the
+    /// feature bits alone cannot distinguish it (a 6.10+ kernel still
+    /// reports them for a basic ring), and a knob measured only against
+    /// the modern setup must not silently run on the other one.
+    ring_fallback: bool = false,
     br: bufring.BufRing = .{},
 
     conns: pool.Pool(tcp.Conn) = .{},
@@ -295,6 +301,10 @@ pub const Worker = struct {
             sys.err("worker {d}: recv_bundle needs IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10+)", .{self.id});
             return error.Sys;
         }
+        if (cfg.recv_bundle and self.ring_fallback) {
+            sys.err("worker {d}: recv_bundle refused on the basic-ring fallback: measured only against SINGLE_ISSUER|DEFER_TASKRUN", .{self.id});
+            return error.Sys;
+        }
         if (cfg.recv_bundle and self.id == 0)
             sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
         if (cfg.napi_busy_poll_us != 0) {
@@ -396,6 +406,7 @@ pub const Worker = struct {
             });
             self.ring = try linux.IoUring.init_params(cfg.sq_entries, &basic);
             self.features = basic.features;
+            self.ring_fallback = true;
             return;
         };
         self.features = params.features;

@@ -191,11 +191,14 @@ pub const BufRing = struct {
     /// Record that a completion consumed exactly one buffer — every
     /// non-bundle buffer-select completion. Keeps `khead` true so a bundle
     /// completion arriving later attributes its span from the right
-    /// position; the assert is the FIFO invariant checked for free in
-    /// debug builds.
-    pub inline fn noteConsumed(self: *BufRing, bid: u16) void {
-        std.debug.assert(self.entryAt(self.khead).bid == bid);
+    /// position. Returns whether the entry at the shadow position named
+    /// this bid — the FIFO invariant, verified on every consumption; a
+    /// false return is counted by the caller into `zl4_bundle_desync`
+    /// (this module stays metrics-free).
+    pub inline fn noteConsumed(self: *BufRing, bid: u16) bool {
+        const in_sync = self.entryAt(self.khead).bid == bid;
         self.khead +%= 1;
+        return in_sync;
     }
 
     pub const Part = struct { bid: u16, len: u32 };

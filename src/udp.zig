@@ -123,7 +123,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         // Same second line of defence as tcp.dispatch; see noteStale.
         wrk.noteStale(w, "session", si, ud, s.gen, s.state == .free, @tagName(s.state));
         if (wrk.bufferOf(cqe)) |bid| {
-            w.br.noteConsumed(bid);
+            if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
             dropBuffer(w, bid);
         }
         return;
@@ -170,7 +170,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     };
     // Every buffer-carrying completion advances the shadow of the kernel's
     // ring head (bufring.zig); recvmsg never bundles, so always one.
-    w.br.noteConsumed(bid);
+    if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
 
     forward(w, lid, bid, total);
     if (!l.armed) w.armListener(lid);
@@ -336,7 +336,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
             return;
         };
         // This receive never sets the bundle flag, so exactly one buffer.
-        w.br.noteConsumed(bid);
+        if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
         const len: u32 = @intCast(cqe.res);
         if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
             w.stats.udp_dropped.inc();
