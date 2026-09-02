@@ -549,7 +549,10 @@ run_once() {
     if [ -s /tmp/nic-dist.txt ]; then
       cat /tmp/nic-dist.txt
     else
-      echo "    !! FINDING $mode: CONNDIST scrape returned nothing — A3 evidence missing from this run"
+      # Eight leading spaces: nic-rounds.sh's terminal filter passes
+      # '^        !!' lines through, and a FINDING only the full log sees is
+      # a FINDING the session summary silently lacks.
+      echo "        !! FINDING $mode: CONNDIST scrape returned nothing — A3 evidence missing from this run"
     fi
   fi
 
