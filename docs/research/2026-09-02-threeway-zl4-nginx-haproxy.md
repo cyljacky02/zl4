@@ -105,6 +105,11 @@ haproxy's splice, and has the worst past-knee tail of the three.**
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any
-   modern kernel.
+   modern kernel. *(Corrected and measured 2026-09-02, ADR-0020: "answer
+   to the copy cost" was loose — bundles remove per-buffer receive
+   machinery, not the copies. Measured on CI same-job: 13x fewer CQEs and
+   8–15% less CPU per byte on bulk, rr/churn unmoved; merged behind
+   `recv_bundle`, off by default until a rental re-runs this comparison
+   with it on.)*
 3. The physical-NIC program stays deferred (#38); nothing here required it,
    and every number above carries the standing virtio caveat.
