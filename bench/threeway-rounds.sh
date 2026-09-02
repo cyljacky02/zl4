@@ -41,8 +41,13 @@ if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
 fi
 
 # Full output preserved for diagnosis, filtered view to the terminal — the
-# same split nic-rounds.sh makes, for the same reason.
-FULL=${FULL:-/tmp/threeway-rounds-full.log}
+# same split nic-rounds.sh makes, for the same reason. Named per workload
+# because one sitting runs rr, churn and bulk back to back, and a shared name
+# would truncate each predecessor. This file IS the raw log #40 requires
+# under docs/research/data/<date>-threeway/ — threeway.sh echoes every
+# generator's own output line into it — so fetch it (and the generated
+# /tmp/threeway-* configs from the proxy) BEFORE teardown, not after.
+FULL=${FULL:-/tmp/threeway-rounds-$WORKLOAD-full.log}
 : > "$FULL"
 
 for r in $(seq 1 "$ROUNDS"); do
@@ -64,12 +69,16 @@ esac
 echo
 echo "=== $ROUNDS fresh invocations, $WORKLOAD at $W workers, over a NIC ==="
 echo "contenders: $CONTENDERS"
-for METRIC in RESULT RESULTEFF RESULTP99 RESULTCPU; do
+for METRIC in RESULT RESULTEFF RESULTP50 RESULTP99 RESULTP999 RESULTCPU; do
 case $METRIC in
   RESULT)    echo "--- throughput ($UNIT) at this load point ---" ;;
   RESULTEFF) echo; echo "--- per-core efficiency ($UNIT per core of proxy cpu): the primary figure ---" ;;
+  RESULTP50) [ "$WORKLOAD" = bulk ] && continue
+             echo; echo "--- worst p50 (us) at this load point: lower is better ---" ;;
   RESULTP99) [ "$WORKLOAD" = bulk ] && continue
              echo; echo "--- worst p99 (us) at this load point: lower is better ---" ;;
+  RESULTP999) [ "$WORKLOAD" = rr ] || continue
+             echo; echo "--- worst p99.9 (us) at this load point: lower is better ---" ;;
   RESULTCPU) echo; echo "--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---" ;;
 esac
 grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$CONTENDERS" '
