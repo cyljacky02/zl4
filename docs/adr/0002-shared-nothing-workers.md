@@ -99,3 +99,17 @@ That is not the clean answer it looks like. On a NIC, `ports` also *loses* inter
 **What did move the number is where the interrupts land.** Pinning both halves of each queue pair to the worker cores is worth +32.6% requests per core — larger than anything in this ADR's loopback work, and it needs no code. ADR-0016 has the detail. *(Superseded 2026-08-30, second rental: that +32.6% is against a benchmark `baseline` running with XPS switched off, which no real machine is. Against a stock NIC the same pinning is -28.9% requests per core, because on virtio-net the driver's own boot-time map already lands each worker's receive interrupts on that worker's core. Third rental, same day: that pinning maps sixteen queues two per core; the textbook's eight queues 1:1 measures the same as stock, so the -28.9% is the queue split, not tuning as such — ADR-0016's final section. The sentence below about this sweep's numbers being the untuned floor is therefore wrong in the other direction: they were measured on a box closer to stock than to `baseline`.)* It also means the efficiency column above is the *untuned* floor. The comparison is not with this sweep's own numbers, which are throughput per worker at one load point: in the separate four-case run of the same day — different load, and CPU-normalised rather than per worker — the untuned eight-worker configuration managed 28,054 requests per core-second and the tuned one 37,204.
 
 **One property of the hardware bounds all of it.** *(Superseded 2026-08-30, second rental: this device has no RSS, and the three-fold imbalance was the benchmark's own glob-order XPS defect — with a correct map the spread is 1.04x. Nothing in the hardware bounds it; see ADR-0016's ceiling caveat and its final sections.)* This NIC's RSS spreads receive interrupts across the eight worker cores by roughly a factor of three (cpu3 43k against cpu0 164k in one run). Since softirq runs on the worker cores once pinned, a worker sharing its core with more interrupts gets less of its own work done — visible as 25-28% worker spread in every tuned case against 0.8% untuned. That is the NIC's hash, not zl4's structure, and on this hardware it sets a ceiling on how even any worker-per-core scheme can be.
+
+**Addendum 2026-09-02 — the distribution hypothesis, measured (A3).** One
+candidate explanation for the loopback 11.3% was uneven connection
+distribution: the group hashes connections over workers, a multinomial draw,
+while `ports` gets an exact split. Both halves are now measured directly
+(issue #39, `docs/research/data/2026-09-02-linode/`, per-worker
+`zl4_worker_conns_active` sampled mid-run over a NIC at W=8). The premise is
+real: the joint group's per-worker counts match the multinomial prediction
+(σ≈9 on a mean of 96 at 48 conns/generator; `ports` exactly even, every
+round). The cost is not: joint↔ports per-core efficiency gaps were
++2.1%/+1.6% — inside 7–12% spreads — at both 48 and 192 conns/generator. The
+unevenness this hypothesis blames is present and free on that rig, so it
+cannot carry the loopback gap either; the group-versus-locality question
+above stays open, minus one candidate.

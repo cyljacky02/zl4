@@ -1,0 +1,89 @@
+--- round 1/3   order: zl4 nginx haproxy ---
+        !! proxy at 18% of its cores: compare per_core, not throughput
+    zl4 883
+RESULTEFF zl4 610
+RESULTCPU zl4 18
+        !! proxy at 22% of its cores: compare per_core, not throughput
+    nginx 890
+RESULTEFF nginx 509
+RESULTCPU nginx 22
+        !! proxy at 16% of its cores: compare per_core, not throughput
+    haproxy 883
+RESULTEFF haproxy 673
+RESULTCPU haproxy 16
+--- round 2/3   order: nginx haproxy zl4 ---
+        !! proxy at 20% of its cores: compare per_core, not throughput
+    nginx 902
+RESULTEFF nginx 567
+RESULTCPU nginx 20
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    haproxy 880
+RESULTEFF haproxy 655
+RESULTCPU haproxy 17
+        !! proxy at 18% of its cores: compare per_core, not throughput
+    zl4 882
+RESULTEFF zl4 608
+RESULTCPU zl4 18
+--- round 3/3   order: haproxy zl4 nginx ---
+        !! proxy at 17% of its cores: compare per_core, not throughput
+    haproxy 884
+RESULTEFF haproxy 659
+RESULTCPU haproxy 17
+        !! proxy at 19% of its cores: compare per_core, not throughput
+    zl4 885
+RESULTEFF zl4 584
+RESULTCPU zl4 19
+        !! proxy at 22% of its cores: compare per_core, not throughput
+    nginx 888
+RESULTEFF nginx 500
+RESULTCPU nginx 22
+(full per-run detail in logs/tw-bulk2-full.log)
+
+=== 3 fresh invocations, bulk at 8 workers, over a NIC ===
+contenders: zl4 nginx haproxy
+--- throughput (MB/s) at this load point ---
+zl4        n=3  median      883  min      882  max      885  spread 0.3%
+nginx      n=3  median      890  min      888  max      902  spread 1.6%
+haproxy    n=3  median      883  min      880  max      884  spread 0.5%
+
+zl4      -> nginx     +0.8%   <- nginx against zl4
+zl4      -> haproxy   +0.0%   <- haproxy against zl4
+nginx    -> haproxy   -0.8%   <- haproxy against nginx
+AGG RESULT zl4 3 883 882 885
+AGG RESULT nginx 3 890 888 902
+AGG RESULT haproxy 3 883 880 884
+
+--- per-core efficiency (MB/s per core of proxy cpu): the primary figure ---
+zl4        n=3  median      608  min      584  max      610  spread 4.3%
+nginx      n=3  median      509  min      500  max      567  spread 11.8%
+haproxy    n=3  median      659  min      655  max      673  spread 2.7%
+
+zl4      -> nginx     -16.3%   <- nginx against zl4
+zl4      -> haproxy   +8.4%   <- haproxy against zl4
+nginx    -> haproxy   +29.5%   <- haproxy against nginx
+AGG RESULTEFF zl4 3 608 584 610
+AGG RESULTEFF nginx 3 509 500 567
+AGG RESULTEFF haproxy 3 659 655 673
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+zl4        n=3  median       18  min       18  max       19  spread 5.3%
+nginx      n=3  median       22  min       20  max       22  spread 9.1%
+haproxy    n=3  median       17  min       16  max       17  spread 5.9%
+
+zl4      -> nginx     +22.2%   <- nginx against zl4
+zl4      -> haproxy   -5.6%   <- haproxy against zl4
+nginx    -> haproxy   -22.7%   <- haproxy against nginx
+AGG RESULTCPU zl4 3 18 18 19
+AGG RESULTCPU nginx 3 22 20 22
+AGG RESULTCPU haproxy 3 17 16 17
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.

@@ -1,0 +1,103 @@
+# The three-way: zl4 vs nginx vs haproxy, and the rest of the Linode batch (2026-09-02)
+
+One rental (sg-sin-2, 16-core proxy + 32-core load host, Debian 13,
+virtio-net over VPC, W=8), four programs: the final three-way comparison
+(issue #40), A3's connection-distribution question, the 2026-08-31 knobs
+leftovers, and the 6.12→7.1.8 kernel A/B (all issue #39). Predictions were
+committed on both issues before any run; the tally below states the failures
+beside the confirmations. Raw logs, configs and the drop ledger:
+`docs/research/data/2026-09-02-linode/`.
+
+Contenders: zl4 @ cc72440, nginx 1.26.3 (`stream`, dynamic module), haproxy
+3.0.11 (`mode tcp`, `splice-auto` on — the parity rule is documented
+best practice per contender, not least common denominator). Same cores, same
+pinning, same NIC state per run, same backends and generators, one contender
+at a time, contender order rotated across fresh invocations. Medians with
+min-max; every gap is within one rotation.
+
+## The headline table: work per core-second of proxy CPU
+
+The primary figure (ADR-0016: at fixed concurrency, throughput ranks
+latency at one load point; per-core ranks how much work a core does).
+
+| workload | zl4 | nginx | haproxy |
+|---|---|---|---|
+| rr, 48 conns/gen (req/s/core) | **38,546** (37,397–38,979) | 25,422 (−34.0%) | 24,348 (−36.8%) |
+| rr, 256 conns/gen — past the knee | **34,322** (32,265–37,776) | 20,737 (−39.6%) | 15,819 (−53.9%) |
+| churn, 16/gen (conn/s/core) | **4,541** (4,443–4,835) | 3,919 (−13.7%) | 3,523 (−22.4%) |
+| bulk, link-bound (MB/s/core) | 608 (584–610) | 509 (−16.3%) | **659 (+8.4%)** |
+
+Throughput and latency sit beside it in the data directory's aggregated
+logs; two rows matter enough to quote here:
+
+- **bulk throughput is identical by construction** — all three relay
+  ~883 MB/s ±2% because the virtio link is the ceiling (proxy CPU 13–35%).
+  The per-core column is the entire comparison there.
+- **past-the-knee tail: zl4 loses, badly.** At 256 conns/gen, worst-p99
+  medians: zl4 161 ms (91–315, 71% spread) against nginx 64 ms and haproxy
+  61 ms. See the tally.
+
+## The predictions tally (issue #40)
+
+- **P1 CONFIRMED** — zl4 leads rr per-core by 34–40%.
+- **P2 CONFIRMED** — churn: zl4 still leads and the margin narrows
+  (14–22%), as the accept/close path is more kernel-bound.
+- **P3 CONFIRMED — and it is zl4's loss.** haproxy's splice relays the same
+  link-bound byte stream at +8.4% per-core over zl4; nginx, which copies in
+  userspace as zl4 does, trails zl4 by 16%. The 16-chunk `sendmsg`
+  coalescing does not close the distance to kernel-side splice on bulk.
+- **P4 FAILED.** The prediction said zl4's bounded backlog and backpressure
+  keep its past-knee tail at or below the others'. The opposite holds: zl4
+  converts its efficiency lead into throughput while its p99 runs ~2.5x
+  worse than either contender past the knee. The batching that wins
+  req/core-s bills its latency exactly where the queues are longest —
+  consistent with the knobs finding below, and the clearest lead this
+  session produced for future work.
+
+An honest one-line verdict: **zl4 is the most CPU-efficient of the three at
+request/connection work by a wide margin, loses bulk efficiency to
+haproxy's splice, and has the worst past-knee tail of the three.**
+
+## The rest of the batch (issue #39, tally in its comments)
+
+- **A3 (P1 CONFIRMED / P2 premise failed).** Mid-run per-worker
+  `conns_active`: the joint reuseport group's distribution is exactly the
+  multinomial draw (c48: 80–106 per worker against σ≈9.2 predicted; `ports`
+  exactly 96 everywhere) — and it costs nothing here: joint↔ports per-core
+  gaps are +2.1%/+1.6%, inside 7–12% spreads, at both connection counts.
+  There is no gap for the law of large numbers to shrink, so the
+  distribution hypothesis cannot explain ADR-0002's loopback 11.3% either —
+  the unevenness it blames is present on this rig and free (ADR-0002
+  addendum).
+- **Knobs leftovers (P3 per-core half FAILED, P4 uninformative, P5's
+  finding clause fired).** `napidefer` does not read as `defer` on
+  per-core: it sits at napi's cost (−13.3% at 100 µs, −23.5% at 200 µs
+  against defer) while buying p99 only at 100. The napi window barely
+  matters at either load (already-compressed). And the deferral/poll family
+  *improves* the past-knee tail rather than worsening it: defer p99 52 ms vs
+  stock 75 ms at c256, napi@200 50 ms vs stock 112 ms at +7% throughput —
+  the naive "deferral delays the flush when queues are longest" mechanism
+  is inverted on this device, rhyming with the 8/31 load sweep.
+- **Kernel A/B (P6 inconclusive by design limit, P7 held).** Same box, same
+  userland, same binary: 6.12's own boot-to-boot per-core range
+  (33.7k–44.9k) contains the 7.1.8 value (36.5k), so any kernel effect is
+  below this rig's boot-to-boot variance — and no structural move in either
+  direction exists. The three-way rr gaps reproduce on 7.1.8 (−30%/−35%),
+  so zl4's lead is not kernel-version-specific. `SO_INCOMING_NAPI_ID`
+  returns non-zero on this virtio-net on both kernels (8215 / 8193): NAPI
+  static tracking (6.13) is implementable against this device family, and
+  every Track C feature is present by version on 7.1.8.
+
+## What this points at next
+
+1. **The past-knee tail** is now zl4's clearest measured weakness — and the
+   deferral/poll results say the fix is not "flush sooner" reflexively: the
+   kernel-side batching knobs bought tail latency past the knee. Where
+   zl4's own 161 ms comes from (backlog depth? per-worker imbalance under
+   saturation? send-side coalescing holding buffers?) is unprofiled.
+2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
+   `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
+   io_uring-native answer to exactly this copy cost, measurable on any
+   modern kernel.
+3. The physical-NIC program stays deferred (#38); nothing here required it,
+   and every number above carries the standing virtio caveat.

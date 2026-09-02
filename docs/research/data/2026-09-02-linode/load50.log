@@ -1,0 +1,62 @@
+=== load sweep at 8 workers: 16 generators x {48 256} conns, 12s, 3 fresh invocations x 1 repeats per point ===
+cases: stock napi defer
+
+--- load: 16 x 48 conns ---
+        1 !! proxy at 58% of its cores: compare per_core, not throughput
+        1 !! proxy at 67% of its cores: compare per_core, not throughput
+        1 !! proxy at 70% of its cores: compare per_core, not throughput
+        1 !! proxy at 71% of its cores: compare per_core, not throughput
+        1 !! proxy at 76% of its cores: compare per_core, not throughput
+        1 !! proxy at 77% of its cores: compare per_core, not throughput
+        1 !! proxy at 80% of its cores: compare per_core, not throughput
+        2 !! proxy at 81% of its cores: compare per_core, not throughput
+        1 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=3  median   203216  min   165444  max   209187
+  RESULT     napi      n=3  median   200133  min   195824  max   203715
+  RESULT     defer     n=3  median   183098  min   180600  max   202294
+  RESULTEFF  stock     n=3  median    36461  min    35669  max    38840
+  RESULTEFF  napi      n=3  median    30753  min    30440  max    31429
+  RESULTEFF  defer     n=3  median    32322  min    29676  max    33047
+  RESULTP99  stock     n=3  median    12780  min    11947  max    23554
+  RESULTP99  napi      n=3  median    12603  min    11716  max    13068
+  RESULTP99  defer     n=3  median    14932  min    12673  max    16304
+  RESULTCPU  stock     n=3  median       67  min       58  max       70
+  RESULTCPU  napi      n=3  median       81  min       80  max       81
+  RESULTCPU  defer     n=3  median       76  min       71  max       77
+
+--- load: 16 x 256 conns ---
+        1 !! proxy at 61% of its cores: compare per_core, not throughput
+        2 !! proxy at 76% of its cores: compare per_core, not throughput
+        1 !! proxy at 77% of its cores: compare per_core, not throughput
+        1 !! proxy at 79% of its cores: compare per_core, not throughput
+        1 !! proxy at 81% of its cores: compare per_core, not throughput
+        1 !! proxy at 84% of its cores: compare per_core, not throughput
+        1 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=3  median   211129  min   176525  max   211211
+  RESULT     napi      n=3  median   196121  min   189695  max   220269
+  RESULT     defer     n=3  median   199624  min   172924  max   211332
+  RESULTEFF  stock     n=3  median    34754  min    34119  max    35954
+  RESULTEFF  napi      n=3  median    29322  min    26378  max    30431
+  RESULTEFF  defer     n=3  median    31647  min    28309  max    32666
+  RESULTP99  stock     n=3  median    74925  min    52716  max   165048
+  RESULTP99  napi      n=3  median    77198  min    51704  max   117886
+  RESULTP99  defer     n=3  median    52481  min    52297  max   204369
+  RESULTCPU  stock     n=3  median       76  min       61  max       77
+  RESULTCPU  napi      n=3  median       90  min       84  max       90
+  RESULTCPU  defer     n=3  median       79  min       76  max       81
+
+=== summary: medians over 3 fresh invocations per point (per-load detail in /tmp/nic-load) ===
+conns  case        n      req/s   per_core    p99_us  cpu%
+48     stock       3     203216      36461     12780    67
+48     napi        3     200133      30753     12603    81
+48     defer       3     183098      32322     14932    76
+256    stock       3     211129      34754     74925    76
+256    napi        3     196121      29322     77198    90
+256    defer       3     199624      31647     52481    79
+
+Read cpu% first. Below about 85% a case is not saturated and its req/s is a
+statement about latency at that concurrency, not about capacity; the per_core
+column is the one that compares across such points. Where two cases both sit
+near 100%, their req/s compare directly and their p99 compares at the same
+throughput only. A case whose per_core lead shrinks as cpu% rises is one whose
+advantage was headroom, not efficiency.
