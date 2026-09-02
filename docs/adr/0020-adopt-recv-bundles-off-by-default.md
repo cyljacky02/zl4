@@ -51,9 +51,9 @@ deltas:
   CQE, one dispatch per 32 KiB — was not. Per-call receive overhead was a
   real ~8–15% of bulk CPU, sitting inside the ~44% receive-path share the
   2026-08-31 profile measured.
-- **Two predictions failed, both on the upside, stated as such.** P3
-  predicted CPU/GiB down 0–8% (measured to −15.3%) and MB/s up 0–10%
-  (measured to +32.9%). Throughput moved more than CPU-per-byte because
+- **One prediction failed — P3, both halves, on the upside — stated as
+  such.** P3 predicted CPU/GiB down 0–8% (measured to −15.3%) and MB/s up
+  0–10% (measured to +32.9%). Throughput moved more than CPU-per-byte because
   bulk at one worker is event-loop-serialized, not CPU-saturated: 32
   KiB-grained completions paced the relay, and a wide span also hands the
   send side full 16-iov coalesced writes instead of arrival-paced ones.

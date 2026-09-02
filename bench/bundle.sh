@@ -42,7 +42,7 @@ cleanup() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
     wait 2>/dev/null
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 fail() { echo "RIG-BROKEN: $*"; exit 1; }
 
@@ -90,13 +90,23 @@ stop_zl4() {
     ZLP=
 }
 
+# A phase that cannot scrape has nothing to difference: RIG-BROKEN, never
+# a silent zero (a dead endpoint must not pass a must-stay-zero check).
+require_stats() {
+    scrape > /dev/null || fail "stats endpoint unreachable ($1)"
+}
+
 # The must-stay-zero counters, all three: stale_* is the lifetime invariant,
 # bundle_desync is the FIFO-attribution invariant (issue #43 P5).
 check_invariants() {
-    local sg sf bd
-    sg=$(metric stale_gen); sf=$(metric stale_free); bd=$(metric bundle_desync)
-    [ "${sg:-0}" -eq 0 ] && [ "${sf:-0}" -eq 0 ] || fail "stale completions fired (gen=$sg free=$sf): the lifetime invariant broke — capture $LOGS and report"
-    [ "${bd:-0}" -eq 0 ] || fail "bundle_desync=$bd: buffer attribution lost FIFO sync — capture $LOGS and report"
+    local m sg sf bd
+    m=$(scrape) || true
+    [ -n "$m" ] || fail "stats endpoint unreachable (check_invariants)"
+    sg=$(echo "$m" | awk '$1=="zl4_stale_gen" {print $2}')
+    sf=$(echo "$m" | awk '$1=="zl4_stale_free" {print $2}')
+    bd=$(echo "$m" | awk '$1=="zl4_bundle_desync" {print $2}')
+    [ "${sg:-1}" -eq 0 ] && [ "${sf:-1}" -eq 0 ] || fail "stale completions fired (gen=$sg free=$sf): the lifetime invariant broke — capture $LOGS and report"
+    [ "${bd:-1}" -eq 0 ] || fail "bundle_desync=$bd: buffer attribution lost FIFO sync — capture $LOGS and report"
 }
 
 # All relay buffers must come home once traffic stops (settle covers the
@@ -110,17 +120,21 @@ check_bufs_home() {
 
 $BENCH server $BACK > "$LOGS/server.log" 2>&1 &
 SRV=$!
+UP=
 for i in $(seq 1 25); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$BACK") 2>/dev/null && break
+    (exec 3<>"/dev/tcp/127.0.0.1/$BACK") 2>/dev/null && { UP=1; break; }
     sleep 0.2
 done
+[ -n "$UP" ] || { cat "$LOGS/server.log"; fail "echo backend never came up on :$BACK"; }
 
 for V in off on; do
     # --- idle + reap ---------------------------------------------------------
     echo "=== $V: idle 5 s ==="
     start_zl4 $V idle
+    require_stats "phase start"
     read E0 C0 S0 B0 F0 < <(snap)
     sleep 5
+    require_stats "phase end"
     read E1 C1 S1 B1 F1 < <(snap)
     echo "FINDING idle($V): 5s deltas: enters=$((E1-E0)) cqes=$((C1-C0)) sqes=$((S1-S0)) bundles=$((B1-B0)) bundle_bufs=$((F1-F0))"
     check_invariants
@@ -138,8 +152,10 @@ for V in off on; do
     echo "=== $V: rr 50 x 64 B x 10 s ==="
     start_zl4 $V rr
     read U0 SY0 < <(awk '{print $14, $15}' /proc/$ZLP/stat)
+    require_stats "phase start"
     read E0 C0 S0 B0 F0 < <(snap)
     RRLINE=$($BENCH rr $PORT 50 64 10 | tee "$LOGS/$V-rr.log")
+    require_stats "phase end"
     read E1 C1 S1 B1 F1 < <(snap)
     read U1 SY1 < <(awk '{print $14, $15}' /proc/$ZLP/stat)
     echo "FINDING P1($V): $RRLINE"
@@ -153,8 +169,10 @@ for V in off on; do
     echo "=== $V: bulk 3 x (4 x 1 GiB) ==="
     start_zl4 $V bulk
     read U0 SY0 < <(awk '{print $14, $15}' /proc/$ZLP/stat)
+    require_stats "phase start"
     read E0 C0 S0 B0 F0 < <(snap)
     for i in 1 2 3; do $BENCH bulk $PORT 4 $BULK_BYTES; done | tee "$LOGS/$V-bulk.log"
+    require_stats "phase end"
     read E1 C1 S1 B1 F1 < <(snap)
     read U1 SY1 < <(awk '{print $14, $15}' /proc/$ZLP/stat)
     MED=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' "$LOGS/$V-bulk.log" \

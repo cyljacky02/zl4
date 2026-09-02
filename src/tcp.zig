@@ -163,7 +163,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
                 }
                 if (it.desync) w.stats.bundle_desync.inc();
             } else {
-                w.br.noteConsumed(bid);
+                if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
                 w.br.take(bid, 0, 0);
                 w.br.release(bid);
             }
@@ -395,9 +395,11 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         const n: u32 = @intCast(cqe.res);
         const active = c.state == .active;
         if (!w.shared.cfg.recv_bundle) {
-            // Exactly today's single-buffer path; the shadow head just
-            // rides along so a later `recv_bundle on` run starts in sync.
-            w.br.noteConsumed(bid);
+            // Today's single-buffer path. The shadow head still advances —
+            // and its FIFO check still counts — so the accounting a bundle
+            // run depends on is exercised and watched on every
+            // configuration, not only the one that reads it.
+            if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
             if (!active) {
                 w.br.take(bid, 0, n);
                 w.br.release(bid);
