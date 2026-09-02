@@ -413,6 +413,15 @@ around 64k if your traffic is large objects.
 removes the `io_uring_enter` syscall from the hot path but burns a core per
 worker. Worth it only at very high submission rates.
 
+**`recv_bundle`** sets `IORING_RECVSEND_BUNDLE` (Linux 6.10) on the TCP
+multishot receives: one completion may then span several provided buffers —
+one `recvmsg` call and one CQE where the default path pays one per
+`buffer_size` of arriving data. It does not touch the copy itself, only the
+per-buffer machinery around it, so its candidate win is bulk transfer and it
+should be invisible on small messages. Off by default while issue #43
+measures it; refused at startup, not ignored, on a kernel without
+`IORING_FEAT_RECVSEND_BUNDLE`.
+
 **`napi_busy_poll`** registers each worker's ring for NAPI busy polling
 (`IORING_REGISTER_NAPI`, Linux 6.8+): a worker with nothing to complete polls
 the NIC queues its sockets were last seen on for up to that many microseconds

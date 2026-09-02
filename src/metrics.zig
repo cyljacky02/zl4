@@ -105,14 +105,25 @@ pub const Stats = struct {
     sqes: Counter = .{},
     enters: Counter = .{},
 
+    /// Multishot receive completions that spanned more than one provided
+    /// buffer (`recv_bundle on`), and the buffers those completions
+    /// consumed; their ratio is the mean bundle span where bundling
+    /// engaged. Single-buffer completions count in neither.
+    recv_bundles: Counter = .{},
+    recv_bundle_bufs: Counter = .{},
+    /// Bundle completions whose first buffer id disagreed with the shadow
+    /// of the kernel's ring head (bufring.Span). The FIFO-consumption
+    /// invariant broken — must stay zero; any nonzero value means buffer
+    /// attribution can no longer be trusted (issue #43).
+    bundle_desync: Counter = .{},
+
     bufs_held: Gauge = .{},
 
-    // 33 counter/gauge fields — this pad excluded — cost the fifth cache
-    // line: 56 bytes of pad, paid knowingly for the 33rd counter
-    // (zc_enomem). The mod keeps a perfectly-aligned count at zero pad. The
-    // count is by hand because the struct cannot introspect itself
-    // mid-definition; the size test below is the guard.
-    _pad: [(64 - ((33 * 8) % 64)) % 64]u8 = undefined,
+    // 36 counter/gauge fields — this pad excluded — cost 32 bytes of pad
+    // to close the fifth cache line. The mod keeps a perfectly-aligned
+    // count at zero pad. The count is by hand because the struct cannot
+    // introspect itself mid-definition; the size test below is the guard.
+    _pad: [(64 - ((36 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {

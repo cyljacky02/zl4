@@ -128,6 +128,13 @@ pub const Config = struct {
     /// `gro_flush_timeout` are both non-zero on the device (`busy_poll_stop`,
     /// net/core/dev.c); with either at zero it changes nothing.
     napi_prefer_busy_poll: bool = false,
+    /// `IORING_RECVSEND_BUNDLE` (Linux 6.10) on the TCP multishot receives:
+    /// one completion may span multiple provided buffers — one recvmsg call
+    /// and one CQE where the current path pays one per 32 KiB buffer. Off by
+    /// default until measured (issue #43); on a kernel without
+    /// `IORING_FEAT_RECVSEND_BUNDLE` startup fails loudly rather than
+    /// falling back silently.
+    recv_bundle: bool = false,
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
     stats: ?Addr = null,
@@ -346,6 +353,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.napi_busy_poll_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
             cfg.napi_prefer_busy_poll = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "recv_bundle")) {
+            cfg.recv_bundle = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
             cfg.drain_timeout_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "stats")) {
@@ -525,6 +534,7 @@ test "parse a full config" {
         \\buffer_size 64k
         \\stats 127.0.0.1:9600
         \\napi_busy_poll 50us
+        \\recv_bundle on
         \\
         \\listen tcp 0.0.0.0:8080 {
         \\  balance p2c
@@ -545,6 +555,7 @@ test "parse a full config" {
     try std.testing.expectEqual(@as(u32, 100 * 1024), cfg.max_conns);
     try std.testing.expectEqual(@as(u32, 50), cfg.napi_busy_poll_us);
     try std.testing.expect(!cfg.napi_prefer_busy_poll);
+    try std.testing.expect(cfg.recv_bundle);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
     try std.testing.expectEqual(@as(u16, 3), cfg.listeners[0].servers[0].weight);

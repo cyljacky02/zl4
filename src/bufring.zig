@@ -41,6 +41,16 @@ pub const BufRing = struct {
     group: u16 = 0,
     ring_fd: i32 = -1,
 
+    /// Shadow of the kernel's consumption position: the absolute number of
+    /// ring entries the kernel has taken, mod 2^32. The kernel consumes
+    /// entries strictly FIFO in publish order and its head is not mapped to
+    /// userspace, so this counter — advanced once per consumed buffer by
+    /// every completion that carries one — is the only way to know *which*
+    /// entries a multi-buffer (bundle) completion took: the CQE names only
+    /// the first. Entry contents are read back from the ring memory, which
+    /// only userspace writes (`.inc = false`).
+    khead: u32 = 0,
+
     /// Buffers currently owned by userspace (in a backlog chain or in flight).
     held: u32 = 0,
     /// Released but not yet published to the kernel; flushed once per loop.
@@ -81,6 +91,7 @@ pub const BufRing = struct {
         self.ring_fd = ring_fd;
         self.held = 0;
         self.pending = 0;
+        self.khead = 0;
 
         // Hand every buffer to the kernel.
         var i: u16 = 0;
@@ -172,6 +183,86 @@ pub const BufRing = struct {
         return bytes;
     }
 
+    inline fn entryAt(self: *BufRing, pos: u32) *linux.io_uring_buf {
+        const bufs: [*]linux.io_uring_buf = @ptrCast(self.ring);
+        return &bufs[pos & self.mask];
+    }
+
+    /// Record that a completion consumed exactly one buffer — every
+    /// non-bundle buffer-select completion. Keeps `khead` true so a bundle
+    /// completion arriving later attributes its span from the right
+    /// position; the assert is the FIFO invariant checked for free in
+    /// debug builds.
+    pub inline fn noteConsumed(self: *BufRing, bid: u16) void {
+        std.debug.assert(self.entryAt(self.khead).bid == bid);
+        self.khead +%= 1;
+    }
+
+    pub const Part = struct { bid: u16, len: u32 };
+
+    /// Walk the buffers one completion consumed: entries from `khead` in
+    /// ring order, each contributing up to its published length, until
+    /// `total` bytes are covered — the kernel's own `io_bundle_nbufs`
+    /// arithmetic. Lengths are read back from the ring entries rather than
+    /// assumed uniform because kernels through 6.17.y write truncated
+    /// lengths back into the shared ring (semantics research doc, §1); a
+    /// released buffer is republished at full size, which also heals any
+    /// entry shrunk that way.
+    ///
+    /// Ordering constraint on callers: a release rewrites a ring slot
+    /// inline (`push` â†’ `buf_ring_add`), so process parts strictly in
+    /// iteration order and never release a later part's buffer before
+    /// `next` has returned it. Under that discipline a slot cannot be
+    /// rewritten before it is read: when reading the entry at absolute
+    /// position q, total publishes so far are at most `count` (init) plus
+    /// one per already-dispatched consumed entry (< q), so the highest
+    /// slot written is position q + count - 1 — one short of wrapping onto
+    /// q.
+    ///
+    /// `desync` reports the CQE's first bid disagreeing with the shadow
+    /// position — the FIFO invariant broken. The walk then cannot be
+    /// trusted: the span degrades to the one buffer the CQE names, clamped
+    /// to a buffer's capacity, and the caller must count it (it must never
+    /// happen; the counter is its second line of defence).
+    pub const Span = struct {
+        br: *BufRing,
+        remaining: u32,
+        expect: u16,
+        first: bool = true,
+        desync: bool = false,
+
+        pub fn next(self: *Span) ?Part {
+            if (self.remaining == 0) return null;
+            const e = self.br.entryAt(self.br.khead);
+            if (self.first) {
+                self.first = false;
+                if (e.bid != self.expect) {
+                    self.desync = true;
+                    self.br.khead +%= 1;
+                    const portion = @min(self.remaining, self.br.bsize);
+                    self.remaining = 0;
+                    return .{ .bid = self.expect, .len = portion };
+                }
+            }
+            // A zero-length entry would spin the walk forever; it cannot
+            // happen (the kernel never maps a zero-length iovec), so treat
+            // it as the same broken-invariant case.
+            if (e.len == 0) {
+                self.desync = true;
+                self.remaining = 0;
+                return null;
+            }
+            const portion = @min(e.len, self.remaining);
+            self.remaining -= portion;
+            self.br.khead +%= 1;
+            return .{ .bid = e.bid, .len = portion };
+        }
+    };
+
+    pub fn span(self: *BufRing, first_bid: u16, total: u32) Span {
+        return .{ .br = self, .remaining = total, .expect = first_bid };
+    }
+
     pub inline fn flush(self: *BufRing) bool {
         if (self.pending == 0) return false;
         linux.IoUring.buf_ring_advance(self.ring, self.pending);
@@ -189,6 +280,160 @@ pub const BufRing = struct {
         return self.available() < self.count / 8;
     }
 };
+
+test "span walks entries FIFO and degrades loudly on desync" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer ring.deinit();
+
+    var br: BufRing = .{};
+    br.init(ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer br.deinit();
+
+    // init published bids 0..63 in order, so the shadow head starts aligned
+    // with entry 0. A 2.5-buffer span: full, full, remainder.
+    var it = br.span(0, 4096 * 2 + 100);
+    var got: [4]BufRing.Part = undefined;
+    var k: usize = 0;
+    while (it.next()) |p| : (k += 1) got[k] = p;
+    try std.testing.expect(!it.desync);
+    try std.testing.expectEqual(@as(usize, 3), k);
+    try std.testing.expectEqual(BufRing.Part{ .bid = 0, .len = 4096 }, got[0]);
+    try std.testing.expectEqual(BufRing.Part{ .bid = 1, .len = 4096 }, got[1]);
+    try std.testing.expectEqual(BufRing.Part{ .bid = 2, .len = 100 }, got[2]);
+    try std.testing.expectEqual(@as(u32, 3), br.khead);
+
+    // An exact multiple consumes exactly its buffers, no zero-length tail.
+    it = br.span(3, 4096);
+    k = 0;
+    while (it.next()) |p| : (k += 1) got[k] = p;
+    try std.testing.expect(!it.desync);
+    try std.testing.expectEqual(@as(usize, 1), k);
+    try std.testing.expectEqual(BufRing.Part{ .bid = 3, .len = 4096 }, got[0]);
+
+    // First bid disagreeing with the shadow position: the walk cannot be
+    // trusted, so it degrades to the CQE's own buffer, clamped, and flags.
+    it = br.span(9, 4096 * 3);
+    k = 0;
+    while (it.next()) |p| : (k += 1) got[k] = p;
+    try std.testing.expect(it.desync);
+    try std.testing.expectEqual(@as(usize, 1), k);
+    try std.testing.expectEqual(BufRing.Part{ .bid = 9, .len = 4096 }, got[0]);
+}
+
+test "recv bundle spans multiple buffers FIFO on the real kernel" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    // Feature-gate the whole test on what the kernel reports.
+    var params = std.mem.zeroes(linux.io_uring_params);
+    var ring = linux.IoUring.init_params(8, &params) catch return error.SkipZigTest;
+    defer ring.deinit();
+    if ((params.features & sys.IORING_FEAT_RECVSEND_BUNDLE) == 0) return error.SkipZigTest;
+
+    var br: BufRing = .{};
+    br.init(ring.fd, 1, 8, 256) catch return error.SkipZigTest;
+    defer br.deinit();
+
+    // TCP loopback rather than a socketpair: bundle spans depend on the
+    // kernel knowing how much is queued (msg_inq), which TCP reports.
+    const ok = linux.E.SUCCESS;
+    const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(lrc) != ok) return error.SkipZigTest;
+    const listener: i32 = @intCast(lrc);
+    defer sys.closeFd(listener);
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+    try std.testing.expectEqual(ok, linux.errno(linux.bind(listener, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+    var salen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try std.testing.expectEqual(ok, linux.errno(linux.getsockname(listener, @ptrCast(&sa), &salen)));
+    try std.testing.expectEqual(ok, linux.errno(linux.listen(listener, 1)));
+
+    const crc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(ok, linux.errno(crc));
+    const client: i32 = @intCast(crc);
+    defer sys.closeFd(client);
+    try std.testing.expectEqual(ok, linux.errno(linux.connect(client, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+    const arc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+    try std.testing.expectEqual(ok, linux.errno(arc));
+    const served: i32 = @intCast(arc);
+    defer sys.closeFd(served);
+
+    // 700 bytes of patterned data queued before the receive is armed, so
+    // every completion is deterministic-in-total even where per-CQE spans
+    // differ by kernel version (semantics research doc, §2).
+    const TOTAL = 700;
+    var payload: [TOTAL]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i);
+    try std.testing.expectEqual(@as(usize, TOTAL), linux.write(client, &payload, TOTAL));
+
+    // Multishot + bundle, exactly zl4's arm shape (tcp.armRecv).
+    {
+        const s = try ring.get_sqe();
+        s.prep_rw(.RECV, served, 0, 0, 0);
+        s.rw_flags = 0;
+        s.ioprio |= linux.IORING_RECV_MULTISHOT | linux.IORING_RECVSEND_BUNDLE;
+        s.flags |= linux.IOSQE_BUFFER_SELECT;
+        s.buf_index = br.group;
+        s.user_data = 1;
+    }
+    // Bound the wait: if the kernel never completes the recv, this timeout
+    // fails the test instead of hanging the runner.
+    var ts: linux.kernel_timespec = .{ .sec = 5, .nsec = 0 };
+    {
+        const s = try ring.get_sqe();
+        s.prep_timeout(&ts, 0, 0);
+        s.user_data = 2;
+    }
+    _ = try ring.submit();
+
+    var received: u32 = 0;
+    var next_bid: u16 = 0;
+    var spanned = false;
+    while (received < TOTAL) {
+        const cqe = try ring.copy_cqe();
+        if (cqe.user_data == 2) return error.TestUnexpectedResult; // timed out
+        try std.testing.expect(cqe.res > 0);
+        try std.testing.expect((cqe.flags & linux.IORING_CQE_F_BUFFER) != 0);
+        const first: u16 = @intCast(cqe.flags >> linux.IORING_CQE_BUFFER_SHIFT);
+        var it = br.span(first, @intCast(cqe.res));
+        var k: u32 = 0;
+        while (it.next()) |part| : (k += 1) {
+            // FIFO in publish order: bids run 0,1,2,... and the payload
+            // bytes land contiguously — verify the data, not just the ids.
+            try std.testing.expectEqual(next_bid, part.bid);
+            try std.testing.expectEqualSlices(
+                u8,
+                payload[received..][0..part.len],
+                br.data(part.bid)[0..part.len],
+            );
+            // Released buffers republish in walk order, so consumption
+            // cycles the bids mod the ring size.
+            next_bid = (next_bid + 1) % 8;
+            received += part.len;
+            br.take(part.bid, 0, part.len);
+            br.release(part.bid);
+        }
+        try std.testing.expect(!it.desync);
+        if (k > 1) spanned = true;
+        _ = br.flush();
+    }
+    try std.testing.expectEqual(@as(u32, TOTAL), received);
+    // The point of the flag: at least one completion covered several
+    // buffers. Every supported kernel bundles by the second completion at
+    // the latest (msg_inq is known after the first receive).
+    try std.testing.expect(spanned);
+
+    // EOF: consumes nothing, carries no buffer (research doc §3).
+    _ = linux.shutdown(client, 1); // SHUT_WR
+    while (true) {
+        const cqe = try ring.copy_cqe();
+        if (cqe.user_data == 2) return error.TestUnexpectedResult;
+        if (cqe.res > 0) continue; // late data completion; not expected, tolerated
+        try std.testing.expectEqual(@as(i32, 0), cqe.res);
+        try std.testing.expect((cqe.flags & linux.IORING_CQE_F_BUFFER) == 0);
+        try std.testing.expect((cqe.flags & linux.IORING_CQE_F_MORE) == 0);
+        break;
+    }
+}
 
 test "buffer ring hands out and reclaims buffers" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
