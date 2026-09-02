@@ -1,0 +1,148 @@
+--- round 1/3   order: zl4 nginx haproxy ---
+        !! proxy at 59% of its cores: compare per_core, not throughput
+    zl4 175836
+RESULTEFF zl4 37397
+RESULTP50 zl4 3660
+RESULTP99 zl4 17710
+RESULTP999 zl4 36468
+RESULTCPU zl4 59
+        !! proxy at 80% of its cores: compare per_core, not throughput
+    nginx 162517
+RESULTEFF nginx 25422
+RESULTP50 nginx 4072
+RESULTP99 nginx 22631
+RESULTP999 nginx 45496
+RESULTCPU nginx 80
+    haproxy 175205
+RESULTEFF haproxy 24348
+RESULTP50 haproxy 4164
+RESULTP99 haproxy 10381
+RESULTP999 haproxy 19164
+RESULTCPU haproxy 90
+--- round 2/3   order: nginx haproxy zl4 ---
+        !! proxy at 80% of its cores: compare per_core, not throughput
+    nginx 165543
+RESULTEFF nginx 25843
+RESULTP50 nginx 4005
+RESULTP99 nginx 22490
+RESULTP999 nginx 69169
+RESULTCPU nginx 80
+    haproxy 167250
+RESULTEFF haproxy 23103
+RESULTP50 haproxy 4320
+RESULTP99 haproxy 12044
+RESULTP999 haproxy 19919
+RESULTCPU haproxy 90
+        !! proxy at 62% of its cores: compare per_core, not throughput
+    zl4 193262
+RESULTEFF zl4 38979
+RESULTP50 zl4 3501
+RESULTP99 zl4 15145
+RESULTP999 zl4 29278
+RESULTCPU zl4 62
+--- round 3/3   order: haproxy zl4 nginx ---
+    haproxy 175121
+RESULTEFF haproxy 24550
+RESULTP50 haproxy 4086
+RESULTP99 haproxy 11893
+RESULTP999 haproxy 22997
+RESULTCPU haproxy 89
+        !! proxy at 50% of its cores: compare per_core, not throughput
+    zl4 154361
+RESULTEFF zl4 38546
+RESULTP50 zl4 4019
+RESULTP99 zl4 22141
+RESULTP999 zl4 36961
+RESULTCPU zl4 50
+    nginx 164771
+RESULTEFF nginx 23992
+RESULTP50 nginx 4667
+RESULTP99 nginx 13124
+RESULTP999 nginx 18913
+RESULTCPU nginx 86
+(full per-run detail in logs/tw-rr48-full.log)
+
+=== 3 fresh invocations, rr at 8 workers, over a NIC ===
+contenders: zl4 nginx haproxy
+--- throughput (req/s) at this load point ---
+zl4        n=3  median   175836  min   154361  max   193262  spread 20.1%
+nginx      n=3  median   164771  min   162517  max   165543  spread 1.8%
+haproxy    n=3  median   175121  min   167250  max   175205  spread 4.5%
+
+zl4      -> nginx     -6.3%   <- nginx against zl4
+zl4      -> haproxy   -0.4%   <- haproxy against zl4
+nginx    -> haproxy   +6.3%   <- haproxy against nginx
+AGG RESULT zl4 3 175836 154361 193262
+AGG RESULT nginx 3 164771 162517 165543
+AGG RESULT haproxy 3 175121 167250 175205
+
+--- per-core efficiency (req/s per core of proxy cpu): the primary figure ---
+zl4        n=3  median    38546  min    37397  max    38979  spread 4.1%
+nginx      n=3  median    25422  min    23992  max    25843  spread 7.2%
+haproxy    n=3  median    24348  min    23103  max    24550  spread 5.9%
+
+zl4      -> nginx     -34.0%   <- nginx against zl4
+zl4      -> haproxy   -36.8%   <- haproxy against zl4
+nginx    -> haproxy   -4.2%   <- haproxy against nginx
+AGG RESULTEFF zl4 3 38546 37397 38979
+AGG RESULTEFF nginx 3 25422 23992 25843
+AGG RESULTEFF haproxy 3 24348 23103 24550
+
+--- worst p50 (us) at this load point: lower is better ---
+zl4        n=3  median     3660  min     3501  max     4019  spread 12.9%
+nginx      n=3  median     4072  min     4005  max     4667  spread 14.2%
+haproxy    n=3  median     4164  min     4086  max     4320  spread 5.4%
+
+zl4      -> nginx     +11.3%   <- nginx against zl4
+zl4      -> haproxy   +13.8%   <- haproxy against zl4
+nginx    -> haproxy   +2.3%   <- haproxy against nginx
+AGG RESULTP50 zl4 3 3660 3501 4019
+AGG RESULTP50 nginx 3 4072 4005 4667
+AGG RESULTP50 haproxy 3 4164 4086 4320
+
+--- worst p99 (us) at this load point: lower is better ---
+zl4        n=3  median    17710  min    15145  max    22141  spread 31.6%
+nginx      n=3  median    22490  min    13124  max    22631  spread 42.0%
+haproxy    n=3  median    11893  min    10381  max    12044  spread 13.8%
+
+zl4      -> nginx     +27.0%   <- nginx against zl4
+zl4      -> haproxy   -32.8%   <- haproxy against zl4
+nginx    -> haproxy   -47.1%   <- haproxy against nginx
+AGG RESULTP99 zl4 3 17710 15145 22141
+AGG RESULTP99 nginx 3 22490 13124 22631
+AGG RESULTP99 haproxy 3 11893 10381 12044
+
+--- worst p99.9 (us) at this load point: lower is better ---
+zl4        n=3  median    36468  min    29278  max    36961  spread 20.8%
+nginx      n=3  median    45496  min    18913  max    69169  spread 72.7%
+haproxy    n=3  median    19919  min    19164  max    22997  spread 16.7%
+
+zl4      -> nginx     +24.8%   <- nginx against zl4
+zl4      -> haproxy   -45.4%   <- haproxy against zl4
+nginx    -> haproxy   -56.2%   <- haproxy against nginx
+AGG RESULTP999 zl4 3 36468 29278 36961
+AGG RESULTP999 nginx 3 45496 18913 69169
+AGG RESULTP999 haproxy 3 19919 19164 22997
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+zl4        n=3  median       59  min       50  max       62  spread 19.4%
+nginx      n=3  median       80  min       80  max       86  spread 7.0%
+haproxy    n=3  median       90  min       89  max       90  spread 1.1%
+
+zl4      -> nginx     +35.6%   <- nginx against zl4
+zl4      -> haproxy   +52.5%   <- haproxy against zl4
+nginx    -> haproxy   +12.5%   <- haproxy against nginx
+AGG RESULTCPU zl4 3 59 50 62
+AGG RESULTCPU nginx 3 80 80 86
+AGG RESULTCPU haproxy 3 90 89 90
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.

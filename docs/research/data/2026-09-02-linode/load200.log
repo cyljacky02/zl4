@@ -1,0 +1,42 @@
+=== load sweep at 8 workers: 16 generators x {48 256} conns, 12s, 2 fresh invocations x 1 repeats per point ===
+cases: stock napi
+
+--- load: 16 x 48 conns ---
+        1 !! proxy at 70% of its cores: compare per_core, not throughput
+        1 !! proxy at 73% of its cores: compare per_core, not throughput
+        1 !! proxy at 78% of its cores: compare per_core, not throughput
+  RESULT     stock     n=2  median   204651  min   201230  max   208072
+  RESULT     napi      n=2  median   197812  min   184219  max   211405
+  RESULTEFF  stock     n=2  median    35680  min    35436  max    35923
+  RESULTEFF  napi      n=2  median    29819  min    29643  max    29995
+  RESULTP99  stock     n=2  median    11695  min    11036  max    12354
+  RESULTP99  napi      n=2  median    13529  min    11293  max    15765
+  RESULTCPU  stock     n=2  median       72  min       70  max       73
+  RESULTCPU  napi      n=2  median       83  min       78  max       88
+
+--- load: 16 x 256 conns ---
+        1 !! proxy at 77% of its cores: compare per_core, not throughput
+        1 !! proxy at 78% of its cores: compare per_core, not throughput
+        2 !! uneven worker load: expected when tuned, check rx_cpu below
+  RESULT     stock     n=2  median   203089  min   196740  max   209437
+  RESULT     napi      n=2  median   217670  min   215065  max   220274
+  RESULTEFF  stock     n=2  median    32549  min    31741  max    33356
+  RESULTEFF  napi      n=2  median    29833  min    29618  max    30047
+  RESULTP99  stock     n=2  median   111529  min    90820  max   132237
+  RESULTP99  napi      n=2  median    50562  min    44386  max    56738
+  RESULTCPU  stock     n=2  median       78  min       77  max       78
+  RESULTCPU  napi      n=2  median       92  min       91  max       92
+
+=== summary: medians over 2 fresh invocations per point (per-load detail in /tmp/nic-load) ===
+conns  case        n      req/s   per_core    p99_us  cpu%
+48     stock       2     204651      35680     11695    72
+48     napi        2     197812      29819     13529    83
+256    stock       2     203089      32549    111529    78
+256    napi        2     217670      29833     50562    92
+
+Read cpu% first. Below about 85% a case is not saturated and its req/s is a
+statement about latency at that concurrency, not about capacity; the per_core
+column is the one that compares across such points. Where two cases both sit
+near 100%, their req/s compare directly and their p99 compares at the same
+throughput only. A case whose per_core lead shrinks as cpu% rises is one whose
+advantage was headroom, not efficiency.

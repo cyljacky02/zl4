@@ -1,0 +1,83 @@
+--- round 1/3   order: zl4 nginx haproxy ---
+        !! 15129 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 7% of its cores: compare per_core, not throughput
+!! zl4: every repeat was dropped; no RESULT emitted
+        !! 25408 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! nginx: every repeat was dropped; no RESULT emitted
+        !! 24640 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! haproxy: every repeat was dropped; no RESULT emitted
+--- round 2/3   order: nginx haproxy zl4 ---
+        !! 15217 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 7% of its cores: compare per_core, not throughput
+!! nginx: every repeat was dropped; no RESULT emitted
+        !! 25592 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! haproxy: every repeat was dropped; no RESULT emitted
+        !! 24285 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! zl4: every repeat was dropped; no RESULT emitted
+--- round 3/3   order: haproxy zl4 nginx ---
+        !! 19640 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 8% of its cores: compare per_core, not throughput
+!! haproxy: every repeat was dropped; no RESULT emitted
+        !! 20503 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 2% of its cores: compare per_core, not throughput
+!! zl4: every repeat was dropped; no RESULT emitted
+        !! 26333 errors: run dropped, not aggregated
+        !! generators saturated: offered load may be harness-bound
+        !! proxy at 0% of its cores: compare per_core, not throughput
+!! nginx: every repeat was dropped; no RESULT emitted
+(full per-run detail in logs/tw-churn-full.log)
+
+=== 3 fresh invocations, churn at 8 workers, over a NIC ===
+contenders: zl4 nginx haproxy
+--- throughput (conn/s) at this load point ---
+
+zl4      -> nginx       n/a     !! zl4 did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! zl4 did not run; this gap was NOT measured
+nginx    -> haproxy     n/a     !! nginx did not run; this gap was NOT measured
+
+--- per-core efficiency (conn/s per core of proxy cpu): the primary figure ---
+
+zl4      -> nginx       n/a     !! zl4 did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! zl4 did not run; this gap was NOT measured
+nginx    -> haproxy     n/a     !! nginx did not run; this gap was NOT measured
+
+--- worst p50 (us) at this load point: lower is better ---
+
+zl4      -> nginx       n/a     !! zl4 did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! zl4 did not run; this gap was NOT measured
+nginx    -> haproxy     n/a     !! nginx did not run; this gap was NOT measured
+
+--- worst p99 (us) at this load point: lower is better ---
+
+zl4      -> nginx       n/a     !! zl4 did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! zl4 did not run; this gap was NOT measured
+nginx    -> haproxy     n/a     !! nginx did not run; this gap was NOT measured
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+
+zl4      -> nginx       n/a     !! zl4 did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! zl4 did not run; this gap was NOT measured
+nginx    -> haproxy     n/a     !! nginx did not run; this gap was NOT measured
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.
