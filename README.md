@@ -460,8 +460,9 @@ startup, not ignored, on a pre-6.13 kernel. Measured against `dynamic` on a
 7.1.8 virtio-net box (2026-09-03, issue #47): the same past-knee tail (c256
 p99 26 vs 25 ms), the same CPU per request (within 0.3% at c256, −2.4% at
 c48, both inside the round spread), and `zl4_napi_ids_tracked` settling at
-126–128 over 8 workers — every one of the box's 16 RX queues per worker,
-because RSS spreads each worker's connections over all of them. **Static is
+126–128 over 8 workers — all, or all but one or two, of the box's 16 RX
+queues per worker, because RSS spreads each worker's connections over
+every queue. **Static is
 the recommended mode wherever `napi_busy_poll` is on and the kernel allows
 it**: the numbers stay inside the spread and the polled set stops depending
 on traffic history. The default stays `dynamic` so a config that works on

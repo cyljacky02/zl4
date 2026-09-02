@@ -64,8 +64,8 @@ the durable record; the archive is in the session scratchpad only.
   and could take 8400. `10000 65001` worked; nothing in the harness listens
   above 9711. Also the range's parity: the kernel prefers an even start and
   an odd end (`dmesg` says so otherwise).
-- **bulk is link-bound and lossy on this rig**: all five rows relay
-  880–888 MB/s at 13–21% proxy CPU, and every contender's run shows
+- **bulk is link-bound and lossy on this rig**: every one of the fifteen runs
+  relays 879–890 MB/s at 13–21% proxy CPU, and every contender's run shows
   ~8 million proxy-side fast retransmits and 43–50k RTO timeouts
   (`tcp_proxy` lines) — the virtual switch drops at the ceiling, equally
   for everyone. Per-core is the only comparison there, and a bulk run
