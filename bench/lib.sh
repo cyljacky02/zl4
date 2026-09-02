@@ -176,8 +176,10 @@ tcpsnap() {
   nstat -az 2>/dev/null | awk -v keys="$NSTAT_KEYS" '$1 ~ "^(" keys ")$" { print $1, $2 }'
 }
 # tcpdelta BEFORE AFTER — one line of key=delta, the TcpExt prefix dropped. A
-# key present after but absent before prints `?`, not 0: absent evidence.
+# key present on only one side prints `?`, not 0, whichever side is missing:
+# absent evidence, never a zero.
 tcpdelta() {
   awk 'NR == FNR { b[$1] = $2; next }
-    { k = $1; sub(/^TcpExt/, "", k); printf "%s=%s ", k, (($1 in b) ? $2 - b[$1] : "?") }' "$1" "$2"
+    { seen[$1] = 1; k = $1; sub(/^TcpExt/, "", k); printf "%s=%s ", k, (($1 in b) ? $2 - b[$1] : "?") }
+    END { for (key in b) if (!(key in seen)) { k = key; sub(/^TcpExt/, "", k); printf "%s=? ", k } }' "$1" "$2"
 }

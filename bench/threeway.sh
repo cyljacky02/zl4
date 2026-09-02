@@ -83,6 +83,13 @@ for m in $ORDER; do
 done
 if [ "$WORKLOAD" = rr ]; then SS_SAMPLES=${SS_SAMPLES:-3}; else SS_SAMPLES=${SS_SAMPLES:-0}; fi
 case "$SS_SAMPLES" in ''|*[!0-9]*) echo "SS_SAMPLES must be a non-negative integer, got '$SS_SAMPLES'" >&2; exit 1 ;; esac
+# The samples are spaced SECS / (n + 1) apart so they fall inside the window;
+# a spacing that rounds to zero would take every sample at t≈0 and call it
+# mid-run, so it is refused rather than silently degraded.
+SS_INTERVAL=$(( SECS / (SS_SAMPLES + 1) ))
+if [ "$SS_SAMPLES" -gt 0 ] && [ "$SS_INTERVAL" -lt 1 ]; then
+  echo "SECS=$SECS is too short for $SS_SAMPLES ss samples (spacing would be 0 s); raise SECS or set SS_SAMPLES=0" >&2; exit 1
+fi
 
 # This host's VPC address: what every contender's backend list points at.
 # Taken from the route to the proxy rather than guessed, because these hosts
@@ -226,8 +233,9 @@ run_once() {
   # the transfer's, which is why it defaults to no samples there).
   timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap tw 0" >/dev/null || { stop_proxy; return 1; }
   tcpsnap > /tmp/tw-tcp0
+  [ -s /tmp/tw-tcp0 ] || { echo "    !! $mode: nstat produced nothing on the load host — dropping this run" >&2; stop_proxy; return 1; }
   if [ "$SS_SAMPLES" -gt 0 ]; then
-    timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssample tw $SS_SAMPLES $(( SECS / (SS_SAMPLES + 1) ))" >/dev/null \
+    timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssample tw $SS_SAMPLES $SS_INTERVAL" >/dev/null \
       || { echo "    !! $mode: could not start the ss sampler — dropping this run" >&2; stop_proxy; return 1; }
   fi
 
@@ -253,6 +261,7 @@ run_once() {
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
   timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap tw 1" >/dev/null || { stop_proxy; return 1; }
   tcpsnap > /tmp/tw-tcp1
+  [ -s /tmp/tw-tcp1 ] || { echo "    !! $mode: nstat produced nothing on the load host — dropping this run" >&2; stop_proxy; return 1; }
   # zl4's own counters, scraped while it is still up: bundle engagement and
   # span (ADR-0020's rental row; the fleet-kernel check reads the same
   # number), the must-stay-zero invariants, and #45's arena counters. A

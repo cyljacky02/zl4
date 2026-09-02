@@ -76,8 +76,9 @@ logs; two rows matter enough to quote here:
 An honest one-line verdict: **zl4 is the most CPU-efficient of the three at
 request/connection work by a wide margin, loses bulk efficiency to
 haproxy's splice, and has the worst past-knee tail of the three.** *(The
-2026-09-03 rerun kept the first two clauses — rr per-core +46/+56% at c256,
-churn +25/+30%, haproxy +23.8% on bulk per core — and reversed the third at
+2026-09-03 rerun kept the first two clauses — at c256 nginx and haproxy sit
+−46% and −56% per core against zl4, at churn −25% and −30%, and haproxy
+holds +23.8% on bulk per core — and reversed the third at
 p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
 78 ms. "Worst past-knee tail" is boot-dependent at p99 and holds at p99.9.)*
 

@@ -32,7 +32,7 @@ OUT=$(mktemp)
 # silently left out of the table. The default is the five cases every number
 # before the third 2026-08-30 rental was recorded against; `q8`, `rps`, `rfs`,
 # `rpsrfs`, `defer`, `napi`, `napidefer` and `napistatic` are opt-in: a cycle is NCASES
-# rounds of every case, 288 runs for all twelve at two repeats — near two
+# rounds of every case, 338 runs for all thirteen at two repeats — over two
 # hours at the ~22 s a run took on the third rental (72 runs in 27 min).
 CASES=${CASES:-"stock baseline affinity steer ports"}
 read -r -a CASEARR <<< "$CASES"
