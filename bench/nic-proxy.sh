@@ -27,6 +27,13 @@
 #                               collecting its forked children into the pid file
 #   snap <tag> <phase> <W>      sample CPU, per-thread and softirq counters
 #   report <tag> <W>            print the deltas between phases 0 and 1
+#   tcpsnap <tag> <phase>       snapshot the host-global TCP counters (lib.sh)
+#   tcpdelta <tag>              print their deltas between phases 0 and 1
+#   sssample <tag> <n> <secs>   n `ss -tin` samples of the relay sockets, one
+#                               every <secs>, in the background (bounded)
+#   sssummary <tag>             one line per sample: retransmits, RTO state
+#   ops <stats-port>            zl4's own counters, the ones the rental
+#                               programs read per run, on one line
 #   stop <tag>                  kill whatever `start`/`startsplit` left running
 set -u
 
@@ -497,9 +504,93 @@ report)
   fi
   ;;
 
+# --- the past-knee discriminators (issue #45 step 2) -------------------------
+# Same file-passing shape as snap/report: each ssh call is a fresh shell, and
+# the phase-0 snapshot has to outlive the call that took it.
+tcpsnap)
+  TAG=$1; PH=$2
+  [ "$PH" = 0 ] && rm -f "/tmp/nic-$TAG.tcp1"
+  tcpsnap > "/tmp/nic-$TAG.tcp$PH"
+  [ -s "/tmp/nic-$TAG.tcp$PH" ] || { echo "nstat produced nothing (iproute2 installed?)" >&2; exit 1; }
+  echo "tcpsnap $PH ok"
+  ;;
+tcpdelta)
+  TAG=$1
+  [ -s "/tmp/nic-$TAG.tcp0" ] && [ -s "/tmp/nic-$TAG.tcp1" ] || { echo "no tcp snapshots for $TAG" >&2; exit 1; }
+  tcpdelta "/tmp/nic-$TAG.tcp0" "/tmp/nic-$TAG.tcp1"; echo
+  ;;
+# Mid-run socket state, the per-socket view the host-global counters cannot
+# give: which sockets are sitting in RTO backoff while everyone else idles.
+# Every established socket but the control ssh's, so both the client-facing
+# and the backend-facing halves of each relay are in the sample. Bounded by
+# construction — it takes its n samples and exits — and the raw samples stay
+# in /tmp/nic-<tag>.ss<i> for fetching before teardown; `sssummary` reduces
+# each to one line for the log. `stop` kills a sampler still running.
+sssample)
+  TAG=$1; N=$2; IV=$3
+  # The previous run's raw samples move aside rather than being overwritten:
+  # every run's samples are evidence, and the archive is what gets fetched
+  # into docs/research/data/ before teardown.
+  mkdir -p /tmp/ss-archive
+  for old in "/tmp/nic-$TAG".ss[0-9]*; do
+    [ -e "$old" ] && mv "$old" "/tmp/ss-archive/$TAG-$(date +%s)-${old##*.ss}.txt"
+  done
+  rm -f "/tmp/nic-$TAG".ss[0-9]*
+  ( for i in $(seq 1 "$N"); do
+      sleep "$IV"
+      ss -tin state established '( sport neq :22 and dport neq :22 )' > "/tmp/nic-$TAG.ss$i" 2>/dev/null
+    done ) > /dev/null 2>&1 &
+  echo $! > "/tmp/nic-$TAG.sspid"
+  echo "sampler pid $! ($N x ${IV}s)"
+  ;;
+sssummary)
+  TAG=$1
+  for f in "/tmp/nic-$TAG".ss[0-9]*; do
+    [ -s "$f" ] || continue
+    # `ss -i` prints each socket's tcp_info on the line after its ESTAB line
+    # (or on the same line, in some iproute2 versions); the field patterns
+    # below are matched on every line, so either layout parses.
+    awk -v n="${f##*.ss}" '
+      /^ESTAB/ { socks++ }
+      {
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^retrans:/) { split(substr($i, 9), r, "/"); cur += r[1]; tot += r[2]; if (r[2] > 0) sr++ }
+          else if ($i ~ /^lost:/) lost += substr($i, 6)
+          else if ($i ~ /^unacked:/) { if (substr($i, 9) > 0) un++ }
+          else if ($i ~ /^backoff:/) { if (substr($i, 9) > 0) bo++ }
+          else if ($i ~ /^rto:/) { v = substr($i, 5) + 0; if (v > rtomax) rtomax = v; if (v >= 400) rtohi++ }
+          else if ($i ~ /^cwnd:/) { v = substr($i, 6) + 0; if (cwmin == "" || v < cwmin) cwmin = v }
+        }
+      }
+      END {
+        printf "ss[%s] sockets=%d retrans_now=%d retrans_total=%d socks_with_retrans=%d lost=%d unacked_socks=%d backoff_socks=%d rto_max=%d rto_ge400=%d cwnd_min=%s\n", \
+          n, socks, cur, tot, sr, lost, un, bo, rtomax, rtohi, (cwmin == "" ? "n/a" : cwmin)
+      }' "$f"
+  done
+  ;;
+# zl4's own counters, scraped while the process is still up: bundle
+# engagement (ADR-0020's rental row and the fleet-kernel check both read the
+# span), the must-stay-zero invariants, the #45 arena counters, and the
+# static-tracking coverage count (#47 P5). The stats listener binds loopback
+# on this host, which is why the scrape lives here and not on the load host.
+ops)
+  PORT=$1
+  curl -sf --max-time 5 "http://127.0.0.1:$PORT/metrics" | awk '
+    /^zl4_/ { v[$1] = $2 }
+    END {
+      if (!("zl4_cqes" in v)) { print "scrape returned no zl4 metrics" > "/dev/stderr"; exit 1 }
+      b = v["zl4_recv_bundles"] + 0; bb = v["zl4_recv_bundle_bufs"] + 0
+      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d\n", \
+        b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
+        v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
+        v["zl4_sq_full"], v["zl4_napi_ids_tracked"]
+    }'
+  ;;
+
 stop)
   TAG=$1
   [ -r "/tmp/nic-$TAG.pids" ] && while read -r P; do kill "$P" 2>/dev/null; done < "/tmp/nic-$TAG.pids"
+  [ -r "/tmp/nic-$TAG.sspid" ] && { kill "$(cat "/tmp/nic-$TAG.sspid")" 2>/dev/null; rm -f "/tmp/nic-$TAG.sspid"; }
   sleep 1
   # The safety net covers every contender `startproc` is used for, for the
   # same reason it covers zl4: an orphaned proxy keeps the listen port and the
@@ -511,7 +602,7 @@ stop)
   ;;
 
 *)
-  echo "usage: nic-proxy.sh <iface|info|tune|untune|start|startsplit|startproc|snap|report|stop> ..." >&2
+  echo "usage: nic-proxy.sh <iface|info|tune|untune|start|startsplit|startproc|snap|report|tcpsnap|tcpdelta|sssample|sssummary|ops|stop> ..." >&2
   exit 2
   ;;
 esac

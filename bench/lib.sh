@@ -160,3 +160,24 @@ gen_conf() {
     { print }
   ' "$1" > "$7"
 }
+
+# --- host-global TCP counters, for the past-knee tail (issue #45) ------------
+# `nstat -az` prints every counter as an absolute. Snapshot before and after a
+# run on BOTH hosts and print the deltas beside the number: the set is the
+# loss-and-RTO story issue #45's H1 needs to convict or acquit — retransmits
+# and the timeouts behind them, tail-loss probes, spurious RTOs, listen-queue
+# drops. Read them as deltas over a host that runs nothing else that talks
+# TCP, never as absolutes: nothing here is per socket. nstat names /proc/net/
+# snmp counters by section (`TcpRetransSegs`) and /proc/net/netstat ones with
+# a `TcpExt` prefix (`TcpExtTCPTimeouts`); a key written without the prefix
+# matches nothing and prints nothing, which is why the list is spelled out.
+NSTAT_KEYS=${NSTAT_KEYS:-'TcpRetransSegs|TcpExtTCPTimeouts|TcpExtTCPLossProbes|TcpExtTCPLossProbeRecovery|TcpExtTCPSpuriousRTOs|TcpExtTCPFastRetrans|TcpExtTCPSlowStartRetrans|TcpExtTCPDSACKRecv|TcpExtTCPOFOQueue|TcpExtListenOverflows|TcpExtListenDrops|TcpExtTCPBacklogDrop|TcpExtTCPAbortOnTimeout'}
+tcpsnap() {
+  nstat -az 2>/dev/null | awk -v keys="$NSTAT_KEYS" '$1 ~ "^(" keys ")$" { print $1, $2 }'
+}
+# tcpdelta BEFORE AFTER — one line of key=delta, the TcpExt prefix dropped. A
+# key present after but absent before prints `?`, not 0: absent evidence.
+tcpdelta() {
+  awk 'NR == FNR { b[$1] = $2; next }
+    { k = $1; sub(/^TcpExt/, "", k); printf "%s=%s ", k, (($1 in b) ? $2 - b[$1] : "?") }' "$1" "$2"
+}

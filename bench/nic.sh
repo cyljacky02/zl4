@@ -108,6 +108,13 @@
 #              the kernel's IRQ-mitigation mode (napi.rst), where the busy poll
 #              keeps the queue's interrupt masked and gro_flush_timeout re-arms
 #              it. Two knobs on top of stock, so read it against `defer`.
+#   napistatic `napi` plus `napi_tracking static` (issue #47): the same busy
+#              poll over a queue list zl4 registers itself from each accepted
+#              and connected socket's SO_INCOMING_NAPI_ID, instead of the
+#              kernel learning it per poll arm. Kernel 6.13+ only; zl4 refuses
+#              to start on older ones, so a run on the wrong box drops loudly.
+#              Read it against `napi`: same loop, minus the per-event
+#              bookkeeping, polled set fixed by construction.
 #
 # Read as comparisons, and only some of them are clean:
 #
@@ -275,8 +282,8 @@
 #   DEFER_IRQS=n DEFER_USECS=n
 #                     napi_defer_hard_irqs and gro_flush_timeout for `defer`
 #                     (default 2 and 50)
-#   NAPI_USECS=n      zl4's napi_busy_poll for `napi` and `napidefer`
-#                     (default 50)
+#   NAPI_USECS=n      zl4's napi_busy_poll for `napi`, `napidefer` and
+#                     `napistatic` (default 50)
 #   BACKENDS=n LOADGENS=n CONNS=n SIZE=n SECS=n REPEATS=n
 #   CONNDIST=1        sample per-worker zl4_worker_conns_active at mid-run and
 #                     print DIST lines (issue #39's A3 evidence). zl4 cases only.
@@ -397,8 +404,9 @@ gen_case_confs() {
     # to start if the kernel cannot register the poll, so a `napi` run on the
     # wrong kernel fails loudly rather than measuring `stock` under its name.
     case "$mode" in
-      napi)      echo "napi_busy_poll ${NAPI_USECS}us" >> "$tmp/nic.conf" ;;
-      napidefer) printf 'napi_busy_poll %sus\nnapi_prefer_busy_poll on\n' "$NAPI_USECS" >> "$tmp/nic.conf" ;;
+      napi)       echo "napi_busy_poll ${NAPI_USECS}us" >> "$tmp/nic.conf" ;;
+      napidefer)  printf 'napi_busy_poll %sus\nnapi_prefer_busy_poll on\n' "$NAPI_USECS" >> "$tmp/nic.conf" ;;
+      napistatic) printf 'napi_busy_poll %sus\nnapi_tracking static\n' "$NAPI_USECS" >> "$tmp/nic.conf" ;;
     esac
   fi
   scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$tmp"/*.conf "$PROXY_SSH:/tmp/" 2>/dev/null
@@ -433,9 +441,9 @@ run_once() {
     # state the PREVIOUS case set, and most rotations put a tuned case
     # immediately before `stock`. That would report the tuned box as the untuned
     # one and shrink the gap this case exists to measure, silently.
-    # `rps`, `rfs`, `rpsrfs`, `defer`, `napi` and `napidefer` are `stock` plus
-    # a knob or two, so they start here too.
-    stock|rps|rfs|rpsrfs|defer|napi|napidefer)
+    # `rps`, `rfs`, `rpsrfs`, `defer`, `napi`, `napidefer` and `napistatic`
+    # are `stock` plus a knob or two, so they start here too.
+    stock|rps|rfs|rpsrfs|defer|napi|napidefer|napistatic)
               $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
                 || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; } ;;
     baseline) $SSH "$PROXY_SSH" "bash $RPROXY untune $IFACE" >/dev/null 2>&1 ;;
@@ -477,10 +485,16 @@ run_once() {
   # The busy-poll cases' only proof of application is zl4's own log line — the
   # NIC state says nothing about it — so it is read back into this log, the
   # way every other case's knob line is, and a run without it is dropped.
+  # `napistatic`'s line must also carry `tracking=static`: a static run whose
+  # register fell back to dynamic would be a `napi` run under static's name.
   case "$mode" in
     napi|napidefer)
       $SSH "$PROXY_SSH" "grep -m1 'napi busy poll:' /tmp/nic-nic.log" 2>/dev/null | sed 's/^/    /'
       [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! $mode: zl4 did not report the poll registered; dropping this run" >&2; stop_proxy; return 1; }
+      ;;
+    napistatic)
+      $SSH "$PROXY_SSH" "grep -m1 'napi busy poll:.*tracking=static' /tmp/nic-nic.log" 2>/dev/null | sed 's/^/    /'
+      [ "${PIPESTATUS[0]}" = 0 ] || { echo "    !! $mode: zl4 did not report static tracking registered; dropping this run" >&2; stop_proxy; return 1; }
       ;;
   esac
 
@@ -497,6 +511,11 @@ run_once() {
   # overwrites the pid file, so nothing would ever kill it — the next repeat
   # would quietly run against 2xW workers and report the number as its case.
   $SSH "$PROXY_SSH" "bash $RPROXY snap nic 0 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
+  # Host-global TCP counters on both hosts (lib.sh's tcpsnap), so the
+  # loss-and-RTO deltas issue #45 wants sit beside every past-knee number
+  # this script produces too, not only the three-way's.
+  timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap nic 0" >/dev/null || { stop_proxy; return 1; }
+  tcpsnap > /tmp/nic-tcp0
 
   local P=()
   rm -f /tmp/nic-rr-*.txt
@@ -559,9 +578,21 @@ run_once() {
   $SSH "$PROXY_SSH" "bash $RPROXY snap nic 1 $W $IFACE" >/dev/null || { stop_proxy; return 1; }
   BE1=$(cpu_busy $BE_CORE0 $BACKENDS)
   GEN1=$(cpu_busy $GEN_CORE0 $LOADGENS)
+  timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpsnap nic 1" >/dev/null || { stop_proxy; return 1; }
+  tcpsnap > /tmp/nic-tcp1
+  # zl4's own counters, while it is still up: the static-tracking coverage
+  # count is #47's P5 and only exists in the process. Joint cases only — the
+  # `ports` case runs W processes on W stats ports and its per-process
+  # counters are the CONNDIST scrape's business. Missing evidence is `?`.
+  local OPS="?"
+  if [ "$mode" != ports ]; then
+    OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?"
+  fi
 
   local REP
   REP=$($SSH "$PROXY_SSH" "bash $RPROXY report nic $W" 2>/dev/null) || { stop_proxy; return 1; }
+  local TCPP
+  TCPP=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY tcpdelta nic" 2>/dev/null) || TCPP="?"
   stop_proxy
 
   local TOTAL P99 ERRS BEPCT GENPCT
@@ -573,6 +604,9 @@ run_once() {
   GENPCT=$(( 100 * (GEN1 - GEN0) / (LOADGENS * SECS * 100) ))
 
   echo "    rep $rep  total=$TOTAL req/s  worst_p99=${P99}us  errors=$ERRS"
+  echo "    ops      $OPS"
+  echo "    tcp_proxy $TCPP"
+  echo "    tcp_load  $(tcpdelta /tmp/nic-tcp0 /tmp/nic-tcp1)"
   echo "$REP" | grep -E '^PROXYCPU' | awk '{printf "    proxy    %s/%s jiffies (%s%% of its cores) over %ss\n", $2, $3, $4, $5}'
   echo "$REP" | grep -E '^PROXYSPREAD' | sed 's/^PROXYSPREAD/    workers /'
   echo "$REP" | grep -E '^PROXYHOST' | sed 's/^PROXYHOST/    hostcpu /'
