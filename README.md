@@ -453,9 +453,11 @@ expires it after 60 s idle; `static`, Linux 6.13+: the worker registers the
 ids itself, probed via `SO_INCOMING_NAPI_ID` on each accept and upstream
 connect). The poll loop is identical either way — static removes the
 per-event bookkeeping and makes the polled set independent of traffic
-history. Needs `napi_busy_poll`; refused at startup, not ignored, on a
-pre-6.13 kernel. Mechanics verified; the performance A/B against `dynamic`
-is pending a rental (issue #47).
+history. Ids are learned from TCP connections only: a worker whose traffic
+is mostly UDP busy-polls whatever its TCP sockets taught it, where dynamic
+would have learned from every poll arm. Needs `napi_busy_poll`; refused at
+startup, not ignored, on a pre-6.13 kernel. Mechanics verified; the
+performance A/B against `dynamic` is pending a rental (issue #47).
 
 **System limits** worth raising for large deployments:
 

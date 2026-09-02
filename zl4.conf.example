@@ -43,9 +43,10 @@ sqpoll         off           # kernel-side submission polling (burns a core)
 # re-arms it from the device's gro_flush_timeout, which needs the device's
 # napi_defer_hard_irqs and gro_flush_timeout set. See "Tuning" in the README.
 # `napi_tracking static` (Linux 6.13+) makes the worker register its sockets'
-# RX-queue ids itself (probed on each accept/connect) instead of the kernel
-# re-learning them on every poll arm with a 60 s expiry: same poll, fixed
-# polled set. Fails at startup on older kernels rather than falling back.
+# RX-queue ids itself (probed on each TCP accept/connect; UDP teaches it
+# nothing) instead of the kernel re-learning them on every poll arm with a
+# 60 s expiry: same poll, fixed polled set. Fails at startup on older
+# kernels rather than falling back.
 # napi_busy_poll         50us
 # napi_prefer_busy_poll  off
 # napi_tracking          dynamic

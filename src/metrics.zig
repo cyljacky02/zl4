@@ -123,9 +123,12 @@ pub const Stats = struct {
     bufs_held: Gauge = .{},
 
     /// NAPI ids this worker has registered with its ring (`napi_tracking
-    /// static`, issue #47). Expected: the box's RX queue count, reached in
-    /// the first seconds of load and flat after; zero on loopback, where
-    /// `sk_napi_id` is never set and the whole napi machinery is inert.
+    /// static`, issue #47). Each worker learns its own ring's list, so the
+    /// aggregate the stats endpoint renders is ~(RX queues visible to that
+    /// worker) summed over workers — up to queues x workers, not queues.
+    /// Reached in the first seconds of load and flat after; zero on
+    /// loopback, where `sk_napi_id` is never set and the whole napi
+    /// machinery is inert.
     napi_ids_tracked: Counter = .{},
 
     // 37 counter/gauge fields — this pad excluded — cost 24 bytes of pad

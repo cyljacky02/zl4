@@ -131,6 +131,37 @@ jobs:
           grep -q "napi busy poll: 50 us per ring, prefer_busy_poll=off" /tmp/napi.log || { echo "zl4 did not report the poll registered:"; cat /tmp/napi.log; exit 1; }
           grep -q "$(nproc)/$(nproc) workers running" /tmp/napi.log || { echo "not every worker came up with napi_busy_poll on:"; cat /tmp/napi.log; exit 1; }
 
+      # Issue #47's P2: `napi_tracking static` on loopback must register
+      # nothing — loopback never sets sk_napi_id, so the probe on every
+      # accept/connect finds no id and zl4_napi_ids_tracked stays exactly
+      # zero — while relaying traffic normally. A nonzero counter here means
+      # the probe invented an id; a failed rr means the probe path broke the
+      # accept/connect flow. Reuses /tmp/w.conf, which the step above already
+      # gave `napi_busy_poll 50us`.
+      - name: napi_tracking static smoke (issue 47 P2)
+        working-directory: bench
+        run: |
+          set -eu
+          cp /tmp/w.conf /tmp/wstatic.conf
+          echo 'napi_tracking static' >> /tmp/wstatic.conf
+          ../zig-out/bin/zl4 -c /tmp/wstatic.conf > /tmp/napistatic.log 2>&1 &
+          ZP=$!
+          sleep 2
+          ./bench rr 8400 50 64 5 | tee /tmp/napistatic-rr.txt
+          curl -sf http://127.0.0.1:9700/metrics > /tmp/napistatic-metrics.txt \
+            || { echo "stats endpoint unreachable with napi_tracking static:"; cat /tmp/napistatic.log; exit 1; }
+          kill $ZP 2>/dev/null || true; wait $ZP 2>/dev/null || true
+          grep -q "tracking=static" /tmp/napistatic.log \
+            || { echo "zl4 did not report static tracking registered:"; cat /tmp/napistatic.log; exit 1; }
+          grep -q "^zl4_napi_ids_tracked 0$" /tmp/napistatic-metrics.txt \
+            || { echo "P2 FAILED: napi ids tracked on loopback:"; grep zl4_napi_ids_tracked /tmp/napistatic-metrics.txt; exit 1; }
+          ACC=$(awk '/^zl4_conns_accepted /{print $2}' /tmp/napistatic-metrics.txt)
+          test "$ACC" -gt 0 \
+            || { echo "P2 FAILED: no connections accepted under static tracking"; cat /tmp/napistatic-rr.txt; exit 1; }
+          if grep -q "errors=[1-9]" /tmp/napistatic-rr.txt; then
+            echo "P2 FAILED: rr errors under static tracking:"; cat /tmp/napistatic-rr.txt; exit 1
+          fi
+
       # The IPv6 socket path was listed as unproven for as long as the repo
       # has existed, on the grounds that the dev sandbox had no IPv6 stack —
       # but these runners have ::1, so prove it here: v6 accept, v6 upstream,
