@@ -1,0 +1,58 @@
+name: tail
+
+# Runs bench/tail.sh — the past-knee tail rig for issue #45 — on a
+# loopback runner. All three variants (zl4 buffers-2048, zl4 buffers-8192,
+# haproxy nbthread-1) run in one job, so every comparison in the findings
+# is same-population. FINDING lines are results either way; the job fails
+# only when the rig itself is broken.
+#
+# Loopback is the H1 discriminator, not the phenomenon's home: issue #45's
+# P1 predicts the NIC-rig tail does NOT reproduce here. Either verdict is
+# a result.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/tail]
+
+jobs:
+  tail:
+    runs-on: ubuntu-24.04
+    # Sweep is 3 variants x 4 points x 3 reps x ~12 s plus restarts.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Build
+        run: |
+          uname -r
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      - name: Install haproxy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq haproxy
+          haproxy -v | head -1
+
+      - name: Run the rig
+        working-directory: bench
+        run: |
+          set -o pipefail
+          sudo sysctl -w net.core.somaxconn=16384 >/dev/null
+          bash tail.sh | tee /tmp/tail-out.txt
+
+      - name: Findings
+        if: always()
+        run: |
+          { echo '## tail rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/tail-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tail-rig-logs
+          path: /tmp/tail-rig/
