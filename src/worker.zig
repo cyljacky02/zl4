@@ -197,6 +197,15 @@ pub const Worker = struct {
 
     /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
     rearm_head: u32 = NIL,
+    /// `napi_tracking static`: the NAPI ids this worker has registered with
+    /// its ring, deduped so each accept costs one array scan and no syscall
+    /// once the box's queues are known. 32 slots outlasts any NIC the fleet
+    /// has seen (virtio-net: 1–2 RX queues); a full array logs once and
+    /// stops adding rather than churning.
+    napi_static: bool = false,
+    napi_ids: [32]u32 = undefined,
+    napi_ids_n: u8 = 0,
+    napi_ids_warned: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
     draining: bool = false,
@@ -308,12 +317,23 @@ pub const Worker = struct {
         if (cfg.recv_bundle and self.id == 0)
             sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
         if (cfg.napi_busy_poll_us != 0) {
-            sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
-                return e;
-            };
-            if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}", .{
-                cfg.napi_busy_poll_us, if (cfg.napi_prefer_busy_poll) "on" else "off",
+            switch (cfg.napi_tracking) {
+                .dynamic => sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
+                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
+                    return e;
+                },
+                .static => {
+                    sys.registerNapiStatic(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
+                        sys.err("worker {d}: napi_tracking static needs IO_URING_NAPI_TRACKING_STATIC (Linux 6.13+)", .{self.id});
+                        return e;
+                    };
+                    self.napi_static = true;
+                },
+            }
+            if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}, tracking={s}", .{
+                cfg.napi_busy_poll_us,
+                if (cfg.napi_prefer_busy_poll) "on" else "off",
+                @tagName(cfg.napi_tracking),
             });
         }
 
@@ -686,6 +706,33 @@ pub const Worker = struct {
         }
 
         if (!self.listeners[lid].armed) self.armListener(lid);
+    }
+
+    /// `napi_tracking static` (issue #47): learn which NAPI instance delivers
+    /// a socket's packets and register it with this worker's ring. Called on
+    /// every accept and successful upstream connect; after the first
+    /// connection per RX queue this is one getsockopt plus an array scan,
+    /// and on a device that never sets `sk_napi_id` (loopback) it registers
+    /// nothing at all — `zl4_napi_ids_tracked` staying zero is the visible
+    /// form of that. A registered id is never deleted: a stale one after a
+    /// queue reconfiguration is a silent no-op in the kernel's busy loop.
+    pub fn noteNapiId(self: *Worker, fd: sys.fd_t) void {
+        if (!self.napi_static) return;
+        const id = sys.incomingNapiId(fd) orelse return;
+        for (self.napi_ids[0..self.napi_ids_n]) |known| {
+            if (known == id) return;
+        }
+        if (self.napi_ids_n == self.napi_ids.len) {
+            if (!self.napi_ids_warned) {
+                sys.warn("worker {d}: napi id table full at {d} entries; further RX queues will not be busy-polled", .{ self.id, self.napi_ids.len });
+                self.napi_ids_warned = true;
+            }
+            return;
+        }
+        sys.napiStaticAddId(self.ring.fd, id) catch return;
+        self.napi_ids[self.napi_ids_n] = id;
+        self.napi_ids_n += 1;
+        self.stats.napi_ids_tracked.inc();
     }
 
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {

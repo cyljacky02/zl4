@@ -209,6 +209,9 @@ pub fn onAccept(w: *Worker, lid: u16, fd: sys.fd_t) void {
 
     const l = &w.listeners[lid];
     if (l.needs_peer) c.peer = sys.peerAddr(fd) catch .{};
+    // The handshake already delivered packets, so the client socket knows its
+    // RX queue by now (`napi_tracking static` only; a no-op otherwise).
+    w.noteNapiId(fd);
 
     startConnect(w, ci);
 }
@@ -304,6 +307,9 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
     c.state = .active;
     c.last_ms = w.now;
     w.stats.conns_active.add(1);
+    // The SYN-ACK set the upstream socket's napi id; its RX queue can differ
+    // from the client side's.
+    w.noteNapiId(c.fd_u);
 
     if (l.cfg.proxy_protocol != .none and !sendProxyHeader(w, ci)) return;
 

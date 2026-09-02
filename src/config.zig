@@ -86,6 +86,7 @@ pub const Listener = struct {
 };
 
 pub const SteerMode = enum { none, cpu };
+pub const NapiTracking = enum { dynamic, static };
 
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
@@ -128,6 +129,16 @@ pub const Config = struct {
     /// `gro_flush_timeout` are both non-zero on the device (`busy_poll_stop`,
     /// net/core/dev.c); with either at zero it changes nothing.
     napi_prefer_busy_poll: bool = false,
+    /// With `napi_busy_poll`: who maintains the list of NAPI instances the
+    /// busy poll visits. `dynamic` (Linux 6.8, the default) has the kernel
+    /// re-learn an id on every poll arm and expire it after 60 s unseen, so
+    /// the polled set depends on traffic history. `static`
+    /// (`IO_URING_NAPI_TRACKING_STATIC`, Linux 6.13) has the worker register
+    /// ids itself — probed with `SO_INCOMING_NAPI_ID` on every accept and
+    /// upstream connect — and the poll loop itself is identical. On a
+    /// pre-6.13 kernel startup fails loudly rather than falling back
+    /// silently (issue #47).
+    napi_tracking: NapiTracking = .dynamic,
     /// `IORING_RECVSEND_BUNDLE` (Linux 6.10) on the TCP multishot receives:
     /// one completion may span multiple provided buffers — one recvmsg call
     /// and one CQE where the current path pays one per 32 KiB buffer. Off by
@@ -353,6 +364,13 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.napi_busy_poll_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
             cfg.napi_prefer_busy_poll = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "napi_tracking")) {
+            cfg.napi_tracking = if (std.mem.eql(u8, val, "static"))
+                .static
+            else if (std.mem.eql(u8, val, "dynamic"))
+                .dynamic
+            else
+                return error.BadValue;
         } else if (std.mem.eql(u8, tok, "recv_bundle")) {
             cfg.recv_bundle = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
@@ -516,6 +534,10 @@ fn validate(cfg: *Config) ParseError!void {
         sys.err("napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer", .{});
         return error.BadValue;
     }
+    if (cfg.napi_tracking == .static and cfg.napi_busy_poll_us == 0) {
+        sys.err("napi_tracking static needs napi_busy_poll: there is no poll to feed", .{});
+        return error.BadValue;
+    }
     for (cfg.listeners) |*l| {
         if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
         if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
@@ -534,6 +556,7 @@ test "parse a full config" {
         \\buffer_size 64k
         \\stats 127.0.0.1:9600
         \\napi_busy_poll 50us
+        \\napi_tracking static
         \\recv_bundle on
         \\
         \\listen tcp 0.0.0.0:8080 {
@@ -555,6 +578,7 @@ test "parse a full config" {
     try std.testing.expectEqual(@as(u32, 100 * 1024), cfg.max_conns);
     try std.testing.expectEqual(@as(u32, 50), cfg.napi_busy_poll_us);
     try std.testing.expect(!cfg.napi_prefer_busy_poll);
+    try std.testing.expectEqual(NapiTracking.static, cfg.napi_tracking);
     try std.testing.expect(cfg.recv_bundle);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
@@ -580,6 +604,16 @@ test "scalar parsers" {
 
 test "prefer without a poll is refused" {
     const text = "napi_prefer_busy_poll on\nlisten tcp :1 { server 127.0.0.1:2 }";
+    var cfg = parse(std.testing.allocator, text) catch |e| {
+        try std.testing.expectEqual(error.BadValue, e);
+        return;
+    };
+    cfg.deinit();
+    return error.TestUnexpectedResult;
+}
+
+test "static tracking without a poll is refused" {
+    const text = "napi_tracking static\nlisten tcp :1 { server 127.0.0.1:2 }";
     var cfg = parse(std.testing.allocator, text) catch |e| {
         try std.testing.expectEqual(error.BadValue, e);
         return;

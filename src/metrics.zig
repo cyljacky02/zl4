@@ -122,11 +122,17 @@ pub const Stats = struct {
 
     bufs_held: Gauge = .{},
 
-    // 36 counter/gauge fields — this pad excluded — cost 32 bytes of pad
+    /// NAPI ids this worker has registered with its ring (`napi_tracking
+    /// static`, issue #47). Expected: the box's RX queue count, reached in
+    /// the first seconds of load and flat after; zero on loopback, where
+    /// `sk_napi_id` is never set and the whole napi machinery is inert.
+    napi_ids_tracked: Counter = .{},
+
+    // 37 counter/gauge fields — this pad excluded — cost 24 bytes of pad
     // to close the fifth cache line. The mod keeps a perfectly-aligned
     // count at zero pad. The count is by hand because the struct cannot
     // introspect itself mid-definition; the size test below is the guard.
-    _pad: [(64 - ((36 * 8) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((37 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {

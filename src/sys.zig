@@ -780,6 +780,73 @@ pub fn registerNapi(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
     return check("io_uring_register(NAPI)", linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1));
 }
 
+/// The 6.13 `struct io_uring_napi`: `opcode` and `op_param` overlay bytes
+/// every 6.8–6.12 kernel requires to be zero, so a static-mode call on an
+/// older kernel is a clean -EINVAL, never a misread. std still carries the
+/// 6.8 layout (pad[3] + resv), hence this local definition — same 16 bytes
+/// (include/uapi/linux/io_uring.h, v6.13; verified unchanged through
+/// master in docs/research/2026-09-02-wait-regions-and-napi-static-tracking.md).
+const io_uring_napi_613 = extern struct {
+    busy_poll_to: u32 = 0,
+    prefer_busy_poll: u8 = 0,
+    /// IO_URING_NAPI_REGISTER_OP / STATIC_ADD_ID / STATIC_DEL_ID.
+    opcode: u8 = 0,
+    pad: [2]u8 = @splat(0),
+    /// REGISTER_OP: the tracking strategy. ADD/DEL: the napi id.
+    op_param: u32 = 0,
+    resv: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(io_uring_napi_613) == @sizeOf(linux.io_uring_napi));
+}
+
+const NAPI_REGISTER_OP: u8 = 0; // IO_URING_NAPI_REGISTER_OP
+const NAPI_STATIC_ADD_ID: u8 = 1; // IO_URING_NAPI_STATIC_ADD_ID
+const NAPI_STATIC_DEL_ID: u8 = 2; // IO_URING_NAPI_STATIC_DEL_ID
+const NAPI_TRACKING_STATIC: u32 = 1; // IO_URING_NAPI_TRACKING_STATIC
+
+/// `IO_URING_NAPI_TRACKING_STATIC` (Linux 6.13): same registration as
+/// `registerNapi`, but the kernel stops learning ids from poll arms — the
+/// application owns the list via `napiStaticAddId`. The busy-poll loop is
+/// identical in both modes (`io_napi_busy_loop`, io_uring/napi.c, v6.13);
+/// what static removes is the per-event `io_napi_add` bookkeeping and the
+/// 60 s stale scan. EINVAL from any pre-6.13 kernel (the mode lands in a
+/// must-be-zero byte there).
+pub fn registerNapiStatic(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
+    var napi = io_uring_napi_613{
+        .busy_poll_to = usecs,
+        .prefer_busy_poll = @intFromBool(prefer),
+        .opcode = NAPI_REGISTER_OP,
+        .op_param = NAPI_TRACKING_STATIC,
+    };
+    return check("io_uring_register(NAPI static)", linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1));
+}
+
+/// Add one NAPI id to a ring in static tracking mode. EEXIST — the id is
+/// already listed — is the goal state, not a failure. A registered id that
+/// no longer names a live NAPI instance (queue reconfiguration) is a silent
+/// no-op in the kernel's busy loop, so there is no staleness to handle here.
+pub fn napiStaticAddId(ring_fd: fd_t, id: u32) Error!void {
+    var napi = io_uring_napi_613{ .opcode = NAPI_STATIC_ADD_ID, .op_param = id };
+    const rc = linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1);
+    if (linux.errno(rc) == .EXIST) return;
+    return check("io_uring_register(NAPI static add)", rc);
+}
+
+/// `SO_INCOMING_NAPI_ID`: the NAPI instance that delivered this socket's
+/// most recent packets. Null when there is no id to act on — a socket that
+/// has not seen NAPI-delivered traffic, or any non-NAPI device: loopback
+/// never sets it (real ids start above NR_CPUS; the reserved low range is
+/// `sender_cpu`, include/net/busy_poll.h).
+pub fn incomingNapiId(fd: fd_t) ?u32 {
+    var id: u32 = 0;
+    var len: u32 = @sizeOf(u32);
+    const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
+    if (linux.errno(rc) != .SUCCESS or id == 0) return null;
+    return id;
+}
+
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -803,4 +870,60 @@ test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
     // Unregister takes the same struct and nr_args == 1 as register does (a
     // null argument is refused with EINVAL) and hands the setting back too.
     _ = linux.io_uring_register(ring.fd, .UNREGISTER_NAPI, &back, 1);
+}
+
+test "NAPI static tracking (6.13): mode switch, add/del semantics, read-back" {
+    // Issue #47's P1, against the real kernel. Skips where the napi op is
+    // missing entirely (pre-6.8, or no CONFIG_NET_RX_BUSY_POLL) or where
+    // static mode is (pre-6.13: the mode value lands in a must-be-zero byte
+    // and the whole call is refused, which is also this test pinning the
+    // fail-loud downlevel story the config comment promises).
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer ring.deinit();
+    var probe = std.mem.zeroes(linux.io_uring_napi);
+    switch (linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &probe, 1))) {
+        .SUCCESS => {},
+        .INVAL, .OPNOTSUPP => return error.SkipZigTest,
+        else => return error.TestUnexpectedResult,
+    }
+    var reg = io_uring_napi_613{ .busy_poll_to = 50, .opcode = NAPI_REGISTER_OP, .op_param = NAPI_TRACKING_STATIC };
+    switch (linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &reg, 1))) {
+        .SUCCESS => {},
+        .INVAL => return error.SkipZigTest, // 6.8–6.12
+        else => return error.TestUnexpectedResult,
+    }
+
+    // An id the kernel will accept on any config: MIN_NAPI_ID is NR_CPUS+1,
+    // and no build has 2^30 CPUs. The id need not name a live NAPI instance —
+    // a dead id is legal to register and a silent no-op to poll.
+    const id: u32 = 1 << 30;
+    try napiStaticAddId(ring.fd, id);
+    // The wrapper swallows EEXIST as success; the raw call shows it.
+    try napiStaticAddId(ring.fd, id);
+    var raw = io_uring_napi_613{ .opcode = NAPI_STATIC_ADD_ID, .op_param = id };
+    try std.testing.expectEqual(linux.E.EXIST, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &raw, 1)));
+
+    // Delete once: success. Twice: NOENT.
+    var del = io_uring_napi_613{ .opcode = NAPI_STATIC_DEL_ID, .op_param = id };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &del, 1)));
+    del = io_uring_napi_613{ .opcode = NAPI_STATIC_DEL_ID, .op_param = id };
+    try std.testing.expectEqual(linux.E.NOENT, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &del, 1)));
+
+    // The read-back quirk carries the mode: registering again hands back the
+    // 50 us and STATIC in op_param.
+    var back = io_uring_napi_613{ .busy_poll_to = 50, .opcode = NAPI_REGISTER_OP, .op_param = NAPI_TRACKING_STATIC };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &back, 1)));
+    try std.testing.expectEqual(@as(u32, 50), back.busy_poll_to);
+    try std.testing.expectEqual(NAPI_TRACKING_STATIC, back.op_param);
+
+    // Adds require static mode: switch to dynamic (which also clears the
+    // list) and the same add is refused.
+    var dyn = io_uring_napi_613{ .busy_poll_to = 50, .opcode = NAPI_REGISTER_OP, .op_param = 0 };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &dyn, 1)));
+    var add2 = io_uring_napi_613{ .opcode = NAPI_STATIC_ADD_ID, .op_param = id };
+    try std.testing.expectEqual(linux.E.INVAL, linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &add2, 1)));
+
+    var out = std.mem.zeroes(linux.io_uring_napi);
+    _ = linux.io_uring_register(ring.fd, .UNREGISTER_NAPI, &out, 1);
 }
