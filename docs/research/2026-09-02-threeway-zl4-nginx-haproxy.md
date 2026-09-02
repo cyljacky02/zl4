@@ -62,9 +62,11 @@ logs; two rows matter enough to quote here:
   saturated at 95–96% while zl4 sat at 53–76% with the best p50 of the
   three and a ~200 ms-quantized deep tail — zl4 stalls with idle
   headroom; it does not pay tail for throughput. The #45 loopback rig
-  then measured the internal-machinery hypotheses at zero — buf_exhausted
-  0, cq_overflow 0, arena 2% occupied at c1024 — leaving loss+RTO on the
-  NIC path as the leading hypothesis for the next rental.)*
+  then measured the internal-machinery hypotheses at zero for the 64 B
+  rr shape — buf_exhausted 0, cq_overflow 0, arena 2% occupied at c1024
+  (`docs/research/data/2026-09-02-tail/`, CI run 33629660585) — leaving
+  loss+RTO on the NIC path as the leading hypothesis for the next
+  rental.)*
 
 An honest one-line verdict: **zl4 is the most CPU-efficient of the three at
 request/connection work by a wide margin, loses bulk efficiency to
@@ -111,10 +113,12 @@ haproxy's splice, and has the worst past-knee tail of the three.**
    zl4's own 161 ms comes from (backlog depth? per-worker imbalance under
    saturation? send-side coalescing holding buffers?) is unprofiled.
    *(Profiling began 2026-09-02, issue #45: the tail accrues at 53–76%
-   CPU, not at saturation; the loopback rig measured backlog depth and
-   buffer machinery innocent — buf_exhausted and cq_overflow zero, arena
-   2% occupied — and network-path loss+RTO now leads. The rig is
-   `bench/tail.sh`.)*
+   CPU, not at saturation; on the loopback rig the buffer machinery and
+   backlog depth measured clean for this 64 B rr shape — buf_exhausted
+   and cq_overflow zero, arena 2% occupied, data in
+   `docs/research/data/2026-09-02-tail/` — and network-path loss+RTO now
+   leads. The rig is `bench/tail.sh`; the NIC-path test needs the next
+   rental.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any

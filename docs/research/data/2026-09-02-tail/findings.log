@@ -1,0 +1,158 @@
+2026-09-02T12:24:39.7342640Z FINDING layout: only 2 cores — running unpinned
+2026-09-02T12:24:39.7441098Z FINDING env: 6.17.0-1022-azure, 2 cores, sweep [32 128 512 1024] x 3 reps x 10s
+2026-09-02T12:24:51.0897224Z FINDING point(zl4-2048-c32-r1): rr conns=32 size=64: 89680 req/s  p50=342us p99=671us p99.9=1964us  errors=0
+2026-09-02T12:24:51.0900720Z FINDING cpu(zl4-2048-c32-r1): utime=37 stime=805 jiffies over 10s
+2026-09-02T12:24:51.0920251Z FINDING tcp(zl4-2048-c32-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:24:51.0927437Z FINDING ops(zl4-2048-c32-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3587707 sqes=1793969 enters=1366304 loop_iterations=1366304 conns_accepted=32
+2026-09-02T12:24:51.0939191Z FINDING peak(zl4-2048-c32-r1): bufs_held_max=32 conns_active_max=32
+2026-09-02T12:25:05.1006951Z FINDING point(zl4-2048-c32-r2): rr conns=32 size=64: 90784 req/s  p50=339us p99=659us p99.9=2039us  errors=0
+2026-09-02T12:25:05.1008509Z FINDING cpu(zl4-2048-c32-r2): utime=38 stime=805 jiffies over 10s
+2026-09-02T12:25:05.1029643Z FINDING tcp(zl4-2048-c32-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:25:05.1031604Z FINDING ops(zl4-2048-c32-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3631820 sqes=1816026 enters=1385048 loop_iterations=1385048 conns_accepted=32
+2026-09-02T12:25:05.1048909Z FINDING peak(zl4-2048-c32-r2): bufs_held_max=32 conns_active_max=32
+2026-09-02T12:25:18.9476025Z FINDING point(zl4-2048-c32-r3): rr conns=32 size=64: 91197 req/s  p50=338us p99=662us p99.9=1792us  errors=0
+2026-09-02T12:25:18.9477563Z FINDING cpu(zl4-2048-c32-r3): utime=39 stime=803 jiffies over 10s
+2026-09-02T12:25:18.9503269Z FINDING tcp(zl4-2048-c32-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:25:18.9505310Z FINDING ops(zl4-2048-c32-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3648384 sqes=1824308 enters=1412333 loop_iterations=1412333 conns_accepted=32
+2026-09-02T12:25:18.9518356Z FINDING peak(zl4-2048-c32-r3): bufs_held_max=31 conns_active_max=32
+2026-09-02T12:25:32.8723562Z FINDING point(zl4-2048-c128-r1): rr conns=128 size=64: 86022 req/s  p50=1435us p99=2805us p99.9=4284us  errors=0
+2026-09-02T12:25:32.8725296Z FINDING cpu(zl4-2048-c128-r1): utime=29 stime=806 jiffies over 10s
+2026-09-02T12:25:32.8744994Z FINDING tcp(zl4-2048-c128-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:25:32.8747029Z FINDING ops(zl4-2048-c128-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3441924 sqes=1721304 enters=888636 loop_iterations=888636 conns_accepted=128
+2026-09-02T12:25:32.8765623Z FINDING peak(zl4-2048-c128-r1): bufs_held_max=40 conns_active_max=128
+2026-09-02T12:25:46.7179192Z FINDING point(zl4-2048-c128-r2): rr conns=128 size=64: 84950 req/s  p50=1456us p99=2831us p99.9=4467us  errors=0
+2026-09-02T12:25:46.7180822Z FINDING cpu(zl4-2048-c128-r2): utime=28 stime=805 jiffies over 10s
+2026-09-02T12:25:46.7198014Z FINDING tcp(zl4-2048-c128-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:25:46.7202361Z FINDING ops(zl4-2048-c128-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3399701 sqes=1700255 enters=750829 loop_iterations=750829 conns_accepted=128
+2026-09-02T12:25:46.7220074Z FINDING peak(zl4-2048-c128-r2): bufs_held_max=40 conns_active_max=128
+2026-09-02T12:26:00.5675412Z FINDING point(zl4-2048-c128-r3): rr conns=128 size=64: 87266 req/s  p50=1440us p99=2781us p99.9=4124us  errors=0
+2026-09-02T12:26:00.5677291Z FINDING cpu(zl4-2048-c128-r3): utime=20 stime=812 jiffies over 10s
+2026-09-02T12:26:00.5697159Z FINDING tcp(zl4-2048-c128-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:26:00.5707717Z FINDING ops(zl4-2048-c128-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3492246 sqes=1746526 enters=411395 loop_iterations=411395 conns_accepted=128
+2026-09-02T12:26:00.5717246Z FINDING peak(zl4-2048-c128-r3): bufs_held_max=40 conns_active_max=128
+2026-09-02T12:26:14.4218253Z FINDING point(zl4-2048-c512-r1): rr conns=512 size=64: 87016 req/s  p50=5923us p99=9792us p99.9=12996us  errors=0
+2026-09-02T12:26:14.4219501Z FINDING cpu(zl4-2048-c512-r1): utime=15 stime=827 jiffies over 10s
+2026-09-02T12:26:14.4236248Z FINDING tcp(zl4-2048-c512-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:26:14.4238470Z FINDING ops(zl4-2048-c512-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3486823 sqes=1744967 enters=147961 loop_iterations=147961 conns_accepted=512
+2026-09-02T12:26:14.4256685Z FINDING peak(zl4-2048-c512-r1): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:26:28.2691783Z FINDING point(zl4-2048-c512-r2): rr conns=512 size=64: 85562 req/s  p50=5930us p99=10380us p99.9=13529us  errors=0
+2026-09-02T12:26:28.2693422Z FINDING cpu(zl4-2048-c512-r2): utime=19 stime=823 jiffies over 10s
+2026-09-02T12:26:28.2710826Z FINDING tcp(zl4-2048-c512-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:26:28.2712682Z FINDING ops(zl4-2048-c512-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3428486 sqes=1715780 enters=457838 loop_iterations=457838 conns_accepted=512
+2026-09-02T12:26:28.2730039Z FINDING peak(zl4-2048-c512-r2): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:26:42.1197038Z FINDING point(zl4-2048-c512-r3): rr conns=512 size=64: 84684 req/s  p50=5999us p99=10518us p99.9=13407us  errors=0
+2026-09-02T12:26:42.1198307Z FINDING cpu(zl4-2048-c512-r3): utime=22 stime=820 jiffies over 10s
+2026-09-02T12:26:42.1218945Z FINDING tcp(zl4-2048-c512-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:26:42.1227349Z FINDING ops(zl4-2048-c512-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3394562 sqes=1698802 enters=493167 loop_iterations=493167 conns_accepted=512
+2026-09-02T12:26:42.1237099Z FINDING peak(zl4-2048-c512-r3): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:26:55.9795470Z FINDING point(zl4-2048-c1024-r1): rr conns=1024 size=64: 87784 req/s  p50=11721us p99=17791us p99.9=59748us  errors=0
+2026-09-02T12:26:55.9807453Z FINDING cpu(zl4-2048-c1024-r1): utime=17 stime=831 jiffies over 10s
+2026-09-02T12:26:55.9837062Z FINDING tcp(zl4-2048-c1024-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:26:55.9845383Z FINDING ops(zl4-2048-c1024-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3521650 sqes=1763963 enters=221310 loop_iterations=221310 conns_accepted=1024
+2026-09-02T12:26:55.9852462Z FINDING peak(zl4-2048-c1024-r1): bufs_held_max=41 conns_active_max=1024
+2026-09-02T12:27:09.8447749Z FINDING point(zl4-2048-c1024-r2): rr conns=1024 size=64: 89044 req/s  p50=11537us p99=18464us p99.9=44418us  errors=0
+2026-09-02T12:27:09.8462872Z FINDING cpu(zl4-2048-c1024-r2): utime=17 stime=830 jiffies over 10s
+2026-09-02T12:27:09.8479405Z FINDING tcp(zl4-2048-c1024-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:27:09.8481260Z FINDING ops(zl4-2048-c1024-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3572987 sqes=1789455 enters=191410 loop_iterations=191410 conns_accepted=1024
+2026-09-02T12:27:09.8488915Z FINDING peak(zl4-2048-c1024-r2): bufs_held_max=40 conns_active_max=1024
+2026-09-02T12:27:23.7047788Z FINDING point(zl4-2048-c1024-r3): rr conns=1024 size=64: 86604 req/s  p50=11884us p99=18582us p99.9=51396us  errors=0
+2026-09-02T12:27:23.7048935Z FINDING cpu(zl4-2048-c1024-r3): utime=16 stime=832 jiffies over 10s
+2026-09-02T12:27:23.7062115Z FINDING tcp(zl4-2048-c1024-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:27:23.7082370Z FINDING ops(zl4-2048-c1024-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3474327 sqes=1740009 enters=181865 loop_iterations=181865 conns_accepted=1024
+2026-09-02T12:27:23.7083482Z FINDING peak(zl4-2048-c1024-r3): bufs_held_max=40 conns_active_max=1024
+2026-09-02T12:27:37.5501338Z FINDING point(zl4-8192-c32-r1): rr conns=32 size=64: 87404 req/s  p50=353us p99=672us p99.9=1769us  errors=0
+2026-09-02T12:27:37.5502644Z FINDING cpu(zl4-8192-c32-r1): utime=36 stime=823 jiffies over 10s
+2026-09-02T12:27:37.5522242Z FINDING tcp(zl4-8192-c32-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:27:37.5524221Z FINDING ops(zl4-8192-c32-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3496465 sqes=1748333 enters=1222827 loop_iterations=1222827 conns_accepted=32
+2026-09-02T12:27:37.5541584Z FINDING peak(zl4-8192-c32-r1): bufs_held_max=32 conns_active_max=32
+2026-09-02T12:27:51.3921720Z FINDING point(zl4-8192-c32-r2): rr conns=32 size=64: 89234 req/s  p50=346us p99=663us p99.9=1701us  errors=0
+2026-09-02T12:27:51.3925007Z FINDING cpu(zl4-8192-c32-r2): utime=32 stime=826 jiffies over 10s
+2026-09-02T12:27:51.3940918Z FINDING tcp(zl4-8192-c32-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:27:51.3944944Z FINDING ops(zl4-8192-c32-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3569625 sqes=1784913 enters=1229463 loop_iterations=1229463 conns_accepted=32
+2026-09-02T12:27:51.3957446Z FINDING peak(zl4-8192-c32-r2): bufs_held_max=32 conns_active_max=32
+2026-09-02T12:28:05.2363413Z FINDING point(zl4-8192-c32-r3): rr conns=32 size=64: 89038 req/s  p50=344us p99=671us p99.9=1875us  errors=0
+2026-09-02T12:28:05.2364741Z FINDING cpu(zl4-8192-c32-r3): utime=34 stime=818 jiffies over 10s
+2026-09-02T12:28:05.2383680Z FINDING tcp(zl4-8192-c32-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:28:05.2385664Z FINDING ops(zl4-8192-c32-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3562038 sqes=1781134 enters=1224187 loop_iterations=1224187 conns_accepted=32
+2026-09-02T12:28:05.2400823Z FINDING peak(zl4-8192-c32-r3): bufs_held_max=32 conns_active_max=32
+2026-09-02T12:28:19.0814880Z FINDING point(zl4-8192-c128-r1): rr conns=128 size=64: 85167 req/s  p50=1449us p99=3374us p99.9=5638us  errors=0
+2026-09-02T12:28:19.0816413Z FINDING cpu(zl4-8192-c128-r1): utime=15 stime=804 jiffies over 10s
+2026-09-02T12:28:19.0836266Z FINDING tcp(zl4-8192-c128-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:28:19.0847835Z FINDING ops(zl4-8192-c128-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3408254 sqes=1704530 enters=269294 loop_iterations=269294 conns_accepted=128
+2026-09-02T12:28:19.0856859Z FINDING peak(zl4-8192-c128-r1): bufs_held_max=41 conns_active_max=128
+2026-09-02T12:28:32.9360212Z FINDING point(zl4-8192-c128-r2): rr conns=128 size=64: 89984 req/s  p50=1399us p99=2716us p99.9=3934us  errors=0
+2026-09-02T12:28:32.9361861Z FINDING cpu(zl4-8192-c128-r2): utime=17 stime=840 jiffies over 10s
+2026-09-02T12:28:32.9383006Z FINDING tcp(zl4-8192-c128-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:28:32.9398243Z FINDING ops(zl4-8192-c128-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3600940 sqes=1800870 enters=242098 loop_iterations=242098 conns_accepted=128
+2026-09-02T12:28:32.9402996Z FINDING peak(zl4-8192-c128-r2): bufs_held_max=40 conns_active_max=128
+2026-09-02T12:28:46.7842710Z FINDING point(zl4-8192-c128-r3): rr conns=128 size=64: 89193 req/s  p50=1410us p99=2810us p99.9=4148us  errors=0
+2026-09-02T12:28:46.7843982Z FINDING cpu(zl4-8192-c128-r3): utime=14 stime=841 jiffies over 10s
+2026-09-02T12:28:46.7860333Z FINDING tcp(zl4-8192-c128-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:28:46.7871636Z FINDING ops(zl4-8192-c128-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3569371 sqes=1785089 enters=220202 loop_iterations=220202 conns_accepted=128
+2026-09-02T12:28:46.7877435Z FINDING peak(zl4-8192-c128-r3): bufs_held_max=40 conns_active_max=128
+2026-09-02T12:29:00.6365908Z FINDING point(zl4-8192-c512-r1): rr conns=512 size=64: 89099 req/s  p50=5762us p99=9334us p99.9=12676us  errors=0
+2026-09-02T12:29:00.6367619Z FINDING cpu(zl4-8192-c512-r1): utime=16 stime=856 jiffies over 10s
+2026-09-02T12:29:00.6383953Z FINDING tcp(zl4-8192-c512-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:29:00.6386174Z FINDING ops(zl4-8192-c512-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3569470 sqes=1786218 enters=126921 loop_iterations=126921 conns_accepted=512
+2026-09-02T12:29:00.6402694Z FINDING peak(zl4-8192-c512-r1): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:29:14.4896160Z FINDING point(zl4-8192-c512-r2): rr conns=512 size=64: 88629 req/s  p50=5793us p99=9442us p99.9=12312us  errors=0
+2026-09-02T12:29:14.4897690Z FINDING cpu(zl4-8192-c512-r2): utime=15 stime=854 jiffies over 10s
+2026-09-02T12:29:14.4914499Z FINDING tcp(zl4-8192-c512-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:29:14.4916284Z FINDING ops(zl4-8192-c512-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3551801 sqes=1777417 enters=124657 loop_iterations=124657 conns_accepted=512
+2026-09-02T12:29:14.4932976Z FINDING peak(zl4-8192-c512-r2): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:29:28.3414324Z FINDING point(zl4-8192-c512-r3): rr conns=512 size=64: 87719 req/s  p50=5861us p99=9668us p99.9=12800us  errors=0
+2026-09-02T12:29:28.3415681Z FINDING cpu(zl4-8192-c512-r3): utime=16 stime=856 jiffies over 10s
+2026-09-02T12:29:28.3432926Z FINDING tcp(zl4-8192-c512-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:29:28.3434893Z FINDING ops(zl4-8192-c512-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3515525 sqes=1759287 enters=113885 loop_iterations=113885 conns_accepted=512
+2026-09-02T12:29:28.3453179Z FINDING peak(zl4-8192-c512-r3): bufs_held_max=40 conns_active_max=512
+2026-09-02T12:29:42.2117837Z FINDING point(zl4-8192-c1024-r1): rr conns=1024 size=64: 86269 req/s  p50=11863us p99=18668us p99.9=50230us  errors=0
+2026-09-02T12:29:42.2119295Z FINDING cpu(zl4-8192-c1024-r1): utime=15 stime=855 jiffies over 10s
+2026-09-02T12:29:42.2136877Z FINDING tcp(zl4-8192-c1024-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:29:42.2138467Z FINDING ops(zl4-8192-c1024-r1): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3463074 sqes=1734626 enters=113986 loop_iterations=113986 conns_accepted=1024
+2026-09-02T12:29:42.2153899Z FINDING peak(zl4-8192-c1024-r1): bufs_held_max=41 conns_active_max=1024
+2026-09-02T12:29:56.0737577Z FINDING point(zl4-8192-c1024-r2): rr conns=1024 size=64: 85565 req/s  p50=11958us p99=18647us p99.9=46253us  errors=0
+2026-09-02T12:29:56.0747716Z FINDING cpu(zl4-8192-c1024-r2): utime=14 stime=858 jiffies over 10s
+2026-09-02T12:29:56.0758519Z FINDING tcp(zl4-8192-c1024-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:29:56.0760103Z FINDING ops(zl4-8192-c1024-r2): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3434188 sqes=1720110 enters=107654 loop_iterations=107654 conns_accepted=1024
+2026-09-02T12:29:56.0776238Z FINDING peak(zl4-8192-c1024-r2): bufs_held_max=40 conns_active_max=1024
+2026-09-02T12:30:09.9355157Z FINDING point(zl4-8192-c1024-r3): rr conns=1024 size=64: 85116 req/s  p50=12037us p99=18705us p99.9=46218us  errors=0
+2026-09-02T12:30:09.9357383Z FINDING cpu(zl4-8192-c1024-r3): utime=15 stime=853 jiffies over 10s
+2026-09-02T12:30:09.9372642Z FINDING tcp(zl4-8192-c1024-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:30:09.9374581Z FINDING ops(zl4-8192-c1024-r3): buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 cqes=3415774 sqes=1710903 enters=127904 loop_iterations=127904 conns_accepted=1024
+2026-09-02T12:30:09.9390613Z FINDING peak(zl4-8192-c1024-r3): bufs_held_max=40 conns_active_max=1024
+2026-09-02T12:30:24.0491074Z FINDING point(haproxy-c32-r1): rr conns=32 size=64: 86079 req/s  p50=358us p99=654us p99.9=1075us  errors=0
+2026-09-02T12:30:24.0492523Z FINDING cpu(haproxy-c32-r1): utime=152 stime=820 jiffies over 10s
+2026-09-02T12:30:24.0512322Z FINDING tcp(haproxy-c32-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:30:35.6393887Z FINDING point(haproxy-c32-r2): rr conns=32 size=64: 86398 req/s  p50=354us p99=640us p99.9=937us  errors=0
+2026-09-02T12:30:35.6395413Z FINDING cpu(haproxy-c32-r2): utime=154 stime=829 jiffies over 10s
+2026-09-02T12:30:35.6416166Z FINDING tcp(haproxy-c32-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:30:47.2327906Z FINDING point(haproxy-c32-r3): rr conns=32 size=64: 86162 req/s  p50=356us p99=641us p99.9=999us  errors=0
+2026-09-02T12:30:47.2329238Z FINDING cpu(haproxy-c32-r3): utime=156 stime=826 jiffies over 10s
+2026-09-02T12:30:47.2348445Z FINDING tcp(haproxy-c32-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:30:58.8186460Z FINDING point(haproxy-c128-r1): rr conns=128 size=64: 85460 req/s  p50=1426us p99=2703us p99.9=2913us  errors=0
+2026-09-02T12:30:58.8187838Z FINDING cpu(haproxy-c128-r1): utime=145 stime=814 jiffies over 10s
+2026-09-02T12:30:58.8205428Z FINDING tcp(haproxy-c128-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:31:10.4014758Z FINDING point(haproxy-c128-r2): rr conns=128 size=64: 85590 req/s  p50=1435us p99=2684us p99.9=2874us  errors=0
+2026-09-02T12:31:10.4016186Z FINDING cpu(haproxy-c128-r2): utime=145 stime=812 jiffies over 10s
+2026-09-02T12:31:10.4033523Z FINDING tcp(haproxy-c128-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:31:21.9835399Z FINDING point(haproxy-c128-r3): rr conns=128 size=64: 85437 req/s  p50=1430us p99=2729us p99.9=3045us  errors=0
+2026-09-02T12:31:21.9836735Z FINDING cpu(haproxy-c128-r3): utime=143 stime=814 jiffies over 10s
+2026-09-02T12:31:21.9852528Z FINDING tcp(haproxy-c128-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:31:33.5919290Z FINDING point(haproxy-c512-r1): rr conns=512 size=64: 85622 req/s  p50=5881us p99=7277us p99.9=8422us  errors=0
+2026-09-02T12:31:33.5919951Z FINDING cpu(haproxy-c512-r1): utime=141 stime=858 jiffies over 10s
+2026-09-02T12:31:33.5952162Z FINDING tcp(haproxy-c512-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:31:45.1996397Z FINDING point(haproxy-c512-r2): rr conns=512 size=64: 84657 req/s  p50=5960us p99=7327us p99.9=9144us  errors=0
+2026-09-02T12:31:45.1997663Z FINDING cpu(haproxy-c512-r2): utime=141 stime=858 jiffies over 10s
+2026-09-02T12:31:45.2016687Z FINDING tcp(haproxy-c512-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:31:56.8104800Z FINDING point(haproxy-c512-r3): rr conns=512 size=64: 83875 req/s  p50=6021us p99=7317us p99.9=8390us  errors=0
+2026-09-02T12:31:56.8107112Z FINDING cpu(haproxy-c512-r3): utime=142 stime=858 jiffies over 10s
+2026-09-02T12:31:56.8123322Z FINDING tcp(haproxy-c512-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:32:08.4450715Z FINDING point(haproxy-c1024-r1): rr conns=1024 size=64: 81802 req/s  p50=12348us p99=14319us p99.9=17362us  errors=0
+2026-09-02T12:32:08.4456028Z FINDING cpu(haproxy-c1024-r1): utime=143 stime=858 jiffies over 10s
+2026-09-02T12:32:08.4477808Z FINDING tcp(haproxy-c1024-r1): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:32:20.0833018Z FINDING point(haproxy-c1024-r2): rr conns=1024 size=64: 82880 req/s  p50=12246us p99=14596us p99.9=17926us  errors=0
+2026-09-02T12:32:20.0833708Z FINDING cpu(haproxy-c1024-r2): utime=144 stime=855 jiffies over 10s
+2026-09-02T12:32:20.0865695Z FINDING tcp(haproxy-c1024-r2): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
+2026-09-02T12:32:31.7190907Z FINDING point(haproxy-c1024-r3): rr conns=1024 size=64: 84589 req/s  p50=12081us p99=13574us p99.9=15071us  errors=0
+2026-09-02T12:32:31.7195594Z FINDING cpu(haproxy-c1024-r3): utime=141 stime=861 jiffies over 10s
+2026-09-02T12:32:31.7217494Z FINDING tcp(haproxy-c1024-r3): TcpRetransSegs=0 TcpExtListenOverflows=0 TcpExtListenDrops=0 TcpExtTCPTimeouts=0 TcpExtTCPLossProbes=0 
