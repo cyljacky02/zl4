@@ -49,7 +49,8 @@ at 1–2 ms, as haproxy's were. Run 33721890884, `docs/research/data/
 off a 1024-connection burst's 92 on that runner (six doublings; six grace
 periods of 12–17 ms would be 72–102, overlapping the batch's own work)
 and ~190 off a 4096-connection burst's 302 in the one clean unpresized
-rep (the other two lost a connection — issue #54; presized 111, haproxy
+rep (the other two lost a connection — issue #54, an unrelated SQE
+reservation defect fixed the same day, ADR-0001's 2026-09-03 note; presized 111, haproxy
 108; eight grace periods account for 96–136 of the 190, the remainder is
 presumably the batch serialised behind them, unmeasured). The
 "4–5× haproxy" became 1.3× cold and 1.0× warm at 0.79× the CPU. The
