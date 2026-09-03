@@ -206,6 +206,14 @@ pub const Worker = struct {
     napi_ids: [32]u32 = undefined,
     napi_ids_n: u8 = 0,
     napi_ids_warned: bool = false,
+    /// Every zero-copy send asks the kernel to report, on its notification,
+    /// whether the pages were actually sent zero-copy
+    /// (IORING_SEND_ZC_REPORT_USAGE, Linux 6.2; `zc_copied`). An older
+    /// kernel rejects the SQE with EINVAL at prep, so the first such refusal
+    /// clears this for the worker, is logged once, and the send is reissued
+    /// without the flag: zero-copy still applies, the counter just says
+    /// nothing (issue #59).
+    zc_report: bool = true,
     has_tcp: bool = false,
     has_udp: bool = false,
     draining: bool = false,

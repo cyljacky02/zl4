@@ -225,9 +225,13 @@ MED=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' "$LOGS/e
       | sort -n | awk '{v[NR] = $0} END {print v[int((NR + 1) / 2)]}')
 [ -n "$MED" ] || fail "bulk produced no rate"
 ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem)
-# Issue #59's two counters, read here first: on loopback (`lo` has
-# scatter-gather) the kernel should never copy, so zc_copied is 0 by
-# construction; zc_bytes is what the threshold carried.
+# Issue #59's two counters, read here first. zc_copied equals
+# zerocopy_sends on this rig, and that is the kernel, not a defect: a
+# packet looped to a local socket is copied at delivery
+# (__netif_receive_skb_core -> skb_orphan_frags_rx -> skb_copy_ubufs,
+# msg_zerocopy.rst's "deferred copy"), so loopback never delivers
+# zero-copy — run 33751404727 read 24775 of 24775. zc_bytes is what the
+# threshold carried; the NIC row is where zc_copied can be zero.
 ZCB=$(metric zc_bytes); ZCC=$(metric zc_copied)
 echo "FINDING #20-price: bulk median of 3 = ${MED} MB/s through the zerocopy listener (zerocopy_sends=$ZCS zc_bytes=${ZCB:-n/a} zc_copied=${ZCC:-n/a} zc_enomem=${ZEN:-n/a})"
 stop_zl4 e

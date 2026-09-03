@@ -49,8 +49,9 @@ pub const Flags = packed struct(u8) {
     paused: bool = false,
     /// Parked on the worker's buffer-starvation list.
     in_rearm: bool = false,
-    /// A zero-copy send on this direction failed with ENOMEM — the kernel's
-    /// optmem accounting refusing more pinned pages (#26). Sends fall back
+    /// A zero-copy send on this direction failed with ENOMEM — io_uring's
+    /// memlock accounting refusing more pinned pages, charged only to a
+    /// process without CAP_IPC_LOCK (#26, #59). Sends fall back
     /// to copying until a notification frees the accounting, or, with every
     /// slot already empty (nothing pending to notify), until the next kick
     /// clears the flag itself.
@@ -592,10 +593,13 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     if (slot != 0xFFFF) {
         // Ask the notification to say whether the kernel actually sent
         // from our pages: without scatter-gather on the route
-        // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway and
-        // still posts the notification, and nothing else tells us.
-        // Counted by `zc_copied`. Linux 6.2+; the README's table says so.
-        s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
+        // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway, a
+        // packet delivered to a local socket is copied at delivery (all of
+        // loopback), and both still post the notification; nothing else
+        // tells us.
+        // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
+        // flag with EINVAL and `onSend` drops it for the worker, once.
+        if (w.zc_report) s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
         w.stats.zerocopy_sends.inc();
     }
     d.send_aux = slot;
@@ -659,12 +663,24 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             // this the relay stalls until an unrelated completion or the
             // idle reap (#30).
             .INTR => kick(w, ci, dir),
+            .INVAL => if (slot < ZC_SLOTS and w.zc_report) {
+                // IORING_SEND_ZC_REPORT_USAGE is Linux 6.2: an older kernel
+                // rejects the SQE at prep, so no bytes moved and the backlog
+                // is intact. Drop the flag for this worker, say so once, and
+                // reissue: zero-copy still applies, `zc_copied` just stops
+                // meaning anything (issue #59). A second EINVAL is genuine.
+                w.zc_report = false;
+                sys.err("worker {d}: zero-copy usage reporting refused (Linux < 6.2): zc_copied stays zero and says nothing", .{w.id});
+                kick(w, ci, dir);
+            } else {
+                sys.debug("conn {d} dir {d} send failed: INVAL", .{ ci, dir });
+                w.stats.io_errors.inc();
+                beginClose(w, ci);
+            },
             .NOMEM => if (slot < ZC_SLOTS) {
-                // io_uring's memlock accounting refusing more pinned pages
-                // (`io_notif_account_mem` against RLIMIT_MEMLOCK, charged
-                // only to a process without CAP_IPC_LOCK, and only on the
-                // single-buffer SEND_ZC path; not optmem, issue #59):
-                // transient pressure, the moral equivalent of
+                // The kernel refusing more pinned pages — io_uring's memlock
+                // accounting, see `zc_enomem`'s doc in metrics.zig (#26,
+                // #59): transient pressure, the moral equivalent of
                 // ENOBUFS, not a socket failure — closing here killed
                 // healthy connections under load (#26). No bytes moved (a
                 // failed zero-copy send is all-or-nothing), the backlog is

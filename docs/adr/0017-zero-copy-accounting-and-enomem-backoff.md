@@ -31,11 +31,14 @@ still closes: it has no zero-copy accounting to blame. *(Annotated
 `io_notif_account_mem` charges `(len >> PAGE_SHIFT) + 2` pages per
 in-flight single-buffer `SEND_ZC` against `RLIMIT_MEMLOCK` through
 `__io_account_mem`, and only when `ctx->user` is set, which
-`io_uring_create` does only for a process without `CAP_IPC_LOCK`;
-`SENDMSG_ZC` charges nothing. The 65 backoffs below are read as the
-unprivileged runner user's memlock limit; a root zl4 — the rental rig's —
-cannot see this errno. The decision stands as written: transient pressure,
-back off, never close.)*
+`io_uring_create` does only for a process without `CAP_IPC_LOCK`. At
+v6.12 its one caller is the single-buffer `SEND_ZC` import and
+`SENDMSG_ZC` charges nothing; at v6.17, this rig's kernel,
+`io_send_zc_prep` charges both opcodes at prep — which is the 65 backoffs
+below (61 on the 2026-09-03 re-run, 33751404727): the rig's coalesced
+`SENDMSG_ZC` sends against the unprivileged runner user's memlock limit. A
+root zl4 — the rental rig's — cannot see this errno on either kernel. The
+decision stands as written: transient pressure, back off, never close.)*
 
 ## Predictions, committed before the measurement
 
@@ -76,6 +79,15 @@ before figure is inflated by its dead stream — the true before was lower
 still, and the isolated accounting price prediction 3 named is strictly
 unmeasurable in this A/B. What the A/B does measure is the end-to-end
 difference with #26's tax in versus out, and that is at least +22.8%.
+*(Annotated 2026-09-03, issue #59: neither number is a zero-copy number.
+On loopback every zero-copy send is copied back at delivery —
+`__netif_receive_skb_core` → `skb_orphan_frags_rx` → `skb_copy_ubufs`,
+the deferred copy msg_zerocopy.rst documents — and the first reading of
+`zl4_zc_copied` on this rig, zcrig.yml run 33751404727, was 24,775 of
+24,775 sends. Phase E prices the pins, the notifications and a kernel
+copy against the plain path's copy, on both sides of this A/B alike; the
+comparison stands, and what it says about `zerocopy_min` on a NIC is
+nothing.)*
 
 **Two of the original review predictions came out wrong, and both are
 stated here rather than folded.** The driving instruction predicted
