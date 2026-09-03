@@ -124,8 +124,13 @@ presized c1024 steady p99.9 on medians is +1.8, +1.2 and −21.6 ms — the
 last because two presized reps of the third carry a ~60 ms steady event
 (steady max 71.5 / 78.1 ms) that the second A/B's r3 also had and no
 unpresized rep on that class has: three of six against none of six, too
-few to call, no mechanism, an open observation on #52. The arithmetic
-still predicts a lift; the data puts it under this rig's tail noise.)*
+few to call, no mechanism, an open observation on #52. A fourth run with
+haproxy as a third variant (`findings-ab4.log`, P24) added no such rep
+for either zl4 binary and one for haproxy (steady p99.9 64.0 ms, max
+73.2, the same shape), which makes it the runner's event; on that class
+the count stands at presized 3 of 9, unpresized 0 of 9, haproxy 1 of 6.
+The arithmetic still predicts a lift; the data puts it under this rig's
+tail noise.)*
 
 **Revalidated on writing (2026-09-03):** `sys.presizeFdTable` runs from
 `main.run` immediately after `raiseFileLimit`/`raiseMemlockLimit` and

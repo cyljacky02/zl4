@@ -93,6 +93,47 @@ must-stay-zero counter zero, `bufs_held` home after every rep. Not
 measured here: haproxy, the 8192 variant, any point above c1024, or the
 burst rig, which still runs in block order.
 
+`findings-ab4.log` is run 33739903775
+(<https://github.com/cyljacky02/zl4/actions/runs/33739903775>), the
+pre-merge CI run of the branch's final rig code (`bench/tail.sh` as of
+9174a22, which rotates the variant list one place per rep; the branch
+head 9f2bffe is docs-only after it) with the first A/B's variant set,
+`VARIANTS="zl4-2048 zl4-nopre haproxy"`, `ORDER=rep`. Predictions P24
+were posted on #52 before the run; the tally is the comment after it.
+The rotation ran as written: at every point the timestamps show
+`zl4-2048 zl4-nopre haproxy` in rep 1, `zl4-nopre haproxy zl4-2048` in
+rep 2, `haproxy zl4-2048 zl4-nopre` in rep 3, adjacent members 14 s
+apart. The runner is the slow class by zl4's c32 rate (41.2–42.0k) and
+slower than ab2/ab3 at c1024 (zl4 37.0–38.6k against 41–46k; haproxy's
+c32 40.3–41.5k against the split run's 45.2–45.9k), so every cohort is
+larger than in the earlier A/Bs (presized c1024 cohort p50 39.9–50.4 ms
+against 23.6–35.8 in ab3). Per pair, zl4-nopre ÷ zl4-2048 in req/s: c32
+0.996 / 1.008 / 0.986, c128 0.918 / 0.992 / 1.001, c512 1.012 / 0.996 /
+0.985, c1024 0.971 / 0.981 / 0.999 — the median pair ratio within 2% of
+1.00 at every point (0.981–0.996) and within 1% in stime, no first-of-pair
+effect (rep 2, where zl4-nopre led, is in the middle at c512 and c1024),
+so P22(a) holds a second time in this order, with haproxy leading in
+turn. The c128 r1 pair (0.918) is a zl4-nopre rep that also used 6% less
+CPU (823 against 876 jiffies): starved of the core, not costlier. The
+latency ranges predicted from the faster class mostly did not fit this
+runner and are stated as failed on #52: haproxy's c1024 rep 2 had a
+cohort p50 of 29.2 ms and a cohort p99 of 1,140 ms, and its whole-run
+p99.9 (193 ms) read that cohort at 5.04× its steady 38.3 — ADR-0010's
+rule on haproxy's side, its first such rep in the record; zl4-nopre's
+c512 whole-run ÷ steady was 1.72 / 1.00 / 2.32 (rep 2's cohort p50 24.9
+ms sat under the steady tail); zl4-2048's c1024 rep 2 read its own
+cohort at 1.16× (cohort p50 50.4 ms over a steady p99.9 of 43.5). The
+cohort result itself held (c1024 cohort p50 ratios 2.09 / 2.05 / 2.56,
+zl4-nopre whole-run 1.78–2.35× steady at c1024). The ~60 ms steady event:
+by steady p99.9 above 55 ms at c1024, presized 0 of 3, unpresized 0 of 3,
+**haproxy 1 of 3** (rep 3: 64.0 ms, max 73.2, the shape the presized zl4
+reps had), which makes it the runner's event; the count on the slow class
+stands at presized 3 of 9, unpresized 0 of 9, haproxy 1 of 6. Rig
+health: no `discard`, no `RIG-BROKEN`, `errors=0` in all 36 reps, every
+TCP delta zero, every must-stay-zero counter zero, `bufs_held` home after
+every rep. Not measured here: the 8192 variant, any point above c1024,
+or the burst rig.
+
 Environment facts that gate reproduction:
 
 - 2 cores, unpinned layout (proxies still pin themselves to cpu 0), kernel
@@ -103,7 +144,8 @@ Environment facts that gate reproduction:
   not follow (38.9–43.8k against 39.6–40.9k) while zl4 did (47.3–52.1k
   against 41.7–42.5k) — the reason `findings-ab.log` exists.
 - Rig health: no `discard`, no `RIG-BROKEN`, `errors=0` in every rep (36
-  in `findings.log` and `findings-ab.log`, 24 in the two-variant A/Bs),
+  in `findings.log`, `findings-ab.log` and `findings-ab4.log`, 24 in the
+  two-variant A/Bs),
   every TCP delta zero, every zl4 counter that must stay zero at zero,
   `bufs_held` home after every rep.
 
