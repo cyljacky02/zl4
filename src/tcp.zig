@@ -254,7 +254,9 @@ fn startConnect(w: *Worker, ci: u32) void {
 
     // The connect and its linked timeout come from one reservation:
     // acquiring an entry can flush the ring, and a flush takes every entry
-    // handed out so far, whether or not it has been filled in (#54).
+    // handed out so far, whether or not it has been filled in (#54). The
+    // pair is all or nothing: a ring that cannot seat both fails the
+    // connection here, where it used to issue a connect with no deadline.
     const pair: [2]?*linux.io_uring_sqe = if (l.cfg.connect_timeout_ms > 0)
         (if (w.reserve(2)) |p| .{ p[0], p[1] } else .{ null, null })
     else
