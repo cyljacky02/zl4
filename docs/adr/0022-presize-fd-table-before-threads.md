@@ -128,7 +128,8 @@ few to call, no mechanism, an open observation on #52. A fourth run with
 haproxy as a third variant (`findings-ab4.log`, P24) added no such rep
 for either zl4 binary and one for haproxy (steady p99.9 64.0 ms, max
 73.2, the same shape), which makes it the runner's event; on that class
-the count stands at presized 3 of 9, unpresized 0 of 9, haproxy 1 of 6.
+the count stands at presized 3 of 9, unpresized 0 of 15 (the split
+run's six included), haproxy 1 of 6.
 The arithmetic still predicts a lift; the data puts it under this rig's
 tail noise.)*
 
