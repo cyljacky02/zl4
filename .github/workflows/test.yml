@@ -1,0 +1,28 @@
+name: test
+
+# Unit tests only (`zig build test`, the same step bench.yml runs before its
+# benchmark), so a branch can get a red/green verdict in a minute or two
+# instead of a bench run. Dispatch only:
+#   gh workflow run test.yml --ref <branch>
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Toolchain and kernel
+        run: |
+          zig version
+          uname -r
+
+      - name: Unit tests
+        run: zig build test

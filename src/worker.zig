@@ -833,3 +833,56 @@ test "user_data round-trips every field" {
     try std.testing.expectEqual(@as(u16, 0x9876), back.aux);
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(UD));
 }
+
+// Issue #54. `sqe()` makes room by submitting the ring, and a submit flushes
+// every reserved slot whether or not its caller has filled it in yet. A
+// caller that reserves two slots one after the other (`tcp.startConnect`:
+// the connect and its linked timeout) can therefore have the first one go
+// to the kernel as whatever its memory held, and the request it then
+// writes into that slot is never submitted. Reproduced at the seam: an
+// eight-entry ring, seven filled, the eighth reserved and left blank, and
+// a ninth reservation forcing the flush.
+test "a second reservation at a full ring does not flush the first one unfilled" {
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = try linux.IoUring.init(8, 0);
+    defer w.ring.deinit();
+
+    var i: u32 = 0;
+    while (i < 7) : (i += 1) {
+        const s = w.sqe() orelse return error.SubmissionQueueFull;
+        s.prep_nop();
+        s.user_data = 1;
+    }
+    // The ring is now full. `first` is reserved but not yet filled in when
+    // `second` is reserved, exactly as in startConnect.
+    const first = w.sqe() orelse return error.SubmissionQueueFull;
+    const second = w.sqe() orelse return error.SubmissionQueueFull;
+    first.prep_nop();
+    first.user_data = 0xA;
+    second.prep_nop();
+    second.user_data = 0xB;
+    _ = try w.ring.submit();
+
+    // NOPs complete inside the submit, so everything is already in the CQ.
+    var seen_first = false;
+    var seen_second = false;
+    var stale: u32 = 0;
+    var total: u32 = 0;
+    while (w.ring.cq_ready() > 0) {
+        const cqe = try w.ring.copy_cqe();
+        total += 1;
+        switch (cqe.user_data) {
+            0xA => seen_first = true,
+            0xB => seen_second = true,
+            1 => {},
+            // The slot's previous content, replayed under whatever user_data
+            // it held: a fresh ring's memory is zero.
+            else => stale += 1,
+        }
+    }
+    try std.testing.expect(seen_first);
+    try std.testing.expectEqual(@as(u32, 0), stale);
+    try std.testing.expect(seen_second);
+    try std.testing.expectEqual(@as(u32, 9), total);
+}
