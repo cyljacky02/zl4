@@ -26,9 +26,9 @@ single-threaded generator is the fd table. The kernel grows it by doubling
 (fs/file.c `expand_files` → `expand_fdtable`), and `expand_fdtable` calls
 `synchronize_rcu()` on every doubling once `files->count > 1`, i.e. once
 the process has more than one thread. zl4 always has (main, workers, health,
-stats). A grace period on the 2-vCPU Azure runner class the A/B ran on is
-12–17 ms, and every connection whose accept or connect lands inside it
-waits.
+stats). A grace period on the 2-vCPU Azure runner the A/B ran on is
+12–17 ms (the stall each `slowest:` cluster below shows), and every
+connection whose accept or connect lands inside it waits.
 
 The generator's `slowest:` field made it falsifiable before the fix ran:
 the five slowest connections of an unpresized zl4, cold, 1 ms apart, were
@@ -45,10 +45,13 @@ at 1–2 ms, as haproxy's were. Run 33721890884, `docs/research/data/
 | burst: cohort p50 | 92 ms | 32 ms | 25 ms |
 | burst: CPU per connection | 83 µs | 81 µs | 103 µs |
 
-**The burst number was mostly the grace periods.** Six doublings inside a
-1024-connection burst were ~60 of its 92 ms on that runner; eight inside a
-4096-connection one were ~190 of 302 in the one clean unpresized rep (the
-other two lost a connection — issue #54; presized 111, haproxy 108). The
+**The burst number was mostly the grace periods.** Presizing took 60 ms
+off a 1024-connection burst's 92 on that runner (six doublings; six grace
+periods of 12–17 ms would be 72–102, overlapping the batch's own work)
+and ~190 off a 4096-connection burst's 302 in the one clean unpresized
+rep (the other two lost a connection — issue #54; presized 111, haproxy
+108; eight grace periods account for 96–136 of the 190, the remainder is
+presumably the batch serialised behind them, unmeasured). The
 "4–5× haproxy" became 1.3× cold and 1.0× warm at 0.79× the CPU. The
 fraction is one runner class's; the tail rig's cross-class drop at c1024
 was 76–90 → 14–28 ms. What remains of #52's
@@ -63,7 +66,7 @@ table's growth policy is the kernel's; the only thing userspace controls is
 one `dup2`, one table allocation and one log line at startup: the kernel
 rounds the table to a power of two, so `2 × 20000 + 128` (the tail rig's
 `max_conns`) is 65536 entries, 512 KiB plus bitmaps, and the default
-`max_conns 65536` is 131072 entries, 1 MiB; RSS rigs should expect that
+`max_conns 65536` (131200 wanted) is 262144 entries, 2 MiB; RSS rigs should expect that
 much more resident from the start rather than grown under load. With `RLIMIT_NOFILE` below the wanted size the presize
 stops at the limit and says nothing — `raiseFileLimit` runs first, so that
 is the hard limit, and the log line then shows the smaller reach.
@@ -86,11 +89,13 @@ no-op but not wrong. A deployment that must run with `max_conns` above what
 p99.9 result reproduces same-population: unpresized, zl4's c1024
 whole-run p99.9 is 1.44–1.92× its steady one and its cohort p50 61–71 ms;
 presized, 1.00× and 16–27 ms, haproxy unchanged. The steady p99.9 itself
-also moves: six grace periods of 12–17 ms inside a 10 s rep delay ~0.9%
-of its samples, which is p99.9 territory, and the unpresized reps' steady
-p99.9 (34–49 ms) sits above the presized ones' (33–35). What did not
-come out as predicted is throughput: the unpresized binary was 5–13%
-*ahead* at c512/c1024 in that job, where "within 3%" was predicted. The
+also moves, and the arithmetic says why it would: six grace periods of
+the burst runner's 12–17 ms inside a 10 s rep would delay 0.7–1.0% of
+its samples, which is p99.9 territory, and the unpresized reps' steady
+p99.9 (34–49 ms) does sit above the presized ones' (33–35). What did not
+come out as predicted is throughput: the unpresized binary was *ahead*
+at c512/c1024 in that job — 11.6% and 6.7% on medians, 2–16% across
+per-rep pairs — where "within 3%" was predicted. The
 rig runs its variants one after the other, so runner drift over the
 minutes between them is not separable from an effect, and the presized
 binary's own spread across two runs covers most of the gap; the

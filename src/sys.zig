@@ -201,7 +201,8 @@ pub fn raiseFileLimit() u64 {
 /// each stalling whichever connections arrive during it (issue #52,
 /// ADR-0022). A dup2 onto the highest fd wanted sizes the table in one step,
 /// and with no other thread yet there is no grace period to wait for.
-/// Returns the number of descriptors the table now holds, or 0 when the
+/// Returns the descriptor count asked for (the kernel rounds the table up
+/// to a power of two beyond it), or 0 when the
 /// limit is too small to matter or the socket/dup2 failed (logged by the
 /// caller's silence: no "presized" line at startup).
 pub fn presizeFdTable(want: u64) u64 {
