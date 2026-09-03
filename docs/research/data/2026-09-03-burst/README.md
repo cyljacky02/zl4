@@ -91,6 +91,43 @@ here). *(Noted 2026-09-03, later the same day, when the option landed.)*
   (`discard`) are issue #54, `../2026-09-03-fix54/`. The tally is the #52
   comment after the run. *(Listed 2026-09-03, later the same day: the
   log was committed in 8035a2a without an entry here.)*
+- `findings-run4.log` — run 33745004785 at e559c97 on branch
+  `bench/burst-order`, the pre-merge CI run of the rig's `ORDER` option
+  in its default, **rep-major order** (`order=rep`, every other input
+  default: `findings.log`'s sweep, 108 reps, no warm burst, on the
+  presized binary with the #54 fix). Predictions P25 were posted on #52
+  before the run; the tally is the comment after it. The rotation ran as
+  written: at every one of the 12 points the timestamps show `direct
+  zl4-2048 haproxy` in rep 1, `zl4-2048 haproxy direct` in rep 2,
+  `haproxy direct zl4-2048` in rep 3, neighbouring targets 1–9 s apart
+  (95–195 s in `findings.log`); the same target's reps are now a sweep
+  apart, 124–150 s. The runner is run 1's faster class (direct's backend
+  22.2–22.8 µs per connection against 21.6–23.4 there; haproxy's c1024
+  stagger-0 CPU per connection 75.0–75.6 against 73.1–75.3), the first
+  presized burst data on it. Rig health: no `discard`, no `drain`, no
+  `RIG-BROKEN`, `errors=0 incomplete=0` in all 108 reps, every TCP delta
+  zero, `cq_overflow` and `sq_full` zero in all 36 zl4 reps, `bufs_held`
+  home after every rep. Stagger-0 cohort p50, medians over 3 reps,
+  zl4-2048 / haproxy / direct: c128 5.2 / 2.3 / 0.8 ms, c512 6.3 / 8.1 /
+  3.1, c1024 28.9 / 15.8 / 6.5, c4096 97.8 / 63.2 / 32.3 — against
+  `findings.log`'s unpresized zl4 on the same class, 9.1 / 37.8 / 76.4 /
+  262.9 (another job, compared by the direct floor). zl4's CPU per
+  connection is 0.77–0.84× haproxy's on the median of the paired ratios
+  at every stagger-0 point; at c1024 and c4096 the three paired ratios
+  span 0.028 and 0.023, with the rep in which zl4 led the extreme by
+  0.004 and 0.022 — no position effect resolvable. At stagger 1000 the
+  presized zl4's c1024 cohort p99 is 0.81–1.17 ms and its max 1.72–3.19
+  (unpresized on this class, `findings.log`: 5.4–9.8 / 10.7–15.8);
+  haproxy's 0.44–1.13 / 0.86–2.28. Two of P25's clauses failed, both
+  absolute shapes drawn from the slow class: zl4's c1024 stagger-0 rep 2
+  has min÷p50 0.00 — its min is 44 µs, a connection whose handshake
+  completed as the batch was completing (last connect 38.5 ms, first
+  completion 38.9) and was served at once, direct's shape (min 51 µs);
+  the batch itself is still tight, max − p50 5.9 ms — and the c4096
+  stagger-0 cohort p50 ratio zl4-2048 ÷ haproxy is 1.55 on medians
+  against 0.7–1.5 predicted from run 3's 1.03 on the slow class: on this
+  class haproxy's c4096 burst is 63 ms against 108 there, zl4's presized
+  98 against 111.
 
 Two things run 1 settles and one it opens. zl4's burst cost is
 ordering, not CPU: 0.8× haproxy's CPU per setup in every regime, but every
