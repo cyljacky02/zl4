@@ -589,7 +589,15 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
 
     s.user_data = sendUd(ci, dir, c.gen, slot);
-    if (slot != 0xFFFF) w.stats.zerocopy_sends.inc();
+    if (slot != 0xFFFF) {
+        // Ask the notification to say whether the kernel actually sent
+        // from our pages: without scatter-gather on the route
+        // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway and
+        // still posts the notification, and nothing else tells us.
+        // Counted by `zc_copied`. Linux 6.2+; the README's table says so.
+        s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
+        w.stats.zerocopy_sends.inc();
+    }
     d.send_aux = slot;
     d.flags.send_busy = true;
     c.refs += 1;
@@ -601,6 +609,10 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     // Second completion of a zero-copy send: the kernel is done with the pages.
     if ((cqe.flags & linux.IORING_CQE_F_NOTIF) != 0) {
+        // With IORING_SEND_ZC_REPORT_USAGE set at submission, `res` is a
+        // flag word here: bit 31 says the kernel copied at least part of
+        // the send instead of pinning our pages.
+        if ((@as(u32, @bitCast(cqe.res)) & linux.IORING_NOTIF_USAGE_ZC_COPIED) != 0) w.stats.zc_copied.inc();
         if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
             // The released bytes leave the backlog bound only now (#20):
             // until this notification they were pinned relay memory exactly
@@ -648,8 +660,11 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             // idle reap (#30).
             .INTR => kick(w, ci, dir),
             .NOMEM => if (slot < ZC_SLOTS) {
-                // MSG_ZEROCOPY's optmem accounting refusing more pinned
-                // pages: transient pressure, the moral equivalent of
+                // io_uring's memlock accounting refusing more pinned pages
+                // (`io_notif_account_mem` against RLIMIT_MEMLOCK, charged
+                // only to a process without CAP_IPC_LOCK, and only on the
+                // single-buffer SEND_ZC path; not optmem, issue #59):
+                // transient pressure, the moral equivalent of
                 // ENOBUFS, not a socket failure — closing here killed
                 // healthy connections under load (#26). No bytes moved (a
                 // failed zero-copy send is all-or-nothing), the backlog is
@@ -678,6 +693,9 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     // A zero-copy submission that reported no pending notification owns
     // nothing, so its buffers are reclaimed inline like an ordinary send.
+    // Its bytes still went out on a zero-copy submission and are counted
+    // as such: `zc_bytes` measures what the knob was asked to carry.
+    if (slot < ZC_SLOTS) w.stats.zc_bytes.add(@intCast(cqe.res));
     const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
     zcHeld(w, dir).add(consume(w, d, @intCast(cqe.res), hold));
     c.last_ms = w.now;

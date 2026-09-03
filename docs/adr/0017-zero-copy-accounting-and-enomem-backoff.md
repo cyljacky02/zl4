@@ -26,7 +26,16 @@ Previously every non-peer errno closed the connection: four healthy
 connections killed in the first second of the rig's phase A, counted as
 `io_errors` (the counter the README says to investigate), errno visible
 only at `log debug`. Counted by `zl4_zc_enomem`. A *plain* send's ENOMEM
-still closes: it has no zero-copy accounting to blame.
+still closes: it has no zero-copy accounting to blame. *(Annotated
+2026-09-03, issue #59: the limit is not optmem. Read from v6.12,
+`io_notif_account_mem` charges `(len >> PAGE_SHIFT) + 2` pages per
+in-flight single-buffer `SEND_ZC` against `RLIMIT_MEMLOCK` through
+`__io_account_mem`, and only when `ctx->user` is set, which
+`io_uring_create` does only for a process without `CAP_IPC_LOCK`;
+`SENDMSG_ZC` charges nothing. The 65 backoffs below are read as the
+unprivileged runner user's memlock limit; a root zl4 — the rental rig's —
+cannot see this errno. The decision stands as written: transient pressure,
+back off, never close.)*
 
 ## Predictions, committed before the measurement
 
