@@ -238,7 +238,7 @@ signal blocked in every other thread so only one observes it):
 | `SINGLE_ISSUER`, `DEFER_TASKRUN`, send-with-address | 6.0 |
 | Multishot `recvmsg` (UDP listener) | 6.0 |
 | `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 |
-| `zerocopy_min` as shipped (every zero-copy send asks for usage reporting, `IORING_SEND_ZC_REPORT_USAGE`) | 6.2 |
+| `zl4_zc_copied` (every zero-copy send asks for usage reporting, `IORING_SEND_ZC_REPORT_USAGE`; an older kernel refuses it once per worker, logged, and zero-copy carries on with the counter meaningless) | 6.2 |
 
 6.0 or newer is the practical floor. Ring setup falls back gracefully if the
 modern flags are rejected, but the UDP path needs 6.0.
@@ -416,13 +416,12 @@ or connections will spend their time parked on buffer exhaustion.
 **`zerocopy_min`** is off by default. Zero-copy transmit wins on bulk transfer
 and loses on small writes, where page pinning costs more than the copy. Start
 around 64k if your traffic is large objects. Two counters say whether it is
-delivering: `zl4_zc_copied` (the kernel copied anyway — no scatter-gather on
-the route) and `zl4_zc_enomem` (the pins refused; see the metrics table). A
-process without `CAP_IPC_LOCK` is charged `RLIMIT_MEMLOCK` per in-flight
-single-buffer zero-copy send, and zl4 only lifts the soft limit to the hard
-one at startup. What it buys per core on a NIC is issue #59's measurement;
-until that lands, the first sentence is the loopback defect rig's reading,
-not a per-core figure.
+delivering: `zl4_zc_copied` (the kernel copied anyway: no scatter-gather on
+the route, or a packet delivered to a local socket — on loopback that is
+every send) and `zl4_zc_enomem` (the pins refused: a process without
+`CAP_IPC_LOCK` is charged `RLIMIT_MEMLOCK`, and zl4 only lifts the soft
+limit to the hard one at startup). What it buys per core is unmeasured until
+issue #59's NIC row; no loopback number can measure it.
 
 **`presize_fds`** (default `on`) sizes the process's fd table for
 `max_conns` at startup, before any thread exists. Left to grow on demand,
@@ -525,9 +524,9 @@ across workers. Counters worth watching:
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |
-| `zl4_zc_enomem` | Zero-copy sends the kernel refused with ENOMEM, retried as copying sends. On 6.12 that is io_uring's memlock accounting, not optmem: `(len/4096 + 2)` pages per in-flight single-buffer `SEND_ZC` charged against `RLIMIT_MEMLOCK`, only for a process without `CAP_IPC_LOCK` (`SENDMSG_ZC` charges nothing; root is never charged). Sustained growth means zero-copy is being paid for and not delivered: raise the hard `RLIMIT_MEMLOCK` (zl4 lifts the soft limit to it at startup), grant `CAP_IPC_LOCK`, or raise `zerocopy_min`. |
+| `zl4_zc_enomem` | Zero-copy sends the kernel refused with ENOMEM, retried as copying sends. That is io_uring's memlock accounting, not optmem: `(len >> PAGE_SHIFT) + 2` pages per in-flight zero-copy send charged against `RLIMIT_MEMLOCK`, only for a process without `CAP_IPC_LOCK` (root in the init namespace has it and is never charged). Which sends are charged depends on the kernel — at 6.12 only single-buffer `SEND_ZC`, at 6.17 both opcodes; `zl4_zc_enomem`'s doc in `src/metrics.zig` cites the lines. Sustained growth means zero-copy is being paid for and not delivered: raise the hard `RLIMIT_MEMLOCK` (zl4 lifts the soft limit to it at startup), grant `CAP_IPC_LOCK`, or raise `zerocopy_min`. |
 | `zl4_zc_bytes` | Bytes sent on zero-copy submissions, counted at the byte-count completion. Against `zl4_bytes_up + zl4_bytes_down` it is the share of relayed bytes that went zero-copy. |
-| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`: the kernel copied at least part of that send instead of pinning the pages (no scatter-gather on the route, typically). Should be zero wherever `zerocopy_min` is set; non-zero means the copy is being paid for and the pin on top of it. |
+| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`: the kernel copied at least part of that send instead of sending from the pinned pages — no scatter-gather on the route, or a packet delivered to a local socket, which the kernel always copies (on loopback this counter equals `zl4_zerocopy_sends`, so a loopback rig cannot price the knob). Should be zero on a NIC wherever `zerocopy_min` is set; non-zero means the copy is being paid for and the pin on top of it. |
 
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
 worker, so a skewed deal from the reuseport hash shows up in the metrics

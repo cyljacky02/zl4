@@ -74,13 +74,19 @@ pub const Stats = struct {
     /// how often that happens.
     zc_partial: Counter = .{},
     /// Zero-copy sends the kernel refused with ENOMEM and that were retried
-    /// as copying sends (#26). On 6.12 the refusal is io_uring's memlock
-    /// accounting — `io_notif_account_mem` charges (len/4096 + 2) pages per
-    /// in-flight single-buffer SEND_ZC against RLIMIT_MEMLOCK, only for a
-    /// process without CAP_IPC_LOCK; SENDMSG_ZC charges nothing and root is
-    /// never charged (issue #59) — not optmem. Sustained growth means the
-    /// workload pins pages faster than notifications return them:
-    /// zero-copy is being paid for and not delivered.
+    /// as copying sends (#26). The refusal is io_uring's memlock accounting,
+    /// not optmem (issue #59; this comment is the one home for the reading):
+    /// notif.h's `io_notif_account_mem` charges (len >> PAGE_SHIFT) + 2
+    /// pages per in-flight zero-copy send against RLIMIT_MEMLOCK through
+    /// rsrc.c's `__io_account_mem`, only when the ring has a `ctx->user`,
+    /// which io_uring_create sets only for a process without CAP_IPC_LOCK
+    /// (root in the init namespace has it). Which sends are charged moved
+    /// between kernels: at v6.12 its one caller is `io_send_zc_import`'s
+    /// non-fixed path — single-buffer SEND_ZC only, SENDMSG_ZC charges
+    /// nothing — and at v6.17 `io_send_zc_prep` charges both opcodes'
+    /// non-fixed paths at prep. Sustained growth means the workload pins
+    /// pages faster than notifications return them: zero-copy is being paid
+    /// for and not delivered.
     zc_enomem: Counter = .{},
     /// Payload bytes the kernel reported sent on zero-copy submissions,
     /// counted at the byte-count completion so a partial send counts once.
@@ -89,7 +95,9 @@ pub const Stats = struct {
     zc_bytes: Counter = .{},
     /// Zero-copy notifications reporting IORING_NOTIF_USAGE_ZC_COPIED: the
     /// kernel fell back to copying for at least part of that send (no
-    /// scatter-gather on the route, or the socket refused it). Requested
+    /// scatter-gather on the route, or a packet delivered to a local socket,
+    /// which the receive path always copies — every send, on loopback:
+    /// `skb_orphan_frags_rx` in `__netif_receive_skb_core`). Requested
     /// with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2).
     /// Must stay zero where zero-copy is meant to be delivering; a non-zero
     /// value means the copy is being paid for and the pin on top of it.

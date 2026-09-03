@@ -73,7 +73,9 @@ info)
   # CAP_IPC_LOCK; uid 0 in the init namespace has it).
   echo "--- init_on_alloc / memlock ---"
   echo "  cmdline: $(grep -o 'init_on_alloc=[0-9]' /proc/cmdline || echo 'init_on_alloc unset')  config: $(grep -E '^(# )?CONFIG_INIT_ON_ALLOC_DEFAULT_ON' "/boot/config-$(uname -r)" 2>/dev/null || echo 'CONFIG_INIT_ON_ALLOC_DEFAULT_ON not found')"
-  echo "  memlock soft=$(ulimit -S -l) hard=$(ulimit -H -l) (KiB, or unlimited)  uid=$(id -u)"
+  # CAP_IPC_LOCK is bit 14 of CapEff; a process holding it is never charged.
+  CAPEFF=$(awk '/^CapEff:/ { print $2 }' /proc/self/status)
+  echo "  memlock soft=$(ulimit -S -l) hard=$(ulimit -H -l) (KiB, or unlimited)  uid=$(id -u)  cap_ipc_lock=$(( (0x${CAPEFF:-0} >> 14) & 1 ))"
   echo "--- irqs ---"; grep -E "$IF|virtio[0-9]+-(input|output)" /proc/interrupts | sed 's/^/  /'
   echo "--- irqbalance ---"
   if pgrep -x irqbalance >/dev/null; then echo "  RUNNING — will fight IRQ pinning"; else echo "  not running"; fi
@@ -594,7 +596,7 @@ ops)
       # the share of relayed bytes that did, and the three ways it fails to
       # deliver (the kernel copied anyway, the pins refused, a partial).
       zb = v["zl4_zc_bytes"] + 0; rb = v["zl4_bytes_up"] + v["zl4_bytes_down"]
-      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zc_sends=%d zc_bytes=%d zc_share=%.2f zc_copied=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
+      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.2f zc_copied=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
         b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
         v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
         v["zl4_sq_full"], v["zl4_napi_ids_tracked"], \

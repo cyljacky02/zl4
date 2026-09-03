@@ -67,7 +67,10 @@ hazards keep happening and keep being defused, which is the counter doing
 its job. Phase E sat at 1602–1749 MB/s, straddling
 the floor of the runner era's 1617–1951 band (a 0.9% undershoot at the
 low end, which two samples cannot resolve — prediction 3 asked for
-nothing resolvable, and nothing is). `bufs_held` returned to zero after every hold phase — no
+nothing resolvable, and nothing is). *(Annotated 2026-09-03: no loopback
+phase E is zero-copy delivery — every send there is copied back at
+delivery, ADR-0017's note of the same date; the band is a regression band,
+not a zero-copy price.)* `bufs_held` returned to zero after every hold phase — no
 deferred release leaked — and the stale counters stayed zero throughout.
 The corrupt-id classifier never had anything to name. Both mechanisms are
 closed; the verifier that found them stays in the rig as their permanent

@@ -81,8 +81,12 @@ SIZE=${SIZE:-64}
 BULK_MB=${BULK_MB:-256}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
+# The zl4 family: one binary, one generated config each, told apart by the
+# directive(s) appended and proved by zl4's own log line at start.
+ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4last"
+is_zl4() { case " $ZL4_MODES " in *" $1 "*) return 0 ;; esac; return 1; }
 for m in $ORDER; do
-  case "$m" in zl4|zl4b|zl4zc|zl4zcb|zl4last|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
+  case "$m" in nginx|haproxy) ;; *) is_zl4 "$m" || { echo "unknown contender '$m' in ORDER" >&2; exit 1; } ;; esac
 done
 if [ "$WORKLOAD" = rr ]; then SS_SAMPLES=${SS_SAMPLES:-3}; else SS_SAMPLES=${SS_SAMPLES:-0}; fi
 case "$SS_SAMPLES" in ''|*[!0-9]*) echo "SS_SAMPLES must be a non-negative integer, got '$SS_SAMPLES'" >&2; exit 1 ;; esac
@@ -196,6 +200,21 @@ scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP"/threeway-* "$PROXY_SS
 rm -rf "$TMP"
 
 stop_proxy() { $SSH "$PROXY_SSH" "bash $RPROXY stop tw" >/dev/null 2>&1; }
+# Every zl4-family contender starts the same way: its generated config, then
+# zl4's own log line for each knob it carries, as for nic.sh's busy-poll
+# cases. On rr the bundle and zero-copy counters stay zero by construction
+# (64 B never spans a buffer or reaches the threshold), so without the line
+# a variant's rr row could be a `zl4` row under another name. Whether bulk
+# then crossed the zero-copy threshold is a separate check on the ops line.
+start_zl4() { # MODE CONF [REQUIRED-LOG-LINE]...
+  local mode=$1 conf=$2 line
+  shift 2
+  $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/$conf $W" >/dev/null || return 1
+  for line in "$@"; do
+    $SSH "$PROXY_SSH" "grep -q '$line' /tmp/nic-tw.log" 2>/dev/null \
+      || { echo "    !! $mode: zl4 did not report '$line'; dropping this run" >&2; stop_proxy; return 1; }
+  done
+}
 
 # --- one measurement ---------------------------------------------------------
 run_once() {
@@ -208,24 +227,10 @@ run_once() {
     || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; }
 
   case "$mode" in
-    zl4|zl4last) $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4.conf $W" >/dev/null || return 1 ;;
-    zl4b)    $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4b.conf $W" >/dev/null || return 1
-             # The knob's proof of application is zl4's own log line, as for
-             # nic.sh's busy-poll cases: on rr the bundle counters stay zero by
-             # construction (64 B never spans a buffer), so without this a
-             # `zl4b` rr row could be a `zl4` row under another name.
-             $SSH "$PROXY_SSH" "grep -q 'recv bundles:' /tmp/nic-tw.log" 2>/dev/null \
-               || { echo "    !! zl4b: zl4 did not report recv bundles enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
-    zl4zc)   $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4zc.conf $W" >/dev/null || return 1
-             # Same discipline: the zero-copy counters are zero by construction
-             # on rr (64 B never reaches the threshold), so the listener's log
-             # line is the proof the knob applied. Whether bulk then crossed
-             # the threshold is checked after the run, on the ops line.
-             $SSH "$PROXY_SSH" "grep -q 'zero-copy transmit:' /tmp/nic-tw.log" 2>/dev/null \
-               || { echo "    !! zl4zc: zl4 did not report zero-copy transmit enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
-    zl4zcb)  $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4zcb.conf $W" >/dev/null || return 1
-             $SSH "$PROXY_SSH" "grep -q 'zero-copy transmit:' /tmp/nic-tw.log && grep -q 'recv bundles:' /tmp/nic-tw.log" 2>/dev/null \
-               || { echo "    !! zl4zcb: zl4 did not report both zero-copy transmit and recv bundles enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
+    zl4|zl4last) start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
+    zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
+    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit:' || return 1 ;;
+    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit:' 'recv bundles:' || return 1 ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -286,9 +291,7 @@ run_once() {
   # failed scrape is `?` on the line, not a dropped run — the throughput
   # figure does not depend on it — but it is never a zero.
   local OPS="n/a"
-  case "$mode" in
-    zl4|zl4b|zl4zc|zl4zcb|zl4last) OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?" ;;
-  esac
+  if is_zl4 "$mode"; then OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?"; fi
 
   local REP TCPP SSS
   REP=$($SSH "$PROXY_SSH" "bash $RPROXY report tw $W" 2>/dev/null) || { stop_proxy; return 1; }
@@ -298,15 +301,15 @@ run_once() {
   stop_proxy
 
   # A zero-copy contender's bulk row is only a zero-copy row if bulk crossed
-  # the threshold: `zc_sends=0` on its ops line is the knob applied and never
-  # engaged, and the row would be a plain zl4 row under another name — dropped
-  # as a FINDING, its ops line in the message. A failed scrape stays `?` on
-  # the line, as for every other counter: unknown, not zero. rr rows are
-  # exempt by construction.
+  # the threshold: `zerocopy_sends=0` on its ops line is the knob applied and
+  # never engaged, and the row would be a plain zl4 row under another name —
+  # dropped as a FINDING, its ops line in the message. A failed scrape stays
+  # `?` on the line, as for every other counter: unknown, not zero. rr and
+  # churn rows are exempt by construction (the case matches bulk only).
   case "$mode/$WORKLOAD" in
     zl4zc/bulk|zl4zcb/bulk)
       case " $OPS " in
-        *" zc_sends=0 "*)
+        *" zerocopy_sends=0 "*)
           echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2
           return 1 ;;
       esac ;;
