@@ -566,6 +566,7 @@ test "parse a full config" {
         \\napi_busy_poll 50us
         \\napi_tracking static
         \\recv_bundle on
+        \\presize_fds off
         \\
         \\listen tcp 0.0.0.0:8080 {
         \\  balance p2c
@@ -588,6 +589,7 @@ test "parse a full config" {
     try std.testing.expect(!cfg.napi_prefer_busy_poll);
     try std.testing.expectEqual(NapiTracking.static, cfg.napi_tracking);
     try std.testing.expect(cfg.recv_bundle);
+    try std.testing.expect(!cfg.presize_fds);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners.len);
     try std.testing.expectEqual(@as(usize, 2), cfg.listeners[0].servers.len);
     try std.testing.expectEqual(@as(u16, 3), cfg.listeners[0].servers[0].weight);
