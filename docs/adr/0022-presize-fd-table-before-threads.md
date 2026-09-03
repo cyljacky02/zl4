@@ -101,8 +101,14 @@ minutes between them is not separable from an effect, and the presized
 binary's own spread across two runs covers most of the gap; the
 mechanism gives no per-request cost for a larger table (steady-state rr
 allocates no descriptors). It is recorded as a failed prediction with a
-named confound, not as a regression, and a rep-major (interleaved) run
-is the test that would settle it.
+named confound, not as a regression. A second same-job A/B
+(`findings-ab2.log`, run 33724721590, on the split run's slower runner
+class) came out within 2% on medians in req/s and stime at c512 and
+c1024, with the cohort result reproduced (unpresized cohort p50 92–102
+ms and whole-run p99.9 2.05–2.16× steady; presized 24–34 ms and
+1.00–1.02×): the first A/B's gap was the runner. A rep-major
+(interleaved) order remains the better rig for any future throughput
+A/B on this runner pool.
 
 **Revalidated on writing (2026-09-03):** `sys.presizeFdTable` runs from
 `main.run` immediately after `raiseFileLimit`/`raiseMemlockLimit` and

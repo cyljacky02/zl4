@@ -27,6 +27,23 @@ from an effect, and zl4-2048's own c1024 spread across the two runs in this
 directory (46.2–52.1k) covers all but one zl4-nopre rep. A rep-major
 order (variants interleaved per rep) is what settles it; not run.
 
+`findings-ab2.log` is run 33724721590
+(<https://github.com/cyljacky02/zl4/actions/runs/33724721590>), the same
+A/B without haproxy (`VARIANTS="zl4-2048 zl4-nopre"`, at 78525e8, the
+verification run for the shared `tail-lib.sh`), and it landed on the
+**split run's slower class** (zl4 c1024 at 41–42k req/s, as there). Per
+rep at c1024: zl4-nopre cohort p50 94.4 / 91.8 / 102.5 ms, whole-run
+p99.9 94.9 / 92.2 / 102.9 against steady 44.1 / 42.6 / 50.2 (2.15 / 2.16
+/ 2.05×); zl4-2048 cohort p50 24.4 / 33.9 / 34.4, whole-run 40.1 / 43.8 /
+63.1 against steady 40.1 / 42.8 / 63.1 (1.00 / 1.02 / 1.00×; r3's steady
+63.1 is that rep's own). Throughput this time **is** within the predicted
+3% on medians — c1024 41.9k against 41.2k, c512 44.2k against 44.0k
+(per-rep pairs 0.2–3.8%), stime within 1–2% — so the first A/B's 5–13%
+gap was the runner drifting between its variant blocks, as the confound
+paragraph above allowed, and P22(a) holds on this run. On the split
+run's own class the fd table was 63–76% of zl4's c1024 cohort p50
+(92–102 → 24–34 ms).
+
 Environment facts that gate reproduction:
 
 - 2 cores, unpinned layout (proxies still pin themselves to cpu 0), kernel
