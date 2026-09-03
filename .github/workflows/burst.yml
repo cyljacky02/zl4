@@ -5,6 +5,9 @@ name: burst
 # haproxy nbthread 1) in one job, so every comparison in the findings is
 # same-population. FINDING lines are results either way; the job fails
 # only when the rig itself is broken.
+#
+# Dispatch only (`gh workflow run burst.yml --ref <branch> [-f ...]`): a
+# push trigger ran the full 108-rep sweep on every review-fix push.
 
 on:
   workflow_dispatch:
@@ -21,8 +24,6 @@ on:
       warm:
         description: "1 = a cold and a warm burst per invocation (WARM)"
         default: "0"
-  push:
-    branches: [bench/burst]
 
 jobs:
   burst:
