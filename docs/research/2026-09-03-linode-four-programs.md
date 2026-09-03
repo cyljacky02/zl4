@@ -53,7 +53,10 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
    is 5× slower than zl4's worst; filed as #52. *(#52's burst rig then
    found two thirds of that cohort to be fd-table growth — an RCU grace
    period per doubling of the table, ADR-0022; presized, zl4's burst
-   cohort median is 1.0–1.3× haproxy's. The 170–230 ms here is now
+   cohort median is 1.0–1.3× haproxy's on that runner class (1.8× at
+   c1024, 1.55× at c4096 and 0.8× at c512 on a faster one, later the
+   same day: `docs/research/data/2026-09-03-burst/findings-run4.log`).
+   The 170–230 ms here is now
    predicted to be eight such doublings shared by all eight workers plus
    the batch, and the binary from 7c91656 pre-sizes the table.)* ADR-0010's 2026-09-03
    note has the rule, and the share is necessary, not sufficient:

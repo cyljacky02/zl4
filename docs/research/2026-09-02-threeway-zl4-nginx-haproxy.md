@@ -165,7 +165,10 @@ setup cost is real on loopback and is issue #52. #45's H5 tally.)*
    *(And that remainder fell apart the same day: two thirds of the
    ~80 µs per connection was fd-table growth, six RCU grace periods in a
    1024-connection burst, gone with `presize_fds` (ADR-0022); what is
-   left is a cohort median 1.0–1.3× haproxy's at 0.8× its CPU, and a
+   left is a cohort median 1.0–1.3× haproxy's at 0.8× its CPU on that
+   runner class (1.8× at c1024, 1.55× at c4096 and 0.8× at c512 on a
+   faster one, later the same day:
+   `docs/research/data/2026-09-03-burst/findings-run4.log`), and a
    batch that completes together because the completion ring is FIFO.
    #52's run-3 tally.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —

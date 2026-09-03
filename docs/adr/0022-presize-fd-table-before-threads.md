@@ -61,7 +61,9 @@ rep-major order, another job, compared with `findings.log` by the direct
 floor — put zl4's stagger-0 cohort p50 at 28.9 ms against the unpresized
 76.4 at c1024 and at 98 against 263 at c4096: 62% and 63% off on that
 class against 65% (92 → 32) and 63% (302 → 111) on this one, with
-haproxy at 15.8 and 63 there.)* What remains of #52's
+haproxy at 15.8 and 63 there: 1.8× and 1.55× haproxy's, and 0.8× at
+c512, on that class, against the 1.3× above on this one.)* What remains
+of #52's
 shape is real but small: zl4's batch stays tight (max − p50 3–5 ms) where
 haproxy's spreads, because the completion ring is FIFO and a burst's
 accepts and connects are ahead of its first request recvs.
