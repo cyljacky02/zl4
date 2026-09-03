@@ -44,7 +44,29 @@ the #52 tally comment):
 | stagger 1000: cohort p50 / p99 / max ms | 0.03 / 0.05–0.44 / 0.4–1.4 | 0.08 / 5.4–9.7 / 10.7–15.8 | 0.10 / 0.83–1.0 / 1.4–1.9 |
 | stagger 1000: target CPU per connection µs | 32.8 | 77.3 | 101 |
 
-Two things this run settles and one it opens. zl4's burst cost is
+## The other runs in this directory
+
+- `findings-run1b.log` — run 33720510355, the same 108-rep sweep at
+  97c82d6 triggered by a push, on a **slower runner** (direct's backend at
+  32 µs per connection against 22.5): every shape reproduces, ~1.4× slower
+  in absolute terms. zl4 c1024 stagger 0 cohort p50 101 ms (95–113),
+  min÷p50 0.94, CPU 94 µs per connection against haproxy's 110 (0.85×);
+  the stagger-1000 tail p99 8.0 ms, max 12–17. New on this runner:
+  haproxy at 100 µs stagger queues (cohort p50 11 ms, min÷p50 0.04) where
+  on run 1's runner it did not (0.22 ms) — its 105 µs per connection
+  exceeds the stagger there.
+- `findings-run2.log` — run 33720530034 at 97c82d6: the discriminating
+  variants for the stagger-1000 tail (`zl4-nopin`, `zl4-tick25`,
+  `zl4-tick2500`, `zl4-noct`, `haproxy-nopin`) over c512, c1024 × stagger
+  100, 1000 × 3 reps, each invocation measured **cold and then warm**
+  (`-cold`/`-warm` tags). Result: every zl4 variant carries the tail on
+  its cold burst (p99 4–11 ms at c1024 s1000) and none on its warm one
+  (p99 1.06–1.17 ms, haproxy's level, cold or warm); pinning, tick rate
+  and the linked connect timeout move nothing; CPU per connection is
+  the same cold and warm. The tally and the fd-table hypothesis it led
+  to are on #52.
+
+Two things run 1 settles and one it opens. zl4's burst cost is
 ordering, not CPU: 0.8× haproxy's CPU per setup in every regime, but every
 first exchange completes with the batch (min÷p50 0.75–0.95 against
 haproxy's 0.65 and direct's 0.01), and the proxy is on CPU for only 55% of
