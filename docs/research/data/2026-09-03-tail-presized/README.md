@@ -89,7 +89,8 @@ reading (the P22 tally on #52, ADR-0022) is retracted as a claim — across
 the three A/Bs the unpresized minus presized c1024 steady p99.9 on
 medians is +1.8, +1.2 and −21.6 ms. Rig health: no `discard`, no
 `RIG-BROKEN`, `errors=0` in all 24 reps, every TCP delta zero, every
-must-stay-zero counter zero, `bufs_held` home after every rep. Not
+must-stay-zero counter zero, `bufs_held` home after every rep
+(`check_bufs_home` fails the rig otherwise, and it did not). Not
 measured here: haproxy, the 8192 variant, any point above c1024, or the
 burst rig, which still runs in block order.
 
@@ -102,8 +103,10 @@ head 9f2bffe is docs-only after it) with the first A/B's variant set,
 were posted on #52 before the run; the tally is the comment after it.
 The rotation ran as written: at every point the timestamps show
 `zl4-2048 zl4-nopre haproxy` in rep 1, `zl4-nopre haproxy zl4-2048` in
-rep 2, `haproxy zl4-2048 zl4-nopre` in rep 3, adjacent members 14 s
-apart. The runner is the slow class by zl4's c32 rate (41.2–42.0k) and
+rep 2, `haproxy zl4-2048 zl4-nopre` in rep 3; adjacent members are 14 s
+apart after a zl4 rep and 11–12 s after a haproxy one, the zl4 pair with
+haproxy between it 25–26 s. The runner is the slow class by zl4's c32
+rate (41.2–42.0k) and
 slower than ab2/ab3 at c1024 (zl4 37.0–38.6k against 41–46k; haproxy's
 c32 40.3–41.5k against the split run's 45.2–45.9k), so every cohort is
 larger than in the earlier A/Bs (presized c1024 cohort p50 39.9–50.4 ms
@@ -127,12 +130,15 @@ cohort result itself held (c1024 cohort p50 ratios 2.09 / 2.05 / 2.56,
 zl4-nopre whole-run 1.78–2.35× steady at c1024). The ~60 ms steady event:
 by steady p99.9 above 55 ms at c1024, presized 0 of 3, unpresized 0 of 3,
 **haproxy 1 of 3** (rep 3: 64.0 ms, max 73.2, the shape the presized zl4
-reps had), which makes it the runner's event; the count on the slow class
-stands at presized 3 of 9, unpresized 0 of 9, haproxy 1 of 6. Rig
+reps had), which makes it the runner's event. The count on the slow
+class, this slower runner filed under it and the split run's six
+unpresized reps (39–51 ms) counted on the same basis as its three
+haproxy ones: presized 3 of 9, unpresized 0 of 15, haproxy 1 of 6. Rig
 health: no `discard`, no `RIG-BROKEN`, `errors=0` in all 36 reps, every
 TCP delta zero, every must-stay-zero counter zero, `bufs_held` home after
-every rep. Not measured here: the 8192 variant, any point above c1024,
-or the burst rig.
+every rep (`check_bufs_home` fails the rig otherwise, and it did not).
+Not measured here: the 8192 variant, any point above c1024, or the burst
+rig.
 
 Environment facts that gate reproduction:
 
