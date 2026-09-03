@@ -10,6 +10,9 @@
 #              arena exhaustion drives the tail, this variant flattens it
 #   haproxy    conf/haproxy-tail.cfg, nbthread 1 — the flat-tail
 #              comparator from the NIC rig
+#   zl4-nopre  zl4-2048 with `presize_fds off` (VARIANTS=..., not in the
+#              default set): the fd-table A/B of issue #52 / ADR-0022 on
+#              this rig, same job so it is same-population
 #
 # Sweep: 64 B rr at CONNS_SWEEP (default 32 128 512 1024) x REPS fresh
 # proxy invocations x SECS each. W=1, so c512 is the rental's ~512
@@ -51,6 +54,7 @@ SIZE=64
 SECS=${SECS:-10}
 REPS=${REPS:-3}
 CONNS_SWEEP=${CONNS_SWEEP:-"32 128 512 1024"}
+VARIANTS=${VARIANTS:-"zl4-2048 zl4-8192 haproxy"}
 LOGS=${LOGS:-/tmp/tail-rig}
 mkdir -p "$LOGS"
 
@@ -142,9 +146,10 @@ check_bufs_home() {
 start_proxy() { # variant tag
     local variant=$1 tag=$2
     case "$variant" in
-        zl4-2048|zl4-8192)
+        zl4-2048|zl4-8192|zl4-nopre)
             cp conf/zl4-tail.conf "$LOGS/$variant.conf"
             [ "$variant" = zl4-8192 ] && echo "buffers 8192" >> "$LOGS/$variant.conf"
+            [ "$variant" = zl4-nopre ] && echo "presize_fds off" >> "$LOGS/$variant.conf"
             $PIN_PROXY $ZL4 -c "$LOGS/$variant.conf" > "$LOGS/proxy-$tag.log" 2>&1 &
             PROXY=$!
             local i
@@ -207,9 +212,9 @@ for p in $BACKS; do
     [ -n "$UP" ] || { cat "$LOGS/server-$p.log"; fail "echo backend never came up on :$p"; }
 done
 
-echo "FINDING env: $(uname -r), $NPROC cores, sweep [$CONNS_SWEEP] x $REPS reps x ${SECS}s"
+echo "FINDING env: $(uname -r), $NPROC cores, sweep [$CONNS_SWEEP] x $REPS reps x ${SECS}s, variants [$VARIANTS]"
 
-for V in zl4-2048 zl4-8192 haproxy; do
+for V in $VARIANTS; do
     for C in $CONNS_SWEEP; do
         for R in $(seq 1 "$REPS"); do
             TAG="$V-c$C-r$R"
