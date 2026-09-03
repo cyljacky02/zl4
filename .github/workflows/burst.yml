@@ -1,0 +1,55 @@
+name: burst
+
+# Runs bench/burst.sh — the connection-setup burst rig for issue #52 — on
+# a loopback runner. Three targets (direct-to-backend floor, zl4 W=1,
+# haproxy nbthread 1) in one job, so every comparison in the findings is
+# same-population. FINDING lines are results either way; the job fails
+# only when the rig itself is broken.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/burst]
+
+jobs:
+  burst:
+    runs-on: ubuntu-24.04
+    # 3 targets x 4 points x 3 staggers x 3 reps, ~3-8 s each with restarts.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Build
+        run: |
+          uname -r
+          zig build --release
+          cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
+
+      - name: Install haproxy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq haproxy
+          haproxy -v | head -1
+
+      - name: Run the rig
+        working-directory: bench
+        run: |
+          set -o pipefail
+          sudo sysctl -w net.core.somaxconn=16384 >/dev/null
+          ulimit -n "$(ulimit -Hn)"
+          bash burst.sh | tee /tmp/burst-out.txt
+
+      - name: Findings
+        if: always()
+        run: |
+          { echo '## burst rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/burst-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: burst-rig-logs
+          path: /tmp/burst-rig/

@@ -10,6 +10,9 @@
 //!   bench bulk     <[host:]port> <conns> <bytes>        bulk transfer, throughput
 //!   bench churn    <[host:]port> <conns> <secs>         connect/request/close rate
 //!   bench idle     <[host:]port> <conns>                hold N idle connections
+//!   bench burst    <[host:]port> <conns> <size> <stagger_us> [hold_s]
+//!                                                       N connections, one exchange
+//!                                                       each, connects stagger_us apart
 //!   bench slowread <[host:]port> <conns> <bytes> <stall_ms> <fin|rst|hold>
 //!                                                       slow receiver: byte-verified
 //!                                                       echo, reads paused mid-stream
@@ -218,6 +221,11 @@ const Hist = struct {
     fn sort(self: *Hist) void {
         std.mem.sort(u32, self.samples[0..self.n], {}, std.sort.asc(u32));
     }
+    /// Smallest sample, in microseconds; call after `sort`.
+    fn min(self: *Hist) f64 {
+        if (self.n == 0) return 0;
+        return @as(f64, @floatFromInt(self.samples[0])) / 1000.0;
+    }
     /// Largest sample, in microseconds; call after `sort`.
     fn max(self: *Hist) f64 {
         if (self.n == 0) return 0;
@@ -372,6 +380,192 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         steady.pct(0.999),
         steady.max(),
     });
+}
+
+// ---------------------------------------------------------------------------
+// connection-setup burst (issue #52)
+// ---------------------------------------------------------------------------
+//
+// `rr` opens every connection in one burst, and its first-exchange cohort
+// (the `rr-split` line) showed zl4 completing all N first exchanges
+// together, ~80 µs per connection on loopback, none before the batch. This
+// mode isolates that shape: N connections, exactly one exchange each, then
+// hold. With `stagger_us` > 0 the connects are issued that far apart while
+// the earlier connections are serviced, so each first exchange sees a batch
+// of about one — the pipelined regime — and its latency is the proxy's
+// setup cost with no queue behind it. At stagger 0 it is the burst `rr`
+// opens with. Nothing else is sent, so a proxy's CPU over this window (read
+// by the rig from /proc/<pid>/task/*/schedstat) is its setup work.
+
+const BurstConn = struct {
+    fd: i32 = -1,
+    sent: usize = 0,
+    got: usize = 0,
+    start: u64 = 0,
+    connecting: bool = true,
+};
+
+/// This process's on-CPU time in ns, from /proc/self/schedstat; 0 if the
+/// file is unavailable. The generator is single threaded, so the main
+/// thread's figure is the process's.
+fn selfCpuNs() u64 {
+    const fd = linux.openat(linux.AT.FDCWD, "/proc/self/schedstat", .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(fd) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(fd));
+    var b: [128]u8 = undefined;
+    const n = linux.read(@intCast(fd), &b, b.len);
+    if (linux.errno(n) != .SUCCESS) return 0;
+    var it = std.mem.tokenizeScalar(u8, b[0..n], ' ');
+    const first = it.next() orelse return 0;
+    return std.fmt.parseInt(u64, first, 10) catch 0;
+}
+
+/// epoll_wait with a nanosecond timeout (kernel 5.11+): a 100 µs stagger
+/// cannot be paced by epoll_wait's millisecond one.
+fn epollPwait2(ep: i32, events: [*]linux.epoll_event, ts: *const linux.timespec) usize {
+    return linux.syscall6(.epoll_pwait2, @as(usize, @bitCast(@as(isize, ep))), @intFromPtr(events), MAX_EVENTS, @intFromPtr(ts), 0, 0);
+}
+
+fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u64, gpa: std.mem.Allocator) !void {
+    const conns = try gpa.alloc(BurstConn, nconns);
+    @memset(conns, .{});
+    var lat = Hist{ .samples = try gpa.alloc(u32, nconns) };
+    const payload = try gpa.alloc(u8, size);
+    @memset(payload, 'a');
+
+    const ep: i32 = @intCast(linux.epoll_create1(0));
+    var sa = addrOf(port);
+    var events: [MAX_EVENTS]linux.epoll_event = undefined;
+
+    const cpu0 = selfCpuNs();
+    const t0 = nowNs();
+    // The ramp, plus 30 s for the last exchange: a proxy that never answers
+    // ends the run with `incomplete` > 0 rather than hanging the rig.
+    const deadline = t0 + stagger_us * nconns * 1000 + 30_000_000_000;
+    var opened: usize = 0;
+    var done: usize = 0;
+    var errors: u64 = 0;
+    var first_done: u64 = 0;
+    var last_done: u64 = 0;
+    var last_connect: u64 = t0;
+
+    while (done + errors < nconns) {
+        var now = nowNs();
+        if (now >= deadline) break;
+        // Issue every connect that is due. At stagger 0 that is all of them
+        // in one pass before any is serviced — the burst `rr` opens with.
+        while (opened < nconns and now >= t0 + opened * stagger_us * 1000) {
+            const c = &conns[opened];
+            c.fd = tcpSocket();
+            _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+            epollAdd(ep, c.fd, EPOLLOUT, opened);
+            opened += 1;
+            now = nowNs();
+            last_connect = now;
+        }
+        // Wait for I/O no longer than the next connect is away, or 200 ms
+        // once every connect is out.
+        var wait_ns: u64 = 200_000_000;
+        if (opened < nconns) {
+            const next = t0 + opened * stagger_us * 1000;
+            wait_ns = if (next > now) next - now else 0;
+        }
+        const ts = linux.timespec{ .sec = @intCast(wait_ns / 1_000_000_000), .nsec = @intCast(wait_ns % 1_000_000_000) };
+        const n = epollPwait2(ep, &events, &ts);
+        if (linux.errno(n) != .SUCCESS) continue;
+        for (events[0..n]) |ev| {
+            const idx: usize = @intCast(ev.data.u64);
+            const c = &conns[idx];
+            if (c.fd < 0) continue;
+            if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                errors += 1;
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                continue;
+            }
+            if (c.connecting) {
+                // Timed from here, the handshake's completion as the client
+                // sees it — the clock `rr`'s first-exchange cohort uses.
+                c.connecting = false;
+                c.start = nowNs();
+            }
+            while (c.sent < size) {
+                const w = linux.write(c.fd, payload.ptr + c.sent, size - c.sent);
+                const we = linux.errno(w);
+                if (we == .AGAIN) break;
+                if (we != .SUCCESS) {
+                    errors += 1;
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    break;
+                }
+                c.sent += w;
+            }
+            if (c.fd < 0) continue;
+            if (c.sent < size) {
+                epollMod(ep, c.fd, EPOLLOUT, idx);
+                continue;
+            }
+            while (c.got < size) {
+                const r = linux.read(c.fd, &buf, @min(buf.len, size - c.got));
+                const re = linux.errno(r);
+                if (re == .AGAIN) break;
+                if (re != .SUCCESS or r == 0) {
+                    errors += 1;
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    break;
+                }
+                c.got += r;
+            }
+            if (c.fd < 0) continue;
+            if (c.got < size) {
+                epollMod(ep, c.fd, EPOLLIN, idx);
+                continue;
+            }
+            const t = nowNs();
+            lat.add(t - c.start);
+            if (done == 0) first_done = t;
+            last_done = t;
+            done += 1;
+            // Held open and silent from here: the proxy sees N idle
+            // connections, not a close storm, while the rig reads its CPU.
+            _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, c.fd, null);
+        }
+    }
+    const cpu_ms = @as(f64, @floatFromInt(selfCpuNs() -| cpu0)) / 1e6;
+    const ms = struct {
+        fn f(from: u64, to: u64) f64 {
+            return if (to > from) @as(f64, @floatFromInt(to - from)) / 1e6 else 0;
+        }
+    }.f;
+    lat.sort();
+    // Colon keys, no `req/s`, no `p99=`: nothing another rig's sed harvests.
+    // `wall` runs from the first connect() call, so at stagger 0 it includes
+    // the generator's own connect loop (`last-connect`); `lat` does not.
+    out("burst conns={d} size={d} stagger:{d}us: n={d} wall:{d:.1}ms first-done:{d:.1}ms last-connect:{d:.1}ms | lat min:{d:.0}us p50:{d:.0}us p99:{d:.0}us max:{d:.0}us | self-cpu:{d:.1}ms errors={d} incomplete={d}", .{
+        nconns,
+        size,
+        stagger_us,
+        done,
+        ms(t0, last_done),
+        ms(t0, first_done),
+        ms(t0, last_connect),
+        lat.min(),
+        lat.pct(0.50),
+        lat.pct(0.99),
+        lat.max(),
+        cpu_ms,
+        errors,
+        nconns - done - @as(usize, @intCast(errors)),
+    });
+    if (hold_secs > 0) {
+        const hold = linux.timespec{ .sec = @intCast(hold_secs), .nsec = 0 };
+        _ = linux.nanosleep(&hold, null);
+    }
+    for (conns) |c| {
+        if (c.fd >= 0) _ = linux.close(c.fd);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +1007,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle> <[host:]port> ...", .{});
+    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle|burst|slowread> <[host:]port> ...", .{});
 
     const target = parseTarget(args.next() orelse die("missing [host:]port", .{}));
     g_addr = target.addr;
@@ -831,6 +1025,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         runBulk(port, a1, a2, gpa) catch die("bulk failed", .{});
     } else if (std.mem.eql(u8, mode, "churn")) {
         runChurn(port, a1, a2, gpa) catch die("churn failed", .{});
+    } else if (std.mem.eql(u8, mode, "burst")) {
+        const hold = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        runBurst(port, a1, a2, a3, hold, gpa) catch die("burst failed", .{});
     } else if (std.mem.eql(u8, mode, "idle")) {
         runIdle(port, a1, gpa) catch die("idle failed", .{});
     } else if (std.mem.eql(u8, mode, "slowread")) {
