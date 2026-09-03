@@ -52,9 +52,9 @@ between neighbouring targets of the same rep number and point). Their
 comparisons were read as latencies and CPU per connection inside one
 job; ADR-0010's block-gap caveat applies to any throughput read from
 them. `bench/burst.sh` interleaves its targets per rep from its `ORDER`
-option (default `rep`, the rotation `bench/tail.sh` runs; `ORDER=variant`
-reproduces the order here). *(Noted 2026-09-03, later the same day, when
-the option landed.)*
+option (e559c97 on branch `bench/burst-order`; default `rep`, the
+rotation `bench/tail.sh` runs; `ORDER=variant` reproduces the order
+here). *(Noted 2026-09-03, later the same day, when the option landed.)*
 
 ## The other runs in this directory
 
@@ -80,15 +80,17 @@ the option landed.)*
 - `findings-run3.log` — run 33721890884 at 7c91656 on branch `bench/burst`
   (the presize commit; 24e1031 once rebased onto main), the fd-table
   A/B: `zl4-2048` (presized), `zl4-nopre` and `haproxy` over c1024, c4096
-  × stagger 0, 1000 × 3 reps, cold and warm, on run 2's slower class.
-  c1024 cold medians: burst cohort p50 92 ms unpresized against 32
-  presized and haproxy's 25; stagger-1000 cohort p99 / max 9.1 / 16.2 ms
-  unpresized against 1.15 / 2.0 presized and haproxy's 1.20 / 2.0; CPU
-  per connection 83 / 81 / 103 µs. The `slowest:` clusters that put it on
-  the fd table are quoted in ADR-0022; the two unpresized c4096 cold reps
-  that lost a connection (`discard`) are issue #54, `../2026-09-03-fix54/`.
-  The tally is the #52 comment after the run. *(Listed 2026-09-03, later
-  the same day: the log was committed in 8035a2a without an entry here.)*
+  × stagger 0, 1000 × 3 reps, cold and warm, on the slower class of runs
+  1b and 2 (haproxy's c1024 stagger-1000 CPU per connection 130–133 µs
+  per rep against run 1's 100–102). c1024 cold medians: burst cohort p50
+  92 ms unpresized against 32 presized and haproxy's 25; stagger-1000
+  cohort p99 / max 9.1 / 16.2 ms unpresized against 1.15 / 2.0 presized
+  and haproxy's 1.20 / 2.0; stagger-0 CPU per connection 83 / 81 / 103
+  µs. The `slowest:` clusters that put it on the fd table are quoted in
+  ADR-0022; the two unpresized c4096 cold reps that lost a connection
+  (`discard`) are issue #54, `../2026-09-03-fix54/`. The tally is the #52
+  comment after the run. *(Listed 2026-09-03, later the same day: the
+  log was committed in 8035a2a without an entry here.)*
 
 Two things run 1 settles and one it opens. zl4's burst cost is
 ordering, not CPU: 0.8× haproxy's CPU per setup in every regime, but every

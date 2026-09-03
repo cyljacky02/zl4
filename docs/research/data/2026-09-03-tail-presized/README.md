@@ -92,8 +92,8 @@ medians is +1.8, +1.2 and −21.6 ms. Rig health: no `discard`, no
 must-stay-zero counter zero, `bufs_held` home after every rep
 (`check_bufs_home` fails the rig otherwise, and it did not). Not
 measured here: haproxy, the 8192 variant, any point above c1024, or the
-burst rig, which still ran in block order *(until later the same day:
-`bench/burst.sh` gained the same `ORDER` option, and
+burst rig, which still runs in block order *(Annotated 2026-09-03, later
+the same day: `bench/burst.sh` gained the same `ORDER` option at e559c97;
 `../2026-09-03-burst/README.md` says which of its logs ran in which
 order)*.
 

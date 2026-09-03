@@ -43,12 +43,12 @@
 # two, above the per-connection wall cost only if that cost is mostly wait.
 #
 # Order (ORDER, default rep), as tail.sh: the reps are the outer loop and
-# the variants the inner one, so every variant's rep r at a point runs
+# the targets the inner one, so every target's rep r at a point runs
 # within seconds of the others' — a pair differs by one target restart,
-# not by the minutes between variant blocks, which is the span runner
-# drift works on (ADR-0010). Each rep rotates the variant list one place,
-# so every variant leads in turn. ORDER=variant is the order every burst
-# log before this option was taken in (all of one variant's reps, then
+# not by the minutes between target blocks, which is the span runner
+# drift works on (ADR-0010). Each rep rotates the target list one place,
+# so every target leads in turn. ORDER=variant is the order every burst
+# log before this option was taken in (all of one target's reps, then
 # the next's); a throughput read from one of those carries that caveat.
 #
 # Captured per rep, all as FINDING lines (issue #52's predictions):
@@ -224,7 +224,6 @@ run_rep() { # variant conns stagger rep
     # direct reuses the backend; give it the same settle the
     # proxies get so the previous rep's closes are reaped.
     [ "$V" = direct ] && sleep 1
-    return 0
 }
 
 case "$ORDER" in
