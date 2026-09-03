@@ -238,7 +238,7 @@ signal blocked in every other thread so only one observes it):
 | `SINGLE_ISSUER`, `DEFER_TASKRUN`, send-with-address | 6.0 |
 | Multishot `recvmsg` (UDP listener) | 6.0 |
 | `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 |
-| `zl4_zc_copied` (every zero-copy send asks for usage reporting, `IORING_SEND_ZC_REPORT_USAGE`; an older kernel refuses it once per worker, logged, and zero-copy carries on with the counter meaningless) | 6.2 |
+| `zl4_zc_copied` (every zero-copy send asks for usage reporting, `IORING_SEND_ZC_REPORT_USAGE`; an older kernel refuses every send that asked, each is reissued without it, the downgrade is logged once per worker, and zero-copy carries on with the counter meaningless — `zl4_zc_unreported` counts) | 6.2 |
 
 6.0 or newer is the practical floor. Ring setup falls back gracefully if the
 modern flags are rejected, but the UDP path needs 6.0.
