@@ -22,6 +22,16 @@
 # proxy invocations x SECS each. W=1, so c512 is the rental's ~512
 # conns/worker past-knee point seen by one worker.
 #
+# Order (ORDER, default rep): the reps are the outer loop and the variants
+# the inner one, so every variant's rep r at point c runs within seconds
+# of the others' — a pair differs by one proxy restart, not by the
+# minutes between variant blocks, which is the span runner drift works on
+# (it moved one A/B's req/s by more than the effect looked for, ADR-0022).
+# Even-numbered reps run the variants in reverse, so no variant is always
+# the first of its pair. ORDER=variant is the order every log before this
+# option was taken in (all of one variant's reps, then the next's); a
+# throughput A/B read from one of those carries that caveat.
+#
 # Captured per rep, all as FINDING lines (issue #45's predictions):
 #   point  the generator's own line: req/s, p50/p99/p99.9, errors  (P1, P5)
 #   split  the same samples by cohort: each connection's first     (P6-P9)
@@ -59,6 +69,7 @@ SECS=${SECS:-10}
 REPS=${REPS:-3}
 CONNS_SWEEP=${CONNS_SWEEP:-"32 128 512 1024"}
 VARIANTS=${VARIANTS:-"zl4-2048 zl4-8192 haproxy"}
+ORDER=${ORDER:-rep}
 LOGS=${LOGS:-/tmp/tail-rig}
 mkdir -p "$LOGS"
 source ./tail-lib.sh
@@ -113,75 +124,94 @@ tcpdelta() { # beforefile afterfile
 
 command -v haproxy > /dev/null || fail "haproxy not installed"
 command -v nstat > /dev/null || fail "nstat not installed (iproute2)"
+case "$ORDER" in rep|variant) ;; *) fail "ORDER must be rep or variant, not '$ORDER'" ;; esac
 
 # --- backends, up for the whole rig ------------------------------------------
 start_backends
 
-echo "FINDING env: $(uname -r), $NPROC cores, sweep [$CONNS_SWEEP] x $REPS reps x ${SECS}s, variants [$VARIANTS]"
+echo "FINDING env: $(uname -r), $NPROC cores, sweep [$CONNS_SWEEP] x $REPS reps x ${SECS}s, variants [$VARIANTS], order=$ORDER"
 
-for V in $VARIANTS; do
-    for C in $CONNS_SWEEP; do
+# One rep: a fresh proxy, the sweep point, every FINDING for the tag.
+run_rep() { # variant conns rep
+    local V=$1 C=$2 R=$3 TAG IS_ZL4
+    TAG="$V-c$C-r$R"
+    echo "=== $TAG ==="
+    start_proxy "$V" "$TAG"
+
+    IS_ZL4=; case "$V" in zl4-*) IS_ZL4=1 ;; esac
+    tcpsnap > "$LOGS/$TAG-tcp0.txt"
+    require_proxy "$TAG start"
+    read U0 SY0 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
+    if [ -n "$IS_ZL4" ]; then
+        require_stats "$TAG start"
+        read A0 B0 C0 D0 E0 F0 G0 H0 I0 < <(snap)
+        # 0.5 s sampler: peak arena occupancy and live conns. The
+        # gauge updates once per worker loop, so the peak is a floor
+        # on the true peak, not an exact one.
+        ( while :; do
+              scrape | awk '$1=="zl4_bufs_held" {h=$2} $1=="zl4_conns_active" {c=$2} END {print h, c}'
+              sleep 0.5
+          done ) > "$LOGS/$TAG-samples.txt" 2>/dev/null &
+        SAMPLER=$!
+    fi
+
+    # The generator prints two lines: the whole-run summary and the
+    # `rr-split` cohort line. They are kept apart here so that every
+    # FINDING stays one line and the summary's fields keep the
+    # positions the earlier runs' logs have.
+    GEN_OUT=$($PIN_GEN timeout $((SECS * 10 + 60)) $BENCH rr $PORT "$C" $SIZE "$SECS" | tee "$LOGS/$TAG-gen.txt")
+    if [ -n "$IS_ZL4" ]; then
+        kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null; SAMPLER=
+    fi
+    LINE=$(grep '^rr conns=' <<< "$GEN_OUT")
+    SPLIT=$(grep '^rr-split conns=' <<< "$GEN_OUT")
+    [ -n "$LINE" ] || { stop_proxy "$TAG"; fail "generator produced no output ($TAG)"; }
+    [ -n "$SPLIT" ] || { stop_proxy "$TAG"; fail "generator produced no rr-split line ($TAG)"; }
+
+    require_proxy "$TAG end"
+    if [ -n "$IS_ZL4" ]; then
+        require_stats "$TAG end"
+        read A1 B1 C1 D1 E1 F1 G1 H1 I1 < <(snap)
+    fi
+    read U1 SY1 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
+    tcpsnap > "$LOGS/$TAG-tcp1.txt"
+
+    # P4: a rep whose generator saw errors is discarded, loudly —
+    # its latency histogram counted failed exchanges' absences.
+    ERRS=$(sed -n 's/.*errors=\([0-9]*\).*/\1/p' <<< "$LINE")
+    [ "${ERRS:-1}" -eq 0 ] || echo "FINDING discard($TAG): generator errors=$ERRS — rep discarded per P4, its lines below are not comparable"
+
+    echo "FINDING point($TAG): $LINE"
+    echo "FINDING split($TAG): $SPLIT"
+    echo "FINDING cpu($TAG): utime=$((U1-U0)) stime=$((SY1-SY0)) jiffies over ${SECS}s"
+    echo "FINDING tcp($TAG): $(tcpdelta "$LOGS/$TAG-tcp0.txt" "$LOGS/$TAG-tcp1.txt")"
+    if [ -n "$IS_ZL4" ]; then
+        echo "FINDING ops($TAG): buf_exhausted=$((A1-A0)) backpressure=$((B1-B0)) cq_overflow=$((C1-C0)) sq_full=$((D1-D0)) cqes=$((E1-E0)) sqes=$((F1-F0)) enters=$((G1-G0)) loop_iterations=$((H1-H0)) conns_accepted=$((I1-I0))"
+        echo "FINDING peak($TAG): $(awk 'NF==2 {if ($1>h) h=$1; if ($2>c) c=$2} END {print "bufs_held_max=" h+0, "conns_active_max=" c+0}' "$LOGS/$TAG-samples.txt")"
+        check_invariants
+        check_bufs_home "$TAG"
+    fi
+    stop_proxy "$TAG"
+}
+
+reverse_words() { local out= w; for w in "$@"; do out="$w${out:+ $out}"; done; echo "$out"; }
+
+case "$ORDER" in
+    rep)
         for R in $(seq 1 "$REPS"); do
-            TAG="$V-c$C-r$R"
-            echo "=== $TAG ==="
-            start_proxy "$V" "$TAG"
-
-            IS_ZL4=; case "$V" in zl4-*) IS_ZL4=1 ;; esac
-            tcpsnap > "$LOGS/$TAG-tcp0.txt"
-            require_proxy "$TAG start"
-            read U0 SY0 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
-            if [ -n "$IS_ZL4" ]; then
-                require_stats "$TAG start"
-                read A0 B0 C0 D0 E0 F0 G0 H0 I0 < <(snap)
-                # 0.5 s sampler: peak arena occupancy and live conns. The
-                # gauge updates once per worker loop, so the peak is a floor
-                # on the true peak, not an exact one.
-                ( while :; do
-                      scrape | awk '$1=="zl4_bufs_held" {h=$2} $1=="zl4_conns_active" {c=$2} END {print h, c}'
-                      sleep 0.5
-                  done ) > "$LOGS/$TAG-samples.txt" 2>/dev/null &
-                SAMPLER=$!
-            fi
-
-            # The generator prints two lines: the whole-run summary and the
-            # `rr-split` cohort line. They are kept apart here so that every
-            # FINDING stays one line and the summary's fields keep the
-            # positions the earlier runs' logs have.
-            GEN_OUT=$($PIN_GEN timeout $((SECS * 10 + 60)) $BENCH rr $PORT "$C" $SIZE "$SECS" | tee "$LOGS/$TAG-gen.txt")
-            if [ -n "$IS_ZL4" ]; then
-                kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null; SAMPLER=
-            fi
-            LINE=$(grep '^rr conns=' <<< "$GEN_OUT")
-            SPLIT=$(grep '^rr-split conns=' <<< "$GEN_OUT")
-            [ -n "$LINE" ] || { stop_proxy "$TAG"; fail "generator produced no output ($TAG)"; }
-            [ -n "$SPLIT" ] || { stop_proxy "$TAG"; fail "generator produced no rr-split line ($TAG)"; }
-
-            require_proxy "$TAG end"
-            if [ -n "$IS_ZL4" ]; then
-                require_stats "$TAG end"
-                read A1 B1 C1 D1 E1 F1 G1 H1 I1 < <(snap)
-            fi
-            read U1 SY1 < <(awk '{print $14, $15}' /proc/$PROXY/stat)
-            tcpsnap > "$LOGS/$TAG-tcp1.txt"
-
-            # P4: a rep whose generator saw errors is discarded, loudly —
-            # its latency histogram counted failed exchanges' absences.
-            ERRS=$(sed -n 's/.*errors=\([0-9]*\).*/\1/p' <<< "$LINE")
-            [ "${ERRS:-1}" -eq 0 ] || echo "FINDING discard($TAG): generator errors=$ERRS — rep discarded per P4, its lines below are not comparable"
-
-            echo "FINDING point($TAG): $LINE"
-            echo "FINDING split($TAG): $SPLIT"
-            echo "FINDING cpu($TAG): utime=$((U1-U0)) stime=$((SY1-SY0)) jiffies over ${SECS}s"
-            echo "FINDING tcp($TAG): $(tcpdelta "$LOGS/$TAG-tcp0.txt" "$LOGS/$TAG-tcp1.txt")"
-            if [ -n "$IS_ZL4" ]; then
-                echo "FINDING ops($TAG): buf_exhausted=$((A1-A0)) backpressure=$((B1-B0)) cq_overflow=$((C1-C0)) sq_full=$((D1-D0)) cqes=$((E1-E0)) sqes=$((F1-F0)) enters=$((G1-G0)) loop_iterations=$((H1-H0)) conns_accepted=$((I1-I0))"
-                echo "FINDING peak($TAG): $(awk 'NF==2 {if ($1>h) h=$1; if ($2>c) c=$2} END {print "bufs_held_max=" h+0, "conns_active_max=" c+0}' "$LOGS/$TAG-samples.txt")"
-                check_invariants
-                check_bufs_home "$TAG"
-            fi
-            stop_proxy "$TAG"
+            if [ $((R % 2)) -eq 0 ]; then VS=$(reverse_words $VARIANTS); else VS=$VARIANTS; fi
+            for C in $CONNS_SWEEP; do
+                for V in $VS; do run_rep "$V" "$C" "$R"; done
+            done
         done
-    done
-done
+        ;;
+    variant)
+        for V in $VARIANTS; do
+            for C in $CONNS_SWEEP; do
+                for R in $(seq 1 "$REPS"); do run_rep "$V" "$C" "$R"; done
+            done
+        done
+        ;;
+esac
 
 echo "tail rig complete; logs in $LOGS"
