@@ -73,11 +73,27 @@ pub const Stats = struct {
     /// its release defers to the notification; the counter keeps measuring
     /// how often that happens.
     zc_partial: Counter = .{},
-    /// Zero-copy sends refused by the kernel's optmem accounting (ENOMEM)
-    /// and retried as copying sends (#26). Sustained growth means the
-    /// workload pins pages faster than notifications return them —
+    /// Zero-copy sends the kernel refused with ENOMEM and that were retried
+    /// as copying sends (#26). On 6.12 the refusal is io_uring's memlock
+    /// accounting — `io_notif_account_mem` charges (len/4096 + 2) pages per
+    /// in-flight single-buffer SEND_ZC against RLIMIT_MEMLOCK, only for a
+    /// process without CAP_IPC_LOCK; SENDMSG_ZC charges nothing and root is
+    /// never charged (issue #59) — not optmem. Sustained growth means the
+    /// workload pins pages faster than notifications return them:
     /// zero-copy is being paid for and not delivered.
     zc_enomem: Counter = .{},
+    /// Payload bytes the kernel reported sent on zero-copy submissions,
+    /// counted at the byte-count completion so a partial send counts once.
+    /// Against `bytes_up + bytes_down` it is the share of relayed bytes that
+    /// went out zero-copy (issue #59).
+    zc_bytes: Counter = .{},
+    /// Zero-copy notifications reporting IORING_NOTIF_USAGE_ZC_COPIED: the
+    /// kernel fell back to copying for at least part of that send (no
+    /// scatter-gather on the route, or the socket refused it). Requested
+    /// with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2).
+    /// Must stay zero where zero-copy is meant to be delivering; a non-zero
+    /// value means the copy is being paid for and the pin on top of it.
+    zc_copied: Counter = .{},
 
     cq_overflow: Gauge = .{},
     sq_full: Counter = .{},
@@ -133,11 +149,11 @@ pub const Stats = struct {
     /// because RSS spreads each worker's connections over all of them.
     napi_ids_tracked: Counter = .{},
 
-    // 37 counter/gauge fields — this pad excluded — cost 24 bytes of pad
+    // 39 counter/gauge fields — this pad excluded — cost 8 bytes of pad
     // to close the fifth cache line. The mod keeps a perfectly-aligned
     // count at zero pad. The count is by hand because the struct cannot
     // introspect itself mid-definition; the size test below is the guard.
-    _pad: [(64 - ((37 * 8) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((39 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {
@@ -320,6 +336,8 @@ test "stale counters stay distinct series; per-worker conns_active agrees with t
     workers[1].conns_active.add(1);
     workers[0].zc_held_up.add(9);
     workers[0].zc_held_up.add(-3);
+    workers[1].zc_bytes.add(4096);
+    workers[0].zc_copied.inc();
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
     var buf: [16384]u8 = undefined;
     const out = render(&reg, &buf);
@@ -330,6 +348,8 @@ test "stale counters stay distinct series; per-worker conns_active agrees with t
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_stale_free 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_up 6\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_down 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_bytes 4096\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_copied 1\n") != null);
     // Aggregate and per-worker views of the same gauge must agree.
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 5\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_worker_conns_active{worker=\"0\"} 4\n") != null);

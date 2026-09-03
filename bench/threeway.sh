@@ -19,8 +19,11 @@
 # Usage: threeway.sh [workers]     PROXY=<vpc-ip> required.
 #   WORKLOAD=rr|churn|bulk   what the generators run (default rr)
 #   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation.
-#               Two more are accepted: `zl4b` is zl4 with `recv_bundle on`
-#               (ADR-0020's rental row — everything else identical), and
+#               Four more are accepted: `zl4b` is zl4 with `recv_bundle on`
+#               (ADR-0020's rental row — everything else identical);
+#               `zl4zc` is zl4 with `zerocopy_min 65536` on the listener
+#               (issue #59's rows: the send copy) and `zl4zcb` is that plus
+#               `recv_bundle on` (both levers); and
 #               `zl4last` is zl4 again under a second name, so that a
 #               rotation can run it first AND last and the two RESULTs
 #               bound the box's drift over the invocation (issue #45 H4)
@@ -79,7 +82,7 @@ BULK_MB=${BULK_MB:-256}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
 for m in $ORDER; do
-  case "$m" in zl4|zl4b|zl4last|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
+  case "$m" in zl4|zl4b|zl4zc|zl4zcb|zl4last|nginx|haproxy) ;; *) echo "unknown contender '$m' in ORDER" >&2; exit 1 ;; esac
 done
 if [ "$WORKLOAD" = rr ]; then SS_SAMPLES=${SS_SAMPLES:-3}; else SS_SAMPLES=${SS_SAMPLES:-0}; fi
 case "$SS_SAMPLES" in ''|*[!0-9]*) echo "SS_SAMPLES must be a non-negative integer, got '$SS_SAMPLES'" >&2; exit 1 ;; esac
@@ -182,6 +185,11 @@ sed -i '/^listen tcp/a\    backlog 16384' "$TMP/threeway-zl4.conf"
 # two zl4 rows is the bundle flag — the same one-directive discipline nic.sh
 # applies to `steer` and `napi`.
 { cat "$TMP/threeway-zl4.conf"; echo "recv_bundle on"; } > "$TMP/threeway-zl4b.conf"
+# `zl4zc` is the zl4 file plus one per-listener directive, inserted into the
+# listen block like `backlog` above; `zl4zcb` is that plus the bundle flag.
+# 65536 is the README's "start around 64k": one measured value (issue #59).
+sed '/^listen tcp/a\    zerocopy_min 65536' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc.conf"
+{ cat "$TMP/threeway-zl4zc.conf"; echo "recv_bundle on"; } > "$TMP/threeway-zl4zcb.conf"
 gen_nginx "$W" "$TMP/threeway-nginx.conf"
 gen_haproxy "$W" "$TMP/threeway-haproxy.cfg"
 scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP"/threeway-* "$PROXY_SSH:/tmp/" || { echo "scp of configs failed" >&2; exit 1; }
@@ -208,6 +216,16 @@ run_once() {
              # `zl4b` rr row could be a `zl4` row under another name.
              $SSH "$PROXY_SSH" "grep -q 'recv bundles:' /tmp/nic-tw.log" 2>/dev/null \
                || { echo "    !! zl4b: zl4 did not report recv bundles enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
+    zl4zc)   $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4zc.conf $W" >/dev/null || return 1
+             # Same discipline: the zero-copy counters are zero by construction
+             # on rr (64 B never reaches the threshold), so the listener's log
+             # line is the proof the knob applied. Whether bulk then crossed
+             # the threshold is checked after the run, on the ops line.
+             $SSH "$PROXY_SSH" "grep -q 'zero-copy transmit:' /tmp/nic-tw.log" 2>/dev/null \
+               || { echo "    !! zl4zc: zl4 did not report zero-copy transmit enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
+    zl4zcb)  $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/threeway-zl4zcb.conf $W" >/dev/null || return 1
+             $SSH "$PROXY_SSH" "grep -q 'zero-copy transmit:' /tmp/nic-tw.log && grep -q 'recv bundles:' /tmp/nic-tw.log" 2>/dev/null \
+               || { echo "    !! zl4zcb: zl4 did not report both zero-copy transmit and recv bundles enabled; dropping this run" >&2; stop_proxy; return 1; } ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -269,7 +287,7 @@ run_once() {
   # figure does not depend on it — but it is never a zero.
   local OPS="n/a"
   case "$mode" in
-    zl4|zl4b|zl4last) OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?" ;;
+    zl4|zl4b|zl4zc|zl4zcb|zl4last) OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?" ;;
   esac
 
   local REP TCPP SSS
@@ -278,6 +296,21 @@ run_once() {
   SSS=
   [ "$SS_SAMPLES" -gt 0 ] && { SSS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssummary tw" 2>/dev/null) || SSS="ss ?"; }
   stop_proxy
+
+  # A zero-copy contender's bulk row is only a zero-copy row if bulk crossed
+  # the threshold: `zc_sends=0` on its ops line is the knob applied and never
+  # engaged, and the row would be a plain zl4 row under another name — dropped
+  # as a FINDING, its ops line in the message. A failed scrape stays `?` on
+  # the line, as for every other counter: unknown, not zero. rr rows are
+  # exempt by construction.
+  case "$mode/$WORKLOAD" in
+    zl4zc/bulk|zl4zcb/bulk)
+      case " $OPS " in
+        *" zc_sends=0 "*)
+          echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2
+          return 1 ;;
+      esac ;;
+  esac
 
   # Every generator must have produced its result line; a timed-out or crashed
   # one is missing evidence, not a zero, and the run is dropped as a FINDING.

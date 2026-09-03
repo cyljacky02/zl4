@@ -65,6 +65,15 @@ info)
   echo "--- ethtool -x (indirection table) ---"; ethtool -x "$IF" 2>&1 | head -12 | sed 's/^/  /'
   echo "--- ethtool -k (offloads, abridged) ---"
   ethtool -k "$IF" 2>/dev/null | grep -E 'tcp-segmentation|generic-receive|large-receive|scatter-gather' | sed 's/^/  /'
+  # Issue #59's two environment facts: whether the copy path's fresh page
+  # frags are zeroed at allocation (the profile's clear_page share is only
+  # there to remove if they are), and whether zl4 — started by this same
+  # script over the same kind of ssh session, so with these limits and this
+  # uid — is charged RLIMIT_MEMLOCK for its zero-copy pins (only without
+  # CAP_IPC_LOCK; uid 0 in the init namespace has it).
+  echo "--- init_on_alloc / memlock ---"
+  echo "  cmdline: $(grep -o 'init_on_alloc=[0-9]' /proc/cmdline || echo 'init_on_alloc unset')  config: $(grep -E '^(# )?CONFIG_INIT_ON_ALLOC_DEFAULT_ON' "/boot/config-$(uname -r)" 2>/dev/null || echo 'CONFIG_INIT_ON_ALLOC_DEFAULT_ON not found')"
+  echo "  memlock soft=$(ulimit -S -l) hard=$(ulimit -H -l) (KiB, or unlimited)  uid=$(id -u)"
   echo "--- irqs ---"; grep -E "$IF|virtio[0-9]+-(input|output)" /proc/interrupts | sed 's/^/  /'
   echo "--- irqbalance ---"
   if pgrep -x irqbalance >/dev/null; then echo "  RUNNING — will fight IRQ pinning"; else echo "  not running"; fi
@@ -581,10 +590,16 @@ ops)
     END {
       if (!("zl4_cqes" in v)) { print "scrape returned no zl4 metrics" > "/dev/stderr"; exit 1 }
       b = v["zl4_recv_bundles"] + 0; bb = v["zl4_recv_bundle_bufs"] + 0
-      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d\n", \
+      # The zero-copy fields for issue #59: sends and bytes that went zero-copy,
+      # the share of relayed bytes that did, and the three ways it fails to
+      # deliver (the kernel copied anyway, the pins refused, a partial).
+      zb = v["zl4_zc_bytes"] + 0; rb = v["zl4_bytes_up"] + v["zl4_bytes_down"]
+      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zc_sends=%d zc_bytes=%d zc_share=%.2f zc_copied=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
         b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
         v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
-        v["zl4_sq_full"], v["zl4_napi_ids_tracked"]
+        v["zl4_sq_full"], v["zl4_napi_ids_tracked"], \
+        v["zl4_zerocopy_sends"], zb, (rb ? zb / rb : 0), v["zl4_zc_copied"], v["zl4_zc_enomem"], \
+        v["zl4_zc_partial"], v["zl4_zc_held_up"] + v["zl4_zc_held_down"]
     }'
   ;;
 

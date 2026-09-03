@@ -203,6 +203,12 @@ fn summarise(cfg: *const config.Config) void {
         sys.info("listen {s} {s}  balance={s} servers={d}", .{
             @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len,
         });
+        // The knob's proof of application for a rig, as `recv bundles:` is
+        // for recv_bundle: on a small-message load the zero-copy counters
+        // stay zero by construction, and without this line a zero-copy row
+        // could be a plain row under another name (issue #59).
+        if (l.proto == .tcp and l.zerocopy_min != 0)
+            sys.info("    zero-copy transmit: coalesced sends of {d}+ bytes go SEND_ZC/SENDMSG_ZC, usage reported (Linux 6.2+)", .{l.zerocopy_min});
         for (l.servers) |s| {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
         }
