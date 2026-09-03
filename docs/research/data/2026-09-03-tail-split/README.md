@@ -31,6 +31,15 @@ Environment facts that gate reproduction:
   within 0–13% per rep of its steady one. On the faster 2026-09-02
   runner (82–89k, unsplit) only c1024 was in that regime. The share, not the connection count, decides which regime a
   point is in.
+- **The zl4 binary here (e70c26c) grows its fd table on demand.** Issue
+  #52's burst rig (`../2026-09-03-burst/`, ADR-0022) later showed that a
+  1024-connection burst crosses six fd-table doublings, each a
+  `synchronize_rcu()` of 12–17 ms on this runner class in a
+  multi-threaded process, and that they are about two thirds of zl4's
+  cohort p50 here (76–90 ms at c1024). The cohort numbers in this log
+  are correct for that binary; from 7c91656 the table is pre-sized at
+  startup, and `../2026-09-03-tail-presized/` is the same rig re-run with
+  that binary (#52's P18–P21).
 - Rig health: no `discard` line, no `RIG-BROKEN`, `errors=0` in all 36
   reps, every TCP delta zero in every rep, `buf_exhausted` /
   `backpressure` / `cq_overflow` / `sq_full` zero in all 24 zl4 reps,

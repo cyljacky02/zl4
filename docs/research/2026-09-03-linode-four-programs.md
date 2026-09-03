@@ -50,7 +50,12 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
    predicted, not measured, to be zl4's connection setup under a
    4096-connection burst — on loopback its cohort median is 3.9–5.2× (4.6×
    on medians) haproxy's, while haproxy's slowest 1% of first exchanges
-   is 5× slower than zl4's worst; filed as #52. ADR-0010's 2026-09-03
+   is 5× slower than zl4's worst; filed as #52. *(#52's burst rig then
+   found two thirds of that cohort to be fd-table growth — an RCU grace
+   period per doubling of the table, ADR-0022; presized, zl4's burst
+   cohort median is 1.0–1.3× haproxy's. The 170–230 ms here is now
+   predicted to be eight such doublings shared by all eight workers plus
+   the batch, and the binary from 7c91656 pre-sizes the table.)* ADR-0010's 2026-09-03
    note has the rule, and the share is necessary, not sufficient:
    haproxy's whole-run p99.9 on loopback stays within 0–6% of its steady
    one in eleven of twelve reps, 13% in the twelfth.)*

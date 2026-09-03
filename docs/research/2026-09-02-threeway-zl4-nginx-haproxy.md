@@ -53,7 +53,12 @@ logs; two rows matter enough to quote here:
   does not decide it — haproxy's cohort sits inside its steady tail
   there. A split rental would settle these columns; #45's H5 tally,
   ADR-0010's 2026-09-03 note. The c48 rows, at 0.02–0.03%, cannot be
-  reading the cohort.)*
+  reading the cohort.)* *(And, from #52's burst rig later the same day,
+  the cohort itself was mostly the kernel growing zl4's fd table — a
+  `synchronize_rcu()` per doubling in a multi-threaded process, ADR-0022;
+  at W=8 one table serves all eight workers, so the "same row" p99.9
+  across all sixteen generators is predicted to be its eight doublings.
+  The binary from 7c91656 pre-sizes it; the split rental will run that.)*
 
 ## The predictions tally (issue #40)
 
@@ -157,6 +162,12 @@ setup cost is real on loopback and is issue #52. #45's H5 tally.)*
    170–230 ms, at a 0.11–0.24% share, is predicted to be the same cohort
    and awaits a split rental. What remains is zl4's ~80 µs-per-connection,
    batch-serialised setup under a burst, issue #52. #45's H5 tally.)*
+   *(And that remainder fell apart the same day: two thirds of the
+   ~80 µs per connection was fd-table growth, six RCU grace periods in a
+   1024-connection burst, gone with `presize_fds` (ADR-0022); what is
+   left is a cohort median 1.0–1.3× haproxy's at 0.8× its CPU, and a
+   batch that completes together because the completion ring is FIFO.
+   #52's run-3 tally.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any
