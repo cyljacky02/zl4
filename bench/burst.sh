@@ -26,6 +26,9 @@
 #   zl4-tick2500   times fewer timer-wheel passes per run
 #   zl4-noct       `connect_timeout 0`: no linked timeout on the upstream
 #                  connect — one SQE and one CQE fewer per connection
+#   zl4-nopre      `presize_fds off`: the fd table grows by doubling under
+#                  load, each doubling a synchronize_rcu() in a
+#                  multi-threaded process (the third run's subject)
 #   haproxy-nopin  haproxy-tail.cfg without its cpu-map, for symmetry
 #
 # WARM=1 runs every rep's burst twice on the same target invocation and
@@ -160,6 +163,7 @@ start_proxy() { # variant tag
                 zl4-nopin)    echo "affinity off" >> "$LOGS/$variant.conf" ;;
                 zl4-tick25)   echo "tick 25ms" >> "$LOGS/$variant.conf" ;;
                 zl4-tick2500) echo "tick 2500ms" >> "$LOGS/$variant.conf" ;;
+                zl4-nopre)    echo "presize_fds off" >> "$LOGS/$variant.conf" ;;
                 zl4-noct)     sed -i 's/connect_timeout 2s/connect_timeout 0/' "$LOGS/$variant.conf"
                               grep -q 'connect_timeout 0' "$LOGS/$variant.conf" || fail "zl4-noct: conf rewrite missed" ;;
             esac
