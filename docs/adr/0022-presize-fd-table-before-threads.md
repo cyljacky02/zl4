@@ -109,7 +109,23 @@ c1024, with the cohort result reproduced (unpresized cohort p50 92–102
 ms and whole-run p99.9 2.05–2.16× steady; presized 24–34 ms and
 1.00–1.02×): the first A/B's gap was the runner. A rep-major
 (interleaved) order remains the better rig for any future throughput
-A/B on this runner pool.
+A/B on this runner pool. *(Run 2026-09-03, later the same day, as
+`bench/tail.sh`'s new default order — reps outermost, variants innermost,
+reversed in even reps, so the members of a pair are 14 s apart rather
+than 167: `findings-ab3.log`, run 33737416171, #52's P23. The median
+paired ratio zl4-nopre ÷ zl4-2048 in req/s is 1.002 / 0.993 / 0.992 /
+0.993 at c32 / c128 / c512 / c1024 and 0.993–1.005 in stime, with no
+pair at c512/c1024 more than 3.4% from 1.00 and no first-of-pair effect:
+presizing costs nothing at steady state on this rig, and the first A/B's
+gap was the runner. The cohort result reproduced a third time. One
+sentence above does not survive it: "the steady p99.9 itself also moves"
+rested on the first A/B, and across the three A/Bs the unpresized minus
+presized c1024 steady p99.9 on medians is +1.8, +1.3 and −21.6 ms — the
+last because two presized reps of the third carry a ~60 ms steady event
+(steady max 71.5 / 78.1 ms) that the second A/B's r3 also had and no
+unpresized rep on that class has: three of six against none of six, too
+few to call, no mechanism, an open observation on #52. The arithmetic
+still predicts a lift; the data puts it under this rig's tail noise.)*
 
 **Revalidated on writing (2026-09-03):** `sys.presizeFdTable` runs from
 `main.run` immediately after `raiseFileLimit`/`raiseMemlockLimit` and

@@ -25,7 +25,8 @@ other (all zl4-2048 reps, then all zl4-nopre, then haproxy), so a drift
 on the runner over the ~3 minutes between matching reps is not separable
 from an effect, and zl4-2048's own c1024 spread across the two runs in this
 directory (46.2–52.1k) covers all but one zl4-nopre rep. A rep-major
-order (variants interleaved per rep) is what settles it; not run.
+order (variants interleaved per rep) is what settles it; not run. *(Run
+2026-09-03, later the same day: `findings-ab3.log` below.)*
 
 `findings-ab2.log` is run 33724721590
 (<https://github.com/cyljacky02/zl4/actions/runs/33724721590>), the same
@@ -43,6 +44,46 @@ gap was the runner drifting between its variant blocks, as the confound
 paragraph above allowed, and P22(a) holds on this run. On the split
 run's own class the fd table was 63–76% of zl4's c1024 cohort p50
 (92–102 → 24–34 ms).
+*(Corrected 2026-09-03, later the same day: "per-rep pairs 0.2–3.8%" was
+wrong. Pairing rep r of zl4-nopre with rep r of zl4-2048, the req/s gaps
+are 0.7 / 2.8 / 0.5% at c1024 and 0.3 / 1.1 / 6.3% at c512 — the last is
+r3's 43,490 against 46,418, the run's fastest zl4-2048 rep — so five of
+the six pairs are within 2.9% and one is 6.3% apart; the medians stand.
+The first A/B's gap is 6.7% and 11.6% on medians at c1024 and c512 and
+2.4–16.2% per pair, as ADR-0022 has it; "5–13%" is neither statistic. In
+both logs the two members of every pair are 167 s apart: all of
+zl4-2048's reps ran, then all of zl4-nopre's.)*
+
+`findings-ab3.log` is run 33737416171
+(<https://github.com/cyljacky02/zl4/actions/runs/33737416171>), the same
+A/B (`VARIANTS="zl4-2048 zl4-nopre"`) at 946ad6c on branch
+`bench/tail-order`, in the **rep-major order** that commit makes the
+rig's default (`ORDER=rep`: reps outermost, variants innermost, the
+variants reversed in even reps), so the two members of every pair are
+14 s apart instead of 167. Same runner class as `findings-ab2.log` by its
+c32 rate (42.6k against 41.3–41.7k). Predictions P23 were posted on #52
+before the run; the tally is the comment after it. Per pair, zl4-nopre ÷
+zl4-2048 in req/s: c32 1.001 / 1.002 / 1.032, c128 1.004 / 0.947 / 0.993,
+c512 0.992 / 0.988 / 1.007, c1024 1.006 / 0.993 / 0.966 — the median
+pair ratio within 1% of 1.00 at every point, in stime too (0.993–1.005),
+and no first-of-pair effect (rep 2, zl4-nopre first, is not the outlier
+at c512 or c1024). P22(a)'s "within 3%" therefore holds with the pairs
+adjacent, and the first A/B's gap and ab2's 3.7% at c128 were the runner.
+The cohort result reproduces: unpresized c1024 cohort p50 80.5–110.3 ms
+against 23.6–35.8 presized, whole-run p99.9 2.07–2.44× steady against
+1.00×; at c512 41.9–43.6 against 9.6–20.8 and 1.98–2.07× against
+1.00–1.01× (the 2.07 is above the 2.0 predicted). What did not come out
+as read before: the **presized** binary's c1024 steady p99.9 is the
+higher one here, 61.5 / 64.8 / 39.5 ms against the unpresized 39.9 /
+39.2 / 45.4 — two presized reps carry a ~60 ms steady event (steady max
+71.5 / 78.1 ms, p99 36.3 / 41.0, p50 unchanged at 22.4–23.2 for both
+binaries) of the shape ab2's r3 had (63.1, max 73.5). On this class that
+is three of six presized c1024 reps and none of six unpresized; on the
+faster class none. Too few reps to call and no mechanism for it: recorded
+as an open observation, and the "grace periods lift the steady p99.9"
+reading (the P22 tally on #52, ADR-0022) is retracted as a claim — across
+the three A/Bs the unpresized minus presized c1024 steady p99.9 on
+medians is +1.8, +1.3 and −21.6 ms.
 
 Environment facts that gate reproduction:
 
