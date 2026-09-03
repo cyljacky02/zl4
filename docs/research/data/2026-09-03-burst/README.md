@@ -80,10 +80,11 @@ here). *(Noted 2026-09-03, later the same day, when the option landed.)*
 - `findings-run3.log` — run 33721890884 at 7c91656 on branch `bench/burst`
   (the presize commit; 24e1031 once rebased onto main), the fd-table
   A/B: `zl4-2048` (presized), `zl4-nopre` and `haproxy` over c1024, c4096
-  × stagger 0, 1000 × 3 reps, cold and warm, on the slower class of runs
-  1b and 2 (haproxy's c1024 stagger-1000 CPU per connection 130–133 µs
-  per rep against run 1's 100–102). c1024 cold medians: burst cohort p50
-  92 ms unpresized against 32 presized and haproxy's 25; stagger-1000
+  × stagger 0, 1000 × 3 reps, cold and warm, on run 2's slower class
+  (haproxy's c1024 stagger-1000 CPU per connection 128–133 µs per rep,
+  cold and warm, against run 2's 130–134 and run 1's 100–102). c1024
+  cold medians: burst cohort p50 92 ms unpresized against 32 presized
+  and haproxy's 25; stagger-1000
   cohort p99 / max 9.1 / 16.2 ms unpresized against 1.15 / 2.0 presized
   and haproxy's 1.20 / 2.0; stagger-0 CPU per connection 83 / 81 / 103
   µs. The `slowest:` clusters that put it on the fd table are quoted in
@@ -107,7 +108,8 @@ here). *(Noted 2026-09-03, later the same day, when the option landed.)*
   presized burst data on it. Rig health: no `discard`, no `drain`, no
   `RIG-BROKEN`, `errors=0 incomplete=0` in all 108 reps, every TCP delta
   zero, `cq_overflow` and `sq_full` zero in all 36 zl4 reps, `bufs_held`
-  home after every rep. Stagger-0 cohort p50, medians over 3 reps,
+  home after every rep (`check_bufs_home` fails the rig otherwise, and it
+  did not). Stagger-0 cohort p50, medians over 3 reps,
   zl4-2048 / haproxy / direct: c128 5.2 / 2.3 / 0.8 ms, c512 6.3 / 8.1 /
   3.1, c1024 28.9 / 15.8 / 6.5, c4096 97.8 / 63.2 / 32.3 — against
   `findings.log`'s unpresized zl4 on the same class, 9.1 / 37.8 / 76.4 /
@@ -137,4 +139,8 @@ its window where haproxy is for 93%. haproxy's quantised 200–500 ms cohort
 tail from the tail rig does not appear here (max ≤ 44 ms at c1024): it
 needs steady traffic behind the burst. Opened: at 1000 µs stagger zl4's
 first exchange is 80 µs at the median and 2–12 ms at p99 at every point,
-where haproxy's p99 is ≤ 1.4 ms — the second run's subject.
+where haproxy's p99 is ≤ 1.4 ms — the second run's subject. *(Annotated
+2026-09-03, later the same day: presized, the batch is looser —
+`findings-run4.log`'s c1024 stagger-0 min÷p50 is 0.64 / 0.00 / 0.68 —
+and the stagger-1000 tail was the fd table, gone from run 3 on: the
+entries above.)*
