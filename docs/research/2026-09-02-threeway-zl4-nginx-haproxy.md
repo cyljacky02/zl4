@@ -44,7 +44,12 @@ logs; two rows matter enough to quote here:
   and haproxy 49.9, at 79–88% CPU. The p99 excursions that did occur were
   retransmit bursts on the path; the ~200 ms mode survives only at p99.9.
   Issue #45's step-2 comment has the per-run table; this row is one boot's
-  number, not the rig's.)*
+  number, not the rig's.)* *(And the p99.9 mode is not a steady-state tail:
+  at c256 × 15 s each generator's 256 first exchanges — which carry the
+  proxy's accept and upstream connect — are 0.12–0.24% of its samples,
+  exactly what p99.9 reads, for all three proxies. Split out on the CI
+  rig the gap vanished; #45's H5 tally, ADR-0010's 2026-09-03 note. The
+  c48 rows, at 0.03%, are steady-state.)*
 
 ## The predictions tally (issue #40)
 
@@ -81,6 +86,12 @@ haproxy's splice, and has the worst past-knee tail of the three.** *(The
 holds +23.8% on bulk per core — and reversed the third at
 p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
 78 ms. "Worst past-knee tail" is boot-dependent at p99 and holds at p99.9.)*
+*(Corrected 2026-09-03: the p99.9 columns at c256 read each generator's
+first-exchange cohort — connection setup, 0.12–0.24% of the samples —
+not a steady-state tail, so "holds at p99.9" is a statement about zl4's
+accept-plus-connect under a 4096-connection burst. That is real and is
+issue #52; the steady tails are within 15% on the CI rig. #45's H5
+tally.)*
 
 ## The rest of the batch (issue #39, tally in its comments)
 
@@ -132,6 +143,11 @@ p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
    bursts, bidirectional on the path, triggered only in zl4 rows (the
    highest offered packet rate); the p99.9 ~200 ms mode is present in
    retransmit-free rows and is the open item. #45's step-2 comment.)*
+   *(Closed 2026-09-03 as a tail question: the p99.9 mode is the
+   first-exchange cohort — connection setup at 0.12–0.24% of the samples
+   — and splitting it out on the CI rig removed the whole zl4-vs-haproxy
+   p99.9 gap. What remains is zl4's ~80 µs-per-connection, batch-serialised
+   setup under a burst, issue #52. #45's H5 tally.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any
