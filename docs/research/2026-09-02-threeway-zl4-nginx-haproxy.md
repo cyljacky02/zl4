@@ -44,12 +44,16 @@ logs; two rows matter enough to quote here:
   and haproxy 49.9, at 79–88% CPU. The p99 excursions that did occur were
   retransmit bursts on the path; the ~200 ms mode survives only at p99.9.
   Issue #45's step-2 comment has the per-run table; this row is one boot's
-  number, not the rig's.)* *(And the p99.9 mode is not a steady-state tail:
-  at c256 × 15 s each generator's 256 first exchanges — which carry the
-  proxy's accept and upstream connect — are 0.12–0.24% of its samples,
-  exactly what p99.9 reads, for all three proxies. Split out on the CI
-  rig the gap vanished; #45's H5 tally, ADR-0010's 2026-09-03 note. The
-  c48 rows, at 0.03%, are steady-state.)*
+  number, not the rig's.)* *(And the p99.9 mode is predicted, not shown,
+  to be connection setup rather than a tail: at c256 × 15 s each
+  generator's 256 first exchanges — which carry the proxy's accept and
+  upstream connect — are 0.11–0.24% of its samples, the region p99.9 is
+  read from. On the CI rig, where the split was run, that cohort cut
+  zl4's c1024 gap to haproxy from 2–3× to 1.14–1.19×; the share alone
+  does not decide it — haproxy's cohort sits inside its steady tail
+  there. A split rental would settle these columns; #45's H5 tally,
+  ADR-0010's 2026-09-03 note. The c48 rows, at 0.02–0.03%, cannot be
+  reading the cohort.)*
 
 ## The predictions tally (issue #40)
 
@@ -70,8 +74,9 @@ logs; two rows matter enough to quote here:
   "bills its latency where the queues are longest" was the wrong
   mechanism. These same runs' own CPU lines show nginx and haproxy
   saturated at 95–96% while zl4 sat at 53–76% with the best p50 of the
-  three and a ~200 ms-quantized deep tail — zl4 stalls with idle
-  headroom; it does not pay tail for throughput. The #45 loopback rig
+  three and a ~200 ms-quantized deep tail *(the deep-tail clause is the
+  first-exchange cohort by the 2026-09-03 H5 reading below)* — zl4 stalls
+  with idle headroom at p99; it does not pay tail for throughput. The #45 loopback rig
   then measured the internal-machinery hypotheses at zero for the 64 B
   rr shape — buf_exhausted 0, cq_overflow 0, arena 2% occupied at c1024
   (`docs/research/data/2026-09-02-tail/`, CI run 33629660585) — leaving
@@ -86,12 +91,14 @@ haproxy's splice, and has the worst past-knee tail of the three.** *(The
 holds +23.8% on bulk per core — and reversed the third at
 p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
 78 ms. "Worst past-knee tail" is boot-dependent at p99 and holds at p99.9.)*
-*(Corrected 2026-09-03: the p99.9 columns at c256 read each generator's
-first-exchange cohort — connection setup, 0.12–0.24% of the samples —
-not a steady-state tail, so "holds at p99.9" is a statement about zl4's
-accept-plus-connect under a 4096-connection burst. That is real and is
-issue #52; the steady tails are within 15% on the CI rig. #45's H5
-tally.)*
+*(Corrected 2026-09-03: the p99.9 columns at c256 sit in each generator's
+first-exchange cohort — connection setup, 0.11–0.24% of the samples — and
+on the CI rig, where the split was run, zl4's p99.9 gap was that cohort:
+steady p99.9 39–51 ms per rep (medians 40.8 and 42.6) against haproxy's
+32–38 (median 35.7), 1.14–1.19× on medians. So "holds at p99.9" is
+predicted to be a statement about zl4's accept-plus-connect under a
+4096-connection burst, unmeasured on this rig until a split rental; that
+setup cost is real on loopback and is issue #52. #45's H5 tally.)*
 
 ## The rest of the batch (issue #39, tally in its comments)
 
@@ -143,11 +150,12 @@ tally.)*
    bursts, bidirectional on the path, triggered only in zl4 rows (the
    highest offered packet rate); the p99.9 ~200 ms mode is present in
    retransmit-free rows and is the open item. #45's step-2 comment.)*
-   *(Closed 2026-09-03 as a tail question: the p99.9 mode is the
-   first-exchange cohort — connection setup at 0.12–0.24% of the samples
-   — and splitting it out on the CI rig removed the whole zl4-vs-haproxy
-   p99.9 gap. What remains is zl4's ~80 µs-per-connection, batch-serialised
-   setup under a burst, issue #52. #45's H5 tally.)*
+   *(Closed 2026-09-03 as a tail question on the CI rig: the p99.9 mode
+   there is the first-exchange cohort, and splitting it out cut the
+   zl4-vs-haproxy c1024 p99.9 gap from 2–3× to 1.14–1.19×. The NIC rig's
+   170–230 ms, at a 0.11–0.24% share, is predicted to be the same cohort
+   and awaits a split rental. What remains is zl4's ~80 µs-per-connection,
+   batch-serialised setup under a burst, issue #52. #45's H5 tally.)*
 2. **Bulk vs splice**: the gap is 8% on a link-bound workload —
    `IORING_RECVSEND_BUNDLE` (Track C's largest structural candidate) is the
    io_uring-native answer to exactly this copy cost, measurable on any

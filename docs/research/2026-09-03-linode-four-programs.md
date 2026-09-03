@@ -39,15 +39,21 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
    TCP timeouts still put the last 0.1% at 170–230 ms; nginx's p99.9 on the
    same rig is 76–83 ms, haproxy's 319–397. This is the open item on #45,
    and the loopback rig's loss-free c1024 signal has the same shape.
-   *(Resolved the same day, H5 on #45: it is not a tail. Each generator's
-   256 first exchanges — timed from the handshake, so carrying the proxy's
-   accept and upstream connect — are 0.12–0.24% of its samples at c256 ×
-   15 s, exactly what p99.9 reads, for all three proxies; the c48 rows at
-   0.03% are steady. Split out on the CI rig, zl4's c1024 steady p99.9 sat
-   within 15% of haproxy's and the whole gap was the cohort. The 170–230 ms
-   figure is therefore zl4's connection setup under a 4096-connection
-   burst, ~5× haproxy's cohort median on loopback; filed as #52.
-   ADR-0010's 2026-09-03 note has the rule.)*
+   *(Reread the same day, H5 on #45: on the CI rig it is not a tail. Each
+   generator's 256 first exchanges here — timed from the handshake, so
+   carrying the proxy's accept and upstream connect — are 0.11–0.24% of
+   its samples at c256 × 15 s, the region p99.9 is read from; the c48
+   rows at 0.02–0.03% cannot be. Split out on the CI rig, zl4's c1024
+   steady p99.9 is 39–51 ms per rep (medians 40.8 and 42.6) against
+   haproxy's 32–38 (median 35.7): 1.14–1.19× on medians where the
+   whole-run figures were 2–3× apart. The 170–230 ms figure is therefore
+   predicted, not measured, to be zl4's connection setup under a
+   4096-connection burst — on loopback its cohort median is 3.9–5.2× (4.6×
+   on medians) haproxy's, while haproxy's slowest 1% of first exchanges
+   is 5× slower than zl4's worst; filed as #52. ADR-0010's 2026-09-03
+   note has the rule, and the share is necessary, not sufficient:
+   haproxy's whole-run p99.9 on loopback equals its steady one within
+   1–6%.)*
 4. **Bundles translate to the NIC at +6.4% per core on bulk and change
    nothing elsewhere** — a 25–27-buffer mean span (loopback CI's 88 was
    never going to survive a NIC), every invariant zero, one of three
