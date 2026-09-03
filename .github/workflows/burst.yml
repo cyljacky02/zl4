@@ -24,6 +24,9 @@ on:
       warm:
         description: "1 = a cold and a warm burst per invocation (WARM)"
         default: "0"
+      reps:
+        description: "fresh target invocations per point (REPS)"
+        default: "3"
 
 jobs:
   burst:
@@ -59,6 +62,7 @@ jobs:
           export CONNS_SWEEP="${{ inputs.conns || '128 512 1024 4096' }}"
           export STAGGERS="${{ inputs.staggers || '0 100 1000' }}"
           export WARM="${{ inputs.warm || '0' }}"
+          export REPS="${{ inputs.reps || '3' }}"
           bash burst.sh | tee /tmp/burst-out.txt
 
       - name: Findings
