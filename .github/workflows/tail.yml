@@ -12,6 +12,10 @@ name: tail
 
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: "variants (tail.sh VARIANTS)"
+        default: "zl4-2048 zl4-8192 haproxy"
   push:
     branches: [bench/tail]
 
@@ -44,6 +48,7 @@ jobs:
         run: |
           set -o pipefail
           sudo sysctl -w net.core.somaxconn=16384 >/dev/null
+          export VARIANTS="${{ inputs.variants || 'zl4-2048 zl4-8192 haproxy' }}"
           bash tail.sh | tee /tmp/tail-out.txt
 
       - name: Findings
