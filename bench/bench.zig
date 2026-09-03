@@ -32,6 +32,9 @@ const linux = std.os.linux;
 const posix = std.posix;
 
 const MAX_EVENTS = 512;
+/// Latency samples a histogram keeps per run; `Hist.add` drops silently past
+/// it. 16 MiB of u32 per histogram, touched only as filled.
+const MAX_SAMPLES = 4_000_000;
 const IOBUF = 1 << 20;
 
 var buf: [IOBUF]u8 = undefined;
@@ -241,17 +244,18 @@ const Conn = struct {
 
 fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(Conn, nconns);
-    const hist_mem = try gpa.alloc(u32, 4_000_000);
+    const hist_mem = try gpa.alloc(u32, MAX_SAMPLES);
     var hist = Hist{ .samples = hist_mem };
     // The same samples split by cohort: each connection's first exchange
     // versus everything after it (issue #45). A run of N connections
-    // contributes exactly N first exchanges, and at N / total ≈ 0.1% that
+    // contributes exactly N first exchanges, and at N / total of 0.1–0.3% that
     // cohort is precisely what a whole-run p99.9 reads — so the two are
     // reported apart, and `hist` above stays the whole run so every earlier
-    // number remains comparable.
+    // number remains comparable. Past MAX_SAMPLES both drop silently, so the
+    // split describes the same samples as the whole run only below the cap.
     const first_mem = try gpa.alloc(u32, nconns);
     var first = Hist{ .samples = first_mem };
-    const steady_mem = try gpa.alloc(u32, 4_000_000);
+    const steady_mem = try gpa.alloc(u32, MAX_SAMPLES);
     var steady = Hist{ .samples = steady_mem };
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
@@ -451,7 +455,7 @@ fn runBulk(port: u16, nconns: usize, total: usize, gpa: std.mem.Allocator) !void
 
 fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(Conn, parallel);
-    const hist_mem = try gpa.alloc(u32, 4_000_000);
+    const hist_mem = try gpa.alloc(u32, MAX_SAMPLES);
     var hist = Hist{ .samples = hist_mem };
     const msg = "ping";
 

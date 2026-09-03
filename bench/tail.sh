@@ -20,7 +20,7 @@
 #   split  the same samples by cohort: each connection's first     (P6-P9)
 #          exchange (n = conns; carries the proxy's accept and
 #          upstream connect) versus every later one. A run's N
-#          first exchanges are ~0.1% of its samples at c1024 x 10 s,
+#          first exchanges are 0.1-0.3% of its samples at c1024 x 10 s,
 #          which is exactly where a whole-run p99.9 is read.
 #   cpu    proxy utime/stime jiffies over the rep                  (P1)
 #   ops    zl4 counter deltas: buf_exhausted backpressure          (P2, P3)
