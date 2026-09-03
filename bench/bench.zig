@@ -248,8 +248,9 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
     var hist = Hist{ .samples = hist_mem };
     // The same samples split by cohort: each connection's first exchange
     // versus everything after it (issue #45). A run of N connections
-    // contributes exactly N first exchanges, and at N / total of 0.1–0.3% that
-    // cohort is precisely what a whole-run p99.9 reads — so the two are
+    // contributes exactly N first exchanges, and at N / total of 0.1–0.3% a
+    // whole-run p99.9 is read from inside that cohort, and reads it whenever
+    // the cohort is slower than the steady tail — so the two are
     // reported apart, and `hist` above stays the whole run so every earlier
     // number remains comparable. Past MAX_SAMPLES both drop silently, so the
     // split describes the same samples as the whole run only below the cap.

@@ -52,8 +52,8 @@ proxy rebooted into 7.1.8 for `nic-load.sh` with `stock` / `napi` /
    on medians) haproxy's, while haproxy's slowest 1% of first exchanges
    is 5× slower than zl4's worst; filed as #52. ADR-0010's 2026-09-03
    note has the rule, and the share is necessary, not sufficient:
-   haproxy's whole-run p99.9 on loopback equals its steady one within
-   1–6%.)*
+   haproxy's whole-run p99.9 on loopback stays within 0–6% of its steady
+   one in eleven of twelve reps, 13% in the twelfth.)*
 4. **Bundles translate to the NIC at +6.4% per core on bulk and change
    nothing elsewhere** — a 25–27-buffer mean span (loopback CI's 88 was
    never going to survive a NIC), every invariant zero, one of three
