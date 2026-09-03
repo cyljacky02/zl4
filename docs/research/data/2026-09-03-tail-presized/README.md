@@ -39,35 +39,38 @@ p99.9 94.9 / 92.2 / 102.9 against steady 44.1 / 42.6 / 50.2 (2.15 / 2.16
 63.1 against steady 40.1 / 42.8 / 63.1 (1.00 / 1.02 / 1.00×; r3's steady
 63.1 is that rep's own). Throughput this time **is** within the predicted
 3% on medians — c1024 41.9k against 41.2k, c512 44.2k against 44.0k
-(per-rep pairs 0.2–3.8%), stime within 1–2% — so the first A/B's 5–13%
-gap was the runner drifting between its variant blocks, as the confound
+(per-rep pairs 0.3–6.3%), stime within 1–2% — so the first A/B's 6.7% and
+11.6% gap on medians was the runner drifting between its variant blocks, as the confound
 paragraph above allowed, and P22(a) holds on this run. On the split
 run's own class the fd table was 63–76% of zl4's c1024 cohort p50
 (92–102 → 24–34 ms).
-*(Corrected 2026-09-03, later the same day: "per-rep pairs 0.2–3.8%" was
-wrong. Pairing rep r of zl4-nopre with rep r of zl4-2048, the req/s gaps
-are 0.7 / 2.8 / 0.5% at c1024 and 0.3 / 1.1 / 6.3% at c512 — the last is
-r3's 43,490 against 46,418, the run's fastest zl4-2048 rep — so five of
-the six pairs are within 2.9% and one is 6.3% apart; the medians stand.
-The first A/B's gap is 6.7% and 11.6% on medians at c1024 and c512 and
-2.4–16.2% per pair, as ADR-0022 has it; "5–13%" is neither statistic. In
-both logs the two members of every pair are 167 s apart: all of
-zl4-2048's reps ran, then all of zl4-nopre's.)*
+*(Corrected 2026-09-03, later the same day: as written this said
+"per-rep pairs 0.2–3.8%" and "the first A/B's 5–13% gap". Pairing rep r
+of zl4-nopre with rep r of zl4-2048, the req/s gaps are 0.7 / 2.8 / 0.5%
+at c1024 and 0.3 / 1.1 / 6.3% at c512 — the last is r3's 43,490 against
+46,418, the run's fastest zl4-2048 rep — so five of the six pairs are
+within 2.9% and one is 6.3% apart; the medians stand. The first A/B's gap
+is 6.7% and 11.6% on medians at c1024 and c512 and 2.4–16.2% per pair, as
+ADR-0022 has it; "5–13%" was neither statistic. In both logs the two
+members of every pair are 167 s apart: all of zl4-2048's reps ran, then
+all of zl4-nopre's.)*
 
 `findings-ab3.log` is run 33737416171
 (<https://github.com/cyljacky02/zl4/actions/runs/33737416171>), the same
 A/B (`VARIANTS="zl4-2048 zl4-nopre"`) at 946ad6c on branch
 `bench/tail-order`, in the **rep-major order** that commit makes the
 rig's default (`ORDER=rep`: reps outermost, variants innermost, the
-variants reversed in even reps), so the two members of every pair are
-14 s apart instead of 167. Same runner class as `findings-ab2.log` by its
+list rotated one place per rep — with two variants, swapped on even
+reps), so the two members of every pair are 14 s apart instead of 167.
+Same runner class as `findings-ab2.log` by its
 c32 rate (42.6k against 41.3–41.7k). Predictions P23 were posted on #52
 before the run; the tally is the comment after it. Per pair, zl4-nopre ÷
 zl4-2048 in req/s: c32 1.001 / 1.002 / 1.032, c128 1.004 / 0.947 / 0.993,
 c512 0.992 / 0.988 / 1.007, c1024 1.006 / 0.993 / 0.966 — the median
 pair ratio within 1% of 1.00 at every point, in stime too (0.993–1.005),
-and no first-of-pair effect (rep 2, zl4-nopre first, is not the outlier
-at c512 or c1024). P22(a)'s "within 3%" therefore holds with the pairs
+and no first-of-pair effect (rep 2, zl4-nopre first, is 0.004 below
+rep 1 at c512 and between the other two at c1024). P22(a)'s "within 3%"
+therefore holds with the pairs
 adjacent, and the first A/B's gap and ab2's 3.7% at c128 were the runner.
 The cohort result reproduces: unpresized c1024 cohort p50 80.5–110.3 ms
 against 23.6–35.8 presized, whole-run p99.9 2.07–2.44× steady against
@@ -83,7 +86,11 @@ faster class none. Too few reps to call and no mechanism for it: recorded
 as an open observation, and the "grace periods lift the steady p99.9"
 reading (the P22 tally on #52, ADR-0022) is retracted as a claim — across
 the three A/Bs the unpresized minus presized c1024 steady p99.9 on
-medians is +1.8, +1.3 and −21.6 ms.
+medians is +1.8, +1.2 and −21.6 ms. Rig health: no `discard`, no
+`RIG-BROKEN`, `errors=0` in all 24 reps, every TCP delta zero, every
+must-stay-zero counter zero, `bufs_held` home after every rep. Not
+measured here: haproxy, the 8192 variant, any point above c1024, or the
+burst rig, which still runs in block order.
 
 Environment facts that gate reproduction:
 
@@ -94,7 +101,8 @@ Environment facts that gate reproduction:
   45.2–45.9k there, zl4 58.0–58.4k against 44.6k. At c1024 haproxy did
   not follow (38.9–43.8k against 39.6–40.9k) while zl4 did (47.3–52.1k
   against 41.7–42.5k) — the reason `findings-ab.log` exists.
-- Rig health: no `discard`, no `RIG-BROKEN`, `errors=0` in all 36 reps,
+- Rig health: no `discard`, no `RIG-BROKEN`, `errors=0` in every rep (36
+  in `findings.log` and `findings-ab.log`, 24 in the two-variant A/Bs),
   every TCP delta zero, every zl4 counter that must stay zero at zero,
   `bufs_held` home after every rep.
 
