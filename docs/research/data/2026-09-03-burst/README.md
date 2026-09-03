@@ -44,6 +44,18 @@ the #52 tally comment):
 | stagger 1000: cohort p50 / p99 / max ms | 0.03 / 0.05–0.44 / 0.4–1.4 | 0.08 / 5.4–9.7 / 10.7–15.8 | 0.10 / 0.83–1.0 / 1.4–1.9 |
 | stagger 1000: target CPU per connection µs | 32.8 | 77.3 | 101 |
 
+Every log in this directory, and `../2026-09-03-fix54/findings.log`, was
+taken in **block order** — all of one target's reps at every point, then
+the next target's — so the members of a cross-target pair sit minutes
+apart (95–195 s in `findings.log`, 107–210 s in `findings-run3.log`,
+between neighbouring targets of the same rep number and point). Their
+comparisons were read as latencies and CPU per connection inside one
+job; ADR-0010's block-gap caveat applies to any throughput read from
+them. `bench/burst.sh` interleaves its targets per rep from its `ORDER`
+option (default `rep`, the rotation `bench/tail.sh` runs; `ORDER=variant`
+reproduces the order here). *(Noted 2026-09-03, later the same day, when
+the option landed.)*
+
 ## The other runs in this directory
 
 - `findings-run1b.log` — run 33720510355, the same 108-rep sweep at
@@ -65,6 +77,18 @@ the #52 tally comment):
   and the linked connect timeout move nothing; CPU per connection is
   the same cold and warm. The tally and the fd-table hypothesis it led
   to are on #52.
+- `findings-run3.log` — run 33721890884 at 7c91656 on branch `bench/burst`
+  (the presize commit; 24e1031 once rebased onto main), the fd-table
+  A/B: `zl4-2048` (presized), `zl4-nopre` and `haproxy` over c1024, c4096
+  × stagger 0, 1000 × 3 reps, cold and warm, on run 2's slower class.
+  c1024 cold medians: burst cohort p50 92 ms unpresized against 32
+  presized and haproxy's 25; stagger-1000 cohort p99 / max 9.1 / 16.2 ms
+  unpresized against 1.15 / 2.0 presized and haproxy's 1.20 / 2.0; CPU
+  per connection 83 / 81 / 103 µs. The `slowest:` clusters that put it on
+  the fd table are quoted in ADR-0022; the two unpresized c4096 cold reps
+  that lost a connection (`discard`) are issue #54, `../2026-09-03-fix54/`.
+  The tally is the #52 comment after the run. *(Listed 2026-09-03, later
+  the same day: the log was committed in 8035a2a without an entry here.)*
 
 Two things run 1 settles and one it opens. zl4's burst cost is
 ordering, not CPU: 0.8× haproxy's CPU per setup in every regime, but every

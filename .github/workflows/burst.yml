@@ -3,8 +3,10 @@ name: burst
 # Runs bench/burst.sh — the connection-setup burst rig for issue #52 — on
 # a loopback runner. Three targets (direct-to-backend floor, zl4 W=1,
 # haproxy nbthread 1) in one job, so every comparison in the findings is
-# same-population. FINDING lines are results either way; the job fails
-# only when the rig itself is broken.
+# same-population, and interleaved per rep (`order`, default rep) so a
+# pair is seconds apart rather than a target block apart. FINDING lines
+# are results either way; the job fails only when the rig itself is
+# broken.
 #
 # Dispatch only (`gh workflow run burst.yml --ref <branch> [-f ...]`): a
 # push trigger ran the full 108-rep sweep on every review-fix push.
@@ -27,6 +29,9 @@ on:
       reps:
         description: "fresh target invocations per point (REPS)"
         default: "3"
+      order:
+        description: "loop order (burst.sh ORDER): rep = targets interleaved per rep; variant = one target's reps, then the next's"
+        default: "rep"
 
 jobs:
   burst:
@@ -63,6 +68,7 @@ jobs:
           export STAGGERS="${{ inputs.staggers || '0 100 1000' }}"
           export WARM="${{ inputs.warm || '0' }}"
           export REPS="${{ inputs.reps || '3' }}"
+          export ORDER="${{ inputs.order || 'rep' }}"
           bash burst.sh | tee /tmp/burst-out.txt
 
       - name: Findings
