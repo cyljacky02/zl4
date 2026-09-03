@@ -852,14 +852,16 @@ test "user_data round-trips every field" {
 }
 
 // Issue #54. `sqe()` makes room by submitting the ring, and a submit flushes
-// every reserved slot whether or not its caller has filled it in yet. A
-// caller that reserves two slots one after the other (`tcp.startConnect`:
-// the connect and its linked timeout) can therefore have the first one go
-// to the kernel as whatever its memory held, and the request it then
-// writes into that slot is never submitted. Reproduced at the seam: an
-// eight-entry ring, seven filled, the eighth reserved and left blank, and
-// a ninth reservation forcing the flush.
-test "a second reservation at a full ring does not flush the first one unfilled" {
+// every reserved slot whether or not its caller has filled it in yet. Two
+// `sqe()` calls in a row (what `tcp.startConnect` did for the connect and
+// its linked timeout) can therefore have the first slot go to the kernel as
+// whatever its memory held, with the request then written into it never
+// submitted: at this seam, an eight-entry ring with seven filled, the two
+// calls completed nine entries, none under the first slot's user_data and
+// one under the blank slot's zero (CI run 33726821989). `reserve` exists so
+// that entries which belong together are handed out only once there is
+// room for all of them.
+test "reserving two entries with one slot free submits before handing out either" {
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = try linux.IoUring.init(8, 0);
@@ -871,14 +873,12 @@ test "a second reservation at a full ring does not flush the first one unfilled"
         s.prep_nop();
         s.user_data = 1;
     }
-    // The ring is now full. `first` is reserved but not yet filled in when
-    // `second` is reserved, exactly as in startConnect.
-    const first = w.sqe() orelse return error.SubmissionQueueFull;
-    const second = w.sqe() orelse return error.SubmissionQueueFull;
-    first.prep_nop();
-    first.user_data = 0xA;
-    second.prep_nop();
-    second.user_data = 0xB;
+    // One slot free, two wanted: the seven above must be submitted first.
+    const pair = w.reserve(2) orelse return error.SubmissionQueueFull;
+    pair[0].prep_nop();
+    pair[0].user_data = 0xA;
+    pair[1].prep_nop();
+    pair[1].user_data = 0xB;
     _ = try w.ring.submit();
 
     // NOPs complete inside the submit, so everything is already in the CQ.
@@ -893,8 +893,8 @@ test "a second reservation at a full ring does not flush the first one unfilled"
             0xA => seen_first = true,
             0xB => seen_second = true,
             1 => {},
-            // The slot's previous content, replayed under whatever user_data
-            // it held: a fresh ring's memory is zero.
+            // A slot flushed before it was filled in completes under
+            // whatever its memory held: zero, on a fresh ring.
             else => stale += 1,
         }
     }
