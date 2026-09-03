@@ -119,12 +119,12 @@ fn tcpSocket() i32 {
 }
 
 fn epollAdd(ep: i32, fd: i32, events: u32, data: u64) void {
-    var ev = linux.epoll_event{ .events = events, .data = .{ .@"u64" = data } };
+    var ev = linux.epoll_event{ .events = events, .data = .{ .u64 = data } };
     _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, fd, &ev);
 }
 
 fn epollMod(ep: i32, fd: i32, events: u32, data: u64) void {
-    var ev = linux.epoll_event{ .events = events, .data = .{ .@"u64" = data } };
+    var ev = linux.epoll_event{ .events = events, .data = .{ .u64 = data } };
     _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, fd, &ev);
 }
 
@@ -156,7 +156,7 @@ fn runServer(port: u16) noreturn {
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, -1);
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
-            const fd: i32 = @intCast(ev.data.@"u64");
+            const fd: i32 = @intCast(ev.data.u64);
             if (fd == 0) {
                 while (true) {
                     const rc = linux.accept4(lfd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
@@ -215,6 +215,11 @@ const Hist = struct {
     fn sort(self: *Hist) void {
         std.mem.sort(u32, self.samples[0..self.n], {}, std.sort.asc(u32));
     }
+    /// Largest sample, in microseconds; call after `sort`.
+    fn max(self: *Hist) f64 {
+        if (self.n == 0) return 0;
+        return @as(f64, @floatFromInt(self.samples[self.n - 1])) / 1000.0;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -227,12 +232,27 @@ const Conn = struct {
     got: usize = 0,
     start: u64 = 0,
     connecting: bool = true,
+    /// Exchanges completed on this connection. The first one is timed from
+    /// the client's handshake completing, so it carries the proxy's accept
+    /// and its upstream connect on top of one round trip; every later one
+    /// is a steady-state round trip on warm sockets.
+    reqs: u64 = 0,
 };
 
 fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(Conn, nconns);
     const hist_mem = try gpa.alloc(u32, 4_000_000);
     var hist = Hist{ .samples = hist_mem };
+    // The same samples split by cohort: each connection's first exchange
+    // versus everything after it (issue #45). A run of N connections
+    // contributes exactly N first exchanges, and at N / total ≈ 0.1% that
+    // cohort is precisely what a whole-run p99.9 reads — so the two are
+    // reported apart, and `hist` above stays the whole run so every earlier
+    // number remains comparable.
+    const first_mem = try gpa.alloc(u32, nconns);
+    var first = Hist{ .samples = first_mem };
+    const steady_mem = try gpa.alloc(u32, 4_000_000);
+    var steady = Hist{ .samples = steady_mem };
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
 
@@ -255,7 +275,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
-            const idx: usize = @intCast(ev.data.@"u64");
+            const idx: usize = @intCast(ev.data.u64);
             const c = &conns[idx];
             if (c.fd < 0) continue;
             if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
@@ -306,7 +326,10 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
                 epollMod(ep, c.fd, EPOLLIN, idx);
                 continue;
             }
-            hist.add(nowNs() - c.start);
+            const lat = nowNs() - c.start;
+            hist.add(lat);
+            if (c.reqs == 0) first.add(lat) else steady.add(lat);
+            c.reqs += 1;
             completed += 1;
             c.start = nowNs();
             c.sent = 0;
@@ -316,6 +339,8 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
     }
     const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
     hist.sort();
+    first.sort();
+    steady.sort();
     out("rr conns={d} size={d}: {d:.0} req/s  p50={d:.0}us p99={d:.0}us p99.9={d:.0}us  errors={d}", .{
         nconns,
         size,
@@ -324,6 +349,23 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         hist.pct(0.99),
         hist.pct(0.999),
         errors,
+    });
+    // The split, on its own line with colon-separated keys. Every rig
+    // script harvests the line above with `sed 's/.*p99=\([0-9]*\)us.*/'`
+    // and folds each matching line into a worst-of; `p99:` matches none of
+    // those patterns, and there is no `req/s` here for the throughput sums
+    // to pick up. A script that wants the split must ask for it by name.
+    out("rr-split conns={d}: first n={d} p50:{d:.0}us p99:{d:.0}us max:{d:.0}us | steady n={d} p50:{d:.0}us p99:{d:.0}us p99.9:{d:.0}us max:{d:.0}us", .{
+        nconns,
+        first.n,
+        first.pct(0.50),
+        first.pct(0.99),
+        first.max(),
+        steady.n,
+        steady.pct(0.50),
+        steady.pct(0.99),
+        steady.pct(0.999),
+        steady.max(),
     });
 }
 
@@ -354,7 +396,7 @@ fn runBulk(port: u16, nconns: usize, total: usize, gpa: std.mem.Allocator) !void
         if (linux.errno(n) != .SUCCESS) continue;
         if (n == 0 and nowNs() - t0 > 120_000_000_000) break;
         for (events[0..n]) |ev| {
-            const idx: usize = @intCast(ev.data.@"u64");
+            const idx: usize = @intCast(ev.data.u64);
             const c = &conns[idx];
             if (c.fd < 0) continue;
             if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
@@ -431,7 +473,7 @@ fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
-            const idx: usize = @intCast(ev.data.@"u64");
+            const idx: usize = @intCast(ev.data.u64);
             const c = &conns[idx];
             if (c.fd < 0) continue;
             var failed = (ev.events & (EPOLLERR | EPOLLHUP)) != 0;
@@ -562,7 +604,7 @@ fn classifyBad(conns: []SlowConn, total: usize, victim: usize) void {
             }
             if (j == 16) {
                 out("slowread corrupt-id: conn {d} at {d} carries conn {d}'s bytes for offset {d} (delta {d})", .{
-                    victim, c.first_bad, seed, o,
+                    victim,                                                  c.first_bad, seed, o,
                     @as(i64, @intCast(o)) - @as(i64, @intCast(c.first_bad)),
                 });
                 return;
@@ -674,7 +716,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 50);
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
-            const idx: usize = @intCast(ev.data.@"u64");
+            const idx: usize = @intCast(ev.data.u64);
             const c = &conns[idx];
             if (c.fd < 0 or c.held) continue;
             if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
@@ -745,9 +787,8 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
     }
     const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
     out("slowread conns={d} bytes={d} mode={s}: verified={d} corrupt={d} first_bad={d} errors={d} in {d:.2}s", .{
-        nconns, total, @tagName(end), verified, corrupt,
-        if (first_bad == std.math.maxInt(u64)) 0 else first_bad,
-        errors, el,
+        nconns,                                                  total,  @tagName(end), verified, corrupt,
+        if (first_bad == std.math.maxInt(u64)) 0 else first_bad, errors, el,
     });
 }
 

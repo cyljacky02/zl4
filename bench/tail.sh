@@ -17,6 +17,11 @@
 #
 # Captured per rep, all as FINDING lines (issue #45's predictions):
 #   point  the generator's own line: req/s, p50/p99/p99.9, errors  (P1, P5)
+#   split  the same samples by cohort: each connection's first     (P6-P9)
+#          exchange (n = conns; carries the proxy's accept and
+#          upstream connect) versus every later one. A run's N
+#          first exchanges are ~0.1% of its samples at c1024 x 10 s,
+#          which is exactly where a whole-run p99.9 is read.
 #   cpu    proxy utime/stime jiffies over the rep                  (P1)
 #   ops    zl4 counter deltas: buf_exhausted backpressure          (P2, P3)
 #          cq_overflow sq_full cqes sqes enters loop_iterations
@@ -228,11 +233,18 @@ for V in zl4-2048 zl4-8192 haproxy; do
                 SAMPLER=$!
             fi
 
-            LINE=$($PIN_GEN timeout $((SECS * 10 + 60)) $BENCH rr $PORT "$C" $SIZE "$SECS" | tee "$LOGS/$TAG-gen.txt")
+            # The generator prints two lines: the whole-run summary and the
+            # `rr-split` cohort line. They are kept apart here so that every
+            # FINDING stays one line and the summary's fields keep the
+            # positions the earlier runs' logs have.
+            GEN_OUT=$($PIN_GEN timeout $((SECS * 10 + 60)) $BENCH rr $PORT "$C" $SIZE "$SECS" | tee "$LOGS/$TAG-gen.txt")
             if [ -n "$IS_ZL4" ]; then
                 kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null; SAMPLER=
             fi
+            LINE=$(grep '^rr conns=' <<< "$GEN_OUT")
+            SPLIT=$(grep '^rr-split conns=' <<< "$GEN_OUT")
             [ -n "$LINE" ] || { stop_proxy "$TAG"; fail "generator produced no output ($TAG)"; }
+            [ -n "$SPLIT" ] || { stop_proxy "$TAG"; fail "generator produced no rr-split line ($TAG)"; }
 
             require_proxy "$TAG end"
             if [ -n "$IS_ZL4" ]; then
@@ -248,6 +260,7 @@ for V in zl4-2048 zl4-8192 haproxy; do
             [ "${ERRS:-1}" -eq 0 ] || echo "FINDING discard($TAG): generator errors=$ERRS — rep discarded per P4, its lines below are not comparable"
 
             echo "FINDING point($TAG): $LINE"
+            echo "FINDING split($TAG): $SPLIT"
             echo "FINDING cpu($TAG): utime=$((U1-U0)) stime=$((SY1-SY0)) jiffies over ${SECS}s"
             echo "FINDING tcp($TAG): $(tcpdelta "$LOGS/$TAG-tcp0.txt" "$LOGS/$TAG-tcp1.txt")"
             if [ -n "$IS_ZL4" ]; then
