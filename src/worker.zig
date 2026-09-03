@@ -476,14 +476,15 @@ pub const Worker = struct {
         const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
         while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
-            if (attempts == 64 or (self.ring.submit() catch null) == null) {
-                // Never observed in practice with a 4096-entry ring, but if
-                // it ever happens it is the difference between "slow" and
-                // "dropping connections", so it must be visible.
-                self.stats.sq_full.inc();
-                sys.warn("worker {d}: submission queue exhausted", .{self.id});
-                return null;
+            if (attempts < 64) {
+                if (self.ring.submit()) |_| continue else |_| {}
             }
+            // Never observed in practice with a 4096-entry ring, but if it
+            // ever happens it is the difference between "slow" and "dropping
+            // connections", so it must be visible.
+            self.stats.sq_full.inc();
+            sys.warn("worker {d}: submission queue exhausted", .{self.id});
+            return null;
         }
         var out: [n]*linux.io_uring_sqe = undefined;
         for (&out) |*slot| {
@@ -862,9 +863,10 @@ test "user_data round-trips every field" {
 // that entries which belong together are handed out only once there is
 // room for all of them.
 test "reserving two entries with one slot free submits before handing out either" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
-    w.ring = try linux.IoUring.init(8, 0);
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer w.ring.deinit();
 
     var i: u32 = 0;
