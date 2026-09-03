@@ -56,7 +56,12 @@ pub const Flags = packed struct(u8) {
     /// slot already empty (nothing pending to notify), until the next kick
     /// clears the flag itself.
     zc_backoff: bool = false,
-    _rsv: u1 = 0,
+    /// The send in flight on this direction asked the kernel for zero-copy
+    /// usage reporting (IORING_SEND_ZC_REPORT_USAGE). Read on EINVAL: a
+    /// kernel below 6.2 refuses every SQE that carried the flag — all of
+    /// them in the batch that first met it, not only the first — and each
+    /// is reissued without it rather than closed (issue #59).
+    zc_reported: bool = false,
 };
 
 pub const Dir = struct {
@@ -590,6 +595,7 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
 
     s.user_data = sendUd(ci, dir, c.gen, slot);
+    d.flags.zc_reported = false;
     if (slot != 0xFFFF) {
         // Ask the notification to say whether the kernel actually sent
         // from our pages: without scatter-gather on the route
@@ -598,8 +604,12 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
         // loopback), and both still post the notification; nothing else
         // tells us.
         // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
-        // flag with EINVAL and `onSend` drops it for the worker, once.
-        if (w.zc_report) s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
+        // flag with EINVAL and `onSend` drops it for the worker, after
+        // which `zc_unreported` counts the sends that could not ask.
+        if (w.zc_report) {
+            s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
+            d.flags.zc_reported = true;
+        } else w.stats.zc_unreported.inc();
         w.stats.zerocopy_sends.inc();
     }
     d.send_aux = slot;
@@ -663,14 +673,20 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             // this the relay stalls until an unrelated completion or the
             // idle reap (#30).
             .INTR => kick(w, ci, dir),
-            .INVAL => if (slot < ZC_SLOTS and w.zc_report) {
+            .INVAL => if (slot < ZC_SLOTS and d.flags.zc_reported) {
                 // IORING_SEND_ZC_REPORT_USAGE is Linux 6.2: an older kernel
                 // rejects the SQE at prep, so no bytes moved and the backlog
-                // is intact. Drop the flag for this worker, say so once, and
-                // reissue: zero-copy still applies, `zc_copied` just stops
-                // meaning anything (issue #59). A second EINVAL is genuine.
-                w.zc_report = false;
-                sys.err("worker {d}: zero-copy usage reporting refused (Linux < 6.2): zc_copied stays zero and says nothing", .{w.id});
+                // is intact. Every send submitted with the flag in the same
+                // batch fails the same way, so the test is this send's own
+                // bit, not the worker's: drop the flag for the worker, say
+                // so once, and reissue — zero-copy still applies, `zc_copied`
+                // just stops meaning anything and `zc_unreported` says so
+                // (issue #59). An EINVAL on a send without the flag is
+                // genuine.
+                if (w.zc_report) {
+                    w.zc_report = false;
+                    sys.err("worker {d}: kernel refused IORING_SEND_ZC_REPORT_USAGE on a zero-copy send (Linux 6.2 accepts it): zc_copied says nothing from here, zc_unreported counts", .{w.id});
+                }
                 kick(w, ci, dir);
             } else {
                 sys.debug("conn {d} dir {d} send failed: INVAL", .{ ci, dir });

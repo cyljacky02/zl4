@@ -98,10 +98,15 @@ pub const Stats = struct {
     /// scatter-gather on the route, or a packet delivered to a local socket,
     /// which the receive path always copies — every send, on loopback:
     /// `skb_orphan_frags_rx` in `__netif_receive_skb_core`). Requested
-    /// with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2).
+    /// with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2)
+    /// until a kernel refuses it; `zc_unreported` counts the sends after.
     /// Must stay zero where zero-copy is meant to be delivering; a non-zero
     /// value means the copy is being paid for and the pin on top of it.
     zc_copied: Counter = .{},
+    /// Zero-copy sends issued without usage reporting because this worker's
+    /// kernel refused the flag (below 6.2). `zc_copied` means nothing on a
+    /// scrape where this is non-zero.
+    zc_unreported: Counter = .{},
 
     cq_overflow: Gauge = .{},
     sq_full: Counter = .{},
@@ -157,11 +162,11 @@ pub const Stats = struct {
     /// because RSS spreads each worker's connections over all of them.
     napi_ids_tracked: Counter = .{},
 
-    // 39 counter/gauge fields — this pad excluded — cost 8 bytes of pad
-    // to close the fifth cache line. The mod keeps a perfectly-aligned
+    // 40 counter/gauge fields — this pad excluded — fill five cache lines
+    // exactly, so the pad is empty. The mod keeps a perfectly-aligned
     // count at zero pad. The count is by hand because the struct cannot
     // introspect itself mid-definition; the size test below is the guard.
-    _pad: [(64 - ((39 * 8) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((40 * 8) % 64)) % 64]u8 = undefined,
 };
 
 pub const Registry = struct {

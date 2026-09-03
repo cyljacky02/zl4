@@ -593,14 +593,16 @@ ops)
       if (!("zl4_cqes" in v)) { print "scrape returned no zl4 metrics" > "/dev/stderr"; exit 1 }
       b = v["zl4_recv_bundles"] + 0; bb = v["zl4_recv_bundle_bufs"] + 0
       # The zero-copy fields for issue #59: sends and bytes that went zero-copy,
-      # the share of relayed bytes that did, and the three ways it fails to
-      # deliver (the kernel copied anyway, the pins refused, a partial).
+      # the share of relayed bytes that did (three decimals: P1 gates at 0.80),
+      # and the ways it fails to deliver or to say so (the kernel copied
+      # anyway; the reporting flag refused, below 6.2; the pins refused; a
+      # partial).
       zb = v["zl4_zc_bytes"] + 0; rb = v["zl4_bytes_up"] + v["zl4_bytes_down"]
-      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.2f zc_copied=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
+      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.3f zc_copied=%d zc_unreported=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
         b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
         v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
         v["zl4_sq_full"], v["zl4_napi_ids_tracked"], \
-        v["zl4_zerocopy_sends"], zb, (rb ? zb / rb : 0), v["zl4_zc_copied"], v["zl4_zc_enomem"], \
+        v["zl4_zerocopy_sends"], zb, (rb ? zb / rb : 0), v["zl4_zc_copied"], v["zl4_zc_unreported"], v["zl4_zc_enomem"], \
         v["zl4_zc_partial"], v["zl4_zc_held_up"] + v["zl4_zc_held_down"]
     }'
   ;;
