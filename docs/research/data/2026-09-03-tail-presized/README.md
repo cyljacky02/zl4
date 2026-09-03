@@ -59,9 +59,10 @@ all of zl4-nopre's.)*
 (<https://github.com/cyljacky02/zl4/actions/runs/33737416171>), the same
 A/B (`VARIANTS="zl4-2048 zl4-nopre"`) at 946ad6c on branch
 `bench/tail-order`, in the **rep-major order** that commit makes the
-rig's default (`ORDER=rep`: reps outermost, variants innermost, the
-list rotated one place per rep — with two variants, swapped on even
-reps), so the two members of every pair are 14 s apart instead of 167.
+rig's default (`ORDER=rep`: reps outermost, variants innermost; 946ad6c
+swapped the two variants on even reps, and 9174a22 generalised that to
+rotating the list one place per rep, the same sequence for two), so the
+two members of every pair are 14 s apart instead of 167.
 Same runner class as `findings-ab2.log` by its
 c32 rate (42.6k against 41.3–41.7k). Predictions P23 were posted on #52
 before the run; the tally is the comment after it. Per pair, zl4-nopre ÷
