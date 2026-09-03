@@ -464,28 +464,45 @@ pub const Worker = struct {
     // submission
     // -----------------------------------------------------------------------
 
-    /// Obtain an SQE, flushing to the kernel if the ring filled up. Returns
-    /// null only if the kernel refuses to drain, which callers treat as
-    /// backpressure rather than as a fatal error.
-    pub fn sqe(self: *Worker) ?*linux.io_uring_sqe {
+    /// Reserves `n` submission entries in one go, submitting the ring
+    /// first if fewer than `n` slots are free. Returns null only if the
+    /// kernel refuses to drain, which callers treat as backpressure rather
+    /// than as a fatal error. Entries that belong together (a request and
+    /// its linked timeout) must come from one call: the submit inside a
+    /// later call flushes every slot handed out so far, filled in or not,
+    /// and the kernel then runs whatever the slot's memory held while the
+    /// request written into it afterwards never leaves userspace (#54).
+    pub fn reserve(self: *Worker, comptime n: u32) ?[n]*linux.io_uring_sqe {
+        const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
-        while (attempts < 64) : (attempts += 1) {
-            if (self.ring.get_sqe()) |s| {
-                self.stats.sqes.inc();
-                s.flags = 0;
-                s.ioprio = 0;
-                s.buf_index = 0;
-                s.personality = 0;
-                return s;
-            } else |_| {}
-            _ = self.ring.submit() catch break;
+        while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
+            if (attempts == 64 or (self.ring.submit() catch null) == null) {
+                // Never observed in practice with a 4096-entry ring, but if
+                // it ever happens it is the difference between "slow" and
+                // "dropping connections", so it must be visible.
+                self.stats.sq_full.inc();
+                sys.warn("worker {d}: submission queue exhausted", .{self.id});
+                return null;
+            }
         }
-        // Never observed in practice with a 4096-entry ring, but if it ever
-        // happens it is the difference between "slow" and "dropping
-        // connections", so it must be visible.
-        self.stats.sq_full.inc();
-        sys.warn("worker {d}: submission queue exhausted", .{self.id});
-        return null;
+        var out: [n]*linux.io_uring_sqe = undefined;
+        for (&out) |*slot| {
+            // The loop above made room for all `n`, and nothing else
+            // takes entries from this ring between here and there.
+            const s = self.ring.get_sqe() catch unreachable;
+            self.stats.sqes.inc();
+            s.flags = 0;
+            s.ioprio = 0;
+            s.buf_index = 0;
+            s.personality = 0;
+            slot.* = s;
+        }
+        return out;
+    }
+
+    /// One entry; see `reserve`.
+    pub fn sqe(self: *Worker) ?*linux.io_uring_sqe {
+        return (self.reserve(1) orelse return null)[0];
     }
 
     pub fn cancelByUserData(self: *Worker, ud: u64) void {

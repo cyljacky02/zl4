@@ -252,17 +252,21 @@ fn startConnect(w: *Worker, ci: u32) void {
     };
     c.fd_u = fd;
 
-    // Both entries are reserved before either is filled in: acquiring an SQE
-    // can flush the ring, and a connect that has already gone to the kernel
-    // must not have its link flag set afterwards.
-    const s = w.sqe() orelse {
+    // The connect and its linked timeout come from one reservation:
+    // acquiring an entry can flush the ring, and a flush takes every entry
+    // handed out so far, whether or not it has been filled in (#54).
+    const pair: [2]?*linux.io_uring_sqe = if (l.cfg.connect_timeout_ms > 0)
+        (if (w.reserve(2)) |p| .{ p[0], p[1] } else .{ null, null })
+    else
+        .{ w.sqe(), null };
+    const s = pair[0] orelse {
         sys.closeFd(fd);
         c.fd_u = -1;
         w.stats.io_errors.inc();
         beginClose(w, ci);
         return;
     };
-    const t: ?*linux.io_uring_sqe = if (l.cfg.connect_timeout_ms > 0) w.sqe() else null;
+    const t = pair[1];
 
     s.prep_connect(fd, @ptrCast(&w.shared.backend_sa[gid]), w.shared.backend_salen[gid]);
     s.user_data = (UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack();
