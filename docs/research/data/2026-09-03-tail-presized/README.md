@@ -1,0 +1,43 @@
+# 2026-09-03 tail rig, re-run with the fd table pre-sized (issue #52, ADR-0022)
+
+`findings.log` is every FINDING line of CI run 33722766087
+(<https://github.com/cyljacky02/zl4/actions/runs/33722766087>),
+`bench/tail.sh` at 6cb1111 on branch `bench/burst`, extracted verbatim
+with its runner timestamps. Same rig, same confs, same sweep as
+`../2026-09-03-tail-split/` (32 128 512 1024 × 3 reps × 10 s, three
+variants); the only change is the zl4 binary, which from 7c91656
+pre-sizes the process's fd table at startup (`presize_fds`, default on).
+Predictions P18–P21 were posted on #52 before the run; the tally is the
+comment after it.
+
+`findings-ab.log` is run 33723716783 on the same branch with
+`VARIANTS="zl4-2048 zl4-nopre haproxy"`: the presized binary and the same
+binary with `presize_fds off` in one job, so the two are same-population
+(P22 on #52).
+
+Environment facts that gate reproduction:
+
+- 2 cores, unpinned layout (proxies still pin themselves to cpu 0), kernel
+  6.17.0-1022-azure.
+- **A faster runner class than the split run's**, by the c32 point where
+  neither proxy is near its knee: haproxy 59.4–59.9k req/s against
+  45.2–45.9k there, zl4 58.0–58.4k against 44.6k. At c1024 haproxy did
+  not follow (38.9–43.8k against 39.6–40.9k) while zl4 did (47.3–52.1k
+  against 41.7–42.5k) — the reason `findings-ab.log` exists.
+- Rig health: no `discard`, no `RIG-BROKEN`, `errors=0` in all 36 reps,
+  every TCP delta zero, every zl4 counter that must stay zero at zero,
+  `bufs_held` home after every rep.
+
+What changed against the split run, c1024, per rep (ms):
+
+| | cohort p50 | cohort max | steady p99.9 | whole-run p99.9 |
+|---|---|---|---|---|
+| zl4-2048, split run (fd table grown on demand) | 76–90 | 77–92 | 39–51 | 76–90 |
+| zl4-2048, this run (pre-sized) | 14–28 | 26–30 | 34.6–35.3 | 34.6–35.3 |
+| haproxy, this run | 15–17 | 379–398 | 34.2–38.5 | 34.7–38.8 |
+
+zl4's whole-run p99.9 now equals its steady p99.9 to the microsecond in
+five of six zl4 reps (1.05× in the sixth): the first-exchange cohort's
+maximum sits below the steady p99.9, so at this share the whole-run
+figure reads steady state. ADR-0010's rule is unchanged — the split still
+says which — and its 2026-09-03 worked example is annotated.
