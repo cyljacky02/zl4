@@ -4,8 +4,10 @@ name: tail
 # loopback runner. The variants (default: zl4 buffers-2048, zl4
 # buffers-8192, haproxy nbthread-1; `variants` input for others such as
 # zl4-nopre) run in one job, so every comparison in the findings is
-# same-population. FINDING lines are results either way; the job fails
-# only when the rig itself is broken.
+# same-population, and interleaved per rep (`order`, default rep) so a
+# pair is seconds apart rather than a variant block apart. FINDING lines
+# are results either way; the job fails only when the rig itself is
+# broken.
 #
 # Loopback is the H1 discriminator, not the phenomenon's home: issue #45's
 # P1 predicts the NIC-rig tail does NOT reproduce here. Either verdict is
@@ -17,6 +19,9 @@ on:
       variants:
         description: "variants (tail.sh VARIANTS)"
         default: "zl4-2048 zl4-8192 haproxy"
+      order:
+        description: "loop order (tail.sh ORDER): rep = variants interleaved per rep; variant = one variant's reps, then the next's"
+        default: "rep"
   push:
     branches: [bench/tail]
 
@@ -50,6 +55,7 @@ jobs:
           set -o pipefail
           sudo sysctl -w net.core.somaxconn=16384 >/dev/null
           export VARIANTS="${{ inputs.variants || 'zl4-2048 zl4-8192 haproxy' }}"
+          export ORDER="${{ inputs.order || 'rep' }}"
           bash tail.sh | tee /tmp/tail-out.txt
 
       - name: Findings
