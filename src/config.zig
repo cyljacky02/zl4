@@ -95,9 +95,9 @@ pub const Config = struct {
     affinity: bool = true,
     /// Size the process's fd table for `max_conns` before any thread exists.
     /// The kernel grows the table by doubling and, once the process has more
-    /// than one thread, every doubling waits out an RCU grace period (issue
-    /// #52: 5-16 ms stalls on a fresh proxy's first ~2000 fds). Off only for
-    /// the A/B that measured it.
+    /// than one thread, every doubling waits out an RCU grace period: 12-17 ms
+    /// on the CI runners, six times in a fresh proxy's first 1024 connections
+    /// (issue #52, ADR-0022). Off only for the A/B that measured it.
     presize_fds: bool = true,
     /// `SO_ATTACH_REUSEPORT_CBPF` steering — ADR-0016. `cpu` attaches a classic
     /// BPF program returning `raw_smp_processor_id()`, so the kernel hands each

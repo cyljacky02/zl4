@@ -10,10 +10,22 @@ pre-sizes the process's fd table at startup (`presize_fds`, default on).
 Predictions P18–P21 were posted on #52 before the run; the tally is the
 comment after it.
 
-`findings-ab.log` is run 33723716783 on the same branch with
-`VARIANTS="zl4-2048 zl4-nopre haproxy"`: the presized binary and the same
-binary with `presize_fds off` in one job, so the two are same-population
-(P22 on #52).
+`findings-ab.log` is run 33723716783
+(<https://github.com/cyljacky02/zl4/actions/runs/33723716783>), the same
+rig at 5d1ba0f with `VARIANTS="zl4-2048 zl4-nopre haproxy"`: the presized
+binary and the same binary with `presize_fds off` in one job, so the two
+are same-population (P22 on #52). Per rep at c1024: zl4-nopre cohort p50
+60.7 / 71.1 / 65.4 ms, whole-run p99.9 65.4 / 60.8 / 71.1 against steady
+34.1 / 36.3 / 49.4 (1.92 / 1.67 / 1.44×); zl4-2048 cohort p50 19.8 / 27.0
+/ 16.4, whole-run = steady 34.5 / 34.8 / 33.4 (1.00×). Throughput did
+**not** come out within 3%: zl4-nopre 48.6–53.7k against zl4-2048's
+46.2–48.2k at c1024 and 53.1–57.2k against 47.0–50.6k at c512, the
+unpresized binary ahead — but the rig runs its variants one after the
+other (all zl4-2048 reps, then all zl4-nopre, then haproxy), so a drift
+on the runner over the ~8 minutes between them is not separable from an
+effect, and zl4-2048's own c1024 spread across the two runs in this
+directory (46.2–52.1k) covers all but one zl4-nopre rep. A rep-major
+order (variants interleaved per rep) is what settles it; not run.
 
 Environment facts that gate reproduction:
 
