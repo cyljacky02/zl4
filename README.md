@@ -49,6 +49,13 @@ system are two atomics per backend (`active`, `consec_fail`) touched once when
 a connection opens and once when it closes, plus a version counter that
 workers poll to notice health changes.
 
+The one process-wide structure the data path touches is the kernel's fd
+table, and it is sized once, before the first thread exists: `presize_fds`
+(default on) grows it to `2 × max_conns + 128` entries at startup. Left to
+grow on demand, each doubling is a `synchronize_rcu()` once the process is
+multi-threaded — 12–17 ms during which no worker can accept or connect
+(issue #52, ADR-0022).
+
 Listening sockets are **duplicated per worker inside a `SO_REUSEPORT` group**
 rather than shared. The kernel hashes incoming connections across the group,
 which removes the shared accept queue, the thundering herd, and the lock that

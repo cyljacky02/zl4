@@ -1,0 +1,83 @@
+# Pre-size the fd table before the first thread exists
+
+`presize_fds` (default on) grows the process's file-descriptor table to
+`2 × max_conns + 128` entries in one step at startup — a `dup2` of a
+throwaway socket onto the highest descriptor wanted, then closed — before
+any worker, health or stats thread is spawned. The knob exists only so the
+A/B that measured it can be re-run (`presize_fds off`).
+
+**Found by the burst rig, not by reading.** Issue #52 started from the tail
+rig's first-exchange cohort: under a simultaneous burst zl4 completed every
+connection's first exchange together, ~80 µs per connection on loopback
+and 4–5× haproxy's cohort median. `bench burst` (issue #52's rig,
+`bench/burst.sh`) isolated the setup path and found two things at once. In
+the burst, zl4 spent 0.8× haproxy's CPU per connection yet finished later
+and idle for 45% of its window. In the pipelined regime (one connect per
+millisecond) its first exchange was 80 µs at the median but 2–12 ms at p99,
+where haproxy's p99 was ≤ 1.4 ms — and only on a freshly started zl4: the
+same invocation's second burst had no tail. Pinning, the tick rate and the
+linked connect timeout moved nothing; CPU per connection was identical cold
+and warm, so the stalls were off-CPU; the buffer arena (pre-faulted,
+ADR-0009) and the connection pool (written at init) were already warm.
+
+What grows with live descriptors, never shrinks, and is paid by a
+multi-threaded process but not by single-threaded haproxy or the
+single-threaded generator is the fd table. The kernel grows it by doubling
+(fs/file.c `expand_files` → `expand_fdtable`), and `expand_fdtable` calls
+`synchronize_rcu()` on every doubling once `files->count > 1`, i.e. once
+the process has more than one thread. zl4 always has (main, workers, health,
+stats). A grace period on a 2-vCPU Azure runner is 12–17 ms, and every
+connection whose accept or connect lands inside it waits.
+
+The generator's `slowest:` field made it falsifiable before the fix ran:
+the five slowest connections of an unpresized zl4, cold, 1 ms apart, were
+`507 508 509 510 511`, `251 252 253 254 507` and `123 124 125 126 127` in
+three reps — consecutive indices right after the doublings at fd 256, 512,
+1024 (two fds per connection, ~10 held by the process), each one ~1 ms less
+delayed than the one before it. Presized, the slowest five were scattered
+at 1–2 ms, as haproxy's were. Run 33721890884, `docs/research/data/
+2026-09-03-burst/findings-run3.log`, c1024, medians over 3 reps:
+
+| | zl4 unpresized cold | zl4 presized cold | haproxy cold |
+|---|---|---|---|
+| 1 ms stagger: cohort p99 / max | 9.1 / 16.2 ms | 1.15 / 2.0 ms | 1.20 / 2.0 ms |
+| burst: cohort p50 | 92 ms | 32 ms | 25 ms |
+| burst: CPU per connection | 83 µs | 81 µs | 103 µs |
+
+**The burst number was mostly the grace periods.** Six doublings inside a
+1024-connection burst were ~60 of its 92 ms; eight inside a 4096-connection
+one were ~210 of 323 (presized 111, haproxy 108). The "4–5× haproxy"
+became 1.3× cold and 1.0× warm at 0.79× the CPU. What remains of #52's
+shape is real but small: zl4's batch stays tight (max − p50 3–5 ms) where
+haproxy's spreads, because the completion ring is FIFO and a burst's
+accepts and connects are ahead of its first request recvs.
+
+**Why not a bigger `NR_OPEN_DEFAULT`, `MAP_POPULATE` or a kernel fix.** The
+table's growth policy is the kernel's; the only thing userspace controls is
+*when* the growth happens, and before the first thread is spawned
+`files->count == 1` and there is no grace period to wait for. The cost is
+one `dup2`, one table allocation (`2 × 20000 + 128` entries ≈ 320 KiB plus
+bitmaps for the default `max_conns`) and one log line at startup; RSS
+rigs should expect that much more resident from the start rather than
+grown under load. With `RLIMIT_NOFILE` below the wanted size the presize
+stops at the limit and says nothing — `raiseFileLimit` runs first, so that
+is the hard limit, and the log line then shows the smaller reach.
+
+**Where this reaches beyond loopback.** At W=8 all eight workers share one
+table, so every doubling stalls all of them at once; the NIC rig's
+2026-09-02 rr c256 rows, where every generator's p99.9 sat at 193–204 ms
+in the same row, are predicted to be this (16 × 256 connections = 8192
+fds, eight doublings, on a rental whose grace periods are its own). The
+split rental on #45 tests it.
+
+**What would reopen this.** A kernel that drops the `synchronize_rcu` from
+`expand_fdtable` (it is there for `fd_install`'s lockless fast path; there
+has been no upstream move to remove it as of 6.17) would make the presize a
+no-op but not wrong. A deployment that must run with `max_conns` above what
+`RLIMIT_NOFILE` allows already fails for other reasons.
+
+**Revalidated on writing (2026-09-03):** `sys.presizeFdTable` runs from
+`main.run` immediately after `raiseFileLimit`/`raiseMemlockLimit` and
+before the worker spawn loop; the health and stats threads spawn later
+still. CI run 33721893233 (bench.yml, both columns) logs `fd table presized
+to 18128 descriptors` for the CI conf and its rr/bulk points are unmoved.
