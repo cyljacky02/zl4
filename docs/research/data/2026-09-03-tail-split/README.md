@@ -22,11 +22,14 @@ Environment facts that gate reproduction:
   proxy + 2 backends + generator on 2 CPUs. Kernel 6.17.0-1022-azure.
 - This runner is of the slow class seen on 2026-09-02's second run:
   c1024 totals 39.6–42.5k req/s, so each c1024 histogram holds ~400–425k
-  samples and the 1024 first exchanges are 0.24–0.25% of them; at c512
-  (41.7–46.0k req/s) the 512 first exchanges are 0.11–0.12%. Both points
-  therefore read their whole-run p99.9 from inside the first-exchange
-  cohort on this runner; on the faster 2026-09-02 runner (82–89k) only
-  c1024 did. The share, not the connection count, decides which regime a
+  samples and the 1024 first exchanges are 0.24–0.25% of them in the zl4
+  reps (0.26% in haproxy r1); at c512 (41.7–46.0k req/s) the 512 first
+  exchanges are 0.11–0.12%. Both points are therefore in the cohort's
+  regime on this runner: zl4's whole-run p99.9 reads its cohort at both,
+  because that cohort is slower than its steady tail, while haproxy's
+  cohort mostly sits inside its steady tail and its whole-run p99.9 stays
+  within 0–13% per rep of its steady one. On the faster 2026-09-02
+  runner (82–89k, unsplit) only c1024 was in that regime. The share, not the connection count, decides which regime a
   point is in.
 - Rig health: no `discard` line, no `RIG-BROKEN`, `errors=0` in all 36
   reps, every TCP delta zero in every rep, `buf_exhausted` /

@@ -103,7 +103,7 @@ case $METRIC in
   RESULTP99) [ "$WORKLOAD" = bulk ] && continue
              echo; echo "--- worst p99 (us) at this load point: lower is better ---" ;;
   RESULTP999) [ "$WORKLOAD" = rr ] || continue
-             echo; echo "--- worst p99.9 (us) at this load point: lower is better (whole-run: reads each generator's first-exchange cohort where conns / samples is at or above 0.1%, ADR-0010) ---" ;;
+             echo; echo "--- worst p99.9 (us) at this load point: lower is better (whole-run: at or above a 0.1% share of conns / samples this can be reading each generator's first-exchange cohort, ADR-0010) ---" ;;
   RESULTCPU) echo; echo "--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---" ;;
 esac
 grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$TABLE" '

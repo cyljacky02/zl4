@@ -74,8 +74,9 @@ logs; two rows matter enough to quote here:
   "bills its latency where the queues are longest" was the wrong
   mechanism. These same runs' own CPU lines show nginx and haproxy
   saturated at 95–96% while zl4 sat at 53–76% with the best p50 of the
-  three and a ~200 ms-quantized deep tail *(the deep-tail clause is the
-  first-exchange cohort by the 2026-09-03 H5 reading below)* — zl4 stalls
+  three and a ~200 ms-quantized deep tail *(the deep-tail clause is
+  predicted to be the first-exchange cohort by the 2026-09-03 H5 reading
+  below; no split has run on this rig)* — zl4 stalls
   with idle headroom at p99; it does not pay tail for throughput. The #45 loopback rig
   then measured the internal-machinery hypotheses at zero for the 64 B
   rr shape — buf_exhausted 0, cq_overflow 0, arena 2% occupied at c1024
@@ -91,8 +92,8 @@ haproxy's splice, and has the worst past-knee tail of the three.** *(The
 holds +23.8% on bulk per core — and reversed the third at
 p99 on that boot; zl4's p99.9 stayed the ~200 ms mode while nginx's sat at
 78 ms. "Worst past-knee tail" is boot-dependent at p99 and holds at p99.9.)*
-*(Corrected 2026-09-03: the p99.9 columns at c256 sit in each generator's
-first-exchange cohort — connection setup, 0.11–0.24% of the samples — and
+*(Corrected 2026-09-03: the p99.9 columns at c256 are read at a 0.11–0.24% share,
+inside each generator's 256 first exchanges (connection setup), and
 on the CI rig, where the split was run, zl4's p99.9 gap was that cohort:
 steady p99.9 39–51 ms per rep (medians 40.8 and 42.6) against haproxy's
 32–38 (median 35.7), 1.14–1.19× on medians. So "holds at p99.9" is
