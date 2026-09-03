@@ -192,6 +192,31 @@ pub fn raiseFileLimit() u64 {
     return rl.cur;
 }
 
+/// Grow the process's fd table to hold `want` descriptors now, while the
+/// process is still single-threaded. The kernel grows the table by doubling
+/// on demand and, once the process has more than one thread, every doubling
+/// waits out an RCU grace period (`expand_fdtable` in fs/file.c calls
+/// `synchronize_rcu()` when `files->count > 1`): on a fresh proxy that is
+/// 5-16 ms off-CPU at each of the first ~6 doublings, hitting whichever
+/// connections arrive during them (issue #52). A dup2 onto the highest fd
+/// wanted sizes the table in one step, and with no other thread yet there is
+/// no grace period to wait for. Returns the fd the table now reaches, or 0
+/// if the limit did not allow it.
+pub fn presizeFdTable(want: u64) u64 {
+    const rl = posix.getrlimit(.NOFILE) catch return 0;
+    if (rl.cur < 8) return 0;
+    const hi: u64 = @min(want, rl.cur) - 1;
+    if (hi < 8) return 0;
+    const target: i32 = @intCast(hi);
+    const tmp_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(tmp_rc) != .SUCCESS) return 0;
+    const tmp: i32 = @intCast(tmp_rc);
+    defer _ = linux.close(tmp);
+    if (linux.errno(linux.dup2(tmp, target)) != .SUCCESS) return 0;
+    _ = linux.close(target);
+    return hi + 1;
+}
+
 pub fn raiseMemlockLimit() void {
     var rl = posix.getrlimit(.MEMLOCK) catch return;
     if (rl.cur < rl.max) {

@@ -403,6 +403,8 @@ const BurstConn = struct {
     got: usize = 0,
     start: u64 = 0,
     connecting: bool = true,
+    /// This connection's one exchange, ns; 0 until it completes.
+    lat: u64 = 0,
 };
 
 /// This process's on-CPU time in ns, from /proc/self/schedstat; 0 if the
@@ -524,7 +526,8 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
                 continue;
             }
             const t = nowNs();
-            lat.add(t - c.start);
+            c.lat = t - c.start;
+            lat.add(c.lat);
             if (done == 0) first_done = t;
             last_done = t;
             done += 1;
@@ -534,6 +537,31 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
         }
     }
     const cpu_ms = @as(f64, @floatFromInt(selfCpuNs() -| cpu0)) / 1e6;
+    // The five slowest connections by index: a stall that hits whichever
+    // connections arrive during it shows up as a cluster of neighbouring
+    // indices, and where the clusters sit says what the stall was.
+    var slow_buf: [256]u8 = undefined;
+    var slow_len: usize = 0;
+    var picked: [5]usize = @splat(std.math.maxInt(usize));
+    var k: usize = 0;
+    while (k < 5) : (k += 1) {
+        var best: usize = std.math.maxInt(usize);
+        var best_lat: u64 = 0;
+        for (conns, 0..) |c, i| {
+            if (c.fd < 0 or c.connecting or c.lat == 0) continue;
+            var taken = false;
+            for (picked[0..k]) |p| taken = taken or p == i;
+            if (taken) continue;
+            if (c.lat > best_lat) {
+                best_lat = c.lat;
+                best = i;
+            }
+        }
+        if (best == std.math.maxInt(usize)) break;
+        picked[k] = best;
+        const part = std.fmt.bufPrint(slow_buf[slow_len..], "{s}{d}@{d}", .{ if (k == 0) "" else ",", best, best_lat / 1000 }) catch break;
+        slow_len += part.len;
+    }
     const ms = struct {
         fn f(from: u64, to: u64) f64 {
             return if (to > from) @as(f64, @floatFromInt(to - from)) / 1e6 else 0;
@@ -543,7 +571,7 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
     // Colon keys, no `req/s`, no `p99=`: nothing another rig's sed harvests.
     // `wall` runs from the first connect() call, so at stagger 0 it includes
     // the generator's own connect loop (`last-connect`); `lat` does not.
-    out("burst conns={d} size={d} stagger:{d}us: n={d} wall:{d:.1}ms first-done:{d:.1}ms last-connect:{d:.1}ms | lat min:{d:.0}us p50:{d:.0}us p99:{d:.0}us max:{d:.0}us | self-cpu:{d:.1}ms errors={d} incomplete={d}", .{
+    out("burst conns={d} size={d} stagger:{d}us: n={d} wall:{d:.1}ms first-done:{d:.1}ms last-connect:{d:.1}ms | lat min:{d:.0}us p50:{d:.0}us p99:{d:.0}us max:{d:.0}us | self-cpu:{d:.1}ms slowest:{s} errors={d} incomplete={d}", .{
         nconns,
         size,
         stagger_us,
@@ -556,6 +584,7 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
         lat.pct(0.99),
         lat.max(),
         cpu_ms,
+        slow_buf[0..slow_len],
         errors,
         nconns - done - @as(usize, @intCast(errors)),
     });

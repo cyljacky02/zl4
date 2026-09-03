@@ -222,6 +222,13 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     sys.raiseMemlockLimit();
+    // Two fds per connection plus the rings, listeners and probes. This must
+    // run before the first thread is spawned: after that, every doubling of
+    // the table is an RCU grace period on the data path (issue #52).
+    if (cfg.presize_fds) {
+        const reach = sys.presizeFdTable(2 * @as(u64, cfg.max_conns) + 128);
+        if (reach > 0) sys.info("fd table presized to {d} descriptors", .{reach});
+    }
 
     const nworkers = cfg.workers;
     if (nworkers > g_wake.len) return error.TooManyWorkers;

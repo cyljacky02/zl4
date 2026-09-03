@@ -93,6 +93,12 @@ pub const Config = struct {
 
     workers: u32 = 0, // 0 = one per online CPU
     affinity: bool = true,
+    /// Size the process's fd table for `max_conns` before any thread exists.
+    /// The kernel grows the table by doubling and, once the process has more
+    /// than one thread, every doubling waits out an RCU grace period (issue
+    /// #52: 5-16 ms stalls on a fresh proxy's first ~2000 fds). Off only for
+    /// the A/B that measured it.
+    presize_fds: bool = true,
     /// `SO_ATTACH_REUSEPORT_CBPF` steering — ADR-0016. `cpu` attaches a classic
     /// BPF program returning `raw_smp_processor_id()`, so the kernel hands each
     /// connection to the worker already running on the core that took the NIC
@@ -337,6 +343,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.workers = if (std.mem.eql(u8, val, "auto")) 0 else try parseU32(val);
         } else if (std.mem.eql(u8, tok, "affinity")) {
             cfg.affinity = try parseBool(val);
+        } else if (std.mem.eql(u8, tok, "presize_fds")) {
+            cfg.presize_fds = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "reuseport_steer")) {
             cfg.reuseport_steer = if (std.mem.eql(u8, val, "cpu"))
                 .cpu
