@@ -1,11 +1,14 @@
-# tail-lib.sh — the proxy lifecycle shared by tail.sh and burst.sh.
+# tail-lib.sh — the proxy lifecycle shared by tail.sh and burst.sh, and
+# the per-rep rotation of the variant list that their ORDER=rep runs.
 #
 # The two rigs run the same confs against the same comparator and must
 # start, probe and stop them the same way, or their numbers are not
-# comparable. Everything here reads the rig's globals: ZL4 BENCH STATS
-# PORT BACKS SIZE LOGS PIN_PROXY PIN_BE, and sets PROXY and SRV_PIDS.
-# The rig owns its own cleanup trap (each has one more thing to kill) and
-# its own measurement.
+# comparable; and both interleave their variants per rep the same way
+# (ADR-0010's rule for an A/B on a shared runner). Everything here reads
+# the rig's globals: ZL4 BENCH STATS PORT BACKS SIZE LOGS PIN_PROXY
+# PIN_BE, and sets PROXY and SRV_PIDS. The rig owns its own cleanup trap
+# (each has one more thing to kill), its own measurement and its own
+# loops.
 #
 # Variants start_proxy knows, each a conf derived from the two files in
 # conf/ and written to $LOGS:
@@ -142,4 +145,14 @@ start_backends() {
         done
         [ -n "$UP" ] || { cat "$LOGS/server-$p.log"; fail "echo backend never came up on :$p"; }
     done
+}
+
+# The word list moved left by n places (n taken modulo its length): the
+# rotation ORDER=rep applies to the variant list once per rep, so that
+# every variant leads in turn (with two variants, they swap on even reps).
+rotate_words() { # n word...
+    local n=$1 i; shift
+    local -a w=("$@")
+    [ "${#w[@]}" -gt 0 ] || return 0
+    for ((i = 0; i < ${#w[@]}; i++)); do printf '%s ' "${w[$(( (i + n) % ${#w[@]} ))]}"; done
 }

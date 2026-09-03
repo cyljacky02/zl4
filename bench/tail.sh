@@ -15,8 +15,8 @@
 #              this rig, same job so it is same-population
 #
 # The proxy lifecycle (start_proxy with every variant, stop_proxy, the
-# backends, the scrape helpers and invariants) is tail-lib.sh, shared
-# with burst.sh.
+# backends, the scrape helpers and invariants) and the per-rep rotation
+# (rotate_words) are tail-lib.sh, shared with burst.sh.
 #
 # Sweep: 64 B rr at CONNS_SWEEP (default 32 128 512 1024) x REPS fresh
 # proxy invocations x SECS each. W=1, so c512 is the rental's ~512
@@ -193,14 +193,6 @@ run_rep() { # variant conns rep
         check_bufs_home "$TAG"
     fi
     stop_proxy "$TAG"
-}
-
-# The word list moved left by n places (n taken modulo its length).
-rotate_words() { # n word...
-    local n=$1 i; shift
-    local -a w=("$@")
-    [ "${#w[@]}" -gt 0 ] || return 0
-    for ((i = 0; i < ${#w[@]}; i++)); do printf '%s ' "${w[$(( (i + n) % ${#w[@]} ))]}"; done
 }
 
 case "$ORDER" in

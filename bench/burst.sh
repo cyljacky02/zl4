@@ -42,6 +42,15 @@
 # (one connection at a time, no queue behind it); 100 µs sits between the
 # two, above the per-connection wall cost only if that cost is mostly wait.
 #
+# Order (ORDER, default rep), as tail.sh: the reps are the outer loop and
+# the variants the inner one, so every variant's rep r at a point runs
+# within seconds of the others' — a pair differs by one target restart,
+# not by the minutes between variant blocks, which is the span runner
+# drift works on (ADR-0010). Each rep rotates the variant list one place,
+# so every variant leads in turn. ORDER=variant is the order every burst
+# log before this option was taken in (all of one variant's reps, then
+# the next's); a throughput read from one of those carries that caveat.
+#
 # Captured per rep, all as FINDING lines (issue #52's predictions):
 #   burst  the generator's line: n, wall from the first connect() call
 #          to the last completion, first completion, last connect,
@@ -62,9 +71,10 @@
 # script exits nonzero only when the rig itself broke.
 #
 # The proxy lifecycle (start_proxy with every variant, stop_proxy, the
-# backends, the scrape helpers and invariants) is tail-lib.sh, shared
-# with tail.sh: the two rigs share a conf and a comparator and must start
-# them the same way.
+# backends, the scrape helpers and invariants) and the per-rep rotation
+# (rotate_words) are tail-lib.sh, shared with tail.sh: the two rigs share
+# a conf, a comparator and an order, and must start and interleave them
+# the same way.
 set -u
 cd "$(dirname "$0")"
 
@@ -80,6 +90,7 @@ CONNS_SWEEP=${CONNS_SWEEP:-"128 512 1024 4096"}
 STAGGERS=${STAGGERS:-"0 100 1000"}
 VARIANTS=${VARIANTS:-"direct zl4-2048 haproxy"}
 WARM=${WARM:-0}
+ORDER=${ORDER:-rep}
 LOGS=${LOGS:-/tmp/burst-rig}
 mkdir -p "$LOGS"
 source ./tail-lib.sh
@@ -136,9 +147,10 @@ tcpdelta() { awk 'NR==FNR {b[$1]=$2; next} {printf "%s=%d ", $1, $2-b[$1]}' "$1"
 command -v haproxy > /dev/null || fail "haproxy not installed"
 command -v nstat > /dev/null || fail "nstat not installed (iproute2)"
 [ -r /proc/self/schedstat ] || fail "/proc/self/schedstat unreadable: no per-thread CPU accounting on this kernel"
+case "$ORDER" in rep|variant) ;; *) fail "ORDER must be rep or variant, not '$ORDER'" ;; esac
 
-# One recorded burst against the running target. Globals: TPORT TARGET
-# IS_ZL4 C ST; $1 is the tag its FINDING lines carry.
+# One recorded burst against the running target. Globals, set by
+# run_rep: TPORT TARGET IS_ZL4 C ST; $1 is the tag its FINDING lines carry.
 measure_burst() {
     local TAG=$1 i
     tcpsnap > "$LOGS/$TAG-tcp0.txt"
@@ -184,36 +196,57 @@ measure_burst() {
 start_backends
 backends_cpu() { local s=0 p; for p in "${SRV_PIDS[@]}"; do s=$((s + $(cpu_ns "$p"))); done; echo "$s"; }
 
-echo "FINDING env: $(uname -r), $NPROC cores, nofile $(ulimit -n), sweep [$CONNS_SWEEP] x stagger [$STAGGERS]us x $REPS reps, hold ${HOLD}s, warm=$WARM, variants [$VARIANTS]"
+echo "FINDING env: $(uname -r), $NPROC cores, nofile $(ulimit -n), sweep [$CONNS_SWEEP] x stagger [$STAGGERS]us x $REPS reps, hold ${HOLD}s, warm=$WARM, variants [$VARIANTS], order=$ORDER"
 
-for V in $VARIANTS; do
-    for C in $CONNS_SWEEP; do
-        for ST in $STAGGERS; do
-            for R in $(seq 1 "$REPS"); do
-                TAG="$V-c$C-s$ST-r$R"
-                echo "=== $TAG ==="
-                IS_ZL4=; TPORT=$PORT; TARGET=
-                case "$V" in
-                    direct) TPORT=${BACKS%% *}; TARGET=${SRV_PIDS[0]} ;;
-                    zl4-*)  IS_ZL4=1; start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
-                    haproxy|haproxy-nopin) start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
-                    *)      fail "unknown variant $V" ;;
-                esac
+# One rep: a fresh target (direct reuses the backend), one burst — or a
+# cold and a warm one — and every FINDING for the tag.
+run_rep() { # variant conns stagger rep
+    local V=$1 R=$4 TAG
+    C=$2; ST=$3
+    TAG="$V-c$C-s$ST-r$R"
+    echo "=== $TAG ==="
+    IS_ZL4=; TPORT=$PORT; TARGET=
+    case "$V" in
+        direct) TPORT=${BACKS%% *}; TARGET=${SRV_PIDS[0]} ;;
+        zl4-*)  IS_ZL4=1; start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
+        haproxy|haproxy-nopin) start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
+        *)      fail "unknown variant $V" ;;
+    esac
 
-                if [ "$WARM" = 1 ]; then
-                    measure_burst "$TAG-cold"
-                    [ -n "$IS_ZL4" ] || sleep 2
-                    measure_burst "$TAG-warm"
-                else
-                    measure_burst "$TAG"
-                fi
-                [ -n "$PROXY" ] && stop_proxy "$TAG"
-                # direct reuses the backend; give it the same settle the
-                # proxies get so the previous rep's closes are reaped.
-                [ "$V" = direct ] && sleep 1
+    if [ "$WARM" = 1 ]; then
+        measure_burst "$TAG-cold"
+        [ -n "$IS_ZL4" ] || sleep 2
+        measure_burst "$TAG-warm"
+    else
+        measure_burst "$TAG"
+    fi
+    [ -n "$PROXY" ] && stop_proxy "$TAG"
+    # direct reuses the backend; give it the same settle the
+    # proxies get so the previous rep's closes are reaped.
+    [ "$V" = direct ] && sleep 1
+    return 0
+}
+
+case "$ORDER" in
+    rep)
+        for R in $(seq 1 "$REPS"); do
+            REP_VARIANTS=$(rotate_words $((R - 1)) $VARIANTS)
+            for C in $CONNS_SWEEP; do
+                for ST in $STAGGERS; do
+                    for V in $REP_VARIANTS; do run_rep "$V" "$C" "$ST" "$R"; done
+                done
             done
         done
-    done
-done
+        ;;
+    variant)
+        for V in $VARIANTS; do
+            for C in $CONNS_SWEEP; do
+                for ST in $STAGGERS; do
+                    for R in $(seq 1 "$REPS"); do run_rep "$V" "$C" "$ST" "$R"; done
+                done
+            done
+        done
+        ;;
+esac
 
 echo "burst rig complete; logs in $LOGS"
