@@ -45,8 +45,8 @@
 # Captured per rep, all as FINDING lines (issue #52's predictions):
 #   burst  the generator's line: n, wall from the first connect() call
 #          to the last completion, first completion, last connect,
-#          cohort min/p50/p99/max timed from each handshake, the
-#          generator's own CPU
+#          cohort min/p50/p99/max timed from each connection's writable
+#          event (rr-split's first-cohort clock), the generator's own CPU
 #   cpu    target and backend on-CPU ns over the burst window, every
 #          thread, from /proc/<pid>/task/*/schedstat — the apportionment
 #          of the wall between work and wait

@@ -1061,10 +1061,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     } else if (std.mem.eql(u8, mode, "churn")) {
         runChurn(port, a1, a2, gpa) catch die("churn failed", .{});
     } else if (std.mem.eql(u8, mode, "burst")) {
-        // rr's default of 5 s would silently become a 5 µs stagger here.
-        if (a3_given == null) die("usage: bench burst <[host:]port> <conns> <size> <stagger_us> [hold_s]", .{});
+        // rr's default of 5 s would silently become a 5 µs stagger here,
+        // and so would a typo.
+        const stagger = std.fmt.parseInt(u64, a3_given orelse "", 10) catch
+            die("usage: bench burst <[host:]port> <conns> <size> <stagger_us> [hold_s]", .{});
         const hold = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
-        runBurst(port, a1, a2, a3, hold, gpa) catch die("burst failed", .{});
+        runBurst(port, a1, a2, stagger, hold, gpa) catch die("burst failed", .{});
     } else if (std.mem.eql(u8, mode, "idle")) {
         runIdle(port, a1, gpa) catch die("idle failed", .{});
     } else if (std.mem.eql(u8, mode, "slowread")) {

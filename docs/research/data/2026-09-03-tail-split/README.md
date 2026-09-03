@@ -35,7 +35,8 @@ Environment facts that gate reproduction:
   #52's burst rig (`../2026-09-03-burst/`, ADR-0022) later showed that a
   1024-connection burst crosses six fd-table doublings, each a
   `synchronize_rcu()` in a multi-threaded process — 12–17 ms on the
-  slower runner class the A/B ran on, where they were about two thirds
+  runner the A/B ran on (a slower class by its haproxy CPU per
+  connection, 133 µs against run 1's 101), where they were about two thirds
   of the burst cohort p50 (92 → 32 ms); no A/B ran on this run's class,
   and the same rig re-run presized on a third class put the c1024
   cohort p50 at 14–28 ms against the 76–90 here. The cohort numbers in this log
