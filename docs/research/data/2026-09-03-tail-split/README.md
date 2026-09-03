@@ -1,0 +1,34 @@
+# 2026-09-03 tail rig, split run: issue #45's H5 test (first-exchange cohort)
+
+`findings.log` is every FINDING line of CI run 33716128037
+(<https://github.com/cyljacky02/zl4/actions/runs/33716128037>), the first
+run of `bench/tail.sh` at e70c26c on branch `bench/tail-split`, extracted
+verbatim with its runner timestamps. The per-rep raw files are the run's
+`tail-rig-logs` artifact, which GitHub expires; the FINDING lines carry
+every number quoted in issue #45's H5 tally comment, so this file is the
+durable record.
+
+What is new against `../2026-09-02-tail/`: the generator prints a second
+`rr-split` line per rep, and the rig emits it as `FINDING split(...)`.
+It reports the same samples as the `point` line split by cohort — each
+connection's first exchange (n = conns; timed from the client's handshake
+completing, so it carries the proxy's accept and upstream connect) versus
+every later exchange (steady state). The `point` line is the whole run,
+unchanged in meaning, so it stays comparable with the earlier runs.
+
+Environment facts that gate reproduction:
+
+- The runner handed out **2 cores** (`FINDING layout` line): unpinned,
+  proxy + 2 backends + generator on 2 CPUs. Kernel 6.17.0-1022-azure.
+- This runner is of the slow class seen on 2026-09-02's second run:
+  c1024 totals 39.6–42.5k req/s, so each c1024 histogram holds ~400–425k
+  samples and the 1024 first exchanges are 0.24–0.26% of them; at c512
+  (41.7–46.0k req/s) the 512 first exchanges are 0.11–0.12%. Both points
+  therefore read their whole-run p99.9 from inside the first-exchange
+  cohort on this runner; on the faster 2026-09-02 runner (85–89k) only
+  c1024 did. The share, not the connection count, decides which regime a
+  point is in.
+- Rig health: no `discard` line, no `RIG-BROKEN`, `errors=0` in all 36
+  reps, every TCP delta zero in every rep, `buf_exhausted` /
+  `backpressure` / `cq_overflow` / `sq_full` zero in all 24 zl4 reps,
+  `bufs_held` back to zero after every rep.
