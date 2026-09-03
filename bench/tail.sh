@@ -27,10 +27,11 @@
 # of the others' — a pair differs by one proxy restart, not by the
 # minutes between variant blocks, which is the span runner drift works on
 # (it moved one A/B's req/s by more than the effect looked for, ADR-0022).
-# Even-numbered reps run the variants in reverse, so no variant is always
-# the first of its pair. ORDER=variant is the order every log before this
-# option was taken in (all of one variant's reps, then the next's); a
-# throughput A/B read from one of those carries that caveat.
+# Each rep rotates the variant list one place, so every variant leads in
+# turn (with two variants, they swap on even reps). ORDER=variant is the
+# order every log before this option was taken in (all of one variant's
+# reps, then the next's); a throughput A/B read from one of those carries
+# that caveat.
 #
 # Captured per rep, all as FINDING lines (issue #45's predictions):
 #   point  the generator's own line: req/s, p50/p99/p99.9, errors  (P1, P5)
@@ -194,14 +195,20 @@ run_rep() { # variant conns rep
     stop_proxy "$TAG"
 }
 
-reverse_words() { local out= w; for w in "$@"; do out="$w${out:+ $out}"; done; echo "$out"; }
+# The word list moved left by n places (n taken modulo its length).
+rotate_words() { # n word...
+    local n=$1 i; shift
+    local -a w=("$@")
+    [ "${#w[@]}" -gt 0 ] || return 0
+    for ((i = 0; i < ${#w[@]}; i++)); do printf '%s ' "${w[$(( (i + n) % ${#w[@]} ))]}"; done
+}
 
 case "$ORDER" in
     rep)
         for R in $(seq 1 "$REPS"); do
-            if [ $((R % 2)) -eq 0 ]; then VS=$(reverse_words $VARIANTS); else VS=$VARIANTS; fi
+            REP_VARIANTS=$(rotate_words $((R - 1)) $VARIANTS)
             for C in $CONNS_SWEEP; do
-                for V in $VS; do run_rep "$V" "$C" "$R"; done
+                for V in $REP_VARIANTS; do run_rep "$V" "$C" "$R"; done
             done
         done
         ;;
