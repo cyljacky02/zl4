@@ -416,6 +416,13 @@ or connections will spend their time parked on buffer exhaustion.
 and loses on small writes, where page pinning costs more than the copy. Start
 around 64k if your traffic is large objects.
 
+**`presize_fds`** (default `on`) sizes the process's fd table for
+`max_conns` at startup, before any thread exists. Left to grow on demand,
+each doubling of the table is a `synchronize_rcu()` in a multi-threaded
+process — 12–17 ms with no accept or connect completing — and a fresh
+proxy crosses six of them in its first 1024 connections (ADR-0022). `off`
+exists for the A/B that measured it.
+
 **`sqpoll`** dedicates a kernel thread per ring to polling submissions. It
 removes the `io_uring_enter` syscall from the hot path but burns a core per
 worker. Worth it only at very high submission rates.

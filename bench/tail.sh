@@ -14,6 +14,10 @@
 #              default set): the fd-table A/B of issue #52 / ADR-0022 on
 #              this rig, same job so it is same-population
 #
+# The proxy lifecycle (start_proxy with every variant, stop_proxy, the
+# backends, the scrape helpers and invariants) is tail-lib.sh, shared
+# with burst.sh.
+#
 # Sweep: 64 B rr at CONNS_SWEEP (default 32 128 512 1024) x REPS fresh
 # proxy invocations x SECS each. W=1, so c512 is the rental's ~512
 # conns/worker past-knee point seen by one worker.
@@ -57,6 +61,7 @@ CONNS_SWEEP=${CONNS_SWEEP:-"32 128 512 1024"}
 VARIANTS=${VARIANTS:-"zl4-2048 zl4-8192 haproxy"}
 LOGS=${LOGS:-/tmp/tail-rig}
 mkdir -p "$LOGS"
+source ./tail-lib.sh
 
 # Core layout on a 4-core runner: proxy on cpu 0 (zl4 `affinity on` pins
 # worker 0 there; haproxy's cpu-map does the same), backends on 1 and 2,
@@ -82,23 +87,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-fail() { echo "RIG-BROKEN: $*"; exit 1; }
-
-scrape() { curl -sf "$STATS" 2>/dev/null; }
-metric() { scrape | awk -v k="zl4_$1" '$1==k {print $2}'; }
-
-# A phase that cannot scrape has nothing to difference: RIG-BROKEN, never
-# a silent zero or a negative delta (bundle.sh's rule).
-require_stats() {
-    scrape > /dev/null || fail "stats endpoint unreachable ($1)"
-}
-
-# The proxy must be alive at both ends of a rep, or its /proc CPU read
-# comes back empty and biases the cpu FINDING.
-require_proxy() {
-    kill -0 "$PROXY" 2>/dev/null || fail "proxy died mid-rep ($1)"
-}
-
 # One snapshot line of every counter the deltas need, in a fixed order.
 snap() {
     scrape | awk '
@@ -123,94 +111,11 @@ tcpdelta() { # beforefile afterfile
     awk 'NR==FNR {b[$1]=$2; next} {printf "%s=%d ", $1, $2-b[$1]}' "$1" "$2"
 }
 
-check_invariants() {
-    local m sg sf bd
-    m=$(scrape) || true
-    [ -n "$m" ] || fail "stats endpoint unreachable (check_invariants)"
-    sg=$(echo "$m" | awk '$1=="zl4_stale_gen" {print $2}')
-    sf=$(echo "$m" | awk '$1=="zl4_stale_free" {print $2}')
-    bd=$(echo "$m" | awk '$1=="zl4_bundle_desync" {print $2}')
-    [ "${sg:-1}" -eq 0 ] && [ "${sf:-1}" -eq 0 ] || fail "stale completions fired (gen=$sg free=$sf) — capture $LOGS and report"
-    [ "${bd:-1}" -eq 0 ] || fail "bundle_desync=$bd — capture $LOGS and report"
-}
-
-check_bufs_home() {
-    # 2 s settle: c1024 tears down ~2k sockets after the generator exits,
-    # and the gauge updates once per worker loop.
-    local tag=$1 held
-    sleep 2
-    held=$(metric bufs_held)
-    [ "${held:-0}" -eq 0 ] || fail "bufs_held=$held after $tag: buffers leaked out of the ring"
-}
-
-start_proxy() { # variant tag
-    local variant=$1 tag=$2
-    case "$variant" in
-        zl4-2048|zl4-8192|zl4-nopre)
-            cp conf/zl4-tail.conf "$LOGS/$variant.conf"
-            [ "$variant" = zl4-8192 ] && echo "buffers 8192" >> "$LOGS/$variant.conf"
-            [ "$variant" = zl4-nopre ] && echo "presize_fds off" >> "$LOGS/$variant.conf"
-            $PIN_PROXY $ZL4 -c "$LOGS/$variant.conf" > "$LOGS/proxy-$tag.log" 2>&1 &
-            PROXY=$!
-            local i
-            for i in $(seq 1 50); do
-                scrape > /dev/null && break
-                kill -0 $PROXY 2>/dev/null || { cat "$LOGS/proxy-$tag.log"; fail "zl4 exited at startup ($tag)"; }
-                sleep 0.2
-            done
-            scrape > /dev/null || fail "stats endpoint never came up ($tag)"
-            ;;
-        haproxy)
-            $PIN_PROXY haproxy -f conf/haproxy-tail.cfg -db > "$LOGS/proxy-$tag.log" 2>&1 &
-            PROXY=$!
-            # Bounded poll on the listen port, like the backend loop — a
-            # slow bind must not be reported as a failed smoke test.
-            local i up=
-            for i in $(seq 1 25); do
-                (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { up=1; break; }
-                kill -0 $PROXY 2>/dev/null || { cat "$LOGS/proxy-$tag.log"; fail "haproxy exited at startup ($tag)"; }
-                sleep 0.2
-            done
-            [ -n "$up" ] || { cat "$LOGS/proxy-$tag.log"; fail "haproxy never came up on :$PORT ($tag)"; }
-            ;;
-    esac
-    # A proxy that is up but not relaying would spend the rep producing a
-    # plausible zero; one end-to-end exchange before the clock starts.
-    timeout 10 $BENCH rr $PORT 1 $SIZE 1 > /dev/null 2>&1 || { cat "$LOGS/proxy-$tag.log"; fail "smoke test failed ($tag)"; }
-}
-
-stop_proxy() {
-    local tag=$1 i
-    [ -n "$PROXY" ] || return 0
-    kill "$PROXY" 2>/dev/null
-    for i in $(seq 1 20); do
-        kill -0 "$PROXY" 2>/dev/null || { wait "$PROXY" 2>/dev/null; PROXY=; return 0; }
-        sleep 0.5
-    done
-    echo "FINDING drain($tag): proxy did not exit within 10 s of SIGTERM; killing it"
-    kill -9 "$PROXY" 2>/dev/null
-    wait "$PROXY" 2>/dev/null
-    PROXY=
-}
-
 command -v haproxy > /dev/null || fail "haproxy not installed"
 command -v nstat > /dev/null || fail "nstat not installed (iproute2)"
 
 # --- backends, up for the whole rig ------------------------------------------
-bi=0
-for p in $BACKS; do
-    ${PIN_BE[$bi]} $BENCH server $p > "$LOGS/server-$p.log" 2>&1 &
-    SRV_PIDS+=($!)
-    bi=$((bi + 1))
-done
-for p in $BACKS; do
-    UP=
-    for i in $(seq 1 25); do
-        (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { UP=1; break; }
-        sleep 0.2
-    done
-    [ -n "$UP" ] || { cat "$LOGS/server-$p.log"; fail "echo backend never came up on :$p"; }
-done
+start_backends
 
 echo "FINDING env: $(uname -r), $NPROC cores, sweep [$CONNS_SWEEP] x $REPS reps x ${SECS}s, variants [$VARIANTS]"
 

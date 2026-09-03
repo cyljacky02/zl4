@@ -474,6 +474,7 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
         }
         const ts = linux.timespec{ .sec = @intCast(wait_ns / 1_000_000_000), .nsec = @intCast(wait_ns % 1_000_000_000) };
         const n = epollPwait2(ep, &events, &ts);
+        if (linux.errno(n) == .NOSYS) die("epoll_pwait2 needs kernel 5.11+", .{});
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
             const idx: usize = @intCast(ev.data.u64);
@@ -486,8 +487,11 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
                 continue;
             }
             if (c.connecting) {
-                // Timed from here, the handshake's completion as the client
-                // sees it — the clock `rr`'s first-exchange cohort uses.
+                // Timed from the moment the generator services the
+                // writable event, not from the handshake itself: later
+                // entries of one epoll batch start a little late. `rr`'s
+                // first-exchange cohort uses the same clock, so the two
+                // are comparable.
                 c.connecting = false;
                 c.start = nowNs();
             }
@@ -537,9 +541,10 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
         }
     }
     const cpu_ms = @as(f64, @floatFromInt(selfCpuNs() -| cpu0)) / 1e6;
-    // The five slowest connections by index: a stall that hits whichever
-    // connections arrive during it shows up as a cluster of neighbouring
-    // indices, and where the clusters sit says what the stall was.
+    // The five slowest connections, slowest first, as index@µs: a stall
+    // that hits whichever connections arrive during it shows up as a cluster
+    // of neighbouring indices, and where the clusters sit says what the
+    // stall was.
     var slow_buf: [256]u8 = undefined;
     var slow_len: usize = 0;
     var picked: [5]usize = @splat(std.math.maxInt(usize));
@@ -1046,7 +1051,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     const a1 = std.fmt.parseInt(usize, args.next() orelse "1", 10) catch 1;
     const a2 = std.fmt.parseInt(usize, args.next() orelse "0", 10) catch 0;
-    const a3 = std.fmt.parseInt(u64, args.next() orelse "5", 10) catch 5;
+    const a3_given = args.next();
+    const a3 = std.fmt.parseInt(u64, a3_given orelse "5", 10) catch 5;
 
     if (std.mem.eql(u8, mode, "rr")) {
         runRr(port, a1, a2, a3, gpa) catch die("rr failed", .{});
@@ -1055,6 +1061,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     } else if (std.mem.eql(u8, mode, "churn")) {
         runChurn(port, a1, a2, gpa) catch die("churn failed", .{});
     } else if (std.mem.eql(u8, mode, "burst")) {
+        // rr's default of 5 s would silently become a 5 µs stagger here.
+        if (a3_given == null) die("usage: bench burst <[host:]port> <conns> <size> <stagger_us> [hold_s]", .{});
         const hold = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
         runBurst(port, a1, a2, a3, hold, gpa) catch die("burst failed", .{});
     } else if (std.mem.eql(u8, mode, "idle")) {

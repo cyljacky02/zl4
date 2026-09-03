@@ -1,9 +1,10 @@
 name: tail
 
 # Runs bench/tail.sh — the past-knee tail rig for issue #45 — on a
-# loopback runner. All three variants (zl4 buffers-2048, zl4 buffers-8192,
-# haproxy nbthread-1) run in one job, so every comparison in the findings
-# is same-population. FINDING lines are results either way; the job fails
+# loopback runner. The variants (default: zl4 buffers-2048, zl4
+# buffers-8192, haproxy nbthread-1; `variants` input for others such as
+# zl4-nopre) run in one job, so every comparison in the findings is
+# same-population. FINDING lines are results either way; the job fails
 # only when the rig itself is broken.
 #
 # Loopback is the H1 discriminator, not the phenomenon's home: issue #45's
