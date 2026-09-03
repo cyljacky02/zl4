@@ -881,8 +881,8 @@ test "a second reservation at a full ring does not flush the first one unfilled"
             else => stale += 1,
         }
     }
-    try std.testing.expect(seen_first);
-    try std.testing.expectEqual(@as(u32, 0), stale);
-    try std.testing.expect(seen_second);
-    try std.testing.expectEqual(@as(u32, 9), total);
+    if (!seen_first or stale != 0 or !seen_second or total != 9) {
+        std.debug.print("cqes={d} first={} second={} stale={d}\n", .{ total, seen_first, seen_second, stale });
+        return error.TestUnexpectedResult;
+    }
 }
