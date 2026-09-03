@@ -12,8 +12,25 @@
 #              (the generator's connect loop, the backend's accept loop,
 #              the core contention below), which every proxy number
 #              stands on top of
-#   zl4-2048   conf/zl4-tail.conf as written (W=1)
+#   zl4-2048   conf/zl4-tail.conf as written (W=1, affinity on, tick 250ms)
 #   haproxy    conf/haproxy-tail.cfg, nbthread 1
+#
+# and, for the pipelined-regime tail the first run found (zl4's first
+# exchange p99 at 1000 us stagger is 2-12 ms against haproxy's <= 1.4),
+# the discriminating variants (VARIANTS=...):
+#
+#   zl4-nopin      `affinity off`: the worker floats like the generator
+#                  and backends do, instead of being pinned to cpu 0
+#                  against them on a 2-core runner
+#   zl4-tick25     `tick 25ms` / `tick 2500ms`: ten times more or ten
+#   zl4-tick2500   times fewer timer-wheel passes per run
+#   zl4-noct       `connect_timeout 0`: no linked timeout on the upstream
+#                  connect — one SQE and one CQE fewer per connection
+#   haproxy-nopin  haproxy-tail.cfg without its cpu-map, for symmetry
+#
+# WARM=1 runs every rep's burst twice on the same target invocation and
+# records both, tagged -cold and -warm: a tail that only the cold burst
+# shows is first-touch work (pages, pool slots), not a steady mechanism.
 #
 # Sweep: CONNS_SWEEP (default 128 512 1024 4096) x STAGGERS (default
 # 0 100 1000 µs between connects) x REPS fresh target invocations.
@@ -56,6 +73,7 @@ REPS=${REPS:-3}
 CONNS_SWEEP=${CONNS_SWEEP:-"128 512 1024 4096"}
 STAGGERS=${STAGGERS:-"0 100 1000"}
 VARIANTS=${VARIANTS:-"direct zl4-2048 haproxy"}
+WARM=${WARM:-0}
 LOGS=${LOGS:-/tmp/burst-rig}
 mkdir -p "$LOGS"
 
@@ -136,8 +154,15 @@ check_bufs_home() {
 start_proxy() { # variant tag
     local variant=$1 tag=$2
     case "$variant" in
-        zl4-2048)
+        zl4-*)
             cp conf/zl4-tail.conf "$LOGS/$variant.conf"
+            case "$variant" in
+                zl4-nopin)    echo "affinity off" >> "$LOGS/$variant.conf" ;;
+                zl4-tick25)   echo "tick 25ms" >> "$LOGS/$variant.conf" ;;
+                zl4-tick2500) echo "tick 2500ms" >> "$LOGS/$variant.conf" ;;
+                zl4-noct)     sed -i 's/connect_timeout 2s/connect_timeout 0/' "$LOGS/$variant.conf"
+                              grep -q 'connect_timeout 0' "$LOGS/$variant.conf" || fail "zl4-noct: conf rewrite missed" ;;
+            esac
             $PIN_PROXY $ZL4 -c "$LOGS/$variant.conf" > "$LOGS/proxy-$tag.log" 2>&1 &
             PROXY=$!
             local i
@@ -148,8 +173,13 @@ start_proxy() { # variant tag
             done
             scrape > /dev/null || fail "stats endpoint never came up ($tag)"
             ;;
-        haproxy)
-            $PIN_PROXY haproxy -f conf/haproxy-tail.cfg -db > "$LOGS/proxy-$tag.log" 2>&1 &
+        haproxy|haproxy-nopin)
+            local cfg=conf/haproxy-tail.cfg
+            if [ "$variant" = haproxy-nopin ]; then
+                cfg="$LOGS/haproxy-nopin.cfg"
+                grep -v '^ *cpu-map' conf/haproxy-tail.cfg > "$cfg"
+            fi
+            $PIN_PROXY haproxy -f "$cfg" -db > "$LOGS/proxy-$tag.log" 2>&1 &
             PROXY=$!
             local i up=
             for i in $(seq 1 25); do
@@ -183,6 +213,49 @@ command -v haproxy > /dev/null || fail "haproxy not installed"
 command -v nstat > /dev/null || fail "nstat not installed (iproute2)"
 [ -r /proc/self/schedstat ] || fail "/proc/self/schedstat unreadable: no per-thread CPU accounting on this kernel"
 
+# One recorded burst against the running target. Globals: TPORT TARGET
+# IS_ZL4 C ST; $1 is the tag its FINDING lines carry.
+measure_burst() {
+    local TAG=$1 i
+    tcpsnap > "$LOGS/$TAG-tcp0.txt"
+    [ -n "$IS_ZL4" ] && { require_stats "$TAG start"; read A0 B0 C0 D0 E0 F0 G0 < <(snap); }
+    kill -0 "$TARGET" 2>/dev/null || fail "target died before the burst ($TAG)"
+    T0=$(cpu_ns "$TARGET"); BE0=$(backends_cpu)
+
+    # The generator runs in the background and its line is
+    # polled for: the CPU reads must land after the last first
+    # exchange and before the hold ends, while the target is
+    # idle — not after the generator's exit closes N sockets.
+    : > "$LOGS/$TAG-gen.txt"
+    $PIN_GEN timeout 120 $BENCH burst "$TPORT" "$C" $SIZE "$ST" "$HOLD" > "$LOGS/$TAG-gen.txt" 2>&1 &
+    GEN=$!
+    for i in $(seq 1 2000); do
+        grep -q '^burst ' "$LOGS/$TAG-gen.txt" && break
+        kill -0 "$GEN" 2>/dev/null || break
+        sleep 0.05
+    done
+    T1=$(cpu_ns "$TARGET" 2>/dev/null || echo "$T0"); BE1=$(backends_cpu)
+    [ -n "$IS_ZL4" ] && { require_stats "$TAG end"; read A1 B1 C1 D1 E1 F1 G1 < <(snap); }
+    wait "$GEN" 2>/dev/null; GEN=
+    tcpsnap > "$LOGS/$TAG-tcp1.txt"
+    kill -0 "$TARGET" 2>/dev/null || fail "target died during the burst ($TAG)"
+
+    LINE=$(grep '^burst ' "$LOGS/$TAG-gen.txt")
+    [ -n "$LINE" ] || { cat "$LOGS/$TAG-gen.txt"; fail "generator produced no burst line ($TAG)"; }
+    ERRS=$(sed -n 's/.*errors=\([0-9]*\).*/\1/p' <<< "$LINE")
+    INC=$(sed -n 's/.*incomplete=\([0-9]*\).*/\1/p' <<< "$LINE")
+    [ "${ERRS:-1}" -eq 0 ] && [ "${INC:-1}" -eq 0 ] || echo "FINDING discard($TAG): errors=$ERRS incomplete=$INC — rep discarded, its lines below are not comparable"
+
+    echo "FINDING burst($TAG): $LINE"
+    echo "FINDING cpu($TAG): target=$(ns_to_ms $((T1 - T0)))ms backends=$(ns_to_ms $((BE1 - BE0)))ms per-conn-target=$(awk -v n=$((T1 - T0)) -v c="$C" 'BEGIN {printf "%.1f", n / c / 1e3}')us (schedstat, all threads; direct's target is backend ${BACKS%% *}, counted in both)"
+    echo "FINDING tcp($TAG): $(tcpdelta "$LOGS/$TAG-tcp0.txt" "$LOGS/$TAG-tcp1.txt")"
+    if [ -n "$IS_ZL4" ]; then
+        echo "FINDING ops($TAG): loop_iterations=$((A1-A0)) enters=$((B1-B0)) sqes=$((C1-C0)) cqes=$((D1-D0)) conns_accepted=$((E1-E0)) cq_overflow=$((F1-F0)) sq_full=$((G1-G0))"
+        check_invariants
+        check_bufs_home "$TAG"
+    fi
+}
+
 # --- backends, up for the whole rig ------------------------------------------
 bi=0
 for p in $BACKS; do
@@ -200,7 +273,7 @@ for p in $BACKS; do
 done
 backends_cpu() { local s=0 p; for p in "${SRV_PIDS[@]}"; do s=$((s + $(cpu_ns "$p"))); done; echo "$s"; }
 
-echo "FINDING env: $(uname -r), $NPROC cores, nofile $(ulimit -n), sweep [$CONNS_SWEEP] x stagger [$STAGGERS]us x $REPS reps, hold ${HOLD}s"
+echo "FINDING env: $(uname -r), $NPROC cores, nofile $(ulimit -n), sweep [$CONNS_SWEEP] x stagger [$STAGGERS]us x $REPS reps, hold ${HOLD}s, warm=$WARM, variants [$VARIANTS]"
 
 for V in $VARIANTS; do
     for C in $CONNS_SWEEP; do
@@ -212,45 +285,16 @@ for V in $VARIANTS; do
                 case "$V" in
                     direct) TPORT=${BACKS%% *}; TARGET=${SRV_PIDS[0]} ;;
                     zl4-*)  IS_ZL4=1; start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
-                    *)      start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
+                    haproxy*) start_proxy "$V" "$TAG"; TARGET=$PROXY ;;
+                    *)      fail "unknown variant $V" ;;
                 esac
 
-                tcpsnap > "$LOGS/$TAG-tcp0.txt"
-                [ -n "$IS_ZL4" ] && { require_stats "$TAG start"; read A0 B0 C0 D0 E0 F0 G0 < <(snap); }
-                kill -0 "$TARGET" 2>/dev/null || fail "target died before the burst ($TAG)"
-                T0=$(cpu_ns "$TARGET"); BE0=$(backends_cpu)
-
-                # The generator runs in the background and its line is
-                # polled for: the CPU reads must land after the last first
-                # exchange and before the hold ends, while the target is
-                # idle — not after the generator's exit closes N sockets.
-                : > "$LOGS/$TAG-gen.txt"
-                $PIN_GEN timeout 120 $BENCH burst "$TPORT" "$C" $SIZE "$ST" "$HOLD" > "$LOGS/$TAG-gen.txt" 2>&1 &
-                GEN=$!
-                for i in $(seq 1 2000); do
-                    grep -q '^burst ' "$LOGS/$TAG-gen.txt" && break
-                    kill -0 "$GEN" 2>/dev/null || break
-                    sleep 0.05
-                done
-                T1=$(cpu_ns "$TARGET" 2>/dev/null || echo "$T0"); BE1=$(backends_cpu)
-                [ -n "$IS_ZL4" ] && { require_stats "$TAG end"; read A1 B1 C1 D1 E1 F1 G1 < <(snap); }
-                wait "$GEN" 2>/dev/null; GEN=
-                tcpsnap > "$LOGS/$TAG-tcp1.txt"
-                kill -0 "$TARGET" 2>/dev/null || fail "target died during the burst ($TAG)"
-
-                LINE=$(grep '^burst ' "$LOGS/$TAG-gen.txt")
-                [ -n "$LINE" ] || { cat "$LOGS/$TAG-gen.txt"; [ -n "$PROXY" ] && stop_proxy "$TAG"; fail "generator produced no burst line ($TAG)"; }
-                ERRS=$(sed -n 's/.*errors=\([0-9]*\).*/\1/p' <<< "$LINE")
-                INC=$(sed -n 's/.*incomplete=\([0-9]*\).*/\1/p' <<< "$LINE")
-                [ "${ERRS:-1}" -eq 0 ] && [ "${INC:-1}" -eq 0 ] || echo "FINDING discard($TAG): errors=$ERRS incomplete=$INC — rep discarded, its lines below are not comparable"
-
-                echo "FINDING burst($TAG): $LINE"
-                echo "FINDING cpu($TAG): target=$(ns_to_ms $((T1 - T0)))ms backends=$(ns_to_ms $((BE1 - BE0)))ms per-conn-target=$(awk -v n=$((T1 - T0)) -v c="$C" 'BEGIN {printf "%.1f", n / c / 1e3}')us (schedstat, all threads; direct's target is backend ${BACKS%% *}, counted in both)"
-                echo "FINDING tcp($TAG): $(tcpdelta "$LOGS/$TAG-tcp0.txt" "$LOGS/$TAG-tcp1.txt")"
-                if [ -n "$IS_ZL4" ]; then
-                    echo "FINDING ops($TAG): loop_iterations=$((A1-A0)) enters=$((B1-B0)) sqes=$((C1-C0)) cqes=$((D1-D0)) conns_accepted=$((E1-E0)) cq_overflow=$((F1-F0)) sq_full=$((G1-G0))"
-                    check_invariants
-                    check_bufs_home "$TAG"
+                if [ "$WARM" = 1 ]; then
+                    measure_burst "$TAG-cold"
+                    [ -n "$IS_ZL4" ] || sleep 2
+                    measure_burst "$TAG-warm"
+                else
+                    measure_burst "$TAG"
                 fi
                 [ -n "$PROXY" ] && stop_proxy "$TAG"
                 # direct reuses the backend; give it the same settle the

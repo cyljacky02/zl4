@@ -8,6 +8,19 @@ name: burst
 
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: "targets (burst.sh VARIANTS)"
+        default: "direct zl4-2048 haproxy"
+      conns:
+        description: "connection counts (CONNS_SWEEP)"
+        default: "128 512 1024 4096"
+      staggers:
+        description: "microseconds between connects (STAGGERS)"
+        default: "0 100 1000"
+      warm:
+        description: "1 = a cold and a warm burst per invocation (WARM)"
+        default: "0"
   push:
     branches: [bench/burst]
 
@@ -41,6 +54,10 @@ jobs:
           set -o pipefail
           sudo sysctl -w net.core.somaxconn=16384 >/dev/null
           ulimit -n "$(ulimit -Hn)"
+          export VARIANTS="${{ inputs.variants || 'direct zl4-2048 haproxy' }}"
+          export CONNS_SWEEP="${{ inputs.conns || '128 512 1024 4096' }}"
+          export STAGGERS="${{ inputs.staggers || '0 100 1000' }}"
+          export WARM="${{ inputs.warm || '0' }}"
           bash burst.sh | tee /tmp/burst-out.txt
 
       - name: Findings
