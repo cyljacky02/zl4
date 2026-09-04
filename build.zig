@@ -19,16 +19,25 @@ pub fn build(b: *std.Build) void {
     const debug = if (@hasField(Optimize, "debug")) Optimize.debug else Optimize.Debug;
 
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = release_fast });
+    const experimental_zc_slots = b.option(
+        u8,
+        "experimental-zc-slots",
+        "Zero-copy notification slots per direction (experimental: 4 or 8)",
+    ) orelse 4;
 
+    const exe_options = b.addOptions();
+    exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
+    const exe_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != debug,
+        .single_threaded = false,
+    });
+    exe_module.addOptions("build_options", exe_options);
     const exe = b.addExecutable(.{
         .name = "zl4",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = optimize != debug,
-            .single_threaded = false,
-        }),
+        .root_module = exe_module,
     });
     b.installArtifact(exe);
 
@@ -44,6 +53,24 @@ pub fn build(b: *std.Build) void {
     }
     b.step("run", "Run zl4").dependOn(&run_cmd.step);
 
-    const tests = b.addTest(.{ .root_module = exe.root_module });
-    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
+    const test_step = b.step("test", "Run unit tests for four- and eight-slot layouts");
+    inline for ([_]u8{ experimental_zc_slots, if (experimental_zc_slots == 4) 8 else 4 }) |zc_slots| {
+        const test_options = b.addOptions();
+        test_options.addOption(u8, "experimental_zc_slots", zc_slots);
+        const test_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != debug,
+            .single_threaded = false,
+        });
+        test_module.addOptions("build_options", test_options);
+        const tests = b.addTest(.{
+            .name = b.fmt("test-zc-slots-{d}", .{zc_slots}),
+            .root_module = test_module,
+        });
+        test_compile_step.dependOn(&tests.step);
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }

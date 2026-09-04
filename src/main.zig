@@ -3,6 +3,7 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const config = @import("config.zig");
+const tcp = @import("tcp.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
@@ -199,6 +200,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 fn summarise(cfg: *const config.Config) void {
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
+    sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{tcp.ZC_SLOTS});
     for (cfg.listeners) |*l| {
         sys.info("listen {s} {s}  balance={s} servers={d}", .{
             @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len,

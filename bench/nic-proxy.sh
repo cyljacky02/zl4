@@ -22,7 +22,9 @@
 #   rps <iface> <hexmask>       RPS: rps_cpus on every receive queue
 #   rfs <iface> <sock> <flow>   RFS: rps_sock_flow_entries and per-queue rps_flow_cnt
 #   defer <iface> <irqs> <us>   napi_defer_hard_irqs and gro_flush_timeout
-#   start <tag> <conf> <W>      start one zl4, masked to cores 0..W-1
+#   start <tag> <conf> <W> [bin]
+#                               start one zl4, masked to cores 0..W-1; `bin`
+#                               selects an experimental build (issue #65)
 #   startsplit <tag> <W> <conf-prefix>
 #                               start W single-worker zl4s, each taskset to one core
 #   startproc <tag> <W> <cmd...>
@@ -383,13 +385,13 @@ defer)
 # is `startmask` with the mask the worker count implies, and is kept as its own
 # name because every existing caller passes W.
 start)
-  TAG=$1; CONF=$2; W=$3
-  set -- "$TAG" "$CONF" "0-$(( W - 1 ))"
+  TAG=$1; CONF=$2; W=$3; BIN=${4:-$ZL4}
+  set -- "$TAG" "$CONF" "0-$(( W - 1 ))" "$BIN"
   ;&
 startmask)
-  TAG=$1; CONF=$2; MASK=$3
+  TAG=$1; CONF=$2; MASK=$3; BIN=${4:-$ZL4}
   archive_log "/tmp/nic-$TAG.log"
-  taskset -c "$MASK" "$ZL4" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
+  taskset -c "$MASK" "$BIN" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
   echo $! > "/tmp/nic-$TAG.pids"
   sleep 2
   P=$(cat "/tmp/nic-$TAG.pids")

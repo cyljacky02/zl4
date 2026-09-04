@@ -161,9 +161,13 @@ zcrx and a physical NIC (#38); churn.
 **Revalidated on writing (2026-09-04):** the slot mechanism was read at
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
-bit is clear; `ZC_SLOTS = 4` at line 43, moved there from 37 by the
-comment 60e9b40 added just above it). Issue #72 subsequently names that
-eligibility predicate in `kick` and records either `zerocopy` or `no_slot`
+bit is clear; the then-constant `ZC_SLOTS = 4` was at line 43, moved there
+from 37 by the comment 60e9b40 added just above it). **Revalidated
+2026-09-04 for #65's amended mechanism program:** the slot count is now the
+allowlisted build option at line 46, still four by default; the program's
+experimental artifact sets it to eight without changing the source revision.
+Issue #72 subsequently names that eligibility predicate in `kick` and records
+either `zerocopy` or `no_slot`
 with the payload length prepared on the send SQE; the ENOMEM backoff remains
 outside the predicate. Every figure in the original tables and bullets is
 quoted from `2026-09-04b-linode/tw-bulk.log`'s `AGG RESULTEFF` lines and
