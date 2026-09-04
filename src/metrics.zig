@@ -54,12 +54,12 @@ const ZcSendSizes = struct {
     bins: [ZC_SEND_PATHS.len][ZC_SEND_SIZE_BINS]Counter = @splat(@splat(.{})),
     sums: [ZC_SEND_PATHS.len]Counter = @splat(.{}),
 
-    inline fn observe(self: *ZcSendSizes, path: ZcSendPath, total: usize) void {
+    inline fn observe(self: *ZcSendSizes, path: ZcSendPath, size: usize) void {
         const p: usize = @intFromEnum(path);
         var bin: usize = 0;
-        while (bin < ZC_SEND_SIZE_UPPER_BOUNDS.len and total > ZC_SEND_SIZE_UPPER_BOUNDS[bin]) : (bin += 1) {}
+        while (bin < ZC_SEND_SIZE_UPPER_BOUNDS.len and size > ZC_SEND_SIZE_UPPER_BOUNDS[bin]) : (bin += 1) {}
         self.bins[p][bin].inc();
-        self.sums[p].add(@intCast(total));
+        self.sums[p].add(@intCast(size));
     }
 };
 
@@ -92,6 +92,9 @@ pub const Stats = struct {
     /// below `zerocopy_min` and sends held off by `zc_backoff` count in neither
     /// this counter nor the associated send-size histogram (issue #72).
     zc_no_slot: Counter = .{},
+    /// Payload bytes prepared on each eligible send SQE. This is the whole
+    /// chain for SENDMSG and the first buffer when SendCtx exhaustion falls
+    /// back to SEND; a partial completion does not rewrite the observation.
     zc_send_sizes: ZcSendSizes = .{},
     /// Payload bytes pinned by in-flight zero-copy sends, parked on a slot
     /// chain awaiting the kernel's notification; `up` is client→upstream.
@@ -227,12 +230,12 @@ pub const Stats = struct {
     // the guard against a missed update.
     _pad: [(64 - ((59 * 8) % 64)) % 64]u8 = undefined,
 
-    pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, total: usize) void {
+    pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
             .zerocopy => self.zerocopy_sends.inc(),
             .no_slot => self.zc_no_slot.inc(),
         }
-        self.zc_send_sizes.observe(path, total);
+        self.zc_send_sizes.observe(path, size);
     }
 };
 
@@ -306,54 +309,56 @@ fn zcSendSizeTotals(reg: *const Registry) ZcSendSizeTotals {
     return totals;
 }
 
-fn renderZcSendSizeHistogram(reg: *const Registry, buf: []u8) ?usize {
+const ZcSendSizeOutput = union(enum) {
+    buffer: struct { buf: []u8, n: usize = 0 },
+    log: sys.fd_t,
+
+    fn line(self: *ZcSendSizeOutput, comptime fmt: []const u8, args: anytype) bool {
+        switch (self.*) {
+            .buffer => |*out| {
+                const rendered = std.fmt.bufPrint(out.buf[out.n..], fmt ++ "\n", args) catch return false;
+                out.n += rendered.len;
+            },
+            .log => |fd| sys.infoTo(fd, fmt, args),
+        }
+        return true;
+    }
+};
+
+fn emitZcSendSizeHistogram(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     const totals = zcSendSizeTotals(reg);
-    var n: usize = 0;
-    n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_zc_send_size_bytes histogram\n", .{}) catch return null).len;
+    if (!out.line("# TYPE zl4_zc_send_size_bytes histogram", .{})) return false;
     for (ZC_SEND_PATHS, 0..) |path, p| {
         var cumulative: u128 = 0;
         for (ZC_SEND_SIZE_UPPER_BOUNDS, 0..) |upper, bin| {
             cumulative += totals.bins[p][bin];
-            n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"{d}\"}} {d}\n", .{
+            if (!out.line("zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"{d}\"}} {d}", .{
                 @tagName(path), upper, cumulative,
-            }) catch return null).len;
+            })) return false;
         }
         cumulative += totals.bins[p][ZC_SEND_SIZE_UPPER_BOUNDS.len];
-        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"+Inf\"}} {d}\n", .{
+        if (!out.line("zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"+Inf\"}} {d}", .{
             @tagName(path), cumulative,
-        }) catch return null).len;
-        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_sum{{path=\"{s}\"}} {d}\n", .{
+        })) return false;
+        if (!out.line("zl4_zc_send_size_bytes_sum{{path=\"{s}\"}} {d}", .{
             @tagName(path), totals.sums[p],
-        }) catch return null).len;
-        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_count{{path=\"{s}\"}} {d}\n", .{
+        })) return false;
+        if (!out.line("zl4_zc_send_size_bytes_count{{path=\"{s}\"}} {d}", .{
             @tagName(path), cumulative,
-        }) catch return null).len;
+        })) return false;
     }
-    return n;
+    return true;
+}
+
+fn renderZcSendSizeHistogram(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (!emitZcSendSizeHistogram(reg, &out)) return null;
+    return out.buffer.n;
 }
 
 fn logZcSendSizeHistogramTo(reg: *const Registry, fd: sys.fd_t) void {
-    const totals = zcSendSizeTotals(reg);
-    sys.infoTo(fd, "# TYPE zl4_zc_send_size_bytes histogram", .{});
-    for (ZC_SEND_PATHS, 0..) |path, p| {
-        var cumulative: u128 = 0;
-        for (ZC_SEND_SIZE_UPPER_BOUNDS, 0..) |upper, bin| {
-            cumulative += totals.bins[p][bin];
-            sys.infoTo(fd, "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"{d}\"}} {d}", .{
-                @tagName(path), upper, cumulative,
-            });
-        }
-        cumulative += totals.bins[p][ZC_SEND_SIZE_UPPER_BOUNDS.len];
-        sys.infoTo(fd, "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"+Inf\"}} {d}", .{
-            @tagName(path), cumulative,
-        });
-        sys.infoTo(fd, "zl4_zc_send_size_bytes_sum{{path=\"{s}\"}} {d}", .{
-            @tagName(path), totals.sums[p],
-        });
-        sys.infoTo(fd, "zl4_zc_send_size_bytes_count{{path=\"{s}\"}} {d}", .{
-            @tagName(path), cumulative,
-        });
-    }
+    var out = ZcSendSizeOutput{ .log = fd };
+    _ = emitZcSendSizeHistogram(reg, &out);
 }
 
 /// Render the Prometheus text exposition into `buf`.

@@ -28,16 +28,12 @@
 #   E  the throughput gauge: bulk x3 through the ZC listener on the
 #      runner's own memlock limit, the number any accounting change is
 #      priced against; since #59 it also reads zc_bytes and zc_copied.
-#   F  the ENOMEM backoff (#61): one bulk pass under a memlock hard limit
+#   F  the ENOMEM backoff (#61): a bulk pass under a memlock hard limit
 #      tight enough that the kernel refuses pins on purpose, since phase E
-#      met the refusal 61, 3 and 0 times on three consecutive runs. What
-#      it reads is the arithmetic identity behind #61 — on loopback every
-#      delivered zero-copy send reports copied, and a refused send's
-#      notification (owed, since the kernel allocates it before the
-#      accounting that fails) reports copied too; so zc_copied equals
-#      zerocopy_sends while refusals count as copied, and zerocopy_sends
-#      minus zc_enomem once they do not — and how many refusals the
-#      backoff lets through.
+#      met the refusal 61, 3 and 0 times on three consecutive runs. It reads
+#      the arithmetic identity behind #61. A second one-connection pass under
+#      64 KiB cannot admit even one minimum-size pin, so it also proves #72
+#      excludes sends copied while the ENOMEM backoff is active.
 #   G  slot exhaustion (#72): one stalled stream on a 16 KiB threshold keeps
 #      pin accounting under the runner's limit while filling four slots. A
 #      64 B request/response control first proves sub-threshold sends count in
@@ -312,6 +308,23 @@ echo "FINDING #61-limit: bulk x1 = ${FRATE} MB/s under memlock hard ${MEMLOCK_KI
 [ "${ZEN:-0}" -gt 0 ] || echo "FINDING #61-limit: no refusal under ${MEMLOCK_KIB} KiB — the limit is not tight enough on this kernel to test the backoff; the identity below is vacuous"
 identity_line F "$ZCS" "$ZCC" "$ZEN"
 stop_zl4 f
+
+# At the 64 KiB threshold each pin costs at least (64 KiB >> 12) + 2 pages,
+# or 72 KiB on this runner's 4 KiB pages. A 64 KiB process limit therefore
+# refuses every eligible submission: no successful slot can be pending.
+# Copying while that refusal's backoff is active must not become #72 traffic.
+BACKOFF_ONLY_KIB=${BACKOFF_ONLY_KIB:-64}
+echo "=== phase F control: one bulk connection under ${BACKOFF_ONLY_KIB} KiB, no successful slot possible ==="
+start_zl4 f-control "$BACKOFF_ONLY_KIB"
+$BENCH bulk $PORT 1 134217728 | tee "$LOGS/f-control-bulk.log"
+sleep 1
+ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem); ZNS=$(metric zc_no_slot)
+ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
+[ "${ZEN:-0}" -gt 0 ] || fail "${BACKOFF_ONLY_KIB} KiB control produced no ENOMEM backoff"
+[ "${ZNS:-0}" -eq 0 ] && [ "${NS_HIST:-0}" -eq 0 ] || fail "ENOMEM-backoff copying leaked into #72 metrics (zc_no_slot=${ZNS:-missing} no_slot_hist=${NS_HIST:-missing})"
+[ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "backoff control's zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
+echo "FINDING #72-backoff-control: zc_enomem=$ZEN with zc_no_slot=0 and no_slot histogram=0 under ${BACKOFF_ONLY_KIB} KiB"
+stop_zl4 f-control
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # One connection keeps the maximum pin charge below the runner's normal
