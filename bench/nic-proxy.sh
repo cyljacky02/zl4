@@ -51,9 +51,12 @@ ZL4=${ZL4:-$B/zl4}
 # bulk rows were dropped on generator-side errors, and by the time they were
 # read the proxy's own account of them — a close reason, an io_errors line —
 # was gone under the next contender's log. Named by the log's last-write
-# time, the run's end, so the archive lists the runs in the order the rounds
-# ran them. The live path stays where threeway.sh greps the
-# proof-of-application lines and nic.sh its busy-poll line.
+# time — the run's end for a contender that logs at shutdown, its start for
+# one that logs only at startup — so the archive lists the runs in the order
+# the rounds ran them, dropped runs included; threeway.sh's `started` line
+# per run is the clock to match a row against. The live path stays where
+# threeway.sh greps the proof-of-application lines and nic.sh its busy-poll
+# line.
 archive_log() { # <log>...
   local f base dst
   mkdir -p /tmp/log-archive

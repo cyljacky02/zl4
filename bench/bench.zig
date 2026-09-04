@@ -255,7 +255,8 @@ const Conn = struct {
 /// connections per generator every contender's whole-run p99.9 sits in a
 /// 230–243 ms steady-state mode that nothing the rig counts explains: not
 /// RTO (one exchange in flight per connection makes one RTO one slow sample,
-/// and a p99.9 needs thousands per row against a `TCPTimeouts` of 0–32),
+/// and a p99.9 needs thousands per row against a `TCPTimeouts` of 0–32 in
+/// fourteen of fifteen rows and 403 in the fifteenth),
 /// not the rig's `ss` sampler (absent with the sampler off and on). What the
 /// arithmetic fits is a stall of everything in flight at once — one 240 ms
 /// stall of the proxy or the path is 256 slow samples per generator,
@@ -292,11 +293,13 @@ const SLOW_NS: u64 = 200 * 1_000_000;
 const SLOW_GAP_NS: u64 = 50 * 1_000_000;
 /// Slow samples kept per run; past it only `dropped:` grows. 1.5 MiB. A
 /// run in the mode at one sample per thousand is a few hundred per
-/// generator; a run of nothing but stalls at 256 in flight is a few
-/// thousand.
+/// generator; 15 s of nothing but 240 ms stalls at 256 in flight is about
+/// 16,000.
 const MAX_SLOW = 65_536;
 /// Cluster lines printed per run; the rest are counted on the header line.
-const MAX_SLOW_LINES = 32;
+/// The rig's worst scattered row so far (403 timeouts over 16 generators)
+/// is about 25 singletons per generator.
+const MAX_SLOW_LINES = 64;
 
 /// Index one past the cluster that starts at `i`: the run of samples each
 /// within `SLOW_GAP_NS` of the one before it. `slow` is in completion order
@@ -471,8 +474,9 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         @min(clusters, MAX_SLOW_LINES),
         SLOW_GAP_NS / 1_000_000,
     });
-    // Per connection, one past the id of the last cluster it was counted
-    // in, so a cluster's distinct-connection count is one pass over it.
+    // Per connection, the 1-based id of the last cluster it was counted
+    // in (0: none yet), so a cluster's distinct-connection count is one
+    // pass over it.
     const seen = try gpa.alloc(usize, nconns);
     @memset(seen, 0);
     var id: usize = 0;
