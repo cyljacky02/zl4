@@ -67,7 +67,10 @@ against that; the medians are not.
   send copy plus its page-frag refill ≈ 24.5% of zl4's loopback bulk CPU).
   A threshold below 64 KiB
   (16–32 KiB) or a different coalescing rule is the next program's question;
-  this program measured one value, the README's.
+  this program measured one value, the README's. (2026-09-04, the second
+  rental: 32 KiB and 16 KiB measured, ADR-0024 — neither moved the per-core
+  figure and both carried *fewer* zero-copy bytes; the four-slot cap in
+  `kick` is the reading, and the coalescing rule waits on a counter for it.)
 - **`zl4_zc_copied` on a NIC counts linked notifications, not copies (P2
   failed as written).** It read 0.5–1.8% of sends in every zero-copy row.
   A bpftrace probe on the proxy (deviation 5 on #59, `zcprobe.log`) through

@@ -420,11 +420,16 @@ the copying path on a link-bound bulk relay, and +28% with `recv_bundle on`
 still went through sends below 64 KiB (`zl4_zc_bytes` against the relayed
 bytes ≈ 0.5: at ~14 MB/s per connection, what arrives between one send's
 completion and the next is under 64 KiB more often than not). On 64 B
-request/response traffic the knob is inert and free (+0.2% per core, no
-zero-copy send issued). What it costs on writes between those sizes, where
-page pinning is expected to cost more than the copy, and what a threshold
-below 64 KiB buys, are unmeasured (issue #65). Start at 64k for large
-objects. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
+request/response traffic the knob is inert and free (+0.2% per core at
+64k, +1.6% at 32k, no zero-copy send issued). A lower threshold does not
+reach the other half: 32k and 16k measured on the same rig (ADR-0024)
+landed at the 64k figure per core (+0.0% and −2.5%) and carried *fewer*
+zero-copy bytes (0.40–0.43 of the relayed bytes against 0.49–0.50),
+because a direction has four zero-copy sends in flight at most and a chain
+that finds all four notifications still owed is copied whatever its size.
+What the knob costs on writes between 64 KiB and the chain cap, where page
+pinning is expected to cost more than the copy, is unmeasured. Start at
+64k for large objects; lower is measured not to help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
 `zl4_bytes_down` says how much of the traffic it carries; `zl4_zc_enomem`
 says the pins were refused (a process without `CAP_IPC_LOCK` is charged
 `RLIMIT_MEMLOCK`, and zl4 only lifts the soft limit to the hard one at
@@ -535,7 +540,7 @@ across workers. Counters worth watching:
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |
 | `zl4_zc_enomem` | Zero-copy sends the kernel refused with ENOMEM, retried as copying sends: one per refused submission, and the backoff that follows holds until a notification returns pages on that direction, or until nothing is owed on it (#61). That is io_uring's memlock accounting, not optmem: pinned pages charged against `RLIMIT_MEMLOCK`, only for a process without `CAP_IPC_LOCK` (root in the init namespace has it and is never charged); which sends are charged depends on the kernel, and `zl4_zc_enomem`'s doc in `src/metrics.zig` has the reading. Sustained growth means zero-copy is being paid for and not delivered: raise the hard `RLIMIT_MEMLOCK` (zl4 lifts the soft limit to it at startup), grant `CAP_IPC_LOCK`, or raise `zerocopy_min`. |
 | `zl4_zc_bytes` | Bytes sent on zero-copy submissions, counted at the byte-count completion. Against `zl4_bytes_up + zl4_bytes_down` it is the share of relayed bytes that went zero-copy. |
-| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`. The kernel sets the bit for two different things: a send it copied instead of sending from the pinned pages — no scatter-gather on the route, or a packet delivered to a local socket, which it always copies (on loopback this counter equals `zl4_zerocopy_sends` less `zl4_zc_enomem`, so a loopback rig cannot price the knob) — and a send whose pages went wholly into the previous send's still-unsent skb, whose notification is *linked* behind the previous one and reported as copied although nothing was — `zl4_zc_copied`'s doc in `src/metrics.zig` has the reading. On a NIC the second is what this counts: 0.5–1.8% of `zl4_zerocopy_sends` on the 2026-09-04 rental while a kernel probe counted zero copies (ADR-0023). Read a NIC value against that baseline; a value near `zl4_zerocopy_sends` is a route without scatter-gather or a local delivery. Meaningful only while `zl4_zc_unreported` is zero: that counts the zero-copy sends issued without the reporting flag after a kernel below 6.2 refused it. |
+| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`. The kernel sets the bit for two different things: a send it copied instead of sending from the pinned pages — no scatter-gather on the route, or a packet delivered to a local socket, which it always copies (on loopback this counter equals `zl4_zerocopy_sends` less `zl4_zc_enomem`, so a loopback rig cannot price the knob) — and a send whose pages went wholly into the previous send's still-unsent skb, whose notification is *linked* behind the previous one and reported as copied although nothing was — `zl4_zc_copied`'s doc in `src/metrics.zig` has the reading. On a NIC the second is what this counts: 0.5–1.8% of `zl4_zerocopy_sends` on the 2026-09-04 rental while a kernel probe counted zero copies (ADR-0023), and 4.3–4.7% at `zerocopy_min 32768`, 17.4–17.8% at `16384` on the same rig's second rental (ADR-0024, unprobed): the smaller the send, the more often its pages join the previous send's unsent tail. Read a NIC value against that baseline; a value near `zl4_zerocopy_sends` is a route without scatter-gather or a local delivery. Meaningful only while `zl4_zc_unreported` is zero: that counts the zero-copy sends issued without the reporting flag after a kernel below 6.2 refused it. |
 
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
 worker, so a skewed deal from the reuseport hash shows up in the metrics

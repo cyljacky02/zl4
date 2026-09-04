@@ -1,0 +1,120 @@
+=== smoke start 2026-09-04T12:49:15Z boot=48808387-07bb-43f7-99d2-74e0a08f4a08
+--- threeway smoke (rr c48, 4s) ---
+proxy      kernel: 6.12.88+deb13-amd64
+proxy        scatter-gather: on
+proxy        	tx-scatter-gather: on
+proxy        	tx-scatter-gather-fraglist: off [fixed]
+proxy      --- init_on_alloc / memlock ---
+proxy        cmdline: init_on_alloc unset  config: CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+proxy        memlock soft=8192 hard=8192 (KiB, or unlimited)  uid=0  cap_ipc_lock=1
+boot       load=48808387-07bb-43f7-99d2-74e0a08f4a08  proxy=b35a043e-601a-4fae-8779-aeea2e346310
+    rep 1  total=220415 req/s  worst p50=2990us p99=14216us p99.9=93951us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=0 zc_bytes=0 zc_share=0.000 zc_copied=0 zc_unreported=0 zc_enomem=0 zc_partial=0 zc_held=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=3 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=3 TCPLossProbeRecovery=0 TCPDSACKRecv=3 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=560 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=626 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 55% of its cores: compare per_core, not throughput
+RESULT zl4 220415
+RESULTEFF zl4 50085
+RESULTP50 zl4 2990
+RESULTP99 zl4 14216
+RESULTP999 zl4 93951
+RESULTCPU zl4 55
+    rep 1  total=220371 req/s  worst p50=3058us p99=13416us p99.9=25400us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=0 zc_bytes=0 zc_share=0.000 zc_copied=0 zc_unreported=0 zc_enomem=0 zc_partial=0 zc_held=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=2 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=2 TCPLossProbeRecovery=0 TCPDSACKRecv=2 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=599 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=611 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 57% of its cores: compare per_core, not throughput
+RESULT zl4zc 220371
+RESULTEFF zl4zc 48341
+RESULTP50 zl4zc 3058
+RESULTP99 zl4zc 13416
+RESULTP999 zl4zc 25400
+RESULTCPU zl4zc 57
+    rep 1  total=229498 req/s  worst p50=3096us p99=11345us p99.9=28909us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=0 zc_bytes=0 zc_share=0.000 zc_copied=0 zc_unreported=0 zc_enomem=0 zc_partial=0 zc_held=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=3 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=3 TCPLossProbeRecovery=0 TCPDSACKRecv=3 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=625 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=618 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 59% of its cores: compare per_core, not throughput
+RESULT zl4zc16 229498
+RESULTEFF zl4zc16 48511
+RESULTP50 zl4zc16 3096
+RESULTP99 zl4zc16 11345
+RESULTP999 zl4zc16 28909
+RESULTCPU zl4zc16 59
+    rep 1  total=222601 req/s  worst p50=3129us p99=12823us p99.9=38696us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=0 zc_bytes=0 zc_share=0.000 zc_copied=0 zc_unreported=0 zc_enomem=0 zc_partial=0 zc_held=0
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=3 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=3 TCPLossProbeRecovery=0 TCPDSACKRecv=3 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=601 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=561 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 58% of its cores: compare per_core, not throughput
+RESULT zl4zc32 222601
+RESULTEFF zl4zc32 48096
+RESULTP50 zl4zc32 3129
+RESULTP99 zl4zc32 12823
+RESULTP999 zl4zc32 38696
+RESULTCPU zl4zc32 58
+    rep 1  total=213657 req/s  worst p50=3334us p99=11832us p99.9=18095us  errors=0
+    ops      n/a
+    tcp_proxy TcpRetransSegs=0 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=2 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=2 TCPLossProbeRecovery=0 TCPDSACKRecv=2 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=420 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=444 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 79% of its cores: compare per_core, not throughput
+RESULT nginx 213657
+RESULTEFF nginx 33882
+RESULTP50 nginx 3334
+RESULTP99 nginx 11832
+RESULTP999 nginx 18095
+RESULTCPU nginx 79
+    rep 1  total=160667 req/s  worst p50=3503us p99=29729us p99.9=120247us  errors=0
+    ops      n/a
+    tcp_proxy TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=0 TCPDSACKRecv=1 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=1 TCPLossProbeRecovery=1 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=654 backoff_socks=0 rto_max=208 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=686 backoff_socks=0 rto_max=212 rto_ge400=0 cwnd_min=10
+        !! proxy at 78% of its cores: compare per_core, not throughput
+RESULT haproxy 160667
+RESULTEFF haproxy 25881
+RESULTP50 haproxy 3503
+RESULTP99 haproxy 29729
+RESULTP999 haproxy 120247
+RESULTCPU haproxy 78
+    rep 1  total=225575 req/s  worst p50=3223us p99=11116us p99.9=17382us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=0 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=0 zc_bytes=0 zc_share=0.000 zc_copied=0 zc_unreported=0 zc_enomem=0 zc_partial=0 zc_held=0
+    tcp_proxy TcpRetransSegs=1 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=1 TCPLossProbes=0 TCPLossProbeRecovery=0 TCPDSACKRecv=0 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    tcp_load  TcpRetransSegs=2 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=2 TCPLossProbeRecovery=0 TCPDSACKRecv=2 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=622 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=1536 retrans_now=0 retrans_total=0 socks_with_retrans=0 lost=0 unacked_socks=592 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+        !! proxy at 61% of its cores: compare per_core, not throughput
+RESULT zl4last 225575
+RESULTEFF zl4last 46097
+RESULTP50 zl4last 3223
+RESULTP99 zl4last 11116
+RESULTP999 zl4last 17382
+RESULTCPU zl4last 61
+--- bulk smoke (zl4zc16 zl4zc32, 64MB) ---
+    rep 1  total=611 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=3189 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=26338 zc_bytes=4763058096 zc_share=0.554 zc_copied=2912 zc_unreported=0 zc_enomem=0 zc_partial=2890 zc_held=0
+    tcp_proxy TcpRetransSegs=291684 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=254793 TCPSlowStartRetrans=35771 TCPTimeouts=893 TCPLossProbes=3375 TCPLossProbeRecovery=8 TCPDSACKRecv=440 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=707 
+    tcp_load  TcpRetransSegs=11603 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=9927 TCPSlowStartRetrans=718 TCPTimeouts=175 TCPLossProbes=1806 TCPLossProbeRecovery=119 TCPDSACKRecv=1298 TCPAbortOnTimeout=0 TCPSpuriousRTOs=2 TCPBacklogDrop=0 TCPOFOQueue=27467 
+        !! proxy at 29% of its cores: compare per_core, not throughput
+RESULT zl4zc16 611
+RESULTEFF zl4zc16 265
+RESULTCPU zl4zc16 29
+    rep 1  total=1009 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=2713 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=24794 zc_bytes=3834933540 zc_share=0.446 zc_copied=1171 zc_unreported=0 zc_enomem=0 zc_partial=672 zc_held=0
+    tcp_proxy TcpRetransSegs=276463 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=257977 TCPSlowStartRetrans=17407 TCPTimeouts=965 TCPLossProbes=3816 TCPLossProbeRecovery=3 TCPDSACKRecv=210 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=8863 
+    tcp_load  TcpRetransSegs=170546 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=151309 TCPSlowStartRetrans=18427 TCPTimeouts=288 TCPLossProbes=2872 TCPLossProbeRecovery=105 TCPDSACKRecv=664 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=36285 
+        !! proxy at 22% of its cores: compare per_core, not throughput
+RESULT zl4zc32 1009
+RESULTEFF zl4zc32 564
+RESULTCPU zl4zc32 22
+=== smoke done 2026-09-04T12:51:13Z
+SMOKE-DONE
