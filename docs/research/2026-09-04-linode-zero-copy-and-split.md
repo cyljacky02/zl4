@@ -41,8 +41,8 @@ and once with the mid-run `ss` sampler.
    this program. (2026-09-04, the second rental: 16 KiB and 32 KiB
    measured — neither moved the per-core figure, and both carried a
    *lower* share, 0.40–0.43, which the arrival-size account above cannot
-   produce. ADR-0024 reads the four-slot send cap in `kick` instead,
-   uncounted.)
+   produce. ADR-0024 reads the four-slot send cap in `kick` instead. Issue
+   #72 now instruments that path, but no NIC row has read the counter.)
 3. **`zl4_zc_copied` on a NIC is not a copy count.** Every zero-copy row
    read 0.5–1.8% of sends copied. The probe counted zero calls to
    `skb_copy_ubufs` and zero notifications completed as copied while zl4

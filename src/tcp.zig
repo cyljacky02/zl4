@@ -37,8 +37,8 @@ const MAX_SEND = 1 << 20;
 /// A chain that finds all four owed is sent copying whatever its size
 /// (`kick`). On a link-bound NIC relay, 32 KiB and 16 KiB thresholds
 /// carried fewer zero-copy bytes than 64 KiB, and this cap is the reading
-/// of why (ADR-0024) — a reading, because the no-free-slot case is not
-/// counted (#65).
+/// of why (ADR-0024). `zc_no_slot` and its send-size histogram now
+/// instrument that path (#72); its first NIC reading is still pending.
 const ZC_SLOTS = 4;
 
 pub const State = enum(u8) { free = 0, connecting, active, closing };
@@ -545,8 +545,9 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     // owed, and reading the chains lifted the backoff after one copying
     // send (#61).
     if (d.flags.zc_backoff and d.zc_pending == 0) d.flags.zc_backoff = false;
+    const zc_eligible = lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min;
     var slot: u16 = 0xFFFF;
-    if (lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min) {
+    if (zc_eligible) {
         // A slot is free only when no notification is owed on it. Picking on
         // the chain instead (`zc[i] == NILB`) aliased any slot whose send
         // parked no whole buffer — the single-buffer partial, the common
@@ -624,7 +625,11 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
             s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
             d.flags.zc_reported = true;
         } else w.stats.zc_unreported.inc();
-        w.stats.zerocopy_sends.inc();
+        w.stats.recordZcSend(.zerocopy, total);
+    } else if (zc_eligible) {
+        // Every slot still has a notification owed, so this otherwise
+        // eligible chain is the exact copying fallback issue #72 measures.
+        w.stats.recordZcSend(.no_slot, total);
     }
     d.send_aux = slot;
     d.flags.send_busy = true;

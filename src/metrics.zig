@@ -537,6 +537,7 @@ test "final counters log reaches the last registry series" {
     var workers = [_]Stats{ .{}, .{} };
     workers[0].conns_active.add(4);
     workers[1].conns_active.add(1);
+    workers[1].recordZcSend(.no_slot, 128 * 1024);
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
 
     var fds: [2]sys.fd_t = undefined;
@@ -557,6 +558,7 @@ test "final counters log reaches the last registry series" {
     try std.testing.expect(std.mem.indexOf(u8, out, "<message truncated>") == null);
     try std.testing.expect(std.mem.startsWith(u8, out, "[info ] final counters:\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "[info ] zl4_conns_active 5\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[info ] zl4_zc_send_size_bytes_count{path=\"no_slot\"} 1\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, out, "[info ] zl4_worker_conns_active{worker=\"1\"} 1\n"));
 }
 

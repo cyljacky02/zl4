@@ -617,6 +617,12 @@ sssummary)
 ops)
   PORT=$1
   curl -sf --max-time 5 "http://127.0.0.1:$PORT/metrics" | awk '
+    function zc_bucket(path, le) {
+      return v["zl4_zc_send_size_bytes_bucket{path=\"" path "\",le=\"" le "\"}"] + 0
+    }
+    function zc_stat(path, stat) {
+      return v["zl4_zc_send_size_bytes_" stat "{path=\"" path "\"}"] + 0
+    }
     /^zl4_/ { v[$1] = $2 }
     END {
       if (!("zl4_cqes" in v)) { print "scrape returned no zl4 metrics" > "/dev/stderr"; exit 1 }
@@ -625,14 +631,23 @@ ops)
       # the share of relayed bytes that did (three decimals: P1 gates at 0.80),
       # and the ways it fails to deliver or to say so (the kernel copied
       # anyway; the reporting flag refused, below 6.2; the pins refused; a
-      # partial).
+      # partial). Issue #72 adds the eligible no-slot fallback and cumulative
+      # send-size buckets for both outcomes.
       zb = v["zl4_zc_bytes"] + 0; rb = v["zl4_bytes_up"] + v["zl4_bytes_down"]
-      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.3f zc_copied=%d zc_unreported=%d zc_enomem=%d zc_partial=%d zc_held=%d\n", \
+      printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.3f zc_copied=%d zc_unreported=%d zc_enomem=%d zc_partial=%d zc_held=%d zc_no_slot=%d", \
         b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
         v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
         v["zl4_sq_full"], v["zl4_napi_ids_tracked"], \
         v["zl4_zerocopy_sends"], zb, (rb ? zb / rb : 0), v["zl4_zc_copied"], v["zl4_zc_unreported"], v["zl4_zc_enomem"], \
-        v["zl4_zc_partial"], v["zl4_zc_held_up"] + v["zl4_zc_held_down"]
+        v["zl4_zc_partial"], v["zl4_zc_held_up"] + v["zl4_zc_held_down"], v["zl4_zc_no_slot"]
+      printf " zc_size_zc_le16k=%d zc_size_zc_le32k=%d zc_size_zc_le64k=%d zc_size_zc_le128k=%d zc_size_zc_le256k=%d zc_size_zc_le512k=%d zc_size_zc_le1m=%d zc_size_zc_count=%d zc_size_zc_sum=%d", \
+        zc_bucket("zerocopy", "16384"), zc_bucket("zerocopy", "32768"), zc_bucket("zerocopy", "65536"), \
+        zc_bucket("zerocopy", "131072"), zc_bucket("zerocopy", "262144"), zc_bucket("zerocopy", "524288"), \
+        zc_bucket("zerocopy", "1048576"), zc_stat("zerocopy", "count"), zc_stat("zerocopy", "sum")
+      printf " zc_size_no_slot_le16k=%d zc_size_no_slot_le32k=%d zc_size_no_slot_le64k=%d zc_size_no_slot_le128k=%d zc_size_no_slot_le256k=%d zc_size_no_slot_le512k=%d zc_size_no_slot_le1m=%d zc_size_no_slot_count=%d zc_size_no_slot_sum=%d\n", \
+        zc_bucket("no_slot", "16384"), zc_bucket("no_slot", "32768"), zc_bucket("no_slot", "65536"), \
+        zc_bucket("no_slot", "131072"), zc_bucket("no_slot", "262144"), zc_bucket("no_slot", "524288"), \
+        zc_bucket("no_slot", "1048576"), zc_stat("no_slot", "count"), zc_stat("no_slot", "sum")
     }'
   ;;
 
