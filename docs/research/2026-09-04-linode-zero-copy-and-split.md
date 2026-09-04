@@ -43,14 +43,10 @@ and once with the mid-run `ss` sampler.
    read 0.5–1.8% of sends copied. The probe counted zero calls to
    `skb_copy_ubufs` and zero notifications completed as copied while zl4
    counted 91 of 10,210 — and exactly 91 extra null-skb completions, the
-   recursive head release of a *linked* notification. `io_link_skb` links
-   a send's notification behind the previous one when TCP appends its pages
-   to the previous send's unsent tail skb; the linked notification is never
-   marked used, and `io_notif_tw_complete` reports `!zc_used` as
-   `IORING_NOTIF_USAGE_ZC_COPIED` (v6.12; the logic is the same at v6.17
-   and at master). The README row and the metric's doc now say what the
-   counter means on each kind of path; the loopback reading — every send
-   copied at delivery — is unchanged.
+   recursive head release of a *linked* notification: a send whose pages
+   went wholly into the previous send's unsent tail skb (ADR-0023;
+   `zc_copied`'s doc in `src/metrics.zig` has the kernel reading). The
+   loopback reading — every send copied at delivery — is unchanged.
 4. **The first-exchange cohort, split out, is zl4's best column** (#45).
    Per generator at c256, first-exchange p50 10–64 ms for zl4 with the
    presized table, 78–98 ms for nginx, 108–425 ms for haproxy (haproxy's
@@ -61,7 +57,9 @@ and once with the mid-run `ss` sampler.
 5. **The rr c256 p99.9 is a 230–243 ms steady-state mode that the rig does
    not explain.** Present in all sixteen generators of every nginx and
    haproxy row and in 0–9 of sixteen in the zl4-family rows, with the other
-   generators at 38–66 ms. Not RTO (proxy `TCPTimeouts` 0–32 per row where
+   generators between 38 and 201 ms (mostly 38–80; 74–153 ms in round 1's
+   zl4 row, 152–201 ms in round 3's zl4last row). Not RTO (proxy
+   `TCPTimeouts` 0–32 in fourteen of fifteen rows and 403 in one, where
    thousands of samples would be needed), not the `ss` sampler (both probe
    invocations, with and without it, had no generator in the mode 70
    minutes later on the same boot). One 240 ms stall of the whole proxy is
@@ -69,8 +67,9 @@ and once with the mid-run `ss` sampler.
    haproxy and only just for zl4's larger sample counts, which fits the
    per-row pattern. Open: the generator should timestamp its slow samples.
 6. **ADR-0020's bundle row reproduced on a second boot**: `zl4b` +4.3% per
-   core on medians (+11.6 / +2.3 / +3.1 / +6.7 per round), span 25–28,
-   invariants zero; the default stays off by its own rule.
+   core on medians, one round under P10's +3 floor (ADR-0023 has the
+   rounds), span 25–28, invariants zero; the default stays off by its own
+   rule.
 7. **The knob is inert and free on rr**: `zl4zc` +0.2% per core at c256 with
    no zero-copy send issued (#59 P9).
 8. **Drift**: zl4 → zl4last per core −2.1% at rr, +11.3 / −4.1 / +4.5% over
@@ -80,7 +79,8 @@ and once with the mid-run `ss` sampler.
 ## Rig lessons, paid for on the meter
 
 - Two bulk runs were dropped on generator errors (a connection reset or
-  closed before its echo completed): one on `zl4zc`, one on plain zl4. Why
+  closed before its echo completed): one on `zl4zc`, one on `zl4last`, the
+  plain binary. Why
   is not in the record, because `nic-proxy.sh start` overwrites zl4's log
   at every start. Archive it per run, as the `ss` samples are.
 - `BULK_MB` is per connection: a "1 GiB" run relays 64 GiB each way.

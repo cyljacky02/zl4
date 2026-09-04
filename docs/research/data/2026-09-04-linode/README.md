@@ -7,17 +7,19 @@ prediction, the sampler probe stated before it ran, and its tally). The
 harness is `bench/*.sh` at `main` = 949e1dc (PR #60's rig, rebase-merged
 2026-09-03); the zl4 binary is 949e1dc's, built on the workstation
 (`zig build --release -Dtarget=x86_64-linux`, Zig 0.16.0) and copied.
-Environment: Linode sg-sin-2, `g6-dedicated-16` proxy (16 cores, 10.7.0.2,
-instance 104270261) + `g6-dedicated-32` load host (32 cores, 10.7.0.3,
-instance 104270291), Debian 13, both hosts 6.12.88+deb13-amd64, virtio-net
+Environment: Linode sg-sin-2, `g6-dedicated-16` proxy (16 cores, 10.7.0.2) +
+`g6-dedicated-32` load host (32 cores, 10.7.0.3), Debian 13, both hosts
+6.12.88+deb13-amd64, virtio-net
 over VPC (16 combined channels), W=8 workers, 12 backends + 16 generators
 each on its own core. nginx 1.26.3-3+deb13u7 with `libnginx-mod-stream`,
 haproxy 3.0.11-1+deb13u3. One boot each, never rebooted: proxy boot id
 7965933a-0ccb-46b3-b0ce-154f95f63446, load host
 f035bcc1-4fd0-4ceb-a36e-003c11e34247 (both in every `*-full.log` `boot`
-line). Meter ≈ 1 h 28 min ≈ $1.90: instances created 06:50 UTC, deleted
-08:18:08 UTC per the session's linode-cli output (not in any committed
-file); the committed logs span 06:54:47 to 08:17:03 UTC. Every timestamp
+line). Meter ≈ 1 h 28 min ≈ $1.90: instances 104270261 (proxy) and
+104270291 (load host) created 06:50 UTC and deleted 08:18:08 UTC per the
+session's linode-cli output — the ids and the meter's endpoints are in no
+committed file; the committed logs span 06:54:47 to 08:17:03 UTC. Every
+timestamp
 in these logs is UTC on 2026-09-04; teardown verified back to the keep-list.
 
 Every `*-full.log` is the FULL per-run output: every generator's own line
@@ -58,14 +60,11 @@ at every start — so the two dropped bulk rows carry the generator's account
   proxy (no packet tap; checked over ssh at 07:00, not in a committed log).
 - **`zl4_zc_copied` on a NIC counts linked notifications, not copies.** The
   probe read `skb_copy_ubufs: 0` and no `io_tx_ubuf_complete` with
-  `success == false` during a run where zl4 counted `zc_copied=91`; the 91
-  are notifications `io_link_skb` linked behind the previous send's when a
-  send appended to its unsent tail skb, which `io_notif_tw_complete` reports
-  as `IORING_NOTIF_USAGE_ZC_COPIED` because their `zc_used` is never set
-  (io_uring/notif.c at v6.12, same logic at v6.17 and master). On loopback
-  the counter is a copy count (`skb_orphan_frags_rx` at delivery). The rig
-  PR's README row and `metrics.zig` doc are corrected in the same PR as
-  this directory.
+  `success == false` during a run where zl4 counted `zc_copied=91`, and
+  10,301 null-skb completions = 10,210 flushes + 91 linked heads released
+  (ADR-0023; `zc_copied`'s doc in `src/metrics.zig` has the kernel
+  reading). On loopback the counter is a copy count
+  (`skb_orphan_frags_rx` at delivery).
 - **`BULK_MB` is per connection**: a bulk run here relays 64 GiB each way
   (16 generators × 4 connections × 1 GiB), 137 GB both ways, ~158 s at the
   ~880 MB/s ceiling. Issue #59's "16 GiB per run" was the per-generator
@@ -77,11 +76,13 @@ at every start — so the two dropped bulk rows carry the generator's account
 - **The rr c256 whole-run p99.9 reads a 230–243 ms steady-state mode**, not
   the first-exchange cohort (the `rr-split` lines separate them): present in
   all 16 generators of every nginx and haproxy row (14/16 in one), in 0–9 of
-  16 in the zl4-family rows, with the other generators at 38–66 ms. Not the
-  `ss` sampler (both probe invocations, with and without it, had no
-  generator in that mode 70 minutes later on the same boot) and not RTO
-  (proxy `TCPTimeouts` 0–32 per row where ≥ 2,000 samples per row would be
-  needed). A time-varying condition of the box or path; #45's tally has the
+  16 in the zl4-family rows, with the other generators between 38 and
+  201 ms (mostly 38–80; 74–153 ms in round 1's zl4 row, 152–201 ms in round
+  3's zl4last row). Not the `ss` sampler (both probe invocations, with and
+  without it, had no generator in that mode 70 minutes later on the same
+  boot) and not RTO (proxy `TCPTimeouts` 0–32 in fourteen of fifteen rows
+  and 403 in one, where ≥ 2,000 samples per row would be needed). A
+  time-varying condition of the box or path; #45's tally has the
   arithmetic and the open item.
 - **Two bulk rows dropped on generator errors** (a connection hitting
   `EPOLLERR`/`EPOLLHUP` or EOF before its echo completed): round 2's
@@ -100,5 +101,6 @@ at every start — so the two dropped bulk rows carry the generator's account
   sysctls if churn runs (it did not here), and boot-to-boot drift of 25–33%
   on identical kernels — every gap quoted from this directory is within one
   round or on medians of one rotation, bracketed by `zl4` first and last
-  (drift +1.7% / −2.1% per core at rr; +11.3 / −4.1 / +4.5% per core over the
-  bulk rounds, round 1 outside the ±10% bracket and read against it).
+  (drift −2.1% per core and +1.7% req/s at rr; +11.3 / −4.1 / +4.5% per
+  core over the bulk rounds, round 1 outside the ±10% bracket and read
+  against it).
