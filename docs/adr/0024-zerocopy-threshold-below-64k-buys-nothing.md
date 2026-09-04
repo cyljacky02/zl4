@@ -11,7 +11,8 @@ the logs; the tally is a comment on #65.
 `zl4_zc_no_slot` now counts an otherwise eligible send that copies because
 all four slots have notifications owed, excluding sub-threshold and ENOMEM
 backoff sends. `zl4_zc_send_size_bytes` is the matching cumulative
-histogram, split between `zerocopy` and `no_slot`. The loopback rig pins the
+histogram of payload bytes prepared on the SQE, split between `zerocopy` and
+`no_slot`. The loopback rig pins the
 eligibility and slot path; only a NIC row can test this ADR's causal reading,
 so the decision and its uncertainty are unchanged.
 
@@ -140,8 +141,8 @@ staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
 bit is clear; `ZC_SLOTS = 4` at line 42, moved there from 37 by the
 comment 60e9b40 added just above it). Issue #72 subsequently names that
 eligibility predicate in `kick` and records either `zerocopy` or `no_slot`
-with the same chain total after a send SQE is prepared; the ENOMEM backoff
-remains outside the predicate. Every figure in the tables and the
+with the payload length prepared on the send SQE; the ENOMEM backoff remains
+outside the predicate. Every figure in the tables and the
 bullets is quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
 `tw-rr256.log`, in the data directory; the ratios (mean send, partial and

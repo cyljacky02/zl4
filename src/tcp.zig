@@ -572,6 +572,7 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     };
 
     var multi = false;
+    var send_size = total;
     if (count > 1) {
         if (w.sendctx.alloc()) |sc| {
             const ctx = w.sendctx.at(sc);
@@ -601,6 +602,7 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
     if (!multi) {
         const p = w.br.payload(d.head);
+        send_size = p.len;
         if (slot != 0xFFFF)
             s.prep_send_zc(dst, p, wrk.MSG_NOSIGNAL, 0)
         else
@@ -625,11 +627,11 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
             s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
             d.flags.zc_reported = true;
         } else w.stats.zc_unreported.inc();
-        w.stats.recordZcSend(.zerocopy, total);
+        w.stats.recordZcSend(.zerocopy, send_size);
     } else if (zc_eligible) {
         // Every slot still has a notification owed, so this otherwise
         // eligible chain is the exact copying fallback issue #72 measures.
-        w.stats.recordZcSend(.no_slot, total);
+        w.stats.recordZcSend(.no_slot, send_size);
     }
     d.send_aux = slot;
     d.flags.send_busy = true;
