@@ -893,7 +893,7 @@ test "an oversized final counters block is logged intact" {
     const payload: [8192]u8 = @splat('x');
     emitTo(fds[1], "[info ] ", "final counters:\n{s}", .{&payload});
 
-    var got: [8192]u8 = undefined;
+    var got: [16 * 1024]u8 = undefined;
     const rc = linux.read(fds[0], &got, got.len);
     try std.testing.expectEqual(E.SUCCESS, linux.errno(rc));
     const out = got[0..rc];
