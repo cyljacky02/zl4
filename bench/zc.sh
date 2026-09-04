@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
 # zc.sh — the zero-copy defect rig (issues #20, #21, #24, #61, #72).
 #
-# Six phases against conf/zl4-zc.conf (one worker, 16 MiB arena, ZC above
-# 64k, 6 s idle timeout, 3 s drain timeout), each on a fresh zl4 so counters
+# Seven phases against conf/zl4-zc.conf (one worker, 16 MiB arena, 6 s idle
+# timeout, 3 s drain timeout), each on a fresh zl4 so counters
 # read from zero:
 #
-#   A  isolation (#20), corruption (#24), and slot exhaustion (#72): a 64 B
-#      request/response precheck stays below zerocopy_min, then ten
-#      byte-verifying slow readers pin the arena through stalled ZC
-#      notifications while rr victims run beside them. The metrics tell the
-#      #20 story (zc_held_down climbing while backpressure understates it,
-#      victims parking on buf_exhausted); the slowread verifier is the #24
-#      corruption detector; zc_partial says whether #24's precondition armed;
-#      and each stalled stream has enough eligible data to fill four ZC slots
-#      and make the next send take #72's no-slot path.
+#   A  isolation (#20) and corruption (#24): ten byte-verifying slow readers
+#      pin the arena through stalled ZC notifications while rr victims run
+#      beside them. The metrics tell the #20 story (zc_held_down climbing
+#      while backpressure understates it, victims parking on buf_exhausted);
+#      the slowread verifier is the #24 corruption detector; zc_partial says
+#      whether #24's precondition armed at all.
 #   B  abortive teardown (#21, rst arm): slow readers RST mid-stall; the
 #      pool must drain back to zero.
 #   C  silent peer (#21, hold arm): slow readers stop reading and never
@@ -41,6 +38,10 @@
 #      zerocopy_sends while refusals count as copied, and zerocopy_sends
 #      minus zc_enomem once they do not — and how many refusals the
 #      backoff lets through.
+#   G  slot exhaustion (#72): one stalled stream on a 16 KiB threshold keeps
+#      pin accounting under the runner's limit while filling four slots. A
+#      64 B request/response control first proves sub-threshold sends count in
+#      neither outcome; the stalled stream must then take the no-slot path.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -55,6 +56,7 @@ BENCH=./bench
 STATS=http://127.0.0.1:9702/metrics
 PORT=8402
 VPORT=8403     # the victims' listener: no zerocopy, its own backend
+SLOTPORT=8404  # #72's isolated 16 KiB listener
 BACK=9502
 VBACK=9503
 LOGS=${LOGS:-/tmp/zc-rig}
@@ -144,14 +146,8 @@ done
 # --- Phase A: isolation and corruption -------------------------------------
 # Ten slow conns can pin up to 20 MiB of a 16 MiB arena, so exhaustion is
 # guaranteed rather than marginal and the victims must park.
-echo "=== phase A: sub-threshold rr, then 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ==="
+echo "=== phase A: 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ==="
 start_zl4 a
-$BENCH rr $PORT 4 64 2 > "$LOGS/a-small.log" 2>&1
-SMALL_ZCS=$(metric zerocopy_sends); SMALL_ZNS=$(metric zc_no_slot)
-SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
-[ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
-    [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
-    fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
 $BENCH slowread $PORT 10 8388608 6000 fin > "$LOGS/a-slow.log" 2>&1 &
 SLOW=$!
 # Victims on their own listener and backend: they share only the worker and
@@ -178,20 +174,14 @@ done
 wait $SLOW; wait $RR
 
 ZCS=$(metric zerocopy_sends);  PART=$(metric zc_partial)
-ZNS=$(metric zc_no_slot);      ZC_HIST=$(hist_count zerocopy)
-NS_HIST=$(hist_count no_slot); BP=$(metric backpressure)
-BX=$(metric buf_exhausted);    SG=$(metric stale_gen)
-SF=$(metric stale_free)
-cat "$LOGS/a-small.log" "$LOGS/a-slow.log" "$LOGS/a-rr.log"
+BP=$(metric backpressure);     BX=$(metric buf_exhausted)
+SG=$(metric stale_gen);        SF=$(metric stale_free)
+cat "$LOGS/a-slow.log" "$LOGS/a-rr.log"
 [ "${ZCS:-0}" -gt 0 ] || fail "zerocopy never engaged (zerocopy_sends=0) — the rig is not testing what it claims"
-[ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible streams never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
-[ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
-[ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
 [ "${SG:-0}" -eq 0 ] && [ "${SF:-0}" -eq 0 ] || fail "stale completions fired (gen=$SG free=$SF): the lifetime invariant broke — capture $LOGS and report"
 CORRUPT=$(awk '/^slowread/ {for (i=1;i<=NF;i++) if ($i ~ /^corrupt=/) {sub("corrupt=","",$i); print $i}}' "$LOGS/a-slow.log")
 echo "FINDING #20: peak zc_held_down=${PEAK_HELD} bytes pinned outside recv_high accounting (backpressure=$BP, victims parked buf_exhausted=$BX; timeline in a-metrics.log)"
 echo "FINDING #24-precondition: zc_partial=$PART partial zero-copy completions"
-echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; 64 B precheck: both 0)"
 if [ "${CORRUPT:-0}" -gt 0 ]; then
     echo "FINDING #24-CORRUPTION: $CORRUPT corrupted bytes read back through the proxy — see a-slow.log for first_bad offsets"
 else
@@ -322,5 +312,30 @@ echo "FINDING #61-limit: bulk x1 = ${FRATE} MB/s under memlock hard ${MEMLOCK_KI
 [ "${ZEN:-0}" -gt 0 ] || echo "FINDING #61-limit: no refusal under ${MEMLOCK_KIB} KiB — the limit is not tight enough on this kernel to test the backoff; the identity below is vacuous"
 identity_line F "$ZCS" "$ZCC" "$ZEN"
 stop_zl4 f
+
+# --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
+# One connection keeps the maximum pin charge below the runner's normal
+# memlock limit. The 16 KiB threshold lets the initial receive window admit
+# more than four sends before slowread stalls, so the fifth eligible chain
+# observes every slot still awaiting its notification and copies.
+echo "=== phase G: 64 B control, then one 8 MiB slowread on the 16 KiB listener ==="
+start_zl4 g
+$BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1
+SMALL_ZCS=$(metric zerocopy_sends); SMALL_ZNS=$(metric zc_no_slot)
+SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
+[ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
+    [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
+    fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
+$BENCH slowread $SLOTPORT 1 8388608 3000 fin > "$LOGS/g-slow.log" 2>&1
+ZCS=$(metric zerocopy_sends); ZNS=$(metric zc_no_slot); ZEN=$(metric zc_enomem)
+ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
+cat "$LOGS/g-small.log" "$LOGS/g-slow.log"
+[ "${ZEN:-0}" -eq 0 ] || fail "isolated slot test hit ENOMEM backoff (zc_enomem=$ZEN), so it cannot distinguish #72's no-slot path"
+[ "${ZCS:-0}" -gt 0 ] || fail "zero-copy never engaged on the 16 KiB listener (zerocopy_sends=${ZCS:-missing})"
+[ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible stream never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
+[ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
+[ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
+echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+stop_zl4 g
 
 echo "zc rig complete; logs in $LOGS"
