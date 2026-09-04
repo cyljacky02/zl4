@@ -31,9 +31,8 @@
 #   F  the ENOMEM backoff (#61): a bulk pass under a memlock hard limit
 #      tight enough that the kernel refuses pins on purpose, since phase E
 #      met the refusal 61, 3 and 0 times on three consecutive runs. It reads
-#      the arithmetic identity behind #61. A second one-connection slowread
-#      uses a 512 KiB threshold under 256 KiB: every eligible chain exceeds
-#      the limit, so it also proves #72 excludes ENOMEM-backoff copies.
+#      the arithmetic identity behind #61 and requires #72's no-slot counter
+#      and histogram to stay zero while thousands of backoff copies run.
 #   G  slot exhaustion (#72): one stalled stream on a 16 KiB threshold keeps
 #      pin accounting under the runner's limit while filling four slots. A
 #      64 B request/response control first proves sub-threshold sends count in
@@ -53,7 +52,6 @@ STATS=http://127.0.0.1:9702/metrics
 PORT=8402
 VPORT=8403     # the victims' listener: no zerocopy, its own backend
 SLOTPORT=8404  # #72's isolated 16 KiB listener
-BACKOFFPORT=8405 # #72's 512 KiB ENOMEM-only listener
 BACK=9502
 VBACK=9503
 LOGS=${LOGS:-/tmp/zc-rig}
@@ -304,29 +302,15 @@ FRATE=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' "$LOGS
 # moment so the identity is read on a settled counter set.
 sleep 1
 ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem); ZCC=$(metric zc_copied); ZCB=$(metric zc_bytes)
+ZNS=$(metric zc_no_slot); ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
 [ "${ZCS:-0}" -gt 0 ] || fail "zero-copy never engaged under the ${MEMLOCK_KIB} KiB limit (zerocopy_sends=0): the limit starves the knob, raise MEMLOCK_KIB"
-echo "FINDING #61-limit: bulk x1 = ${FRATE} MB/s under memlock hard ${MEMLOCK_KIB} KiB (runner default ${DEF_KIB} KiB): zerocopy_sends=$ZCS zc_bytes=${ZCB:-n/a} zc_copied=${ZCC:-n/a} zc_enomem=${ZEN:-n/a}"
-[ "${ZEN:-0}" -gt 0 ] || echo "FINDING #61-limit: no refusal under ${MEMLOCK_KIB} KiB — the limit is not tight enough on this kernel to test the backoff; the identity below is vacuous"
-identity_line F "$ZCS" "$ZCC" "$ZEN"
-stop_zl4 f
-
-# MAX_IOV is 16 and these buffers are 32 KiB, so a chain meeting the control
-# listener's 512 KiB threshold is exactly 512 KiB. Its 520 KiB pin charge on
-# this runner's 4 KiB pages exceeds the 256 KiB limit, while that limit still
-# lets io_uring start. No successful zero-copy slot can therefore be pending.
-BACKOFF_ONLY_KIB=${BACKOFF_ONLY_KIB:-256}
-echo "=== phase F control: one slowread at 512 KiB threshold under ${BACKOFF_ONLY_KIB} KiB ==="
-start_zl4 f-control "$BACKOFF_ONLY_KIB"
-$BENCH slowread $BACKOFFPORT 1 8388608 1000 fin > "$LOGS/f-control-slow.log" 2>&1
-sleep 1
-ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem); ZNS=$(metric zc_no_slot)
-ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
-[ "${ZEN:-0}" -gt 0 ] || fail "${BACKOFF_ONLY_KIB} KiB control produced no ENOMEM backoff"
+[ "${ZEN:-0}" -gt 0 ] || fail "no refusal under ${MEMLOCK_KIB} KiB: phase F did not exercise ENOMEM backoff"
 [ "${ZNS:-0}" -eq 0 ] && [ "${NS_HIST:-0}" -eq 0 ] || fail "ENOMEM-backoff copying leaked into #72 metrics (zc_no_slot=${ZNS:-missing} no_slot_hist=${NS_HIST:-missing})"
-[ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "backoff control's zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
-cat "$LOGS/f-control-slow.log"
-echo "FINDING #72-backoff-control: zc_enomem=$ZEN with zc_no_slot=0 and no_slot histogram=0 at 512 KiB under ${BACKOFF_ONLY_KIB} KiB"
-stop_zl4 f-control
+[ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "backoff phase's zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
+echo "FINDING #61-limit: bulk x1 = ${FRATE} MB/s under memlock hard ${MEMLOCK_KIB} KiB (runner default ${DEF_KIB} KiB): zerocopy_sends=$ZCS zc_bytes=${ZCB:-n/a} zc_copied=${ZCC:-n/a} zc_enomem=$ZEN"
+identity_line F "$ZCS" "$ZCC" "$ZEN"
+echo "FINDING #72-backoff-control: zc_enomem=$ZEN with zc_no_slot=0 and no_slot histogram=0 under ${MEMLOCK_KIB} KiB"
+stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # One connection keeps the maximum pin charge below the runner's normal
