@@ -281,7 +281,7 @@ run_once() {
   STARTED=$(date -u +%s)
   echo "    started  $STARTED ($(date -u -d "@$STARTED" +%FT%TZ), the load host's clock)"
   case "$mode" in
-    zl4|zl4last) start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
+    zl4|zl4last) ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
     zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
     # The required lines prove both treatment dimensions from the process's
     # own startup summary: threshold and compiled notification-slot count.
@@ -362,7 +362,8 @@ run_once() {
 
   # The slot-intervention contract makes counter completeness, histogram
   # identities, and health zeros row-validity conditions. Enforce them before
-  # any RESULT can reach threeway-rounds.sh's aggregates.
+  # any RESULT can reach threeway-rounds.sh's aggregates. ZL4_BIN is selected
+  # per mode above so the provenance hash names the binary actually run.
   local ZCS ZNS ZC_HIST NS_HIST BP FIELD METRIC_VALUE
   if is_zl4 "$mode" && [ "$WORKLOAD" = bulk ]; then
     if [ "$OPS" = "?" ] || [ "$OPS" = "n/a" ]; then
