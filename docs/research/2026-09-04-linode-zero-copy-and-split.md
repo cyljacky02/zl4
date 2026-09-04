@@ -42,7 +42,10 @@ and once with the mid-run `ss` sampler.
    measured — neither moved the per-core figure, and both carried a
    *lower* share, 0.40–0.43, which the arrival-size account above cannot
    produce. ADR-0024 reads the four-slot send cap in `kick` instead. Issue
-   #72 now instruments that path, but no NIC row has read the counter.)
+   #72 instrumented that path. Its first NIC reading found substantial slot
+   pressure and large denied sends at 32 KiB, but only a 3.5-point median
+   slot-loss separation between 32 and 64 KiB against the committed
+   10-point prediction, so the causal verdict is mixed.)
 3. **`zl4_zc_copied` on a NIC is not a copy count.** Every zero-copy row
    read 0.5–1.8% of sends copied. The probe counted zero calls to
    `skb_copy_ubufs` and zero notifications completed as copied while zl4
