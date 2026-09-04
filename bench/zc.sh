@@ -33,10 +33,10 @@
 #      met the refusal 61, 3 and 0 times on three consecutive runs. It reads
 #      the arithmetic identity behind #61 and requires #72's no-slot counter
 #      and histogram to stay zero while thousands of backoff copies run.
-#   G  slot exhaustion (#72): one stalled stream on a 16 KiB threshold keeps
-#      pin accounting under the runner's limit while filling four slots. A
-#      64 B request/response control first proves sub-threshold sends count in
-#      neither outcome; the stalled stream must then take the no-slot path.
+#   G  slot exhaustion (#72): a 20 ms loopback netem delay holds completion
+#      notifications while one stalled stream fills four slots. A 64 B
+#      request/response control first proves sub-threshold sends count in
+#      neither outcome. This is a plumbing fixture, not a NIC price result.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -57,8 +57,15 @@ VBACK=9503
 LOGS=${LOGS:-/tmp/zc-rig}
 mkdir -p "$LOGS"
 
-SRV= VSRV= ZLP=
+SRV= VSRV= ZLP= NETEM=
+clear_netem() {
+    if [ -n "$NETEM" ]; then
+        sudo -n tc qdisc del dev lo root 2>/dev/null
+        NETEM=
+    fi
+}
 cleanup() {
+    clear_netem
     [ -n "${HOLDPID:-}" ] && kill -9 "$HOLDPID" 2>/dev/null
     [ -n "$ZLP" ] && kill "$ZLP" 2>/dev/null
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
@@ -314,10 +321,10 @@ stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # One connection keeps the maximum pin charge below the runner's normal
-# memlock limit. The 16 KiB threshold lets the initial receive window admit
-# more than four sends before slowread stalls, so the fifth eligible chain
-# observes every slot still awaiting its notification and copies.
-echo "=== phase G: 64 B control, then one 8 MiB slowread on the 16 KiB listener ==="
+# memlock limit. After the 64 B control, netem holds notification CQEs for
+# 20 ms; the listener's send buffer and queue cap let at least five eligible
+# sends complete inside that window, so the fifth must copy with no free slot.
+echo "=== phase G: 64 B control, then one netem-delayed 8 MiB slowread on the 16 KiB listener ==="
 start_zl4 g
 $BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1
 SMALL_ZCS=$(metric zerocopy_sends); SMALL_ZNS=$(metric zc_no_slot)
@@ -325,7 +332,11 @@ SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
 [ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
     [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
     fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
+sudo -n tc qdisc replace dev lo root netem delay 20ms >/dev/null 2>&1 || \
+    fail "phase G needs passwordless sudo and tc netem on loopback"
+NETEM=1
 $BENCH slowread $SLOTPORT 1 8388608 3000 fin > "$LOGS/g-slow.log" 2>&1
+clear_netem
 ZCS=$(metric zerocopy_sends); ZNS=$(metric zc_no_slot); ZEN=$(metric zc_enomem)
 ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
 cat "$LOGS/g-small.log" "$LOGS/g-slow.log"
@@ -334,7 +345,7 @@ cat "$LOGS/g-small.log" "$LOGS/g-slow.log"
 [ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible stream never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
 [ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
 [ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
-echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled under 20 ms loopback netem (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
 stop_zl4 g
 
 echo "zc rig complete; logs in $LOGS"
