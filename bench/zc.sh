@@ -33,10 +33,11 @@
 #      met the refusal 61, 3 and 0 times on three consecutive runs. It reads
 #      the arithmetic identity behind #61 and requires #72's no-slot counter
 #      and histogram to stay zero while thousands of backoff copies run.
-#   G  slot exhaustion (#72): a 20 ms loopback netem delay holds completion
-#      notifications while one stalled stream fills four slots. A 64 B
-#      request/response control first proves sub-threshold sends count in
-#      neither outcome. This is a plumbing fixture, not a NIC price result.
+#   G  slot exhaustion (#72): one client closes its advertised receive
+#      window, then paces eligible echoes into zl4's send buffer while their
+#      notifications remain owed. A 64 B request/response control first
+#      proves sub-threshold sends count in neither outcome. This is a
+#      plumbing fixture, not a NIC price result.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -57,15 +58,8 @@ VBACK=9503
 LOGS=${LOGS:-/tmp/zc-rig}
 mkdir -p "$LOGS"
 
-SRV= VSRV= ZLP= NETEM=
-clear_netem() {
-    if [ -n "$NETEM" ]; then
-        sudo -n tc qdisc del dev lo root 2>/dev/null
-        NETEM=
-    fi
-}
+SRV= VSRV= ZLP=
 cleanup() {
-    clear_netem
     [ -n "${HOLDPID:-}" ] && kill -9 "$HOLDPID" 2>/dev/null
     [ -n "$ZLP" ] && kill "$ZLP" 2>/dev/null
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
@@ -320,11 +314,11 @@ echo "FINDING #72-backoff-control: zc_enomem=$ZEN with zc_no_slot=0 and no_slot 
 stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
-# One connection keeps the maximum pin charge below the runner's normal
-# memlock limit. After the 64 B control, netem holds notification CQEs for
-# 20 ms; the listener's send buffer and queue cap let at least five eligible
-# sends complete inside that window, so the fifth must copy with no free slot.
-echo "=== phase G: 64 B control, then one netem-delayed 8 MiB slowread on the 16 KiB listener ==="
+# zcslots closes one client's receive window with a sub-threshold prefill,
+# then emits eight paced 32 KiB echoes. The listener can accept them into its
+# send buffer, but loopback cannot copy them or release notification CQEs;
+# after four zero-copy sends, the next eligible echo must take the no-slot path.
+echo "=== phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ==="
 start_zl4 g
 $BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1
 SMALL_ZCS=$(metric zerocopy_sends); SMALL_ZNS=$(metric zc_no_slot)
@@ -332,20 +326,16 @@ SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
 [ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
     [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
     fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
-sudo -n tc qdisc replace dev lo root netem delay 20ms >/dev/null 2>&1 || \
-    fail "phase G needs passwordless sudo and tc netem on loopback"
-NETEM=1
-$BENCH slowread $SLOTPORT 1 8388608 3000 fin > "$LOGS/g-slow.log" 2>&1
-clear_netem
+$BENCH zcslots $SLOTPORT > "$LOGS/g-slots.log" 2>&1
 ZCS=$(metric zerocopy_sends); ZNS=$(metric zc_no_slot); ZEN=$(metric zc_enomem)
 ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
-cat "$LOGS/g-small.log" "$LOGS/g-slow.log"
+cat "$LOGS/g-small.log" "$LOGS/g-slots.log"
 [ "${ZEN:-0}" -eq 0 ] || fail "isolated slot test hit ENOMEM backoff (zc_enomem=$ZEN), so it cannot distinguish #72's no-slot path"
 [ "${ZCS:-0}" -gt 0 ] || fail "zero-copy never engaged on the 16 KiB listener (zerocopy_sends=${ZCS:-missing})"
 [ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible stream never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
 [ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
 [ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
-echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled under 20 ms loopback netem (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled behind a closed loopback receive window (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
 stop_zl4 g
 
 echo "zc rig complete; logs in $LOGS"
