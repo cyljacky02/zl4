@@ -297,8 +297,10 @@ const SLOW_GAP_NS: u64 = 50 * 1_000_000;
 /// 16,000.
 const MAX_SLOW = 65_536;
 /// Cluster lines printed per run; the rest are counted on the header line.
-/// The rig's worst scattered row so far (403 timeouts over 16 generators)
-/// is about 25 singletons per generator.
+/// The rig's worst row for timeouts so far (403 over 16 generators) would
+/// be about 25 singletons per generator if every one of them were on its
+/// own; no row has printed these lines yet, so that is the bound, not a
+/// reading.
 const MAX_SLOW_LINES = 64;
 
 /// Index one past the cluster that starts at `i`: the run of samples each
