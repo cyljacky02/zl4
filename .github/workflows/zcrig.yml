@@ -4,7 +4,9 @@ name: zc-rig
 # in phase G, #72; phase F covers #61. Loopback is the right host for the
 # defects: a stalled reader closes its receive window, and phase G advertises
 # a tiny client window before pacing eligible echo data into zl4's send buffer
-# until a decision finds all four notifications owed. It is the wrong host for
+# until a decision finds every notification slot owed. The rig runs both the
+# four-slot default and issue #65's experimental eight-slot layout. It is the
+# wrong host for
 # pricing the knob: a packet
 # looped to a local socket is copied at delivery (msg_zerocopy.rst's
 # deferred copy), so every zero-copy send here completes as copied —
@@ -39,6 +41,7 @@ jobs:
         run: |
           uname -r
           zig build --release
+          zig build --release -Dexperimental-zc-slots=8 --prefix /tmp/zl4-s8
           cd bench && zig build-exe bench.zig -OReleaseFast -fstrip
 
       - name: Unit tests
@@ -51,15 +54,16 @@ jobs:
           # exit — including a stale-counter invariant break — goes green.
           set -o pipefail
           sudo sysctl -w net.core.somaxconn=8192 >/dev/null
-          bash zc.sh | tee /tmp/zc-out.txt
+          LOGS=/tmp/zc-rig-s4 bash zc.sh | tee /tmp/zc-s4-out.txt
+          LOGS=/tmp/zc-rig-s8 ZL4=/tmp/zl4-s8/bin/zl4 ZC_SLOTS=8 bash zc.sh | tee /tmp/zc-s8-out.txt
 
       - name: Findings
         if: always()
         run: |
-          { echo '## zc rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/zc-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '## zc rig findings'; echo '```'; grep -E '^(FINDING|RIG-BROKEN)' /tmp/zc-s[48]-out.txt || echo 'no findings captured'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: zc-rig-logs
-          path: /tmp/zc-rig/
+          path: /tmp/zc-rig-s*/

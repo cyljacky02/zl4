@@ -60,6 +60,8 @@ NORDERS=${#ORDERS[@]}
 # The table lists everything that ran, bracket included, in run order.
 TABLE=$CONTENDERS
 [ -n "$BRACKET" ] && TABLE="$BRACKET $CONTENDERS ${BRACKET}last"
+SLOT_INTERVENTION=0
+case " $CONTENDERS " in *" zl4zc32s8 "*) SLOT_INTERVENTION=1 ;; esac
 
 ROUNDS=${ROUNDS:-$NORDERS}
 if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
@@ -83,11 +85,54 @@ FULL=${FULL:-/tmp/threeway-rounds-$WORKLOAD-full.log}
 
 for r in $(seq 1 "$ROUNDS"); do
   O=${ORDERS[$(( (r - 1) % NORDERS ))]}
+  ROUND=$(mktemp)
+  VALID=$(mktemp)
   echo "--- round $r/$ROUNDS   order: $O ---"
   echo "--- round $r/$ROUNDS   order: $O ---" >> "$FULL"
   ORDER="$O" REPEATS="$REPEATS" WORKLOAD="$WORKLOAD" bash "$B/threeway.sh" "$W" 2>&1 \
-    | tee -a "$FULL" \
-    | grep -E '^RESULT|^        !!|^!!' | tee -a "$OUT" | sed 's/^RESULT /    /'
+    | tee -a "$FULL" > "$ROUND"
+  if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
+    awk -v contenders="$CONTENDERS" -v round="$r" '
+      /^RESULT /   { throughput[$2] = $3 }
+      /^RESULTBP / { bp[$2] = $3 }
+      { line[NR] = $0 }
+      END {
+        bad_round = 0
+        if (!("zl4" in throughput) || !("zl4last" in throughput)) {
+          printf "!! round %d: opening/closing bracket missing; entire round discarded\n", round
+          bad_round = 1
+        } else if (throughput["zl4last"] * 10 < throughput["zl4"] * 9 ||
+                   throughput["zl4last"] * 10 > throughput["zl4"] * 11) {
+          printf "!! round %d: closing zl4 throughput %d is outside 0.9-1.1x opening %d; entire round discarded\n", \
+            round, throughput["zl4last"], throughput["zl4"]
+          bad_round = 1
+        }
+        n = split(contenders, contender, " ")
+        for (j = 1; j <= n; j++) {
+          m = contender[j]
+          if (!(m in throughput)) continue
+          if (!(m in bp) || !("zl4" in bp)) {
+            printf "!! round %d: %s/opening backpressure missing; %s discarded\n", round, m, m
+            bad[m] = 1
+          } else if (bp[m] * 10 < bp["zl4"] * 9 || bp[m] * 10 > bp["zl4"] * 11) {
+            printf "!! round %d: %s backpressure %d is outside 0.9-1.1x opening %d; %s discarded\n", \
+              round, m, bp[m], bp["zl4"], m
+            bad[m] = 1
+          }
+        }
+        for (i = 1; i <= NR; i++) {
+          if (line[i] ~ /^!!/ || line[i] ~ /^        !!/) print line[i]
+          if (line[i] !~ /^RESULT/) continue
+          split(line[i], field, " "); m = field[2]
+          if (!bad_round && !(m in bad)) print line[i]
+        }
+      }
+    ' "$ROUND" > "$VALID"
+  else
+    grep -E '^RESULT|^        !!|^!!' "$ROUND" > "$VALID" || true
+  fi
+  tee -a "$OUT" < "$VALID" | grep -v '^RESULTBP ' | sed 's/^RESULT /    /'
+  rm -f "$ROUND" "$VALID"
 done
 echo "(full per-run detail in $FULL)"
 
@@ -157,8 +202,7 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$TABLE" '
     gap("zl4",   "zl4zc32", "zerocopy_min 32k, against zl4 as shipped (#65 P2)")
     gap("zl4",   "zl4zc16", "zerocopy_min 16k, against zl4 as shipped (#65 P2)")
     gap("zl4zc", "zl4zc32", "32k against 64k (#65 P2; ADR-0024 measured no gain)")
-    gap("zl4zc32", "zl4zc32s8", "eight slots against four at zerocopy_min 32k (#65 I2/I3)")
-    gap("zl4zc", "zl4zc32s8", "32k/eight-slot share recovery against the 64k/four-slot reference (#65 I1/I3)")
+    gap("zl4zc32", "zl4zc32s8", "eight slots against four at zerocopy_min 32k (table metric only; I2/I3 use ops)")
     gap("zl4zc32", "zl4zc16", "16k against 32k: the small-send tax (#65 P2)")
     gap("zl4zc", "zl4zc16", "16k against 64k: P2 outcome two, a 16k row below the 64k one (ADR-0024)")
     gap("zl4",   "zl4last", "zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap")
