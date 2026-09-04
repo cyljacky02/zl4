@@ -228,6 +228,24 @@ fn fields() []const Field {
     return frozen;
 }
 
+fn fieldTotal(reg: *const Registry, comptime f: Field) i128 {
+    var total: i128 = 0;
+    for (reg.workers) |*w| {
+        const base: [*]const u8 = @ptrCast(w);
+        switch (f.kind) {
+            .counter => {
+                const c: *const Counter = @ptrCast(@alignCast(base + f.offset));
+                total += c.get();
+            },
+            .gauge => {
+                const g: *const Gauge = @ptrCast(@alignCast(base + f.offset));
+                total += g.get();
+            },
+        }
+    }
+    return total;
+}
+
 /// Render the Prometheus text exposition into `buf`.
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
@@ -237,20 +255,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     }) catch return buf[0..n]).len;
 
     inline for (comptime fields()) |f| {
-        var total: i128 = 0;
-        for (reg.workers) |*w| {
-            const base: [*]const u8 = @ptrCast(w);
-            switch (f.kind) {
-                .counter => {
-                    const c: *const Counter = @ptrCast(@alignCast(base + f.offset));
-                    total += c.get();
-                },
-                .gauge => {
-                    const g: *const Gauge = @ptrCast(@alignCast(base + f.offset));
-                    total += g.get();
-                },
-            }
-        }
+        const total = fieldTotal(reg, f);
         const kind_txt = if (f.kind == .counter) "counter" else "gauge";
         n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_{s} {s}\nzl4_{s} {d}\n", .{
             f.name, kind_txt, f.name, total,
@@ -270,6 +275,32 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     return buf[0..n];
+}
+
+/// Log every final metric separately so registry growth cannot exceed the
+/// logger's per-message buffer and discard the whole shutdown record (#67).
+pub fn logFinalCounters(reg: *const Registry) void {
+    logFinalCountersTo(reg, 2);
+}
+
+fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
+    sys.infoTo(fd, "final counters:", .{});
+    const uptime = (sys.nowMs() -| reg.start_ms) / 1000;
+    sys.infoTo(fd, "zl4_uptime_seconds {d}", .{uptime});
+    sys.infoTo(fd, "zl4_workers {d}", .{reg.workers.len});
+
+    inline for (comptime fields()) |f| {
+        const kind_txt = if (f.kind == .counter) "counter" else "gauge";
+        sys.infoTo(fd, "# TYPE zl4_{s} {s}", .{ f.name, kind_txt });
+        sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
+    }
+
+    sys.infoTo(fd, "# TYPE zl4_worker_conns_active gauge", .{});
+    for (reg.workers, 0..) |*w, i| {
+        sys.infoTo(fd, "zl4_worker_conns_active{{worker=\"{d}\"}} {d}", .{
+            i, w.conns_active.get(),
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +393,35 @@ test "render produces one line per counter" {
     const out = render(&reg, &buf);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_accepted 12\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 3\n") != null);
+}
+
+test "final counters log reaches the last registry series" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].conns_active.add(4);
+    workers[1].conns_active.add(1);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+
+    var fds: [2]sys.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
+    defer _ = linux.close(fds[0]);
+    logFinalCountersTo(&reg, fds[1]);
+    _ = linux.close(fds[1]);
+
+    var got: [16 * 1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const rc = linux.read(fds[0], got[n..].ptr, got.len - n);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc == 0) break;
+        n += rc;
+    }
+    const out = got[0..n];
+    try std.testing.expect(std.mem.indexOf(u8, out, "<message truncated>") == null);
+    try std.testing.expect(std.mem.startsWith(u8, out, "[info ] final counters:\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "[info ] zl4_conns_active 5\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out, "[info ] zl4_worker_conns_active{worker=\"1\"} 1\n"));
 }
 
 test "stale counters stay distinct series; per-worker conns_active agrees with the aggregate" {

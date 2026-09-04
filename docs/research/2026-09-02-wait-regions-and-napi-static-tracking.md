@@ -307,8 +307,9 @@ Registration op semantics (`io_register_napi`, v6.13 napi.c:291–324)
 - Every `IORING_REGISTER_NAPI` call first copies the struct in, requires
   `pad`/`resv` zero, and **writes the ring's previous settings back into
   the user struct** (busy_poll_to, prefer, and now the tracking mode in
-  `op_param`) — the quirk zl4's read-back test (`src/sys.zig:850`) already
-  pins.
+  `op_param`) — the quirk zl4's read-back test (`src/sys.zig:881`) already
+  pins. *(Line reference corrected 2026-09-04: #67's fd-targeted info
+  logger moved the test three lines; 850 had already drifted before it.)*
 - `opcode = IO_URING_NAPI_REGISTER_OP` (0): sets mode (`op_param` ∈
   {DYNAMIC, STATIC}, else `-EINVAL`), busy_poll_to, prefer — and **clears
   the existing id list** (`io_napi_free`) so a mode switch starts empty.
