@@ -157,6 +157,7 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$TABLE" '
     gap("zl4",   "zl4zc16", "zerocopy_min 16k, against zl4 as shipped (#65 P2)")
     gap("zl4zc", "zl4zc32", "32k against 64k: the second half of the share (#65 P2)")
     gap("zl4zc32", "zl4zc16", "16k against 32k: the small-send tax (#65 P2)")
+    gap("zl4zc", "zl4zc16", "16k against 64k: P2 outcome three, a 16k row below the 64k one")
     gap("zl4",   "zl4last", "zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap")
     for (i = 1; i <= na; i++) print agg[i]
   }
