@@ -250,6 +250,63 @@ const Conn = struct {
     reqs: u64 = 0,
 };
 
+/// One exchange at or above `SLOW_NS`, with the monotonic time it completed
+/// at and the connection it ran on (issue #64). On the Linode rig at 256
+/// connections per generator every contender's whole-run p99.9 sits in a
+/// 230–243 ms steady-state mode that nothing the rig counts explains: not
+/// RTO (one exchange in flight per connection makes one RTO one slow sample,
+/// and a p99.9 needs thousands per row against a `TCPTimeouts` of 0–32),
+/// not the rig's `ss` sampler (absent with the sampler off and on). What the
+/// arithmetic fits is a stall of everything in flight at once — one 240 ms
+/// stall of the proxy or the path is 256 slow samples per generator,
+/// completing within a few ms of each other. A percentile cannot say
+/// whether its slow samples cluster in time; the `rr-slow` lines can.
+///
+/// Consecutive slow completions closer than `SLOW_GAP_NS` form one cluster,
+/// printed with its first completion's time (relative to this generator's
+/// start, and absolute CLOCK_MONOTONIC — every generator on the load host
+/// shares that clock, so clusters line up across the per-generator files),
+/// its spread, its sample and distinct-connection counts, how many of its
+/// samples were first exchanges (the cohort `rr-split` reports; its slow
+/// samples are the accept-plus-connect burst, not the mode), and its
+/// latency range. The reading: a stall of the proxy or the path is one
+/// cluster with n ≈ conns ≈ the in-flight count at the same monotonic time
+/// in every generator's output; a stall of one generator's core is that
+/// cluster in one file; per-connection RTOs are singletons scattered in
+/// time, each naming its connection.
+const Slow = struct {
+    /// CLOCK_MONOTONIC ns at which the exchange completed.
+    at: u64,
+    conn: u32,
+    /// Its latency in ns, saturated the way `Hist` saturates its samples.
+    lat: u32,
+    first: bool,
+};
+/// The slow line: above every steady p99.9 the Linode rig's zl4 rows read
+/// outside the mode (38–196 ms), below the mode itself.
+const SLOW_NS: u64 = 200 * 1_000_000;
+/// Consecutive slow completions closer than this belong to one cluster. A
+/// stall's samples complete within a few ms of each other; two scattered
+/// slow samples that happen to fall inside the gap make a two-sample
+/// cluster that its `n` and `span` still read as scattered.
+const SLOW_GAP_NS: u64 = 50 * 1_000_000;
+/// Slow samples kept per run; past it only `dropped:` grows. 1.5 MiB. A
+/// run in the mode at one sample per thousand is a few hundred per
+/// generator; a run of nothing but stalls at 256 in flight is a few
+/// thousand.
+const MAX_SLOW = 65_536;
+/// Cluster lines printed per run; the rest are counted on the header line.
+const MAX_SLOW_LINES = 32;
+
+/// Index one past the cluster that starts at `i`: the run of samples each
+/// within `SLOW_GAP_NS` of the one before it. `slow` is in completion order
+/// by construction, so no sort is needed.
+fn clusterEnd(slow: []const Slow, i: usize) usize {
+    var j = i + 1;
+    while (j < slow.len and slow[j].at - slow[j - 1].at < SLOW_GAP_NS) j += 1;
+    return j;
+}
+
 fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(Conn, nconns);
     const hist_mem = try gpa.alloc(u32, MAX_SAMPLES);
@@ -266,6 +323,10 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
     var first = Hist{ .samples = first_mem };
     const steady_mem = try gpa.alloc(u32, MAX_SAMPLES);
     var steady = Hist{ .samples = steady_mem };
+    // The slow samples, in completion order (issue #64; the doc on `Slow`).
+    const slow_mem = try gpa.alloc(Slow, MAX_SLOW);
+    var slow_n: usize = 0;
+    var slow_dropped: u64 = 0;
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
 
@@ -339,9 +400,21 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
                 epollMod(ep, c.fd, EPOLLIN, idx);
                 continue;
             }
-            const lat = nowNs() - c.start;
+            const done = nowNs();
+            const lat = done - c.start;
             hist.add(lat);
             if (c.reqs == 0) first.add(lat) else steady.add(lat);
+            if (lat >= SLOW_NS) {
+                if (slow_n < slow_mem.len) {
+                    slow_mem[slow_n] = .{
+                        .at = done,
+                        .conn = @intCast(idx),
+                        .lat = @intCast(@min(lat, std.math.maxInt(u32))),
+                        .first = c.reqs == 0,
+                    };
+                    slow_n += 1;
+                } else slow_dropped += 1;
+            }
             c.reqs += 1;
             completed += 1;
             c.start = nowNs();
@@ -380,6 +453,72 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         steady.pct(0.999),
         steady.max(),
     });
+    // The slow samples clustered in completion order, header first so a
+    // reader knows how many cluster lines follow (issue #64; the doc on
+    // `Slow`). Colon-separated keys, as on `rr-split` and for the same
+    // reason: no rig script's harvest of `p99=`, `errors=` or `req/s`
+    // matches here.
+    const slow = slow_mem[0..slow_n];
+    var clusters: usize = 0;
+    var i: usize = 0;
+    while (i < slow.len) : (i = clusterEnd(slow, i)) clusters += 1;
+    out("rr-slow conns={d}: ge:{d}ms n:{d} dropped:{d} clusters:{d} listed:{d} gap:{d}ms", .{
+        nconns,
+        SLOW_NS / 1_000_000,
+        slow.len,
+        slow_dropped,
+        clusters,
+        @min(clusters, MAX_SLOW_LINES),
+        SLOW_GAP_NS / 1_000_000,
+    });
+    // Per connection, one past the id of the last cluster it was counted
+    // in, so a cluster's distinct-connection count is one pass over it.
+    const seen = try gpa.alloc(usize, nconns);
+    @memset(seen, 0);
+    var id: usize = 0;
+    i = 0;
+    while (i < slow.len and id < MAX_SLOW_LINES) {
+        const j = clusterEnd(slow, i);
+        id += 1;
+        var n_first: usize = 0;
+        var distinct: usize = 0;
+        var lo: u32 = std.math.maxInt(u32);
+        var hi: u32 = 0;
+        for (slow[i..j]) |s| {
+            if (s.first) n_first += 1;
+            if (seen[s.conn] != id) {
+                seen[s.conn] = id;
+                distinct += 1;
+            }
+            lo = @min(lo, s.lat);
+            hi = @max(hi, s.lat);
+        }
+        const t_ms = (slow[i].at - t0) / 1_000_000;
+        const mono_ms = slow[i].at / 1_000_000;
+        const span_ms = (slow[j - 1].at - slow[i].at) / 1_000_000;
+        if (j - i == 1) {
+            out("rr-slow-cluster t:+{d}ms mono:{d}ms span:{d}ms n:1 first:{d} conn:{d} lat:{d:.1}ms", .{
+                t_ms,
+                mono_ms,
+                span_ms,
+                n_first,
+                slow[i].conn,
+                @as(f64, @floatFromInt(lo)) / 1e6,
+            });
+        } else {
+            out("rr-slow-cluster t:+{d}ms mono:{d}ms span:{d}ms n:{d} first:{d} conns:{d} lat:{d:.1}-{d:.1}ms", .{
+                t_ms,
+                mono_ms,
+                span_ms,
+                j - i,
+                n_first,
+                distinct,
+                @as(f64, @floatFromInt(lo)) / 1e6,
+                @as(f64, @floatFromInt(hi)) / 1e6,
+            });
+        }
+        i = j;
+    }
 }
 
 // ---------------------------------------------------------------------------
