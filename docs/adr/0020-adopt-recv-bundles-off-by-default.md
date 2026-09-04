@@ -131,3 +131,11 @@ entered linux-6.12.y in **6.12.36** (kernel.org ChangeLog-6.12.36; the
 semantics doc's "~July 2025"), and the fleet image boots 6.12.88 — the span
 above is the behavioural proof. A 6.12.y below .36 would show a span of
 exactly 1.0 and the numbers above would not apply.
+
+*(2026-09-04, ADR-0023: the row reproduced on a second boot inside the
+zero-copy rotation — `zl4b` +4.3% per core over zl4 on medians of four
+rounds (+11.6 / +2.3 / +3.1 / +6.7), span 25–28, invariants zero — and the
+splice gap it could not close alone closed with the send copy removed:
+`zerocopy_min 65536` + `recv_bundle on` is +20.5% per core over haproxy.
+The default stays off by this ADR's rule; the measured-choice wording
+stands.)*

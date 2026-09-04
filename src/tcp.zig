@@ -602,7 +602,11 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
         // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway, a
         // packet delivered to a local socket is copied at delivery (all of
         // loopback), and both still post the notification; nothing else
-        // tells us.
+        // tells us. The bit is also set without a copy: a send whose pages
+        // TCP appended to the previous send's unsent tail skb has its
+        // notification linked behind that one and never marked used
+        // (io_uring/notif.c), and on a NIC that is what the counter reads
+        // (ADR-0023).
         // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
         // flag with EINVAL and `onSend` drops it for the worker, after
         // which `zc_unreported` counts the sends that could not ask.

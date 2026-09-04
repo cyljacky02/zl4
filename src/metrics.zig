@@ -93,15 +93,21 @@ pub const Stats = struct {
     /// Against `bytes_up + bytes_down` it is the share of relayed bytes that
     /// went out zero-copy (issue #59).
     zc_bytes: Counter = .{},
-    /// Zero-copy notifications reporting IORING_NOTIF_USAGE_ZC_COPIED: the
-    /// kernel fell back to copying for at least part of that send (no
-    /// scatter-gather on the route, or a packet delivered to a local socket,
-    /// which the receive path always copies — every send, on loopback:
-    /// `skb_orphan_frags_rx` in `__netif_receive_skb_core`). Requested
-    /// with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2)
-    /// until a kernel refuses it; `zc_unreported` counts the sends after.
-    /// Must stay zero where zero-copy is meant to be delivering; a non-zero
-    /// value means the copy is being paid for and the pin on top of it.
+    /// Zero-copy notifications reporting IORING_NOTIF_USAGE_ZC_COPIED. The
+    /// kernel sets the bit for two things (io_uring/notif.c, v6.12 through
+    /// current): a send it copied for at least part of (no scatter-gather
+    /// on the route, or a packet delivered to a local socket, which the
+    /// receive path always copies — every send, on loopback:
+    /// `skb_orphan_frags_rx` in `__netif_receive_skb_core`), and a send
+    /// whose pages TCP appended to the previous send's still-unsent skb:
+    /// `io_link_skb` links its notification behind the previous one, the
+    /// skb never references it, its `zc_used` is never set, and
+    /// `io_notif_tw_complete` reports `!zc_used` as copied. On a NIC the
+    /// second is what this counts (0.5–1.8% of sends on the 2026-09-04
+    /// rental against a kernel-probed copy count of zero, ADR-0023); on
+    /// loopback it equals `zerocopy_sends`. Requested with
+    /// IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE (Linux 6.2) until
+    /// a kernel refuses it; `zc_unreported` counts the sends after.
     zc_copied: Counter = .{},
     /// Zero-copy sends issued without usage reporting because this worker's
     /// kernel refused the flag (below 6.2). `zc_copied` means nothing on a

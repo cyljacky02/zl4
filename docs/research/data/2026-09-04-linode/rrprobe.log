@@ -1,0 +1,156 @@
+=== rrprobe start 2026-09-04T08:14:47Z boot=f035bcc1-4fd0-4ceb-a36e-003c11e34247
+--- A: SS_SAMPLES=0 ---
+boot       load=f035bcc1-4fd0-4ceb-a36e-003c11e34247  proxy=7965933a-0ccb-46b3-b0ce-154f95f63446
+      gen rr-split conns=256: first n=256 p50:6119us p99:126305us max:130097us | steady n=214017 p50:17162us p99:37048us p99.9:94233us max:261215us
+      gen rr-split conns=256: first n=256 p50:63093us p99:66093us max:67548us | steady n=225054 p50:15952us p99:39878us p99.9:92279us max:298878us
+      gen rr-split conns=256: first n=256 p50:59407us p99:62507us max:70963us | steady n=231752 p50:15497us p99:38270us p99.9:89709us max:297572us
+      gen rr-split conns=256: first n=256 p50:57811us p99:60922us max:66885us | steady n=233067 p50:15199us p99:41955us p99.9:116574us max:298277us
+      gen rr-split conns=256: first n=256 p50:60083us p99:62833us max:68055us | steady n=238490 p50:15021us p99:39270us p99.9:90565us max:332193us
+      gen rr-split conns=256: first n=256 p50:60205us p99:70824us max:71386us | steady n=236218 p50:15211us p99:37706us p99.9:90531us max:356973us
+      gen rr-split conns=256: first n=256 p50:59959us p99:64645us max:72714us | steady n=232566 p50:15548us p99:38494us p99.9:88791us max:269514us
+      gen rr-split conns=256: first n=256 p50:6755us p99:162459us max:163742us | steady n=211582 p50:17019us p99:42042us p99.9:106912us max:243309us
+      gen rr-split conns=256: first n=256 p50:9322us p99:114601us max:121112us | steady n=207293 p50:17239us p99:42761us p99.9:99311us max:266632us
+      gen rr-split conns=256: first n=256 p50:89089us p99:124518us max:126512us | steady n=211994 p50:17006us p99:40223us p99.9:87719us max:250196us
+      gen rr-split conns=256: first n=256 p50:65447us p99:67266us max:68046us | steady n=225885 p50:15920us p99:39817us p99.9:89174us max:322840us
+      gen rr-split conns=256: first n=256 p50:60733us p99:64398us max:71782us | steady n=240853 p50:14932us p99:38046us p99.9:91038us max:351477us
+      gen rr-split conns=256: first n=256 p50:57870us p99:59827us max:61008us | steady n=237060 p50:15118us p99:39210us p99.9:89770us max:357742us
+      gen rr-split conns=256: first n=256 p50:64392us p99:66037us max:66213us | steady n=231060 p50:15739us p99:37618us p99.9:89023us max:305482us
+      gen rr-split conns=256: first n=256 p50:62012us p99:63823us max:65208us | steady n=224296 p50:16062us p99:39697us p99.9:101176us max:310797us
+      gen rr-split conns=256: first n=256 p50:53400us p99:61763us max:62649us | steady n=230930 p50:15455us p99:39493us p99.9:161938us max:287475us
+    tcp_proxy TcpRetransSegs=706 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=706 TCPLossProbeRecovery=14 TCPDSACKRecv=696 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+        !! proxy at 81% of its cores: compare per_core, not throughput
+RESULT zl4 242383
+RESULTEFF zl4 37367
+RESULTP50 zl4 17238
+RESULTP99 zl4 44350
+RESULTP999 zl4 161899
+RESULTCPU zl4 81
+      gen rr-split conns=256: first n=256 p50:74236us p99:89780us max:99545us | steady n=136401 p50:28029us p99:40353us p99.9:46623us max:263248us
+      gen rr-split conns=256: first n=256 p50:73395us p99:96065us max:96538us | steady n=137229 p50:27945us p99:40108us p99.9:47865us max:271835us
+      gen rr-split conns=256: first n=256 p50:71789us p99:97899us max:98829us | steady n=135166 p50:28283us p99:41310us p99.9:54201us max:264165us
+      gen rr-split conns=256: first n=256 p50:71844us p99:98972us max:100595us | steady n=136597 p50:28097us p99:40119us p99.9:46593us max:249873us
+      gen rr-split conns=256: first n=256 p50:75841us p99:99883us max:102427us | steady n=136474 p50:28075us p99:40442us p99.9:47491us max:266235us
+      gen rr-split conns=256: first n=256 p50:71738us p99:95469us max:95797us | steady n=136621 p50:28130us p99:39805us p99.9:47154us max:267323us
+      gen rr-split conns=256: first n=256 p50:74289us p99:97997us max:101337us | steady n=136306 p50:28159us p99:39969us p99.9:47776us max:266179us
+      gen rr-split conns=256: first n=256 p50:79730us p99:93541us max:98897us | steady n=135386 p50:28284us p99:40128us p99.9:48020us max:262807us
+      gen rr-split conns=256: first n=256 p50:76846us p99:101564us max:101869us | steady n=135861 p50:28141us p99:40593us p99.9:46856us max:271590us
+      gen rr-split conns=256: first n=256 p50:73513us p99:100027us max:101905us | steady n=133930 p50:28506us p99:41673us p99.9:60508us max:266029us
+      gen rr-split conns=256: first n=256 p50:78106us p99:97048us max:100225us | steady n=135486 p50:28222us p99:40871us p99.9:49315us max:274169us
+      gen rr-split conns=256: first n=256 p50:79879us p99:102828us max:105937us | steady n=135054 p50:28387us p99:40087us p99.9:47667us max:269393us
+      gen rr-split conns=256: first n=256 p50:72865us p99:94108us max:98016us | steady n=135922 p50:28123us p99:40899us p99.9:48838us max:268955us
+      gen rr-split conns=256: first n=256 p50:75547us p99:95752us max:97974us | steady n=134037 p50:28536us p99:41403us p99.9:50025us max:272894us
+      gen rr-split conns=256: first n=256 p50:76344us p99:100674us max:105434us | steady n=133876 p50:28619us p99:41496us p99.9:50174us max:273308us
+      gen rr-split conns=256: first n=256 p50:74089us p99:95624us max:97134us | steady n=136101 p50:28071us p99:40893us p99.9:50310us max:265394us
+    tcp_proxy TcpRetransSegs=83 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=83 TCPLossProbeRecovery=4 TCPDSACKRecv=79 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=1 
+RESULT nginx 144965
+RESULTEFF nginx 18666
+RESULTP50 nginx 28629
+RESULTP99 nginx 42562
+RESULTP999 nginx 79773
+RESULTCPU nginx 97
+      gen rr-split conns=256: first n=256 p50:138107us p99:299737us max:301642us | steady n=107328 p50:34620us p99:47988us p99.9:74023us max:273048us
+      gen rr-split conns=256: first n=256 p50:331727us p99:424571us max:424788us | steady n=105779 p50:34640us p99:46828us p99.9:72721us max:268018us
+      gen rr-split conns=256: first n=256 p50:314249us p99:375829us max:378142us | steady n=105971 p50:34631us p99:47594us p99.9:74390us max:275146us
+      gen rr-split conns=256: first n=256 p50:334529us p99:415743us max:418094us | steady n=105797 p50:34638us p99:46473us p99.9:71053us max:284575us
+      gen rr-split conns=256: first n=256 p50:331687us p99:435573us max:436215us | steady n=105723 p50:34612us p99:47130us p99.9:72935us max:275057us
+      gen rr-split conns=256: first n=256 p50:366203us p99:431890us max:433817us | steady n=105890 p50:34544us p99:46207us p99.9:69681us max:270874us
+      gen rr-split conns=256: first n=256 p50:365332us p99:429475us max:432428us | steady n=106146 p50:34551us p99:46175us p99.9:73252us max:270262us
+      gen rr-split conns=256: first n=256 p50:262932us p99:432160us max:433587us | steady n=106523 p50:34658us p99:47172us p99.9:73713us max:280122us
+      gen rr-split conns=256: first n=256 p50:132362us p99:216374us max:225785us | steady n=108003 p50:34491us p99:47801us p99.9:74002us max:273821us
+      gen rr-split conns=256: first n=256 p50:138901us p99:315522us max:317480us | steady n=107513 p50:34629us p99:47169us p99.9:74164us max:88529us
+      gen rr-split conns=256: first n=256 p50:169650us p99:209111us max:211503us | steady n=107182 p50:34654us p99:48006us p99.9:73925us max:274604us
+      gen rr-split conns=256: first n=256 p50:194097us p99:351454us max:355244us | steady n=106935 p50:34563us p99:47172us p99.9:75225us max:273406us
+      gen rr-split conns=256: first n=256 p50:166848us p99:287448us max:318319us | steady n=107558 p50:34516us p99:47791us p99.9:73254us max:276126us
+      gen rr-split conns=256: first n=256 p50:185186us p99:305484us max:312916us | steady n=106807 p50:34649us p99:48126us p99.9:74325us max:274339us
+      gen rr-split conns=256: first n=256 p50:289892us p99:415615us max:417916us | steady n=106111 p50:34621us p99:47201us p99.9:73410us max:81703us
+      gen rr-split conns=256: first n=256 p50:384205us p99:431509us max:432242us | steady n=106100 p50:34503us p99:46253us p99.9:67521us max:276949us
+    tcp_proxy TcpRetransSegs=26 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=26 TCPLossProbeRecovery=1 TCPDSACKRecv=25 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+RESULT haproxy 113960
+RESULTEFF haproxy 14827
+RESULTP50 haproxy 34665
+RESULTP99 haproxy 49568
+RESULTP999 haproxy 416237
+RESULTCPU haproxy 96
+--- B: SS_SAMPLES=3 ---
+boot       load=f035bcc1-4fd0-4ceb-a36e-003c11e34247  proxy=7965933a-0ccb-46b3-b0ce-154f95f63446
+      gen rr-split conns=256: first n=256 p50:50940us p99:68929us max:244188us | steady n=218308 p50:16803us p99:33458us p99.9:42538us max:251379us
+      gen rr-split conns=256: first n=256 p50:51697us p99:78960us max:260976us | steady n=219545 p50:16631us p99:33550us p99.9:41886us max:259226us
+      gen rr-split conns=256: first n=256 p50:44562us p99:72813us max:75062us | steady n=235591 p50:15571us p99:32231us p99.9:44354us max:255147us
+      gen rr-split conns=256: first n=256 p50:45326us p99:74944us max:240002us | steady n=225142 p50:16325us p99:32947us p99.9:41212us max:246785us
+      gen rr-split conns=256: first n=256 p50:44496us p99:72144us max:243782us | steady n=227783 p50:16109us p99:33160us p99.9:43539us max:253281us
+      gen rr-split conns=256: first n=256 p50:53202us p99:251044us max:265566us | steady n=220528 p50:16507us p99:33601us p99.9:43539us max:253121us
+      gen rr-split conns=256: first n=256 p50:42822us p99:64328us max:68327us | steady n=242072 p50:15190us p99:31169us p99.9:39484us max:254610us
+      gen rr-split conns=256: first n=256 p50:49027us p99:85238us max:226094us | steady n=217330 p50:16807us p99:34541us p99.9:43328us max:253219us
+      gen rr-split conns=256: first n=256 p50:47633us p99:219862us max:228373us | steady n=219420 p50:16610us p99:33383us p99.9:42154us max:251440us
+      gen rr-split conns=256: first n=256 p50:43059us p99:72831us max:271303us | steady n=218404 p50:16768us p99:34429us p99.9:45699us max:259600us
+      gen rr-split conns=256: first n=256 p50:46484us p99:221714us max:253733us | steady n=241254 p50:15412us p99:31604us p99.9:41320us max:245536us
+      gen rr-split conns=256: first n=256 p50:49157us p99:73647us max:250617us | steady n=218685 p50:16762us p99:33827us p99.9:43449us max:248841us
+      gen rr-split conns=256: first n=256 p50:44755us p99:72887us max:244884us | steady n=224993 p50:16424us p99:32403us p99.9:40946us max:254154us
+      gen rr-split conns=256: first n=256 p50:48070us p99:75847us max:76186us | steady n=236581 p50:15621us p99:32245us p99.9:41358us max:248234us
+      gen rr-split conns=256: first n=256 p50:53219us p99:80081us max:80368us | steady n=222767 p50:16423us p99:32793us p99.9:43143us max:259870us
+      gen rr-split conns=256: first n=256 p50:46306us p99:67120us max:76044us | steady n=228168 p50:16138us p99:33077us p99.9:41447us max:247926us
+    tcp_proxy TcpRetransSegs=599 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=599 TCPLossProbeRecovery=13 TCPDSACKRecv=586 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=8192 retrans_now=0 retrans_total=165 socks_with_retrans=165 lost=0 unacked_socks=2695 backoff_socks=0 rto_max=212 rto_ge400=0 cwnd_min=7
+    ss[2] sockets=8192 retrans_now=0 retrans_total=310 socks_with_retrans=308 lost=0 unacked_socks=2880 backoff_socks=0 rto_max=212 rto_ge400=0 cwnd_min=7
+    ss[3] sockets=8192 retrans_now=0 retrans_total=378 socks_with_retrans=372 lost=0 unacked_socks=2399 backoff_socks=0 rto_max=216 rto_ge400=0 cwnd_min=7
+        !! proxy at 83% of its cores: compare per_core, not throughput
+RESULT zl4 241367
+RESULTEFF zl4 36315
+RESULTP50 zl4 16810
+RESULTP99 zl4 35037
+RESULTP999 zl4 50894
+RESULTCPU zl4 83
+      gen rr-split conns=256: first n=256 p50:303907us p99:624098us max:625437us | steady n=136533 p50:26938us p99:41248us p99.9:53480us max:263882us
+      gen rr-split conns=256: first n=256 p50:307187us p99:627617us max:627931us | steady n=133579 p50:27502us p99:41721us p99.9:55634us max:270121us
+      gen rr-split conns=256: first n=256 p50:507937us p99:623641us max:627569us | steady n=136075 p50:26937us p99:41070us p99.9:52583us max:436346us
+      gen rr-split conns=256: first n=256 p50:305057us p99:623981us max:624477us | steady n=135591 p50:27164us p99:40854us p99.9:54159us max:508673us
+      gen rr-split conns=256: first n=256 p50:302891us p99:620395us max:621708us | steady n=136126 p50:27049us p99:41072us p99.9:56694us max:479661us
+      gen rr-split conns=256: first n=256 p50:308808us p99:625962us max:626977us | steady n=136508 p50:26988us p99:40976us p99.9:55013us max:421958us
+      gen rr-split conns=256: first n=256 p50:307865us p99:623066us max:624157us | steady n=133664 p50:27405us p99:41859us p99.9:62069us max:517985us
+      gen rr-split conns=256: first n=256 p50:307886us p99:626823us max:629146us | steady n=135197 p50:27198us p99:40658us p99.9:50604us max:275306us
+      gen rr-split conns=256: first n=256 p50:308797us p99:629996us max:630714us | steady n=135192 p50:27291us p99:40491us p99.9:55627us max:270913us
+      gen rr-split conns=256: first n=256 p50:302646us p99:637799us max:638841us | steady n=136946 p50:26952us p99:40532us p99.9:51328us max:274016us
+      gen rr-split conns=256: first n=256 p50:511727us p99:627644us max:627831us | steady n=135445 p50:27065us p99:41007us p99.9:54261us max:517513us
+      gen rr-split conns=256: first n=256 p50:309698us p99:628012us max:628674us | steady n=133692 p50:27405us p99:41936us p99.9:51624us max:268754us
+      gen rr-split conns=256: first n=256 p50:306870us p99:626757us max:627028us | steady n=134896 p50:27241us p99:41385us p99.9:55096us max:266625us
+      gen rr-split conns=256: first n=256 p50:505137us p99:626336us max:630041us | steady n=135540 p50:27182us p99:40921us p99.9:54508us max:518072us
+      gen rr-split conns=256: first n=256 p50:305163us p99:627580us max:629455us | steady n=136915 p50:26893us p99:40530us p99.9:54666us max:517865us
+      gen rr-split conns=256: first n=256 p50:305248us p99:623388us max:624897us | steady n=134560 p50:27276us p99:41991us p99.9:57575us max:518044us
+    tcp_proxy TcpRetransSegs=1392 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=225 TCPLossProbes=1167 TCPLossProbeRecovery=641 TCPDSACKRecv=745 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=8196 retrans_now=0 retrans_total=685 socks_with_retrans=461 lost=0 unacked_socks=791 backoff_socks=0 rto_max=216 rto_ge400=0 cwnd_min=7
+    ss[2] sockets=8192 retrans_now=0 retrans_total=1327 socks_with_retrans=808 lost=0 unacked_socks=166 backoff_socks=0 rto_max=208 rto_ge400=0 cwnd_min=2
+    ss[3] sockets=8192 retrans_now=0 retrans_total=1346 socks_with_retrans=826 lost=0 unacked_socks=887 backoff_socks=0 rto_max=208 rto_ge400=0 cwnd_min=2
+RESULT nginx 144704
+RESULTEFF nginx 18960
+RESULTP50 nginx 27512
+RESULTP99 nginx 43057
+RESULTP999 nginx 506117
+RESULTCPU nginx 95
+      gen rr-split conns=256: first n=256 p50:115571us p99:253097us max:263774us | steady n=101013 p50:37930us p99:50226us p99.9:81170us max:290843us
+      gen rr-split conns=256: first n=256 p50:285618us p99:377072us max:377925us | steady n=100058 p50:37924us p99:50587us p99.9:77650us max:282398us
+      gen rr-split conns=256: first n=256 p50:302005us p99:379828us max:381051us | steady n=100581 p50:37759us p99:48783us p99.9:75694us max:280344us
+      gen rr-split conns=256: first n=256 p50:226446us p99:372459us max:373524us | steady n=101048 p50:37819us p99:49088us p99.9:79595us max:288958us
+      gen rr-split conns=256: first n=256 p50:261796us p99:376798us max:378925us | steady n=100601 p50:37905us p99:49699us p99.9:78466us max:287057us
+      gen rr-split conns=256: first n=256 p50:251912us p99:379493us max:381472us | steady n=100571 p50:37911us p99:49883us p99.9:79074us max:291954us
+      gen rr-split conns=256: first n=256 p50:309438us p99:379911us max:380406us | steady n=100614 p50:37725us p99:49294us p99.9:73875us max:286998us
+      gen rr-split conns=256: first n=256 p50:119811us p99:276271us max:278273us | steady n=100957 p50:37961us p99:50635us p99.9:82812us max:285821us
+      gen rr-split conns=256: first n=256 p50:164190us p99:321084us max:321316us | steady n=100487 p50:38123us p99:50181us p99.9:81400us max:289372us
+      gen rr-split conns=256: first n=256 p50:163540us p99:380461us max:382696us | steady n=100638 p50:38048us p99:49645us p99.9:79042us max:286900us
+      gen rr-split conns=256: first n=256 p50:180631us p99:322471us max:329276us | steady n=101182 p50:37808us p99:49772us p99.9:79444us max:280961us
+      gen rr-split conns=256: first n=256 p50:232836us p99:369719us max:372177us | steady n=102627 p50:37220us p99:49046us p99.9:78631us max:289433us
+      gen rr-split conns=256: first n=256 p50:222494us p99:330197us max:376143us | steady n=100765 p50:37882us p99:49352us p99.9:80312us max:282267us
+      gen rr-split conns=256: first n=256 p50:254211us p99:373829us max:375011us | steady n=100241 p50:37959us p99:49860us p99.9:78947us max:280490us
+      gen rr-split conns=256: first n=256 p50:296082us p99:381138us max:383111us | steady n=99761 p50:38015us p99:50443us p99.9:77200us max:283173us
+      gen rr-split conns=256: first n=256 p50:231621us p99:320990us max:372573us | steady n=99997 p50:38106us p99:49884us p99.9:79537us max:284221us
+    tcp_proxy TcpRetransSegs=71 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=0 TCPSlowStartRetrans=0 TCPTimeouts=0 TCPLossProbes=71 TCPLossProbeRecovery=0 TCPDSACKRecv=71 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=0 
+    ss[1] sockets=8192 retrans_now=0 retrans_total=25 socks_with_retrans=25 lost=0 unacked_socks=190 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[2] sockets=8192 retrans_now=0 retrans_total=43 socks_with_retrans=43 lost=0 unacked_socks=195 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+    ss[3] sockets=8192 retrans_now=0 retrans_total=67 socks_with_retrans=67 lost=0 unacked_socks=136 backoff_socks=0 rto_max=204 rto_ge400=0 cwnd_min=10
+RESULT haproxy 107674
+RESULTEFF haproxy 14182
+RESULTP50 haproxy 38133
+RESULTP99 haproxy 52086
+RESULTP999 haproxy 363356
+RESULTCPU haproxy 95
+=== rrprobe done 2026-09-04T08:17:03Z
+RRPROBE-DONE

@@ -43,6 +43,7 @@ loopback.
 | [0020](0020-adopt-recv-bundles-off-by-default.md) | Adopt recv bundles behind `recv_bundle`, default off: a 13x CQE cut that buys real bulk CPU |
 | [0021](0021-reject-registered-wait-regions.md) | Reject 6.13 registered wait regions on paper: they optimise an enter path zl4 does not have |
 | [0022](0022-presize-fd-table-before-threads.md) | Pre-size the fd table before the first thread exists: each later doubling is an RCU grace period on the data path |
+| [0023](0023-zero-copy-transmit-measured-default-stays-off.md) | Zero-copy transmit measured on a NIC: +13% per core on bulk at 64 KiB with half the bytes still copying; the default stays 0 |
 
 ## Reading the numbers
 
