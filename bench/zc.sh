@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# zc.sh — the zero-copy defect rig (issues #20, #21, #24).
+# zc.sh — the zero-copy defect rig (issues #20, #21, #24, #61).
 #
-# Four phases against conf/zl4-zc.conf (one worker, 16 MiB arena, ZC above
+# Six phases against conf/zl4-zc.conf (one worker, 16 MiB arena, ZC above
 # 64k, 6 s idle timeout, 3 s drain timeout), each on a fresh zl4 so counters
 # read from zero:
 #
@@ -25,6 +25,19 @@
 #      which returns early on .closing, so a stuck ZC send should hold the
 #      whole process past its drain deadline — and the "final counters"
 #      block zl4 logs on exit.
+#   E  the throughput gauge: bulk x3 through the ZC listener on the
+#      runner's own memlock limit, the number any accounting change is
+#      priced against; since #59 it also reads zc_bytes and zc_copied.
+#   F  the ENOMEM backoff (#61): one bulk pass under a memlock hard limit
+#      tight enough that the kernel refuses pins on purpose, since phase E
+#      met the refusal 61, 3 and 0 times on three consecutive runs. What
+#      it reads is the arithmetic identity behind #61 — on loopback every
+#      delivered zero-copy send reports copied, and a refused send's
+#      notification (owed, since the kernel allocates it before the
+#      accounting that fails) reports copied too; so zc_copied equals
+#      zerocopy_sends while refusals count as copied, and zerocopy_sends
+#      minus zc_enomem once they do not — and how many refusals the
+#      backoff lets through.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -59,8 +72,27 @@ fail() { echo "RIG-BROKEN: $*"; exit 1; }
 scrape() { curl -sf "$STATS" 2>/dev/null; }
 metric() { scrape | awk -v k="zl4_$1" '$1==k {print $2}'; }
 
+# identity_line PHASE ZEROCOPY_SENDS ZC_COPIED ZC_ENOMEM — #61's arithmetic
+# on loopback, where every delivered zero-copy send reports copied: the
+# excess of zc_copied over (zerocopy_sends - zc_enomem) is the number of
+# refused sends whose notification was counted as a copy. It reads
+# zc_enomem while refusals count (before the fix) and 0 once they do not;
+# with zc_enomem=0 it says nothing about #61 either way.
+identity_line() {
+    local excess=$(( ${3:-0} - (${2:-0} - ${4:-0}) ))
+    echo "FINDING #61-identity($1): zc_copied - (zerocopy_sends - zc_enomem) = $excess (zerocopy_sends=${2:-?} zc_copied=${3:-?} zc_enomem=${4:-?}; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)"
+}
+
+# start_zl4 PHASE [MEMLOCK-HARD-KIB]: with a limit, zl4 starts under that
+# RLIMIT_MEMLOCK hard limit (it raises its soft limit to the hard one at
+# startup, so this is the limit the pins are charged against; a lowered
+# hard limit needs no privilege).
 start_zl4() {
-    $ZL4 -c conf/zl4-zc.conf > "$LOGS/zl4-$1.log" 2>&1 &
+    if [ -n "${2:-}" ]; then
+        (ulimit -H -l "$2" && exec $ZL4 -c conf/zl4-zc.conf) > "$LOGS/zl4-$1.log" 2>&1 &
+    else
+        $ZL4 -c conf/zl4-zc.conf > "$LOGS/zl4-$1.log" 2>&1 &
+    fi
     ZLP=$!
     local i
     for i in $(seq 1 50); do
@@ -234,6 +266,38 @@ ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem)
 # threshold carried; the NIC row is where zc_copied can be zero.
 ZCB=$(metric zc_bytes); ZCC=$(metric zc_copied)
 echo "FINDING #20-price: bulk median of 3 = ${MED} MB/s through the zerocopy listener (zerocopy_sends=$ZCS zc_bytes=${ZCB:-n/a} zc_copied=${ZCC:-n/a} zc_enomem=${ZEN:-n/a})"
+identity_line E "$ZCS" "$ZCC" "$ZEN"
 stop_zl4 e
+
+# --- Phase F: the ENOMEM backoff under a tight memlock limit (#61) ---------
+# One bulk pass on the same conf with zl4's RLIMIT_MEMLOCK hard limit
+# lowered to MEMLOCK_KIB. On this runner's kernel (6.17: io_send_zc_prep
+# charges (len >> 12) + 2 pages per in-flight zero-copy send, both opcodes,
+# see zc_enomem's doc in src/metrics.zig) four connections with four slots
+# each and sends of up to a quarter-megabyte (recv_high) can hold about
+# 4 MiB, so 2 MiB refuses a good share of them without starving the knob;
+# the runner's default limit is printed beside it so the two can be read
+# together. zc_enomem here is a count of refusals the backoff let through:
+# before #61's fix every refused send's own notification lifted the backoff
+# (and kick lifted it whenever no whole buffer was parked), so it counts
+# attempts, about one per send while the limit is full; after it, the
+# backoff holds while any notification is owed on the direction and a
+# refused send's own notification does not lift it.
+MEMLOCK_KIB=${MEMLOCK_KIB:-2048}
+echo "=== phase F: bulk x1 through the ZC listener under a ${MEMLOCK_KIB} KiB memlock hard limit ==="
+DEF_KIB=$(ulimit -H -l)
+start_zl4 f "$MEMLOCK_KIB"
+$BENCH bulk $PORT 4 134217728 | tee "$LOGS/f-bulk.log"
+FRATE=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' "$LOGS/f-bulk.log")
+[ -n "$FRATE" ] || fail "phase F bulk produced no rate"
+# The last sends' notifications land after the client's close; give them a
+# moment so the identity is read on a settled counter set.
+sleep 1
+ZCS=$(metric zerocopy_sends); ZEN=$(metric zc_enomem); ZCC=$(metric zc_copied); ZCB=$(metric zc_bytes)
+[ "${ZCS:-0}" -gt 0 ] || fail "zero-copy never engaged under the ${MEMLOCK_KIB} KiB limit (zerocopy_sends=0): the limit starves the knob, raise MEMLOCK_KIB"
+echo "FINDING #61-limit: bulk x1 = ${FRATE} MB/s under memlock hard ${MEMLOCK_KIB} KiB (runner default ${DEF_KIB} KiB): zerocopy_sends=$ZCS zc_bytes=${ZCB:-n/a} zc_copied=${ZCC:-n/a} zc_enomem=${ZEN:-n/a}"
+[ "${ZEN:-0}" -gt 0 ] || echo "FINDING #61-limit: no refusal under ${MEMLOCK_KIB} KiB — the limit is not tight enough on this kernel to test the backoff; the identity below is vacuous"
+identity_line F "$ZCS" "$ZCC" "$ZEN"
+stop_zl4 f
 
 echo "zc rig complete; logs in $LOGS"
