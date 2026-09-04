@@ -6,15 +6,14 @@ name: zc-rig
 # segments sit in its write queue still referencing zl4's pages, and the
 # notification is withheld exactly as a slow remote peer withholds it, with
 # no netem required. It is the wrong host for pricing the knob: a packet
-# looped to a local socket is
-# copied at delivery (msg_zerocopy.rst's deferred copy), so every zero-copy
-# send here completes as copied — zc_copied 24775 of 24775 in run
-# 33751404727 (issue #59) — and phase E's throughput is a pin plus a kernel
-# copy, never zero-copy. It is the right host for #61's ENOMEM backoff: the
-# refusal is memlock accounting on the sending side, charged to the runner
-# user, and phase F lowers that limit on purpose. FINDING lines in the
-# output are results either way; the job fails only when the rig itself is
-# broken.
+# looped to a local socket is copied at delivery (msg_zerocopy.rst's
+# deferred copy), so every zero-copy send here completes as copied —
+# zc_copied 24775 of 24775 in run 33751404727 (issue #59) — and phase E's
+# throughput is a pin plus a kernel copy, never zero-copy. It is the right
+# host for #61's ENOMEM backoff: the refusal is memlock accounting on the
+# sending side, charged to the runner user, and phase F lowers that limit
+# on purpose. FINDING lines in the output are results either way; the job
+# fails only when the rig itself is broken.
 
 on:
   workflow_dispatch:
