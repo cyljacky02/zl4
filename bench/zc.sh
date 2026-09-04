@@ -51,7 +51,7 @@ cd "$(dirname "$0")"
 ZL4=${ZL4:-../zig-out/bin/zl4}
 ZC_SLOTS=${ZC_SLOTS:-4}
 case "$ZC_SLOTS" in 4|8) ;; *) echo "ZC_SLOTS must be 4 or 8, got '$ZC_SLOTS'" >&2; exit 1 ;; esac
-ZCSLOT_BURSTS=$(( ZC_SLOTS * 4 ))
+ZCSLOT_BURSTS=$(( ZC_SLOTS * 8 ))
 BENCH=./bench
 STATS=http://127.0.0.1:9702/metrics
 PORT=8402
@@ -324,7 +324,7 @@ stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # zcslots closes one client's receive window with a sub-threshold prefill,
-# then sends four times the compiled slot count in paced 32 KiB bursts. TCP
+# then sends eight times the compiled slot count in paced 32 KiB bursts. TCP
 # may segment or coalesce those into a different number of relay decisions;
 # the extra attempts leave margin for that variation while the closed window
 # keeps notifications owed until an eligible decision observes every slot
