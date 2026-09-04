@@ -40,6 +40,9 @@
 #   BULK_MB=n   bulk bytes per generator, in MB — size it so a run lasts
 #               about SECS at the throughput you expect
 #   SECS=n REPEATS=n BACKENDS=n LOADGENS=n   as in nic.sh
+#   SOURCE_REV=<40-hex>       required when ORDER includes zl4zc32s8
+#   ZL4_S4=/remote/path ZL4_S8=/remote/path
+#                             paired artifact paths; defaults beside RPROXY
 #
 # Issue #40 requires at least one past-the-knee load point: run one full set
 # of rotations at the standard CONNS and one at a CONNS known to sit past the
@@ -61,6 +64,7 @@ SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
 PROXY_SSH=${PROXY_SSH:-root@$PROXY}
 RPROXY=${RPROXY:-/root/zl4-bench/nic-proxy.sh}
 RPROBE=${RPROBE:-/root/zl4-bench/nic-probe.sh}
+ZL4_S4=${ZL4_S4:-${RPROXY%/*}/zl4}
 ZL4_S8=${ZL4_S8:-${RPROXY%/*}/zl4-s8}
 
 for f in "$BENCH" "$CONF" "$NGXT" "$HAPT"; do
@@ -94,6 +98,12 @@ is_zl4() { case " $ZL4_MODES " in *" $1 "*) return 0 ;; esac; return 1; }
 for m in $ORDER; do
   case "$m" in nginx|haproxy) ;; *) is_zl4 "$m" || { echo "unknown contender '$m' in ORDER" >&2; exit 1; } ;; esac
 done
+SLOT_INTERVENTION=0
+case " $ORDER " in *" zl4zc32s8 "*) SLOT_INTERVENTION=1 ;; esac
+if [ "$SLOT_INTERVENTION" = 1 ]; then
+  : "${SOURCE_REV:?set SOURCE_REV to the exact 40-character source revision for the slot intervention}"
+  [[ "$SOURCE_REV" =~ ^[0-9a-f]{40}$ ]] || { echo "SOURCE_REV must be a 40-character lowercase Git revision, got '$SOURCE_REV'" >&2; exit 1; }
+fi
 if [ "$WORKLOAD" = rr ]; then SS_SAMPLES=${SS_SAMPLES:-3}; else SS_SAMPLES=${SS_SAMPLES:-0}; fi
 case "$SS_SAMPLES" in ''|*[!0-9]*) echo "SS_SAMPLES must be a non-negative integer, got '$SS_SAMPLES'" >&2; exit 1 ;; esac
 # The samples are spaced SECS / (n + 1) apart so they fall inside the window;
@@ -121,6 +131,18 @@ $SSH "$PROXY_SSH" "bash $RPROXY info $IFACE" | sed 's/^/proxy      /'
 # The versions beside every number they produce. `nginx -v` and `haproxy -v`
 # print to stderr and stdout respectively; capture both.
 $SSH "$PROXY_SSH" "nginx -v 2>&1 | head -1; haproxy -v 2>&1 | head -1" | sed 's/^/contender  /'
+if [ "$SLOT_INTERVENTION" = 1 ]; then
+  BIN_HASHES=$($SSH "$PROXY_SSH" "sha256sum $ZL4_S4 $ZL4_S8") \
+    || { echo "could not hash both slot-intervention artifacts" >&2; exit 1; }
+  HASH4=$(awk 'NR == 1 { print $1 }' <<< "$BIN_HASHES")
+  HASH8=$(awk 'NR == 2 { print $1 }' <<< "$BIN_HASHES")
+  [[ "$HASH4" =~ ^[0-9a-f]{64}$ && "$HASH8" =~ ^[0-9a-f]{64}$ ]] \
+    || { echo "did not receive both slot-intervention artifact hashes" >&2; exit 1; }
+  [ "$HASH4" != "$HASH8" ] || { echo "four- and eight-slot artifacts have the same hash" >&2; exit 1; }
+  echo "source     $SOURCE_REV"
+  echo "artifacts  slots=4 sha256=$HASH4 path=$ZL4_S4"
+  echo "artifacts  slots=8 sha256=$HASH8 path=$ZL4_S8"
+fi
 # Boot ids beside every number (issue #45 step 2, item d): boot-to-boot drift
 # on identical kernels reached 25-33% on the 2026-09-02 rental, so a table is
 # only comparable within one boot, and the id is what proves two logs share
@@ -232,6 +254,14 @@ start_zl4() { # MODE CONF [REQUIRED-LOG-LINE]...; ZL4_BIN overrides the binary
   done
 }
 
+ops_value() { # OPS-LINE KEY
+  awk -v key="$2" '{
+    for (i = 1; i <= NF; i++)
+      if (index($i, key "=") == 1) { print substr($i, length(key) + 2); exit }
+  }' <<< "$1"
+}
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
 # --- one measurement ---------------------------------------------------------
 run_once() {
   local mode=$1 rep=$2
@@ -317,9 +347,9 @@ run_once() {
   [ -s /tmp/tw-tcp1 ] || { echo "    !! $mode: nstat produced nothing on the load host — dropping this run" >&2; stop_proxy; return 1; }
   # zl4's own counters, scraped while it is still up: bundle engagement and
   # span (ADR-0020's rental row; the fleet-kernel check reads the same
-  # number), the must-stay-zero invariants, and #45's arena counters. A
-  # failed scrape is `?` on the line, not a dropped run — the throughput
-  # figure does not depend on it — but it is never a zero.
+  # number), the must-stay-zero invariants, and #45's arena counters. A failed
+  # scrape stays `?`; bulk rows are dropped below because issue #65's amended
+  # program makes complete counter evidence a validity condition.
   local OPS="n/a"
   if is_zl4 "$mode"; then OPS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY ops 9700" 2>/dev/null) || OPS="?"; fi
 
@@ -330,20 +360,42 @@ run_once() {
   [ "$SS_SAMPLES" -gt 0 ] && { SSS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssummary tw" 2>/dev/null) || SSS="ss ?"; }
   stop_proxy
 
-  # A zero-copy contender's bulk row is only a zero-copy row if bulk crossed
-  # the threshold: `zerocopy_sends=0` on its ops line is the knob applied and
-  # never engaged, and the row would be a plain zl4 row under another name —
-  # dropped as a FINDING, its ops line in the message. A failed scrape stays
-  # `?` on the line, as for every other counter: unknown, not zero. rr and
-  # churn rows are exempt by construction (the case matches bulk only).
-  case "$mode/$WORKLOAD" in
-    zl4zc/bulk|zl4zcb/bulk|zl4zc16/bulk|zl4zc32/bulk|zl4zc32s8/bulk)
-      case " $OPS " in
-        *" zerocopy_sends=0 "*)
-          echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2
-          return 1 ;;
-      esac ;;
-  esac
+  # The slot-intervention contract makes counter completeness, histogram
+  # identities, and health zeros row-validity conditions. Enforce them before
+  # any RESULT can reach threeway-rounds.sh's aggregates.
+  local ZCS ZNS ZC_HIST NS_HIST BP FIELD METRIC_VALUE
+  if is_zl4 "$mode" && [ "$WORKLOAD" = bulk ]; then
+    if [ "$OPS" = "?" ] || [ "$OPS" = "n/a" ]; then
+      echo "    !! FINDING $mode/bulk: complete ops scrape missing — run dropped" >&2
+      return 1
+    fi
+    ZCS=$(ops_value "$OPS" zerocopy_sends)
+    ZNS=$(ops_value "$OPS" zc_no_slot)
+    ZC_HIST=$(ops_value "$OPS" zc_size_zc_count)
+    NS_HIST=$(ops_value "$OPS" zc_size_no_slot_count)
+    BP=$(ops_value "$OPS" backpressure)
+    for METRIC_VALUE in "$ZCS" "$ZNS" "$ZC_HIST" "$NS_HIST" "$BP"; do
+      is_uint "$METRIC_VALUE" || { echo "    !! FINDING $mode/bulk: malformed required ops field (ops: $OPS) — run dropped" >&2; return 1; }
+    done
+    if [ "$ZC_HIST" != "$ZCS" ] || [ "$NS_HIST" != "$ZNS" ]; then
+      echo "    !! FINDING $mode/bulk: send-size histogram/scalar identity failed (zerocopy $ZC_HIST/$ZCS, no_slot $NS_HIST/$ZNS) — run dropped" >&2
+      return 1
+    fi
+    for FIELD in zc_enomem zc_unreported stale_gen stale_free bundle_desync cq_overflow sq_full; do
+      METRIC_VALUE=$(ops_value "$OPS" "$FIELD")
+      if ! is_uint "$METRIC_VALUE" || [ "$METRIC_VALUE" -ne 0 ]; then
+        echo "    !! FINDING $mode/bulk: required health counter $FIELD=${METRIC_VALUE:-missing} — run dropped" >&2
+        return 1
+      fi
+    done
+    case "$mode" in
+      zl4|zl4last)
+        [ "$ZNS" -eq 0 ] || { echo "    !! FINDING $mode/bulk: plain row reported zc_no_slot=$ZNS — run dropped" >&2; return 1; } ;;
+      zl4zc|zl4zcb|zl4zc16|zl4zc32|zl4zc32s8)
+        [ "$ZCS" -gt 0 ] || { echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2; return 1; } ;;
+    esac
+    LAST_BP=$BP
+  fi
 
   # Every generator must have produced its result line; a timed-out or crashed
   # one is missing evidence, not a zero, and the run is dropped as a FINDING.
@@ -446,14 +498,15 @@ median_of() {
 }
 
 run_case() {
-  local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=()
+  local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=() bps=()
   echo "  contender $mode ($WORKLOAD)"
   for r in $(seq 1 "$REPEATS"); do
-    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=
+    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=
     run_once "$mode" "$r"
     case $? in
       0) values+=("$LAST_VALUE"); effs+=("$LAST_EFF"); p50s+=("$LAST_P50")
-         p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU") ;;
+         p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU")
+         [ -n "$LAST_BP" ] && bps+=("$LAST_BP") ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
     esac
@@ -472,6 +525,7 @@ run_case() {
     [ "$WORKLOAD" = rr ] && echo "RESULTP999 $mode $(median_of "${p999s[@]}")"
   fi
   echo "RESULTCPU $mode $(median_of "${cpus[@]}")"
+  [ ${#bps[@]} -gt 0 ] && echo "RESULTBP $mode $(median_of "${bps[@]}")"
   echo
 }
 

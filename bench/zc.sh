@@ -36,8 +36,9 @@
 #   G  slot exhaustion (#72): one client closes its advertised receive
 #      window, then paces eligible echoes into zl4's send buffer while their
 #      notifications remain owed. A 64 B request/response control first
-#      proves sub-threshold sends count in neither outcome. This is a
-#      plumbing fixture, not a NIC price result.
+#      proves sub-threshold sends count in neither outcome. The fixture runs
+#      against both supported slot layouts; it is plumbing, not a NIC price
+#      result.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -47,7 +48,10 @@
 set -u
 cd "$(dirname "$0")"
 
-ZL4=../zig-out/bin/zl4
+ZL4=${ZL4:-../zig-out/bin/zl4}
+ZC_SLOTS=${ZC_SLOTS:-4}
+case "$ZC_SLOTS" in 4|8) ;; *) echo "ZC_SLOTS must be 4 or 8, got '$ZC_SLOTS'" >&2; exit 1 ;; esac
+ZCSLOT_BURSTS=$(( ZC_SLOTS * 2 ))
 BENCH=./bench
 STATS=http://127.0.0.1:9702/metrics
 PORT=8402
@@ -105,7 +109,11 @@ start_zl4() {
     ZLP=$!
     local i
     for i in $(seq 1 50); do
-        scrape > /dev/null && return 0
+        if scrape > /dev/null; then
+            grep -q "zero-copy transmit: $ZC_SLOTS notification slots per direction" "$LOGS/zl4-$1.log" \
+                || fail "zl4 did not report the expected $ZC_SLOTS-slot layout ($1)"
+            return 0
+        fi
         kill -0 $ZLP 2>/dev/null || { cat "$LOGS/zl4-$1.log"; fail "zl4 exited at startup ($1)"; }
         sleep 0.2
     done
@@ -140,8 +148,9 @@ for p in $BACK $VBACK; do
 done
 
 # --- Phase A: isolation and corruption -------------------------------------
-# Ten slow conns can pin up to 20 MiB of a 16 MiB arena, so exhaustion is
-# guaranteed rather than marginal and the victims must park.
+# At the four-slot floor ten slow connections can pin up to 20 MiB of a
+# 16 MiB arena, so exhaustion is guaranteed rather than marginal; eight
+# slots only strengthens that precondition.
 echo "=== phase A: 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ==="
 start_zl4 a
 $BENCH slowread $PORT 10 8388608 6000 fin > "$LOGS/a-slow.log" 2>&1 &
@@ -315,9 +324,10 @@ stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # zcslots closes one client's receive window with a sub-threshold prefill,
-# then sends eight paced 32 KiB bursts. TCP may segment or coalesce those into
-# a different number of relay decisions; the closed window keeps notifications
-# owed until an eligible decision observes all four slots occupied.
+# then sends twice the compiled slot count in paced 32 KiB bursts. TCP may
+# segment or coalesce those into a different number of relay decisions; the
+# closed window keeps notifications owed until an eligible decision observes
+# every slot occupied.
 echo "=== phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ==="
 start_zl4 g
 if ! $BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1; then
@@ -329,7 +339,7 @@ SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
 [ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
     [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
     fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
-if ! $BENCH zcslots $SLOTPORT > "$LOGS/g-slots.log" 2>&1; then
+if ! $BENCH zcslots $SLOTPORT "$ZCSLOT_BURSTS" > "$LOGS/g-slots.log" 2>&1; then
     cat "$LOGS/g-slots.log"
     fail "closed-window slot fixture failed"
 fi
@@ -341,7 +351,7 @@ cat "$LOGS/g-small.log" "$LOGS/g-slots.log"
 [ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible stream never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
 [ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
 [ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
-echo "FINDING #72-plumbing: zc_no_slot=$ZNS eligible sends copied after all four slots filled behind a closed loopback receive window (histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+echo "FINDING #72-plumbing(${ZC_SLOTS}-slot): zc_no_slot=$ZNS eligible sends copied after all $ZC_SLOTS slots filled behind a closed loopback receive window (bursts=$ZCSLOT_BURSTS; histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
 stop_zl4 g
 
 echo "zc rig complete; logs in $LOGS"

@@ -16,7 +16,7 @@
 //!   bench slowread <[host:]port> <conns> <bytes> <stall_ms> <fin|rst|hold>
 //!                                                       slow receiver: byte-verified
 //!                                                       echo, reads paused mid-stream
-//!   bench zcslots  <[host:]port>                        close the receive window,
+//!   bench zcslots  <[host:]port> [bursts]               close the receive window,
 //!                                                       then pace eligible echo data
 //!
 //! The address is what `server` binds and what every other mode connects to.
@@ -986,11 +986,10 @@ fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
 // closed-window zero-copy slot fixture (issue #72)
 // ---------------------------------------------------------------------------
 
-fn runZcSlots(port: u16) void {
+fn runZcSlots(port: u16, bursts: usize) void {
     const rcvbuf = 4096;
     const prefill = 12 << 10; // Below the fixture listener's 16 KiB threshold.
     const burst = 32 << 10;
-    const bursts = 8;
 
     const fd = tcpSocket();
     defer _ = linux.close(fd);
@@ -1295,7 +1294,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (std.mem.eql(u8, mode, "server")) runServer(port);
 
-    const a1 = std.fmt.parseInt(usize, args.next() orelse "1", 10) catch 1;
+    const a1_text = args.next();
+    const a1 = std.fmt.parseInt(usize, a1_text orelse "1", 10) catch 1;
     const a2 = std.fmt.parseInt(usize, args.next() orelse "0", 10) catch 0;
     const a3_given = args.next();
     const a3 = std.fmt.parseInt(u64, a3_given orelse "5", 10) catch 5;
@@ -1316,7 +1316,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     } else if (std.mem.eql(u8, mode, "idle")) {
         runIdle(port, a1, gpa) catch die("idle failed", .{});
     } else if (std.mem.eql(u8, mode, "zcslots")) {
-        runZcSlots(port);
+        const bursts = std.fmt.parseInt(usize, a1_text orelse "8", 10) catch
+            die("usage: bench zcslots <[host:]port> [bursts]", .{});
+        if (bursts == 0) die("zcslots bursts must be positive", .{});
+        runZcSlots(port, bursts);
     } else if (std.mem.eql(u8, mode, "slowread")) {
         const end_s = args.next() orelse "fin";
         const end: End = if (std.mem.eql(u8, end_s, "rst"))
