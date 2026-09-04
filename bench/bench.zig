@@ -1007,7 +1007,7 @@ fn runZcSlots(port: u16, bursts: usize) void {
         // Pacing keeps the whole fixture from becoming one backlog arrival;
         // TCP segmentation still decides the relay send boundaries. The
         // closed window keeps notifications owed across those decisions.
-        sleepMs(100);
+        sleepMs(10);
     }
     sleepMs(500);
 
