@@ -434,8 +434,9 @@ a slot averaged 364-375 KiB against 278-283 KiB for sends that got one,
 and 67-70% were above 256 KiB. That confirms substantial slot pressure and
 large denied sends, but the committed prediction required 32 KiB's median
 slot loss to exceed 64 KiB's by 0.10; it exceeded it by only 0.035. The
-result therefore does not close #65's coalescing decision or authorize a
-larger slot count. What the knob costs on writes between those sizes —
+committed rule defines no branch for that mixed combination, so the sitting
+takes no causal or mechanism verdict; #65 needs an amended plan before
+another action. What the knob costs on writes between those sizes —
 larger than a 64 B exchange, smaller than a saturated bulk stream — where
 page pinning is expected to cost more than the copy, is still unmeasured. Start at 64k for large objects; lower is measured not to
 help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +

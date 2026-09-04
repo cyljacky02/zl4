@@ -30,10 +30,11 @@ observations exceeded 256 KiB. N4 and N5 held; all 15 rows were clean.
 
 The cap therefore binds and the 32 KiB sends denied a slot are large, but
 the threshold contrast the committed causal rule required is not there.
-That rule closes #65's coalescing item only if N1, N2 and N3 all hold. This
-mixed result neither closes #65 nor authorizes coalescing or a larger
-`ZC_SLOTS`; the 64 KiB recommendation remains unchanged. Raw rows and the
-arithmetic are in `docs/research/data/2026-09-04c-linode/`.
+The rule has no branch for N1 and N3 holding while N2 is mixed. No causal
+verdict or mechanism decision is taken from this sitting. Issue #65 remains
+open and its plan must be amended before another action; the sitting makes
+no change to the existing 64 KiB recommendation. Raw rows and the arithmetic
+are in `docs/research/data/2026-09-04c-linode/`.
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
@@ -145,9 +146,9 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   by the non-monotone share, since a rule that coalesces more before
   sending would make larger chains that meet the same four-slot cap.
   Building it then would have meant building against a mechanism nothing
-  counted. Issue #72 instrumented that mechanism; its first NIC reading is
-  mixed under the committed rule, so the coalescing decision remains open
-  on #65.
+  counted. Issue #72 instrumented that mechanism; its first NIC reading gave
+  a mixed N2 combination for which the committed rule defines no branch.
+  No causal or mechanism verdict is taken until #65's plan is amended.
 
 ## Scope deliberately not taken
 
