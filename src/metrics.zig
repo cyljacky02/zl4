@@ -116,7 +116,9 @@ pub const Stats = struct {
     /// spills past the tail skb attaches its notification to the fresh
     /// skb and reports normally. On a NIC the linked case is what this
     /// counts — 0.5–1.8% of sends on the 2026-09-04 rental against a
-    /// kernel-probed copy count of zero (ADR-0023) — and on loopback it
+    /// kernel-probed copy count of zero (ADR-0023); 4.3–4.7% at a 32 KiB
+    /// threshold and 17.4–17.8% at 16 KiB on that rig's second rental,
+    /// unprobed, read the same way (ADR-0024) — and on loopback it
     /// equals `zerocopy_sends − zc_enomem`: a send the kernel refused with
     /// ENOMEM posts a notification too, reporting the bit for pages that
     /// were never used, and that is not a copy and is not counted (#61).
