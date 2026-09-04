@@ -116,5 +116,6 @@ only with a non-null skb, `io_link_skb`'s head/next insertion and the
 recursive head release) and diffed against v6.17 and master: the same
 logic in all three. Every figure in the table and the bullets is quoted
 from `tw-bulk.log`'s `AGG RESULTEFF` lines, `tw-bulk-full.log`'s
-per-round `RESULTEFF` and `ops` lines, `tw-rr256.log` and `zcprobe.log` in
-the data directory; the tally on #59 quotes the same lines.
+per-round `RESULT`, `RESULTEFF` and `ops` lines, `tw-rr256.log` and
+`zcprobe.log` in the data directory; the tally on #59 quotes the same
+lines.

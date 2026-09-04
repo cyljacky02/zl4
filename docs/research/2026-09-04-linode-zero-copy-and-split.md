@@ -57,8 +57,8 @@ and once with the mid-run `ss` sampler.
 5. **The rr c256 p99.9 is a 230–243 ms steady-state mode that the rig does
    not explain.** Present in all sixteen generators of every nginx and
    haproxy row and in 0–9 of sixteen in the zl4-family rows, with the other
-   generators between 38 and 201 ms (mostly 38–80; 74–153 ms in round 1's
-   zl4 row, 152–201 ms in round 3's zl4last row). Not RTO (proxy
+   generators between 38 and 196 ms (38–116 in most rows; 74–153 ms in
+   round 1's zl4 row, 152–196 ms in round 3's zl4last row). Not RTO (proxy
    `TCPTimeouts` 0–32 in fourteen of fifteen rows and 403 in one, where
    thousands of samples would be needed), not the `ss` sampler (both probe
    invocations, with and without it, had no generator in the mode 70
