@@ -1,7 +1,7 @@
 name: zc-rig
 
 # Runs bench/zc.sh — the zero-copy defect rig for issues #20, #21, #24 and,
-# in its phase F, #61 — on loopback. Loopback is the right host for the
+# in phase A, #72; phase F covers #61. Loopback is the right host for the
 # defects: a stalled reader closes its receive window, the sender's unsent
 # segments sit in its write queue still referencing zl4's pages, and the
 # notification is withheld exactly as a slow remote peer withholds it, with
@@ -12,8 +12,10 @@ name: zc-rig
 # throughput is a pin plus a kernel copy, never zero-copy. It is the right
 # host for #61's ENOMEM backoff: the refusal is memlock accounting on the
 # sending side, charged to the runner user, and phase F lowers that limit
-# on purpose. FINDING lines in the output are results either way; the job
-# fails only when the rig itself is broken.
+# on purpose. It also pins #72's eligibility and no-free-slot plumbing even
+# though only a NIC can test that issue's causal prediction. FINDING lines
+# in the output are results either way; the job fails only when the rig
+# itself is broken.
 
 on:
   workflow_dispatch:

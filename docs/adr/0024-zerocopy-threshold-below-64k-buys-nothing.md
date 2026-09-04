@@ -1,4 +1,4 @@
-# `zerocopy_min` below 64 KiB measured on a NIC: 32 KiB and 16 KiB buy nothing per core and carry *fewer* zero-copy bytes; the README keeps 64k, and the four-slot send cap is the reading of why, uncounted
+# `zerocopy_min` below 64 KiB measured on a NIC: 32 KiB and 16 KiB buy nothing per core and carry *fewer* zero-copy bytes; the README keeps 64k, and the four-slot send cap is the reading of why, now instrumented for a future NIC row
 
 ADR-0023 measured one threshold, 64 KiB, and found half the relayed bytes
 still copying through sends below it; the obvious next move was a lower
@@ -6,6 +6,14 @@ threshold to reach the other half. Issue #65 committed the program,
 predictions P1–P8 and the decision rule before the instance existed (the
 numbering below is #65's); `docs/research/data/2026-09-04b-linode/` holds
 the logs; the tally is a comment on #65.
+
+**Instrumented 2026-09-04 (issue #72), without a new NIC row:**
+`zl4_zc_no_slot` now counts an otherwise eligible send that copies because
+all four slots have notifications owed, excluding sub-threshold and ENOMEM
+backoff sends. `zl4_zc_send_size_bytes` is the matching cumulative
+histogram, split between `zerocopy` and `no_slot`. The loopback rig pins the
+eligibility and slot path; only a NIC row can test this ADR's causal reading,
+so the decision and its uncertainty are unchanged.
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
@@ -63,10 +71,11 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   the NIC has transmitted it, behind a full socket send queue; smaller
   eligible sends take the slots more often and hold them for the same
   queue latency, and the large chains that arrive meanwhile — the 450 KB
-  sends that carried the 64 KiB row's share — copy. That is a reading of
-  the code against the rows, not a measurement: nothing counts the
-  no-free-slot case. The counter is the next rig item on #65, before any
-  further threshold row or a larger `ZC_SLOTS`.
+  sends that carried the 64 KiB row's share — copy. At the time of this
+  measurement that was a reading of the code against the rows, not a
+  measurement: nothing counted the no-free-slot case. Issue #72 now
+  instruments it, before any further threshold row or a larger `ZC_SLOTS`;
+  its first NIC reading is still pending.
 - **The per-core figure did not move (P2 failed).** P2 asked `zl4zc32` to
   beat `zl4zc` per core in every round it shared, with a *median* gain of
   +5 to +10%; the rows gave −5.5 / +2.5 / +1.6 and a median gap of
@@ -113,13 +122,15 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   P1 means the bytes are in partial buffers under 32 KiB — is contradicted
   by the non-monotone share, since a rule that coalesces more before
   sending would make larger chains that meet the same four-slot cap.
-  Building it now would be building against a mechanism nothing has
-  counted, so the decision waits on the no-free-slot counter.
+  Building it then would have meant building against a mechanism nothing
+  counted. Issue #72 now instruments that mechanism, and the coalescing
+  decision waits on the counter's first NIC reading.
 
 ## Scope deliberately not taken
 
 A larger `ZC_SLOTS` (a code change with a memory and pin cost per
-direction, not measured without the counter that says the cap binds);
+direction, not measured without a NIC counter reading that says the cap
+binds);
 `recv_bundle` combinations at the lower thresholds; registered buffers;
 zcrx and a physical NIC (#38); churn.
 
@@ -127,7 +138,10 @@ zcrx and a physical NIC (#38); churn.
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
 bit is clear; `ZC_SLOTS = 4` at line 42, moved there from 37 by the
-comment 60e9b40 added just above it). Every figure in the tables and the
+comment 60e9b40 added just above it). Issue #72 subsequently names that
+eligibility predicate in `kick` and records either `zerocopy` or `no_slot`
+with the same chain total after a send SQE is prepared; the ENOMEM backoff
+remains outside the predicate. Every figure in the tables and the
 bullets is quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
 `tw-rr256.log`, in the data directory; the ratios (mean send, partial and

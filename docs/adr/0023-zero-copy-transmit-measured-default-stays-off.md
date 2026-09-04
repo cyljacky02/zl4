@@ -64,7 +64,8 @@ against that; the medians are not.
   whole of it — lowering the threshold to 32 KiB *lowered* the share to
   0.40, which no static distribution of arrival sizes can do. ADR-0024
   reads the four-slot send cap in `kick` as what those bytes meet instead,
-  a reading, since the case is uncounted.)
+  a reading. Issue #72 now instruments the case, but no NIC row has read
+  the counter yet.)
   `zc_partial` was 13–21% of zero-copy sends on top. The +13.1% is what half
   a share bought; per zero-copied byte it is about twice the plan's centre,
   which assumed the whole send-side copy removed (#59's reading of the
@@ -75,7 +76,8 @@ against that; the medians are not.
   this program measured one value, the README's. (2026-09-04, the second
   rental: 32 KiB and 16 KiB measured, ADR-0024 — neither moved the per-core
   figure and both carried *fewer* zero-copy bytes; the four-slot cap in
-  `kick` is the reading, and the coalescing rule waits on a counter for it.)
+  `kick` is the reading, and the coalescing rule waits on issue #72's
+  counter being read on a NIC.)
 - **`zl4_zc_copied` on a NIC counts linked notifications, not copies (P2
   failed as written).** It read 0.5–1.8% of sends in every zero-copy row.
   A bpftrace probe on the proxy (deviation 5 on #59, `zcprobe.log`) through
