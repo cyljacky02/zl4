@@ -33,6 +33,36 @@ pub const Gauge = struct {
     }
 };
 
+pub const ZcSendPath = enum(u1) { zerocopy, no_slot };
+
+const ZC_SEND_PATHS = [_]ZcSendPath{ .zerocopy, .no_slot };
+const ZC_SEND_SIZE_UPPER_BOUNDS = [_]usize{
+    16 * 1024,
+    32 * 1024,
+    64 * 1024,
+    128 * 1024,
+    256 * 1024,
+    512 * 1024,
+    1024 * 1024,
+};
+const ZC_SEND_SIZE_BINS = ZC_SEND_SIZE_UPPER_BOUNDS.len + 1;
+
+/// Non-cumulative per-worker bins. Prometheus's cumulative buckets are built
+/// while the registry is read, keeping each hot-path observation to one bin
+/// increment and one sum addition.
+const ZcSendSizes = struct {
+    bins: [ZC_SEND_PATHS.len][ZC_SEND_SIZE_BINS]Counter = @splat(@splat(.{})),
+    sums: [ZC_SEND_PATHS.len]Counter = @splat(.{}),
+
+    inline fn observe(self: *ZcSendSizes, path: ZcSendPath, total: usize) void {
+        const p: usize = @intFromEnum(path);
+        var bin: usize = 0;
+        while (bin < ZC_SEND_SIZE_UPPER_BOUNDS.len and total > ZC_SEND_SIZE_UPPER_BOUNDS[bin]) : (bin += 1) {}
+        self.bins[p][bin].inc();
+        self.sums[p].add(@intCast(total));
+    }
+};
+
 /// One per worker, cache-line isolated so worker N never dirties worker M's line.
 pub const Stats = struct {
     conns_accepted: Counter = .{},
@@ -57,6 +87,12 @@ pub const Stats = struct {
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
     zerocopy_sends: Counter = .{},
+    /// Otherwise eligible zero-copy sends issued through the copying path
+    /// because every per-direction slot still had a notification owed. Sends
+    /// below `zerocopy_min` and sends held off by `zc_backoff` count in neither
+    /// this counter nor the associated send-size histogram (issue #72).
+    zc_no_slot: Counter = .{},
+    zc_send_sizes: ZcSendSizes = .{},
     /// Payload bytes pinned by in-flight zero-copy sends, parked on a slot
     /// chain awaiting the kernel's notification; `up` is client→upstream.
     /// Counted inside `recv_high`'s backlog bound since the issue #20 fix,
@@ -185,11 +221,19 @@ pub const Stats = struct {
     /// because RSS spreads each worker's connections over all of them.
     napi_ids_tracked: Counter = .{},
 
-    // 40 counter/gauge fields — this pad excluded — fill five cache lines
-    // exactly, so the pad is empty. The mod keeps a perfectly-aligned
-    // count at zero pad. The count is by hand because the struct cannot
-    // introspect itself mid-definition; the size test below is the guard.
-    _pad: [(64 - ((40 * 8) % 64)) % 64]u8 = undefined,
+    // 41 scalar counter/gauge fields plus the histogram's 18 counter words —
+    // this pad excluded — occupy 472 bytes. The count is by hand because the
+    // struct cannot introspect itself mid-definition; the size test below is
+    // the guard against a missed update.
+    _pad: [(64 - ((59 * 8) % 64)) % 64]u8 = undefined,
+
+    pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, total: usize) void {
+        switch (path) {
+            .zerocopy => self.zerocopy_sends.inc(),
+            .no_slot => self.zc_no_slot.inc(),
+        }
+        self.zc_send_sizes.observe(path, total);
+    }
 };
 
 pub const Registry = struct {
@@ -246,6 +290,72 @@ fn fieldTotal(reg: *const Registry, comptime f: Field) i128 {
     return total;
 }
 
+const ZcSendSizeTotals = struct {
+    bins: [ZC_SEND_PATHS.len][ZC_SEND_SIZE_BINS]u128 = @splat(@splat(0)),
+    sums: [ZC_SEND_PATHS.len]u128 = @splat(0),
+};
+
+fn zcSendSizeTotals(reg: *const Registry) ZcSendSizeTotals {
+    var totals = ZcSendSizeTotals{};
+    for (reg.workers) |*w| {
+        for (ZC_SEND_PATHS, 0..) |_, p| {
+            for (0..ZC_SEND_SIZE_BINS) |bin| totals.bins[p][bin] += w.zc_send_sizes.bins[p][bin].get();
+            totals.sums[p] += w.zc_send_sizes.sums[p].get();
+        }
+    }
+    return totals;
+}
+
+fn renderZcSendSizeHistogram(reg: *const Registry, buf: []u8) ?usize {
+    const totals = zcSendSizeTotals(reg);
+    var n: usize = 0;
+    n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_zc_send_size_bytes histogram\n", .{}) catch return null).len;
+    for (ZC_SEND_PATHS, 0..) |path, p| {
+        var cumulative: u128 = 0;
+        for (ZC_SEND_SIZE_UPPER_BOUNDS, 0..) |upper, bin| {
+            cumulative += totals.bins[p][bin];
+            n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"{d}\"}} {d}\n", .{
+                @tagName(path), upper, cumulative,
+            }) catch return null).len;
+        }
+        cumulative += totals.bins[p][ZC_SEND_SIZE_UPPER_BOUNDS.len];
+        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"+Inf\"}} {d}\n", .{
+            @tagName(path), cumulative,
+        }) catch return null).len;
+        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_sum{{path=\"{s}\"}} {d}\n", .{
+            @tagName(path), totals.sums[p],
+        }) catch return null).len;
+        n += (std.fmt.bufPrint(buf[n..], "zl4_zc_send_size_bytes_count{{path=\"{s}\"}} {d}\n", .{
+            @tagName(path), cumulative,
+        }) catch return null).len;
+    }
+    return n;
+}
+
+fn logZcSendSizeHistogramTo(reg: *const Registry, fd: sys.fd_t) void {
+    const totals = zcSendSizeTotals(reg);
+    sys.infoTo(fd, "# TYPE zl4_zc_send_size_bytes histogram", .{});
+    for (ZC_SEND_PATHS, 0..) |path, p| {
+        var cumulative: u128 = 0;
+        for (ZC_SEND_SIZE_UPPER_BOUNDS, 0..) |upper, bin| {
+            cumulative += totals.bins[p][bin];
+            sys.infoTo(fd, "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"{d}\"}} {d}", .{
+                @tagName(path), upper, cumulative,
+            });
+        }
+        cumulative += totals.bins[p][ZC_SEND_SIZE_UPPER_BOUNDS.len];
+        sys.infoTo(fd, "zl4_zc_send_size_bytes_bucket{{path=\"{s}\",le=\"+Inf\"}} {d}", .{
+            @tagName(path), cumulative,
+        });
+        sys.infoTo(fd, "zl4_zc_send_size_bytes_sum{{path=\"{s}\"}} {d}", .{
+            @tagName(path), totals.sums[p],
+        });
+        sys.infoTo(fd, "zl4_zc_send_size_bytes_count{{path=\"{s}\"}} {d}", .{
+            @tagName(path), cumulative,
+        });
+    }
+}
+
 /// Render the Prometheus text exposition into `buf`.
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
@@ -261,6 +371,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
             f.name, kind_txt, f.name, total,
         }) catch return buf[0..n]).len;
     }
+    n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -294,6 +405,7 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "# TYPE zl4_{s} {s}", .{ f.name, kind_txt });
         sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
     }
+    logZcSendSizeHistogramTo(reg, fd);
 
     sys.infoTo(fd, "# TYPE zl4_worker_conns_active gauge", .{});
     for (reg.workers, 0..) |*w, i| {
@@ -393,6 +505,30 @@ test "render produces one line per counter" {
     const out = render(&reg, &buf);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_accepted 12\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 3\n") != null);
+}
+
+test "render exposes eligible send sizes by zero-copy outcome" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].recordZcSend(.zerocopy, 16 * 1024);
+    workers[1].recordZcSend(.zerocopy, 200 * 1024);
+    workers[0].recordZcSend(.no_slot, 64 * 1024);
+    workers[1].recordZcSend(.no_slot, 600 * 1024);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zerocopy_sends 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_no_slot 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"16384\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"262144\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"+Inf\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_sum{path=\"zerocopy\"} 221184\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_count{path=\"zerocopy\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"65536\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"524288\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"1048576\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_sum{path=\"no_slot\"} 679936\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_count{path=\"no_slot\"} 2\n") != null);
 }
 
 test "final counters log reaches the last registry series" {
