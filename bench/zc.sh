@@ -77,7 +77,10 @@ metric() { scrape | awk -v k="zl4_$1" '$1==k {print $2}'; }
 # excess of zc_copied over (zerocopy_sends - zc_enomem) is the number of
 # refused sends whose notification was counted as a copy. It reads
 # zc_enomem while refusals count (before the fix) and 0 once they do not;
-# with zc_enomem=0 it says nothing about #61 either way.
+# with zc_enomem=0 it says nothing about #61 either way, and it also reads
+# 0 on a kernel that never flushes a refused send's notification (no F_MORE
+# on the failure CQE; 6.12 and 6.17 both do), so a lone 0 is read against a
+# before row on the same kernel — 174,797 on run 33861019106.
 identity_line() {
     local excess=$(( ${3:-0} - (${2:-0} - ${4:-0}) ))
     echo "FINDING #61-identity($1): zc_copied - (zerocopy_sends - zc_enomem) = $excess (zerocopy_sends=${2:-?} zc_copied=${3:-?} zc_enomem=${4:-?}; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)"
@@ -86,14 +89,15 @@ identity_line() {
 # start_zl4 PHASE [MEMLOCK-KIB]: with a limit, zl4 starts under that
 # RLIMIT_MEMLOCK, soft and hard both (bash's ulimit sets both when given
 # neither -H nor -S; -H alone left the soft limit above the new hard one,
-# which setrlimit refuses with EINVAL — run 33860727017). Lowering needs no
-# privilege, and zl4's startup raise of soft to hard is then a no-op.
+# which setrlimit refuses with EINVAL, so bash's builtin failed and zl4
+# was never started — run 33860727017). Lowering needs no privilege, and
+# zl4's startup raise of soft to hard is then a no-op. A failed ulimit
+# ends the subshell before the exec, and the startup wait reports it.
 start_zl4() {
-    if [ -n "${2:-}" ]; then
-        (ulimit -l "$2" && exec $ZL4 -c conf/zl4-zc.conf) > "$LOGS/zl4-$1.log" 2>&1 &
-    else
-        $ZL4 -c conf/zl4-zc.conf > "$LOGS/zl4-$1.log" 2>&1 &
-    fi
+    (
+        if [ -n "${2:-}" ]; then ulimit -l "$2" || exit 1; fi
+        exec $ZL4 -c conf/zl4-zc.conf
+    ) > "$LOGS/zl4-$1.log" 2>&1 &
     ZLP=$!
     local i
     for i in $(seq 1 50); do
