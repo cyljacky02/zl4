@@ -120,11 +120,23 @@ for r in $(seq 1 "$ROUNDS"); do
             bad[m] = 1
           }
         }
+        # The slot intervention is a matched comparison. If one treatment
+        # binary is absent or fails its row gate, neither treatment row from
+        # that round may enter the medians; otherwise the two medians could be
+        # built from different physical rounds and acquire a false sign.
+        pair_bad = 0
+        if (!("zl4zc32" in throughput) || !("zl4zc32s8" in throughput)) {
+          printf "!! round %d: intervention pair incomplete; both slot rows discarded\n", round
+          pair_bad = 1
+        } else if (("zl4zc32" in bad) || ("zl4zc32s8" in bad)) {
+          printf "!! round %d: intervention pair failed a validity gate; both slot rows discarded\n", round
+          pair_bad = 1
+        }
         for (i = 1; i <= NR; i++) {
           if (line[i] ~ /^!!/ || line[i] ~ /^        !!/) print line[i]
           if (line[i] !~ /^RESULT/) continue
           split(line[i], field, " "); m = field[2]
-          if (!bad_round && !(m in bad)) print line[i]
+          if (!bad_round && !(m in bad) && !(pair_bad && (m == "zl4zc32" || m == "zl4zc32s8"))) print line[i]
         }
       }
     ' "$ROUND" > "$VALID"
@@ -143,6 +155,19 @@ case "$WORKLOAD" in
 esac
 
 echo
+if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
+  PAIR_COUNTS=$(awk '
+    /^RESULT / && ($2 == "zl4zc32" || $2 == "zl4zc32s8") { n[$2]++ }
+    END { print n["zl4zc32"] + 0, n["zl4zc32s8"] + 0 }
+  ' "$OUT")
+  read -r N4 N8 <<< "$PAIR_COUNTS"
+  if [ "${N4:-0}" -lt 3 ] || [ "${N8:-0}" -lt 3 ] || [ "$N4" -ne "$N8" ]; then
+    echo "!! intervention aggregate withheld: need at least 3 matched 4/8-slot rounds, got 4-slot=$N4 8-slot=$N8" >&2
+    rm -f "$OUT"
+    exit 1
+  fi
+fi
+
 echo "=== $ROUNDS fresh invocations, $WORKLOAD at $W workers, over a NIC ==="
 echo "contenders: $TABLE"
 for METRIC in RESULT RESULTEFF RESULTP50 RESULTP99 RESULTP999 RESULTCPU; do

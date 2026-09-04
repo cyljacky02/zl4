@@ -625,6 +625,13 @@ ops)
         missing = 1
       }
     }
+    function require_uint(key) {
+      require_metric(key)
+      if ((key in v) && v[key] !~ /^[0-9]+$/) {
+        print "scrape malformed required metric " key "=" v[key] > "/dev/stderr"
+        missing = 1
+      }
+    }
     function zc_bucket(path, le) {
       return v["zl4_zc_send_size_bytes_bucket{path=\"" path "\",le=\"" le "\"}"] + 0
     }
@@ -633,8 +640,8 @@ ops)
     }
     /^zl4_/ { v[$1] = $2 }
     END {
-      require_metric("zl4_cqes")
-      require_metric("zl4_zc_no_slot")
+      for (i = 1; i <= split("cqes recv_bundles recv_bundle_bufs bundle_desync stale_gen stale_free bufs_held buf_exhausted backpressure cq_overflow sq_full napi_ids_tracked zerocopy_sends zc_bytes zc_copied zc_unreported zc_enomem zc_partial zc_held_up zc_held_down zc_no_slot bytes_up bytes_down", required, " "); i++)
+        require_uint("zl4_" required[i])
       npaths = split("zerocopy no_slot", paths, " ")
       nles = split("16384 32768 65536 131072 262144 524288 1048576 +Inf", les, " ")
       for (p = 1; p <= npaths; p++) {
