@@ -21,7 +21,7 @@ pub const page_size = std.heap.page_size_min;
 pub const Level = enum(u8) { err = 0, warn = 1, info = 2, debug = 3 };
 pub var level: Level = .info;
 
-fn emit(comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
+fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
     @memcpy(buf[0..tag.len], tag);
     var n: usize = tag.len;
@@ -37,7 +37,11 @@ fn emit(comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void 
         buf[n] = '\n';
         n += 1;
     }
-    _ = linux.write(2, &buf, n);
+    _ = linux.write(fd, &buf, n);
+}
+
+fn emit(comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
+    emitTo(2, tag, fmt, args);
 }
 
 pub fn err(comptime fmt: []const u8, args: anytype) void {
@@ -873,6 +877,27 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "an oversized final counters block is logged intact" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var fds: [2]fd_t = undefined;
+    try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    const payload: [4096]u8 = @splat('x');
+    emitTo(fds[1], "[info ] ", "final counters:\n{s}", .{&payload});
+
+    var got: [8192]u8 = undefined;
+    const rc = linux.read(fds[0], &got, got.len);
+    try std.testing.expectEqual(E.SUCCESS, linux.errno(rc));
+    const out = got[0..rc];
+    try std.testing.expect(std.mem.indexOf(u8, out, "<message truncated>") == null);
+    const prefix = "[info ] final counters:\n";
+    try std.testing.expectEqualStrings(prefix, out[0..prefix.len]);
+    try std.testing.expectEqual(prefix.len + payload.len + 1, out.len);
 }
 
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
