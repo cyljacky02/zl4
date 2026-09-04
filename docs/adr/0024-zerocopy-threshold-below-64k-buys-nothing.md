@@ -47,14 +47,15 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   rows).** P1 put `zl4zc32` at 0.85–0.95 and `zl4zc16` at ≥ 0.95, on a
   static picture of the send-size distribution: every send above the new
   threshold that the old one copied would go zero-copy. The rows read 0.40
-  and 0.43 against 0.49 at 64 KiB — 13.2 / 11.2 / 11.4 GB per run *moved
-  from zero-copy to copy* at 32 KiB. The smoke pass had shown it already,
+  and 0.43 against 0.49 at 64 KiB — 13.2 / 11.1 / 11.4 GB per run *moved
+  from zero-copy to copy* at 32 KiB. A static distribution cannot do
+  that; the distribution moves with the threshold, or something caps the
+  zero-copy path. The smoke pass had pointed at P1's failure already,
   unremarked at the time: its two 64 MB bulk invocations read 0.554 at
-  16 KiB and 0.446 at 32 KiB, non-monotone before a single row ran (the
-  note committing the smoke pass called those shares a first look at P1
-  and not scored, which is why they were not). A static distribution
-  cannot do that; the distribution moves with the threshold, or something
-  caps the zero-copy path. The cap
+  16 KiB and 0.446 at 32 KiB, both far under P1's 0.95 and 0.85 floors
+  before a row ran (it ran no 64 KiB bulk, so the smoke could not show
+  the fall against 64 KiB; the note committing it called those shares a
+  first look at P1 and not scored, which is why they were not). The cap
   is in `src/tcp.zig`'s `kick`: a direction has `ZC_SLOTS = 4` zero-copy
   sends in flight at most, a slot is free only when its notification has
   arrived, and a chain that finds all four owed is sent copying whatever
@@ -66,10 +67,10 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   the code against the rows, not a measurement: nothing counts the
   no-free-slot case. The counter is the next rig item on #65, before any
   further threshold row or a larger `ZC_SLOTS`.
-- **The per-core figure did not move (P2 failed).** P2 predicted +5 to
-  +10% for 32 KiB over 64 KiB in every round; the rows gave −5.5 / +2.5 /
-  +1.6 and a median gap of +0.0%, the outcome P2 named as falsifying the
-  mechanism ("the second half of the share is the same copy removed"):
+- **The per-core figure did not move (P2 failed).** P2 asked `zl4zc32` to
+  beat `zl4zc` per core in every round it shared, with a *median* gain of
+  +5 to +10%; the rows gave −5.5 / +2.5 / +1.6 and a median gap of
+  +0.0%, the outcome P2 named as falsifying the mechanism ("the second half of the share is the same copy removed"):
   there was no second half. 16 KiB landed within ±4% of 32 KiB as
   predicted (−2.5%), for the wrong reason — its share was lower too.
   **Two of P2's three outcomes fired at once, and they disagree.** Outcome
@@ -86,20 +87,21 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
 - **The send count barely rose (P3 failed).** 1.33 / 1.45 / 1.35× at
   32 KiB and 2.40 / 2.39 / 2.60× at 16 KiB against a predicted 6–20×; the
   mean zero-copy send fell to 263–275 and 151–166 KB against a predicted
-  40–100 KB. The sends the
-  lower thresholds admitted were few, and the zero-copy volume they added
-  was less than the volume the slot cap took away.
+  40–100 KB. The sends the lower thresholds admitted were few, and the
+  zero-copy volume they added was less than the volume the slot cap took
+  away.
 - **Partials fell (P4 held)**: 6.5–11.8% and 4.1–5.4% of zero-copy sends
   against 13.8–16.1% at 64 KiB.
 - **P5 FAILED on its `zc_copied` clause; every other cost clause clean.**
-  No zero-copy row below 880 MB/s; `backpressure` 0.93–1.00× the same
+  No zero-copy row below 880 MB/s; `backpressure` 0.93–1.01× the same
   round's zl4; `bufs_held`, `zc_held`, `zc_enomem`, `stale_*`,
-  `bundle_desync`, `cq_overflow`, `sq_full` zero in every row. `zc_copied` read 4.3–4.7% of sends at
-  32 KiB and 17.4–17.8% at 16 KiB against the predicted 0.5–2%: read with
-  ADR-0023's kernel probe, these are linked notifications (a send whose
-  pages went wholly into the previous send's unsent tail skb), which a
-  smaller send does more often; this rental ran no probe, so that is the
-  reading, not a count of copies.
+  `bundle_desync`, `cq_overflow`, `sq_full` zero in every row.
+  `zc_copied` read 4.3–4.7% of sends at 32 KiB and 17.4–17.8% at 16 KiB
+  against the predicted 0.5–2%: read with ADR-0023's kernel probe, these
+  are linked notifications (a send whose pages went wholly into the
+  previous send's unsent tail skb), which a smaller send does more often;
+  this rental ran no probe, so that is the reading, not a count of
+  copies.
 - **On 64 B rr the 32 KiB knob is inert (P6 held)**: no zero-copy send in
   any of its three rows, +1.6% per core against zl4 (rounds +0.7 / −2.8 /
   +5.5). **Brackets (P7)**: bulk round 1 outside ±10% (+10.9%, the cold
@@ -124,9 +126,9 @@ zcrx and a physical NIC (#38); churn.
 **Revalidated on writing (2026-09-04):** the slot mechanism was read at
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
-bit is clear; `ZC_SLOTS = 4` at line 42, which this commit's own comment
-insertion moved from 37). Every figure in the tables and the bullets is
-quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
+bit is clear; `ZC_SLOTS = 4` at line 42, moved there from 37 by the
+comment 60e9b40 added just above it). Every figure in the tables and the
+bullets is quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
 `tw-rr256.log`, in the data directory; the ratios (mean send, partial and
 copied shares, per-round gaps) are arithmetic on those lines and the tally
