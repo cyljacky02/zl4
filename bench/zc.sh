@@ -320,13 +320,19 @@ stop_zl4 f
 # owed until an eligible decision observes all four slots occupied.
 echo "=== phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ==="
 start_zl4 g
-$BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1
+if ! $BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1; then
+    cat "$LOGS/g-small.log"
+    fail "64 B eligibility control failed"
+fi
 SMALL_ZCS=$(metric zerocopy_sends); SMALL_ZNS=$(metric zc_no_slot)
 SMALL_ZC_HIST=$(hist_count zerocopy); SMALL_NS_HIST=$(hist_count no_slot)
 [ "${SMALL_ZCS:-0}" -eq 0 ] && [ "${SMALL_ZNS:-0}" -eq 0 ] && \
     [ "${SMALL_ZC_HIST:-0}" -eq 0 ] && [ "${SMALL_NS_HIST:-0}" -eq 0 ] || \
     fail "64 B request/response crossed the zero-copy eligibility gate (zerocopy_sends=${SMALL_ZCS:-missing} zc_no_slot=${SMALL_ZNS:-missing} zc_hist=${SMALL_ZC_HIST:-missing} no_slot_hist=${SMALL_NS_HIST:-missing})"
-$BENCH zcslots $SLOTPORT > "$LOGS/g-slots.log" 2>&1
+if ! $BENCH zcslots $SLOTPORT > "$LOGS/g-slots.log" 2>&1; then
+    cat "$LOGS/g-slots.log"
+    fail "closed-window slot fixture failed"
+fi
 ZCS=$(metric zerocopy_sends); ZNS=$(metric zc_no_slot); ZEN=$(metric zc_enomem)
 ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
 cat "$LOGS/g-small.log" "$LOGS/g-slots.log"
