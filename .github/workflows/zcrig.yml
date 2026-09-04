@@ -1,7 +1,7 @@
 name: zc-rig
 
 # Runs bench/zc.sh — the zero-copy defect rig for issues #20, #21, #24 and,
-# in phase A, #72; phase F covers #61. Loopback is the right host for the
+# in phase G, #72; phase F covers #61. Loopback is the right host for the
 # defects: a stalled reader closes its receive window, the sender's unsent
 # segments sit in its write queue still referencing zl4's pages, and the
 # notification is withheld exactly as a slow remote peer withholds it, with
