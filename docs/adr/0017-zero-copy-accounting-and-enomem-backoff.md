@@ -87,7 +87,14 @@ the deferred copy msg_zerocopy.rst documents — and the first reading of
 24,775 sends. Phase E prices the pins, the notifications and a kernel
 copy against the plain path's copy, on both sides of this A/B alike; the
 comparison stands, and what it says about `zerocopy_min` on a NIC is
-nothing.)*
+nothing.)* *(Annotated 2026-09-04, ADR-0023: on the NIC the same counter
+reads 0.5–1.8% of sends and none of it is a copy — a bpftrace probe on the
+rental's 6.12.88 counted zero calls to `skb_copy_ubufs` and no notification
+completed with `success == false` while zl4 counted 91 of 10,210 sends
+copied; the 91 are notifications `io_link_skb` linked behind the previous
+send's, which `io_notif_tw_complete` reports as copied because their
+`zc_used` is never set. The loopback reading above is unchanged; a NIC
+value is read against that baseline.)*
 
 **Two of the original review predictions came out wrong, and both are
 stated here rather than folded.** The driving instruction predicted

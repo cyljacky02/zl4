@@ -1,0 +1,35 @@
+=== zcprobe start 2026-09-04T08:12:37Z boot=f035bcc1-4fd0-4ceb-a36e-003c11e34247
+--- bpftrace install on proxy ---
+bpftrace v0.23.2
+/sys/kernel/btf/vmlinux
+--- dry-run compile of the struct-reading script ---
+struct-reading script failed to compile; using the simple one:
+ERROR: USAGE: invalid option for -d: /tmp/zcprobe.bt
+--- starting bpftrace (/tmp/zcprobe-simple.bt) on proxy ---
+20432
+Attaching 8 probes...
+--- 64 MB bulk, zl4zc, probe attached ---
+boot       load=f035bcc1-4fd0-4ceb-a36e-003c11e34247  proxy=7965933a-0ccb-46b3-b0ce-154f95f63446
+    rep 1  total=995 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=2601 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=10210 zc_bytes=4188409672 zc_share=0.488 zc_copied=91 zc_unreported=0 zc_enomem=0 zc_partial=782 zc_held=0
+    tcp_proxy TcpRetransSegs=340704 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=324048 TCPSlowStartRetrans=15049 TCPTimeouts=1386 TCPLossProbes=5368 TCPLossProbeRecovery=2 TCPDSACKRecv=188 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=8149 
+    tcp_load  TcpRetransSegs=198804 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=181246 TCPSlowStartRetrans=16396 TCPTimeouts=207 TCPLossProbes=3351 TCPLossProbeRecovery=228 TCPDSACKRecv=978 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=59487 
+        !! proxy at 16% of its cores: compare per_core, not throughput
+RESULT zl4zc 995
+RESULTEFF zl4zc 760
+RESULTCPU zl4zc 16
+--- stopping bpftrace ---
+=== bpftrace counts ===
+Attaching 8 probes...
+
+
+@complete_flush_null_skb: 10301
+@complete_skb_success: 527754
+@complete_success_false: 0
+@io_link_skb_ret0: 73625
+@io_link_skb_ret_err[4294967279]: 8
+@pskb_pull_tail: 853773
+@skb_copy_ubufs: 0
+@skb_zerocopy_clone: 902541
+=== zcprobe done 2026-09-04T08:13:38Z
+ZCPROBE-DONE
