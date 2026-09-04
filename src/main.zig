@@ -465,8 +465,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     if (stats_thread) |s| s.join();
     for (threads[0..started]) |*t| t.worker.deinit();
 
-    var buf: [8192]u8 = undefined;
-    sys.info("final counters:\n{s}", .{metrics.render(&registry, &buf)});
+    metrics.logFinalCounters(&registry);
 }
 
 fn workerMain(w: *wrk.Worker) void {

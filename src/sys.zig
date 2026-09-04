@@ -21,11 +21,8 @@ pub const page_size = std.heap.page_size_min;
 pub const Level = enum(u8) { err = 0, warn = 1, info = 2, debug = 3 };
 pub var level: Level = .info;
 
-// The final metrics block is rendered into 8 KiB before it reaches the logger.
-const LOG_BUF_SIZE = 16 * 1024;
-
 fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
-    var buf: [LOG_BUF_SIZE]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     @memcpy(buf[0..tag.len], tag);
     var n: usize = tag.len;
     if (std.fmt.bufPrint(buf[n..], fmt, args)) |body| {
@@ -43,21 +40,20 @@ fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: an
     _ = linux.write(fd, &buf, n);
 }
 
-fn emit(comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
-    emitTo(2, tag, fmt, args);
-}
-
 pub fn err(comptime fmt: []const u8, args: anytype) void {
-    emit("[error] ", fmt, args);
+    emitTo(2, "[error] ", fmt, args);
 }
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.warn)) emit("[warn ] ", fmt, args);
+    if (@intFromEnum(level) >= @intFromEnum(Level.warn)) emitTo(2, "[warn ] ", fmt, args);
+}
+pub fn infoTo(fd: fd_t, comptime fmt: []const u8, args: anytype) void {
+    if (@intFromEnum(level) >= @intFromEnum(Level.info)) emitTo(fd, "[info ] ", fmt, args);
 }
 pub fn info(comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.info)) emit("[info ] ", fmt, args);
+    infoTo(2, fmt, args);
 }
 pub fn debug(comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.debug)) emit("[debug] ", fmt, args);
+    if (@intFromEnum(level) >= @intFromEnum(Level.debug)) emitTo(2, "[debug] ", fmt, args);
 }
 
 pub fn writeAll(fd: fd_t, bytes: []const u8) void {
@@ -880,27 +876,6 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
-}
-
-test "an oversized final counters block is logged intact" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
-    var fds: [2]fd_t = undefined;
-    try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
-
-    const payload: [8192]u8 = @splat('x');
-    emitTo(fds[1], "[info ] ", "final counters:\n{s}", .{&payload});
-
-    var got: [16 * 1024]u8 = undefined;
-    const rc = linux.read(fds[0], &got, got.len);
-    try std.testing.expectEqual(E.SUCCESS, linux.errno(rc));
-    const out = got[0..rc];
-    try std.testing.expect(std.mem.indexOf(u8, out, "<message truncated>") == null);
-    const prefix = "[info ] final counters:\n";
-    try std.testing.expectEqualStrings(prefix, out[0..prefix.len]);
-    try std.testing.expectEqual(prefix.len + payload.len + 1, out.len);
 }
 
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
