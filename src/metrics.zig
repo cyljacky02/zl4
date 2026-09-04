@@ -81,8 +81,9 @@ pub const Stats = struct {
     /// nothing else in flight the retry after the refused send's own
     /// notification is blind, and the count is attempts there (#61; before
     /// its fix the refused send's own notification lifted the backoff, and
-    /// the count was attempts everywhere). The refusal is io_uring's memlock accounting,
-    /// not optmem (issue #59; this comment is the one home for the reading):
+    /// the count was attempts everywhere). The refusal is io_uring's
+    /// memlock accounting, not optmem (issue #59; this comment is the one
+    /// home for the reading):
     /// notif.h's `io_notif_account_mem` charges (len >> PAGE_SHIFT) + 2
     /// pages per in-flight zero-copy send against RLIMIT_MEMLOCK through
     /// rsrc.c's `__io_account_mem`, only when the ring has a `ctx->user`,

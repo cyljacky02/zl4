@@ -50,8 +50,11 @@ pages, or by `kick` when no notification is owed on any slot; the refused
 send's notification frees its slot and nothing else, and does not count in
 `zc_copied`. `zc_enomem` still counts refusals, one per attempt: on a
 direction with nothing else in flight the retry after the refused send's
-notification is blind, by this decision's own escape clause. The rig's
-phase F and the A/B are on #61.)*
+notification is blind, by this decision's own escape clause — and on a
+kernel that flushes no notification for a refused send (no `F_MORE` on the
+failure CQE; neither 6.12 nor 6.17 is one) that direction retries at the
+next kick with no copying send between, which is what `kick` always did
+with nothing owed. The rig's phase F and the A/B are on #61.)*
 
 ## Predictions, committed before the measurement
 
