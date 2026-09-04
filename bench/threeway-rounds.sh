@@ -71,8 +71,10 @@ fi
 # because one sitting runs rr, churn and bulk back to back, and a shared name
 # would truncate each predecessor. This file IS the raw log #40 requires
 # under docs/research/data/<date>-threeway/ — threeway.sh echoes every
-# generator's own output line into it — so fetch it (and the generated
-# /tmp/threeway-* configs from the proxy) BEFORE teardown, not after.
+# generator's own output line into it — so fetch it (and, from the proxy,
+# the generated /tmp/threeway-* configs, /tmp/log-archive/ and the live
+# /tmp/nic-tw.log — the contenders' own logs, one per run, issue #63) BEFORE
+# teardown, not after.
 FULL=${FULL:-/tmp/threeway-rounds-$WORKLOAD-full.log}
 : > "$FULL"
 

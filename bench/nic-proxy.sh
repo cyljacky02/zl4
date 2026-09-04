@@ -7,7 +7,10 @@
 # this is written once, copied with scp, and called with plain arguments.
 #
 # State between subcommands lives in /tmp/nic-<tag>.*, because each ssh call is
-# a fresh shell and the proxy has to outlive the call that started it.
+# a fresh shell and the proxy has to outlive the call that started it. What a
+# run leaves behind is evidence: every start moves the previous run's log to
+# /tmp/log-archive/ and `sssample` moves the previous run's samples to
+# /tmp/ss-archive/, and both directories are fetched before teardown.
 #
 # Subcommands:
 #   iface <vpc-ip>              print the interface that owns that address
@@ -42,6 +45,26 @@ source "$B/lib.sh"
 # Everything the proxy half needs is deployed into one directory: this script,
 # lib.sh for the sampling helpers, and the zl4 binary itself.
 ZL4=${ZL4:-$B/zl4}
+
+# The previous run's log moves aside rather than being overwritten, the way
+# `sssample` keeps its raw samples (issue #63): on the 2026-09-04 rental two
+# bulk rows were dropped on generator-side errors, and by the time they were
+# read the proxy's own account of them — a close reason, an io_errors line —
+# was gone under the next contender's log. Named by the log's last-write
+# time, the run's end, so the archive lists the runs in the order the rounds
+# ran them. The live path stays where threeway.sh greps the
+# proof-of-application lines and nic.sh its busy-poll line.
+archive_log() { # <log>...
+  local f base dst
+  mkdir -p /tmp/log-archive
+  for f in "$@"; do
+    [ -e "$f" ] || continue
+    base=${f##*/}; base=${base#nic-}; base=${base%.log}
+    dst="/tmp/log-archive/$base-$(date -r "$f" +%s).log"
+    while [ -e "$dst" ]; do dst="${dst%.log}x.log"; done
+    mv "$f" "$dst"
+  done
+}
 
 cmd=${1:-}
 shift || true
@@ -362,6 +385,7 @@ start)
   ;&
 startmask)
   TAG=$1; CONF=$2; MASK=$3
+  archive_log "/tmp/nic-$TAG.log"
   taskset -c "$MASK" "$ZL4" -c "$CONF" > "/tmp/nic-$TAG.log" 2>&1 &
   echo $! > "/tmp/nic-$TAG.pids"
   sleep 2
@@ -382,6 +406,7 @@ startmask)
 # for the same reason.
 startsplit)
   TAG=$1; W=$2; PRE=$3
+  archive_log "/tmp/nic-$TAG"-[0-9]*.log
   : > "/tmp/nic-$TAG.pids"
   for i in $(seq 0 $(( W - 1 ))); do
     taskset -c "$i" "$ZL4" -c "${PRE}-$i.conf" > "/tmp/nic-$TAG-$i.log" 2>&1 &
@@ -407,6 +432,7 @@ startsplit)
 # report a contender several times cheaper than it is.
 startproc)
   TAG=$1; W=$2; shift 2
+  archive_log "/tmp/nic-$TAG.log"
   taskset -c "0-$(( W - 1 ))" "$@" > "/tmp/nic-$TAG.log" 2>&1 &
   echo $! > "/tmp/nic-$TAG.pids"
   sleep 2
