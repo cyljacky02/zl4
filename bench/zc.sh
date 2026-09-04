@@ -315,9 +315,9 @@ stop_zl4 f
 
 # --- Phase G: eligible send with every zero-copy slot occupied (#72) -------
 # zcslots closes one client's receive window with a sub-threshold prefill,
-# then emits eight paced 32 KiB echoes. The listener can accept them into its
-# send buffer, but loopback cannot copy them or release notification CQEs;
-# after four zero-copy sends, the next eligible echo must take the no-slot path.
+# then sends eight paced 32 KiB bursts. TCP may segment or coalesce those into
+# a different number of relay decisions; the closed window keeps notifications
+# owed until an eligible decision observes all four slots occupied.
 echo "=== phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ==="
 start_zl4 g
 $BENCH rr $SLOTPORT 4 64 2 > "$LOGS/g-small.log" 2>&1

@@ -17,7 +17,7 @@
 //!                                                       slow receiver: byte-verified
 //!                                                       echo, reads paused mid-stream
 //!   bench zcslots  <[host:]port>                        close the receive window,
-//!                                                       then pace eligible echoes
+//!                                                       then pace eligible echo data
 //!
 //! The address is what `server` binds and what every other mode connects to.
 //! It defaults to 127.0.0.1, which is every single-host sweep in this
@@ -1005,9 +1005,9 @@ fn runZcSlots(port: u16) void {
 
     for (0..bursts) |_| {
         writeAll(fd, &payload);
-        // Keep each echo in its own relay send decision. Four complete into
-        // zl4's send buffer while the closed window withholds notifications;
-        // later echoes exercise the no-slot copying path.
+        // Pacing keeps the whole fixture from becoming one backlog arrival;
+        // TCP segmentation still decides the relay send boundaries. The
+        // closed window keeps notifications owed across those decisions.
         sleepMs(100);
     }
     sleepMs(500);
