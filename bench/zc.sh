@@ -83,13 +83,14 @@ identity_line() {
     echo "FINDING #61-identity($1): zc_copied - (zerocopy_sends - zc_enomem) = $excess (zerocopy_sends=${2:-?} zc_copied=${3:-?} zc_enomem=${4:-?}; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)"
 }
 
-# start_zl4 PHASE [MEMLOCK-HARD-KIB]: with a limit, zl4 starts under that
-# RLIMIT_MEMLOCK hard limit (it raises its soft limit to the hard one at
-# startup, so this is the limit the pins are charged against; a lowered
-# hard limit needs no privilege).
+# start_zl4 PHASE [MEMLOCK-KIB]: with a limit, zl4 starts under that
+# RLIMIT_MEMLOCK, soft and hard both (bash's ulimit sets both when given
+# neither -H nor -S; -H alone left the soft limit above the new hard one,
+# which setrlimit refuses with EINVAL — run 33860727017). Lowering needs no
+# privilege, and zl4's startup raise of soft to hard is then a no-op.
 start_zl4() {
     if [ -n "${2:-}" ]; then
-        (ulimit -H -l "$2" && exec $ZL4 -c conf/zl4-zc.conf) > "$LOGS/zl4-$1.log" 2>&1 &
+        (ulimit -l "$2" && exec $ZL4 -c conf/zl4-zc.conf) > "$LOGS/zl4-$1.log" 2>&1 &
     else
         $ZL4 -c conf/zl4-zc.conf > "$LOGS/zl4-$1.log" 2>&1 &
     fi
