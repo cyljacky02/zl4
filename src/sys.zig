@@ -21,8 +21,11 @@ pub const page_size = std.heap.page_size_min;
 pub const Level = enum(u8) { err = 0, warn = 1, info = 2, debug = 3 };
 pub var level: Level = .info;
 
+// The final metrics block is rendered into 8 KiB before it reaches the logger.
+const LOG_BUF_SIZE = 16 * 1024;
+
 fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: anytype) void {
-    var buf: [2048]u8 = undefined;
+    var buf: [LOG_BUF_SIZE]u8 = undefined;
     @memcpy(buf[0..tag.len], tag);
     var n: usize = tag.len;
     if (std.fmt.bufPrint(buf[n..], fmt, args)) |body| {
@@ -887,7 +890,7 @@ test "an oversized final counters block is logged intact" {
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
 
-    const payload: [4096]u8 = @splat('x');
+    const payload: [8192]u8 = @splat('x');
     emitTo(fds[1], "[info ] ", "final counters:\n{s}", .{&payload});
 
     var got: [8192]u8 = undefined;
