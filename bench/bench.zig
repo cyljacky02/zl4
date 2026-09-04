@@ -16,6 +16,8 @@
 //!   bench slowread <[host:]port> <conns> <bytes> <stall_ms> <fin|rst|hold>
 //!                                                       slow receiver: byte-verified
 //!                                                       echo, reads paused mid-stream
+//!   bench zcslots  <[host:]port>                        close the receive window,
+//!                                                       then pace eligible echoes
 //!
 //! The address is what `server` binds and what every other mode connects to.
 //! It defaults to 127.0.0.1, which is every single-host sweep in this
@@ -122,6 +124,65 @@ fn tcpSocket() i32 {
     var one: i32 = 1;
     _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4);
     return fd;
+}
+
+fn setIntOpt(fd: i32, level: i32, opt: u32, value: i32) void {
+    var v = value;
+    const rc = linux.setsockopt(fd, level, opt, @ptrCast(&v), @sizeOf(i32));
+    if (linux.errno(rc) != .SUCCESS) die("setsockopt {d}: {s}", .{ opt, @tagName(linux.errno(rc)) });
+}
+
+fn getIntOpt(fd: i32, level: i32, opt: u32) i32 {
+    var v: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    const rc = linux.getsockopt(fd, level, opt, @ptrCast(&v), &len);
+    if (linux.errno(rc) != .SUCCESS) die("getsockopt {d}: {s}", .{ opt, @tagName(linux.errno(rc)) });
+    return v;
+}
+
+fn sleepMs(ms: u64) void {
+    const ts = linux.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn waitWritable(fd: i32, timeout_ms: i32) void {
+    var pfds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+    const rc = linux.poll(&pfds, pfds.len, timeout_ms);
+    if (linux.errno(rc) != .SUCCESS) die("poll: {s}", .{@tagName(linux.errno(rc))});
+    if (rc == 0) die("poll: write timeout", .{});
+    if ((pfds[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0)
+        die("poll: socket error 0x{x}", .{pfds[0].revents});
+}
+
+fn connectReady(fd: i32, port: u16) void {
+    var sa = addrOf(port);
+    const rc = linux.connect(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+    const e = linux.errno(rc);
+    if (e != .SUCCESS and e != .INPROGRESS and e != .AGAIN) die("connect: {s}", .{@tagName(e)});
+    if (e != .SUCCESS) waitWritable(fd, 5000);
+    const so_error = getIntOpt(fd, linux.SOL.SOCKET, linux.SO.ERROR);
+    if (so_error != 0) die("connect: SO_ERROR={d}", .{so_error});
+}
+
+fn writeAll(fd: i32, bytes: []const u8) void {
+    var off: usize = 0;
+    const deadline = nowNs() + 5_000_000_000;
+    while (off < bytes.len) {
+        const rc = linux.write(fd, bytes.ptr + off, bytes.len - off);
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) {
+            if (rc == 0) die("write: zero progress", .{});
+            off += rc;
+        } else if (e == .AGAIN) {
+            if (nowNs() >= deadline) die("write: timeout at {d}/{d}", .{ off, bytes.len });
+            waitWritable(fd, 1000);
+        } else {
+            die("write: {s}", .{@tagName(e)});
+        }
+    }
 }
 
 fn epollAdd(ep: i32, fd: i32, events: u32, data: u64) void {
@@ -922,6 +983,46 @@ fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
 }
 
 // ---------------------------------------------------------------------------
+// closed-window zero-copy slot fixture (issue #72)
+// ---------------------------------------------------------------------------
+
+fn runZcSlots(port: u16) void {
+    const rcvbuf = 4096;
+    const prefill = 12 << 10; // Below the fixture listener's 16 KiB threshold.
+    const burst = 32 << 10;
+    const bursts = 8;
+
+    const fd = tcpSocket();
+    defer _ = linux.close(fd);
+    setIntOpt(fd, linux.SOL.SOCKET, linux.SO.RCVBUF, rcvbuf);
+    setIntOpt(fd, linux.IPPROTO.TCP, linux.TCP.WINDOW_CLAMP, rcvbuf);
+    connectReady(fd, port);
+
+    var payload: [burst]u8 = @splat('z');
+    writeAll(fd, payload[0..prefill]);
+    // The tiny advertised window must close before any eligible echo arrives.
+    sleepMs(250);
+
+    for (0..bursts) |_| {
+        writeAll(fd, &payload);
+        // Keep each echo in its own relay send decision. Four complete into
+        // zl4's send buffer while the closed window withholds notifications;
+        // later echoes exercise the no-slot copying path.
+        sleepMs(100);
+    }
+    sleepMs(500);
+
+    const effective_rcvbuf = getIntOpt(fd, linux.SOL.SOCKET, linux.SO.RCVBUF);
+    const effective_clamp = getIntOpt(fd, linux.IPPROTO.TCP, linux.TCP.WINDOW_CLAMP);
+    out("zcslots prefill={d} burst={d} bursts={d} rcvbuf={d} window_clamp={d}", .{
+        prefill, burst, bursts, effective_rcvbuf, effective_clamp,
+    });
+
+    const linger = extern struct { onoff: i32, linger: i32 }{ .onoff = 1, .linger = 0 };
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.LINGER, @ptrCast(&linger), @sizeOf(@TypeOf(linger)));
+}
+
+// ---------------------------------------------------------------------------
 // slow reader — the zero-copy defect rig (issues #20, #21, #24)
 // ---------------------------------------------------------------------------
 //
@@ -1186,7 +1287,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle|burst|slowread> <[host:]port> ...", .{});
+    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle|burst|slowread|zcslots> <[host:]port> ...", .{});
 
     const target = parseTarget(args.next() orelse die("missing [host:]port", .{}));
     g_addr = target.addr;
@@ -1214,6 +1315,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         runBurst(port, a1, a2, stagger, hold, gpa) catch die("burst failed", .{});
     } else if (std.mem.eql(u8, mode, "idle")) {
         runIdle(port, a1, gpa) catch die("idle failed", .{});
+    } else if (std.mem.eql(u8, mode, "zcslots")) {
+        runZcSlots(port);
     } else if (std.mem.eql(u8, mode, "slowread")) {
         const end_s = args.next() orelse "fin";
         const end: End = if (std.mem.eql(u8, end_s, "rst"))
