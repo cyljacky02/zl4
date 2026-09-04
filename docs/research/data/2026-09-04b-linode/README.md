@@ -20,7 +20,7 @@ load host 48808387-07bb-43f7-99d2-74e0a08f4a08 (both in every `*-full.log`
 622136 created 12:43:18 UTC, instances 104293570 (proxy) and 104293573 (load
 host) created 12:44:44 UTC and deleted 13:40:15–13:40:24 UTC per the session's
 linode-cli output — the ids and the meter's endpoints are in no committed file;
-the committed logs span 12:49:15 to 13:38:59 UTC. Every timestamp in these
+the committed logs span 12:49:15 to 13:38:54 UTC. Every timestamp in these
 logs is UTC on 2026-09-04; teardown verified back to the keep-list.
 
 Every `*-full.log` is the FULL per-run output: every generator's own line
@@ -38,11 +38,11 @@ quote these files.
 | `smoke.log` | the rig check stated on #65 before it ran, 12:49–12:51: every contender once at rr c48 for 4 s (`zl4 zl4zc zl4zc16 zl4zc32 nginx haproxy zl4last`; all three zero-copy names `zerocopy_sends=0`), then a 64 MB bulk on `zl4zc16` and `zl4zc32` (`zerocopy_sends` 26,338 and 24,794, `zc_share` 0.554 and 0.446 — not scored, 64 MB per connection is under the rows' steady state) | `smoke.sh` → `threeway.sh` |
 | `tw-bulk.log`, `tw-bulk-full.log` | #65's rows, 12:52–13:33: bulk, 4 conns/generator, 1 GiB per connection (64 GiB each way per run, ~158 s at the link ceiling), `zl4 <rotation of zl4zc16 zl4zc32 zl4zc> zl4last`, 3 rounds, each contender leading once; 15 rows, all clean (`errors=0` in every row) | `sit.sh` → `threeway-rounds.sh` with `BRACKET=zl4` |
 | `tw-rr256.log`, `tw-rr256-full.log` | #65 P6 and #64's first `rr-slow` rows, 13:33–13:38: rr at 256 conns/generator, `zl4 <rotation of zl4zc32 nginx haproxy> zl4last`, 3 rounds, 15 s, 3 `ss` samples per run; 15 rows, all clean | same |
-| `proxy-tmp.tgz` | the proxy's `/tmp` at teardown (#63's fetch, both archives): the eight contender configs as generated (`threeway-zl4zc16.conf` is `zl4` plus `zerocopy_min 16384`, `threeway-zl4zc32.conf` plus `32768`, `threeway-zl4zc.conf` plus `65536`), the last run's live `nic-tw.log` and `nic-tw.ss1`–`ss3`, and `log-archive/` (38 zl4 logs, one per zl4 start across the smoke pass and the sitting — the `zero-copy transmit: coalesced sends of N+` line of every zero-copy row is in there) | `nic-proxy.sh` |
+| `proxy-tmp.tgz` | the proxy's `/tmp` at teardown (#63's fetch, both archives): the eight contender configs as generated (`threeway-zl4zc16.conf` is `zl4` plus `zerocopy_min 16384`, `threeway-zl4zc32.conf` plus `32768`, `threeway-zl4zc.conf` plus `65536`), the last run's live `nic-tw.log` and `nic-tw.ss1`–`ss3`, and `log-archive/` (38 files, one per contender start across the smoke pass and the sitting; the 30 non-empty ones are zl4's own log for that run and carry the `zero-copy transmit: coalesced sends of N+` line of every zero-copy row, and the 8 empty ones are the nginx and haproxy starts, where zl4 never ran) | `nic-proxy.sh` |
 | `sit.out` | the sitting's driver timestamps | `sit.sh` |
 | `smoke.sh`, `sit.sh` | the session's driver scripts as run on the load host (the rental tooling that created, pushed to and tore down the boxes is session scratchpad, not repo code) | — |
 
-Not committed: the proxy's `/tmp/ss-archive/` (56 raw `ss -tin` samples of the rr rows, 191 MB, 23 MB compressed; the per-sample `ss[i]` summary lines in `tw-rr256-full.log` are the durable record — the fetch pulled it, the repo does not carry it), and nothing else: the archived zl4 logs are each run's full stderr, except that every one ends `<message truncated>` where the `final counters:` block should be (#67).
+Not committed: the proxy's `/tmp/ss-archive/` (56 raw `ss -tin` samples of the rr rows, 191 MB, 23 MB compressed; the per-sample `ss[i]` summary lines in `tw-rr256-full.log` are the durable record — the fetch pulled it, the repo does not carry it), and nothing else: each of the 30 non-empty archived logs is that run's full stderr except that it ends `<message truncated>` where the `final counters:` block should be (#67, confirmed on this rig in a comment there). The sitting's last zl4 start is not in the archive at all — it is the live `nic-tw.log` beside it, truncated the same way — because `nic-proxy.sh` archives the *previous* log at each start.
 
 ## Environment facts that gate reproduction
 

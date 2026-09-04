@@ -419,17 +419,21 @@ the copying path on a link-bound bulk relay, and +28% with `recv_bundle on`
 — ahead of haproxy's splice by 7% and 21% — while half of the relayed bytes
 still went through sends below 64 KiB (`zl4_zc_bytes` against the relayed
 bytes ≈ 0.5: at ~14 MB/s per connection, what arrives between one send's
-completion and the next is under 64 KiB more often than not). On 64 B
+completion and the next is under 64 KiB more often than not — an account
+ADR-0024's rows contest, a lower threshold having lowered the share). On 64 B
 request/response traffic the knob is inert and free (+0.2% per core at
 64k, +1.6% at 32k, no zero-copy send issued). A lower threshold does not
 reach the other half: 32k and 16k measured on the same rig (ADR-0024)
 landed at the 64k figure per core (+0.0% and −2.5%) and carried *fewer*
-zero-copy bytes (0.40–0.43 of the relayed bytes against 0.49–0.50),
-because a direction has four zero-copy sends in flight at most and a chain
-that finds all four notifications still owed is copied whatever its size.
-What the knob costs on writes between 64 KiB and the chain cap, where page
-pinning is expected to cost more than the copy, is unmeasured. Start at
-64k for large objects; lower is measured not to help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
+zero-copy bytes (0.40–0.43 of the relayed bytes against 0.49–0.50). Why
+is a reading of the code against those rows and not a measurement: a
+direction has four zero-copy sends in flight at most, a chain that finds
+all four notifications still owed is copied whatever its size, and nothing
+counts that case. What the knob costs on writes between those sizes —
+larger than a 64 B exchange, smaller than a saturated bulk stream — where
+page pinning is expected to cost more than the copy, is still unmeasured
+(issue #65). Start at 64k for large objects; lower is measured not to
+help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
 `zl4_bytes_down` says how much of the traffic it carries; `zl4_zc_enomem`
 says the pins were refused (a process without `CAP_IPC_LOCK` is charged
 `RLIMIT_MEMLOCK`, and zl4 only lifts the soft limit to the hard one at

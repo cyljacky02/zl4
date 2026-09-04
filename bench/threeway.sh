@@ -199,7 +199,9 @@ sed '/^listen tcp/a\    zerocopy_min 65536' "$TMP/threeway-zl4.conf" > "$TMP/thr
 # `zl4zc16` and `zl4zc32` are the same directive at the two thresholds below
 # the README's (issue #65): with 32 KiB receive buffers, 32768 admits every
 # send carrying one full buffer and 16384 the larger partial-buffer sends
-# too; ADR-0023's 65536 row carried half the bytes.
+# too; ADR-0023's 65536 row carried half the bytes. That is why the rows
+# were run and not what they found — both lower thresholds carried a LOWER
+# share than 65536 (ADR-0024). The contenders stay for reproduction.
 sed '/^listen tcp/a\    zerocopy_min 16384' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc16.conf"
 sed '/^listen tcp/a\    zerocopy_min 32768' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc32.conf"
 gen_nginx "$W" "$TMP/threeway-nginx.conf"
