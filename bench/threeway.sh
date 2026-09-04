@@ -226,6 +226,12 @@ run_once() {
   $SSH "$PROXY_SSH" "bash $RPROBE driverdefault $IFACE" >/dev/null 2>&1 \
     || { echo "    !! $mode: driverdefault failed on $IFACE — dropping this run" >&2; return 1; }
 
+  # The wall clock at this run's start, printed with the rep's lines: the
+  # proxy's archived logs (nic-proxy.sh `archive_log`, issue #63) are named
+  # by their last-write time on the proxy's clock, and this is what a row —
+  # or a dropped run — is matched against; both hosts run NTP.
+  local STARTED
+  STARTED=$(date -u +%s)
   case "$mode" in
     zl4|zl4last) start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
     zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
@@ -361,6 +367,7 @@ run_once() {
   # summary once /tmp is gone.
   sed 's/^/      gen /' /tmp/tw-gen-*.txt
   echo "    rep $rep  total=$VALUE $UNIT  worst p50=${P50}us p99=${P99}us p99.9=${P999}us  errors=$ERRS"
+  echo "    started  $STARTED ($(date -u -d "@$STARTED" +%FT%TZ), the load host's clock)"
   echo "    ops      $OPS"
   echo "    tcp_proxy $TCPP"
   echo "    tcp_load  $(tcpdelta /tmp/tw-tcp0 /tmp/tw-tcp1)"
