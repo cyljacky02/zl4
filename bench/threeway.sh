@@ -19,13 +19,15 @@
 # Usage: threeway.sh [workers]     PROXY=<vpc-ip> required.
 #   WORKLOAD=rr|churn|bulk   what the generators run (default rr)
 #   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation.
-#               Six more are accepted: `zl4b` is zl4 with `recv_bundle on`
+#               Seven more are accepted: `zl4b` is zl4 with `recv_bundle on`
 #               (ADR-0020's rental row — everything else identical);
 #               `zl4zc` is zl4 with `zerocopy_min 65536` on the listener
 #               (issue #59's rows: the send copy) and `zl4zcb` is that plus
 #               `recv_bundle on` (both levers); `zl4zc16` and `zl4zc32` are
 #               zl4 with `zerocopy_min 16384` and `32768` (issue #65's
-#               threshold rows, read beside `zl4zc`); and
+#               threshold rows, read beside `zl4zc`); `zl4zc32s8` uses the
+#               same 32768 threshold with the experimental eight-slot binary
+#               for issue #65's amended mechanism program; and
 #               `zl4last` is zl4 again under a second name, so that a
 #               rotation can run it first AND last and the two RESULTs
 #               bound the box's drift over the invocation (issue #45 H4)
@@ -59,6 +61,7 @@ SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
 PROXY_SSH=${PROXY_SSH:-root@$PROXY}
 RPROXY=${RPROXY:-/root/zl4-bench/nic-proxy.sh}
 RPROBE=${RPROBE:-/root/zl4-bench/nic-probe.sh}
+ZL4_S8=${ZL4_S8:-${RPROXY%/*}/zl4-s8}
 
 for f in "$BENCH" "$CONF" "$NGXT" "$HAPT"; do
   [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
@@ -83,9 +86,10 @@ SIZE=${SIZE:-64}
 BULK_MB=${BULK_MB:-256}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
-# The zl4 family: one binary, one generated config each, told apart by the
-# directive(s) appended and proved by zl4's own log line at start.
-ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4last"
+# The zl4 family: one generated config per knob combination, told apart by
+# its directive(s) and startup proof. `zl4zc32s8` reuses the 32 KiB config
+# with the separately built experimental binary.
+ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4zc32s8 zl4last"
 is_zl4() { case " $ZL4_MODES " in *" $1 "*) return 0 ;; esac; return 1; }
 for m in $ORDER; do
   case "$m" in nginx|haproxy) ;; *) is_zl4 "$m" || { echo "unknown contender '$m' in ORDER" >&2; exit 1; } ;; esac
@@ -216,10 +220,12 @@ stop_proxy() { $SSH "$PROXY_SSH" "bash $RPROXY stop tw" >/dev/null 2>&1; }
 # (64 B never spans a buffer or reaches the threshold), so without the line
 # a variant's rr row could be a `zl4` row under another name. Whether bulk
 # then crossed the zero-copy threshold is a separate check on the ops line.
-start_zl4() { # MODE CONF [REQUIRED-LOG-LINE]...
-  local mode=$1 conf=$2 line
+start_zl4() { # MODE CONF [REQUIRED-LOG-LINE]...; ZL4_BIN overrides the binary
+  local mode=$1 conf=$2 line start
   shift 2
-  $SSH "$PROXY_SSH" "bash $RPROXY start tw /tmp/$conf $W" >/dev/null || return 1
+  start="bash $RPROXY start tw /tmp/$conf $W"
+  [ -n "${ZL4_BIN:-}" ] && start="$start $ZL4_BIN"
+  $SSH "$PROXY_SSH" "$start" >/dev/null || return 1
   for line in "$@"; do
     $SSH "$PROXY_SSH" "grep -q '$line' /tmp/nic-tw.log" 2>/dev/null \
       || { echo "    !! $mode: zl4 did not report '$line'; dropping this run" >&2; stop_proxy; return 1; }
@@ -247,13 +253,14 @@ run_once() {
   case "$mode" in
     zl4|zl4last) start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
     zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
-    # The required line carries the threshold, so a row is proved at its own
-    # value and not just with the knob set: `summarise` prints
-    # `zero-copy transmit: coalesced sends of <min>+ bytes ...`.
-    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
-    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit: coalesced sends of 65536+' 'recv bundles:' || return 1 ;;
-    zl4zc16) start_zl4 "$mode" threeway-zl4zc16.conf 'zero-copy transmit: coalesced sends of 16384+' || return 1 ;;
-    zl4zc32) start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
+    # The required lines prove both treatment dimensions from the process's
+    # own startup summary: threshold and compiled notification-slot count.
+    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
+    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' 'recv bundles:' || return 1 ;;
+    zl4zc16) start_zl4 "$mode" threeway-zl4zc16.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 16384+' || return 1 ;;
+    zl4zc32) start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
+    zl4zc32s8)
+      ZL4_BIN=$ZL4_S8 start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: 8 notification slots per direction' 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -330,7 +337,7 @@ run_once() {
   # `?` on the line, as for every other counter: unknown, not zero. rr and
   # churn rows are exempt by construction (the case matches bulk only).
   case "$mode/$WORKLOAD" in
-    zl4zc/bulk|zl4zcb/bulk|zl4zc16/bulk|zl4zc32/bulk)
+    zl4zc/bulk|zl4zcb/bulk|zl4zc16/bulk|zl4zc32/bulk|zl4zc32s8/bulk)
       case " $OPS " in
         *" zerocopy_sends=0 "*)
           echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2

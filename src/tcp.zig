@@ -12,6 +12,7 @@
 //! each other.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const sys = @import("sys.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
@@ -34,13 +35,19 @@ pub const MAX_IOV = 16;
 const MAX_SEND = 1 << 20;
 /// Concurrent zero-copy transmits per direction. More than one keeps the
 /// pipeline full while earlier notifications wait on TCP acknowledgements.
-/// A chain that finds all four owed is sent copying whatever its size
+/// A chain that finds every slot owed is sent copying whatever its size
 /// (`kick`). On a link-bound NIC relay, 32 KiB and 16 KiB thresholds
 /// carried fewer zero-copy bytes than 64 KiB. The first `zc_no_slot` NIC
 /// reading found 41.2-58.4% slot loss and large denied sends at 32 KiB, but
 /// only a 3.5-point median separation between 32 and 64 KiB, short of the
-/// committed 10-point causal prediction (ADR-0024).
-const ZC_SLOTS = 4;
+/// committed 10-point causal prediction (ADR-0024). Issue #65's amended
+/// mechanism program compares the four-slot default with an experimental
+/// eight-slot build; it does not authorize changing the default.
+pub const ZC_SLOTS = build_options.experimental_zc_slots;
+comptime {
+    if (ZC_SLOTS != 4 and ZC_SLOTS != 8)
+        @compileError("-Dexperimental-zc-slots must be 4 or 8");
+}
 
 pub const State = enum(u8) { free = 0, connecting, active, closing };
 
@@ -970,7 +977,13 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
 // tests
 // ---------------------------------------------------------------------------
 
-test "Conn stays compact" {
+test "Conn stays compact across supported zero-copy slot layouts" {
+    const expected_size: usize = switch (ZC_SLOTS) {
+        4 => 152,
+        8 => 184,
+        else => unreachable,
+    };
+    try std.testing.expectEqual(expected_size, @sizeOf(Conn));
     // 1M concurrent connections should cost well under 256 MiB of state.
     try std.testing.expect(@sizeOf(Conn) <= 192);
 }
