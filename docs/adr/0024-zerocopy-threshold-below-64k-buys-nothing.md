@@ -1,4 +1,4 @@
-# `zerocopy_min` below 64 KiB measured on a NIC: 32 KiB and 16 KiB buy nothing per core and carry *fewer* zero-copy bytes; the README keeps 64k, and the four-slot send cap is the reading of why, now instrumented for a future NIC row
+# `zerocopy_min` below 64 KiB buys nothing per core; the README keeps 64k, and the first slot-cap NIC reading confirms pressure but misses one causal prediction
 
 ADR-0023 measured one threshold, 64 KiB, and found half the relayed bytes
 still copying through sends below it; the obvious next move was a lower
@@ -12,9 +12,28 @@ the logs; the tally is a comment on #65.
 all four slots have notifications owed, excluding sub-threshold and ENOMEM
 backoff sends. `zl4_zc_send_size_bytes` is the matching cumulative
 histogram of payload bytes prepared on the SQE, split between `zerocopy` and
-`no_slot`. The loopback rig pins the
-eligibility and slot path; only a NIC row can test this ADR's causal reading,
-so the decision and its uncertainty are unchanged.
+`no_slot`. The loopback rig pins the eligibility and slot path; the NIC
+reading below tests this ADR's causal account under the workload that produced
+it.
+
+**First NIC reading 2026-09-04 (issue #65): mixed.** The phenomenon
+reproduced (N1): median `zc_share` was 0.430 at 16 KiB, 0.402 at 32 KiB and
+0.495 at 64 KiB, and both lower thresholds were below 64 KiB in every
+matched round. Slot pressure was real but N2 did not fully hold: median
+`slot_loss = zc_no_slot / (zerocopy_sends + zc_no_slot)` was 0.583, 0.448
+and 0.413 respectively. Every lower-threshold row cleared N2's 0.25 floor,
+and 16 KiB was 0.170 above 64 KiB, but 32 KiB was only 0.035 above it rather
+than the predicted 0.10. The near-zero falsification outcome did not fire.
+N3 held in every 32 KiB row: the mean no-slot payload was 364-375 KiB,
+1.30-1.34 times the 278-283 KiB zero-copy mean, and 67.1-70.2% of no-slot
+observations exceeded 256 KiB. N4 and N5 held; all 15 rows were clean.
+
+The cap therefore binds and the 32 KiB sends denied a slot are large, but
+the threshold contrast the committed causal rule required is not there.
+That rule closes #65's coalescing item only if N1, N2 and N3 all hold. This
+mixed result neither closes #65 nor authorizes coalescing or a larger
+`ZC_SLOTS`; the 64 KiB recommendation remains unchanged. Raw rows and the
+arithmetic are in `docs/research/data/2026-09-04c-linode/`.
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
@@ -74,9 +93,11 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   queue latency, and the large chains that arrive meanwhile — the 450 KB
   sends that carried the 64 KiB row's share — copy. At the time of this
   measurement that was a reading of the code against the rows, not a
-  measurement: nothing counted the no-free-slot case. Issue #72 now
-  instruments it, before any further threshold row or a larger `ZC_SLOTS`;
-  its first NIC reading is still pending.
+  measurement: nothing counted the no-free-slot case. Issue #72 then
+  instrumented it. The first NIC reading found 41.2-41.7% slot loss even at
+  64 KiB, 44.6-45.1% at 32 KiB and 58.3-58.4% at 16 KiB: real pressure,
+  but only the 16 KiB median cleared the predicted 0.10 separation from
+  64 KiB.
 - **The per-core figure did not move (P2 failed).** P2 asked `zl4zc32` to
   beat `zl4zc` per core in every round it shared, with a *median* gain of
   +5 to +10%; the rows gave −5.5 / +2.5 / +1.6 and a median gap of
@@ -124,8 +145,9 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   by the non-monotone share, since a rule that coalesces more before
   sending would make larger chains that meet the same four-slot cap.
   Building it then would have meant building against a mechanism nothing
-  counted. Issue #72 now instruments that mechanism, and the coalescing
-  decision waits on the counter's first NIC reading.
+  counted. Issue #72 instrumented that mechanism; its first NIC reading is
+  mixed under the committed rule, so the coalescing decision remains open
+  on #65.
 
 ## Scope deliberately not taken
 
@@ -138,13 +160,15 @@ zcrx and a physical NIC (#38); churn.
 **Revalidated on writing (2026-09-04):** the slot mechanism was read at
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
-bit is clear; `ZC_SLOTS = 4` at line 42, moved there from 37 by the
+bit is clear; `ZC_SLOTS = 4` at line 43, moved there from 37 by the
 comment 60e9b40 added just above it). Issue #72 subsequently names that
 eligibility predicate in `kick` and records either `zerocopy` or `no_slot`
 with the payload length prepared on the send SQE; the ENOMEM backoff remains
-outside the predicate. Every figure in the tables and the
-bullets is quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
+outside the predicate. Every figure in the original tables and bullets is
+quoted from `2026-09-04b-linode/tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
-`tw-rr256.log`, in the data directory; the ratios (mean send, partial and
-copied shares, per-round gaps) are arithmetic on those lines and the tally
-on #65 shows the same arithmetic.
+`tw-rr256.log`; the ratios (mean send, partial and copied shares, per-round
+gaps) are arithmetic on those lines. The first-counter-reading figures are
+arithmetic on `2026-09-04c-linode/tw-bulk-full.log`'s `ops` lines using the
+formulas committed on #65; that directory's README carries every derived
+row.

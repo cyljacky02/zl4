@@ -36,9 +36,10 @@ const MAX_SEND = 1 << 20;
 /// pipeline full while earlier notifications wait on TCP acknowledgements.
 /// A chain that finds all four owed is sent copying whatever its size
 /// (`kick`). On a link-bound NIC relay, 32 KiB and 16 KiB thresholds
-/// carried fewer zero-copy bytes than 64 KiB, and this cap is the reading
-/// of why (ADR-0024). `zc_no_slot` and its send-size histogram now
-/// instrument that path (#72); its first NIC reading is still pending.
+/// carried fewer zero-copy bytes than 64 KiB. The first `zc_no_slot` NIC
+/// reading found 41.2-58.4% slot loss and large denied sends at 32 KiB, but
+/// only a 3.5-point median separation between 32 and 64 KiB, short of the
+/// committed 10-point causal prediction (ADR-0024).
 const ZC_SLOTS = 4;
 
 pub const State = enum(u8) { free = 0, connecting, active, closing };
