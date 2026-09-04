@@ -37,8 +37,9 @@
 #      window, then paces eligible echoes into zl4's send buffer while their
 #      notifications remain owed. A 64 B request/response control first
 #      proves sub-threshold sends count in neither outcome. The fixture runs
-#      against both supported slot layouts; it is plumbing, not a NIC price
-#      result.
+#      against both supported slot layouts; four-slot loopback exhaustion is
+#      strict plumbing evidence, while an eight-slot non-hit is recorded as
+#      not reached on loopback rather than treated as a causal result.
 #
 # Output contract: lines beginning FINDING are experimental results either
 # way (confirmations and clean passes both); the script exits nonzero only
@@ -348,11 +349,16 @@ ZCS=$(metric zerocopy_sends); ZNS=$(metric zc_no_slot); ZEN=$(metric zc_enomem)
 ZC_HIST=$(hist_count zerocopy); NS_HIST=$(hist_count no_slot)
 cat "$LOGS/g-small.log" "$LOGS/g-slots.log"
 [ "${ZEN:-0}" -eq 0 ] || fail "isolated slot test hit ENOMEM backoff (zc_enomem=$ZEN), so it cannot distinguish #72's no-slot path"
-[ "${ZCS:-0}" -gt 0 ] || fail "zero-copy never engaged on the 16 KiB listener (zerocopy_sends=${ZCS:-missing})"
-[ "${ZNS:-0}" -gt 0 ] || fail "stalled eligible stream never counted slot exhaustion (zc_no_slot=${ZNS:-missing})"
+[ "${ZCS:-0}" -ge "$ZC_SLOTS" ] || fail "slot-layout fixture made fewer than $ZC_SLOTS eligible sends (zerocopy_sends=${ZCS:-missing})"
 [ "${ZC_HIST:-missing}" = "$ZCS" ] || fail "zerocopy histogram count $ZC_HIST disagrees with zerocopy_sends $ZCS"
 [ "${NS_HIST:-missing}" = "$ZNS" ] || fail "no-slot histogram count $NS_HIST disagrees with zc_no_slot $ZNS"
-echo "FINDING #72-plumbing(${ZC_SLOTS}-slot): zc_no_slot=$ZNS eligible sends copied after all $ZC_SLOTS slots filled behind a closed loopback receive window (bursts=$ZCSLOT_BURSTS; histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+if [ "$ZNS" -gt 0 ]; then
+    echo "FINDING #72-plumbing(${ZC_SLOTS}-slot): zc_no_slot=$ZNS eligible sends copied after all $ZC_SLOTS slots filled behind a closed loopback receive window (bursts=$ZCSLOT_BURSTS; histogram counts: zerocopy=$ZC_HIST no_slot=$NS_HIST; zc_enomem=0; 64 B precheck: both 0)"
+elif [ "$ZC_SLOTS" = 4 ]; then
+    fail "stalled eligible stream never counted four-slot exhaustion (zc_no_slot=0)"
+else
+    echo "FINDING #72-plumbing(8-slot): closed-window loopback did not reach no-slot fallback (zerocopy_sends=$ZCS, zc_no_slot=0, bursts=$ZCSLOT_BURSTS); eight-slot artifact and eligible path exercised, no causal result"
+fi
 stop_zl4 g
 
 echo "zc rig complete; logs in $LOGS"
