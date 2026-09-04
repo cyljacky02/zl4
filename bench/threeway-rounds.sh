@@ -13,7 +13,8 @@
 #   pass through to threeway.sh.
 #   CONTENDERS="zl4 nginx haproxy"   the rotated set (zl4b joins it for
 #                                    ADR-0020's rental row; zl4zc and zl4zcb
-#                                    for issue #59's zero-copy rows)
+#                                    for issue #59's zero-copy rows; zl4zc16
+#                                    and zl4zc32 for issue #65's thresholds)
 #   BRACKET=zl4    run this contender FIRST in every round and again LAST
 #                  under the name `<it>last`, around the rotated set. The two
 #                  RESULTs bound the drift over each invocation (issue #45
@@ -152,6 +153,10 @@ grep "^$METRIC " "$OUT" | awk -v metric="$METRIC" -v cases="$TABLE" '
     gap("zl4zc", "zl4zcb",  "bundles on top of zero-copy: P5 reads this beside zl4 -> zl4b")
     gap("zl4zc", "haproxy", "haproxy against zero-copy zl4 (#59 P6)")
     gap("zl4zcb", "haproxy", "haproxy against zero-copy + bundle zl4 (#59 P6)")
+    gap("zl4",   "zl4zc32", "zerocopy_min 32k, against zl4 as shipped (#65 P2)")
+    gap("zl4",   "zl4zc16", "zerocopy_min 16k, against zl4 as shipped (#65 P2)")
+    gap("zl4zc", "zl4zc32", "32k against 64k: the second half of the share (#65 P2)")
+    gap("zl4zc32", "zl4zc16", "16k against 32k: the small-send tax (#65 P2)")
     gap("zl4",   "zl4last", "zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap")
     for (i = 1; i <= na; i++) print agg[i]
   }

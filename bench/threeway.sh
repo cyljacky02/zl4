@@ -19,11 +19,13 @@
 # Usage: threeway.sh [workers]     PROXY=<vpc-ip> required.
 #   WORKLOAD=rr|churn|bulk   what the generators run (default rr)
 #   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation.
-#               Four more are accepted: `zl4b` is zl4 with `recv_bundle on`
+#               Six more are accepted: `zl4b` is zl4 with `recv_bundle on`
 #               (ADR-0020's rental row — everything else identical);
 #               `zl4zc` is zl4 with `zerocopy_min 65536` on the listener
 #               (issue #59's rows: the send copy) and `zl4zcb` is that plus
-#               `recv_bundle on` (both levers); and
+#               `recv_bundle on` (both levers); `zl4zc16` and `zl4zc32` are
+#               zl4 with `zerocopy_min 16384` and `32768` (issue #65's
+#               threshold rows, read beside `zl4zc`); and
 #               `zl4last` is zl4 again under a second name, so that a
 #               rotation can run it first AND last and the two RESULTs
 #               bound the box's drift over the invocation (issue #45 H4)
@@ -83,7 +85,7 @@ REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
 # The zl4 family: one binary, one generated config each, told apart by the
 # directive(s) appended and proved by zl4's own log line at start.
-ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4last"
+ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4last"
 is_zl4() { case " $ZL4_MODES " in *" $1 "*) return 0 ;; esac; return 1; }
 for m in $ORDER; do
   case "$m" in nginx|haproxy) ;; *) is_zl4 "$m" || { echo "unknown contender '$m' in ORDER" >&2; exit 1; } ;; esac
@@ -194,6 +196,12 @@ sed -i '/^listen tcp/a\    backlog 16384' "$TMP/threeway-zl4.conf"
 # 65536 is the README's "start around 64k": one measured value (issue #59).
 sed '/^listen tcp/a\    zerocopy_min 65536' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc.conf"
 { cat "$TMP/threeway-zl4zc.conf"; echo "recv_bundle on"; } > "$TMP/threeway-zl4zcb.conf"
+# `zl4zc16` and `zl4zc32` are the same directive at the two thresholds below
+# the README's (issue #65): with 32 KiB receive buffers, 32768 admits every
+# send carrying one full buffer and 16384 the larger partial-buffer sends
+# too; ADR-0023's 65536 row carried half the bytes.
+sed '/^listen tcp/a\    zerocopy_min 16384' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc16.conf"
+sed '/^listen tcp/a\    zerocopy_min 32768' "$TMP/threeway-zl4.conf" > "$TMP/threeway-zl4zc32.conf"
 gen_nginx "$W" "$TMP/threeway-nginx.conf"
 gen_haproxy "$W" "$TMP/threeway-haproxy.cfg"
 scp -q -o BatchMode=yes -o StrictHostKeyChecking=no "$TMP"/threeway-* "$PROXY_SSH:/tmp/" || { echo "scp of configs failed" >&2; exit 1; }
@@ -237,8 +245,13 @@ run_once() {
   case "$mode" in
     zl4|zl4last) start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
     zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
-    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit:' || return 1 ;;
-    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit:' 'recv bundles:' || return 1 ;;
+    # The required line carries the threshold, so a row is proved at its own
+    # value and not just with the knob set: `summarise` prints
+    # `zero-copy transmit: coalesced sends of <min>+ bytes ...`.
+    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
+    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit: coalesced sends of 65536+' 'recv bundles:' || return 1 ;;
+    zl4zc16) start_zl4 "$mode" threeway-zl4zc16.conf 'zero-copy transmit: coalesced sends of 16384+' || return 1 ;;
+    zl4zc32) start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -315,7 +328,7 @@ run_once() {
   # `?` on the line, as for every other counter: unknown, not zero. rr and
   # churn rows are exempt by construction (the case matches bulk only).
   case "$mode/$WORKLOAD" in
-    zl4zc/bulk|zl4zcb/bulk)
+    zl4zc/bulk|zl4zcb/bulk|zl4zc16/bulk|zl4zc32/bulk)
       case " $OPS " in
         *" zerocopy_sends=0 "*)
           echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2
