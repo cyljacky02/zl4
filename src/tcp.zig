@@ -51,10 +51,13 @@ pub const Flags = packed struct(u8) {
     in_rearm: bool = false,
     /// A zero-copy send on this direction failed with ENOMEM — io_uring's
     /// memlock accounting refusing more pinned pages, charged only to a
-    /// process without CAP_IPC_LOCK (#26, #59). Sends fall back
-    /// to copying until a notification frees the accounting, or, with every
-    /// slot already empty (nothing pending to notify), until the next kick
-    /// clears the flag itself.
+    /// process without CAP_IPC_LOCK (#26, #59). Sends fall back to copying
+    /// until a notification for a send that pinned pages frees the
+    /// accounting, or, with no notification owed on any slot
+    /// (`zc_pending == 0`), until the next kick clears the flag itself. The
+    /// refused send's own notification, owed whenever its failure CQE
+    /// carried F_MORE, pinned nothing and lifts nothing: `zc_failed` marks
+    /// its slot so that notification clears the mark instead (#61).
     zc_backoff: bool = false,
     /// The send in flight on this direction asked the kernel for zero-copy
     /// usage reporting (IORING_SEND_ZC_REPORT_USAGE). Read on EINVAL: a
@@ -81,6 +84,15 @@ pub const Dir = struct {
     /// chain. That aliasing predates the #24 pin work and was reachable the
     /// whole time zero-copy has existed here.
     zc_pending: u8 = 0,
+    /// Bit i set while the notification owed on slot i belongs to a send the
+    /// kernel refused with ENOMEM (#61). The kernel allocates the
+    /// notification before the accounting that fails and flushes it behind
+    /// the failure CQE (F_MORE on that CQE says so), so the slot is pending
+    /// like any other — but the send pinned nothing: its notification frees
+    /// no accounting, so it must not lift `zc_backoff`, and it reports
+    /// IORING_NOTIF_USAGE_ZC_COPIED for pages that were never used, so it
+    /// must not count in `zc_copied`. Always a subset of `zc_pending`.
+    zc_failed: u8 = 0,
     /// Scatter/gather context borrowed for a multi-chunk send.
     sctx: u32 = NIL,
     queued: u32 = 0,
@@ -518,21 +530,16 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
 
     const lc = w.listeners[c.lid].cfg;
-    // A backoff is cleared by the next notification — but a failed send
-    // produces none, so with every slot empty there is nothing left to
-    // clear it and nothing left charged to this socket's accounting either:
-    // trying zero-copy again is safe, and the alternative is copying
-    // forever.
-    if (d.flags.zc_backoff) {
-        var any = false;
-        for (d.zc) |h| {
-            if (h != NILB) {
-                any = true;
-                break;
-            }
-        }
-        if (!any) d.flags.zc_backoff = false;
-    }
+    // A backoff is lifted by the notification of a send that pinned pages.
+    // With no notification owed on any slot there is nothing left charged
+    // to this direction that could lift it, so the next kick does: the
+    // pages holding the accounting belong to other directions, and the
+    // alternative is copying forever. The test is `zc_pending`, not the
+    // chains: a send that parks no whole buffer — the refused send itself
+    // included — leaves every chain empty with its notification still
+    // owed, and reading the chains lifted the backoff after one copying
+    // send (#61).
+    if (d.flags.zc_backoff and d.zc_pending == 0) d.flags.zc_backoff = false;
     var slot: u16 = 0xFFFF;
     if (lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min) {
         // A slot is free only when no notification is owed on it. Picking on
@@ -625,10 +632,15 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     // Second completion of a zero-copy send: the kernel is done with the pages.
     if ((cqe.flags & linux.IORING_CQE_F_NOTIF) != 0) {
+        // The notification of a send the kernel refused with ENOMEM: it
+        // pinned nothing, so it neither copied anything nor freed any
+        // accounting (#61); it still frees its slot.
+        const failed = slot < ZC_SLOTS and (d.zc_failed >> @intCast(slot)) & 1 != 0;
         // With IORING_SEND_ZC_REPORT_USAGE set at submission, `res` is a
         // flag word here: bit 31 says the kernel copied at least part of
-        // the send instead of pinning our pages.
-        if ((@as(u32, @bitCast(cqe.res)) & linux.IORING_NOTIF_USAGE_ZC_COPIED) != 0) w.stats.zc_copied.inc();
+        // the send instead of pinning our pages — or, for a refused send,
+        // that its pages were never used, which is not a copy.
+        if (!failed and (@as(u32, @bitCast(cqe.res)) & linux.IORING_NOTIF_USAGE_ZC_COPIED) != 0) w.stats.zc_copied.inc();
         if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
             // The released bytes leave the backlog bound only now (#20):
             // until this notification they were pinned relay memory exactly
@@ -643,9 +655,15 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             d.zc_pin[slot] = NILB;
         }
         // Only now is the slot free for the next send.
-        if (slot < ZC_SLOTS) d.zc_pending &= ~(@as(u8, 1) << @intCast(slot));
-        // The accounting these pages were charged to has room again.
-        d.flags.zc_backoff = false;
+        if (slot < ZC_SLOTS) {
+            d.zc_pending &= ~(@as(u8, 1) << @intCast(slot));
+            d.zc_failed &= ~(@as(u8, 1) << @intCast(slot));
+        }
+        // The accounting these pages were charged to has room again — unless
+        // no pages were charged. A refused send's notification leaves the
+        // backoff to the next real notification, or to `kick` once nothing
+        // is owed on the direction.
+        if (!failed) d.flags.zc_backoff = false;
         if (!wrk.hasMore(cqe)) c.refs -= 1;
         // Draining `queued` here means this is now also an un-pause site,
         // not just a slot-reuse one.
@@ -703,10 +721,21 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
                 // healthy connections under load (#26). No bytes moved (a
                 // failed zero-copy send is all-or-nothing), the backlog is
                 // intact and the slot was never filled, so fall back to
-                // copying sends for this direction until a notification —
-                // or, slots all empty, the next kick — clears the backoff.
+                // copying sends for this direction until the notification
+                // of a send that did pin pages — or, nothing owed on any
+                // slot, the next kick — clears the backoff. The refused
+                // send's own notification is still owed when this CQE
+                // carries F_MORE: the kernel allocates it before the
+                // accounting that fails and flushes it behind the error
+                // (v6.12 and v6.17 both). `zc_pending` already holds the
+                // slot for it; mark it so that notification clears the mark
+                // and not the backoff, which it would otherwise do one
+                // copying send later (#61). Without F_MORE nothing is
+                // owed, and the kick lifts the backoff itself once no other
+                // slot is pending.
                 w.stats.zc_enomem.inc();
                 d.flags.zc_backoff = true;
+                if (more) d.zc_failed |= @as(u8, 1) << @intCast(slot);
                 kick(w, ci, dir);
             } else {
                 // A plain send has no zero-copy accounting to blame; treat
@@ -882,10 +911,12 @@ fn maybeFree(w: *Worker, ci: u32) void {
             h.* = NILB;
         }
         // refs == 0 means every notification arrived, each notification
-        // unpins its slot's partial buffer and clears its pending bit — so
-        // neither can survive to here.
+        // unpins its slot's partial buffer and clears its pending and
+        // failed bits — so none can survive to here.
         std.debug.assert(d.zc_pending == 0);
+        std.debug.assert(d.zc_failed == 0);
         d.zc_pending = 0;
+        d.zc_failed = 0;
         for (&d.zc_pin) |*p| {
             std.debug.assert(p.* == NILB);
             p.* = NILB;

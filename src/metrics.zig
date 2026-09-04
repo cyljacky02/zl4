@@ -74,7 +74,14 @@ pub const Stats = struct {
     /// how often that happens.
     zc_partial: Counter = .{},
     /// Zero-copy sends the kernel refused with ENOMEM and that were retried
-    /// as copying sends (#26). The refusal is io_uring's memlock accounting,
+    /// as copying sends (#26), one per refused submission. The backoff that
+    /// follows holds while any notification is owed on the direction and
+    /// lifts on the next one for a send that pinned pages, so under a full
+    /// limit the count is paced by notifications; on a direction with
+    /// nothing else in flight the retry after the refused send's own
+    /// notification is blind, and the count is attempts there (#61; before
+    /// its fix the refused send's own notification lifted the backoff, and
+    /// the count was attempts everywhere). The refusal is io_uring's memlock accounting,
     /// not optmem (issue #59; this comment is the one home for the reading):
     /// notif.h's `io_notif_account_mem` charges (len >> PAGE_SHIFT) + 2
     /// pages per in-flight zero-copy send against RLIMIT_MEMLOCK through
@@ -109,9 +116,12 @@ pub const Stats = struct {
     /// skb and reports normally. On a NIC the linked case is what this
     /// counts — 0.5–1.8% of sends on the 2026-09-04 rental against a
     /// kernel-probed copy count of zero (ADR-0023) — and on loopback it
-    /// equals `zerocopy_sends`. Requested with IORING_SEND_ZC_REPORT_USAGE
-    /// on every zero-copy SQE (Linux 6.2) until a kernel refuses it;
-    /// `zc_unreported` counts the sends after.
+    /// equals `zerocopy_sends − zc_enomem`: a send the kernel refused with
+    /// ENOMEM posts a notification too, reporting the bit for pages that
+    /// were never used, and that is not a copy and is not counted (#61).
+    /// Requested with IORING_SEND_ZC_REPORT_USAGE on every zero-copy SQE
+    /// (Linux 6.2) until a kernel refuses it; `zc_unreported` counts the
+    /// sends after.
     zc_copied: Counter = .{},
     /// Zero-copy sends issued without usage reporting because this worker's
     /// kernel refused the flag (below 6.2). `zc_copied` means nothing on a

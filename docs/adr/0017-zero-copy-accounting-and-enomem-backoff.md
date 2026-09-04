@@ -39,6 +39,19 @@ below (61 on the 2026-09-03 re-run, 33751404727): the rig's coalesced
 `SENDMSG_ZC` sends against the unprivileged runner user's memlock limit. A
 root zl4 — the rental rig's — cannot see this errno on either kernel. The
 decision stands as written: transient pressure, back off, never close.)*
+*(Annotated 2026-09-04, issue #61: "until a notification clears the flag"
+was, as built, one copying send. The refused send posts a notification of
+its own — the kernel allocates it before the accounting that fails and
+flushes it behind the error, `F_MORE` on the failure CQE — and that
+notification cleared the flag; and `kick` cleared it whenever no whole
+buffer was parked on the direction, which a refused send never parks.
+Since the fix the flag is lifted by the notification of a send that pinned
+pages, or by `kick` when no notification is owed on any slot; the refused
+send's notification frees its slot and nothing else, and does not count in
+`zc_copied`. `zc_enomem` still counts refusals, one per attempt: on a
+direction with nothing else in flight the retry after the refused send's
+notification is blind, by this decision's own escape clause. The rig's
+phase F and the A/B are on #61.)*
 
 ## Predictions, committed before the measurement
 
