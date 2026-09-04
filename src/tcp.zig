@@ -35,10 +35,10 @@ const MAX_SEND = 1 << 20;
 /// Concurrent zero-copy transmits per direction. More than one keeps the
 /// pipeline full while earlier notifications wait on TCP acknowledgements.
 /// A chain that finds all four owed is sent copying whatever its size
-/// (`kick`), and on a link-bound NIC relay that cap is what a lower
-/// `zerocopy_min` runs into: 32 KiB and 16 KiB thresholds carried fewer
-/// zero-copy bytes than 64 KiB (ADR-0024). The no-free-slot case is not
-/// counted; the counter is #65's next rig item.
+/// (`kick`). On a link-bound NIC relay, 32 KiB and 16 KiB thresholds
+/// carried fewer zero-copy bytes than 64 KiB, and this cap is the reading
+/// of why (ADR-0024) — a reading, because the no-free-slot case is not
+/// counted (#65).
 const ZC_SLOTS = 4;
 
 pub const State = enum(u8) { free = 0, connecting, active, closing };

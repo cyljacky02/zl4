@@ -60,6 +60,11 @@ against that; the medians are not.
   not imply the share: the pauses are the receive side filling, and the
   sends *between* pauses carry whatever arrived since the last completion,
   which at ~14 MB/s per connection is under 64 KiB more often than not.
+  (2026-09-04, the second rental: that arrival-size account cannot be the
+  whole of it — lowering the threshold to 32 KiB *lowered* the share to
+  0.40, which no static distribution of arrival sizes can do. ADR-0024
+  reads the four-slot send cap in `kick` as what those bytes meet instead,
+  a reading, since the case is uncounted.)
   `zc_partial` was 13–21% of zero-copy sends on top. The +13.1% is what half
   a share bought; per zero-copied byte it is about twice the plan's centre,
   which assumed the whole send-side copy removed (#59's reading of the

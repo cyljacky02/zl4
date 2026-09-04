@@ -1,4 +1,4 @@
-# `zerocopy_min` below 64 KiB measured on a NIC: 32 KiB and 16 KiB buy nothing per core and carry *fewer* zero-copy bytes, because four owed notifications per direction cap the share; the README keeps 64k
+# `zerocopy_min` below 64 KiB measured on a NIC: 32 KiB and 16 KiB buy nothing per core and carry *fewer* zero-copy bytes; the README keeps 64k, and the four-slot send cap is the reading of why, uncounted
 
 ADR-0023 measured one threshold, 64 KiB, and found half the relayed bytes
 still copying through sends below it; the obvious next move was a lower
@@ -9,11 +9,13 @@ the logs; the tally is a comment on #65.
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
-64 KiB and the cost counters clean; no row cleared any of the three). A
-threshold below 64 KiB is now a *measured non-improvement*, not an open
-question, and the coalescing rule #65 named as its second item is not
-built on P8's letter: P8's premise (the sub-threshold bytes sit in partial
-buffers no threshold reaches) is not what the rows show.
+64 KiB and the cost counters clean; no contender's median cleared any of
+the three — round 3's `zl4zc16` row alone is +13.0%, and the rule is on
+medians). A threshold below 64 KiB is now a *measured non-improvement*,
+not an open question, and the coalescing rule #65 named as its second item
+is not built, which is a stated deviation from P8's letter: P8's premise
+(the sub-threshold bytes sit in partial buffers no threshold reaches) is
+not what the rows show.
 
 ## The measurement
 
@@ -45,9 +47,14 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   rows).** P1 put `zl4zc32` at 0.85–0.95 and `zl4zc16` at ≥ 0.95, on a
   static picture of the send-size distribution: every send above the new
   threshold that the old one copied would go zero-copy. The rows read 0.40
-  and 0.43 against 0.49 at 64 KiB — 13 GB per run *moved from zero-copy to
-  copy* at 32 KiB. A static distribution cannot do that; the distribution
-  moves with the threshold, or something caps the zero-copy path. The cap
+  and 0.43 against 0.49 at 64 KiB — 13.2 / 11.2 / 11.4 GB per run *moved
+  from zero-copy to copy* at 32 KiB. The smoke pass had shown it already,
+  unremarked at the time: its two 64 MB bulk invocations read 0.554 at
+  16 KiB and 0.446 at 32 KiB, non-monotone before a single row ran (the
+  note committing the smoke pass called those shares a first look at P1
+  and not scored, which is why they were not). A static distribution
+  cannot do that; the distribution moves with the threshold, or something
+  caps the zero-copy path. The cap
   is in `src/tcp.zig`'s `kick`: a direction has `ZC_SLOTS = 4` zero-copy
   sends in flight at most, a slot is free only when its notification has
   arrived, and a chain that finds all four owed is sent copying whatever
@@ -65,20 +72,29 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   mechanism ("the second half of the share is the same copy removed"):
   there was no second half. 16 KiB landed within ±4% of 32 KiB as
   predicted (−2.5%), for the wrong reason — its share was lower too.
+  **Two of P2's three outcomes fired at once, and they disagree.** Outcome
+  three (`zl4zc32 ≤ zl4zc`, 689 ≤ 689) says the mechanism is falsified and
+  the program stops at one value; outcome two (`zl4zc16 < zl4zc`, 672
+  below both 689 and ADR-0023's 680) says the small-send tax is real and
+  32k is the floor. P2 did not anticipate both, and the rows cannot
+  separate them: 32k matched 64k rather than beating it, so a floor at 32k
+  would have nothing above it to buy. The decision rule, which is what the
+  program committed to act on, gives 64k under either reading.
   `zl4zc16`'s round-3 row (766, the only zero-copy row above 710) carried
   `buf_exhausted=7`, the only non-zero in the sitting; it is in the
   median's spread, not read alone.
-- **The send count barely rose (P3 failed).** 1.3–1.4× at 32 KiB and
-  2.4–2.6× at 16 KiB against a predicted 6–20×; the mean zero-copy send
-  fell to 275 and 160 KB against a predicted 40–100 KB. The sends the
+- **The send count barely rose (P3 failed).** 1.33 / 1.45 / 1.35× at
+  32 KiB and 2.40 / 2.39 / 2.60× at 16 KiB against a predicted 6–20×; the
+  mean zero-copy send fell to 263–275 and 151–166 KB against a predicted
+  40–100 KB. The sends the
   lower thresholds admitted were few, and the zero-copy volume they added
   was less than the volume the slot cap took away.
 - **Partials fell (P4 held)**: 6.5–11.8% and 4.1–5.4% of zero-copy sends
   against 13.8–16.1% at 64 KiB.
-- **Costs (P5): clean except `zc_copied`.** No zero-copy row below
-  880 MB/s; `backpressure` 0.94–1.00× the same round's zl4; `bufs_held`,
-  `zc_held`, `zc_enomem`, `stale_*`, `bundle_desync`, `cq_overflow`,
-  `sq_full` zero in every row. `zc_copied` read 4.3–4.7% of sends at
+- **P5 FAILED on its `zc_copied` clause; every other cost clause clean.**
+  No zero-copy row below 880 MB/s; `backpressure` 0.93–1.00× the same
+  round's zl4; `bufs_held`, `zc_held`, `zc_enomem`, `stale_*`,
+  `bundle_desync`, `cq_overflow`, `sq_full` zero in every row. `zc_copied` read 4.3–4.7% of sends at
   32 KiB and 17.4–17.8% at 16 KiB against the predicted 0.5–2%: read with
   ADR-0023's kernel probe, these are linked notifications (a send whose
   pages went wholly into the previous send's unsent tail skb), which a
@@ -89,11 +105,14 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   +5.5). **Brackets (P7)**: bulk round 1 outside ±10% (+10.9%, the cold
   first run of the sitting), rounds 2–3 and every rr round inside.
 - **P8 as written says build the coalescing rule** (P1 failed on
-  `zl4zc32`), and it is not built, because P8's inference — a failed P1
-  means the bytes are in partial buffers under 32 KiB — is contradicted by
-  the non-monotone share: a rule that coalesces more before sending would
-  make larger chains that meet the same four-slot cap. The decision on the
-  rule waits on the no-free-slot counter.
+  `zl4zc32`), and it is not built. That is a **deviation from the
+  committed plan**, stated on #65 after the run rather than before it,
+  because it turns on a result no one had yet: P8's inference — a failed
+  P1 means the bytes are in partial buffers under 32 KiB — is contradicted
+  by the non-monotone share, since a rule that coalesces more before
+  sending would make larger chains that meet the same four-slot cap.
+  Building it now would be building against a mechanism nothing has
+  counted, so the decision waits on the no-free-slot counter.
 
 ## Scope deliberately not taken
 
@@ -105,8 +124,9 @@ zcrx and a physical NIC (#38); churn.
 **Revalidated on writing (2026-09-04):** the slot mechanism was read at
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
-bit is clear; `ZC_SLOTS = 4` at line 37). Every figure in the tables and
-the bullets is quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
+bit is clear; `ZC_SLOTS = 4` at line 42, which this commit's own comment
+insertion moved from 37). Every figure in the tables and the bullets is
+quoted from `tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
 `tw-rr256.log`, in the data directory; the ratios (mean send, partial and
 copied shares, per-round gaps) are arithmetic on those lines and the tally
