@@ -74,7 +74,7 @@ Both were recorded but did not decide this mechanism rerun.
 N1 and N3 support the slot-pressure reading: the phenomenon reproduced, the
 cap bound, and the 32 KiB sends that lost a slot were larger than those that
 got one. N2's required threshold contrast did not fully hold, however. The
-committed decision rule requires N1, N2, and N3 together before closing the
-coalescing item as unnecessary. This mixed result therefore neither closes
-#65 nor authorizes coalescing or a larger `ZC_SLOTS`; the README's 64 KiB
-recommendation remains unchanged.
+committed decision rule has no branch for N1 and N3 holding while N2 is mixed.
+No causal verdict or mechanism decision is taken from this sitting. Issue #65
+remains open and its plan must be amended before another action; this sitting
+makes no change to the existing 64 KiB recommendation.

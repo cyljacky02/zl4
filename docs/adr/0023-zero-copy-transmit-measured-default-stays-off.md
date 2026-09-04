@@ -66,8 +66,8 @@ against that; the medians are not.
   reads the four-slot send cap in `kick` as what those bytes meet instead.
   Issue #72 instrumented the case; its first NIC reading found substantial
   slot pressure but only a 3.5-point median slot-loss separation between
-  32 and 64 KiB against the committed 10-point prediction, so ADR-0024's
-  causal verdict remains mixed.)
+  32 and 64 KiB against the committed 10-point prediction. The rule has no
+  branch for that mixed N2 combination, so no causal verdict was taken.)
   `zc_partial` was 13–21% of zero-copy sends on top. The +13.1% is what half
   a share bought; per zero-copied byte it is about twice the plan's centre,
   which assumed the whole send-side copy removed (#59's reading of the
@@ -80,8 +80,8 @@ against that; the medians are not.
   figure and both carried *fewer* zero-copy bytes; the four-slot cap in
   `kick` was then instrumented. Its first NIC reading found the cap binding
   at all three thresholds and large denied sends at 32 KiB, but missed the
-  predicted 32-to-64 KiB separation, so #65's coalescing decision remains
-  open under ADR-0024's rule.)
+  predicted 32-to-64 KiB separation. ADR-0024's rule has no branch for that
+  combination, so #65 needs an amended plan before another action.)
 - **`zl4_zc_copied` on a NIC counts linked notifications, not copies (P2
   failed as written).** It read 0.5–1.8% of sends in every zero-copy row.
   A bpftrace probe on the proxy (deviation 5 on #59, `zcprobe.log`) through
