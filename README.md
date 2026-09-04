@@ -413,24 +413,24 @@ set. The product of `recv_high` and your expected number of
 simultaneously-backlogged connections should stay well under the arena size,
 or connections will spend their time parked on buffer exhaustion.
 
-**`zerocopy_min`** is off by default. Zero-copy transmit wins on bulk transfer
-and loses on small writes, where page pinning costs more than the copy.
-Measured on a NIC (ADR-0023: virtio-net, 64 relayed connections at the
-~880 MB/s link ceiling, one rotation of four rounds), `zerocopy_min 65536`
-relayed **+13% more bytes per core of proxy CPU** than the copying path,
-and +28% with `recv_bundle on` — ahead of haproxy's splice by 7% and 21% —
-while half of the relayed bytes still went through sends below 64 KiB
-(`zl4_zc_bytes` against the relayed bytes ≈ 0.5: at ~14 MB/s per
-connection, what arrives between one send's completion and the next is
-under 64 KiB more often than not). Start at 64k for large objects; a lower
-threshold is unmeasured. Whether it is delivering: `zl4_zc_bytes` against
-`zl4_bytes_up` + `zl4_bytes_down` says how much of the traffic it carries;
-`zl4_zc_enomem` says the pins were refused (a process without
-`CAP_IPC_LOCK` is charged `RLIMIT_MEMLOCK`, and zl4 only lifts the soft
-limit to the hard one at startup); `zl4_zc_copied` says the kernel reported
-a copy — on loopback that is every send, and on a NIC its row below says
-what a small non-zero value is. On 64 B request/response traffic the knob
-is inert and free (+0.2% per core, no zero-copy send issued).
+**`zerocopy_min`** is off by default. Measured on a NIC (ADR-0023),
+`zerocopy_min 65536` relayed **+13% more bytes per core of proxy CPU** than
+the copying path on a link-bound bulk relay, and +28% with `recv_bundle on`
+— ahead of haproxy's splice by 7% and 21% — while half of the relayed bytes
+still went through sends below 64 KiB (`zl4_zc_bytes` against the relayed
+bytes ≈ 0.5: at ~14 MB/s per connection, what arrives between one send's
+completion and the next is under 64 KiB more often than not). On 64 B
+request/response traffic the knob is inert and free (+0.2% per core, no
+zero-copy send issued). What it costs on writes between those sizes, where
+page pinning is expected to cost more than the copy, and what a threshold
+below 64 KiB buys, are unmeasured (issue #65). Start at 64k for large
+objects. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
+`zl4_bytes_down` says how much of the traffic it carries; `zl4_zc_enomem`
+says the pins were refused (a process without `CAP_IPC_LOCK` is charged
+`RLIMIT_MEMLOCK`, and zl4 only lifts the soft limit to the hard one at
+startup); `zl4_zc_copied` says the kernel reported a copy — on loopback
+that is every send, and on a NIC its row below says what a small non-zero
+value is.
 
 **`presize_fds`** (default `on`) sizes the process's fd table for
 `max_conns` at startup, before any thread exists. Left to grow on demand,
@@ -535,7 +535,7 @@ across workers. Counters worth watching:
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |
 | `zl4_zc_enomem` | Zero-copy sends the kernel refused with ENOMEM, retried as copying sends. That is io_uring's memlock accounting, not optmem: pinned pages charged against `RLIMIT_MEMLOCK`, only for a process without `CAP_IPC_LOCK` (root in the init namespace has it and is never charged); which sends are charged depends on the kernel, and `zl4_zc_enomem`'s doc in `src/metrics.zig` has the reading. Sustained growth means zero-copy is being paid for and not delivered: raise the hard `RLIMIT_MEMLOCK` (zl4 lifts the soft limit to it at startup), grant `CAP_IPC_LOCK`, or raise `zerocopy_min`. |
 | `zl4_zc_bytes` | Bytes sent on zero-copy submissions, counted at the byte-count completion. Against `zl4_bytes_up + zl4_bytes_down` it is the share of relayed bytes that went zero-copy. |
-| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`. The kernel sets the bit for two different things: a send it copied instead of sending from the pinned pages — no scatter-gather on the route, or a packet delivered to a local socket, which it always copies (on loopback this counter equals `zl4_zerocopy_sends`, so a loopback rig cannot price the knob) — and a send whose pages it appended to the previous send's still-unsent skb, whose notification is *linked* behind the previous one and reported as copied although nothing was (`io_link_skb` / `io_notif_tw_complete`, io_uring/notif.c, v6.12 through current). On a NIC the second is what this counts: 0.5–1.8% of `zl4_zerocopy_sends` on the 2026-09-04 rental while a kernel probe counted zero copies (ADR-0023). Read a NIC value against that baseline; a value near `zl4_zerocopy_sends` is a route without scatter-gather or a local delivery. Meaningful only while `zl4_zc_unreported` is zero: that counts the zero-copy sends issued without the reporting flag after a kernel below 6.2 refused it. |
+| `zl4_zc_copied` | Zero-copy notifications reporting `IORING_NOTIF_USAGE_ZC_COPIED`. The kernel sets the bit for two different things: a send it copied instead of sending from the pinned pages — no scatter-gather on the route, or a packet delivered to a local socket, which it always copies (on loopback this counter equals `zl4_zerocopy_sends`, so a loopback rig cannot price the knob) — and a send whose pages went wholly into the previous send's still-unsent skb, whose notification is *linked* behind the previous one and reported as copied although nothing was — `zl4_zc_copied`'s doc in `src/metrics.zig` has the reading. On a NIC the second is what this counts: 0.5–1.8% of `zl4_zerocopy_sends` on the 2026-09-04 rental while a kernel probe counted zero copies (ADR-0023). Read a NIC value against that baseline; a value near `zl4_zerocopy_sends` is a route without scatter-gather or a local delivery. Meaningful only while `zl4_zc_unreported` is zero: that counts the zero-copy sends issued without the reporting flag after a kernel below 6.2 refused it. |
 
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
 worker, so a skewed deal from the reuseport hash shows up in the metrics

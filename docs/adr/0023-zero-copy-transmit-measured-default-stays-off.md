@@ -3,9 +3,11 @@
 `zerocopy_min` has shipped since the beginning and, until this ADR, had
 never been priced anywhere it could deliver: every loopback number ever
 taken with it set was a copy at delivery (ADR-0017's and ADR-0005's
-2026-09-03 notes). Issue #59 committed the program and ten predictions
-before the instance existed; `docs/research/data/2026-09-04-linode/` holds
-the logs; the tally is a comment on #59.
+2026-09-03 notes). Issue #59 committed the program, ten predictions and the
+decision rule before the instance existed (P1–P10 below are its numbering,
+as are "check 1", "deviation 5" and "lever 3");
+`docs/research/data/2026-09-04-linode/` holds the logs; the tally is a
+comment on #59.
 
 **Decision: the default stays 0, as committed on #59 before the run.**
 `zerocopy_min 65536` is now a *measured* option for bulk relays — the
@@ -60,7 +62,10 @@ against that; the medians are not.
   which at ~14 MB/s per connection is under 64 KiB more often than not.
   `zc_partial` was 13–21% of zero-copy sends on top. The +13.1% is what half
   a share bought; per zero-copied byte it is about twice the plan's centre,
-  which assumed the whole 24.5% copy share removed. A threshold below 64 KiB
+  which assumed the whole send-side copy removed (#59's reading of the
+  2026-08-31 profile, `docs/research/data/2026-08-31-kernel-profile/`: the
+  send copy plus its page-frag refill ≈ 24.5% of zl4's loopback bulk CPU).
+  A threshold below 64 KiB
   (16–32 KiB) or a different coalescing rule is the next program's question;
   this program measured one value, the README's.
 - **`zl4_zc_copied` on a NIC counts linked notifications, not copies (P2
@@ -70,13 +75,13 @@ against that; the medians are not.
   zero `io_tx_ubuf_complete` calls with `success == false` while zl4
   counted 91 of 10,210 sends copied — and 10,301 null-skb completions,
   10,210 flushes plus 91 recursive head releases: one per linked
-  notification. When a zero-copy send appends to the write-queue tail skb
-  that still carries the previous send's notification, `io_link_skb` links
-  the new one behind it and the skb never references it; its `zc_used` is
-  never set, and `io_notif_tw_complete` sets `IORING_NOTIF_USAGE_ZC_COPIED`
-  on `!zc_used` (io_uring/notif.c at v6.12; the same logic at v6.17 and at
-  master on 2026-09-04). The README row and `metrics.zig` doc now say so;
-  the loopback reading (every send copied at delivery) is unchanged.
+  notification. Those are sends whose pages went wholly into the previous
+  send's still-unsent tail skb: io_uring links their notification behind
+  the previous one, nothing ever marks it used, and its completion reports
+  `IORING_NOTIF_USAGE_ZC_COPIED` (io_uring/notif.c at v6.12; the same
+  logic at v6.17 and at master on 2026-09-04). `zc_copied`'s doc in
+  `src/metrics.zig` is the home of that reading and the README row cites
+  it; the loopback reading (every send copied at delivery) is unchanged.
 - **The two levers are close to independent, not exactly.** `(zl4zcb −
   zl4zc)` against `(zl4b − zl4)` per round: 16.3 vs 11.6, 12.7 vs 3.1, 7.5
   vs 6.7 points — two of three inside the predicted ±5, one not; bundles
@@ -84,12 +89,17 @@ against that; the medians are not.
   round, consistent with the receive side being a larger share of what
   remains once the send copy is gone.
 - **Costs that did not appear.** No zero-copy row below 870 MB/s (the
-  pins-throttle-the-receive risk, P7); `backpressure` 0.96–0.99× plain
-  zl4's; `bufs_held`, `zc_held`, `zc_enomem`, `stale_*`, `bundle_desync`,
-  `cq_overflow`, `sq_full` zero in every row; on 64 B rr the knob issued no
-  zero-copy send and cost +0.2% per core (P9). Registered-buffer sends
-  (lever 3) stay unopened by the rule as committed: the shortfall against
-  the removed share is about one point.
+  pins-throttle-the-receive risk, P7 — which as written, "every row
+  870–890", still missed once, on round 3's plain `zl4last` at 857);
+  `backpressure` 0.96–0.99× plain zl4's; `bufs_held`, `zc_held`,
+  `zc_enomem`, `stale_*`, `bundle_desync`, `cq_overflow`, `sq_full` zero in
+  every row; on 64 B rr the knob issued no zero-copy send and cost +0.2%
+  per core (P9). Registered-buffer sends (lever 3) stay unopened by the
+  rule as committed, on post-hoc arithmetic stated as such: the plan's own
+  centre (+20% for the full share) implies ≈ +10% for half of it, which
+  the measured +13.1% exceeds, and against the loopback profile's 24.5%
+  share the shortfall is about one point — under the rule's five either
+  way.
 
 ## Scope deliberately not taken
 
@@ -98,3 +108,13 @@ sends (`SEND_ZC`-only at 6.12, a send-shape change with a one-point
 shortfall to recover); zcrx and anything needing a physical NIC (#38); the
 churn shape; a loud startup check for the unprivileged memlock case, which
 is the precondition the committed rule set for ever changing the default.
+
+**Revalidated on writing (2026-09-04):** the notification mechanism was
+read at io_uring/notif.c v6.12 (`io_notif_tw_complete`'s `zc_report &&
+(zc_copied || !zc_used)` clause, `io_tx_ubuf_complete` setting `zc_used`
+only with a non-null skb, `io_link_skb`'s head/next insertion and the
+recursive head release) and diffed against v6.17 and master: the same
+logic in all three. Every figure in the table and the bullets is quoted
+from `tw-bulk.log`'s `AGG RESULTEFF` lines, `tw-bulk-full.log`'s
+per-round `RESULTEFF` and `ops` lines, `tw-rr256.log` and `zcprobe.log` in
+the data directory; the tally on #59 quotes the same lines.

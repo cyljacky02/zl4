@@ -91,10 +91,9 @@ nothing.)* *(Annotated 2026-09-04, ADR-0023: on the NIC the same counter
 reads 0.5–1.8% of sends and none of it is a copy — a bpftrace probe on the
 rental's 6.12.88 counted zero calls to `skb_copy_ubufs` and no notification
 completed with `success == false` while zl4 counted 91 of 10,210 sends
-copied; the 91 are notifications `io_link_skb` linked behind the previous
-send's, which `io_notif_tw_complete` reports as copied because their
-`zc_used` is never set. The loopback reading above is unchanged; a NIC
-value is read against that baseline.)*
+copied; the 91 are linked notifications, and `zc_copied`'s doc in
+`src/metrics.zig` has the reading. The loopback reading above is
+unchanged; a NIC value is read against that baseline.)*
 
 **Two of the original review predictions came out wrong, and both are
 stated here rather than folded.** The driving instruction predicted
