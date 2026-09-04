@@ -3,8 +3,9 @@ name: zc-rig
 # Runs bench/zc.sh — the zero-copy defect rig for issues #20, #21, #24 and,
 # in phase G, #72; phase F covers #61. Loopback is the right host for the
 # defects: a stalled reader closes its receive window, and phase G advertises
-# a tiny client window before pacing five eligible echoes into zl4's send
-# buffer. It is the wrong host for pricing the knob: a packet
+# a tiny client window before pacing eligible echo data into zl4's send buffer
+# until a decision finds all four notifications owed. It is the wrong host for
+# pricing the knob: a packet
 # looped to a local socket is copied at delivery (msg_zerocopy.rst's
 # deferred copy), so every zero-copy send here completes as copied —
 # zc_copied 24775 of 24775 in run 33751404727 (issue #59) — and phase E's

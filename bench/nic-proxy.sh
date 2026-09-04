@@ -617,6 +617,12 @@ sssummary)
 ops)
   PORT=$1
   curl -sf --max-time 5 "http://127.0.0.1:$PORT/metrics" | awk '
+    function require_metric(key) {
+      if (!(key in v)) {
+        print "scrape missing required metric " key > "/dev/stderr"
+        missing = 1
+      }
+    }
     function zc_bucket(path, le) {
       return v["zl4_zc_send_size_bytes_bucket{path=\"" path "\",le=\"" le "\"}"] + 0
     }
@@ -625,7 +631,17 @@ ops)
     }
     /^zl4_/ { v[$1] = $2 }
     END {
-      if (!("zl4_cqes" in v)) { print "scrape returned no zl4 metrics" > "/dev/stderr"; exit 1 }
+      require_metric("zl4_cqes")
+      require_metric("zl4_zc_no_slot")
+      npaths = split("zerocopy no_slot", paths, " ")
+      nles = split("16384 32768 65536 131072 262144 524288 1048576 +Inf", les, " ")
+      for (p = 1; p <= npaths; p++) {
+        for (l = 1; l <= nles; l++)
+          require_metric("zl4_zc_send_size_bytes_bucket{path=\"" paths[p] "\",le=\"" les[l] "\"}")
+        require_metric("zl4_zc_send_size_bytes_sum{path=\"" paths[p] "\"}")
+        require_metric("zl4_zc_send_size_bytes_count{path=\"" paths[p] "\"}")
+      }
+      if (missing) exit 1
       b = v["zl4_recv_bundles"] + 0; bb = v["zl4_recv_bundle_bufs"] + 0
       # The zero-copy fields for issue #59: sends and bytes that went zero-copy,
       # the share of relayed bytes that did (three decimals: P1 gates at 0.80),
