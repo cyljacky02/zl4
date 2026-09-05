@@ -1,0 +1,27 @@
+=== pre-create account state (queried before the 03:52:23Z VPC create) ===
+protected_id_set_sha256=f1f1c5ff26734dac92163f2645773c5acf1ed5b7ca8caf73086c1cc1eceee38b
+sg2 ap-south g6-nanode-1 running
+sg3 ap-south g6-nanode-1 running
+gugu-geyser sg-sin-2 g6-nanode-1 running
+vpcs=[]
+
+=== fetched before teardown ===
+proxy_archive_received=2026-09-05T04:40:29Z
+proxy_archive_sha256=bf1a100f827ee960f6828e49ef587112c6fb0329c3528e3f1085bf56cc4ba810
+The load-host logs and exact drivers were received before the proxy archive;
+the archive was the final fetch operation.
+
+=== deletion events (Linode API, queried after teardown) ===
+2026-09-05T04:41:25 vpc_delete id=622475 label=zl4eph-vpc status=notification
+2026-09-05T04:41:24 linode_delete id=104347042 label=zl4eph-load status=finished
+2026-09-05T04:41:22 linode_delete id=104347039 label=zl4eph-proxy status=finished
+
+=== post-teardown account state (Linode API) ===
+protected_id_set_sha256=f1f1c5ff26734dac92163f2645773c5acf1ed5b7ca8caf73086c1cc1eceee38b
+sg2 ap-south g6-nanode-1 running
+sg3 ap-south g6-nanode-1 running
+gugu-geyser sg-sin-2 g6-nanode-1 running
+vpcs=[]
+
+The protected instance IDs are omitted. The identical hashes prove that the
+exact pre-create ID set was restored without publishing it.

@@ -44,7 +44,7 @@ loopback.
 | [0021](0021-reject-registered-wait-regions.md) | Reject 6.13 registered wait regions on paper: they optimise an enter path zl4 does not have |
 | [0022](0022-presize-fd-table-before-threads.md) | Pre-size the fd table before the first thread exists: each later doubling is an RCU grace period on the data path |
 | [0023](0023-zero-copy-transmit-measured-default-stays-off.md) | Zero-copy transmit measured on a NIC: +13% per core on bulk at 64 KiB with half the bytes still copying; the default stays 0 |
-| [0024](0024-zerocopy-threshold-below-64k-buys-nothing.md) | `zerocopy_min` below 64 KiB buys nothing per core; the README keeps 64k, and the first slot-cap NIC reading confirms pressure but misses one causal prediction |
+| [0024](0024-zerocopy-threshold-below-64k-buys-nothing.md) | `zerocopy_min` below 64 KiB buys nothing per core; four slots cause the 32 KiB share loss, but the README keeps 64k |
 
 ## Reading the numbers
 

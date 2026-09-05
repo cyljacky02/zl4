@@ -1,0 +1,41 @@
+=== smoke start 2026-09-05T03:55:58Z commit=593000f8401e5f3b81c713359f3f59eaece91644 boot=b82c0bd5-cd4b-4dcf-a79a-428413f8eada kernel=6.12.88+deb13-amd64
+proxy      kernel: 6.12.88+deb13-amd64
+proxy        scatter-gather: on
+proxy        	tx-scatter-gather: on
+proxy        	tx-scatter-gather-fraglist: off [fixed]
+proxy      --- init_on_alloc / memlock ---
+proxy        cmdline: init_on_alloc unset  config: CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+proxy        memlock soft=8192 hard=8192 (KiB, or unlimited)  uid=0  cap_ipc_lock=1
+source     593000f8401e5f3b81c713359f3f59eaece91644
+artifacts  slots=4 sha256=e3205c0dfaa3919dd91aac50710bbdf7c8d96a4887e7cd5d964c796ff9116810 path=/root/zl4-bench/zl4-s4
+artifacts  slots=8 sha256=cd1d42f425fc5e92a52426136f3304b5443b8b44bf8a0f896e338b10ba59a3c6 path=/root/zl4-bench/zl4-s8
+boot       load=b82c0bd5-cd4b-4dcf-a79a-428413f8eada  proxy=36546a90-92fd-4ba7-8a23-ab72be3852d7
+    rep 1  total=804 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=3577 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=15365 zc_bytes=5479529832 zc_share=0.638 zc_copied=188 zc_unreported=0 zc_enomem=0 zc_partial=3734 zc_held=0 zc_no_slot=4998 zc_size_zc_le16k=0 zc_size_zc_le32k=0 zc_size_zc_le64k=58 zc_size_zc_le128k=2203 zc_size_zc_le256k=3821 zc_size_zc_le512k=15365 zc_size_zc_le1m=15365 zc_size_zc_count=15365 zc_size_zc_sum=6317640724 zc_size_no_slot_le16k=0 zc_size_no_slot_le32k=0 zc_size_no_slot_le64k=293 zc_size_no_slot_le128k=598 zc_size_no_slot_le256k=1142 zc_size_no_slot_le512k=4998 zc_size_no_slot_le1m=4998 zc_size_no_slot_count=4998 zc_size_no_slot_sum=2084388188
+    tcp_proxy TcpRetransSegs=303919 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=267717 TCPSlowStartRetrans=34635 TCPTimeouts=1162 TCPLossProbes=4497 TCPLossProbeRecovery=13 TCPDSACKRecv=394 TCPAbortOnTimeout=0 TCPSpuriousRTOs=1 TCPBacklogDrop=0 TCPOFOQueue=600 
+    tcp_load  TcpRetransSegs=12990 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=10073 TCPSlowStartRetrans=1611 TCPTimeouts=41 TCPLossProbes=2393 TCPLossProbeRecovery=171 TCPDSACKRecv=1615 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=34124 
+        !! proxy at 10% of its cores: compare per_core, not throughput
+RESULT zl4zc 804
+RESULTEFF zl4zc 995
+RESULTCPU zl4zc 10
+RESULTBP zl4zc 3577
+    rep 1  total=1031 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=3190 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=22506 zc_bytes=4428594936 zc_share=0.516 zc_copied=1349 zc_unreported=0 zc_enomem=0 zc_partial=3811 zc_held=0 zc_no_slot=15803 zc_size_zc_le16k=0 zc_size_zc_le32k=9818 zc_size_zc_le64k=11003 zc_size_zc_le128k=12129 zc_size_zc_le256k=13313 zc_size_zc_le512k=22506 zc_size_zc_le1m=22506 zc_size_zc_count=22506 zc_size_zc_sum=5321650516 zc_size_no_slot_le16k=0 zc_size_no_slot_le32k=6060 zc_size_no_slot_le64k=7606 zc_size_no_slot_le128k=8838 zc_size_no_slot_le256k=9945 zc_size_no_slot_le512k=15803 zc_size_no_slot_le1m=15803 zc_size_no_slot_count=15803 zc_size_no_slot_sum=3529895352
+    tcp_proxy TcpRetransSegs=319781 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=300594 TCPSlowStartRetrans=17719 TCPTimeouts=1266 TCPLossProbes=4744 TCPLossProbeRecovery=6 TCPDSACKRecv=174 TCPAbortOnTimeout=0 TCPSpuriousRTOs=1 TCPBacklogDrop=0 TCPOFOQueue=5346 
+    tcp_load  TcpRetransSegs=139944 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=124774 TCPSlowStartRetrans=14073 TCPTimeouts=146 TCPLossProbes=3219 TCPLossProbeRecovery=219 TCPDSACKRecv=1058 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=47631 
+        !! proxy at 11% of its cores: compare per_core, not throughput
+RESULT zl4zc32 1031
+RESULTEFF zl4zc32 1148
+RESULTCPU zl4zc32 11
+RESULTBP zl4zc32 3190
+    rep 1  total=1008 MB/s  worst p50=0us p99=0us p99.9=0us  errors=0
+    ops      recv_bundles=0 bundle_bufs=0 span=0.0 bundle_desync=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=0 backpressure=3236 cq_overflow=0 sq_full=0 napi_ids_tracked=0 zerocopy_sends=32302 zc_bytes=6887999224 zc_share=0.802 zc_copied=2440 zc_unreported=0 zc_enomem=0 zc_partial=5176 zc_held=0 zc_no_slot=4347 zc_size_zc_le16k=0 zc_size_zc_le32k=13053 zc_size_zc_le64k=15270 zc_size_zc_le128k=16914 zc_size_zc_le256k=18417 zc_size_zc_le512k=32302 zc_size_zc_le1m=32302 zc_size_zc_count=32302 zc_size_zc_sum=8005601556 zc_size_no_slot_le16k=0 zc_size_no_slot_le32k=2984 zc_size_no_slot_le64k=3629 zc_size_no_slot_le128k=3911 zc_size_no_slot_le256k=4035 zc_size_no_slot_le512k=4347 zc_size_no_slot_le1m=4347 zc_size_no_slot_count=4347 zc_size_no_slot_sum=318802036
+    tcp_proxy TcpRetransSegs=363170 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=338547 TCPSlowStartRetrans=22996 TCPTimeouts=1439 TCPLossProbes=5912 TCPLossProbeRecovery=2 TCPDSACKRecv=110 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=9171 
+    tcp_load  TcpRetransSegs=179612 ListenOverflows=0 ListenDrops=0 TCPFastRetrans=164280 TCPSlowStartRetrans=14098 TCPTimeouts=207 TCPLossProbes=4125 TCPLossProbeRecovery=203 TCPDSACKRecv=1214 TCPAbortOnTimeout=0 TCPSpuriousRTOs=0 TCPBacklogDrop=0 TCPOFOQueue=53961 
+        !! proxy at 11% of its cores: compare per_core, not throughput
+RESULT zl4zc32s8 1008
+RESULTEFF zl4zc32s8 1106
+RESULTCPU zl4zc32s8 11
+RESULTBP zl4zc32s8 3236
+=== smoke done 2026-09-05T03:56:50Z status=0
+SMOKE-DONE

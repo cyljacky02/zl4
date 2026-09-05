@@ -1,4 +1,4 @@
-# `zerocopy_min` below 64 KiB buys nothing per core; the README keeps 64k, and the first slot-cap NIC reading confirms pressure but misses one causal prediction
+# `zerocopy_min` below 64 KiB buys nothing per core; four slots cause the 32 KiB share loss, but the README keeps 64k
 
 ADR-0023 measured one threshold, 64 KiB, and found half the relayed bytes
 still copying through sends below it; the obvious next move was a lower
@@ -35,6 +35,25 @@ verdict or mechanism decision is taken from this sitting. Issue #65 remains
 open and its plan must be amended before another action; the sitting makes
 no change to the existing 64 KiB recommendation. Raw rows and the arithmetic
 are in `docs/research/data/2026-09-04c-linode/`.
+
+**Causal intervention 2026-09-05 (issue #65): four slots materially
+contribute to the 32 KiB share loss.** The amended, precommitted program held
+threshold at 32 KiB and changed only the compiled per-direction notification
+slot count from four to eight. Median `slot_loss` fell from 0.452 to 0.046
+(`delta_loss = 0.405`) and median `zc_share` rose from 0.402 to 0.795
+(`delta_share = 0.395`); both changes had the required sign in all three
+matched rounds. The phenomenon also reproduced against 64 KiB/four slots,
+whose median share was 0.494. I1-I5 all held, so branch 4 of the ordered rule
+applies. Raw rows, artifact hashes, startup proofs, arithmetic, and the full
+tally are in `docs/research/data/2026-09-05-linode/`.
+
+This establishes the mechanism, not a product setting. Eight slots remains
+an experimental build option and four remains the default. Shipping eight
+slots, coalescing to reduce slot turnover, and retaining four slots with the
+64 KiB recommendation require a separate decision covering memory,
+unprivileged memlock, slow-reader isolation, teardown, and latency. In
+particular, the intervention's 152-to-184-byte `Conn` increase is +2 MiB at
+the default 65,536-connection capacity and +32 MiB at one million.
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
@@ -152,13 +171,13 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
 
 ## Scope deliberately not taken
 
-A larger `ZC_SLOTS` (a code change with a memory and pin cost per
-direction, not measured without a NIC counter reading that says the cap
-binds);
+Shipping a larger `ZC_SLOTS` (the eight-slot experimental intervention now
+has causal evidence, but no product decision); a 16-slot build; coalescing;
 `recv_bundle` combinations at the lower thresholds; registered buffers;
 zcrx and a physical NIC (#38); churn.
 
-**Revalidated on writing (2026-09-04):** the slot mechanism was read at
+**Revalidated on writing (2026-09-04; intervention addendum checked
+2026-09-05):** the slot mechanism was read at
 `src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
 staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
 bit is clear; `ZC_SLOTS` is the allowlisted build option at line 46, four by
@@ -173,4 +192,7 @@ quoted from `2026-09-04b-linode/tw-bulk.log`'s `AGG RESULTEFF` lines and
 gaps) are arithmetic on those lines. The first-counter-reading figures are
 arithmetic on `2026-09-04c-linode/tw-bulk-full.log`'s `ops` lines using the
 formulas committed on #65; that directory's README carries every derived
-row.
+row. The intervention figures are arithmetic on the corresponding unrounded
+scalars and emitted three-decimal shares in
+`2026-09-05-linode/tw-bulk-full.log`; its README records each matched row and
+the ordered I1-I5 tally.
