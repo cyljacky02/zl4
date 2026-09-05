@@ -425,18 +425,18 @@ request/response traffic the knob is inert and free (+0.2% per core at
 64k, +1.6% at 32k, no zero-copy send issued). A lower threshold does not
 reach the other half: 32k and 16k measured on the same rig (ADR-0024)
 landed at the 64k figure per core (+0.0% and −2.5%) and carried *fewer*
-zero-copy bytes (0.40–0.43 of the relayed bytes against 0.49–0.50). The first NIC reading of the reason is mixed (ADR-0024): a direction has
-four zero-copy sends in flight at most, and a chain that finds all four
-notifications still owed is copied whatever its size. Median
+zero-copy bytes (0.40–0.43 of the relayed bytes against 0.49–0.50). The first NIC reading of the reason was mixed (ADR-0024): at the default
+four zero-copy slots per direction, median
 `zl4_zc_no_slot / (zl4_zerocopy_sends + zl4_zc_no_slot)` was 0.413 at
-64 KiB, 0.448 at 32 KiB and 0.583 at 16 KiB. At 32 KiB the sends that lost
-a slot averaged 364-375 KiB against 278-283 KiB for sends that got one,
-and 67-70% were above 256 KiB. That confirms substantial slot pressure and
-large denied sends, but the committed prediction required 32 KiB's median
-slot loss to exceed 64 KiB's by 0.10; it exceeded it by only 0.035. The
-committed rule defines no branch for that mixed combination, so the sitting
-takes no causal or mechanism verdict; #65 needs an amended plan before
-another action. What the knob costs on writes between those sizes —
+64 KiB, 0.448 at 32 KiB and 0.583 at 16 KiB. An amended causal intervention
+then held the threshold at 32 KiB and raised only the compiled slot count to
+eight. Median slot loss fell from 0.452 to 0.046 and median zero-copy share
+rose from 0.402 to 0.795, with the required sign in every matched round.
+That establishes that the four-slot cap materially contributes to the 32 KiB
+share loss. Eight slots remains experimental, not a production
+recommendation: it raises `Conn` from 152 to 184 bytes and still needs a
+separate decision covering unprivileged memlock, slow-reader isolation,
+teardown, and latency. What the knob costs on writes between those sizes —
 larger than a 64 B exchange, smaller than a saturated bulk stream — where
 page pinning is expected to cost more than the copy, is still unmeasured. Start at 64k for large objects; lower is measured not to
 help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +
@@ -548,7 +548,7 @@ across workers. Counters worth watching:
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
 | `zl4_zc_partial` | Zero-copy sends that ended inside a buffer, leaving a kernel-referenced prefix in the backlog. Since the issue #24 fix the buffer is pinned until the notification, so this counts defused hazards rather than open ones. |
-| `zl4_zc_no_slot` | Sends that met `zerocopy_min` with no ENOMEM backoff active but went through the copying path because all four per-direction zero-copy slots still had notifications owed. Sends below the threshold and sends refused under `zc_backoff` do not count. Compare with `zl4_zerocopy_sends`; the first NIC reading found median slot loss of 0.413 / 0.448 / 0.583 at 64 / 32 / 16 KiB, a mixed result under ADR-0024's committed prediction. |
+| `zl4_zc_no_slot` | Sends that met `zerocopy_min` with no ENOMEM backoff active but went through the copying path because every compiled per-direction zero-copy slot still had a notification owed (four by default). Sends below the threshold and sends refused under `zc_backoff` do not count. Compare with `zl4_zerocopy_sends`; at 32 KiB, raising the experimental compiled count from four to eight cut median slot loss from 0.452 to 0.046 and raised median zero-copy share from 0.402 to 0.795, establishing the default cap as a material cause of the lost share (ADR-0024). |
 | `zl4_zc_send_size_bytes` | Cumulative histogram of the payload bytes prepared on eligible send SQEs, split by `path="zerocopy"` and `path="no_slot"`. This is the whole chain for `SENDMSG[_ZC]` and the first buffer when scatter/gather context exhaustion falls back to `SEND[_ZC]`; a later partial completion does not change it. Sends under the threshold or under backoff are absent. Buckets are 16, 32, 64, 128, 256, 512 KiB, 1 MiB and `+Inf`, with `_sum` and `_count`; the counts agree with `zl4_zerocopy_sends` and `zl4_zc_no_slot`. |
 | `zl4_zc_enomem` | Zero-copy sends the kernel refused with ENOMEM, retried as copying sends: one per refused submission, and the backoff that follows holds until a notification returns pages on that direction, or until nothing is owed on it (#61). That is io_uring's memlock accounting, not optmem: pinned pages charged against `RLIMIT_MEMLOCK`, only for a process without `CAP_IPC_LOCK` (root in the init namespace has it and is never charged); which sends are charged depends on the kernel, and `zl4_zc_enomem`'s doc in `src/metrics.zig` has the reading. Sustained growth means zero-copy is being paid for and not delivered: raise the hard `RLIMIT_MEMLOCK` (zl4 lifts the soft limit to it at startup), grant `CAP_IPC_LOCK`, or raise `zerocopy_min`. |
 | `zl4_zc_bytes` | Bytes sent on zero-copy submissions, counted at the byte-count completion. Against `zl4_bytes_up + zl4_bytes_down` it is the share of relayed bytes that went zero-copy. |

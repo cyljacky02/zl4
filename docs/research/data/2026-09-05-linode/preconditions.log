@@ -1,0 +1,26 @@
+source 593000f8401e5f3b81c713359f3f59eaece91644
+local hashes
+e3205c0dfaa3919dd91aac50710bbdf7c8d96a4887e7cd5d964c796ff9116810 */c/Users/Administrator/AppData/Local/Temp/zl4-issue65-slot-sitting/artifacts/zl4-s4
+cd1d42f425fc5e92a52426136f3304b5443b8b44bf8a0f896e338b10ba59a3c6 */c/Users/Administrator/AppData/Local/Temp/zl4-issue65-slot-sitting/artifacts/zl4-s8
+e6d8de2c03e25416262dca7e5b14162e85c6baab7142e1095444512e256c6611 */c/Users/Administrator/AppData/Local/Temp/zl4-issue65-slot-sitting/artifacts/bench
+remote hashes
+e3205c0dfaa3919dd91aac50710bbdf7c8d96a4887e7cd5d964c796ff9116810  /root/zl4-bench/zl4-s4
+cd1d42f425fc5e92a52426136f3304b5443b8b44bf8a0f896e338b10ba59a3c6  /root/zl4-bench/zl4-s8
+6.12.88+deb13-amd64
+16
+36546a90-92fd-4ba7-8a23-ab72be3852d7
+e6d8de2c03e25416262dca7e5b14162e85c6baab7142e1095444512e256c6611  /root/zl4-bench/bench
+6.12.88+deb13-amd64
+32
+b82c0bd5-cd4b-4dcf-a79a-428413f8eada
+kernel: 6.12.88+deb13-amd64
+cores: 16
+iface: eth1
+  scatter-gather: on
+  	tx-scatter-gather: on
+  	tx-scatter-gather-fraglist: off [fixed]
+--- init_on_alloc / memlock ---
+  cmdline: init_on_alloc unset  config: CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+  memlock soft=8192 hard=8192 (KiB, or unlimited)  uid=0  cap_ipc_lock=1
+vpc-reachable
+load-to-proxy-ssh
