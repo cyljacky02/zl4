@@ -144,7 +144,13 @@ not reconstructed — and `unpublished` is the set ownership events cannot see a
 all, since a buffer released to `ring` stays physically occupied until the next
 flush publishes it. Buffers named by the batch are counted from the
 `buffer_id` each `tcp_recv` completion now carries, and each retires at its own
-completion record, so the intake-to-ownership handoff counts a buffer once.
+completion record, so the intake-to-ownership handoff counts a buffer once per
+batch. That count is deduped within the batch and deliberately *not* against
+the replayed owned set, so a buffer both already owned and named by the batch
+is counted twice. Every term of the combined figure is therefore either read
+from the ring or framed by records whose violations clear `established`, and
+the bound errs high rather than depending on an identity that cannot retract
+it.
 
 What this establishes and what it does not:
 
@@ -166,7 +172,13 @@ What this establishes and what it does not:
   bound while leaving the split incomplete. `split_established` is therefore
   separate from `established`: a run can hold a sound combined upper bound and
   still be unable to gate per-direction rows. The headroom gate needs
-  `split_established`.
+  `split_established`. That flag is a claim about the run, so it is cleared by
+  `unattributed_censuses` — a count over every census — and not by the peak
+  census's own `unattributed`. The peak is chosen by the combined figure, so a
+  smaller census can be the one whose rows were incomplete; reading only the
+  peak would leave the split claimed over a run that cannot deliver it. The
+  count is reported, so a retracted split always has a visible cause even when
+  the peak census itself is clean.
 - **The census is cross-checked, and the check is not yet proved on Linux.**
   A census's `held` and the live owned union are independent paths to the same
   quantity -- the ring's own bookkeeping and the replayed ownership events --

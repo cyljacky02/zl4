@@ -23,12 +23,26 @@ batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
 `held` and `unpublished` straight from the ring's own production bookkeeping
 rather than recounting events, which is what captures the set ownership cannot
-see. `OccupancyTracker` (`src/evidence.zig:433-520`) composes the ownership
+see. `OccupancyTracker` (`src/evidence.zig:456-614`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer exactly once (`close`, `src/evidence.zig:508-520`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:592-613`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
+
+**The combined bound reads no replayed state, and that is load-bearing.**
+`carrying` counts the batch's named buffers deduped *within the batch only*.
+It is deliberately not deduped against the live owned set, even though a
+buffer both owned and named is one physical buffer counted twice. The reason
+is the error channel: a disagreement between the ring's `held` and the
+replayed owned union increments `reconcile_errors`, which clears
+`split_established` but **not** `established`. Were `carrying` to consult that
+union, a spurious replay hold would silently *lower* the figure the headroom
+gate reads, with no flag raised — an undercount passes a gate it should have
+failed, while the overcount this rule accepts only fails one it should have
+passed. So all three terms of the combined bound are either ring-authoritative
+or framed by records whose violations clear `established`, and the bound errs
+high by construction.
 
 A consequence worth stating plainly: **a copied batch must not be dispatched
 any other way.** A bare `dispatch` call emits no census, so a fixture that
@@ -82,10 +96,16 @@ hazard:
   both rows. Two things are still unestablished. The unpublished set cannot be
   attributed to a direction at all, so any run with a non-zero `unattributed`
   reports a combined bound it cannot split — hence `split_established`
-  separate from `established`. And the reconciliation of `held` against the
-  live owned union has been exercised only against forged records; whether
-  that identity holds on real Linux traffic is unproved, which is why a
-  disagreement clears `split_established` but not `established`.
+  separate from `established`. That flag is a claim about the *run*, so it is
+  cleared by `unattributed_censuses`, a count over every census, not by the
+  peak census's own `unattributed`: the peak is selected by the combined
+  figure, so a smaller census can be the one whose rows were incomplete, and
+  reading only the peak would report a split the run cannot deliver. The count
+  is reported so a retracted split has a visible cause. And the reconciliation
+  of `held` against the live owned union has been exercised only against
+  forged records; whether that identity holds on real Linux traffic is
+  unproved, which is why a disagreement clears `split_established` but not
+  `established`.
 - **Bundled receives.** One completion consumes a span, so the per-CQE bound
   collapses. Scope stays `recv_bundle off`.
 - **Payload bytes.** Still latest-snapshot sums, never physical arena bytes.
@@ -113,10 +133,12 @@ Every line reference above was read at the commit that added this ADR:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
 `:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:185` (schema and version literal), `:433-520`
-(`OccupancyTracker`), `:508-520` (`close`); `bench/evidence.zig:78` (the sole
+`src/evidence.zig:185` (schema and version literal), `:456-614`
+(`OccupancyTracker`), `:592-613` (`close`); `bench/evidence.zig:78` (the sole
 consumer's version gate). `OwnershipTracker` declares `union_holds` and
 `direction_buffers[2]` at `src/evidence.zig:263-264` and reports both from
-`summary` at `:336-341`, which is the machinery a future per-direction split
-would build on — it exists, it is simply
-not reconciled against the census yet.
+`summary` at `:336-341`, which is the machinery the derived per-direction
+split is built on. The census now reconciles `held` against that union at the
+census instant (`src/evidence.zig:523-524`) and records disagreements as
+`reconcile_errors`; the identity itself remains proved only against forged
+records.

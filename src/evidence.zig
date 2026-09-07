@@ -435,6 +435,10 @@ pub const OccupancySummary = struct {
     /// False whenever any observed figure cannot bound physical occupancy.
     /// An unestablished peak is still reported; it just cannot gate.
     established: bool,
+    /// Censuses whose occupancy could not be fully attributed to a direction.
+    /// Reported because the peak census may be clean while a smaller one is
+    /// not: without this, a retracted split has no visible cause.
+    unattributed_censuses: u64,
     /// The combined bound can hold while the per-direction split does not:
     /// an unattributed remainder bounds the total without saying whose it is.
     /// The headroom gate needs per-direction rows, so it needs this flag.
@@ -468,6 +472,10 @@ pub const OccupancyTracker = struct {
     batches: u64 = 0,
     framing_errors: u64 = 0,
     reconcile_errors: u64 = 0,
+    /// Censuses carrying occupancy no direction could claim. Counted over
+    /// every census, not just the peak: the peak is chosen by the *combined*
+    /// figure, so a smaller census can be the one whose rows were incomplete.
+    unattributed_censuses: u64 = 0,
     bundles_seen: bool = false,
     physical_peak: Occupancy = .{},
 
@@ -536,10 +544,17 @@ pub const OccupancyTracker = struct {
                             self.carried_dir[dir] += 1;
                         }
                     } else self.carried_unattributed += 1;
+                    // Deduped within the batch only: two records naming one
+                    // buffer are one physical buffer. Deliberately *not*
+                    // deduped against the replayed owned set -- that would
+                    // make the combined bound depend on an identity whose
+                    // disagreement (`reconcile_errors`) does not clear
+                    // `established`, so a spurious replay hold would lower
+                    // the gate figure unflagged. Overlap is counted twice and
+                    // the bound errs high, which is the safe direction.
                     if (!self.carried_bids.contains(bid)) {
                         try self.carried_bids.put(bid, {});
-                        // Already-owned buffers are counted by `held`.
-                        if (!self.ownership.union_holds.contains(bid)) self.carrying += 1;
+                        self.carrying += 1;
                     }
                 }
                 if (self.seen >= census.copied) self.close();
@@ -562,10 +577,13 @@ pub const OccupancyTracker = struct {
             .bundles_seen = self.bundles_seen,
             .physical_peak = self.physical_peak,
             .reconcile_errors = self.reconcile_errors,
+            .unattributed_censuses = self.unattributed_censuses,
             .established = established,
+            // Subsumes `physical_peak.unattributed == 0`, since the peak is
+            // itself a census; a run-wide claim needs the run-wide count.
             .split_established = established and
                 self.reconcile_errors == 0 and
-                self.physical_peak.unattributed == 0,
+                self.unattributed_censuses == 0,
         };
     }
 
@@ -574,6 +592,8 @@ pub const OccupancyTracker = struct {
     fn close(self: *OccupancyTracker) void {
         const census = self.open orelse return;
         const buffers = census.held + census.unpublished + self.carrying;
+        const unattributed = census.unpublished + self.carried_unattributed;
+        if (unattributed > 0) self.unattributed_censuses += 1;
         if (buffers > self.physical_peak.buffers) self.physical_peak = .{
             .buffers = buffers,
             .slack = census.cq_ready,
@@ -582,7 +602,7 @@ pub const OccupancyTracker = struct {
                 self.open_owned_dir[0] + self.carried_dir[0],
                 self.open_owned_dir[1] + self.carried_dir[1],
             },
-            .unattributed = census.unpublished + self.carried_unattributed,
+            .unattributed = unattributed,
         };
         self.open = null;
         self.open_at = null;
@@ -912,6 +932,7 @@ test "a batch holding buffers in both directions reports each direction separate
     try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
     try std.testing.expect(summary.established);
     try std.testing.expect(summary.split_established);
+    try std.testing.expectEqual(@as(u64, 0), summary.unattributed_censuses);
 }
 
 test "an unpublished remainder bounds occupancy without attributing a direction" {
@@ -935,6 +956,120 @@ test "an unpublished remainder bounds occupancy without attributing a direction"
     // The combined bound still holds; only the split does not.
     try std.testing.expect(summary.established);
     try std.testing.expect(!summary.split_established);
+    // Reported, so a consumer can see the split was retracted by an
+    // unattributed census rather than by the reconcile identity.
+    try std.testing.expectEqual(@as(u64, 1), summary.unattributed_censuses);
+}
+
+test "a batch naming an already-owned buffer keeps the combined bound ring-authoritative" {
+    // The combined bound is `held + unpublished + carrying`. `held` and
+    // `unpublished` are the ring's own production bookkeeping; `carrying` is
+    // reconstructed, but only from framing-checked records inside the batch,
+    // and a framing violation clears `established`. `carrying` must not also
+    // depend on the replayed ownership set, because a disagreement there
+    // increments `reconcile_errors`, which deliberately does not clear
+    // `established` -- so a spurious replay hold would silently *lower* the
+    // figure the headroom gate reads, with no flag raised.
+    //
+    // `bid 3` is owned in direction 0 when the batch is copied, and the
+    // batch's single completion names that same buffer. Excluding it because
+    // the replay claims to hold it yields a combined figure of 1; counting it
+    // yields 2. An upper bound must err high: a loose bound fails a gate it
+    // should have passed, an undercount passes one it should have failed.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    try emit(&tracker, &sequence, 40, .{ .kind = .buffer_owned, .buffer_id = 3, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 128 });
+    try emit(&tracker, &sequence, 41, .{ .kind = .intake_copied, .intake = .{
+        .copied = 1,
+        .held = 1,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+    try emit(&tracker, &sequence, 42, .{ .kind = .completion, .buffer_id = 3, .direction = 0, .connection = 7, .generation = 1, .result = 0 });
+
+    const summary = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    // The row counts the same overlap the same way, so rows and union stay
+    // coherent here. Whether rows should instead dedup against the owned set
+    // is a separate open question; if that is settled the other way, this
+    // expectation moves with it and `buffers` above does not.
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.direction[0]);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.direction[1]);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.unattributed);
+    // `held` agreed with the live owned union, so the identity is not what
+    // this test exercises: the bound must be conservative even with a clean
+    // reconcile.
+    try std.testing.expectEqual(@as(u64, 0), summary.reconcile_errors);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(summary.split_established);
+}
+
+test "an unattributed census clears the split even when a later census is the peak" {
+    // `split_established` is a claim about the run, not about one instant.
+    // Two censuses: the first is the combined peak and is fully attributed,
+    // the second is smaller but carries an unpublished remainder whose
+    // direction is gone. Reading `unattributed` from the peak census alone
+    // would report a split the run cannot deliver, because the second
+    // census's rows were incomplete and no flag would say so.
+    //
+    // The combined bound is untouched -- it still holds at every census --
+    // so `established` stays true and only the split is retracted.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    // Five buffers owned in direction 0, so the first census's `held` agrees
+    // with the live owned union and `reconcile_errors` stays out of this.
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |bid| {
+        try emit(&tracker, &sequence, 50, .{ .kind = .buffer_owned, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 64 });
+    }
+    try emit(&tracker, &sequence, 51, .{ .kind = .intake_copied, .intake = .{
+        .copied = 0,
+        .held = 5,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+
+    // All five released to the ring, so the next census reads `held` 0 and the
+    // owned union is empty again.
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |bid| {
+        try emit(&tracker, &sequence, 52, .{ .kind = .buffer_released, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .ring, .payload_bytes = 0 });
+    }
+    try emit(&tracker, &sequence, 53, .{ .kind = .intake_copied, .intake = .{
+        .copied = 0,
+        .held = 0,
+        .unpublished = 2,
+        .cq_ready = 0,
+    } });
+
+    const summary = tracker.summary();
+    // The first census remains the peak: 5 beats 2.
+    try std.testing.expectEqual(@as(u32, 5), summary.physical_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.unattributed);
+    try std.testing.expectEqual(@as(u64, 0), summary.reconcile_errors);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expectEqual(@as(u64, 2), summary.batches);
+    // Combined bound survives; the split does not.
+    try std.testing.expect(summary.established);
+    try std.testing.expect(!summary.split_established);
+    // The peak census reports `unattributed` 0, so without this count an
+    // artifact would show a retracted split and nothing explaining it.
+    try std.testing.expectEqual(@as(u64, 1), summary.unattributed_censuses);
 }
 
 test "ownership tracking marks incomplete ownership records invalid" {
