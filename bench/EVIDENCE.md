@@ -310,6 +310,15 @@ health and request traces for other generator modes still require an external
 collector or additional mode-specific instrumentation.
 Kernel charged-page probing remains a separate adapter under `bench/` and
 must report `unestablished` when a version-matched probe cannot be armed.
+Process identity and memlock provenance are likewise uninstrumented: nothing
+here records numeric UID/GID, user namespace identity, effective and bounding
+capabilities, `CAP_IPC_LOCK` status in the initial user namespace, or
+`RLIMIT_MEMLOCK` soft and hard values. The validation contract requires all of
+them per row (sections 2 and 6), and issue #77 lists unprivileged
+`RLIMIT_MEMLOCK` behaviour among its required decision evidence, so every row
+whose meaning depends on refusal-path or memlock provenance stays
+unestablished until that instrumentation exists. Recording this gap does not
+narrow it.
 Neither current artifacts nor passing recorder tests can substitute for these
 measurements.
 
