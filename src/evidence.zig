@@ -1,0 +1,689 @@
+//! Bounded, worker-local evidence recording. Callers supply CLOCK_MONOTONIC
+//! nanoseconds; serialization is outside the event-recording path.
+const std = @import("std");
+
+pub const Kind = enum {
+    worker_ready,
+    send_selected,
+    send_completed,
+    notification_completed,
+    notification_released,
+    pause_requested,
+    receive_cancel_submitted,
+    receive_after_pause,
+    worker_stopped,
+    worker_init_failed,
+    completion,
+    cancel_requested,
+    cancel_submit_failed,
+    cancel_submitted,
+    cancel_completed,
+    connection_free,
+    buffer_owned,
+    buffer_released,
+    buffer_release_deferred,
+    buffer_pinned,
+    buffer_unpinned,
+    chain_released,
+};
+
+/// The category held by a buffer after an ownership event. `ring` means the
+/// buffer has been returned to the provided-buffer ring; it is not retained by
+/// userspace even if publication is deferred until the next flush. A whole
+/// zero-copy chain takes category precedence over partial pins; otherwise any
+/// remaining pin takes precedence over queued data. Pin events retain each
+/// slot's identity independently of this single buffer category.
+pub const Ownership = enum {
+    ring,
+    queued,
+    zc_held,
+    partial_prefix,
+};
+
+/// Absent fields mean unobserved or inapplicable, never an inferred zero.
+pub const Opcode = enum {
+    send,
+    sendmsg,
+    send_zc,
+    sendmsg_zc,
+};
+
+pub const Event = struct {
+    kind: Kind,
+    opcode: ?Opcode = null,
+    payload_bytes: ?u32 = null,
+    whole_chain_bytes: ?u32 = null,
+    refs: ?u16 = null,
+    zc_pending: ?u8 = null,
+    zc_failed: ?u8 = null,
+    connection: ?u32 = null,
+    generation: ?u16 = null,
+    direction: ?u1 = null,
+    slot: ?u8 = null,
+    user_data: ?u64 = null,
+    target_user_data: ?u64 = null,
+    cause_sequence: ?u64 = null,
+    result: ?i32 = null,
+    cqe_flags: ?u32 = null,
+    buffer_id: ?u16 = null,
+    ownership: ?Ownership = null,
+    /// Pin/unpin and notification completion: this slot's prefix length.
+    /// Other buffer ownership events: sum of its still-pinned prefixes.
+    /// Unknown or inapplicable lengths remain null.
+    partial_prefix_bytes: ?u32 = null,
+    pin_count: ?u8 = null,
+    /// Bit i identifies a slot with a partial-prefix pin. The corresponding
+    /// buffer ID is carried by `buffer_id` on pin/unpin events.
+    zc_pin: ?u8 = null,
+};
+
+pub const Record = struct {
+    worker: u32,
+    sequence: u64,
+    monotonic_ns: ?u64,
+    event: Event,
+};
+
+/// Single writer; backing storage belongs to the caller and must outlive this
+/// recorder. Records are never overwritten, so their sequences remain stable.
+pub const Recorder = struct {
+    worker: u32 = 0,
+    storage: []Record = &.{},
+    enabled: bool = false,
+    used: usize = 0,
+    attempted: u64 = 0,
+    dropped: u64 = 0,
+    clock_regressions: u64 = 0,
+    clock_failures: u64 = 0,
+    uncorrelated_cancels: u64 = 0,
+    last_ns: ?u64 = null,
+
+    pub fn init(worker: u32, storage: []Record) Recorder {
+        return .{ .worker = worker, .storage = storage, .enabled = true };
+    }
+
+    pub fn record(self: *Recorder, monotonic_ns: ?u64, event: Event) ?u64 {
+        if (!self.enabled) return null;
+        self.attempted += 1;
+        if (monotonic_ns) |ns| {
+            if (self.last_ns) |last| {
+                if (ns < last) self.clock_regressions += 1;
+            }
+            self.last_ns = ns;
+        } else self.clock_failures += 1;
+        if (self.used == self.storage.len) {
+            self.dropped += 1;
+            return null;
+        }
+        const sequence = self.attempted;
+        self.storage[self.used] = .{
+            .worker = self.worker,
+            .sequence = sequence,
+            .monotonic_ns = monotonic_ns,
+            .event = event,
+        };
+        self.used += 1;
+        return sequence;
+    }
+
+    /// The submission sequence is an opaque correlation token, not a
+    /// connection reference. Repeated cancels of one target get distinct tokens.
+    pub fn cancelCompleted(self: *Recorder, monotonic_ns: ?u64, submission: u64, result: i32, flags: u32) ?u64 {
+        if (!self.enabled) return null;
+        var event = Event{
+            .kind = .cancel_completed,
+            .cause_sequence = submission,
+            .result = result,
+            .cqe_flags = flags,
+        };
+        if (submission > 0 and submission <= self.used) {
+            const request = self.storage[@intCast(submission - 1)].event;
+            if (request.kind == .cancel_submitted) {
+                event.connection = request.connection;
+                event.generation = request.generation;
+                event.direction = request.direction;
+                event.slot = request.slot;
+                event.target_user_data = request.target_user_data;
+            }
+        }
+        if (event.target_user_data == null) self.uncorrelated_cancels += 1;
+        return self.record(monotonic_ns, event);
+    }
+
+    pub fn records(self: *const Recorder) []const Record {
+        return self.storage[0..self.used];
+    }
+
+    /// Serialize only while recording is stopped. A missing terminal summary
+    /// or any writer/flush error means the artifact is incomplete. Consumers
+    /// must not interpret loss_free as proof that the workload or lifecycle passed.
+    pub fn serialize(self: *const Recorder, writer: *std.Io.Writer) !void {
+        try std.json.Stringify.value(.{ .kind = "header", .schema = "zl4-evidence", .version = 1 }, .{}, writer);
+        try writer.writeByte('\n');
+        for (self.records()) |entry| {
+            try std.json.Stringify.value(.{ .kind = "event", .record = entry }, .{}, writer);
+            try writer.writeByte('\n');
+        }
+        try std.json.Stringify.value(.{ .kind = "summary", .summary = self.summary() }, .{}, writer);
+        try writer.writeByte('\n');
+        try writer.flush();
+    }
+
+    pub fn summary(self: *const Recorder) Summary {
+        return .{
+            .worker = self.worker,
+            .enabled = self.enabled,
+            .capacity = self.storage.len,
+            .recorded = self.used,
+            .attempted = self.attempted,
+            .dropped = self.dropped,
+            .clock_regressions = self.clock_regressions,
+            .clock_failures = self.clock_failures,
+            .uncorrelated_cancels = self.uncorrelated_cancels,
+            .loss_free = self.enabled and self.dropped == 0 and self.clock_regressions == 0 and self.clock_failures == 0 and self.uncorrelated_cancels == 0,
+        };
+    }
+};
+
+pub const Summary = struct {
+    worker: u32,
+    enabled: bool,
+    capacity: usize,
+    recorded: usize,
+    attempted: u64,
+    dropped: u64,
+    clock_regressions: u64,
+    clock_failures: u64,
+    uncorrelated_cancels: u64,
+    loss_free: bool,
+};
+
+/// Payload fields sum the latest event snapshots, not physical arena bytes.
+pub const Peak = struct {
+    buffers: u32 = 0,
+    bytes: u64 = 0,
+    monotonic_ns: ?u64 = null,
+    queued: u32 = 0,
+    zc_held: u32 = 0,
+    partial_prefix: u32 = 0,
+};
+
+pub const OwnershipSummary = struct {
+    invalid_events: u64,
+    current_buffers: [2]u32,
+    /// Latest observed payload snapshots; partial copying sends may advance
+    /// queued bytes without emitting another ownership mutation.
+    current_bytes: [2]u64,
+    current_union_buffers: u32,
+    current_union_bytes: u64,
+    /// Count maxima with payload bytes and categories at that instant.
+    peaks: [2]Peak,
+    union_peak: Peak,
+    /// Independent payload-byte maxima; these are not physical arena bytes.
+    payload_peaks: [2]Peak,
+    union_payload_peak: Peak,
+};
+
+const Holding = struct {
+    bytes: u32,
+    ownership: Ownership,
+    connection: u32,
+    generation: u16,
+};
+
+/// Reconciles buffer snapshots, not per-slot notification/pin lifecycles.
+/// Stream worker/sequence/clock checks belong to the JSONL consumer. This
+/// deliberately allocates only offline, never in the worker's recording path.
+pub const OwnershipTracker = struct {
+    holdings: std.AutoHashMap(u32, Holding),
+    union_holds: std.AutoHashMap(u16, Holding),
+    direction_buffers: [2]u32 = .{ 0, 0 },
+    direction_bytes: [2]u64 = .{ 0, 0 },
+    invalid_events: u64 = 0,
+    peaks: [2]Peak = .{ .{}, .{} },
+    union_peak: Peak = .{},
+    payload_peaks: [2]Peak = .{ .{}, .{} },
+    union_payload_peak: Peak = .{},
+
+    pub fn init(allocator: std.mem.Allocator) OwnershipTracker {
+        return .{
+            .holdings = std.AutoHashMap(u32, Holding).init(allocator),
+            .union_holds = std.AutoHashMap(u16, Holding).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *OwnershipTracker) void {
+        self.holdings.deinit();
+        self.union_holds.deinit();
+    }
+
+    pub fn apply(self: *OwnershipTracker, record: Record) !void {
+        const event = record.event;
+        if (event.kind == .connection_free) {
+            const connection = event.connection orelse return self.invalidate();
+            _ = event.generation orelse return self.invalidate();
+            var it = self.holdings.valueIterator();
+            while (it.next()) |holding| {
+                if (holding.connection == connection) return self.invalidate();
+            }
+            return;
+        }
+        if (!isOwnershipEvent(event)) return;
+        const direction = event.direction orelse return self.invalidate();
+        const bid = event.buffer_id orelse return self.invalidate();
+        const ownership = event.ownership orelse return self.invalidate();
+        const connection = event.connection orelse return self.invalidate();
+        const generation = event.generation orelse return self.invalidate();
+        const key = (@as(u32, @intCast(direction)) << 16) | bid;
+        if ((event.kind == .buffer_released and ownership != .ring) or
+            (event.kind == .buffer_release_deferred and ownership != .partial_prefix) or
+            (event.kind == .buffer_pinned and ownership != .partial_prefix) or
+            (event.kind == .buffer_owned and ownership == .ring)) return self.invalidate();
+        if (self.union_holds.get(bid)) |old| {
+            if (old.connection != connection or old.generation != generation) return self.invalidate();
+        }
+        if (ownership == .ring) {
+            const removed = self.holdings.fetchRemove(key) orelse {
+                self.invalidate();
+                return;
+            };
+            self.direction_buffers[direction] -= 1;
+            self.direction_bytes[direction] -= removed.value.bytes;
+        } else {
+            const bytes = event.payload_bytes orelse {
+                self.invalidate();
+                return;
+            };
+            if (self.holdings.get(key ^ 0x10000)) |other| {
+                if (other.bytes != bytes) return self.invalidate();
+            }
+            if (self.holdings.get(key)) |old| {
+                self.direction_bytes[direction] -= old.bytes;
+            } else {
+                self.direction_buffers[direction] += 1;
+            }
+            try self.holdings.put(key, .{ .bytes = bytes, .ownership = ownership, .connection = connection, .generation = generation });
+            self.direction_bytes[direction] += bytes;
+        }
+        try self.refreshUnion(bid);
+        self.capturePeaks(record.monotonic_ns);
+    }
+
+    pub fn summary(self: *const OwnershipTracker) OwnershipSummary {
+        return .{
+            .invalid_events = self.invalid_events,
+            .current_buffers = self.direction_buffers,
+            .current_bytes = self.direction_bytes,
+            .current_union_buffers = @intCast(self.union_holds.count()),
+            .current_union_bytes = unionBytes(self),
+            .peaks = self.peaks,
+            .union_peak = self.union_peak,
+            .payload_peaks = self.payload_peaks,
+            .union_payload_peak = self.union_payload_peak,
+        };
+    }
+
+    fn invalidate(self: *OwnershipTracker) void {
+        self.invalid_events += 1;
+    }
+
+    fn refreshUnion(self: *OwnershipTracker, bid: u16) !void {
+        const first = self.holdings.get((@as(u32, 0) << 16) | bid);
+        const second = self.holdings.get((@as(u32, 1) << 16) | bid);
+        const selected = if (first == null) second else if (second == null) first else if (ownershipRank(first.?.ownership) >= ownershipRank(second.?.ownership)) first else second;
+        if (selected) |holding| {
+            try self.union_holds.put(bid, holding);
+        } else {
+            _ = self.union_holds.remove(bid);
+        }
+    }
+
+    fn capturePeaks(self: *OwnershipTracker, at: ?u64) void {
+        for (0..2) |direction| {
+            var peak = Peak{ .buffers = self.direction_buffers[direction], .bytes = self.direction_bytes[direction], .monotonic_ns = at };
+            var it = self.holdings.iterator();
+            while (it.next()) |entry| {
+                if ((entry.key_ptr.* >> 16) != direction) continue;
+                switch (entry.value_ptr.ownership) {
+                    .queued => peak.queued += 1,
+                    .zc_held => peak.zc_held += 1,
+                    .partial_prefix => peak.partial_prefix += 1,
+                    .ring => {},
+                }
+            }
+            if (peak.buffers > self.peaks[direction].buffers or (peak.buffers != 0 and peak.buffers == self.peaks[direction].buffers and peak.bytes >= self.peaks[direction].bytes))
+                self.peaks[direction] = peak;
+            if (peak.bytes > self.payload_peaks[direction].bytes)
+                self.payload_peaks[direction] = peak;
+        }
+
+        var peak = Peak{ .buffers = @intCast(self.union_holds.count()), .bytes = unionBytes(self), .monotonic_ns = at };
+        var it = self.union_holds.iterator();
+        while (it.next()) |entry| {
+            switch (entry.value_ptr.ownership) {
+                .queued => peak.queued += 1,
+                .zc_held => peak.zc_held += 1,
+                .partial_prefix => peak.partial_prefix += 1,
+                .ring => {},
+            }
+        }
+        if (peak.buffers > self.union_peak.buffers or (peak.buffers != 0 and peak.buffers == self.union_peak.buffers and peak.bytes >= self.union_peak.bytes))
+            self.union_peak = peak;
+        if (peak.bytes > self.union_payload_peak.bytes)
+            self.union_payload_peak = peak;
+    }
+};
+
+fn isOwnershipEvent(event: Event) bool {
+    return switch (event.kind) {
+        .buffer_owned, .buffer_released, .buffer_release_deferred, .buffer_pinned, .buffer_unpinned => true,
+        else => false,
+    };
+}
+
+fn ownershipRank(ownership: Ownership) u2 {
+    return switch (ownership) {
+        .ring => 0,
+        .queued => 1,
+        .partial_prefix => 2,
+        .zc_held => 3,
+    };
+}
+
+fn unionBytes(self: *const OwnershipTracker) u64 {
+    var bytes: u64 = 0;
+    var it = self.union_holds.iterator();
+    while (it.next()) |entry| bytes += entry.value_ptr.bytes;
+    return bytes;
+}
+
+test "disabled recording is inert while bounded recording reports every lost event" {
+    var disabled = Recorder{};
+    try std.testing.expectEqual(@as(?u64, null), disabled.record(1, .{ .kind = .completion }));
+    try std.testing.expectEqual(@as(u64, 0), disabled.summary().attempted);
+    try std.testing.expect(!disabled.summary().enabled);
+
+    var storage: [1]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    _ = recorder.record(10, .{ .kind = .completion });
+    try std.testing.expectEqual(@as(?u64, null), recorder.record(20, .{ .kind = .completion }));
+    try std.testing.expectEqual(@as(?u64, null), recorder.record(30, .{ .kind = .connection_free }));
+    try std.testing.expectEqual(@as(u64, 3), recorder.summary().attempted);
+    try std.testing.expectEqual(@as(u64, 2), recorder.summary().dropped);
+    try std.testing.expectEqual(@as(usize, 1), recorder.records().len);
+    try std.testing.expectEqual(@as(u64, 10), recorder.records()[0].monotonic_ns);
+    try std.testing.expect(!recorder.summary().loss_free);
+
+    var empty = Recorder.init(1, &.{});
+    _ = empty.record(1, .{ .kind = .completion });
+    try std.testing.expect(empty.summary().enabled);
+    try std.testing.expectEqual(@as(u64, 1), empty.summary().dropped);
+}
+
+test "clock regressions invalidate evidence without rewriting observed timestamps" {
+    var storage: [3]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    _ = recorder.record(100, .{ .kind = .completion });
+    _ = recorder.record(99, .{ .kind = .completion });
+    _ = recorder.record(100, .{ .kind = .completion });
+    _ = recorder.record(90, .{ .kind = .completion });
+    try std.testing.expectEqual(@as(u64, 99), recorder.records()[1].monotonic_ns);
+    try std.testing.expectEqual(@as(u64, 2), recorder.summary().clock_regressions);
+    try std.testing.expect(!recorder.summary().loss_free);
+}
+
+test "cancel completions correlate repeated targets by submission sequence" {
+    var storage: [4]Record = undefined;
+    var recorder = Recorder.init(2, &storage);
+    const first = recorder.record(100, .{ .kind = .cancel_submitted, .target_user_data = 0xfedcba9876543210 }).?;
+    const second = recorder.record(101, .{ .kind = .cancel_submitted, .target_user_data = 0xfedcba9876543210 }).?;
+    _ = recorder.cancelCompleted(102, second, -114, 0);
+    _ = recorder.cancelCompleted(103, first, -2, 0);
+    const records = recorder.records();
+    try std.testing.expectEqual(@as(?u64, 2), records[2].event.cause_sequence);
+    try std.testing.expectEqual(@as(?u64, 1), records[3].event.cause_sequence);
+    try std.testing.expectEqual(@as(?u64, 0xfedcba9876543210), records[2].event.target_user_data);
+    try std.testing.expectEqual(@as(?i32, -114), records[2].event.result);
+    try std.testing.expectEqual(@as(?i32, -2), records[3].event.result);
+    try std.testing.expect(recorder.summary().loss_free);
+}
+
+test "uncorrelated cancellations retain their raw result and invalidate evidence" {
+    var storage: [4]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    const wrong_kind = recorder.record(1, .{ .kind = .completion }).?;
+    _ = recorder.cancelCompleted(2, wrong_kind, -2, 0);
+    _ = recorder.cancelCompleted(3, 0, -114, 0);
+    _ = recorder.cancelCompleted(4, 100, 0, 0);
+    try std.testing.expectEqual(@as(u64, 3), recorder.summary().uncorrelated_cancels);
+    try std.testing.expectEqual(@as(usize, 4), recorder.records().len);
+    try std.testing.expectEqual(@as(?u64, null), recorder.records()[1].event.target_user_data);
+    try std.testing.expectEqual(@as(?i32, -2), recorder.records()[1].event.result);
+    try std.testing.expect(!recorder.summary().loss_free);
+}
+
+test "ownership tracking reconciles overlapping claims and records peaks" {
+    var tracker = OwnershipTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.apply(.{ .worker = 0, .sequence = 1, .monotonic_ns = 10, .event = .{
+        .kind = .buffer_owned,
+        .buffer_id = 7,
+        .payload_bytes = 64,
+        .ownership = .queued,
+        .direction = 0,
+        .connection = 1,
+        .generation = 1,
+    } });
+    try tracker.apply(.{ .worker = 0, .sequence = 2, .monotonic_ns = 20, .event = .{
+        .kind = .buffer_owned,
+        .buffer_id = 7,
+        .payload_bytes = 64,
+        .ownership = .partial_prefix,
+        .direction = 1,
+        .connection = 1,
+        .generation = 1,
+    } });
+    var current = tracker.summary();
+    try std.testing.expectEqual(@as([2]u32, .{ 1, 1 }), current.current_buffers);
+    try std.testing.expectEqual(@as(u32, 1), current.current_union_buffers);
+    try std.testing.expectEqual(@as(u64, 64), current.current_union_bytes);
+    try std.testing.expectEqual(@as(u32, 1), current.union_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 1), current.union_peak.partial_prefix);
+
+    try tracker.apply(.{ .worker = 0, .sequence = 3, .monotonic_ns = 30, .event = .{
+        .kind = .buffer_released,
+        .buffer_id = 7,
+        .ownership = .ring,
+        .direction = 0,
+        .connection = 1,
+        .generation = 1,
+    } });
+    try tracker.apply(.{ .worker = 0, .sequence = 4, .monotonic_ns = 40, .event = .{
+        .kind = .buffer_unpinned,
+        .buffer_id = 7,
+        .payload_bytes = 64,
+        .ownership = .ring,
+        .direction = 1,
+        .connection = 1,
+        .generation = 1,
+    } });
+    current = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 0), current.current_union_buffers);
+    try std.testing.expectEqual(@as(u64, 0), current.current_union_bytes);
+    try std.testing.expectEqual(@as(u64, 0), current.invalid_events);
+}
+
+test "buffer count peak survives a lower payload byte total" {
+    var tracker = OwnershipTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    const events = [_]Event{
+        .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 0, .ownership = .queued, .payload_bytes = 1000, .connection = 1, .generation = 1 },
+        .{ .kind = .buffer_released, .buffer_id = 1, .direction = 0, .ownership = .ring, .connection = 1, .generation = 1 },
+        .{ .kind = .buffer_owned, .buffer_id = 2, .direction = 0, .ownership = .queued, .payload_bytes = 1, .connection = 1, .generation = 1 },
+        .{ .kind = .buffer_owned, .buffer_id = 3, .direction = 0, .ownership = .queued, .payload_bytes = 1, .connection = 1, .generation = 1 },
+    };
+    for (events, 1..) |event, sequence| {
+        try tracker.apply(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence, .event = event });
+    }
+    const result = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 2), result.peaks[0].buffers);
+    try std.testing.expectEqual(@as(u32, 2), result.union_peak.buffers);
+    try std.testing.expectEqual(@as(u64, 2), result.union_peak.bytes);
+    try std.testing.expectEqual(@as(u64, 1000), result.payload_peaks[0].bytes);
+    try std.testing.expectEqual(@as(u64, 1000), result.union_payload_peak.bytes);
+    try std.testing.expectEqual(@as(?u64, 1), result.union_payload_peak.monotonic_ns);
+}
+
+test "after-pause observations cannot overwrite or resurrect ownership" {
+    var tracker = OwnershipTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    const events = [_]Event{
+        .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 0, .ownership = .queued, .payload_bytes = 32, .connection = 1, .generation = 1 },
+        .{ .kind = .receive_after_pause, .buffer_id = 1, .direction = 0, .ownership = .queued, .payload_bytes = 96 },
+        .{ .kind = .buffer_released, .buffer_id = 1, .direction = 0, .ownership = .ring, .connection = 1, .generation = 1 },
+        .{ .kind = .receive_after_pause, .buffer_id = 1, .direction = 0, .ownership = .ring, .payload_bytes = 32 },
+    };
+    for (events, 1..) |event, sequence| {
+        try tracker.apply(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence, .event = event });
+    }
+    const result = tracker.summary();
+    try std.testing.expectEqual(@as(u64, 32), result.union_payload_peak.bytes);
+    try std.testing.expectEqual(@as(u32, 0), result.current_union_buffers);
+    try std.testing.expectEqual(@as(u64, 0), result.invalid_events);
+}
+
+test "ownership cannot be released by another connection or generation" {
+    inline for (.{ false, true }) |different_connection| {
+        var tracker = OwnershipTracker.init(std.testing.allocator);
+        defer tracker.deinit();
+        try tracker.apply(.{ .worker = 0, .sequence = 1, .monotonic_ns = 1, .event = .{
+            .kind = .buffer_owned,
+            .buffer_id = 1,
+            .direction = 0,
+            .ownership = .queued,
+            .payload_bytes = 64,
+            .connection = 2,
+            .generation = 3,
+        } });
+        try tracker.apply(.{ .worker = 0, .sequence = 2, .monotonic_ns = 2, .event = .{
+            .kind = .buffer_released,
+            .buffer_id = 1,
+            .direction = 0,
+            .ownership = .ring,
+            .connection = if (different_connection) 9 else 2,
+            .generation = if (different_connection) 3 else 9,
+        } });
+        try std.testing.expectEqual(@as(u64, 1), tracker.summary().invalid_events);
+        try std.testing.expectEqual(@as(u32, 1), tracker.summary().current_union_buffers);
+    }
+}
+
+test "ownership rejects conflicting overlaps and free with live buffers" {
+    const cases = [_]Event{
+        .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 1, .ownership = .queued, .payload_bytes = 64, .connection = 9, .generation = 3 },
+        .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 1, .ownership = .queued, .payload_bytes = 32, .connection = 2, .generation = 3 },
+        .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 0, .ownership = .queued, .payload_bytes = 64 },
+        .{ .kind = .buffer_released, .buffer_id = 1, .direction = 0, .ownership = .queued, .payload_bytes = 64, .connection = 2, .generation = 3 },
+        .{ .kind = .connection_free, .connection = 2, .generation = 3 },
+    };
+    for (cases) |event| {
+        var tracker = OwnershipTracker.init(std.testing.allocator);
+        defer tracker.deinit();
+        try tracker.apply(.{ .worker = 0, .sequence = 1, .monotonic_ns = 1, .event = .{
+            .kind = .buffer_owned,
+            .buffer_id = 1,
+            .direction = 0,
+            .ownership = .queued,
+            .payload_bytes = 64,
+            .connection = 2,
+            .generation = 3,
+        } });
+        try tracker.apply(.{ .worker = 0, .sequence = 2, .monotonic_ns = 2, .event = event });
+        try std.testing.expectEqual(@as(u64, 1), tracker.summary().invalid_events);
+        try std.testing.expectEqual(@as(u32, 1), tracker.summary().current_union_buffers);
+        try std.testing.expectEqual(@as(u64, 64), tracker.summary().current_union_bytes);
+    }
+}
+
+test "ownership tracking marks incomplete ownership records invalid" {
+    var tracker = OwnershipTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    try tracker.apply(.{ .worker = 0, .sequence = 1, .monotonic_ns = 1, .event = .{
+        .kind = .buffer_owned,
+        .ownership = .queued,
+        .direction = 0,
+    } });
+    try std.testing.expectEqual(@as(u64, 1), tracker.summary().invalid_events);
+}
+
+test "JSONL serialization preserves records and ends with explicit evidence health" {
+    var storage: [1]Record = undefined;
+    var recorder = Recorder.init(7, &storage);
+    _ = recorder.record(5_000_000_001, .{ .kind = .completion, .user_data = 0xfffffffffffffffe, .result = -12 });
+    _ = recorder.record(5_000_000_002, .{ .kind = .connection_free });
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    var lines = std.mem.tokenizeScalar(u8, writer.buffered(), '\n');
+    const Header = struct { kind: []const u8, schema: []const u8, version: u32 };
+    const header = try std.json.parseFromSlice(Header, std.testing.allocator, lines.next().?, .{});
+    defer header.deinit();
+    try std.testing.expectEqualStrings("header", header.value.kind);
+    try std.testing.expectEqualStrings("zl4-evidence", header.value.schema);
+    try std.testing.expectEqual(@as(u32, 1), header.value.version);
+    const Row = struct { kind: []const u8, record: Record };
+    const row = try std.json.parseFromSlice(Row, std.testing.allocator, lines.next().?, .{});
+    defer row.deinit();
+    try std.testing.expectEqualStrings("event", row.value.kind);
+    try std.testing.expectEqual(@as(u64, 5_000_000_001), row.value.record.monotonic_ns);
+    try std.testing.expectEqual(@as(?u64, 0xfffffffffffffffe), row.value.record.event.user_data);
+    try std.testing.expectEqual(@as(?i32, -12), row.value.record.event.result);
+    const End = struct { kind: []const u8, summary: Summary };
+    const end = try std.json.parseFromSlice(End, std.testing.allocator, lines.next().?, .{});
+    defer end.deinit();
+    try std.testing.expectEqualStrings("summary", end.value.kind);
+    try std.testing.expectEqual(@as(u64, 1), end.value.summary.dropped);
+    try std.testing.expect(!end.value.summary.loss_free);
+    try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "serialization failure is returned rather than silently truncating evidence" {
+    var recorder = Recorder.init(0, &.{});
+    var bytes: [8]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.testing.expectError(error.WriteFailed, recorder.serialize(&writer));
+}
+
+test "a missing clock reading is explicit and cannot make loss-free evidence" {
+    var storage: [1]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    _ = recorder.record(null, .{ .kind = .completion });
+    try std.testing.expectEqual(@as(?u64, null), recorder.records()[0].monotonic_ns);
+    try std.testing.expectEqual(@as(u64, 1), recorder.summary().clock_failures);
+    try std.testing.expect(!recorder.summary().loss_free);
+}
+
+test "recorded events retain exact identities and nanoseconds in worker order" {
+    var storage: [2]Record = undefined;
+    var recorder = Recorder.init(3, &storage);
+    try std.testing.expectEqual(@as(?u64, 1), recorder.record(5_000_000_001, .{
+        .kind = .completion,
+        .connection = 42,
+        .generation = 9,
+        .direction = 1,
+        .slot = 7,
+        .user_data = 18_446_744_073_709_551_614,
+        .result = -12,
+        .cqe_flags = 2,
+    }));
+    try std.testing.expectEqual(@as(?u64, 2), recorder.record(5_000_000_001, .{ .kind = .connection_free }));
+    const records = recorder.records();
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqual(@as(u32, 3), records[0].worker);
+    try std.testing.expectEqual(@as(u64, 5_000_000_001), records[0].monotonic_ns);
+    try std.testing.expectEqual(@as(?u64, 18_446_744_073_709_551_614), records[0].event.user_data);
+    try std.testing.expectEqual(@as(?i32, -12), records[0].event.result);
+    try std.testing.expectEqual(@as(?u8, 7), records[0].event.slot);
+    try std.testing.expectEqual(@as(u64, 2), records[1].sequence);
+}

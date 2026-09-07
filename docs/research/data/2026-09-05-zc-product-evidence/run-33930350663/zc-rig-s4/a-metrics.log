@@ -1,0 +1,15 @@
+t+1s held_down=143766 held_up=1269540 backpressure=21 buf_exhausted=0 bufs_held=380 zc_partial=54
+t+2s held_down=143766 held_up=1269540 backpressure=21 buf_exhausted=0 bufs_held=365 zc_partial=54
+t+3s held_down=143766 held_up=1269540 backpressure=21 buf_exhausted=0 bufs_held=381 zc_partial=54
+t+4s held_down=143766 held_up=1269540 backpressure=21 buf_exhausted=0 bufs_held=381 zc_partial=54
+t+5s held_down=143766 held_up=1269540 backpressure=21 buf_exhausted=0 bufs_held=381 zc_partial=54
+t+6s held_down=0 held_up=1007396 backpressure=24 buf_exhausted=0 bufs_held=306 zc_partial=87
+t+7s held_down=133120 held_up=841059 backpressure=29 buf_exhausted=0 bufs_held=385 zc_partial=141
+t+8s held_down=133120 held_up=841271 backpressure=29 buf_exhausted=0 bufs_held=393 zc_partial=143
+t+9s held_down=133120 held_up=841271 backpressure=29 buf_exhausted=0 bufs_held=377 zc_partial=143
+t+10s held_down=133120 held_up=841271 backpressure=29 buf_exhausted=0 bufs_held=377 zc_partial=143
+t+11s held_down=133120 held_up=841271 backpressure=29 buf_exhausted=0 bufs_held=377 zc_partial=143
+t+12s held_down=133120 held_up=841271 backpressure=29 buf_exhausted=0 bufs_held=392 zc_partial=143
+t+13s held_down=161898 held_up=414450 backpressure=34 buf_exhausted=0 bufs_held=260 zc_partial=176
+t+14s held_down=161898 held_up=422705 backpressure=34 buf_exhausted=0 bufs_held=215 zc_partial=184
+t+15s held_down=161898 held_up=422705 backpressure=34 buf_exhausted=0 bufs_held=215 zc_partial=184

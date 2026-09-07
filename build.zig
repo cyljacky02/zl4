@@ -25,8 +25,15 @@ pub fn build(b: *std.Build) void {
         "Zero-copy notification slots per direction (experimental: 4 or 8)",
     ) orelse 4;
 
+    const evidence_events = b.option(
+        u24,
+        "evidence-events",
+        "Bounded events per worker for off-rental instrumentation (0 disables; requires --evidence-dir)",
+    ) orelse 0;
+
     const exe_options = b.addOptions();
     exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
+    exe_options.addOption(u24, "evidence_events", evidence_events);
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -54,23 +61,58 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run zl4").dependOn(&run_cmd.step);
 
     const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
-    const test_step = b.step("test", "Run unit tests for four- and eight-slot layouts");
+    const test_step = b.step("test", "Run proxy, portable evidence, and benchmark tests");
+    const benchmark_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const benchmark_test_step = b.step("test-bench", "Run benchmark unit tests (Linux required)");
+    benchmark_test_step.dependOn(&b.addRunArtifact(benchmark_tests).step);
+    test_step.dependOn(benchmark_test_step);
+    test_compile_step.dependOn(&benchmark_tests.step);
+    const evidence_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/evidence.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
+    test_step.dependOn(evidence_test_step);
+    evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
+    const request_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/request_evidence.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(request_tests).step);
+    const analyzer_module = b.createModule(.{
+        .root_source_file = b.path("bench/evidence.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    analyzer_module.addImport("evidence", evidence_tests.root_module);
+    const analyzer_tests = b.addTest(.{ .root_module = analyzer_module });
+    evidence_test_step.dependOn(&b.addRunArtifact(analyzer_tests).step);
+
     inline for ([_]u8{ experimental_zc_slots, if (experimental_zc_slots == 4) 8 else 4 }) |zc_slots| {
-        const test_options = b.addOptions();
-        test_options.addOption(u8, "experimental_zc_slots", zc_slots);
-        const test_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = optimize != debug,
-            .single_threaded = false,
-        });
-        test_module.addOptions("build_options", test_options);
-        const tests = b.addTest(.{
-            .name = b.fmt("test-zc-slots-{d}", .{zc_slots}),
-            .root_module = test_module,
-        });
-        test_compile_step.dependOn(&tests.step);
-        test_step.dependOn(&b.addRunArtifact(tests).step);
+        inline for ([_]u24{ 0, if (evidence_events == 0) 256 else evidence_events }) |capacity| {
+            const test_options = b.addOptions();
+            test_options.addOption(u8, "experimental_zc_slots", zc_slots);
+            test_options.addOption(u24, "evidence_events", capacity);
+            const test_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = optimize != debug,
+                .single_threaded = false,
+            });
+            test_module.addOptions("build_options", test_options);
+            const tests = b.addTest(.{
+                .name = b.fmt("test-zc-slots-{d}-evidence-{d}", .{ zc_slots, capacity }),
+                .root_module = test_module,
+            });
+            test_compile_step.dependOn(&tests.step);
+            test_step.dependOn(&b.addRunArtifact(tests).step);
+        }
     }
 }

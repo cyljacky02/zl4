@@ -1,0 +1,3 @@
+rr conns=16 size=64: 26021 req/s  p50=601us p99=1092us p99.9=3304us  errors=0
+rr-split conns=16: first n=16 p50:2191us p99:2257us max:2257us | steady n=364288 p50:601us p99:1090us p99.9:3304us max:6792us
+rr-slow conns=16: ge:200ms n:0 dropped:0 clusters:0 listed:0 gap:50ms

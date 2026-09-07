@@ -26,7 +26,11 @@ const USAGE =
     \\  -V, --version         print version and exit
     \\  -h, --help            this message
     \\
-;
+++ (if (wrk.evidence_enabled)
+    \\  --evidence-dir <dir>  existing fresh directory for per-worker JSONL evidence
+    \\
+else
+    "");
 
 var g_stop = std.atomic.Value(bool).init(false);
 var g_wake: [1024]sys.fd_t = undefined;
@@ -41,6 +45,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var test_only = false;
     var verbose = false;
     var workers_override: u32 = 0;
+    var evidence_dir: ?[]const u8 = null;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -58,6 +63,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (eq(a, "-c") or eq(a, "--config")) {
             path = args.next() orelse {
                 sys.err("missing argument to -c", .{});
+                return 2;
+            };
+        } else if (eq(a, "--evidence-dir")) {
+            if (!wrk.evidence_enabled) {
+                sys.err("--evidence-dir requires a build with -Devidence-events=N", .{});
+                return 2;
+            }
+            evidence_dir = args.next() orelse {
+                sys.err("missing argument to --evidence-dir", .{});
                 return 2;
             };
         } else if (eq(a, "-w") or eq(a, "--workers")) {
@@ -94,7 +108,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    run(gpa, &cfg) catch |e| {
+    if (wrk.evidence_enabled and evidence_dir == null) {
+        sys.err("evidence build requires --evidence-dir pointing to a fresh existing directory", .{});
+        return 2;
+    }
+
+    run(gpa, &cfg, evidence_dir) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -226,7 +245,7 @@ const WorkerThread = struct {
     thread: std.Thread = undefined,
 };
 
-fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
+fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     sys.raiseMemlockLimit();
@@ -277,6 +296,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         .connect_ts = connect_ts,
         .stop = &g_stop,
         .stats = stats,
+        .evidence_dir = evidence_dir,
     };
 
     // --- signals ------------------------------------------------------------
@@ -293,6 +313,8 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
 
     // --- workers ------------------------------------------------------------
     summarise(cfg);
+    if (wrk.evidence_enabled)
+        sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
@@ -362,7 +384,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
         if (!pending) break;
         sys.sleepMs(1);
     }
-    if (live == 0) {
+    if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
         g_stop.store(true, .release);
         for (g_wake[0..g_wake_n]) |fd| sys.eventFdPost(fd);
         for (threads[0..started]) |*t| t.thread.join();
@@ -468,16 +490,25 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config) !void {
     for (threads[0..started]) |*t| t.worker.deinit();
 
     metrics.logFinalCounters(&registry);
+    if (wrk.evidence_enabled) {
+        for (threads[0..started]) |*t| {
+            if (t.worker.trace.failed) return error.EvidenceIncomplete;
+        }
+    }
 }
 
 fn workerMain(w: *wrk.Worker) void {
+    defer if (wrk.evidence_enabled) w.trace.finish();
     w.init() catch |e| {
         sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });
+        _ = w.recordEvidence(.{ .kind = .worker_init_failed });
         w.ready.store(2, .release);
         return;
     };
+    _ = w.recordEvidence(.{ .kind = .worker_ready });
     w.ready.store(1, .release);
     w.run();
+    _ = w.recordEvidence(.{ .kind = .worker_stopped });
 }
 
 fn waitForSignal(sfd: sys.fd_t) void {

@@ -1,0 +1,349 @@
+# Off-Rental Evidence Instrumentation
+
+This is the first instrumentation slice for issue #77, not the complete
+[validation contract](../docs/research/2026-09-05-zero-copy-validation-contract.md).
+It does not authorize validation runs, CI dispatch, infrastructure rental,
+shipping, slot promotion, or closing the issue.
+
+## Current Coverage
+
+The opt-in build records worker readiness/stop, raw completion queue entries,
+TCP send selections with their actual opcode, byte-count completions,
+notification completion and release events, pause requests, receive-cancellation
+submissions, receive completions after pause, TCP connection-free events,
+cancellation requests, cancellation SQE preparation (or failure to obtain an
+SQE), and correlated cancellation completions. After-pause receive events
+retain the pause sequence, buffer identity and queued ownership for positive
+arrivals, including closing connections, before any immediate release.
+Bundled arrivals emit an observation per buffer with that buffer's length;
+`result` retains the total CQE result. These are correlation observations, not
+additional ownership mutations. Error/EOF arrivals retain the signed result
+and null payload identity.
+Their monotonic timestamps provide the pause-to-completion delay.
+A pause association now lasts for the paused receive operation rather than for
+the `paused` flag: a send or notification that drains the backlog below the
+`recv_high` hysteresis re-arms flow control while the old multishot receive is
+still armed, and that receive's later arrivals keep the pause correlation until
+its final CQE. The final CQE clears the association before a new receive is
+armed, so an arrival on a genuinely new receive is never attributed to an
+earlier pause; re-pausing a still-armed receive re-associates it with the newer
+pause. A pause the recorder never retained still marks its arrivals, with a
+null correlation. The association field is evidence-only and does not change
+production connection size. The
+benchmark reports every cluster formed from retained slow samples; sample
+storage overflow remains explicit through its dropped count. The opt-in `rr`
+request trace accepts generator/backend IDs and records observed completed,
+failed, and deadline-outstanding requests with first/steady cohort, exact
+observed timestamps, u64 latency, generator CPU endpoints, and explicit trace
+overflow. Every component's health, including the generator's, remains
+`unobserved`; endpoint CPU snapshots cannot establish full-interval health or
+CPU assignment. Connection setup has aggregate attempted/ready/failed/outstanding
+counts, not per-connection setup outcomes. TCP buffer ownership, pin, unpin, deferred-release, and chain-release events identify
+buffer IDs and record partial-prefix bytes, ownership category, pin count,
+slot, and the live partial-pin bitmap. The platform-independent
+`OwnershipTracker` reconciles these records into per-direction and
+cross-direction unique-buffer counts, last-observed payload-byte snapshots,
+category composition, and peaks. Count maxima and payload-byte maxima are
+independent; a higher buffer count is retained even when payload bytes fall.
+Malformed identities, foreign-generation releases, conflicting overlapping
+claims, and connection-free events with retained buffers invalidate its summary. `cancel_submitted` means
+the SQE was prepared in the submission queue, not proof that the kernel has
+executed it. A matching completion is separate evidence.
+A `connection_free` event is emitted immediately before its pooled connection
+slot is recycled and retains the slot index and generation for reconciliation.
+
+Normal builds default to `-Devidence-events=0`: no recorder storage, clock
+reads, file output, or changed cancellation tags. The four-slot default,
+`zerocopy_min off`, `recv_bundle off`, and sizing guidance are unchanged.
+
+An evidence build requires both a nonzero compile-time event capacity and an
+explicit existing output directory. For example, to build an artifact only:
+
+```sh
+zig build -Dtarget=x86_64-linux -Drelease=true -Devidence-events=1000000
+```
+
+When execution is separately authorized, the additional runtime argument is
+`--evidence-dir <fresh-existing-directory>`. Files are named
+`worker-<id>.jsonl`, created exclusively with mode `0600`; an existing file
+makes worker startup fail instead of overwriting a previous attempt. Evidence
+mode requires all configured workers to start. The capacity is per worker,
+not per connection. Storage is pre-faulted after the worker applies its CPU
+affinity, using the existing mmap allocator, and is separate from the receive
+arena.
+
+## Recorder Interface
+
+`src/evidence.zig` is platform-independent. `Recorder.init(worker, storage)`
+borrows caller-owned bounded storage; `Recorder{}` is disabled. One worker
+owns the recorder. `record(monotonic_ns, event)` does not allocate, block, or
+perform I/O. The Linux adapter supplies `CLOCK_MONOTONIC` nanoseconds; failed
+clock reads remain `null` and increment an explicit counter. Equal timestamps
+are permitted. Backward timestamps are retained and counted, not repaired.
+
+Sequences start at 1 and increase per recording attempt. A full recorder
+never overwrites retained events: subsequent attempts increment `dropped`.
+The returned sequence is present only for retained records. The storage must
+not be changed or recycled while its recorder is in use.
+
+Cancellation submission sequences are opaque correlation tokens. Evidence
+builds put that sequence into the cancel SQE's `UD.idx` under the appended
+`evidence_cancel` operation tag; existing operation tag values do not change.
+The exact target `user_data` is retained in the submission event. Completion
+records link to that submission sequence, even if the same target is cancelled
+more than once or completions arrive out of order. The token is not a
+connection reference and never requires dereferencing a possibly freed
+connection. A missing or wrong-kind token is counted as uncorrelated evidence.
+`-ENOENT` and `-EALREADY` remain raw results, not automatic product failures.
+No new cancellation sites are added: reference-driven zero-copy notifications
+remain deliberately uncancelled under ADR-0006.
+
+## Ownership Semantics
+
+A buffer's category describes its post-event retention: `zc_held` if a whole
+zero-copy chain owns it, otherwise `partial_prefix` while any partial pin
+remains, otherwise `queued` for unsent data or `ring` after release. A buffer
+can have queued bytes or whole-chain ownership and partial pins at the same
+time. The category is not an additive buffer count; pin/unpin events retain
+slot identity separately so consumers can reconcile those overlapping claims.
+A deferred release never reports `ring` until the last pin is removed.
+
+`partial_prefix_bytes` on pin, unpin, and notification-completion events is
+that slot's original partial-send length, not the buffer's advancing offset.
+On other buffer ownership events it is the sum of still-pinned prefix lengths
+for that buffer. Unknown or inapplicable lengths remain `null`. Per-slot
+lengths exist only in evidence builds and do not enlarge normal connections.
+On x86_64, four/eight-slot connections remain 152/184 bytes normally and are
+224/320 bytes with evidence enabled; the layout test checks these at compile
+time so cross-compilation also verifies the production size invariant.
+An unpin's pin count, bitmap, and ownership reflect the post-unpin state, while
+its prefix length identifies the pin just removed. A notification's completion
+snapshot precedes its buffer releases; per-buffer chain releases precede the
+aggregate `chain_released`, then unpin and `notification_released` follow.
+
+The tracker's `bytes` fields are sums of the latest payload snapshots, not
+physical retained arena bytes or exact continuously updated queued-byte gauges.
+A partially sent buffer retains its whole arena allocation even when its
+payload snapshot is smaller. Physical arena-size provenance and per-slot pin
+lifecycle reconciliation remain missing. Cross-direction claims must agree on
+connection, generation, and payload length before they can share a union entry.
+Ownership peaks also omit receive CQEs awaiting dispatch, even with
+`recv_bundle off`. The worker fully dispatches each copied CQE before the next;
+two already-completed closing receives can therefore appear as acquire/release
+followed by acquire/release and report a peak of one instead of two. The
+tracker observes ownership mutations, not pending CQE intake. These peaks are
+not complete physical arena occupancy and cannot satisfy the contract's
+headroom gate. Intake/pending-receive accounting is required before that gate.
+The per-buffer bundle observations likewise do not establish complete
+bundled-receive ownership peaks, particularly for immediate closing-path
+releases; initial promotion scope remains restricted to `recv_bundle off`.
+
+## Request Evidence
+
+`bench/request_evidence.zig` contains portable request lifecycle accounting and
+checked serialization. `rr --request-evidence` supports the contract's 64-byte
+shape with a 100 ms budget and its 16/32/64/128 KiB shapes with a 2-second budget;
+other evidence shapes are rejected. Normal RR accepts its existing shapes.
+The steady timer starts immediately after prior completion accounting, before
+the next writable wait, whether evidence is enabled or disabled. The first
+exchange starts at observed handshake readiness, not the kernel handshake time.
+
+Version-2 request output separates `run-cutoff`, `request-deadline`, exact
+`observed`/`latency`, and the clipped `measurement` projection. No new evidence
+request starts at or after the run cutoff. Observed completions and failures
+remain exact even when late; failed outcomes carry an error kind/code and
+`observed` timestamp (`complete` is reserved for successful completion).
+A completed 64-byte request at exactly 100 ms meets its latency boundary;
+an outstanding request at that instant violates it. Larger-shape results at
+or beyond 2 seconds retain their exact observation and also mark the measurement
+clipped. These flags are not an attributed row verdict.
+
+Evidence-mode RR stops admitting at the run cutoff but continues observing
+already-admitted requests until completion, failure, or each request's own
+deadline. Each epoll batch handles ready outcomes before a sweep expires
+unresolved requests and closes their sockets. Expiration also applies before
+the admission cutoff: a connection that exceeds its request deadline is closed,
+not silently kept in the load schedule. No reconnect or replacement request is
+added by this slice. Connecting sockets still unresolved at cutoff count as
+setup-outstanding, separately from first exchanges.
+
+Evidence waits are bounded by the earliest pending deadline or admission
+cutoff, capped at 200 ms and rounded down to whole milliseconds (nonblocking
+polling during the final sub-millisecond). Interrupted waits still run the
+expiry sweep; partial I/O and interrupted read/write retries yield at deadline.
+Rearm failures produce a failed request instead of a silent stall. These checks
+add overhead only to the evidence-mode request loop. Normal RR retains its
+existing time-bounded stopping behavior and 200 ms wait.
+
+An expired request records the **actual** observation time and latency lower
+bound, not a fabricated observation exactly at deadline. A scheduler delay can
+make that observation late, and CPU endpoints do not attribute the delay.
+Ready late completions/errors retain their exact outcome; a socket already
+closed by expiration has no subsequently observed outcome. A portable caller
+that stops early produces `deadline-incomplete` and cannot claim complete drain.
+The terminal `deadline-drain:complete` means no admitted request was left active
+or stopped early. It is neither loss-free evidence by itself nor runtime proof.
+
+`rr-window` reports the fixed admission duration, cutoff, actual stop time,
+within-window completions, drain completions, and drain duration. In evidence
+mode, req/s uses only completions observed strictly before cutoff divided by
+the fixed admission duration. Latency distributions and slow clusters retain
+all observed completions of admitted requests, including drain completions;
+their cohort is explicitly `all-admitted`. Zero-duration or zero-connection
+evidence runs are rejected.
+
+RR still counts received bytes without checking payload contents.
+Per-connection setup identity, detailed setup failures, CPU/health interval
+attribution, and byte-integrity proof remain missing. The Linux deadline loop
+has only cross-compiled here; no runtime deadline claim is established.
+
+CPU value `-1` means unavailable. A terminal `rr-request-summary` follows all
+request records and reports accounting, overflow and setup totals. Missing
+footers, failed writes/flushes, nonzero exit, or dropped samples invalidate the
+export; retain the complete stdout, stderr and exit code. Writes retry EINTR
+and short writes, and fail on zero progress or errors. Clock syscall failures
+or invalid timestamp values also fail explicitly. A footer and `loss-free:1`
+certify serialization/accounting only, not readiness for contract validation.
+`deadline-incomplete:0` is independent of recorder overflow: a dropped request
+record still invalidates the export even when terminal accounting is complete.
+
+## Artifact Rules
+
+`serialize(writer)` emits version-1 JSONL: a header, event records, then a
+terminal summary. Each record has a worker, sequence, optional monotonic
+nanoseconds, and an event. Inapplicable or unobserved fields are `null`, never
+inferred zeros. Consumers must parse nanoseconds, sequences, and `user_data`
+as exact integers, not floating-point numbers. Raw completion flags and
+signed results are preserved, including notification usage bits in `result`.
+
+Serialization runs after the worker loop stops, followed by a checked fsync.
+Write/flush/fsync errors and recorder health failures are logged and cause a
+nonzero process exit on the normal shutdown path. Retain stderr and the
+process exit status alongside every artifact. Missing workers, missing
+terminal summaries, failed output, dropped events, clock failures/regressions,
+and uncorrelated cancels cannot be accepted as complete evidence.
+
+`loss_free` covers recorder health only. It is **not** a lifecycle verdict,
+proof that every submitted operation completed, or a row pass. Consumers still
+need to reconcile outstanding and duplicate operations. The worker does not
+wait for cancel CQEs beyond its existing drain condition. A terminal summary
+can therefore coexist with an outstanding cancel; that is not a proven clean
+cancellation lifecycle.
+
+This adapter does not stream or persist events during a row. A hard kill can
+leave an empty artifact, and must be treated as incomplete evidence. The
+silent-peer recovery rows will require an additional live capture mechanism;
+this exit-only adapter cannot establish their pending-notification history.
+
+## Remaining Work
+
+The current producer populates connection, generation, direction, and real
+zero-copy slot identity on TCP completion records, plus connection-free
+lifecycle identity. TCP ownership events now identify each buffer, its current
+ownership category, payload bytes, partial-prefix bytes, pin count, slot, and
+live pin bitmap. Whole-chain movement and release are represented by per-buffer
+records plus an aggregate chain-release event; deferred releases remain
+visible until the final unpin. Cancellation records still retain their target
+identity in raw `user_data` and their correlation token. Pause requests and
+receive completions arriving after a pause now include the live zero-copy
+pending, failed, and partial-pin snapshots. Positive after-pause arrivals also
+retain buffer identity, queued ownership, and the pause-event sequence;
+signed terminal/error arrivals retain null payload identity. Receive-cancellation
+submissions retain the exact target `user_data` and operation identity. The
+platform-independent ownership tracker derives unique retained-buffer peaks
+from parsed records. The standalone `bench/evidence.zig` analyzer parses one
+worker JSONL artifact and validates its header, terminal summary, worker
+identity, sequence continuity from 1, non-null/nondecreasing timestamps,
+ready/stop boundaries, all recorder health counters, capacity and record/attempt
+counts. It rejects malformed ownership and still-retained buffers at stop.
+It reports direction and union totals, count-peak category composition, and
+independent payload-byte peaks. Its successful status is `structurally_checked`,
+with `lifecycle=unverified`, not `reconciled` or a row pass. It does not yet
+reconcile every submission, notification, partial pin, cancellation, or pause
+correlation; an empty buffer set alone cannot prove those lifecycles complete. The refcount
+and zero-copy state fields beyond the
+selection/notification snapshots, TCP state snapshots, deterministic opcode
+forcing, pause/receive attribution beyond
+these transition snapshots, complete startup provenance, complete
+mode-wide generator/deadline records, strict FIN/EOF fixtures,
+manifest/milestone capture, and verdict classification remain unimplemented.
+The `rr` request
+trace covers generator-side request attribution only; proxy/backend/collector
+health and request traces for other generator modes still require an external
+collector or additional mode-specific instrumentation.
+Kernel charged-page probing remains a separate adapter under `bench/` and
+must report `unestablished` when a version-matched probe cannot be armed.
+Neither current artifacts nor passing recorder tests can substitute for these
+measurements.
+
+## Verification
+
+```sh
+zig build test-evidence
+zig build test-compile -Dtarget=x86_64-linux
+zig build test -Dtarget=x86_64-linux
+zig test bench/bench.zig -target x86_64-linux --test-no-exec -OReleaseFast
+zig test -OReleaseFast --dep evidence -Mroot=bench/evidence.zig -Mevidence=src/evidence.zig
+zig build-exe -OReleaseFast --dep evidence -Mroot=bench/evidence.zig -Mevidence=src/evidence.zig -femit-bin=.zig-cache/evidence-tool.exe
+```
+
+`zig build test` now also depends on `test-evidence` and on a `test-bench`
+step that runs `bench/bench.zig`'s tests, so a Linux job executes the proxy
+layouts, the portable suites, and the benchmark fixtures together. Both
+suites follow the requested optimize mode.
+
+The first command runs portable recorder, request-evidence, and analyzer tests
+on the host. The second
+cross-compiles the full test suite for both four/eight-slot layouts with
+recording disabled and enabled. The third requires a Linux execution
+environment; the real cancellation test additionally needs io_uring support
+and reports a skip when ring creation is unavailable. The adapter test uses a
+fresh temporary directory to exercise exclusive creation and actual JSONL
+export. The fourth cross-compiles the benchmark tests explicitly for Linux without
+executing them. The fifth runs parser tests on the host. The sixth builds the
+offline ownership analyzer; run it as
+`.zig-cache/evidence-tool.exe <worker.jsonl>` after exporting an artifact.
+For per-request generator evidence, use `bench rr ... --generator-id N
+--backend-id N --request-evidence` and retain the complete stdout. Cross-
+compilation alone is not evidence that either Linux test ran.
+
+Implementation verification on Windows with Zig 0.16.0: all 14 portable
+recorder/tracker tests, 13 portable request-evidence tests, and three analyzer
+tests pass in Debug and ReleaseFast.
+Native analyzer CLI fixtures returned 0 for a structurally complete artifact,
+1 for contradictory health, and 2 for a missing footer. These files are
+synthetic test data, not validation evidence. All four Linux test configurations
+cross-compile in Debug and ReleaseFast, and normal/evidence proxy executables
+build for Linux. The RR executable and benchmark test module also explicitly
+cross-build for Linux. No local Linux runtime is available,
+so the real cancellation, TCP-transition, and Linux file-export tests have not
+been executed. Zig 0.17 has not been verified in this environment.
+
+The ownership review corrected the notification fixture's undersized recorder
+and wrong slot expectation, and made the send-completion fixture select the
+last slot of the compiled layout. Added `Worker.dispatch` fixtures cover two
+partial pins followed by a copying drain, and a partial pin followed by a
+whole-chain hold with notifications arriving in either order. A stale receive
+fixture also checks generation-mismatched buffer cleanup for success and error
+CQEs, with no unsigned payload length inferred from an error. The pause
+fixture checks pending, failed, and partial-pin snapshots on both the pause
+request and after-pause receive completions, including positive buffer
+ownership and a signed terminal error, and correlates the receive-cancel
+submission to its exact target. These fixtures cross-compile
+but have not run on Linux; their runtime red/green cycle remains unverified.
+A further dispatch fixture checks per-buffer paused arrivals before immediate
+release on closing connections with both a single buffer and a two-buffer
+bundle. It also cross-compiles but has not run.
+A new dispatch fixture orders pause, send-driven unpause, a late positive
+arrival on the still-armed receive, its terminal cancellation, and an arrival
+after a genuinely new receive is armed. It requires the pause correlation to
+survive the intervening unpause and to stop at the new receive. **Its red state
+was never observed**: no Linux runtime was available here, the correction was
+written in the same session, and cross-compilation cannot execute either state.
+A first Linux run therefore establishes only green; reverting the correction in
+a scratch run remains the way to confirm the fixture can fail. Portable recorder tests do not
+exercise these TCP transitions. The Linux-only RR rearm-error fixture also
+cross-compiles without execution. New portable tests exercise admission versus
+drain decisions, independent request deadlines, wait boundaries, late exact
+outcomes, and rejection of a complete-drain claim after early termination;
+they do not execute epoll or TCP I/O.

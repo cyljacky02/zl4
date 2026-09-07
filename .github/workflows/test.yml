@@ -1,8 +1,7 @@
 name: test
 
-# Unit tests only (`zig build test`, the same step bench.yml runs before its
-# benchmark), so a branch can get a red/green verdict in a minute or two
-# instead of a bench run. Dispatch only:
+# Correctness only: proxy layouts/evidence modes, portable evidence, and
+# benchmark unit tests. No validation workloads or product verdict. Dispatch only:
 #   gh workflow run test.yml --ref <branch>
 
 on:
@@ -11,7 +10,15 @@ on:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - optimize: Debug
+            release: false
+          - optimize: ReleaseFast
+            release: true
     steps:
       - uses: actions/checkout@v4
 
@@ -20,9 +27,65 @@ jobs:
           version: "0.16.0"
 
       - name: Toolchain and kernel
+        shell: bash
         run: |
-          zig version
-          uname -r
+          mkdir -p "$RUNNER_TEMP/correctness"
+          {
+            git rev-parse HEAD
+            zig version
+            uname -a
+            id
+            ulimit -l
+            cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || true
+          } | tee "$RUNNER_TEMP/correctness/environment.log"
 
-      - name: Unit tests
-        run: zig build test
+      - name: All suites and coverage summary
+        shell: bash
+        run: |
+          set -o pipefail
+          zig build test -Drelease=${{ matrix.release }} --summary all 2>&1 \
+            | tee "$RUNNER_TEMP/correctness/all-suites.log"
+
+      # The build summary exposes aggregate skips (including intentionally
+      # disabled evidence tests). Re-run required worker fixtures with evidence
+      # enabled and ordinary per-test output: ring/buffer setup skips must fail,
+      # not silently turn absent Linux coverage into a green job.
+      - name: Required Linux worker fixtures in both layouts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          for slots in 4 8; do
+            options="$RUNNER_TEMP/correctness/options-$slots.zig"
+            printf 'pub const experimental_zc_slots: u8 = %s;\npub const evidence_events: u24 = 256;\n' "$slots" > "$options"
+            log="$RUNNER_TEMP/correctness/worker-$slots.log"
+            zig test -O${{ matrix.optimize }} --dep build_options \
+              -Mroot=src/main.zig -Mbuild_options="$options" \
+              --test-filter worker.test. 2>&1 | tee "$log" || status=1
+            if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+              echo "::error::Required worker coverage failed, skipped, or absent for $slots slots"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Required Linux benchmark fixtures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/correctness/benchmark.log"
+          zig test bench/bench.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
+          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+            echo '::error::Required benchmark coverage skipped or absent'
+            exit 1
+          fi
+
+      - name: Retain correctness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: correctness-${{ matrix.optimize }}
+          path: ${{ runner.temp }}/correctness/
+          if-no-files-found: error

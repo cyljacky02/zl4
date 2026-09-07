@@ -1,0 +1,27 @@
+slowread t=1s sent=46569430 got=387018 stalled=2 held=0 done=0 errors=0
+slowread t=2s sent=46569430 got=387018 stalled=2 held=0 done=0 errors=0
+slowread t=3s sent=46569430 got=387018 stalled=2 held=0 done=0 errors=0
+slowread t=4s sent=46569430 got=387018 stalled=2 held=0 done=0 errors=0
+slowread t=5s sent=46569430 got=387018 stalled=2 held=0 done=0 errors=0
+slowread t=6s sent=46569430 got=387018 stalled=2 held=0 done=2 errors=2
+slowread t=7s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=8s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=9s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=10s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=11s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=12s sent=51748735 got=6307484 stalled=1 held=0 done=2 errors=2
+slowread t=13s sent=54757902 got=7573995 stalled=2 held=0 done=5 errors=5
+slowread t=14s sent=54757902 got=7703019 stalled=2 held=0 done=6 errors=6
+slowread t=15s sent=54757902 got=7703019 stalled=2 held=0 done=6 errors=6
+slowread t=16s sent=54757902 got=7703019 stalled=2 held=0 done=6 errors=6
+slowread t=17s sent=54757902 got=7703019 stalled=2 held=0 done=6 errors=6
+slowread t=18s sent=54757902 got=7703019 stalled=2 held=0 done=6 errors=6
+slowread t=19s sent=59699727 got=30572755 stalled=0 held=0 done=9 errors=6
+slowread t=20s sent=59699727 got=30572755 stalled=0 held=0 done=9 errors=6
+slowread t=21s sent=59699727 got=30572755 stalled=0 held=0 done=9 errors=6
+slowread t=22s sent=59699727 got=32144771 stalled=0 held=0 done=9 errors=6
+slowread t=23s sent=59699727 got=32144771 stalled=0 held=0 done=9 errors=6
+slowread t=24s sent=59699727 got=32144771 stalled=0 held=0 done=9 errors=6
+slowread t=25s sent=59699727 got=32144771 stalled=0 held=0 done=9 errors=6
+slowread t=26s sent=59699727 got=32144771 stalled=0 held=0 done=9 errors=6
+slowread conns=10 bytes=8388608 mode=fin: verified=34440704 corrupt=0 first_bad=0 errors=6 in 26.60s

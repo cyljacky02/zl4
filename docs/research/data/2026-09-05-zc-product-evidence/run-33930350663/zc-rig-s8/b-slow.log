@@ -1,0 +1,4 @@
+slowread t=1s sent=16777216 got=729384 stalled=4 held=0 done=0 errors=0
+slowread t=2s sent=16777216 got=729384 stalled=4 held=0 done=0 errors=0
+slowread t=3s sent=16777216 got=729384 stalled=4 held=0 done=0 errors=0
+slowread conns=4 bytes=4194304 mode=rst: verified=729384 corrupt=0 first_bad=0 errors=0 in 3.12s
