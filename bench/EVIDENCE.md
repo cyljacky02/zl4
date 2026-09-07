@@ -153,8 +153,12 @@ Version-2 request output separates `run-cutoff`, `request-deadline`, exact
 request starts at or after the run cutoff. Observed completions and failures
 remain exact even when late; failed outcomes carry an error kind/code and
 `observed` timestamp (`complete` is reserved for successful completion).
-A completed 64-byte request at exactly 100 ms meets its latency boundary;
-an outstanding request at that instant violates it. Larger-shape results at
+A completed 64-byte request at exactly 100 ms meets its latency boundary.
+The 64-byte objective is completion within the budget, so any 64-byte request
+that did not complete — failed or outstanding — is flagged a violation
+regardless of when observation stopped, including a failure well inside the
+budget. `deadline-incomplete` separately records that the run stopped watching
+rather than that a request timed out. Larger-shape results at
 or beyond 2 seconds retain their exact observation and also mark the measurement
 clipped. These flags are not an attributed row verdict.
 

@@ -1470,11 +1470,20 @@ test "stale receive buffer cleanup retains the old generation and signed error r
             try std.testing.expectEqual(@as(?u16, 37), record.event.generation);
             try std.testing.expectEqual(@as(?u1, 1), record.event.direction);
             try std.testing.expectEqual(@as(?u16, null), record.event.refs);
-            try std.testing.expectEqual(@as(?u32, if (result == 64) 64 else null), record.event.payload_bytes);
+            // An error CQE's buffer carries no payload, reported as zero.
+            try std.testing.expectEqual(@as(?u32, if (result == 64) 64 else 0), record.event.payload_bytes);
         }
         try std.testing.expectEqual(evidence.Ownership.ring, records[2].event.ownership.?);
         try std.testing.expectEqual(@as(u32, 64), w.br.available());
         try std.testing.expect(w.trace.recorder.summary().loss_free);
+
+        // The records this path emits must be classifiable: a stale error
+        // CQE carrying a buffer must not invalidate the retention summary.
+        var tracker = evidence.OwnershipTracker.init(std.testing.allocator);
+        defer tracker.deinit();
+        for (records) |record| try tracker.apply(record);
+        try std.testing.expectEqual(@as(u64, 0), tracker.summary().invalid_events);
+        try std.testing.expectEqual(@as(u32, 0), tracker.summary().current_union_buffers);
     }
 }
 

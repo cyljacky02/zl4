@@ -115,8 +115,16 @@ pub const Trace = struct {
         const reached = observed_at >= request.deadline_ns;
         const outstanding = observed_status == .outstanding;
         const clipped = outstanding or (self.size != 64 and reached);
-        const violation = if (self.size == 64 and observed_status == .completed)
-            observed_at > request.deadline_ns
+        // The 64-byte objective is that every exchange *completes* within
+        // the budget, so a non-completed exchange violates it regardless of
+        // when it stopped: a failure at 20 ms is a failure to complete, not
+        // a pass earned by being early. Only a completed exchange gets to be
+        // judged on its timing.
+        const violation = if (self.size == 64)
+            switch (observed_status) {
+                .completed => observed_at > request.deadline_ns,
+                .failed, .outstanding => true,
+            }
         else
             reached;
         const row = Record{
@@ -312,11 +320,26 @@ test "64 byte completion boundary differs from outstanding deadline" {
             try std.testing.expect(try trace.begin(&request, 0, true, 0, -1));
             try trace.finish(&request, status, elapsed, -1, .{});
             try std.testing.expectEqual(elapsed >= budget, rows[0].deadline_reached);
-            try std.testing.expectEqual(if (status == .completed) elapsed > budget else elapsed >= budget, rows[0].deadline_violation);
+            // Timing decides the verdict only for a completed exchange; any
+            // other outcome failed to complete and so violates outright.
+            try std.testing.expectEqual(if (status == .completed) elapsed > budget else true, rows[0].deadline_violation);
             try std.testing.expectEqual(status == .outstanding, rows[0].clipped);
             try std.testing.expectEqual(elapsed, rows[0].latency_ns);
         }
     }
+}
+
+test "an early 64 byte failure violates the completion objective" {
+    const budget = try budgetNs(64);
+    var rows: [1]Record = undefined;
+    var trace = Trace{ .rows = &rows, .size = 64, .run_cutoff_ns = 10 * budget };
+    var request = Request{};
+    try std.testing.expect(try trace.begin(&request, 0, true, 0, -1));
+    // Well inside the 100 ms budget, but it never completed.
+    try trace.finish(&request, .failed, budget / 5, -1, .{ .kind = .read, .code = 104 });
+    try std.testing.expect(!rows[0].deadline_reached);
+    try std.testing.expect(rows[0].deadline_violation);
+    try std.testing.expectEqual(@as(u64, 1), trace.failed);
 }
 
 test "contract sizes clip measurement at deadline but retain exact late results above u32" {
@@ -358,7 +381,11 @@ test "run cutoff rejects new requests without IDs and shutdown uses actual lower
     try std.testing.expectEqual(@as(u64, 100_000_149), rows[0].request_deadline_ns);
     try std.testing.expect(rows[0].outstanding);
     try std.testing.expect(!rows[0].deadline_reached);
-    try std.testing.expect(!rows[0].deadline_violation);
+    // Shutdown cut the observation short, so this exchange never completed
+    // and counts as a violation; `deadline_incomplete` is what separately
+    // records that the artifact stopped watching rather than timing out.
+    try std.testing.expect(rows[0].deadline_violation);
+    try std.testing.expectEqual(@as(u64, 1), trace.deadline_incomplete);
     try std.testing.expectEqual(@as(u64, 0), rows[0].complete_ns);
     try std.testing.expect(try trace.begin(&request, 1, true, 100, -1));
     try trace.finish(&request, .outstanding, 100_000_100, -1, .{});

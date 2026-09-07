@@ -344,10 +344,17 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
             } else {
                 if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
                 w.br.take(bid, 0, 0);
+                // An error CQE can still carry a buffer, and that buffer is
+                // genuinely owned — it holds no payload. Report zero rather
+                // than an absent figure: `OwnershipTracker.apply` treats a
+                // missing `payload_bytes` on a non-ring event as malformed
+                // and invalidates the whole retention summary, so `null`
+                // here would let one stale error erase the arena evidence
+                // this record exists to provide.
                 _ = w.recordEvidence(.{
                     .kind = .buffer_owned,
                     .buffer_id = bid,
-                    .payload_bytes = if (cqe.res > 0) @intCast(cqe.res) else null,
+                    .payload_bytes = if (cqe.res > 0) @intCast(cqe.res) else 0,
                     .ownership = .queued,
                     .connection = ci,
                     .generation = ud.gen,
@@ -357,7 +364,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
                 _ = w.recordEvidence(.{
                     .kind = .buffer_released,
                     .buffer_id = bid,
-                    .payload_bytes = if (cqe.res > 0) @intCast(cqe.res) else null,
+                    .payload_bytes = if (cqe.res > 0) @intCast(cqe.res) else 0,
                     .ownership = .ring,
                     .connection = ci,
                     .generation = ud.gen,
@@ -1273,19 +1280,26 @@ fn maybeFree(w: *Worker, ci: u32) void {
     for (&c.dirs, 0..) |*d, di| {
         if (d.head != NILB) {
             var b = d.head;
+            var bytes: u64 = 0;
             var any_deferred = false;
             while (b != NILB) {
                 const next = w.br.next[b];
                 const len = w.br.len[b];
                 const deferred = w.br.pins[b] != 0;
                 any_deferred = any_deferred or deferred;
+                bytes += len;
                 w.br.release(b);
                 recordBufferEvent(w, if (deferred) .buffer_release_deferred else .buffer_released, ci, @intCast(di), d, b, len, if (deferred) .partial_prefix else .ring, if (deferred) partialPrefixBytes(d, b) else null, null);
                 b = next;
             }
+            // Sum the walk rather than reporting `d.queued`: `queued` is the
+            // unsent remainder, so on a chain with a partly-sent head it is
+            // smaller than the payload the chain actually holds. Every other
+            // `chain_released` site reports the whole-chain sum, and a
+            // consumer aggregating the field cannot tell the two apart.
             _ = w.recordEvidence(.{
                 .kind = .chain_released,
-                .whole_chain_bytes = d.queued,
+                .whole_chain_bytes = @intCast(bytes),
                 .ownership = if (any_deferred) .partial_prefix else .ring,
                 .connection = ci,
                 .generation = c.gen,
