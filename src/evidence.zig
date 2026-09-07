@@ -1013,7 +1013,7 @@ test "a batch naming an already-owned buffer keeps the combined bound ring-autho
     try std.testing.expect(summary.split_established);
 }
 
-test "an unattributed census clears the split even when a later census is the peak" {
+test "an unattributed census clears the split even when an earlier census is the peak" {
     // `split_established` is a claim about the run, not about one instant.
     // Two censuses: the first is the combined peak and is fully attributed,
     // the second is smaller but carries an unpublished remainder whose
