@@ -307,6 +307,17 @@ For per-request generator evidence, use `bench rr ... --generator-id N
 --backend-id N --request-evidence` and retain the complete stdout. Cross-
 compilation alone is not evidence that either Linux test ran.
 
+Actions correctness runs (`test.yml`, dispatch-only, Ubuntu 24.04, kernel
+6.17.0-1022-azure, Zig 0.16.0) execute Debug and ReleaseFast, then re-run the
+required worker fixtures for both compiled layouts with evidence enabled and
+the benchmark fixtures, failing on any skip so unavailable io_uring coverage
+cannot read as green. Run 34099500185 executed 19 worker and 18 benchmark
+tests per configuration with no skips in those required steps. The aggregate
+`zig build test` summary still reports skips (274 tests, 34 skipped): the
+evidence-disabled builds deliberately skip evidence fixtures, and the
+unprivileged runner cannot arm every capability-dependent case. Read the
+required steps, not the aggregate, for executed Linux coverage.
+
 Implementation verification on Windows with Zig 0.16.0: all 14 portable
 recorder/tracker tests, 13 portable request-evidence tests, and three analyzer
 tests pass in Debug and ReleaseFast.
@@ -316,8 +327,8 @@ synthetic test data, not validation evidence. All four Linux test configurations
 cross-compile in Debug and ReleaseFast, and normal/evidence proxy executables
 build for Linux. The RR executable and benchmark test module also explicitly
 cross-build for Linux. No local Linux runtime is available,
-so the real cancellation, TCP-transition, and Linux file-export tests have not
-been executed. Zig 0.17 has not been verified in this environment.
+so the real cancellation, TCP-transition, and Linux file-export tests were not
+executed locally; the Actions runs above executed them on Linux. Zig 0.17 has not been verified in this environment.
 
 The ownership review corrected the notification fixture's undersized recorder
 and wrong slot expectation, and made the send-completion fixture select the
@@ -337,11 +348,23 @@ bundle. It also cross-compiles but has not run.
 A new dispatch fixture orders pause, send-driven unpause, a late positive
 arrival on the still-armed receive, its terminal cancellation, and an arrival
 after a genuinely new receive is armed. It requires the pause correlation to
-survive the intervening unpause and to stop at the new receive. **Its red state
-was never observed**: no Linux runtime was available here, the correction was
-written in the same session, and cross-compilation cannot execute either state.
-A first Linux run therefore establishes only green; reverting the correction in
-a scratch run remains the way to confirm the fixture can fail. Portable recorder tests do not
+survive the intervening unpause and to stop at the new receive.
+
+Both states are now observed on Linux 6.17.0-1022-azure, Zig 0.16.0, as an
+unprivileged runner user, in Debug and ReleaseFast:
+
+- red, with only the `after_pause` correction reverted and everything else
+  identical: `test.yml` run 34099885912, failing in both compiled layouts with
+  evidence enabled (`expected 2, found 0` — no after-pause arrival retained
+  across the send-driven unpause). That scratch branch was deleted after the
+  run; its evidence is the run log.
+- green, with the correction in place: `test.yml` run 34099500185, the fixture
+  reported `OK` in both layouts and both optimize modes, with the required
+  worker and benchmark steps rejecting skips.
+
+These runs establish this fixture's red/green cycle and the correctness suites
+executing on Linux. They are not validation rows, not a product verdict, and
+not evidence for any gate in the validation contract. Portable recorder tests do not
 exercise these TCP transitions. The Linux-only RR rearm-error fixture also
 cross-compiles without execution. New portable tests exercise admission versus
 drain decisions, independent request deadlines, wait boundaries, late exact
