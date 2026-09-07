@@ -9,7 +9,9 @@ const EventRow = struct { kind: []const u8, record: evidence.Record };
 const SummaryRow = struct { kind: []const u8, summary: evidence.Summary };
 const Analysis = struct {
     recorder: evidence.Summary,
-    ownership: evidence.OwnershipSummary,
+    /// Embeds the ownership summary. `valid` reports stream integrity;
+    /// whether a headroom row may be gated is `occupancy.established`.
+    occupancy: evidence.OccupancySummary,
     parsed_events: usize,
     valid: bool,
 };
@@ -55,7 +57,7 @@ fn analyze(io: std.Io, path: []const u8, allocator: std.mem.Allocator) !Analysis
 }
 
 fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
-    var tracker = evidence.OwnershipTracker.init(allocator);
+    var tracker = evidence.OccupancyTracker.init(allocator);
     defer tracker.deinit();
     var saw_header = false;
     var summary: ?evidence.Summary = null;
@@ -110,14 +112,15 @@ fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
     }
 
     const recorder = summary orelse return error.MissingSummary;
-    const ownership = tracker.summary();
+    const occupancy = tracker.summary();
+    const ownership = occupancy.ownership;
     const valid = recorder.enabled and recorder.loss_free and
         recorder.dropped == 0 and recorder.clock_failures == 0 and
         recorder.clock_regressions == 0 and recorder.uncorrelated_cancels == 0 and
         recorder.recorded == event_count and recorder.attempted == event_count and
         recorder.capacity >= recorder.recorded and worker != null and recorder.worker == worker.? and
         saw_ready and saw_stopped and ownership.invalid_events == 0 and ownership.current_union_buffers == 0;
-    return .{ .recorder = recorder, .ownership = ownership, .parsed_events = event_count, .valid = valid };
+    return .{ .recorder = recorder, .occupancy = occupancy, .parsed_events = event_count, .valid = valid };
 }
 
 fn cleanFixture(writer: *std.Io.Writer) !void {
@@ -126,6 +129,53 @@ fn cleanFixture(writer: *std.Io.Writer) !void {
     _ = recorder.record(10, .{ .kind = .worker_ready });
     _ = recorder.record(20, .{ .kind = .worker_stopped });
     try recorder.serialize(writer);
+}
+
+test "analyzer reports physical occupancy a batch held before dispatch retired it" {
+    var storage: [9]evidence.Record = undefined;
+    var recorder = evidence.Recorder.init(7, &storage);
+    _ = recorder.record(10, .{ .kind = .worker_ready });
+    _ = recorder.record(20, .{ .kind = .intake_copied, .intake = .{
+        .copied = 2,
+        .held = 0,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+    for ([_]u16{ 3, 9 }) |bid| {
+        _ = recorder.record(21, .{ .kind = .completion, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .result = 64 });
+        _ = recorder.record(21, .{ .kind = .buffer_owned, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 64 });
+        _ = recorder.record(21, .{ .kind = .buffer_released, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .ring, .payload_bytes = 64 });
+    }
+    _ = recorder.record(30, .{ .kind = .worker_stopped });
+
+    var bytes: [16384]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    const analysis = try analyzeText(writer.buffered(), std.testing.allocator);
+    try std.testing.expect(analysis.valid);
+    // Ownership alone undercounts: each buffer is retired inside its own CQE.
+    try std.testing.expectEqual(@as(u32, 1), analysis.occupancy.ownership.union_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 2), analysis.occupancy.physical_peak.buffers);
+    try std.testing.expectEqual(@as(?u64, 20), analysis.occupancy.physical_peak.monotonic_ns);
+    try std.testing.expectEqual(@as(u64, 1), analysis.occupancy.batches);
+    try std.testing.expect(analysis.occupancy.established);
+}
+
+test "analyzer refuses to establish occupancy when batch framing is broken" {
+    var storage: [4]evidence.Record = undefined;
+    var recorder = evidence.Recorder.init(7, &storage);
+    _ = recorder.record(10, .{ .kind = .worker_ready });
+    // A completion outside any batch: its buffer cannot be attributed.
+    _ = recorder.record(20, .{ .kind = .completion, .buffer_id = 1, .direction = 0, .connection = 7, .generation = 1, .result = 64 });
+    _ = recorder.record(30, .{ .kind = .worker_stopped });
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    const analysis = try analyzeText(writer.buffered(), std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 1), analysis.occupancy.framing_errors);
+    try std.testing.expect(!analysis.occupancy.established);
+    // Stream integrity is a separate question from gate establishment.
+    try std.testing.expect(analysis.valid);
 }
 
 test "analyzer rejects contradictory recorder health and truncated export" {

@@ -25,6 +25,28 @@ pub const Kind = enum {
     buffer_pinned,
     buffer_unpinned,
     chain_released,
+    intake_copied,
+};
+
+/// Provided-buffer-ring census sampled once per `copy_cqes` batch, before any
+/// completion in it is dispatched. `held` and `unpublished` are read from the
+/// ring's own production bookkeeping, so combined physical occupancy is
+/// measured rather than reconstructed from ownership mutations: a buffer named
+/// by a copied but undispatched completion is in neither count yet, and a
+/// buffer released back to the ring stays in `unpublished` until the next
+/// flush publishes it. `cq_ready` bounds the buffers named by completions the
+/// kernel has posted but this worker has not copied, at most one each.
+pub const Census = struct {
+    /// Completions in this batch; exactly this many `completion` records follow.
+    copied: u16,
+    /// Taken by userspace and not yet pushed back.
+    held: u32,
+    /// Pushed back but not yet published to the kernel.
+    unpublished: u16,
+    /// Unattributable to a direction, so it is reported as slack, never added.
+    cq_ready: u32,
+    /// One completion can name a whole span, so the bound does not hold.
+    bundles: bool = false,
 };
 
 /// The category held by a buffer after an ownership event. `ring` means the
@@ -75,6 +97,8 @@ pub const Event = struct {
     /// Bit i identifies a slot with a partial-prefix pin. The corresponding
     /// buffer ID is carried by `buffer_id` on pin/unpin events.
     zc_pin: ?u8 = null,
+    /// Present only on `intake_copied`.
+    intake: ?Census = null,
 };
 
 pub const Record = struct {
@@ -374,6 +398,125 @@ pub const OwnershipTracker = struct {
     }
 };
 
+/// A physical-occupancy maximum. `buffers` counts the arena buffers userspace
+/// held at the sampled instant, counting a buffer once across both directions.
+/// `slack` is the unattributable bound from completions not yet copied; a
+/// non-zero value at the peak instant means the figure is an upper bound whose
+/// per-direction split is unobservable.
+pub const Occupancy = struct {
+    buffers: u32 = 0,
+    slack: u32 = 0,
+    monotonic_ns: ?u64 = null,
+};
+
+pub const OccupancySummary = struct {
+    ownership: OwnershipSummary,
+    batches: u64,
+    /// A batch whose completion count disagreed with its census, a completion
+    /// outside any batch, or a census without its figures.
+    framing_errors: u64,
+    bundles_seen: bool,
+    physical_peak: Occupancy,
+    /// False whenever any observed figure cannot bound physical occupancy.
+    /// An unestablished peak is still reported; it just cannot gate.
+    established: bool,
+};
+
+/// Physical arena occupancy, composed over `OwnershipTracker` rather than
+/// duplicating it. Ownership events describe retention *after* an event;
+/// intake describes what the worker already holds because a batch was copied.
+/// The gate needs the upper bound, so the two are reconciled here.
+///
+/// A framing violation increments its own counter and clears `established`; it
+/// never invalidates the ownership summary, so one unclassifiable completion
+/// degrades a row instead of poisoning the run.
+pub const OccupancyTracker = struct {
+    ownership: OwnershipTracker,
+    open: ?Census = null,
+    open_at: ?u64 = null,
+    seen: u16 = 0,
+    carrying: u32 = 0,
+    batches: u64 = 0,
+    framing_errors: u64 = 0,
+    bundles_seen: bool = false,
+    physical_peak: Occupancy = .{},
+
+    pub fn init(allocator: std.mem.Allocator) OccupancyTracker {
+        return .{ .ownership = OwnershipTracker.init(allocator) };
+    }
+
+    pub fn deinit(self: *OccupancyTracker) void {
+        self.ownership.deinit();
+    }
+
+    /// Records in stream order. Every record reaches the ownership tracker.
+    pub fn apply(self: *OccupancyTracker, record: Record) !void {
+        try self.ownership.apply(record);
+        switch (record.event.kind) {
+            .intake_copied => {
+                const census = record.event.intake orelse {
+                    self.framing_errors += 1;
+                    return;
+                };
+                // A census while a batch is open means the previous batch's
+                // completions went missing: close it, but do not trust it.
+                if (self.open != null) {
+                    self.framing_errors += 1;
+                    self.close();
+                }
+                if (census.bundles) self.bundles_seen = true;
+                self.batches += 1;
+                self.open = census;
+                self.open_at = record.monotonic_ns;
+                self.seen = 0;
+                self.carrying = 0;
+                if (census.copied == 0) self.close();
+            },
+            .completion => {
+                const census = self.open orelse {
+                    self.framing_errors += 1;
+                    return;
+                };
+                self.seen += 1;
+                // The buffer this completion names is held from the census
+                // instant; it is retired by the ownership events that follow.
+                if (record.event.buffer_id != null) self.carrying += 1;
+                if (self.seen >= census.copied) self.close();
+            },
+            else => {},
+        }
+    }
+
+    pub fn summary(self: *const OccupancyTracker) OccupancySummary {
+        const ownership = self.ownership.summary();
+        return .{
+            .ownership = ownership,
+            .batches = self.batches,
+            .framing_errors = self.framing_errors,
+            .bundles_seen = self.bundles_seen,
+            .physical_peak = self.physical_peak,
+            .established = self.framing_errors == 0 and
+                !self.bundles_seen and
+                self.open == null and
+                self.physical_peak.slack == 0 and
+                ownership.invalid_events == 0,
+        };
+    }
+
+    /// The peak is the census instant: every buffer the batch names is still
+    /// undispatched there, while dispatch only trades intake for ownership.
+    fn close(self: *OccupancyTracker) void {
+        const census = self.open orelse return;
+        const buffers = census.held + census.unpublished + self.carrying;
+        if (buffers > self.physical_peak.buffers)
+            self.physical_peak = .{ .buffers = buffers, .slack = census.cq_ready, .monotonic_ns = self.open_at };
+        self.open = null;
+        self.open_at = null;
+        self.seen = 0;
+        self.carrying = 0;
+    }
+};
+
 fn isOwnershipEvent(event: Event) bool {
     return switch (event.kind) {
         .buffer_owned, .buffer_released, .buffer_release_deferred, .buffer_pinned, .buffer_unpinned => true,
@@ -604,6 +747,44 @@ test "ownership rejects conflicting overlaps and free with live buffers" {
         try std.testing.expectEqual(@as(u32, 1), tracker.summary().current_union_buffers);
         try std.testing.expectEqual(@as(u64, 64), tracker.summary().current_union_bytes);
     }
+}
+
+test "intake accounting counts buffers a batch holds before dispatch retires them" {
+    // Two already-completed closing receives copied in one batch. Each is
+    // acquired and released inside its own dispatch, so ownership peaks see
+    // one buffer at a time; physically the arena held both from the instant
+    // `copy_cqes` returned. Worked example from the design: `bid 3` and
+    // `bid 9`, both direction 0, ring empty of other holdings.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    try emit(&tracker, &sequence, 10, .{ .kind = .intake_copied, .intake = .{
+        .copied = 2,
+        .held = 0,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+    for ([_]u16{ 3, 9 }) |bid| {
+        try emit(&tracker, &sequence, 11, .{ .kind = .completion, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .result = 0 });
+        try emit(&tracker, &sequence, 11, .{ .kind = .buffer_owned, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 0 });
+        try emit(&tracker, &sequence, 11, .{ .kind = .buffer_released, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .ring, .payload_bytes = 0 });
+    }
+
+    const summary = tracker.summary();
+    // The defect this exists to correct: ownership alone reports one.
+    try std.testing.expectEqual(@as(u32, 1), summary.ownership.union_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    try std.testing.expectEqual(@as(?u64, 10), summary.physical_peak.monotonic_ns);
+    try std.testing.expectEqual(@as(u64, 1), summary.batches);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
 }
 
 test "ownership tracking marks incomplete ownership records invalid" {

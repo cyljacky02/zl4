@@ -706,7 +706,7 @@ pub const Worker = struct {
                 const n = self.ring.copy_cqes(&cqes, 0) catch 0;
                 if (n == 0) break;
                 self.stats.cqes.add(n);
-                for (cqes[0..n]) |cqe| self.dispatch(cqe);
+                self.dispatchBatch(cqes[0..n]);
                 if (n < CQE_BATCH) break;
             }
 
@@ -737,7 +737,30 @@ pub const Worker = struct {
         _ = self.ring.submit() catch {};
     }
 
+    /// Batch intake shared by the ring loop and deterministic fixtures. Every
+    /// completion here is already owned by userspace: one naming a provided
+    /// buffer occupies that buffer from the moment `copy_cqes` returned, not
+    /// from the moment it is dispatched. The census is therefore sampled
+    /// before any dispatch in the batch, because that instant is the batch's
+    /// physical-occupancy maximum — dispatch only trades intake for
+    /// ownership. A copied batch must not be dispatched any other way, or its
+    /// buffers stay invisible to occupancy accounting.
+    pub fn dispatchBatch(self: *Worker, cqes: []const linux.io_uring_cqe) void {
+        if (evidence_enabled) {
+            _ = self.recordEvidence(.{ .kind = .intake_copied, .intake = .{
+                .copied = @intCast(cqes.len),
+                .held = self.br.held,
+                .unpublished = self.br.pending,
+                .cq_ready = self.ring.cq_ready(),
+                .bundles = self.shared.cfg.recv_bundle,
+            } });
+        }
+        for (cqes) |cqe| self.dispatch(cqe);
+    }
+
     /// Completion intake shared by the ring loop and deterministic fixtures.
+    /// Prefer `dispatchBatch`; a bare single completion is only equivalent
+    /// when intake and ownership coincide, which holds for one CQE alone.
     pub fn dispatch(self: *Worker, cqe: linux.io_uring_cqe) void {
         const ud = UD.unpack(cqe.user_data);
         var completion = evidence.Event{
@@ -755,6 +778,10 @@ pub const Worker = struct {
                 completion.connection = @intCast(ud.idx);
                 completion.generation = ud.gen;
                 completion.direction = ud.dir;
+                // Names the buffer this completion took physical ownership of
+                // at intake, so occupancy can retire it without the consumer
+                // decoding io_uring flag layouts.
+                if (evidence_enabled) completion.buffer_id = bufferOf(cqe);
             },
             .tcp_send => {
                 completion.connection = @intCast(ud.idx);
@@ -1485,6 +1512,64 @@ test "stale receive buffer cleanup retains the old generation and signed error r
         try std.testing.expectEqual(@as(u64, 0), tracker.summary().invalid_events);
         try std.testing.expectEqual(@as(u32, 0), tracker.summary().current_union_buffers);
     }
+}
+
+test "a copied batch holds every buffer it names before dispatch retires them" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
+    defer cfg.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = Shared{
+        .cfg = &cfg,
+        .groups = &.{},
+        .backend_sa = &.{},
+        .backend_salen = &.{},
+        .connect_ts = &.{},
+        .stop = &stop,
+        .stats = &.{},
+    };
+    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    const ci = w.conns.alloc().?;
+    w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+    var storage: [8]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    // Two already-completed closing receives in one batch. Each is retired
+    // inside its own dispatch, so ownership peaks never see them together.
+    var batch: [2]linux.io_uring_cqe = undefined;
+    for (&batch, 0..) |*cqe, i| {
+        cqe.* = std.mem.zeroes(linux.io_uring_cqe);
+        cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 37, .dir = 0 }).pack();
+        cqe.res = 64;
+        cqe.flags = linux.IORING_CQE_F_BUFFER | (@as(u32, @intCast(i)) << linux.IORING_CQE_BUFFER_SHIFT);
+    }
+    w.dispatchBatch(&batch);
+
+    const records = w.trace.recorder.records();
+    // The census must precede every completion it accounts for.
+    try std.testing.expectEqual(evidence.Kind.intake_copied, records[0].event.kind);
+    try std.testing.expectEqual(@as(u16, 2), records[0].event.intake.?.copied);
+    try std.testing.expectEqual(@as(u32, 0), records[0].event.intake.?.held);
+    try std.testing.expectEqual(@as(u16, 0), records[0].event.intake.?.unpublished);
+    try std.testing.expect(!records[0].event.intake.?.bundles);
+
+    var tracker = evidence.OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    for (records) |record| try tracker.apply(record);
+    const summary = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 1), summary.ownership.union_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    try std.testing.expectEqual(@as(u64, 1), summary.batches);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
 }
 
 test "dispatch preserves zero-copy snapshots across receive pause and cancellation" {

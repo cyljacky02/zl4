@@ -127,13 +127,46 @@ A partially sent buffer retains its whole arena allocation even when its
 payload snapshot is smaller. Physical arena-size provenance and per-slot pin
 lifecycle reconciliation remain missing. Cross-direction claims must agree on
 connection, generation, and payload length before they can share a union entry.
-Ownership peaks also omit receive CQEs awaiting dispatch, even with
-`recv_bundle off`. The worker fully dispatches each copied CQE before the next;
-two already-completed closing receives can therefore appear as acquire/release
-followed by acquire/release and report a peak of one instead of two. The
-tracker observes ownership mutations, not pending CQE intake. These peaks are
-not complete physical arena occupancy and cannot satisfy the contract's
-headroom gate. Intake/pending-receive accounting is required before that gate.
+Ownership peaks omit receive CQEs awaiting dispatch, even with `recv_bundle
+off`. The worker fully dispatches each copied CQE before the next; two
+already-completed closing receives therefore appear as acquire/release followed
+by acquire/release and report a peak of one instead of two. The ownership
+tracker observes ownership mutations, not pending CQE intake, so its peaks are
+a lower bound on physical occupancy.
+
+`OccupancyTracker` supplies the upper bound the headroom gate needs, composed
+over the ownership tracker rather than replacing it. `dispatchBatch` samples a
+`intake_copied` census once per `copy_cqes` batch, before any completion in it
+is dispatched, because that instant is the batch's occupancy maximum: dispatch
+only trades intake for ownership. The census reads `held` and `unpublished`
+from the ring's own production bookkeeping, so combined occupancy is measured,
+not reconstructed — and `unpublished` is the set ownership events cannot see at
+all, since a buffer released to `ring` stays physically occupied until the next
+flush publishes it. Buffers named by the batch are counted from the
+`buffer_id` each `tcp_recv` completion now carries, and each retires at its own
+completion record, so the intake-to-ownership handoff counts a buffer once.
+
+What this establishes and what it does not:
+
+- **Combined physical occupancy is established** with `recv_bundle off`, framing
+  intact, and no slack at the peak instant.
+- `cq_ready` bounds buffers the kernel has posted but this worker has not
+  copied, at one each. It is reported as `slack`, never added, and is not
+  attributable to a direction. It is zero at each drain loop's final batch.
+- **Per-direction physical rows remain unimplemented.** `held` and
+  `unpublished` are worker-wide scalars; the contract's separate per-direction
+  reporting still has no measured split, so those rows stay unestablished.
+- Framing violations (a completion outside a batch, a completion count
+  disagreeing with its census) increment `framing_errors` and clear
+  `established`; they never invalidate the ownership summary, so one
+  unclassifiable completion degrades a row instead of poisoning the run.
+- `established` is separate from the analyzer's `valid`: stream integrity and
+  gate eligibility are different questions.
+- Payload byte figures are unchanged — still snapshots, never physical arena
+  bytes. Only the buffer *count* became an upper bound.
+- A bare `dispatch` call emits no census, so a fixture that dispatches single
+  completions produces an unframed stream and is counted as a framing error
+  rather than silently trusted.
 The per-buffer bundle observations likewise do not establish complete
 bundled-receive ownership peaks, particularly for immediate closing-path
 releases; initial promotion scope remains restricted to `recv_bundle off`.
