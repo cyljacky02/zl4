@@ -43,7 +43,8 @@ pub const Census = struct {
     held: u32,
     /// Pushed back but not yet published to the kernel.
     unpublished: u16,
-    /// Unattributable to a direction, so it is reported as slack, never added.
+    /// Added to the bound as `slack`. Unattributable to a direction, so it
+    /// widens the combined figure while leaving the split incomplete.
     cq_ready: u32,
     /// One completion can name a whole span, so the bound does not hold.
     bundles: bool = false,
@@ -398,20 +399,24 @@ pub const OwnershipTracker = struct {
     }
 };
 
-/// A physical-occupancy maximum. `buffers` counts the arena buffers userspace
-/// held at the sampled instant, counting a buffer once across both directions.
-/// `slack` is the unattributable bound from completions not yet copied; a
-/// non-zero value at the peak instant means the figure is an upper bound whose
-/// per-direction split is unobservable.
+/// A physical-occupancy maximum, selected by `bound`. `buffers` counts the
+/// arena buffers userspace measurably held at the sampled instant, counting a
+/// buffer once across both directions. `slack` bounds the buffers named by
+/// completions the kernel had posted but the worker had not yet copied, at
+/// one each: physically occupied, in none of the measured terms, and
+/// unattributable to a direction. `bound` is their sum and is the figure the
+/// headroom gate reads. The two addends are kept separate so a reader can see
+/// how much of the bound was measured and how much was uncopied arrival.
 pub const Occupancy = struct {
     buffers: u32 = 0,
     slack: u32 = 0,
+    bound: u32 = 0,
     monotonic_ns: ?u64 = null,
     /// Physical occupancy per direction at the peak instant, derived from the
     /// live owned set plus the buffers this batch carries. A buffer claimed in
     /// both directions appears in both rows and once in `buffers`, so the rows
     /// may sum to more than `buffers`; that excess is cross-direction
-    /// ownership, not a miscount.
+    /// ownership, not a miscount. `slack` is in neither row.
     direction: [2]u32 = .{ 0, 0 },
     /// Occupied buffers no direction can be attributed to: the unpublished
     /// set, whose direction is gone once a release lands, plus any carried
@@ -439,6 +444,10 @@ pub const OccupancySummary = struct {
     /// Reported because the peak census may be clean while a smaller one is
     /// not: without this, a retracted split has no visible cause.
     unattributed_censuses: u64,
+    /// Censuses with a non-zero `cq_ready`. Slack widens the combined bound
+    /// and belongs to no row, so like `unattributed` it retracts the split
+    /// over the run; counted separately so the two causes stay distinguishable.
+    slack_censuses: u64,
     /// The combined bound can hold while the per-direction split does not:
     /// an unattributed remainder bounds the total without saying whose it is.
     /// The headroom gate needs per-direction rows, so it needs this flag.
@@ -476,6 +485,9 @@ pub const OccupancyTracker = struct {
     /// every census, not just the peak: the peak is chosen by the *combined*
     /// figure, so a smaller census can be the one whose rows were incomplete.
     unattributed_censuses: u64 = 0,
+    /// Censuses with uncopied completions outstanding, counted over every
+    /// census for the same reason.
+    slack_censuses: u64 = 0,
     bundles_seen: bool = false,
     physical_peak: Occupancy = .{},
 
@@ -565,10 +577,11 @@ pub const OccupancyTracker = struct {
 
     pub fn summary(self: *const OccupancyTracker) OccupancySummary {
         const ownership = self.ownership.summary();
+        // Slack is not a condition here: it is added into the bound, so a
+        // census with uncopied completions still yields a valid upper bound.
         const established = self.framing_errors == 0 and
             !self.bundles_seen and
             self.open == null and
-            self.physical_peak.slack == 0 and
             ownership.invalid_events == 0;
         return .{
             .ownership = ownership,
@@ -578,25 +591,35 @@ pub const OccupancyTracker = struct {
             .physical_peak = self.physical_peak,
             .reconcile_errors = self.reconcile_errors,
             .unattributed_censuses = self.unattributed_censuses,
+            .slack_censuses = self.slack_censuses,
             .established = established,
-            // Subsumes `physical_peak.unattributed == 0`, since the peak is
-            // itself a census; a run-wide claim needs the run-wide count.
+            // Subsumes `physical_peak.unattributed == 0` and `.slack == 0`,
+            // since the peak is itself a census; a run-wide claim needs the
+            // run-wide counts.
             .split_established = established and
                 self.reconcile_errors == 0 and
-                self.unattributed_censuses == 0,
+                self.unattributed_censuses == 0 and
+                self.slack_censuses == 0,
         };
     }
 
     /// The peak is the census instant: every buffer the batch names is still
     /// undispatched there, while dispatch only trades intake for ownership.
+    /// It is selected by the bound, not by measured occupancy alone: a census
+    /// measuring less but with more completions still uncopied can be the
+    /// instant whose true occupancy was highest. When every census has zero
+    /// slack the two keys coincide.
     fn close(self: *OccupancyTracker) void {
         const census = self.open orelse return;
         const buffers = census.held + census.unpublished + self.carrying;
+        const bound = buffers + census.cq_ready;
         const unattributed = census.unpublished + self.carried_unattributed;
         if (unattributed > 0) self.unattributed_censuses += 1;
-        if (buffers > self.physical_peak.buffers) self.physical_peak = .{
+        if (census.cq_ready > 0) self.slack_censuses += 1;
+        if (bound > self.physical_peak.bound) self.physical_peak = .{
             .buffers = buffers,
             .slack = census.cq_ready,
+            .bound = bound,
             .monotonic_ns = self.open_at,
             .direction = .{
                 self.open_owned_dir[0] + self.carried_dir[0],
@@ -877,6 +900,8 @@ test "intake accounting counts buffers a batch holds before dispatch retires the
     // The defect this exists to correct: ownership alone reports one.
     try std.testing.expectEqual(@as(u32, 1), summary.ownership.union_peak.buffers);
     try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    // Nothing uncopied, so the bound is the measured figure.
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.bound);
     try std.testing.expectEqual(@as(?u64, 10), summary.physical_peak.monotonic_ns);
     try std.testing.expectEqual(@as(u64, 1), summary.batches);
     try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
@@ -1070,6 +1095,105 @@ test "an unattributed census clears the split even when an earlier census is the
     // The peak census reports `unattributed` 0, so without this count an
     // artifact would show a retracted split and nothing explaining it.
     try std.testing.expectEqual(@as(u64, 1), summary.unattributed_censuses);
+}
+
+test "slack at the peak census widens the combined bound instead of retracting it" {
+    // `cq_ready` bounds buffers the kernel has posted but this worker has not
+    // yet copied, at one each. Those buffers are physically occupied at the
+    // census instant and appear in none of `held`, `unpublished` or the
+    // batch's own completions, so `buffers + cq_ready` is the upper bound.
+    // Worked example: one buffer owned in direction 0, a batch carrying one
+    // more, and one completion still uncopied. Measured occupancy is 2; the
+    // bound is 3. Refusing to establish anything here would leave the gate
+    // with no figure at all when a valid one exists.
+    //
+    // The uncopied buffer belongs to *some* direction, but which is
+    // unobservable, so the rows are incomplete and the split is retracted --
+    // exactly as an unpublished remainder retracts it.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    try emit(&tracker, &sequence, 60, .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 64 });
+    try emit(&tracker, &sequence, 61, .{ .kind = .intake_copied, .intake = .{
+        .copied = 1,
+        .held = 1,
+        .unpublished = 0,
+        .cq_ready = 1,
+    } });
+    try emit(&tracker, &sequence, 62, .{ .kind = .completion, .buffer_id = 2, .direction = 0, .connection = 7, .generation = 1, .result = 0 });
+
+    const summary = tracker.summary();
+    const peak = summary.physical_peak;
+    // Measured and slack stay legible as separate quantities; the bound is
+    // their sum.
+    try std.testing.expectEqual(@as(u32, 2), peak.buffers);
+    try std.testing.expectEqual(@as(u32, 1), peak.slack);
+    try std.testing.expectEqual(@as(u32, 3), peak.bound);
+    try std.testing.expectEqual(@as(u32, 2), peak.direction[0]);
+    try std.testing.expectEqual(@as(u32, 0), peak.direction[1]);
+    try std.testing.expectEqual(@as(u64, 0), summary.reconcile_errors);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(!summary.split_established);
+    try std.testing.expectEqual(@as(u64, 1), summary.slack_censuses);
+    try std.testing.expectEqual(@as(u64, 0), summary.unattributed_censuses);
+}
+
+test "a smaller census carrying slack can be the run's bound peak" {
+    // The defect this exists to correct. Two censuses: the first measures 5
+    // with nothing uncopied; the second measures 3 with 3 completions still
+    // in the completion queue. Selecting the peak on measured occupancy alone
+    // picks the first (5 > 3) and reads its slack of zero, so the run reports
+    // an established figure of 5 while the second instant could have held 6.
+    // Selecting on the bound picks the second: 6 > 5.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |bid| {
+        try emit(&tracker, &sequence, 70, .{ .kind = .buffer_owned, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 64 });
+    }
+    try emit(&tracker, &sequence, 71, .{ .kind = .intake_copied, .intake = .{
+        .copied = 0,
+        .held = 5,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+    for ([_]u16{ 4, 5 }) |bid| {
+        try emit(&tracker, &sequence, 72, .{ .kind = .buffer_released, .buffer_id = bid, .direction = 0, .connection = 7, .generation = 1, .ownership = .ring, .payload_bytes = 0 });
+    }
+    try emit(&tracker, &sequence, 73, .{ .kind = .intake_copied, .intake = .{
+        .copied = 0,
+        .held = 3,
+        .unpublished = 0,
+        .cq_ready = 3,
+    } });
+
+    const summary = tracker.summary();
+    const peak = summary.physical_peak;
+    try std.testing.expectEqual(@as(u32, 6), peak.bound);
+    try std.testing.expectEqual(@as(u32, 3), peak.buffers);
+    try std.testing.expectEqual(@as(u32, 3), peak.slack);
+    try std.testing.expectEqual(@as(?u64, 73), peak.monotonic_ns);
+    try std.testing.expectEqual(@as(u64, 0), summary.reconcile_errors);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expectEqual(@as(u64, 2), summary.batches);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(!summary.split_established);
+    try std.testing.expectEqual(@as(u64, 1), summary.slack_censuses);
 }
 
 test "ownership tracking marks incomplete ownership records invalid" {

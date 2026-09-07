@@ -27,7 +27,7 @@ see. `OccupancyTracker` (`src/evidence.zig:456-614`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer once per batch (`close`, `src/evidence.zig:592-613`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:612-636`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
 
 **The combined bound reads no replayed state, and that is load-bearing.**
@@ -43,6 +43,49 @@ failed, while the overcount this rule accepts only fails one it should have
 passed. So all three terms of the combined bound are either ring-authoritative
 or framed by records whose violations clear `established`, and the bound errs
 high by construction.
+
+**Uncopied completions are added to the bound, not made a condition of it.**
+*(Amended by the commit that added `Occupancy.bound`.)* A census also reads
+`cq_ready`, the completions the kernel has posted that this worker has not yet
+copied. With `recv_bundle off` each names at most one provided buffer, and
+those buffers are physically occupied at the census instant while appearing
+in none of `held`, `unpublished` or the batch's own completions. As first
+written, this ADR reported `cq_ready` as `slack` and made `established`
+require it to be zero at the peak census. That had the same defect this ADR
+already records for `unattributed`, and more reachably: the peak was selected
+by measured occupancy alone, so a smaller census with completions still
+uncopied could be the instant whose true occupancy was highest, and
+`established` would read the peak's slack of zero and hold. `bench/EVIDENCE.md`
+notes `cq_ready` is zero at each drain loop's final batch, which implies it is
+routinely non-zero at the batches before it — so a non-peak census with slack
+is the expected case, not the corner. No Linux run has measured how often.
+
+Three resolutions were put side by side. *Declare only* leaves a known hole
+inside the one flag the branch relies on. *Require `cq_ready == 0` at every
+census* is symmetric with the `unattributed` fix but, if non-zero `cq_ready` is
+routine, makes `established` false in nearly every real run — a metric that
+establishes nothing, and no Linux data exists to size that risk. *Absorb it
+into the bound* is what was taken: `buffers + cq_ready` is a valid upper bound
+at every census, so `close` selects the peak on that sum, reports it as
+`Occupancy.bound`, and `established` no longer mentions slack. This follows the
+rule stated above — err high rather than let the figure depend on a condition
+— and it costs something that must be said plainly: **`bound` is no longer a
+measured occupancy but a bound that includes uncopied arrivals.** `buffers` and
+`slack` are therefore both kept on the peak, so a reader can see how much of
+the figure was measured and how much was arrival. When every census has zero
+slack, `bound == buffers` and the peak selection is unchanged.
+
+What this does *not* rescue is the split. `cq_ready` is unattributable to a
+direction by construction, so a census with slack has occupancy no row can
+claim — the same species as the unpublished set. `split_established` is
+therefore also cleared by `slack_censuses`, a run-wide count kept separate
+from `unattributed_censuses` so a retracted split names its cause. If slack is
+as routine as `bench/EVIDENCE.md` implies, per-direction rows will rarely be
+gateable on real traffic; that is the honest position, since no consumer-side
+rule can attribute what the census cannot observe. Reporting each row plus
+slack as a per-direction bound was considered and not taken: it would make
+the rows mean one thing when the flag is set and another when it is not,
+where the `unattributed` precedent retracts instead.
 
 A consequence worth stating plainly: **a copied batch must not be dispatched
 any other way.** A bare `dispatch` call emits no census, so a fixture that
@@ -66,7 +109,7 @@ different questions.
 ## The artifact schema, and why version 1 did not bump
 
 The records serialize as JSONL under `schema="zl4-evidence", version=1`
-(`src/evidence.zig:185`). This commit's predecessor added a `Kind` variant and
+(`src/evidence.zig:186`). This commit's predecessor added a `Kind` variant and
 two structs to that schema without bumping the version, which is worth
 recording because it looks like an oversight and is not.
 
@@ -82,6 +125,14 @@ version. The first out-of-repo or version-tolerant consumer voids that rule and
 needs its own decision — at which point additive changes become observable to
 a reader who cannot be updated in lockstep, and the version has to carry the
 signal instead.
+
+`OccupancySummary` is not in that artifact — it is computed offline — but it
+**is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
+(`bench/evidence.zig:14`), into a fixed 8 KiB buffer that fails to exit code
+2 on overflow (`:46-48`), with no version field of its own. So the rule above
+does not govern it and nothing signals additive changes to it; the summary is
+roughly 1–2 KB today and every addition so far has been a scalar. Worth
+knowing before adding anything bulkier to the summary shape.
 
 ## What this does not establish
 
@@ -113,9 +164,12 @@ hazard:
 - **Process identity and memlock provenance.** Uninstrumented; see
   `bench/EVIDENCE.md`. Rows depending on refusal-path provenance stay
   unestablished.
-- `cq_ready` is reported as `slack`, never added and never attributed to a
-  direction. A non-zero value at the peak instant means the figure is an upper
-  bound whose split is unobservable.
+- **Slack is bounded, not attributed.** *(Amended by the commit that added
+  `Occupancy.bound`; this bullet originally read "never added".)* `cq_ready`
+  is added into `bound` at every census and reported as `slack` at the peak.
+  It is never attributed to a direction, so any run with a non-zero
+  `slack_censuses` has a combined bound it cannot split. `established` is
+  unaffected by slack; `split_established` is cleared by it.
 
 Cost when evidence is disabled is none: the census body and the completion's
 `buffer_id` sit inside `if (evidence_enabled)`, so no argument expression is
@@ -129,16 +183,17 @@ promote anything.
 
 ## Source check (2026-07-05)
 
-Every line reference above was read at the commit that added this ADR:
+Every line reference above was read at the commit that added this ADR and
+re-read at the commit that added `Occupancy.bound`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
 `:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:185` (schema and version literal), `:456-614`
-(`OccupancyTracker`), `:592-613` (`close`); `bench/evidence.zig:78` (the sole
-consumer's version gate). `OwnershipTracker` declares `union_holds` and
-`direction_buffers[2]` at `src/evidence.zig:263-264` and reports both from
-`summary` at `:336-341`, which is the machinery the derived per-direction
-split is built on. The census now reconciles `held` against that union at the
-census instant (`src/evidence.zig:523-524`) and records disagreements as
-`reconcile_errors`; the identity itself remains proved only against forged
-records.
+`src/evidence.zig:186` (schema and version literal), `:465-637`
+(`OccupancyTracker`), `:612-636` (`close`, selecting on `bound` at `:615-619`);
+`bench/evidence.zig:78` (the sole consumer's version gate). `OwnershipTracker`
+declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:264-265`
+and reports both from `summary` at `:337-342`, which is the machinery the
+derived per-direction split is built on. The census reconciles `held` against
+that union at the census instant (`src/evidence.zig:535-536`) and records
+disagreements as `reconcile_errors`; the identity itself remains proved only
+against forged records.
