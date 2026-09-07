@@ -23,11 +23,11 @@ batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
 `held` and `unpublished` straight from the ring's own production bookkeeping
 rather than recounting events, which is what captures the set ownership cannot
-see. `OccupancyTracker` (`src/evidence.zig:456-614`) composes the ownership
+see. `OccupancyTracker` (`src/evidence.zig:469-641`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer once per batch (`close`, `src/evidence.zig:612-636`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:616-640`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
 
 **The combined bound reads no replayed state, and that is load-bearing.**
@@ -188,12 +188,12 @@ re-read at the commit that added `Occupancy.bound`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
 `:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:186` (schema and version literal), `:465-637`
-(`OccupancyTracker`), `:612-636` (`close`, selecting on `bound` at `:615-619`);
+`src/evidence.zig:186` (schema and version literal), `:469-641`
+(`OccupancyTracker`), `:616-640` (`close`, selecting on `bound` at `:619-623`);
 `bench/evidence.zig:78` (the sole consumer's version gate). `OwnershipTracker`
 declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:264-265`
 and reports both from `summary` at `:337-342`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against
-that union at the census instant (`src/evidence.zig:535-536`) and records
+that union at the census instant (`src/evidence.zig:539-540`) and records
 disagreements as `reconcile_errors`; the identity itself remains proved only
 against forged records.

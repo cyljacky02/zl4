@@ -163,7 +163,10 @@ What this establishes and what it does not:
   instant and in none of the measured terms, so it is **added into `bound`**
   and reported separately as `slack`, so a reader can see how much of the
   figure was measured and how much was uncopied arrival. It is zero at each
-  drain loop's final batch and routinely non-zero before it. An earlier
+  drain loop's final batch, which implies it is often non-zero before it; no
+  Linux run has measured how often. Because the peak is selected by `bound`,
+  the peak's `buffers` is the measured share of that instant, not the
+  run-wide measured maximum. An earlier
   version of this document said slack was "never added" and made `established`
   require zero slack at the peak; that gated on the peak census alone while the
   peak was selected by measured occupancy, so a smaller census with slack could

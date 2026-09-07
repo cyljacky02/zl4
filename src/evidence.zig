@@ -407,6 +407,10 @@ pub const OwnershipTracker = struct {
 /// unattributable to a direction. `bound` is their sum and is the figure the
 /// headroom gate reads. The two addends are kept separate so a reader can see
 /// how much of the bound was measured and how much was uncopied arrival.
+/// Because the peak is selected by `bound`, `buffers` here is the measured
+/// share *of that instant*, not the run-wide measured maximum: a census that
+/// measured more but had nothing uncopied may have lost to it. Read `bound`
+/// as the gate figure, never `buffers`.
 pub const Occupancy = struct {
     buffers: u32 = 0,
     slack: u32 = 0,
