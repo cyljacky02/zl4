@@ -74,10 +74,18 @@ signal instead.
 Recorded here because an accounting ADR that lists only what it proves is a
 hazard:
 
-- **Per-direction physical rows.** `held` and `unpublished` are worker-wide
-  scalars with no measured split, so the contract's requirement to report each
-  direction separately is **not yet served** by this subsystem. The gate cannot
-  be evaluated from these figures alone.
+- **Per-direction physical rows on real traffic.** *(Amended by the commit that
+  added the derived split.)* The rows now exist: `held` and `unpublished`
+  remain worker-wide scalars, so the split is derived consumer-side from the
+  live owned set snapshotted at the census instant plus the batch's carried
+  buffers, with cross-direction ownership counted once in the union and in
+  both rows. Two things are still unestablished. The unpublished set cannot be
+  attributed to a direction at all, so any run with a non-zero `unattributed`
+  reports a combined bound it cannot split — hence `split_established`
+  separate from `established`. And the reconciliation of `held` against the
+  live owned union has been exercised only against forged records; whether
+  that identity holds on real Linux traffic is unproved, which is why a
+  disagreement clears `split_established` but not `established`.
 - **Bundled receives.** One completion consumes a span, so the per-CQE bound
   collapses. Scope stays `recv_bundle off`.
 - **Payload bytes.** Still latest-snapshot sums, never physical arena bytes.

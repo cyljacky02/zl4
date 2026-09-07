@@ -153,9 +153,30 @@ What this establishes and what it does not:
 - `cq_ready` bounds buffers the kernel has posted but this worker has not
   copied, at one each. It is reported as `slack`, never added, and is not
   attributable to a direction. It is zero at each drain loop's final batch.
-- **Per-direction physical rows remain unimplemented.** `held` and
-  `unpublished` are worker-wide scalars; the contract's separate per-direction
-  reporting still has no measured split, so those rows stay unestablished.
+- **Per-direction physical rows are derived, not read from the ring.** `held`
+  and `unpublished` are worker-wide scalars, so the split comes from the live
+  owned set (`direction_buffers`, snapshotted at the census instant because
+  dispatch mutates it) plus the buffers the batch carries, attributed by each
+  completion's own direction. A buffer claimed in both directions appears in
+  both rows and once in `buffers`, so the rows may sum to more than the union;
+  that excess is cross-direction ownership counted once, as the contract
+  requires, not a miscount.
+- **`unattributed` bounds what no direction can claim.** The unpublished set
+  loses its direction the moment a release lands, so it widens the combined
+  bound while leaving the split incomplete. `split_established` is therefore
+  separate from `established`: a run can hold a sound combined upper bound and
+  still be unable to gate per-direction rows. The headroom gate needs
+  `split_established`.
+- **The census is cross-checked, and the check is not yet proved on Linux.**
+  A census's `held` and the live owned union are independent paths to the same
+  quantity -- the ring's own bookkeeping and the replayed ownership events --
+  so a disagreement increments `reconcile_errors` and clears
+  `split_established`. It deliberately does *not* clear `established`: the
+  combined bound predates this check and reads the ring's authoritative
+  figure, so an untested identity must not retract a row that already held.
+  The identity has only been exercised against forged records; a non-zero
+  `reconcile_errors` on a real Linux run is a finding about which path is
+  wrong, not a reason to relax the check.
 - Framing violations (a completion outside a batch, a completion count
   disagreeing with its census) increment `framing_errors` and clear
   `established`; they never invalidate the ownership summary, so one

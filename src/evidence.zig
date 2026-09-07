@@ -407,6 +407,17 @@ pub const Occupancy = struct {
     buffers: u32 = 0,
     slack: u32 = 0,
     monotonic_ns: ?u64 = null,
+    /// Physical occupancy per direction at the peak instant, derived from the
+    /// live owned set plus the buffers this batch carries. A buffer claimed in
+    /// both directions appears in both rows and once in `buffers`, so the rows
+    /// may sum to more than `buffers`; that excess is cross-direction
+    /// ownership, not a miscount.
+    direction: [2]u32 = .{ 0, 0 },
+    /// Occupied buffers no direction can be attributed to: the unpublished
+    /// set, whose direction is gone once a release lands, plus any carried
+    /// buffer whose completion named no direction. Included in `buffers`,
+    /// absent from `direction`. Non-zero means the split is incomplete.
+    unattributed: u32 = 0,
 };
 
 pub const OccupancySummary = struct {
@@ -417,9 +428,17 @@ pub const OccupancySummary = struct {
     framing_errors: u64,
     bundles_seen: bool,
     physical_peak: Occupancy,
+    /// A census whose `held` disagreed with the live owned union at that
+    /// instant. The two are independent paths to the same quantity, so a
+    /// disagreement means one of them is wrong and neither may gate.
+    reconcile_errors: u64,
     /// False whenever any observed figure cannot bound physical occupancy.
     /// An unestablished peak is still reported; it just cannot gate.
     established: bool,
+    /// The combined bound can hold while the per-direction split does not:
+    /// an unattributed remainder bounds the total without saying whose it is.
+    /// The headroom gate needs per-direction rows, so it needs this flag.
+    split_established: bool,
 };
 
 /// Physical arena occupancy, composed over `OwnershipTracker` rather than
@@ -436,17 +455,34 @@ pub const OccupancyTracker = struct {
     open_at: ?u64 = null,
     seen: u16 = 0,
     carrying: u32 = 0,
+    /// Snapshotted when a census opens: the census instant is the peak, and
+    /// dispatching the batch mutates the owned set out from under it.
+    open_owned_dir: [2]u32 = .{ 0, 0 },
+    carried_dir: [2]u32 = .{ 0, 0 },
+    carried_unattributed: u32 = 0,
+    /// Per-batch dedup. `carried_keys` is (direction, buffer) so one buffer
+    /// named twice in a direction counts once in that row; `carried_bids` is
+    /// the buffer alone, so the union counts it once across both.
+    carried_keys: std.AutoHashMap(u32, void),
+    carried_bids: std.AutoHashMap(u16, void),
     batches: u64 = 0,
     framing_errors: u64 = 0,
+    reconcile_errors: u64 = 0,
     bundles_seen: bool = false,
     physical_peak: Occupancy = .{},
 
     pub fn init(allocator: std.mem.Allocator) OccupancyTracker {
-        return .{ .ownership = OwnershipTracker.init(allocator) };
+        return .{
+            .ownership = OwnershipTracker.init(allocator),
+            .carried_keys = std.AutoHashMap(u32, void).init(allocator),
+            .carried_bids = std.AutoHashMap(u16, void).init(allocator),
+        };
     }
 
     pub fn deinit(self: *OccupancyTracker) void {
         self.ownership.deinit();
+        self.carried_keys.deinit();
+        self.carried_bids.deinit();
     }
 
     /// Records in stream order. Every record reaches the ownership tracker.
@@ -470,6 +506,18 @@ pub const OccupancyTracker = struct {
                 self.open_at = record.monotonic_ns;
                 self.seen = 0;
                 self.carrying = 0;
+                // `held` and the live owned union are independent paths to the
+                // buffers userspace already holds: the ring's own bookkeeping
+                // and the replayed ownership events. The batch's own buffers
+                // are not in either yet -- the ring counts them when dispatch
+                // consumes them, which is after this instant.
+                self.open_owned_dir = self.ownership.direction_buffers;
+                if (census.held != @as(u32, @intCast(self.ownership.union_holds.count())))
+                    self.reconcile_errors += 1;
+                self.carried_dir = .{ 0, 0 };
+                self.carried_unattributed = 0;
+                self.carried_keys.clearRetainingCapacity();
+                self.carried_bids.clearRetainingCapacity();
                 if (census.copied == 0) self.close();
             },
             .completion => {
@@ -480,7 +528,20 @@ pub const OccupancyTracker = struct {
                 self.seen += 1;
                 // The buffer this completion names is held from the census
                 // instant; it is retired by the ownership events that follow.
-                if (record.event.buffer_id != null) self.carrying += 1;
+                if (record.event.buffer_id) |bid| {
+                    if (record.event.direction) |dir| {
+                        const key = (@as(u32, dir) << 16) | bid;
+                        if (!self.carried_keys.contains(key)) {
+                            try self.carried_keys.put(key, {});
+                            self.carried_dir[dir] += 1;
+                        }
+                    } else self.carried_unattributed += 1;
+                    if (!self.carried_bids.contains(bid)) {
+                        try self.carried_bids.put(bid, {});
+                        // Already-owned buffers are counted by `held`.
+                        if (!self.ownership.union_holds.contains(bid)) self.carrying += 1;
+                    }
+                }
                 if (self.seen >= census.copied) self.close();
             },
             else => {},
@@ -489,17 +550,22 @@ pub const OccupancyTracker = struct {
 
     pub fn summary(self: *const OccupancyTracker) OccupancySummary {
         const ownership = self.ownership.summary();
+        const established = self.framing_errors == 0 and
+            !self.bundles_seen and
+            self.open == null and
+            self.physical_peak.slack == 0 and
+            ownership.invalid_events == 0;
         return .{
             .ownership = ownership,
             .batches = self.batches,
             .framing_errors = self.framing_errors,
             .bundles_seen = self.bundles_seen,
             .physical_peak = self.physical_peak,
-            .established = self.framing_errors == 0 and
-                !self.bundles_seen and
-                self.open == null and
-                self.physical_peak.slack == 0 and
-                ownership.invalid_events == 0,
+            .reconcile_errors = self.reconcile_errors,
+            .established = established,
+            .split_established = established and
+                self.reconcile_errors == 0 and
+                self.physical_peak.unattributed == 0,
         };
     }
 
@@ -508,12 +574,22 @@ pub const OccupancyTracker = struct {
     fn close(self: *OccupancyTracker) void {
         const census = self.open orelse return;
         const buffers = census.held + census.unpublished + self.carrying;
-        if (buffers > self.physical_peak.buffers)
-            self.physical_peak = .{ .buffers = buffers, .slack = census.cq_ready, .monotonic_ns = self.open_at };
+        if (buffers > self.physical_peak.buffers) self.physical_peak = .{
+            .buffers = buffers,
+            .slack = census.cq_ready,
+            .monotonic_ns = self.open_at,
+            .direction = .{
+                self.open_owned_dir[0] + self.carried_dir[0],
+                self.open_owned_dir[1] + self.carried_dir[1],
+            },
+            .unattributed = census.unpublished + self.carried_unattributed,
+        };
         self.open = null;
         self.open_at = null;
         self.seen = 0;
         self.carrying = 0;
+        self.carried_dir = .{ 0, 0 };
+        self.carried_unattributed = 0;
     }
 };
 
@@ -785,6 +861,80 @@ test "intake accounting counts buffers a batch holds before dispatch retires the
     try std.testing.expectEqual(@as(u64, 1), summary.batches);
     try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
     try std.testing.expect(summary.established);
+}
+
+test "a batch holding buffers in both directions reports each direction separately and the union once" {
+    // Worked example. Userspace already holds three distinct buffers when the
+    // batch is copied: `bid 1` in direction 0, `bid 2` in direction 1, and
+    // `bid 3` in *both* directions -- one physical buffer, two directional
+    // claims. The ring's `held` therefore reads 3, not 4. The batch then
+    // carries one further buffer per direction.
+    //
+    // Rows: direction 0 holds bids 1, 3, 5 = 3. Direction 1 holds bids 2, 3,
+    // 6 = 3. They sum to 6, but only 5 physical buffers exist -- `bid 3` is
+    // counted once in the union and once in each row, which is exactly what
+    // "report each direction separately and count cross-direction ownership
+    // once" asks for.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+
+    // Prior ownership, established before this batch is copied.
+    try emit(&tracker, &sequence, 10, .{ .kind = .buffer_owned, .buffer_id = 1, .direction = 0, .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 100 });
+    try emit(&tracker, &sequence, 11, .{ .kind = .buffer_owned, .buffer_id = 2, .direction = 1, .connection = 8, .generation = 1, .ownership = .queued, .payload_bytes = 200 });
+    try emit(&tracker, &sequence, 12, .{ .kind = .buffer_owned, .buffer_id = 3, .direction = 0, .connection = 9, .generation = 1, .ownership = .queued, .payload_bytes = 300 });
+    try emit(&tracker, &sequence, 13, .{ .kind = .buffer_owned, .buffer_id = 3, .direction = 1, .connection = 9, .generation = 1, .ownership = .queued, .payload_bytes = 300 });
+
+    try emit(&tracker, &sequence, 20, .{ .kind = .intake_copied, .intake = .{
+        .copied = 2,
+        .held = 3,
+        .unpublished = 0,
+        .cq_ready = 0,
+    } });
+    try emit(&tracker, &sequence, 21, .{ .kind = .completion, .buffer_id = 5, .direction = 0, .connection = 7, .generation = 1, .result = 0 });
+    try emit(&tracker, &sequence, 21, .{ .kind = .completion, .buffer_id = 6, .direction = 1, .connection = 8, .generation = 1, .result = 0 });
+
+    const summary = tracker.summary();
+    const peak = summary.physical_peak;
+    try std.testing.expectEqual(@as(u32, 3), peak.direction[0]);
+    try std.testing.expectEqual(@as(u32, 3), peak.direction[1]);
+    // The union counts `bid 3` once, so it is one less than the rows' sum.
+    try std.testing.expectEqual(@as(u32, 5), peak.buffers);
+    try std.testing.expectEqual(@as(u32, 0), peak.unattributed);
+    // `held` agreed with the live owned union at the census instant.
+    try std.testing.expectEqual(@as(u64, 0), summary.reconcile_errors);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(summary.split_established);
+}
+
+test "an unpublished remainder bounds occupancy without attributing a direction" {
+    // A buffer released to `ring` stays physically occupied until the next
+    // flush, and its direction is gone by then. Two such buffers must widen
+    // the combined bound while leaving the per-direction split unestablished.
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    try tracker.apply(.{ .worker = 0, .sequence = 1, .monotonic_ns = 30, .event = .{ .kind = .intake_copied, .intake = .{
+        .copied = 0,
+        .held = 0,
+        .unpublished = 2,
+        .cq_ready = 0,
+    } } });
+
+    const summary = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.unattributed);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.direction[0]);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.direction[1]);
+    // The combined bound still holds; only the split does not.
+    try std.testing.expect(summary.established);
+    try std.testing.expect(!summary.split_established);
 }
 
 test "ownership tracking marks incomplete ownership records invalid" {
