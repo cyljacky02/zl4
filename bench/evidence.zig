@@ -44,10 +44,15 @@ pub fn main(init: std.process.Init) u8 {
     });
     // All ownership byte fields below are last-observed payload snapshots.
     var buffer: [8192]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    std.json.Stringify.value(result, .{}, &writer) catch return 2;
-    std.debug.print("{s}\n", .{writer.buffered()});
+    const json = formatAnalysis(result, &buffer) catch return 2;
+    std.debug.print("{s}\n", .{json});
     return if (result.valid) 0 else 1;
+}
+
+fn formatAnalysis(result: Analysis, buffer: *[8192]u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try std.json.Stringify.value(result, .{}, &writer);
+    return writer.buffered();
 }
 
 fn analyze(io: std.Io, path: []const u8, allocator: std.mem.Allocator) !Analysis {
@@ -129,6 +134,51 @@ fn cleanFixture(writer: *std.Io.Writer) !void {
     _ = recorder.record(10, .{ .kind = .worker_ready });
     _ = recorder.record(20, .{ .kind = .worker_stopped });
     try recorder.serialize(writer);
+}
+
+test "main JSON output fits 8 KiB with maximum-width populated numeric fields" {
+    const u32_max = std.math.maxInt(u32);
+    const u64_max = std.math.maxInt(u64);
+    const usize_max = std.math.maxInt(usize);
+    const peak = evidence.Peak{ .buffers = u32_max, .bytes = u64_max, .monotonic_ns = u64_max, .queued = u32_max, .zc_held = u32_max, .partial_prefix = u32_max };
+    // A serialization stress shape, not a claim that these counters describe
+    // a possible run. False is the longer JSON boolean representation.
+    const analysis = Analysis{
+        .recorder = .{ .worker = u32_max, .enabled = false, .capacity = usize_max, .recorded = usize_max, .attempted = u64_max, .dropped = u64_max, .clock_regressions = u64_max, .clock_failures = u64_max, .uncorrelated_cancels = u64_max, .loss_free = false },
+        .occupancy = .{
+            .ownership = .{
+                .invalid_events = u64_max,
+                .current_buffers = .{ u32_max, u32_max },
+                .current_bytes = .{ u64_max, u64_max },
+                .current_union_buffers = u32_max,
+                .current_union_bytes = u64_max,
+                .peaks = .{ peak, peak },
+                .union_peak = peak,
+                .payload_peaks = .{ peak, peak },
+                .union_payload_peak = peak,
+            },
+            .batches = u64_max,
+            .framing_errors = u64_max,
+            .bundles_seen = false,
+            .physical_peak = .{ .buffers = u32_max, .slack = u32_max, .bound = u32_max, .monotonic_ns = u64_max, .direction = .{ u32_max, u32_max }, .unattributed = u32_max },
+            .direction_peak = .{
+                .{ .buffers = u32_max, .monotonic_ns = u64_max },
+                .{ .buffers = u32_max, .monotonic_ns = u64_max },
+            },
+            .reconcile_errors = u64_max,
+            .established = false,
+            .unattributed_censuses = u64_max,
+            .slack_censuses = u64_max,
+            .split_established = false,
+        },
+        .parsed_events = usize_max,
+        .valid = false,
+    };
+    var buffer: [8192]u8 = undefined;
+    const json = try formatAnalysis(analysis, &buffer);
+    const parsed = try std.json.parseFromSlice(Analysis, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(analysis, parsed.value);
 }
 
 test "analyzer reports physical occupancy a batch held before dispatch retired it" {

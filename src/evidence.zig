@@ -421,12 +421,25 @@ pub const Occupancy = struct {
     /// both directions appears in both rows and once in `buffers`, so the rows
     /// may sum to more than `buffers`; that excess is cross-direction
     /// ownership, not a miscount. `slack` is in neither row.
+    /// Diagnostic composition, not directional budget inputs. Like
+    /// `direction_peak`, these rows require `split_established`: replay
+    /// reconciliation errors retract it.
     direction: [2]u32 = .{ 0, 0 },
     /// Occupied buffers no direction can be attributed to: the unpublished
     /// set, whose direction is gone once a release lands, plus any carried
     /// buffer whose completion named no direction. Included in `buffers`,
     /// absent from `direction`. Non-zero means the split is incomplete.
     unattributed: u32 = 0,
+};
+
+/// Independent directional budget input, sampled at census instants.
+/// Requires `split_established` because replay errors retract the split.
+/// Maxima may occur at different instants: never sum them; use
+/// `physical_peak.bound` for the combined figure. Strict increases retain
+/// the first maximum's timestamp; an all-zero direction keeps null.
+pub const DirectionPeak = struct {
+    buffers: u32 = 0,
+    monotonic_ns: ?u64 = null,
 };
 
 pub const OccupancySummary = struct {
@@ -437,6 +450,11 @@ pub const OccupancySummary = struct {
     framing_errors: u64,
     bundles_seen: bool,
     physical_peak: Occupancy,
+    /// Independent budget inputs, not composition at the combined peak.
+    /// May describe different instants and must not be summed; the combined
+    /// figure is `physical_peak.bound`. Both these and `physical_peak.direction`
+    /// require `split_established` because replay errors retract it.
+    direction_peak: [2]DirectionPeak,
     /// A census whose `held` disagreed with the live owned union at that
     /// instant. The two are independent paths to the same quantity, so a
     /// disagreement means one of them is wrong and neither may gate.
@@ -494,6 +512,7 @@ pub const OccupancyTracker = struct {
     slack_censuses: u64 = 0,
     bundles_seen: bool = false,
     physical_peak: Occupancy = .{},
+    direction_peak: [2]DirectionPeak = .{ .{}, .{} },
 
     pub fn init(allocator: std.mem.Allocator) OccupancyTracker {
         return .{
@@ -593,6 +612,7 @@ pub const OccupancyTracker = struct {
             .framing_errors = self.framing_errors,
             .bundles_seen = self.bundles_seen,
             .physical_peak = self.physical_peak,
+            .direction_peak = self.direction_peak,
             .reconcile_errors = self.reconcile_errors,
             .unattributed_censuses = self.unattributed_censuses,
             .slack_censuses = self.slack_censuses,
@@ -620,15 +640,22 @@ pub const OccupancyTracker = struct {
         const unattributed = census.unpublished + self.carried_unattributed;
         if (unattributed > 0) self.unattributed_censuses += 1;
         if (census.cq_ready > 0) self.slack_censuses += 1;
+        const rows: [2]u32 = .{
+            self.open_owned_dir[0] + self.carried_dir[0],
+            self.open_owned_dir[1] + self.carried_dir[1],
+        };
+        for (rows, 0..) |count, direction| {
+            if (count > self.direction_peak[direction].buffers) self.direction_peak[direction] = .{
+                .buffers = count,
+                .monotonic_ns = self.open_at,
+            };
+        }
         if (bound > self.physical_peak.bound) self.physical_peak = .{
             .buffers = buffers,
             .slack = census.cq_ready,
             .bound = bound,
             .monotonic_ns = self.open_at,
-            .direction = .{
-                self.open_owned_dir[0] + self.carried_dir[0],
-                self.open_owned_dir[1] + self.carried_dir[1],
-            },
+            .direction = rows,
             .unattributed = unattributed,
         };
         self.open = null;
@@ -962,6 +989,67 @@ test "a batch holding buffers in both directions reports each direction separate
     try std.testing.expect(summary.established);
     try std.testing.expect(summary.split_established);
     try std.testing.expectEqual(@as(u64, 0), summary.unattributed_censuses);
+}
+
+test "directional maximum advances at a smaller combined census" {
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    // First census carries three direction-0 buffers; the next carries two
+    // direction-1 buffers. Neither batch leaves replayed ownership behind.
+    const events = [_]Event{
+        .{ .kind = .intake_copied, .intake = .{ .copied = 3, .held = 0, .unpublished = 0, .cq_ready = 0 } },
+        .{ .kind = .completion, .buffer_id = 1, .direction = 0 },
+        .{ .kind = .completion, .buffer_id = 2, .direction = 0 },
+        .{ .kind = .completion, .buffer_id = 3, .direction = 0 },
+        .{ .kind = .intake_copied, .intake = .{ .copied = 2, .held = 0, .unpublished = 0, .cq_ready = 0 } },
+        .{ .kind = .completion, .buffer_id = 4, .direction = 1 },
+        .{ .kind = .completion, .buffer_id = 5, .direction = 1 },
+    };
+    for (events, 1..) |event, sequence| {
+        try tracker.apply(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence * 10, .event = event });
+    }
+    const summary = tracker.summary();
+    try std.testing.expect(summary.split_established);
+    try std.testing.expectEqual(@as(u32, 3), summary.physical_peak.bound);
+    try std.testing.expectEqual(@as([2]u32, .{ 3, 0 }), summary.physical_peak.direction);
+    try std.testing.expectEqual(@as(u32, 2), summary.direction_peak[1].buffers);
+    try std.testing.expectEqual(@as(?u64, 50), summary.direction_peak[1].monotonic_ns);
+}
+
+test "directional budgets retain distinct first maxima rather than combined peak composition" {
+    var tracker = OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    var sequence: u64 = 0;
+    const emit = struct {
+        fn f(t: *OccupancyTracker, s: *u64, at: u64, event: Event) !void {
+            s.* += 1;
+            try t.apply(.{ .worker = 0, .sequence = s.*, .monotonic_ns = at, .event = event });
+        }
+    }.f;
+    // One persistent owned buffer in each direction. Carried buffers are
+    // distinct from those holdings; this does not decide owned/carried dedup.
+    for (0..2) |direction| {
+        try emit(&tracker, &sequence, 1, .{ .kind = .buffer_owned, .buffer_id = @intCast(direction), .direction = @intCast(direction), .connection = 7, .generation = 1, .ownership = .queued, .payload_bytes = 64 });
+    }
+    // Census rows are (3,1), (1,4), (3,1). The last ties direction 0,
+    // which must retain time 10. Independent maxima sum to 7, not total 5.
+    for ([_]u16{ 2, 3, 2 }, 0..) |copied, index| {
+        const at: u64 = (index + 1) * 10;
+        try emit(&tracker, &sequence, at, .{ .kind = .intake_copied, .intake = .{ .copied = copied, .held = 2, .unpublished = 0, .cq_ready = 0 } });
+        for (0..copied) |bid| {
+            try emit(&tracker, &sequence, at + 1, .{ .kind = .completion, .buffer_id = @intCast(bid + 10), .direction = if (index == 1) 1 else 0 });
+        }
+    }
+    const summary = tracker.summary();
+    try std.testing.expect(summary.split_established);
+    try std.testing.expectEqualDeep([2]DirectionPeak{
+        .{ .buffers = 3, .monotonic_ns = 10 },
+        .{ .buffers = 4, .monotonic_ns = 20 },
+    }, summary.direction_peak);
+    try std.testing.expectEqual(@as(u32, 5), summary.physical_peak.bound);
+    try std.testing.expectEqual(@as(?u64, 20), summary.physical_peak.monotonic_ns);
+    try std.testing.expectEqual(@as([2]u32, .{ 1, 4 }), summary.physical_peak.direction);
+    try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.unattributed);
 }
 
 test "an unpublished remainder bounds occupancy without attributing a direction" {

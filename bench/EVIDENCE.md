@@ -184,9 +184,21 @@ What this establishes and what it does not:
   completion's own direction. A buffer claimed in both directions appears in
   both rows and once in `buffers`, so the rows may sum to more than the union;
   that excess is cross-direction ownership counted once, as the contract
-  requires, not a miscount. Rows describe the instant selected by `bound`;
-  whenever they are gateable, slack was zero at every census and that is the
-  same instant measured occupancy would have selected.
+  requires, not a miscount. `physical_peak.direction` and `.unattributed`
+  describe only the instant selected by `bound`: they are a same-instant
+  reconciliation diagnostic, **not directional budget inputs**. A direction
+  can have occupied more at a different census with a smaller combined bound.
+- **Directional budgets use `direction_peak[2]`.** Each entry independently
+  tracks its maximum `buffers` and its own `monotonic_ns` over the censuses,
+  using the same owned-plus-carried row. Strict `>` retains the first instant
+  on ties; an always-zero direction has a null timestamp. The two maxima may
+  occur at different instants: **do not sum them; `physical_peak.bound` is the
+  combined figure.** Both the diagnostic composition and these maxima require
+  `split_established`, since their replayed-owned-set input has an error
+  channel (`reconcile_errors`) that retracts that flag. Zero slack at every
+  census remains necessary, not sufficient; whether real Linux runs meet it
+  is unmeasured. Decision 3 is untouched: carried rows are deduped within a
+  batch, not against existing ownership, and the maxima inherit that overlap.
 - **`unattributed` bounds what no direction can claim.** The unpublished set
   loses its direction the moment a release lands, so it widens the combined
   bound while leaving the split incomplete. `split_established` is therefore

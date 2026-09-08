@@ -23,11 +23,11 @@ batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
 `held` and `unpublished` straight from the ring's own production bookkeeping
 rather than recounting events, which is what captures the set ownership cannot
-see. `OccupancyTracker` (`src/evidence.zig:469-641`) composes the ownership
+see. `OccupancyTracker` (`src/evidence.zig:487-668`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer once per batch (`close`, `src/evidence.zig:616-640`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:636-667`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
 
 **The combined bound reads no replayed state, and that is load-bearing.**
@@ -87,6 +87,36 @@ slack as a per-direction bound was considered and not taken: it would make
 the rows mean one thing when the flag is set and another when it is not,
 where the `unattributed` precedent retracts instead.
 
+**Directional budgets use independent maxima; peak composition stays diagnostic.**
+*(Amended for decision 2.)* `OccupancySummary.direction_peak` contains two
+`DirectionPeak` values, each with `buffers` and its own `monotonic_ns`.
+`close` selects each independently with a strict `>` comparison from the same
+owned-plus-carried row used for `physical_peak.direction`. Ties retain the
+first instant; a direction that never exceeds zero retains a null timestamp.
+These are the directional budget inputs. They may describe different instants:
+**do not sum them; `physical_peak.bound` is the combined figure.**
+
+Keeping only peak-instant rows (A) cannot serve the budget: a row at the
+combined-bound peak is at most that direction's sampled maximum and can
+undersize its budget. Replacing the rows with independent maxima (B) is valid
+accounting; non-coincident maxima are not a defect. We retain both (C) only
+because peak composition preserves a visible same-instant diagnostic:
+rows minus cross-direction overlap plus unattributed equals `buffers` in the
+both-directions fixture. That test pins a regression contract; it did not find
+the earlier carrying defect, which reviewers found by error-channel reasoning.
+No in-repo consumer reads the composition beyond tests and wholesale analyzer
+JSON output. Retaining it is neither a compatibility requirement nor better
+budgeting, and can be reversed if the diagnostic proves unused.
+
+Both directional quantities require `split_established`: they depend on the
+replayed owned set, whose `reconcile_errors` can retract that flag. Peak
+composition is not a directional budget input even when the flag holds.
+Every census must have zero slack (and satisfy the other split conditions)
+before either directional quantity is established. Whether real Linux runs
+can meet that condition is unmeasured; maxima do not attribute slack.
+Decision 3 is unchanged: carried rows are deduped within the batch, not
+against existing ownership, and the maxima inherit that conservative overlap.
+
 A consequence worth stating plainly: **a copied batch must not be dispatched
 any other way.** A bare `dispatch` call emits no census, so a fixture that
 dispatches single completions produces an unframed stream, which is counted as
@@ -113,7 +143,7 @@ The records serialize as JSONL under `schema="zl4-evidence", version=1`
 two structs to that schema without bumping the version, which is worth
 recording because it looks like an oversight and is not.
 
-There is exactly one consumer, `bench/evidence.zig:78`, and it *hard-rejects*
+There is exactly one consumer, `bench/evidence.zig:83`, and it *hard-rejects*
 anything but version 1 (`version != 1` → `error.UnsupportedSchema`). Producer
 and consumer are both in this repo and change in the same commit; the change
 was additive-optional (a new `kind`, and `intake: ?Census = null`). Bumping
@@ -129,10 +159,13 @@ signal instead.
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
 (`bench/evidence.zig:14`), into a fixed 8 KiB buffer that fails to exit code
-2 on overflow (`:46-48`), with no version field of its own. So the rule above
-does not govern it and nothing signals additive changes to it; the summary is
-roughly 1–2 KB today and every addition so far has been a scalar. Worth
-knowing before adding anything bulkier to the summary shape.
+2 on overflow (`:46-48`, shared formatter at `:52-56`), with no version field
+of its own. So the rule above does not govern it and nothing signals additive
+changes to it. Decision 2 adds two small structs rather than scalars; a
+maximum-width populated numeric fixture now round-trips through the same
+formatter and its actual 8 KiB capacity (`bench/evidence.zig:139-182`). This
+checks the current shape, not arbitrary future additions or the process exit
+path.
 
 ## What this does not establish
 
@@ -184,16 +217,18 @@ promote anything.
 ## Source check (2026-07-05)
 
 Every line reference above was read at the commit that added this ADR and
-re-read at the commit that added `Occupancy.bound`:
+re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
 `:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:186` (schema and version literal), `:469-641`
-(`OccupancyTracker`), `:616-640` (`close`, selecting on `bound` at `:619-623`);
-`bench/evidence.zig:78` (the sole consumer's version gate). `OwnershipTracker`
+`src/evidence.zig:186` (schema and version literal), `:487-668`
+(`OccupancyTracker`), `:636-667` (`close`, selecting on `bound` at `:653`
+and directional maxima independently at `:647-652` from the shared rows at
+`:643-646`);
+`bench/evidence.zig:83` (the sole consumer's version gate). `OwnershipTracker`
 declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:264-265`
 and reports both from `summary` at `:337-342`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against
-that union at the census instant (`src/evidence.zig:539-540`) and records
+that union at the census instant (`src/evidence.zig:558-559`) and records
 disagreements as `reconcile_errors`; the identity itself remains proved only
 against forged records.
