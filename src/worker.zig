@@ -124,6 +124,7 @@ pub const Shared = struct {
     stop: *std.atomic.Value(bool),
     stats: []metrics.Stats,
     evidence_dir: ?[]const u8 = null,
+    run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
 };
 
 // ---------------------------------------------------------------------------
@@ -313,8 +314,10 @@ pub const Worker = struct {
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
         // main exports it even when a later initialization step fails.
-        if (evidence_enabled)
+        if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
+            self.trace.recorder.run_id = self.shared.run_id;
+        }
 
         for (cfg.listeners) |*l| {
             if (l.proto == .tcp) self.has_tcp = true else self.has_udp = true;
@@ -436,19 +439,97 @@ pub const Worker = struct {
         });
         params.flags |= linux.IORING_SETUP_CQSIZE;
 
-        self.ring = linux.IoUring.init_params(cfg.sq_entries, &params) catch |e| {
+        self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
             // DEFER_TASKRUN/SINGLE_ISSUER need >= 6.0; retry without them.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
             var basic = std.mem.zeroInit(linux.io_uring_params, .{
                 .flags = linux.IORING_SETUP_CLAMP,
                 .sq_thread_idle = cfg.sqpoll_idle_ms,
             });
-            self.ring = try linux.IoUring.init_params(cfg.sq_entries, &basic);
+            self.ring = try self.setupRing(cfg.sq_entries, &basic);
             self.features = basic.features;
             self.ring_fallback = true;
             return;
         };
         self.features = params.features;
+    }
+
+    /// Zig 0.16 init_params mirror: only the syscall/outcome boundary differs.
+    /// Queue mapping remains in the standard library's public constructors.
+    pub fn setupRing(self: *Worker, entries: u16, p: *linux.io_uring_params) !linux.IoUring {
+        if (comptime !evidence_enabled) return linux.IoUring.init_params(entries, p);
+        const assert = std.debug.assert;
+        assert(self.trace.setup_attempts < 2);
+        const id = self.trace.setup_attempts;
+        self.trace.setup_attempts += 1;
+        var captured = evidence_linux.captureSnapshot(self.id, id, .setup);
+        defer captured.close(); // Namespace identity stays alive through setup/mapping.
+        captured.snapshot.setup = .{ .requested_flags = p.flags };
+        const observed = &captured.snapshot.setup.?;
+        defer {
+            captured.snapshot.end_ns = evidence_linux.nowNs();
+            self.trace.snapshots[id] = captured.snapshot;
+            _ = self.recordEvidence(.{ .kind = .ring_setup_attempt, .snapshot_id = id });
+        }
+        errdefer |err| observed.error_name = @errorName(err);
+        if (entries == 0) return error.EntriesZero;
+        if (!std.math.isPowerOfTwo(entries)) return error.EntriesNotPowerOfTwo;
+        assert(p.sq_entries == 0);
+        assert(p.cq_entries == 0 or p.flags & linux.IORING_SETUP_CQSIZE != 0);
+        assert(p.features == 0);
+        assert(p.wq_fd == 0 or p.flags & linux.IORING_SETUP_ATTACH_WQ != 0);
+        assert(p.resv[0] == 0);
+        assert(p.resv[1] == 0);
+        assert(p.resv[2] == 0);
+        observed.stage = .raw_setup;
+        observed.raw.begin_ns = evidence_linux.nowNs();
+        const res = linux.io_uring_setup(entries, p);
+        observed.raw.end_ns = evidence_linux.nowNs();
+        if (linux.errno(res) == .SUCCESS) {
+            observed.raw.value = @intCast(res);
+            observed.returned_flags = p.flags;
+            observed.returned_features = p.features;
+        } else observed.raw.errno = @intCast(@intFromEnum(linux.errno(res)));
+        switch (linux.errno(res)) {
+            .SUCCESS => {},
+            .FAULT => return error.ParamsOutsideAccessibleAddressSpace,
+            .INVAL => return error.ArgumentsInvalid,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOMEM => return error.SystemResources,
+            .PERM => return error.PermissionDenied,
+            .NOSYS => return error.SystemOutdated,
+            else => |errno| return @as(error{Unexpected}!linux.IoUring, posix.unexpectedErrno(errno)),
+        }
+        const fd: linux.fd_t = @intCast(res);
+        assert(fd >= 0);
+        errdefer _ = linux.close(fd);
+        observed.stage = .single_mmap;
+        if ((p.features & linux.IORING_FEAT_SINGLE_MMAP) == 0) return error.SystemOutdated;
+        assert(p.sq_entries != 0);
+        assert(p.cq_entries != 0);
+        assert(p.cq_entries >= p.sq_entries);
+        observed.stage = .submission_queue;
+        var sq = try linux.IoUring.SubmissionQueue.init(fd, p.*);
+        errdefer sq.deinit();
+        observed.stage = .completion_queue;
+        var cq = try linux.IoUring.CompletionQueue.init(fd, p.*, sq);
+        errdefer cq.deinit();
+        assert(sq.head.* == 0);
+        assert(sq.tail.* == 0);
+        assert(sq.mask == p.sq_entries - 1);
+        assert(sq.dropped.* == 0);
+        assert(sq.array.len == p.sq_entries);
+        assert(sq.sqes.len == p.sq_entries);
+        assert(sq.sqe_head == 0);
+        assert(sq.sqe_tail == 0);
+        assert(cq.head.* == 0);
+        assert(cq.tail.* == 0);
+        assert(cq.mask == p.cq_entries - 1);
+        assert(cq.overflow.* == 0);
+        assert(cq.cqes.len == p.cq_entries);
+        observed.stage = .complete;
+        return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
     pub fn deinit(self: *Worker) void {
@@ -528,6 +609,17 @@ pub const Worker = struct {
     pub inline fn recordEvidence(self: *Worker, event: evidence.Event) ?u64 {
         if (evidence_enabled) return self.trace.record(event);
         return null;
+    }
+
+    pub fn recordTerminal(self: *Worker, kind: evidence.Kind) void {
+        if (comptime evidence_enabled) {
+            if (!self.trace.recorder.enabled) return;
+            std.debug.assert(kind == .worker_stopped or kind == .worker_init_failed);
+            var captured = evidence_linux.captureSnapshot(self.id, 2, .exit);
+            defer captured.close();
+            self.trace.snapshots[2] = captured.snapshot;
+            _ = self.recordEvidence(.{ .kind = kind, .snapshot_id = 2 });
+        }
     }
 
     pub fn cancelByUserData(self: *Worker, ud: u64) void {
@@ -791,6 +883,12 @@ pub const Worker = struct {
             },
             else => {},
         }
+        if (comptime evidence_enabled) {
+            if (cqe.res == -@as(i32, @intFromEnum(linux.E.NOMEM))) {
+                const read = evidence_linux.readLimits();
+                completion.limit_read = read.value orelse if (read.errno) |errno| evidence.LimitRead.unavailable(errno) else .unknown;
+            }
+        }
         _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
@@ -943,6 +1041,82 @@ pub const Worker = struct {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+test "ENOMEM handling alone samples limits and terminal snapshot never touches a ring" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    // Undefined ring and shared state: ignored completions and exit may not
+    // inspect either. The limit is observed now, not at a prior kernel charge.
+    var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+    var records: [3]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(3, &records);
+    w.dispatch(.{ .user_data = 0, .res = 0, .flags = 0 });
+    w.dispatch(.{ .user_data = 0, .res = -12, .flags = 0 });
+    w.recordTerminal(.worker_init_failed);
+    const events = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(?evidence.LimitRead, null), events[0].event.limit_read);
+    try std.testing.expect(events[1].event.limit_read != null);
+    try std.testing.expectEqual(@as(?i32, -12), events[1].event.result);
+    try std.testing.expectEqual(@as(?u8, 2), events[2].event.snapshot_id);
+    try std.testing.expectEqual(@as(?u32, @intCast(linux.gettid())), w.trace.snapshots[2].tid.value);
+    try std.testing.expect(w.trace.snapshots[2].setup == null);
+    var absent = Worker{ .id = 4, .cpu = 0, .shared = undefined, .stats = &stats };
+    absent.recordTerminal(.worker_init_failed);
+    try std.testing.expectEqual(@as(usize, 0), absent.trace.recorder.used);
+}
+
+test "setup seam matches std constructor and records validation and raw setup outcomes" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+    var records: [2]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(3, &records);
+    var invalid = std.mem.zeroes(linux.io_uring_params);
+    try std.testing.expectError(error.EntriesZero, w.setupRing(0, &invalid));
+    try std.testing.expectEqual(evidence.Kind.ring_setup_attempt, w.trace.recorder.records()[0].event.kind);
+    try std.testing.expectEqualStrings("EntriesZero", w.trace.snapshots[0].setup.?.error_name.?);
+    try std.testing.expectEqual(@as(?i32, null), w.trace.snapshots[0].setup.?.raw.value);
+    invalid.flags = 1 << 31;
+    try std.testing.expectError(error.ArgumentsInvalid, w.setupRing(8, &invalid));
+    try std.testing.expectEqual(@as(?u16, 22), w.trace.snapshots[1].setup.?.raw.errno);
+    try std.testing.expectEqual(@as(?u8, 1), w.trace.recorder.records()[1].event.snapshot_id);
+}
+
+test "setup seam modern and basic queues are mapped usable and equivalent to std" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+    for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
+        var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
+        var reference = linux.IoUring.init_params(8, &reference_params) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => continue,
+            else => return err,
+        };
+        defer reference.deinit();
+        var stats = metrics.Stats{};
+        var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+        var records: [1]evidence.Record = undefined;
+        w.trace.recorder = evidence.Recorder.init(3, &records);
+        var params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
+        var observed = try w.setupRing(8, &params);
+        defer observed.deinit();
+        try std.testing.expectEqual(reference.flags, observed.flags);
+        try std.testing.expectEqual(reference.features, observed.features);
+        try std.testing.expectEqual(reference.sq.sqes.len, observed.sq.sqes.len);
+        try std.testing.expectEqual(reference.cq.cqes.len, observed.cq.cqes.len);
+        for ([_]*linux.IoUring{ &reference, &observed }) |ring| {
+            const sqe = try ring.get_sqe();
+            sqe.prep_nop();
+            sqe.user_data = 123;
+            _ = try ring.submit_and_wait(1);
+            const cqe = try ring.copy_cqe();
+            try std.testing.expectEqual(@as(u64, 123), cqe.user_data);
+            try std.testing.expectEqual(@as(i32, 0), cqe.res);
+        }
+        try std.testing.expectEqual(@as(?u32, params.features), w.trace.snapshots[0].setup.?.returned_features);
+        try std.testing.expectEqual(@as(?i32, observed.fd), w.trace.snapshots[0].setup.?.raw.value);
+        try std.testing.expectEqual(@as(?[]const u8, null), w.trace.snapshots[0].setup.?.error_name);
+    }
+}
 
 test "evidence correlates a real cancel CQE to its exact target without a connection reference" {
     if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;

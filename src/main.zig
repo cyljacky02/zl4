@@ -248,7 +248,10 @@ const WorkerThread = struct {
 fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
-    sys.raiseMemlockLimit();
+    const run_id = if (comptime wrk.evidence_enabled)
+        @import("evidence_linux.zig").publishStartup(evidence_dir.?)
+    else {};
+    if (comptime !wrk.evidence_enabled) sys.raiseMemlockLimit();
     // Two fds per connection plus the rings, listeners and probes. This must
     // run before the first thread is spawned: after that, every doubling of
     // the table is an RCU grace period on the data path (issue #52).
@@ -297,6 +300,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         .stop = &g_stop,
         .stats = stats,
         .evidence_dir = evidence_dir,
+        .run_id = run_id,
     };
 
     // --- signals ------------------------------------------------------------
@@ -501,14 +505,14 @@ fn workerMain(w: *wrk.Worker) void {
     defer if (wrk.evidence_enabled) w.trace.finish();
     w.init() catch |e| {
         sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });
-        _ = w.recordEvidence(.{ .kind = .worker_init_failed });
+        w.recordTerminal(.worker_init_failed);
         w.ready.store(2, .release);
         return;
     };
     _ = w.recordEvidence(.{ .kind = .worker_ready });
     w.ready.store(1, .release);
     w.run();
-    _ = w.recordEvidence(.{ .kind = .worker_stopped });
+    w.recordTerminal(.worker_stopped);
 }
 
 fn waitForSignal(sfd: sys.fd_t) void {

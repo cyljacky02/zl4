@@ -23,11 +23,11 @@ batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
 `held` and `unpublished` straight from the ring's own production bookkeeping
 rather than recounting events, which is what captures the set ownership cannot
-see. `OccupancyTracker` (`src/evidence.zig:487-668`) composes the ownership
+see. `OccupancyTracker` (`src/evidence.zig:639-820`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer once per batch (`close`, `src/evidence.zig:636-667`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:788-819`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
 
 **The combined bound reads no replayed state, and that is load-bearing.**
@@ -150,11 +150,11 @@ different questions.
 ## The artifact schema, and why version 1 did not bump
 
 The records serialize as JSONL under `schema="zl4-evidence", version=1`
-(`src/evidence.zig:186`). This commit's predecessor added a `Kind` variant and
+(`src/evidence.zig:330`). This commit's predecessor added a `Kind` variant and
 two structs to that schema without bumping the version, which is worth
 recording because it looks like an oversight and is not.
 
-There is exactly one consumer, `bench/evidence.zig:83`, and it *hard-rejects*
+There is exactly one consumer, `bench/evidence.zig:180`, and it *hard-rejects*
 anything but version 1 (`version != 1` → `error.UnsupportedSchema`). Producer
 and consumer are both in this repo and change in the same commit; the change
 was additive-optional (a new `kind`, and `intake: ?Census = null`). Bumping
@@ -169,14 +169,62 @@ signal instead.
 
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
-(`bench/evidence.zig:14`), into a fixed 8 KiB buffer that fails to exit code
+(`bench/evidence.zig:74`), into a fixed 8 KiB buffer that fails to exit code
 2 on overflow (`:46-48`, shared formatter at `:52-56`), with no version field
 of its own. So the rule above does not govern it and nothing signals additive
 changes to it. Decision 2 adds two small structs rather than scalars; a
 maximum-width populated numeric fixture now round-trips through the same
-formatter and its actual 8 KiB capacity (`bench/evidence.zig:139-182`). This
+formatter and its actual 8 KiB capacity (`bench/evidence.zig:124-205`). This
 checks the current shape, not arbitrary future additions or the process exit
 path.
+
+## Agreed provenance extension (implementation pending)
+
+The process/memlock extension is agreed against the draft source research at
+`482a306`, `docs/research/2026-09-08-process-memlock-provenance.md`. It splits
+observations by subject, not by convenience of serialization. A synchronous,
+versioned startup sidecar records main-thread identity and namespace evidence,
+kernel release, and independent pre-read, raise request/result, and post-read
+memlock observations before workers spawn. Infinity is a state, not an ordinary
+byte count. A run identifier links that sidecar to an additive-optional worker
+header field. Missing observations retain their individual errors; no new
+observation failure may stop forwarding or become an inferred zero.
+
+Creator-thread observations belong to the ordered worker stream. One
+`setupRing` seam uses std's `IoUring.init_params` when evidence is disabled and
+a raw setup mirror when enabled; flag construction, fallback, `ring_fallback`
+and feature handling above it stay single-path. The mirror records the raw
+setup fd/errno separately from subsequent mapping failures, uses std's public
+queue constructors, and preserves validation, cleanup and the single-mmap
+check. A Linux equivalence fixture compares flags, features and mapped queues
+against std rather than leaving future std drift to a comment.
+
+Two setup attempts and worker exit require at most three full provenance
+snapshots. A fixed worker-local store holds them; events reference their
+indices, and separate snapshot rows serialize them. ENOMEM completion handling
+embeds only a fresh limit observation in the event, not a full snapshot.
+These reads describe completion handling, not the earlier kernel charge
+instant. All new read calls and their argument evaluation are comptime-gated;
+no connection-layout or disabled-path changes are authorized.
+
+This extends the version-1 JSONL grammar in two explicit ways: snapshot rows
+are admitted separately from events/summary, and setup records may precede
+`worker_ready`. Only setup records may occupy that pre-readiness prefix and
+none may follow readiness. Initialization failure remains inspectable but
+`valid=false`, however complete its provenance. The in-repo analyzer changes
+in lockstep under the additive rule above and its stated expiry; the sidecar
+has its own schema/version 1 with the same single-consumer expiry condition.
+Snapshot references require structural validation, not silent inference.
+
+The analyzer accepts `evidence <worker.jsonl> [--provenance <sidecar.json>]`.
+A supplied sidecar with a different run ID is a hard input error (exit 2), not
+missing evidence. Legacy single-path analysis explicitly reports provenance
+unestablished. Consumer-side conclusions distinguish observations, conditional
+inferences and unknowns; there is no accounting-bypass Boolean. In particular,
+namespace-parent `EPERM` does not establish initial namespace membership.
+The existing 8 KiB output-formatting fixture must cover the enlarged analysis
+shape. None of this supplies charge-time kernel observations or establishes
+Linux validation results merely by recording startup facts.
 
 ## What this does not establish
 
@@ -232,14 +280,14 @@ re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
 `:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:186` (schema and version literal), `:487-668`
-(`OccupancyTracker`), `:636-667` (`close`, selecting on `bound` at `:653`
+`src/evidence.zig:330` (schema and version literal), `:639-820`
+(`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:653`
 and directional maxima independently at `:647-652` from the shared rows at
 `:643-646`);
-`bench/evidence.zig:83` (the sole consumer's version gate). `OwnershipTracker`
-declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:264-265`
-and reports both from `summary` at `:337-342`, which is the machinery the
+`bench/evidence.zig:180` (the sole consumer's version gate). `OwnershipTracker`
+declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:416-417`
+and reports both from `summary` at `:494-495`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against
-that union at the census instant (`src/evidence.zig:558-559`) and records
+that union at the census instant (`src/evidence.zig:710-711`) and records
 disagreements as `reconcile_errors`; the identity itself remains proved only
 against forged records.

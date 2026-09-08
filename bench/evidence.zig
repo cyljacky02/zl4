@@ -4,10 +4,75 @@ const std = @import("std");
 const evidence = @import("evidence");
 
 const Envelope = struct { kind: []const u8 };
-const Header = struct { kind: []const u8, schema: []const u8, version: u32 };
+const Header = struct { kind: []const u8, schema: []const u8, version: u32, run_id: ?evidence.RunId = null };
+const SnapshotRow = struct { kind: []const u8, snapshot: evidence.Snapshot };
+const ProvenanceStatus = enum { sidecar_not_supplied, missing_run_id, matched };
+const SourceState = enum { observed, unknown_not_observed, unknown_read_failed, unknown_conflicting_observation, not_applicable };
+fn sourceState(observation: anytype) SourceState {
+    if (observation.errno != null or observation.error_name != null)
+        return if (observation.value != null) .unknown_conflicting_observation else .unknown_read_failed;
+    return if (observation.value != null) .observed else .unknown_not_observed;
+}
+fn limitState(observation: evidence.Observation(evidence.LimitRead)) SourceState {
+    const state = sourceState(observation);
+    if (state != .observed) return state;
+    return switch (observation.value.?) {
+        .values => .observed,
+        .failure => .unknown_read_failed,
+        .unknown => .unknown_not_observed,
+    };
+}
+const SnapshotSources = struct {
+    id: u8,
+    purpose: @FieldType(evidence.Snapshot, "purpose"),
+    tid: SourceState,
+    cap_eff: SourceState,
+    cap_bnd: SourceState,
+    uid: SourceState,
+    gid: SourceState,
+    namespace_handle: SourceState,
+    namespace_type: SourceState,
+    parent_query: SourceState,
+    limits: SourceState,
+    setup: enum { unknown_raw_or_mapping_outcome, observed_raw_failure, observed_mapping_failure, observed_complete, not_applicable },
+    namespace_assessment: evidence.NamespaceAssessment,
+
+    fn from(s: evidence.Snapshot) SnapshotSources {
+        return .{
+            .id = s.id,
+            .purpose = s.purpose,
+            .tid = sourceState(s.tid),
+            .cap_eff = sourceState(s.status.cap_eff),
+            .cap_bnd = sourceState(s.status.cap_bnd),
+            .uid = sourceState(s.status.uid),
+            .gid = sourceState(s.status.gid),
+            .namespace_handle = if (sourceState(s.namespace.open) == .observed) sourceState(s.namespace.stat) else sourceState(s.namespace.open),
+            .namespace_type = sourceState(s.namespace.namespace_type),
+            .parent_query = sourceState(s.namespace.parent),
+            .limits = limitState(s.limits),
+            .namespace_assessment = evidence.assessNamespace(s.namespace),
+            .setup = if (s.setup) |o| if (o.raw.errno != null) .observed_raw_failure else if (o.raw.value == null) .unknown_raw_or_mapping_outcome else if (o.error_name != null) .observed_mapping_failure else if (o.returned_flags == null or o.returned_features == null) .unknown_raw_or_mapping_outcome else if (o.stage == .complete) .observed_complete else .unknown_raw_or_mapping_outcome else if (s.purpose == .exit) .not_applicable else .unknown_raw_or_mapping_outcome,
+        };
+    }
+    fn complete(self: SnapshotSources) bool {
+        inline for (.{ "tid", "cap_eff", "cap_bnd", "uid", "gid", "namespace_handle", "namespace_type", "parent_query", "limits" }) |field| {
+            if (@field(self, field) != .observed) return false;
+        }
+        return self.setup == .observed_complete or self.setup == .not_applicable;
+    }
+};
+const Provenance = struct {
+    run_id: ?evidence.RunId = null,
+    status: ProvenanceStatus = .sidecar_not_supplied,
+    snapshots: u8 = 0,
+    sources: [3]?SnapshotSources = .{ null, null, null },
+    observation_complete: bool = false,
+    runtime_accounting: enum { unknown_security_hooks_and_charge_context } = .unknown_security_hooks_and_charge_context,
+};
 const EventRow = struct { kind: []const u8, record: evidence.Record };
 const SummaryRow = struct { kind: []const u8, summary: evidence.Summary };
 const Analysis = struct {
+    provenance: Provenance = .{},
     recorder: evidence.Summary,
     /// Embeds the ownership summary. `valid` reports stream integrity;
     /// whether a headroom row may be gated is `occupancy.established`.
@@ -25,18 +90,31 @@ pub fn main(init: std.process.Init) u8 {
     };
     defer args.deinit();
     _ = args.skip();
+    const usage = "usage: evidence <worker.jsonl> [--provenance <sidecar.json>]\n";
     const path = args.next() orelse {
-        std.debug.print("usage: evidence <worker.jsonl>\n", .{});
+        std.debug.print(usage, .{});
         return 2;
     };
-    if (args.next() != null) {
-        std.debug.print("usage: evidence <worker.jsonl>\n", .{});
-        return 2;
+    var provenance_path: ?[]const u8 = null;
+    if (args.next()) |option| {
+        if (!std.mem.eql(u8, option, "--provenance")) {
+            std.debug.print(usage, .{});
+            return 2;
+        }
+        provenance_path = args.next() orelse {
+            std.debug.print(usage, .{});
+            return 2;
+        };
+        if (args.next() != null) {
+            std.debug.print(usage, .{});
+            return 2;
+        }
     }
-    const result = analyze(init.io, path, arena.allocator()) catch |err| {
+    const result = analyze(init.io, path, provenance_path, arena.allocator()) catch |err| {
         std.debug.print("evidence error: {s}\n", .{@errorName(err)});
-        return 2;
+        return analysisExitCode(err);
     };
+    std.debug.print("provenance={s}; runtime accounting unestablished\n", .{@tagName(result.provenance.status)});
     std.debug.print("ownership status={s} lifecycle=unverified physical_arena_bytes=unobserved worker={d} parsed_events={d}\n", .{
         if (result.valid) @as([]const u8, "structurally_checked") else "invalid",
         result.recorder.worker,
@@ -46,7 +124,12 @@ pub fn main(init: std.process.Init) u8 {
     var buffer: [8192]u8 = undefined;
     const json = formatAnalysis(result, &buffer) catch return 2;
     std.debug.print("{s}\n", .{json});
-    return if (result.valid) 0 else 1;
+    return analysisExitCode(result);
+}
+
+fn analysisExitCode(result: anyerror!Analysis) u8 {
+    const value = result catch return 2;
+    return if (value.valid) 0 else 1;
 }
 
 fn formatAnalysis(result: Analysis, buffer: *[8192]u8) ![]const u8 {
@@ -55,16 +138,29 @@ fn formatAnalysis(result: Analysis, buffer: *[8192]u8) ![]const u8 {
     return writer.buffered();
 }
 
-fn analyze(io: std.Io, path: []const u8, allocator: std.mem.Allocator) !Analysis {
+fn analyze(io: std.Io, path: []const u8, provenance_path: ?[]const u8, allocator: std.mem.Allocator) !Analysis {
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 32));
     defer allocator.free(text);
-    return analyzeText(text, allocator);
+    const sidecar = if (provenance_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(1 << 20)) else null;
+    defer if (sidecar) |bytes| allocator.free(bytes);
+    return analyzeWithProvenance(text, sidecar, allocator);
 }
 
 fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
+    return analyzeWithProvenance(text, null, allocator);
+}
+
+fn analyzeWithProvenance(text: []const u8, sidecar: ?[]const u8, allocator: std.mem.Allocator) !Analysis {
     var tracker = evidence.OccupancyTracker.init(allocator);
     defer tracker.deinit();
     var saw_header = false;
+    var run_id: ?evidence.RunId = null;
+    var pending_snapshot: ?struct { worker: u32, id: u8, purpose: @FieldType(evidence.Snapshot, "purpose") } = null;
+    var sources: [3]?SnapshotSources = .{ null, null, null };
+    var snapshot_count: u8 = 0;
+    var snapshot_seen: [3]bool = @splat(false);
+    var setup_count: u8 = 0;
+    var init_failed = false;
     var summary: ?evidence.Summary = null;
     var worker: ?u32 = null;
     var last_ns: ?u64 = null;
@@ -76,18 +172,44 @@ fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
         const envelope = try std.json.parseFromSlice(Envelope, allocator, line, .{ .ignore_unknown_fields = true });
         defer envelope.deinit();
         if (summary != null) return error.RecordAfterSummary;
+        if (pending_snapshot != null and !std.mem.eql(u8, envelope.value.kind, "event")) return error.DanglingSnapshot;
         if (std.mem.eql(u8, envelope.value.kind, "header")) {
             if (saw_header) return error.DuplicateHeader;
             const header = try std.json.parseFromSlice(Header, allocator, line, .{});
             defer header.deinit();
             if (!std.mem.eql(u8, header.value.schema, "zl4-evidence") or header.value.version != 1)
                 return error.UnsupportedSchema;
+            run_id = header.value.run_id;
             saw_header = true;
+        } else if (std.mem.eql(u8, envelope.value.kind, "snapshot")) {
+            if (!saw_header or saw_stopped) return error.InvalidSnapshotPlacement;
+            const row = try std.json.parseFromSlice(SnapshotRow, allocator, line, .{});
+            defer row.deinit();
+            const s = row.value.snapshot;
+            if (s.purpose == .setup and saw_ready) return error.InvalidSnapshotPlacement;
+            if (s.id >= 3 or (s.purpose == .exit and s.id != 2)) return error.InvalidSnapshotReference;
+            if (snapshot_seen[s.id]) return error.DuplicateSnapshot;
+            if (s.purpose == .setup and s.id != setup_count) return error.InvalidSnapshotReference;
+            snapshot_seen[s.id] = true;
+            sources[s.id] = SnapshotSources.from(s);
+            pending_snapshot = .{ .worker = s.worker, .id = s.id, .purpose = s.purpose };
+            snapshot_count += 1;
         } else if (std.mem.eql(u8, envelope.value.kind, "event")) {
             if (!saw_header) return error.EventBeforeHeader;
             const row = try std.json.parseFromSlice(EventRow, allocator, line, .{});
             defer row.deinit();
             const record = row.value.record;
+            if (record.event.snapshot_id) |id| {
+                const snapshot = pending_snapshot orelse return error.MissingSnapshot;
+                if (snapshot.id != id or snapshot.worker != record.worker) return error.InvalidSnapshotReference;
+                const purpose: @TypeOf(snapshot.purpose) = switch (record.event.kind) {
+                    .ring_setup_attempt => .setup,
+                    .worker_stopped, .worker_init_failed => .exit,
+                    else => return error.InvalidSnapshotReference,
+                };
+                if (snapshot.purpose != purpose) return error.InvalidSnapshotReference;
+            } else if (pending_snapshot != null) return error.DanglingSnapshot;
+            pending_snapshot = null;
             if (record.sequence != event_count + 1) return error.SequenceDiscontinuity;
             if (worker) |id| {
                 if (record.worker != id) return error.WorkerMismatch;
@@ -100,11 +222,24 @@ fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
             if (saw_stopped) return error.EventAfterWorkerStopped;
             switch (record.event.kind) {
                 .worker_ready => {
-                    if (saw_ready or event_count != 0) return error.InvalidWorkerReady;
+                    if (saw_ready) return error.InvalidWorkerReady;
                     saw_ready = true;
                 },
-                .worker_stopped => saw_stopped = true,
-                else => {},
+                .ring_setup_attempt => {
+                    if (saw_ready or setup_count == 2) return error.InvalidSetupPlacement;
+                    if (record.event.snapshot_id == null) return error.MissingSnapshot;
+                    setup_count += 1;
+                },
+                .worker_stopped => {
+                    if (!saw_ready) return error.RuntimeBeforeReady;
+                    saw_stopped = true;
+                },
+                .worker_init_failed => {
+                    if (saw_ready) return error.InvalidInitFailedPlacement;
+                    init_failed = true;
+                    saw_stopped = true;
+                },
+                else => if (!saw_ready) return error.RuntimeBeforeReady,
             }
             try tracker.apply(record);
             event_count += 1;
@@ -116,6 +251,7 @@ fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
         } else return error.UnknownRecordKind;
     }
 
+    if (pending_snapshot != null) return error.DanglingSnapshot;
     const recorder = summary orelse return error.MissingSummary;
     const occupancy = tracker.summary();
     const ownership = occupancy.ownership;
@@ -124,8 +260,31 @@ fn analyzeText(text: []const u8, allocator: std.mem.Allocator) !Analysis {
         recorder.clock_regressions == 0 and recorder.uncorrelated_cancels == 0 and
         recorder.recorded == event_count and recorder.attempted == event_count and
         recorder.capacity >= recorder.recorded and worker != null and recorder.worker == worker.? and
-        saw_ready and saw_stopped and ownership.invalid_events == 0 and ownership.current_union_buffers == 0;
-    return .{ .recorder = recorder, .occupancy = occupancy, .parsed_events = event_count, .valid = valid };
+        saw_ready and saw_stopped and !init_failed and ownership.invalid_events == 0 and ownership.current_union_buffers == 0;
+    var provenance = Provenance{ .run_id = run_id, .snapshots = snapshot_count, .sources = sources };
+    if (sidecar) |bytes| {
+        const parsed = try std.json.parseFromSlice(evidence.ProcessProvenance, allocator, bytes, .{});
+        defer parsed.deinit();
+        if (!std.mem.eql(u8, parsed.value.schema, "zl4-process-provenance") or parsed.value.version != 1) return error.UnsupportedProvenanceSchema;
+        if (run_id) |worker_id| {
+            if (parsed.value.run_id) |sidecar_id| {
+                if (!std.mem.eql(u8, &worker_id, &sidecar_id)) return error.RunIdMismatch;
+                provenance.status = .matched;
+            } else provenance.status = .missing_run_id;
+        } else provenance.status = .missing_run_id;
+        provenance.observation_complete = parsed.value.run_id != null and
+            sourceState(parsed.value.main_tid) == .observed and
+            sourceState(parsed.value.main_status.cap_eff) == .observed and
+            sourceState(parsed.value.main_status.cap_bnd) == .observed and
+            sourceState(parsed.value.main_status.uid) == .observed and
+            sourceState(parsed.value.main_status.gid) == .observed and
+            sourceState(parsed.value.main_namespace.open) == .observed and
+            sourceState(parsed.value.main_namespace.stat) == .observed and
+            sourceState(parsed.value.main_namespace.namespace_type) == .observed and
+            limitState(parsed.value.memlock.before) != .unknown_not_observed and
+            limitState(parsed.value.memlock.after) != .unknown_not_observed;
+    }
+    return .{ .provenance = provenance, .recorder = recorder, .occupancy = occupancy, .parsed_events = event_count, .valid = valid };
 }
 
 fn cleanFixture(writer: *std.Io.Writer) !void {
@@ -136,6 +295,105 @@ fn cleanFixture(writer: *std.Io.Writer) !void {
     try recorder.serialize(writer);
 }
 
+test "provenance matching has an exit two seam and legacy identity stays explicitly unknown" {
+    var storage: [2]evidence.Record = undefined;
+    var recorder = evidence.Recorder.init(7, &storage);
+    recorder.run_id = @splat(0xab);
+    _ = recorder.record(1, .{ .kind = .worker_ready });
+    _ = recorder.record(2, .{ .kind = .worker_stopped });
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    var sidecar: evidence.ProcessProvenance = .{ .run_id = @splat(0xab) };
+    var side_bytes: [8192]u8 = undefined;
+    var side_writer = std.Io.Writer.fixed(&side_bytes);
+    try std.json.Stringify.value(sidecar, .{}, &side_writer);
+    const matched = try analyzeWithProvenance(writer.buffered(), side_writer.buffered(), std.testing.allocator);
+    try std.testing.expectEqual(ProvenanceStatus.matched, matched.provenance.status);
+    try std.testing.expectEqual(@as(u8, 0), analysisExitCode(matched));
+    sidecar.run_id = @splat(0xcd);
+    side_writer.end = 0;
+    try std.json.Stringify.value(sidecar, .{}, &side_writer);
+    try std.testing.expectEqual(@as(u8, 2), analysisExitCode(analyzeWithProvenance(writer.buffered(), side_writer.buffered(), std.testing.allocator)));
+    try std.testing.expectError(error.RunIdMismatch, analyzeWithProvenance(writer.buffered(), side_writer.buffered(), std.testing.allocator));
+    sidecar.run_id = null;
+    side_writer.end = 0;
+    try std.json.Stringify.value(sidecar, .{}, &side_writer);
+    try std.testing.expectEqual(ProvenanceStatus.missing_run_id, (try analyzeWithProvenance(writer.buffered(), side_writer.buffered(), std.testing.allocator)).provenance.status);
+    sidecar.version = 2;
+    side_writer.end = 0;
+    try std.json.Stringify.value(sidecar, .{}, &side_writer);
+    try std.testing.expectError(error.UnsupportedProvenanceSchema, analyzeWithProvenance(writer.buffered(), side_writer.buffered(), std.testing.allocator));
+    writer.end = 0;
+    try cleanFixture(&writer);
+    try std.testing.expectEqual(ProvenanceStatus.sidecar_not_supplied, (try analyzeText(writer.buffered(), std.testing.allocator)).provenance.status);
+    var failed_storage: [1]evidence.Record = undefined;
+    var failed = evidence.Recorder.init(7, &failed_storage);
+    _ = failed.record(1, .{ .kind = .worker_init_failed });
+    writer.end = 0;
+    try failed.serialize(&writer);
+    try std.testing.expectEqual(@as(u8, 1), analysisExitCode(analyzeText(writer.buffered(), std.testing.allocator)));
+}
+
+test "analyzer enforces setup prefix terminal and adjacent bounded snapshot references" {
+    const header = "{\"kind\":\"header\",\"schema\":\"zl4-evidence\",\"version\":1}\n";
+    const setup = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":7,\"id\":0,\"purpose\":\"setup\"}}\n";
+    const attempt = "{\"kind\":\"event\",\"record\":{\"worker\":7,\"sequence\":1,\"monotonic_ns\":1,\"event\":{\"kind\":\"ring_setup_attempt\",\"snapshot_id\":0}}}\n";
+    const ready = "{\"kind\":\"event\",\"record\":{\"worker\":7,\"sequence\":2,\"monotonic_ns\":2,\"event\":{\"kind\":\"worker_ready\"}}}\n";
+    const stop = "{\"kind\":\"event\",\"record\":{\"worker\":7,\"sequence\":3,\"monotonic_ns\":3,\"event\":{\"kind\":\"worker_stopped\"}}}\n";
+    const cases = .{
+        .{ setup, error.InvalidSnapshotPlacement },
+        .{ header ++ setup, error.DanglingSnapshot },
+        .{ header ++ setup ++ setup, error.DanglingSnapshot },
+        .{ header ++ attempt, error.MissingSnapshot },
+        .{ header ++ setup ++ attempt ++ setup, error.DuplicateSnapshot },
+        .{ header ++ setup ++ attempt ++ ready ++ setup, error.InvalidSnapshotPlacement },
+        .{ header ++ setup ++ attempt ++ ready ++ stop ++ setup, error.InvalidSnapshotPlacement },
+    };
+    inline for (cases) |c| try std.testing.expectError(c[1], analyzeText(c[0], std.testing.allocator));
+    const mutations = .{
+        .{ "\"id\":0", "\"id\":3", error.InvalidSnapshotReference },
+        .{ "\"id\":0", "\"id\":1", error.InvalidSnapshotReference },
+        .{ "\"worker\":7,\"id\"", "\"worker\":8,\"id\"", error.InvalidSnapshotReference },
+        .{ "\"purpose\":\"setup\"", "\"purpose\":\"exit\"", error.InvalidSnapshotReference },
+        .{ "\"snapshot_id\":0", "\"snapshot_id\":null", error.DanglingSnapshot },
+        .{ "\"kind\":\"ring_setup_attempt\"", "\"kind\":\"completion\"", error.InvalidSnapshotReference },
+    };
+    inline for (mutations) |m| {
+        const bad = try std.mem.replaceOwned(u8, std.testing.allocator, header ++ setup ++ attempt, m[0], m[1]);
+        defer std.testing.allocator.free(bad);
+        try std.testing.expectError(m[2], analyzeText(bad, std.testing.allocator));
+    }
+}
+
+test "setup and exit snapshots roundtrip without consuming event capacity" {
+    var storage: [3]evidence.Record = undefined;
+    const snapshots = [_]evidence.Snapshot{
+        .{ .worker = 7, .id = 0, .purpose = .setup },
+        .{ .worker = 7, .id = 2, .purpose = .exit },
+    };
+    var slots: [3]evidence.Snapshot = undefined;
+    slots[0] = snapshots[0];
+    slots[2] = snapshots[1];
+    var recorder = evidence.Recorder.init(7, &storage);
+    recorder.run_id = @splat(0xab);
+    recorder.snapshots = &slots;
+    _ = recorder.record(10, .{ .kind = .ring_setup_attempt, .snapshot_id = 0 });
+    _ = recorder.record(20, .{ .kind = .worker_ready });
+    _ = recorder.record(30, .{ .kind = .worker_stopped, .snapshot_id = 2 });
+    var bytes: [16384]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    const result = try analyzeText(writer.buffered(), std.testing.allocator);
+    try std.testing.expect(result.valid);
+    try std.testing.expectEqual(@as(u8, 2), result.provenance.snapshots);
+    try std.testing.expectEqual(SourceState.unknown_not_observed, result.provenance.sources[0].?.cap_eff);
+    try std.testing.expectEqual(evidence.NamespaceAssessment.unknown_no_authenticated_initial_reference, result.provenance.sources[0].?.namespace_assessment);
+    try std.testing.expect(!result.provenance.observation_complete);
+    try std.testing.expectEqual(@as(usize, 3), result.parsed_events);
+    try std.testing.expectEqual(ProvenanceStatus.sidecar_not_supplied, result.provenance.status);
+}
+
 test "main JSON output fits 8 KiB with maximum-width populated numeric fields" {
     const u32_max = std.math.maxInt(u32);
     const u64_max = std.math.maxInt(u64);
@@ -143,7 +401,23 @@ test "main JSON output fits 8 KiB with maximum-width populated numeric fields" {
     const peak = evidence.Peak{ .buffers = u32_max, .bytes = u64_max, .monotonic_ns = u64_max, .queued = u32_max, .zc_held = u32_max, .partial_prefix = u32_max };
     // A serialization stress shape, not a claim that these counters describe
     // a possible run. False is the longer JSON boolean representation.
+    const widest_source = SnapshotSources{
+        .id = 255,
+        .purpose = .setup,
+        .tid = .unknown_conflicting_observation,
+        .cap_eff = .unknown_conflicting_observation,
+        .cap_bnd = .unknown_conflicting_observation,
+        .uid = .unknown_conflicting_observation,
+        .gid = .unknown_conflicting_observation,
+        .namespace_handle = .unknown_conflicting_observation,
+        .namespace_type = .unknown_conflicting_observation,
+        .parent_query = .unknown_conflicting_observation,
+        .limits = .unknown_conflicting_observation,
+        .setup = .unknown_raw_or_mapping_outcome,
+        .namespace_assessment = .unknown_no_authenticated_initial_reference,
+    };
     const analysis = Analysis{
+        .provenance = .{ .run_id = @splat(255), .status = .sidecar_not_supplied, .snapshots = 255, .sources = .{ widest_source, widest_source, widest_source }, .observation_complete = false },
         .recorder = .{ .worker = u32_max, .enabled = false, .capacity = usize_max, .recorded = usize_max, .attempted = u64_max, .dropped = u64_max, .clock_regressions = u64_max, .clock_failures = u64_max, .uncorrelated_cancels = u64_max, .loss_free = false },
         .occupancy = .{
             .ownership = .{
@@ -245,7 +519,6 @@ test "analyzer rejects contradictory recorder health and truncated export" {
         .{ "\"enabled\":true", "\"enabled\":false" },
         .{ "\"loss_free\":true", "\"loss_free\":false" },
         .{ "\"summary\":{\"worker\":7", "\"summary\":{\"worker\":8" },
-        .{ "\"worker_ready\"", "\"completion\"" },
         .{ "\"worker_stopped\"", "\"completion\"" },
     };
     inline for (cases) |pair| {
@@ -254,6 +527,9 @@ test "analyzer rejects contradictory recorder health and truncated export" {
         defer std.testing.allocator.free(bad);
         try std.testing.expect(!(try analyzeText(bad, std.testing.allocator)).valid);
     }
+    const before_ready = try std.mem.replaceOwned(u8, std.testing.allocator, original, "\"worker_ready\"", "\"completion\"");
+    defer std.testing.allocator.free(before_ready);
+    try std.testing.expectError(error.RuntimeBeforeReady, analyzeText(before_ready, std.testing.allocator));
     const footer = std.mem.indexOf(u8, original, "{\"kind\":\"summary\"").?;
     try std.testing.expectError(error.MissingSummary, analyzeText(original[0..footer], std.testing.allocator));
     try std.testing.expectError(error.UnexpectedEndOfInput, analyzeText(original[0 .. original.len - 3], std.testing.allocator));

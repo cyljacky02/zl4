@@ -2,7 +2,144 @@
 //! nanoseconds; serialization is outside the event-recording path.
 const std = @import("std");
 
+/// Compact in-memory observation; JSON preserves semantic infinity and missing
+/// reads rather than exposing the kernel's all-ones sentinel as finite bytes.
+pub const LimitRead = union(enum) {
+    unknown,
+    failure: u16,
+    values: struct { soft: u64, hard: u64 },
+
+    const Value = struct { state: enum { finite, infinity }, bytes: ?u64 = null };
+    const Wire = struct { soft: ?Value = null, hard: ?Value = null, errno: ?u16 = null };
+
+    pub fn observed(soft: u64, hard: u64) LimitRead {
+        return .{ .values = .{ .soft = soft, .hard = hard } };
+    }
+    pub fn unavailable(errno: u16) LimitRead {
+        return .{ .failure = errno };
+    }
+    fn value(number: u64) Value {
+        return if (number == std.math.maxInt(u64)) .{ .state = .infinity } else .{ .state = .finite, .bytes = number };
+    }
+    fn raw(v: Value) !u64 {
+        return switch (v.state) {
+            .infinity => if (v.bytes == null) std.math.maxInt(u64) else error.UnexpectedToken,
+            .finite => if (v.bytes != null and v.bytes.? != std.math.maxInt(u64)) v.bytes.? else error.UnexpectedToken,
+        };
+    }
+    pub fn jsonStringify(self: LimitRead, jws: anytype) !void {
+        const wire: Wire = switch (self) {
+            .unknown => .{},
+            .failure => |e| .{ .errno = e },
+            .values => |v| .{ .soft = value(v.soft), .hard = value(v.hard) },
+        };
+        try jws.write(wire);
+    }
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !LimitRead {
+        const wire = try std.json.innerParse(Wire, allocator, source, options);
+        if (wire.errno) |e| {
+            if (wire.soft != null or wire.hard != null or e == 0) return error.UnexpectedToken;
+            return unavailable(e);
+        }
+        if (wire.soft) |soft| return observed(try raw(soft), try raw(wire.hard orelse return error.UnexpectedToken));
+        if (wire.hard != null) return error.UnexpectedToken;
+        return .unknown;
+    }
+};
+
+pub const RunId = [16]u8;
+pub const ProcessProvenance = struct {
+    schema: []const u8 = "zl4-process-provenance",
+    version: u32 = 1,
+    run_id: ?RunId = null,
+    run_id_errno: ?u16 = null,
+    run_id_error: ?[]const u8 = null,
+    begin_ns: ?u64 = null,
+    end_ns: ?u64 = null,
+    kernel_release: Observation(KernelRelease) = .{},
+    main_tid: Observation(u32) = .{},
+    main_status: ThreadStatus = .{},
+    main_namespace: Namespace = .{},
+    memlock: struct {
+        units: enum { bytes } = .bytes,
+        before: Observation(LimitRead) = .{},
+        attempted: bool = false,
+        requested: ?LimitRead = null,
+        setter: Observation(i32) = .{},
+        after: Observation(LimitRead) = .{},
+    } = .{},
+};
+pub const KernelRelease = struct {
+    bytes: [64]u8,
+    pub fn jsonStringify(self: KernelRelease, jws: anytype) !void {
+        try jws.write(std.mem.sliceTo(&self.bytes, 0));
+    }
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !KernelRelease {
+        const text = try std.json.innerParse([]const u8, allocator, source, options);
+        if (text.len > 64 or std.mem.indexOfScalar(u8, text, 0) != null) return error.UnexpectedToken;
+        var result = KernelRelease{ .bytes = @splat(0) };
+        @memcpy(result.bytes[0..text.len], text);
+        return result;
+    }
+};
+/// Read times bracket handling on the observing thread, not a kernel charge.
+/// Null value with neither errno nor error_name means the source was not read.
+pub fn Observation(comptime T: type) type {
+    return struct {
+        begin_ns: ?u64 = null,
+        end_ns: ?u64 = null,
+        value: ?T = null,
+        errno: ?u16 = null,
+        error_name: ?[]const u8 = null,
+    };
+}
+pub const ThreadStatus = struct {
+    source: enum { proc_thread_self_status } = .proc_thread_self_status,
+    open: Observation(i32) = .{},
+    read: Observation(usize) = .{},
+    cap_eff: Observation(u64) = .{},
+    cap_bnd: Observation(u64) = .{},
+    uid: Observation([4]u32) = .{},
+    gid: Observation([4]u32) = .{},
+};
+pub const Namespace = struct {
+    method: enum { proc_thread_self_ns_user_handle } = .proc_thread_self_ns_user_handle,
+    open: Observation(i32) = .{},
+    stat: Observation(struct { dev: u64, inode: u64 }) = .{},
+    namespace_type: Observation(u32) = .{},
+    parent: Observation(i32) = .{},
+};
+pub const NamespaceAssessment = enum { unknown_no_authenticated_initial_reference, inferred_descendant };
+pub fn assessNamespace(ns: Namespace) NamespaceAssessment {
+    // Even the v6.17 UAPI inode is not a source match for an arbitrary release.
+    // EPERM is ambiguous on self-query in both initial and child namespaces.
+    if (ns.open.value != null and ns.stat.value != null and ns.namespace_type.value == 0x10000000 and ns.parent.value != null and ns.parent.errno == null)
+        return .inferred_descendant;
+    return .unknown_no_authenticated_initial_reference;
+}
+pub const SetupOutcome = struct {
+    requested_flags: u32,
+    returned_flags: ?u32 = null,
+    returned_features: ?u32 = null,
+    raw: Observation(i32) = .{},
+    stage: enum { validation, raw_setup, single_mmap, submission_queue, completion_queue, complete } = .validation,
+    error_name: ?[]const u8 = null,
+};
+pub const Snapshot = struct {
+    worker: u32,
+    id: u8,
+    purpose: enum { setup, exit },
+    begin_ns: ?u64 = null,
+    end_ns: ?u64 = null,
+    tid: Observation(u32) = .{},
+    status: ThreadStatus = .{},
+    namespace: Namespace = .{},
+    limits: Observation(LimitRead) = .{},
+    setup: ?SetupOutcome = null,
+};
+
 pub const Kind = enum {
+    ring_setup_attempt,
     worker_ready,
     send_selected,
     send_completed,
@@ -73,6 +210,10 @@ pub const Opcode = enum {
 
 pub const Event = struct {
     kind: Kind,
+    snapshot_id: ?u8 = null,
+    /// Only ENOMEM dispatch samples this. Record time follows the read on the
+    /// handling thread; neither is the earlier kernel charging instant.
+    limit_read: ?LimitRead = null,
     opcode: ?Opcode = null,
     payload_bytes: ?u32 = null,
     whole_chain_bytes: ?u32 = null,
@@ -113,6 +254,8 @@ pub const Record = struct {
 /// recorder. Records are never overwritten, so their sequences remain stable.
 pub const Recorder = struct {
     worker: u32 = 0,
+    run_id: ?RunId = null,
+    snapshots: []const Snapshot = &.{},
     storage: []Record = &.{},
     enabled: bool = false,
     used: usize = 0,
@@ -183,9 +326,18 @@ pub const Recorder = struct {
     /// or any writer/flush error means the artifact is incomplete. Consumers
     /// must not interpret loss_free as proof that the workload or lifecycle passed.
     pub fn serialize(self: *const Recorder, writer: *std.Io.Writer) !void {
-        try std.json.Stringify.value(.{ .kind = "header", .schema = "zl4-evidence", .version = 1 }, .{}, writer);
+        if (self.run_id) |id| {
+            try std.json.Stringify.value(.{ .kind = "header", .schema = "zl4-evidence", .version = 1, .run_id = id }, .{}, writer);
+        } else {
+            try std.json.Stringify.value(.{ .kind = "header", .schema = "zl4-evidence", .version = 1 }, .{}, writer);
+        }
         try writer.writeByte('\n');
         for (self.records()) |entry| {
+            if (entry.event.snapshot_id) |id| {
+                if (id >= self.snapshots.len or id >= 3) return error.InvalidSnapshotReference;
+                try std.json.Stringify.value(.{ .kind = "snapshot", .snapshot = self.snapshots[id] }, .{}, writer);
+                try writer.writeByte('\n');
+            }
             try std.json.Stringify.value(.{ .kind = "event", .record = entry }, .{}, writer);
             try writer.writeByte('\n');
         }
@@ -688,6 +840,47 @@ fn unionBytes(self: *const OwnershipTracker) u64 {
     var it = self.union_holds.iterator();
     while (it.next()) |entry| bytes += entry.value_ptr.bytes;
     return bytes;
+}
+
+test "raw creator evidence roundtrips and EPERM never proves initial namespace membership" {
+    var snapshot = Snapshot{ .worker = 7, .id = 0, .purpose = .setup };
+    snapshot.tid = .{ .value = 123 };
+    snapshot.status.cap_eff = .{ .value = 0x4000 };
+    snapshot.status.cap_bnd = .{ .value = 0xffff };
+    snapshot.status.uid = .{ .value = .{ 1000, 1000, 1000, 1000 } };
+    snapshot.status.gid = .{ .value = .{ 1001, 1001, 1001, 1001 } };
+    snapshot.namespace.open = .{ .value = 4 };
+    snapshot.namespace.stat = .{ .value = .{ .dev = 5, .inode = 4026531837 } };
+    snapshot.namespace.namespace_type = .{ .value = 0x10000000 };
+    snapshot.namespace.parent = .{ .errno = 1 };
+    snapshot.limits = .{ .value = LimitRead.observed(4096, std.math.maxInt(u64)) };
+    snapshot.setup = .{ .requested_flags = 0x1000, .raw = .{ .errno = 12 }, .stage = .raw_setup, .error_name = "SystemResources" };
+    try std.testing.expectEqual(NamespaceAssessment.unknown_no_authenticated_initial_reference, assessNamespace(snapshot.namespace));
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(snapshot, .{}, &writer);
+    const parsed = try std.json.parseFromSlice(Snapshot, std.testing.allocator, writer.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(snapshot, parsed.value);
+    snapshot.namespace.parent = .{ .value = 8 };
+    try std.testing.expectEqual(NamespaceAssessment.inferred_descendant, assessNamespace(snapshot.namespace));
+}
+
+test "memlock observations roundtrip infinity and independent read failures without invented zero" {
+    const reads = [_]LimitRead{
+        LimitRead.observed(4096, std.math.maxInt(u64)),
+        LimitRead.unavailable(1),
+        LimitRead.unavailable(5),
+    };
+    var bytes: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(reads, .{}, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "infinity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"soft\":null") != null);
+    const parsed = try std.json.parseFromSlice([3]LimitRead, std.testing.allocator, writer.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(reads, parsed.value);
+    try std.testing.expect(@sizeOf(LimitRead) <= 24);
 }
 
 test "disabled recording is inert while bounded recording reports every lost event" {
