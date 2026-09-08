@@ -17,7 +17,7 @@ undercounts by the entire unpublished set, and no amount of extra event kinds
 fixes it, because the quantity is a property of the ring's publication state
 and not of any event.
 
-**The decision.** `Worker.dispatchBatch` (`src/worker.zig:748-759`) samples one
+**The decision.** `Worker.dispatchBatch` (`src/worker.zig:840-850`) samples one
 `intake_copied` census per `copy_cqes` batch, *before* any completion in the
 batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
@@ -169,8 +169,8 @@ signal instead.
 
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
-(`bench/evidence.zig:74`), into a fixed 8 KiB buffer that fails to exit code
-2 on overflow (`:46-48`, shared formatter at `:52-56`), with no version field
+(`bench/evidence.zig:79`), into a fixed 8 KiB buffer that fails to exit code
+2 on overflow (`:124`, shared formatter at `:135-137`), with no version field
 of its own. So the rule above does not govern it and nothing signals additive
 changes to it. Decision 2 adds two small structs rather than scalars; a
 maximum-width populated numeric fixture now round-trips through the same
@@ -278,12 +278,12 @@ promote anything.
 Every line reference above was read at the commit that added this ADR and
 re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
-`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:748-759`
+`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:840-850`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
 `src/evidence.zig:330` (schema and version literal), `:639-820`
-(`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:653`
-and directional maxima independently at `:647-652` from the shared rows at
-`:643-646`);
+(`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:791`
+and directional maxima independently at `:800` from the shared rows at
+`:796-798`, with peak selection at `:805`);
 `bench/evidence.zig:180` (the sole consumer's version gate). `OwnershipTracker`
 declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:416-417`
 and reports both from `summary` at `:494-495`, which is the machinery the
