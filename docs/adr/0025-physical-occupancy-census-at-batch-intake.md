@@ -114,8 +114,19 @@ composition is not a directional budget input even when the flag holds.
 Every census must have zero slack (and satisfy the other split conditions)
 before either directional quantity is established. Whether real Linux runs
 can meet that condition is unmeasured; maxima do not attribute slack.
-Decision 3 is unchanged: carried rows are deduped within the batch, not
-against existing ownership, and the maxima inherit that conservative overlap.
+**Decision 3: retain conservative owned/carried overlap.** Carried rows are
+deduped within the batch, not against existing ownership; both directional
+maxima and peak composition intentionally inherit that overlap. A buffer
+already owned in a direction and named again by the batch contributes twice
+to that row. This can oversize a directional budget, not undersize it.
+Directional deduplication would be valid in principle under
+`split_established`, whose reconciliation error channel can retract replay-
+dependent figures; the combined bound's prohibition on replay-based dedup
+is not a reason to call directional dedup unsafe. We decline that tightening
+because retaining the conservative row needs no new bookkeeping and preserves
+the existing same-instant diagnostic convention. The forged overlap fixture
+pins this behavior; production reachability remains unproved. This closes the
+accounting choice, not the Linux evidence gap. No code or gate changes.
 
 A consequence worth stating plainly: **a copied batch must not be dispatched
 any other way.** A bare `dispatch` call emits no census, so a fixture that

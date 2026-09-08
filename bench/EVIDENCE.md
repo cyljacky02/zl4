@@ -197,8 +197,15 @@ What this establishes and what it does not:
   `split_established`, since their replayed-owned-set input has an error
   channel (`reconcile_errors`) that retracts that flag. Zero slack at every
   census remains necessary, not sufficient; whether real Linux runs meet it
-  is unmeasured. Decision 3 is untouched: carried rows are deduped within a
-  batch, not against existing ownership, and the maxima inherit that overlap.
+  is unmeasured. **Decision 3 retains conservative overlap intentionally:**
+  carried rows are deduped within a batch, not against existing ownership;
+  maxima and diagnostic composition inherit the overlap. An already-owned
+  buffer named again by the batch can oversize the directional budget, not
+  undersize it. Directional deduplication could validly tighten that estimate
+  under `split_established`, but was declined to retain the existing diagnostic
+  convention without additional bookkeeping. The overlap fixture is forged;
+  production reachability remains unproved. ADR-0025 records the settled
+  accounting choice, not a claim of new Linux evidence.
 - **`unattributed` bounds what no direction can claim.** The unpublished set
   loses its direction the moment a release lands, so it widens the combined
   bound while leaving the split incomplete. `split_established` is therefore

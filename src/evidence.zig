@@ -1114,10 +1114,10 @@ test "a batch naming an already-owned buffer keeps the combined bound ring-autho
 
     const summary = tracker.summary();
     try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
-    // The row counts the same overlap the same way, so rows and union stay
-    // coherent here. Whether rows should instead dedup against the owned set
-    // is a separate open question; if that is settled the other way, this
-    // expectation moves with it and `buffers` above does not.
+    // Decision 3 retains this conservative overlap in the row intentionally,
+    // keeping the diagnostic convention without additional bookkeeping.
+    // Directional dedup could tighten the estimate under split_established;
+    // it is declined, not unsafe. Production reachability remains unproved.
     try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.direction[0]);
     try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.direction[1]);
     try std.testing.expectEqual(@as(u32, 0), summary.physical_peak.unattributed);
