@@ -154,7 +154,7 @@ The records serialize as JSONL under `schema="zl4-evidence", version=1`
 two structs to that schema without bumping the version, which is worth
 recording because it looks like an oversight and is not.
 
-There is exactly one consumer, `bench/evidence.zig:180`, and it *hard-rejects*
+There is exactly one consumer, `bench/evidence.zig:197`, and it *hard-rejects*
 anything but version 1 (`version != 1` → `error.UnsupportedSchema`). Producer
 and consumer are both in this repo and change in the same commit; the change
 was additive-optional (a new `kind`, and `intake: ?Census = null`). Bumping
@@ -169,18 +169,25 @@ signal instead.
 
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
-(`bench/evidence.zig:79`), into a fixed 8 KiB buffer that fails to exit code
-2 on overflow (`:124`, shared formatter at `:135-137`), with no version field
+(`bench/evidence.zig:96`), into a fixed 8 KiB buffer that fails to exit code
+2 on overflow (`:141-142`, shared formatter at `:152-154`), with no version field
 of its own. So the rule above does not govern it and nothing signals additive
 changes to it. Decision 2 adds two small structs rather than scalars; a
 maximum-width populated numeric fixture now round-trips through the same
-formatter and its actual 8 KiB capacity (`bench/evidence.zig:124-205`). This
+formatter and its actual 8 KiB capacity (`bench/evidence.zig:528-587`). This
 checks the current shape, not arbitrary future additions or the process exit
-path.
+path. The previous revision of this paragraph cited `:124-205` for that
+fixture, which pointed at snapshot-reference logic rather than the formatter;
+the range above is the fixture itself.
 
-## Agreed provenance extension (implementation pending)
+## Provenance extension: implemented, not Linux-established
 
-The process/memlock extension is agreed against the draft source research at
+Three states are distinct and must not be collapsed: the implementation has
+landed (`60378c6`), a source-matched Linux validation has **not** been run,
+and the charge-time/security-hook outcome remains unproved by construction.
+This section records the agreed design and what landing it did and did not buy.
+
+The process/memlock extension follows the draft source research at
 `482a306`, `docs/research/2026-09-08-process-memlock-provenance.md`. It splits
 observations by subject, not by convenience of serialization. A synchronous,
 versioned startup sidecar records main-thread identity and namespace evidence,
@@ -222,6 +229,18 @@ missing evidence. Legacy single-path analysis explicitly reports provenance
 unestablished. Consumer-side conclusions distinguish observations, conditional
 inferences and unknowns; there is no accounting-bypass Boolean. In particular,
 namespace-parent `EPERM` does not establish initial namespace membership.
+
+Completeness is reported per subject, never as one aggregate truth value:
+`main_observation_complete` covers only the sidecar's main-process reads and
+`creator_observation_complete` only the recorded creator-thread snapshots. A
+complete startup sidecar says nothing about the thread that created the ring,
+which is the load-bearing subject at the setup seam, so one Boolean spanning
+both would overstate its coverage. Neither field converts an unread source
+into a false. A refused parent query counts as *resolved* for creator
+completeness — the initial user namespace, the expected production case, can
+never return a parent FD, so requiring one would hold completeness false
+exactly where the deployment is healthiest — while remaining not membership,
+which `namespace_assessment` reports separately and unchanged.
 The existing 8 KiB output-formatting fixture must cover the enlarged analysis
 shape. None of this supplies charge-time kernel observations or establishes
 Linux validation results merely by recording startup facts.
@@ -253,9 +272,14 @@ hazard:
   collapses. Scope stays `recv_bundle off`.
 - **Payload bytes.** Still latest-snapshot sums, never physical arena bytes.
   Only the buffer *count* became an upper bound.
-- **Process identity and memlock provenance.** Uninstrumented; see
-  `bench/EVIDENCE.md`. Rows depending on refusal-path provenance stay
-  unestablished.
+- **Process identity and memlock provenance.** *(Amended by `60378c6`; this
+  bullet originally read "Uninstrumented".)* Instrumented and exercised
+  against forged records only: a main-process sidecar, creator-thread setup
+  and exit snapshots, and a run ID linking them. What landing it did not buy
+  is Linux establishment — no source-matched validation has run, no
+  charge-time limit or security-hook state is observed, and no
+  `ns_capable_noaudit()` result exists. Rows depending on refusal-path
+  provenance therefore stay unestablished; see `bench/EVIDENCE.md`.
 - **Slack is bounded, not attributed.** *(Amended by the commit that added
   `Occupancy.bound`; this bullet originally read "never added".)* `cq_ready`
   is added into `bound` at every census and reported as `slack` at the peak.
@@ -273,7 +297,7 @@ slots, `zerocopy_min off`, `recv_bundle off` and the README's 64 KiB guidance
 are unchanged by it, and issue #77 remains open. Measuring occupancy does not
 promote anything.
 
-## Source check (2026-07-05)
+## Source check (2026-09-09)
 
 Every line reference above was read at the commit that added this ADR and
 re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
@@ -284,7 +308,7 @@ re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 (`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:791`
 and directional maxima independently at `:800` from the shared rows at
 `:796-798`, with peak selection at `:805`);
-`bench/evidence.zig:180` (the sole consumer's version gate). `OwnershipTracker`
+`bench/evidence.zig:197` (the sole consumer's version gate). `OwnershipTracker`
 declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:416-417`
 and reports both from `summary` at `:494-495`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against

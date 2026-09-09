@@ -54,10 +54,19 @@ const SnapshotSources = struct {
             .setup = if (s.setup) |o| if (o.raw.errno != null) .observed_raw_failure else if (o.raw.value == null) .unknown_raw_or_mapping_outcome else if (o.error_name != null) .observed_mapping_failure else if (o.returned_flags == null or o.returned_features == null) .unknown_raw_or_mapping_outcome else if (o.stage == .complete) .observed_complete else .unknown_raw_or_mapping_outcome else if (s.purpose == .exit) .not_applicable else .unknown_raw_or_mapping_outcome,
         };
     }
+    /// Every source on this creator-thread snapshot resolved to something.
+    /// A parent query that returned an errno counts as resolved: `EPERM` is an
+    /// observed refusal, and the initial user namespace — the expected
+    /// production case — can never return a parent FD, so requiring one would
+    /// hold completeness permanently false exactly there. Resolution is not
+    /// membership; `namespace_assessment` stays
+    /// `unknown_no_authenticated_initial_reference` for that refusal. A source
+    /// that was never read stays incomplete rather than becoming a false.
     fn complete(self: SnapshotSources) bool {
-        inline for (.{ "tid", "cap_eff", "cap_bnd", "uid", "gid", "namespace_handle", "namespace_type", "parent_query", "limits" }) |field| {
+        inline for (.{ "tid", "cap_eff", "cap_bnd", "uid", "gid", "namespace_handle", "namespace_type", "limits" }) |field| {
             if (@field(self, field) != .observed) return false;
         }
+        if (self.parent_query == .unknown_not_observed) return false;
         return self.setup == .observed_complete or self.setup == .not_applicable;
     }
 };
@@ -66,7 +75,15 @@ const Provenance = struct {
     status: ProvenanceStatus = .sidecar_not_supplied,
     snapshots: u8 = 0,
     sources: [3]?SnapshotSources = .{ null, null, null },
-    observation_complete: bool = false,
+    /// Main-process sidecar observations only. The io_uring creator thread is
+    /// the load-bearing subject at the setup seam, and this field says nothing
+    /// about it; read `creator_observation_complete` for that.
+    main_observation_complete: bool = false,
+    /// Every recorded creator-thread snapshot resolved all of its sources, and
+    /// at least one snapshot was recorded. This does not claim the expected
+    /// number of snapshots arrived — `snapshots` reports that — and neither
+    /// field establishes charge-time or security-hook outcomes.
+    creator_observation_complete: bool = false,
     runtime_accounting: enum { unknown_security_hooks_and_charge_context } = .unknown_security_hooks_and_charge_context,
 };
 const EventRow = struct { kind: []const u8, record: evidence.Record };
@@ -262,6 +279,11 @@ fn analyzeWithProvenance(text: []const u8, sidecar: ?[]const u8, allocator: std.
         recorder.capacity >= recorder.recorded and worker != null and recorder.worker == worker.? and
         saw_ready and saw_stopped and !init_failed and ownership.invalid_events == 0 and ownership.current_union_buffers == 0;
     var provenance = Provenance{ .run_id = run_id, .snapshots = snapshot_count, .sources = sources };
+    provenance.creator_observation_complete = snapshot_count > 0;
+    for (sources) |maybe_source| {
+        const source = maybe_source orelse continue;
+        if (!source.complete()) provenance.creator_observation_complete = false;
+    }
     if (sidecar) |bytes| {
         const parsed = try std.json.parseFromSlice(evidence.ProcessProvenance, allocator, bytes, .{});
         defer parsed.deinit();
@@ -272,7 +294,7 @@ fn analyzeWithProvenance(text: []const u8, sidecar: ?[]const u8, allocator: std.
                 provenance.status = .matched;
             } else provenance.status = .missing_run_id;
         } else provenance.status = .missing_run_id;
-        provenance.observation_complete = parsed.value.run_id != null and
+        provenance.main_observation_complete = parsed.value.run_id != null and
             sourceState(parsed.value.main_tid) == .observed and
             sourceState(parsed.value.main_status.cap_eff) == .observed and
             sourceState(parsed.value.main_status.cap_bnd) == .observed and
@@ -389,9 +411,118 @@ test "setup and exit snapshots roundtrip without consuming event capacity" {
     try std.testing.expectEqual(@as(u8, 2), result.provenance.snapshots);
     try std.testing.expectEqual(SourceState.unknown_not_observed, result.provenance.sources[0].?.cap_eff);
     try std.testing.expectEqual(evidence.NamespaceAssessment.unknown_no_authenticated_initial_reference, result.provenance.sources[0].?.namespace_assessment);
-    try std.testing.expect(!result.provenance.observation_complete);
+    try std.testing.expect(!result.provenance.main_observation_complete);
+    try std.testing.expect(!result.provenance.creator_observation_complete);
     try std.testing.expectEqual(@as(usize, 3), result.parsed_events);
     try std.testing.expectEqual(ProvenanceStatus.sidecar_not_supplied, result.provenance.status);
+}
+
+/// Every source a creator-thread snapshot can resolve, with the parent query
+/// refused the way the initial user namespace refuses it.
+fn observedSnapshot(id: u8, purpose: @FieldType(evidence.Snapshot, "purpose")) evidence.Snapshot {
+    return .{
+        .worker = 7,
+        .id = id,
+        .purpose = purpose,
+        .tid = .{ .value = 4242 },
+        .status = .{
+            .open = .{ .value = 3 },
+            .read = .{ .value = 512 },
+            .cap_eff = .{ .value = 0 },
+            .cap_bnd = .{ .value = 0 },
+            .uid = .{ .value = .{ 1000, 1000, 1000, 1000 } },
+            .gid = .{ .value = .{ 1000, 1000, 1000, 1000 } },
+        },
+        .namespace = .{
+            .open = .{ .value = 4 },
+            .stat = .{ .value = .{ .dev = 4, .inode = 4026531837 } },
+            .namespace_type = .{ .value = 0x10000000 },
+            .parent = .{ .errno = 1 },
+        },
+        .limits = .{ .value = evidence.LimitRead.observed(65536, 65536) },
+        .setup = if (purpose == .setup) .{
+            .requested_flags = 0,
+            .returned_flags = 0,
+            .returned_features = 0,
+            .raw = .{ .value = 5 },
+            .stage = .complete,
+        } else null,
+    };
+}
+
+fn completeMainSidecar(run_id: evidence.RunId) evidence.ProcessProvenance {
+    return .{
+        .run_id = run_id,
+        .main_tid = .{ .value = 41 },
+        .main_status = .{
+            .cap_eff = .{ .value = 0 },
+            .cap_bnd = .{ .value = 0 },
+            .uid = .{ .value = .{ 1000, 1000, 1000, 1000 } },
+            .gid = .{ .value = .{ 1000, 1000, 1000, 1000 } },
+        },
+        .main_namespace = .{
+            .open = .{ .value = 3 },
+            .stat = .{ .value = .{ .dev = 4, .inode = 4026531837 } },
+            .namespace_type = .{ .value = 0x10000000 },
+            .parent = .{ .errno = 1 },
+        },
+        .memlock = .{
+            .before = .{ .value = evidence.LimitRead.observed(65536, 65536) },
+            .after = .{ .value = evidence.LimitRead.observed(65536, 65536) },
+        },
+    };
+}
+
+fn creatorFixture(slots: *[3]evidence.Snapshot, storage: *[3]evidence.Record, run_id: ?evidence.RunId, writer: *std.Io.Writer) !void {
+    var recorder = evidence.Recorder.init(7, storage);
+    recorder.run_id = run_id;
+    recorder.snapshots = slots;
+    _ = recorder.record(10, .{ .kind = .ring_setup_attempt, .snapshot_id = 0 });
+    _ = recorder.record(20, .{ .kind = .worker_ready });
+    _ = recorder.record(30, .{ .kind = .worker_stopped, .snapshot_id = 2 });
+    writer.end = 0;
+    try recorder.serialize(writer);
+}
+
+test "a complete main sidecar cannot vouch for creator-thread provenance" {
+    const run_id: evidence.RunId = @splat(0xab);
+    var side_bytes: [8192]u8 = undefined;
+    var side_writer = std.Io.Writer.fixed(&side_bytes);
+    try std.json.Stringify.value(completeMainSidecar(run_id), .{}, &side_writer);
+    const sidecar = side_writer.buffered();
+
+    var bytes: [16384]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    var slots: [3]evidence.Snapshot = undefined;
+    var storage: [3]evidence.Record = undefined;
+
+    // One creator source never read; the sidecar beside it is complete.
+    slots[0] = observedSnapshot(0, .setup);
+    slots[0].status.cap_bnd = .{};
+    slots[2] = observedSnapshot(2, .exit);
+    try creatorFixture(&slots, &storage, run_id, &writer);
+    const gap = try analyzeWithProvenance(writer.buffered(), sidecar, std.testing.allocator);
+    try std.testing.expectEqual(ProvenanceStatus.matched, gap.provenance.status);
+    try std.testing.expect(gap.provenance.main_observation_complete);
+    try std.testing.expect(!gap.provenance.creator_observation_complete);
+    try std.testing.expectEqual(SourceState.unknown_not_observed, gap.provenance.sources[0].?.cap_bnd);
+
+    // Restored, the creator rows resolve even though the parent query was
+    // refused; a refusal is not an unread source, and is still not membership.
+    slots[0] = observedSnapshot(0, .setup);
+    try creatorFixture(&slots, &storage, run_id, &writer);
+    const whole = try analyzeWithProvenance(writer.buffered(), sidecar, std.testing.allocator);
+    try std.testing.expect(whole.provenance.main_observation_complete);
+    try std.testing.expect(whole.provenance.creator_observation_complete);
+    try std.testing.expectEqual(SourceState.unknown_read_failed, whole.provenance.sources[0].?.parent_query);
+    try std.testing.expectEqual(evidence.NamespaceAssessment.unknown_no_authenticated_initial_reference, whole.provenance.sources[0].?.namespace_assessment);
+
+    // The two fields are independent: no sidecar retracts neither.
+    try creatorFixture(&slots, &storage, null, &writer);
+    const creator_only = try analyzeText(writer.buffered(), std.testing.allocator);
+    try std.testing.expectEqual(ProvenanceStatus.sidecar_not_supplied, creator_only.provenance.status);
+    try std.testing.expect(!creator_only.provenance.main_observation_complete);
+    try std.testing.expect(creator_only.provenance.creator_observation_complete);
 }
 
 test "main JSON output fits 8 KiB with maximum-width populated numeric fields" {
@@ -417,7 +548,7 @@ test "main JSON output fits 8 KiB with maximum-width populated numeric fields" {
         .namespace_assessment = .unknown_no_authenticated_initial_reference,
     };
     const analysis = Analysis{
-        .provenance = .{ .run_id = @splat(255), .status = .sidecar_not_supplied, .snapshots = 255, .sources = .{ widest_source, widest_source, widest_source }, .observation_complete = false },
+        .provenance = .{ .run_id = @splat(255), .status = .sidecar_not_supplied, .snapshots = 255, .sources = .{ widest_source, widest_source, widest_source }, .main_observation_complete = false, .creator_observation_complete = false },
         .recorder = .{ .worker = u32_max, .enabled = false, .capacity = usize_max, .recorded = usize_max, .attempted = u64_max, .dropped = u64_max, .clock_regressions = u64_max, .clock_failures = u64_max, .uncorrelated_cancels = u64_max, .loss_free = false },
         .occupancy = .{
             .ownership = .{

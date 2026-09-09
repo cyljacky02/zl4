@@ -373,7 +373,7 @@ correlation; an empty buffer set alone cannot prove those lifecycles complete. T
 and zero-copy state fields beyond the
 selection/notification snapshots, TCP state snapshots, deterministic opcode
 forcing, pause/receive attribution beyond
-these transition snapshots, complete startup provenance, complete
+these transition snapshots, complete
 mode-wide generator/deadline records, strict FIN/EOF fixtures,
 manifest/milestone capture, and verdict classification remain unimplemented.
 The `rr` request
@@ -382,15 +382,38 @@ health and request traces for other generator modes still require an external
 collector or additional mode-specific instrumentation.
 Kernel charged-page probing remains a separate adapter under `bench/` and
 must report `unestablished` when a version-matched probe cannot be armed.
-Process identity and memlock provenance are likewise uninstrumented: nothing
-here records numeric UID/GID, user namespace identity, effective and bounding
-capabilities, `CAP_IPC_LOCK` status in the initial user namespace, or
-`RLIMIT_MEMLOCK` soft and hard values. The validation contract requires all of
-them per row (sections 2 and 6), and issue #77 lists unprivileged
-`RLIMIT_MEMLOCK` behaviour among its required decision evidence, so every row
-whose meaning depends on refusal-path or memlock provenance stays
-unestablished until that instrumentation exists. Recording this gap does not
-narrow it.
+Process identity and memlock provenance are **instrumented but not
+established**. Three states stay distinct here: recorded, Linux-validated, and
+proved at the kernel's charge instant.
+
+Instrumented now: an exclusive main-process provenance sidecar carrying a run
+ID, kernel release, main-thread identity and status, numeric UID/GID,
+effective and bounding capability masks, user-namespace handle/stat/type and
+parent-query observations, and memlock before / attempted raise / setter
+result / after; creator-thread snapshots at each ring setup attempt and at
+worker exit; the raw setup errno and result kept separate from mapping
+outcomes; an ENOMEM handling-time limit read embedded on the event; and an
+analyzer `--provenance` option that hard-errors on a run-ID mismatch and
+reports legacy or missing provenance as unestablished. Completeness is
+reported per subject — `main_observation_complete` for the sidecar's
+main-process reads, `creator_observation_complete` for the recorded
+creator-thread snapshots — because a complete sidecar cannot vouch for the
+thread that created the ring.
+
+Still not established: source-matched Task 4 Linux validation; charge-time
+limit and security-hook state; any observed `ns_capable_noaudit()` result; a
+universal "`CAP_IPC_LOCK` bypass" Boolean, which is deliberately not
+published; authenticated initial-user-namespace membership for arbitrary
+deployed environments, for which a refused parent query is a resolved
+observation and not proof; version-matched charged-page account and release
+probing; production validation of the directional split and the
+reconciliation identity; and full hard-stop live notification history, since a
+hard kill can leave exit-only artifacts incomplete. The validation contract
+requires the per-row records above (sections 2 and 6), and issue #77 lists
+unprivileged `RLIMIT_MEMLOCK` behaviour among its required decision evidence,
+so every row whose meaning depends on refusal-path or memlock provenance stays
+unestablished until those runs happen. Recording an observation does not
+establish a row.
 Neither current artifacts nor passing recorder tests can substitute for these
 measurements.
 
@@ -429,15 +452,25 @@ Actions correctness runs (`test.yml`, dispatch-only, Ubuntu 24.04, kernel
 6.17.0-1022-azure, Zig 0.16.0) execute Debug and ReleaseFast, then re-run the
 required worker fixtures for both compiled layouts with evidence enabled and
 the benchmark fixtures, failing on any skip so unavailable io_uring coverage
-cannot read as green. Run 34099500185 executed 19 worker and 18 benchmark
-tests per configuration with no skips in those required steps. The aggregate
-`zig build test` summary still reports skips (274 tests, 34 skipped): the
+cannot read as green. The current run at branch HEAD, 34218353122 at
+`1ce1546`, succeeded in both modes: the required worker-fixture steps reported
+`All 23 tests passed.` four times (both compiled layouts × both optimize
+modes) and the required benchmark-fixture steps `All 19 tests passed.` twice,
+with no skips in required coverage. The aggregate `zig build test` summary
+still reports skips (293/335 tests passed, 42 skipped, per mode): the
 evidence-disabled builds deliberately skip evidence fixtures, and the
-unprivileged runner cannot arm every capability-dependent case. Read the
-required steps, not the aggregate, for executed Linux coverage.
+unprivileged runner cannot arm every capability-dependent case. The evidence-
+disabled skip count rises whenever evidence-only tests are added, which is
+expected and is not a defect to "fix". Read the required steps, not the
+aggregate, for executed Linux coverage, and compare per-suite pass/skip counts
+against the previous run rather than step colour. Correctness CI is not Task 4
+and is not a product verdict; no validation workload has run.
 
-Implementation verification on Windows with Zig 0.16.0: all 14 portable
-recorder/tracker tests, 13 portable request-evidence tests, and three analyzer
+The earlier run 34099500185 covers the older commit referenced in the
+red/green record below.
+
+Implementation verification on Windows with Zig 0.16.0: all 25 portable
+recorder/tracker tests, 14 portable request-evidence tests, and 10 analyzer
 tests pass in Debug and ReleaseFast.
 Native analyzer CLI fixtures returned 0 for a structurally complete artifact,
 1 for contradictory health, and 2 for a missing footer. These files are
