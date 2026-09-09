@@ -13,3 +13,13 @@ The five canonical triage roles, using their default label strings. See `docs/ag
 ### Domain docs
 
 Single-context: one `CONTEXT.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## Issue 77: zero-copy notification slots
+
+Before proposing, planning or running any zero-copy slot, memlock, slow-reader or validation work, read in this order:
+
+1. `docs/research/2026-09-05-zero-copy-validation-contract.md` — the operative plan; its §9 is the execution order, §8 the verdict algebra.
+2. `docs/research/2026-09-10-issue77-validation-contract-review.md` — the §9 step 1 review, the Step 2A/2B split, and the standing decisions (Issue 77 is not reframed by the Decision Baseline; coalescing is not admitted).
+3. `docs/adr/0025-physical-occupancy-census-at-batch-intake.md` and `bench/EVIDENCE.md` — what is instrumented versus established.
+
+Precedence when sources conflict: **measured evidence / repo ADR > reviewed Issue 77 product decision > Decision Baseline > future architecture hypothesis.** Missing evidence is never converted into a favourable decision.

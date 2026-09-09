@@ -13,6 +13,12 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
+## Referring to issues in commit messages and PR bodies
+
+GitHub closes issue N when text reaching the default branch contains a closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`) directly before `#N`. The matcher reads no grammar: negation does not make the phrase safe. Merge `6f5676e` closed Issue 77 because commit `bd28f1c` said "not authorization to … close #77".
+
+Write issue references so the matcher cannot fire: `Issue 77 remains open`, `not authorization to change Issue 77 state`, `for #77` (keyword absent). Reserve `Closes #N` for a commit or PR that is meant to close the issue on merge.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
