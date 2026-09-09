@@ -452,8 +452,9 @@ Actions correctness runs (`test.yml`, dispatch-only, Ubuntu 24.04, kernel
 6.17.0-1022-azure, Zig 0.16.0) execute Debug and ReleaseFast, then re-run the
 required worker fixtures for both compiled layouts with evidence enabled and
 the benchmark fixtures, failing on any skip so unavailable io_uring coverage
-cannot read as green. The current run at branch HEAD, 34218353122 at
-`1ce1546`, succeeded in both modes: the required worker-fixture steps reported
+cannot read as green. The latest dispatched correctness run, 34218353122,
+covers `1ce1546` and succeeded in both modes: the required worker-fixture
+steps reported
 `All 23 tests passed.` four times (both compiled layouts × both optimize
 modes) and the required benchmark-fixture steps `All 19 tests passed.` twice,
 with no skips in required coverage. The aggregate `zig build test` summary
@@ -466,12 +467,18 @@ aggregate, for executed Linux coverage, and compare per-suite pass/skip counts
 against the previous run rather than step colour. Correctness CI is not Task 4
 and is not a product verdict; no validation workload has run.
 
+That run does not cover branch HEAD. Commits after `1ce1546` have not been
+dispatched, so their evidence is the local gate record only; do not read this
+run as coverage of HEAD.
+
 The earlier run 34099500185 covers the older commit referenced in the
 red/green record below.
 
 Implementation verification on Windows with Zig 0.16.0: all 25 portable
 recorder/tracker tests, 14 portable request-evidence tests, and 10 analyzer
-tests pass in Debug and ReleaseFast.
+tests pass, executed in both Debug and ReleaseFast via `zig build
+test-evidence` and `zig build test-evidence -Drelease=true`. Portable suites
+run on the host; they are not Linux coverage.
 Native analyzer CLI fixtures returned 0 for a structurally complete artifact,
 1 for contradictory health, and 2 for a missing footer. These files are
 synthetic test data, not validation evidence. All four Linux test configurations
