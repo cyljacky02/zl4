@@ -1,8 +1,17 @@
 # Issue #77: bounded zero-copy validation contract
 
-Status: **draft for implementation review; policy choices are accepted for this
-contract, but this is not authorization to dispatch, rent infrastructure,
-change production settings, promote eight slots, or close issue #77**.
+Reviewed: 2026-09-10 (§9 step 1). Execution status: **BLOCKED pending the
+Step 2B instrumentation and tooling enumerated in the review.** Review record
+and decisions:
+[`2026-09-10-issue77-validation-contract-review.md`](2026-09-10-issue77-validation-contract-review.md).
+The amendments that review required (B1–B8) are applied inline below and
+marked *(Amended 2026-09-10, Bn)*. Precedence for conflicts: measured evidence /
+repo ADR > reviewed #77 product decision > Decision Baseline > future
+architecture hypothesis.
+
+Status: **policy choices are accepted for this contract, but this is not
+authorization to dispatch, rent infrastructure, change production settings,
+promote eight slots, or change the state of issue 77**.
 
 This contract turns the agreed product inputs from issue #77 into a bounded
 validation plan. It is deliberately narrower than a claim about arbitrary
@@ -46,7 +55,11 @@ The bounded supported validation profile is one worker with:
 - 10 concurrent slow-reader connections and 16 independent victim
   connections;
 - `recv_bundle off`;
-- the existing byte-verifying generators and deterministic payload pattern;
+- byte-verifying generators and a deterministic payload pattern for **every**
+  generator, victims included *(Amended 2026-09-10, B5: the `rr` generator
+  counts bytes without checking content at review time; it must verify a
+  deterministic payload / request identity / expected echo before it can
+  produce a victim row — the contract is not lowered to match the tool)*;
 - one slow-reader generator and at least two independent victim generators,
   with the 16 victim connections divided between them;
 - the four-slot and eight-slot binaries built from the same source and
@@ -57,7 +70,17 @@ for arbitrary `max_conns` or a multi-worker distribution. A separate smoke
 check may use multiple workers, but it cannot substitute for the one-worker
 capacity rows.
 
-On a host with at least four isolated CPUs, pin the proxy worker to CPU 0, the
+*(Amended 2026-09-10, B3.)* "Isolated CPUs" means **exclusive assigned test
+CPUs**: four distinct logical CPUs; every test actor placed exclusively on its
+assigned CPU; effective affinity recorded; the actual running CPU of every
+actor thread traced for the whole row; no competing test workload on the host;
+IRQ and housekeeping placement recorded. Kernel isolation flags (`isolcpus=`,
+`nohz_full=`) are optional — record them if present; they are not required
+and are not treated as a jitter guarantee. This definition applies equally to
+a dedicated VM and to bare metal.
+
+On a host with at least four exclusive assigned test CPUs, pin the proxy worker
+to CPU 0, the
 slow-reader and victim generators to CPU 2, the echo backends to CPU 1, and the
 metrics/trace collector to CPU 3. Record `nproc`, CPU model, online CPU list,
 all process and thread IDs and their effective affinity before each row.
@@ -83,10 +106,17 @@ Capture, before and after every row:
 
 - source revision, build options, Zig version, kernel release and image;
 - complete effective config, including `workers`, `buffers`, `buffer_size`,
-  `recv_high`, `zerocopy_min`, `recv_bundle`, `drain_timeout`, `sq_entries`,
-  and socket buffer settings;
+  `recv_high`, `zerocopy_min`, `recv_bundle`, `drain_timeout`, `idle_timeout`,
+  `sq_entries`, and socket buffer settings *(Amended 2026-09-10, B4:
+  `idle_timeout` added; its precommitted values are in section 4)*;
 - UID, GID, user namespace identity, capabilities, `RLIMIT_MEMLOCK` soft and
   hard limits, and relevant `/proc` limit and status records;
+- *(Amended 2026-09-10, B7.)* kernel identity beyond `uname`: kernel release,
+  the source commit or tag the running kernel was built from, its config, the
+  identity of the `io_uring/net.c` accounting code actually running (the
+  notification account site and its opcode coverage), and every probe attach
+  site. Section 6 states how a kernel whose source identity cannot be
+  established is judged;
 - proxy and generator CPU affinity, process start/exit times, readiness times,
   and signal timestamps;
 - every metric scrape, event trace, generator output, and raw kernel probe
@@ -206,9 +236,24 @@ resumes. After writing the full request, it must issue `shutdown(SHUT_WR)` and
 require the echoed 8 MiB followed by EOF. The backend must echo the request,
 observe EOF, and half-close its write side so the proxy's FIN path is actually
 exercised. Set `idle_timeout` to 60 seconds and the harness deadline to 60
-seconds. Start the 16 independent victim connections after all slow readers
+seconds. *(Amended 2026-09-10, B4.)* `idle_timeout` is precommitted at 60
+seconds for the FIN row, the arena exhaustion row and the mixed safety row.
+Only a row whose declared purpose is an intentional timeout uses a shorter
+value, and that value is written in the manifest. Verdict consequences, under
+section 8's algebra:
+
+- the precommitted value was not in effect, or `idle_timeout` provenance is
+  missing from the captured config → the row is `invalid`;
+- the value was 60 s and evidence is complete, but a slow reader in a row
+  that is not an intentional-timeout row was reaped by `idle_timeout`, so a
+  required stream or lifecycle outcome was not met → the row is `failed`;
+- in neither case is the row re-read as a clean arena, backpressure or
+  isolation result. The reap is a recorded outcome that decides the row's
+  status; it is not a sample to exclude. Start the 16 independent victim connections after all slow readers
 have entered their pause, and run the closed-loop 64-byte request/response
-workload for 15 seconds.
+workload for 15 seconds. *(Amended 2026-09-10, B2.)* This 15-second victim
+measurement window is the mixed row's duration; section 7's 5-second warmup
+plus 30-second measurement does not apply to it.
 
 All 10 streams must verify all bytes in order, observe the expected EOF and
 clean close, and report zero corruption, generator errors, unexpected proxy
@@ -331,8 +376,44 @@ root. For every row record numeric UID/GID, user namespace, effective and
 bounding capabilities, `CAP_IPC_LOCK` status in the initial user namespace,
 `RLIMIT_MEMLOCK` soft and hard values, and the exact kernel release.
 
+*(Amended 2026-09-10, B6.)* Initial-user-namespace membership is established
+by **external host attestation**, never by the target process about itself:
+a refused `NS_GET_PARENT` is a resolved observation and not membership
+(ADR-0025). The subject is the **creator thread** — the thread that executed
+`io_uring_setup`, which is where the kernel evaluates the `CAP_IPC_LOCK`
+check (companion research note, and
+`2026-09-08-process-memlock-provenance.md`) — not the process in general.
+The attestation chain is:
+
+1. the creator-thread setup snapshot in the worker artifact, with its TID;
+2. that thread's user-namespace handle (`/proc/<pid>/task/<tid>/ns/user`
+   device and inode), read by the external collector while the thread is
+   alive and correlated to the snapshot;
+3. an **independently authenticated** reference for the host's initial user
+   namespace. `/proc/1/ns/user` as seen from the collector's own procfs is
+   only the PID 1 of that procfs view; the collector must record why its
+   view is the host's (host topology, the collector's own namespace, absence
+   of any container or user-namespace wrapper around collector and target),
+   and that provenance is retained with the row.
+
+A match across all three establishes that the creator thread shares the
+host's initial user namespace. A break anywhere in the chain — the creator
+binding cannot be correlated, or the host reference cannot be authenticated
+(the runner is itself a container or nested user namespace) — makes every
+cell whose meaning depends on the accounting bypass `unestablished`. Even a
+positive attestation is **conditional capability evidence**: it does not
+observe the kernel's `ns_capable_noaudit()` result or any security-hook
+outcome at ring creation, and no bypass Boolean is derived from it.
+
 Run each of `SEND_ZC` and `SENDMSG_ZC` as a separately labelled case on Linux
-6.12 and 6.17. The case must prove which opcode was submitted; a config label
+6.12 and 6.17. *(Amended 2026-09-10, B7.)* "6.12" and "6.17" name the
+upstream tags whose accounting code the companion research note audited; a
+release string is not source semantics. Task 4 prefers kernels that are exact
+upstream builds or otherwise source-identifiable. A vendor kernel (Debian,
+Azure, or other) is admissible for a cell only with its source package and a
+backport/source audit showing that the notification accounting site and its
+opcode coverage match the contract's assumption for that tag; without that
+audit the cell is `unestablished`. The case must prove which opcode was submitted; a config label
 alone is not enough. The evidence patch must provide deterministic opcode
 fixtures because the current `kick` path chooses based on chain shape. Include
 hard memlock limits of 2 MiB and 8 MiB, plus one adequately provisioned limit
@@ -411,7 +492,33 @@ comparison is likewise a separate three-round two-contender comparison; its
 off control is not part of that comparison. A larger contender
 set runs enough rounds for a complete lead rotation. Run an `off4` opening and
 closing drift bracket around each candidate set; bracket rows are excluded
-from candidate ratios but a drift failure invalidates the set. Run exactly the
+from candidate ratios but a drift failure invalidates the set.
+
+*(Amended 2026-09-10, B1.)* Bracket placement follows the predecessor
+(ADR-0023, ADR-0024, `bench/threeway-rounds.sh` `BRACKET=`): in every round
+the baseline contender runs first and again last, under `<baseline>last`,
+around the rotated candidate set. Round drift is `last / first` on the
+workload's raw rate — the `RESULT`-equivalent line, in the unit
+`bench/threeway.sh` already assigns per mode (`:405-407`):
+
+| Workload | Drift metric |
+|---|---|
+| bulk | MB/s |
+| request/response (64 B, 16–128 KiB) | req/s |
+| paced bursts; mixed-row victims | req/s |
+| churn | conn/s |
+
+computed per round, consistent with ADR-0010's per-round pairing. The limit
+is **±10%**: a round whose bracket falls outside `[0.90, 1.10]` is `invalid`
+for every candidate ratio it contains. Bracket rows never enter a candidate
+median.
+
+Provenance, kept separate: the predecessor established bracket *placement*
+and the ±10% precedent for **bulk MB/s only**; it read an out-of-bracket
+round's gaps against the bracket while leaving medians alone. The per-round
+`invalid` consequence, and the req/s and conn/s mappings for
+request/response, paced, mixed-victim and churn rows, are **this contract's
+extension**, not predecessor evidence. Run exactly the
 declared rows; do not replace invalid rounds or continue until a preferred
 result appears.
 
@@ -422,7 +529,9 @@ rounds leaves the comparison unestablished. Retain every attempted row, includin
 failed rows, with its reason.
 
 For local loopback regression rows, use a 5-second warmup followed by a
-30-second measurement. The load schedule is fixed. Any first-exchange p99
+30-second measurement. *(Amended 2026-09-10, B2.)* Exception: the mixed bulk
+plus RR row follows section 4's FIN schedule and its 15-second victim
+measurement window; it is listed below for its sample requirements only. The load schedule is fixed. Any first-exchange p99
 used as an acceptance gate requires at least 100 first-exchange samples in
 that row; otherwise the row is invalid for that gate (the required individual
 64-byte deadline checks still apply). First samples may be collected by the
@@ -499,6 +608,22 @@ rows where drain is expected to complete after peer death. Silent-peer rows
 use the separate +15 second hard-stop and +30 second replacement contract.
 Rollback must be observed through the real restart and readiness path, with a
 byte-verified exchange afterward.
+
+*(Amended 2026-09-10, B8.)* Two limits on what a pass here means, both
+normative for how a PASS is reported:
+
+- **The 5-second cleanup is a validation acceptance tolerance, not a kernel
+  lifetime guarantee.** The kernel contracts note finds no teardown-time
+  bound: `io_ring_exit_work` warns and waits rather than releasing live
+  references. A pass states that lifecycle met the test tolerance in this
+  validation profile; it may not be reported as "kernel or NIC production
+  release always occurs within 5 s".
+- **Loopback notification and pin-release timing is not proof of NIC-backed
+  timing.** On loopback every zero-copy send is copied at local delivery
+  (`skb_orphan_frags_rx` → `skb_copy_ubufs`, at a version-specific call
+  site), so pins release at a different point than behind a NIC send queue.
+  A loopback lifecycle pass is scoped to the loopback profile and does not
+  transfer to the later NIC contract.
 
 ### Local non-bulk performance
 
