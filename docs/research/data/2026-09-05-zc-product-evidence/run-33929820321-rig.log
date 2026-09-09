@@ -1,0 +1,141 @@
+zcrig	Build	2026-09-04T23:31:47.9614026Z 6.17.0-1022-azure
+zcrig	Run the rig	﻿2026-09-04T23:31:53.3423875Z ##[group]Run # Without pipefail the step's status is tee's, and a RIG-BROKEN
+zcrig	Run the rig	2026-09-04T23:31:53.3424793Z ^[[36;1m# Without pipefail the step's status is tee's, and a RIG-BROKEN^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3425588Z ^[[36;1m# exit — including a stale-counter invariant break — goes green.^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3426236Z ^[[36;1mset -o pipefail^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3426755Z ^[[36;1msudo sysctl -w net.core.somaxconn=8192 >/dev/null^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3427429Z ^[[36;1mLOGS=/tmp/zc-rig-s4 bash zc.sh | tee /tmp/zc-s4-out.txt^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3428261Z ^[[36;1mLOGS=/tmp/zc-rig-s8 ZL4=/tmp/zl4-s8/bin/zl4 ZC_SLOTS=8 bash zc.sh | tee /tmp/zc-s8-out.txt^[[0m
+zcrig	Run the rig	2026-09-04T23:31:53.3485968Z shell: /usr/bin/bash -e {0}
+zcrig	Run the rig	2026-09-04T23:31:53.3486405Z env:
+zcrig	Run the rig	2026-09-04T23:31:53.3486852Z   ZIG_GLOBAL_CACHE_DIR: /home/runner/work/zl4/zl4/.zig-cache
+zcrig	Run the rig	2026-09-04T23:31:53.3487520Z   ZIG_LOCAL_CACHE_DIR: /home/runner/work/zl4/zl4/.zig-cache
+zcrig	Run the rig	2026-09-04T23:31:53.3488046Z ##[endgroup]
+zcrig	Run the rig	2026-09-04T23:31:53.3917967Z === phase A: 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ===
+zcrig	Run the rig	2026-09-04T23:32:08.7611570Z slowread t=1s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7612608Z slowread t=2s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7613498Z slowread t=3s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7614176Z slowread t=4s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7614872Z slowread t=5s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7615604Z slowread t=6s sent=49126163 got=997295 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7616467Z slowread t=7s sent=49126163 got=6277603 stalled=0 held=0 done=9 errors=9
+zcrig	Run the rig	2026-09-04T23:32:08.7617305Z slowread conns=10 bytes=8388608 mode=fin: verified=9162671 corrupt=0 first_bad=0 errors=9 in 7.42s
+zcrig	Run the rig	2026-09-04T23:32:08.7618373Z rr conns=16 size=64: 34055 req/s  p50=474us p99=927us p99.9=3431us  errors=0
+zcrig	Run the rig	2026-09-04T23:32:08.7629979Z rr-split conns=16: first n=16 p50:5615us p99:5692us max:5692us | steady n=476748 p50:474us p99:925us p99.9:3405us max:7782us
+zcrig	Run the rig	2026-09-04T23:32:08.7644057Z rr-slow conns=16: ge:200ms n:0 dropped:0 clusters:0 listed:0 gap:50ms
+zcrig	Run the rig	2026-09-04T23:32:08.7654384Z FINDING #20: peak zc_held_down=65536 bytes pinned outside recv_high accounting (backpressure=29, victims parked buf_exhausted=2; timeline in a-metrics.log)
+zcrig	Run the rig	2026-09-04T23:32:08.7656025Z FINDING #24-precondition: zc_partial=136 partial zero-copy completions
+zcrig	Run the rig	2026-09-04T23:32:08.7657666Z FINDING #24: no corruption observed this run (corrupt=0; the window needs the partial's remainder released before its notification)
+zcrig	Run the rig	2026-09-04T23:32:09.2683139Z === phase B: 4 slowread(rst) x 4 MiB, stall 3 s ===
+zcrig	Run the rig	2026-09-04T23:32:20.6445064Z slowread t=1s sent=16777216 got=952563 stalled=4 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:20.6446353Z slowread t=2s sent=16777216 got=952563 stalled=4 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:20.6449474Z slowread t=3s sent=16777216 got=952563 stalled=4 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:32:20.6465102Z slowread conns=4 bytes=4194304 mode=rst: verified=952563 corrupt=0 first_bad=0 errors=0 in 3.12s
+zcrig	Run the rig	2026-09-04T23:32:20.6470309Z FINDING #21-rst: conns_live=0 conns_active=0 bufs_held=0 after RST teardown and 8 s idle (all should be 0)
+zcrig	Run the rig	2026-09-04T23:32:21.1510343Z === phase C: 4 slowread(hold) x 4 MiB, idle_timeout must reap ===
+zcrig	Run the rig	2026-09-04T23:32:44.9820198Z FINDING #21-hold: after reap (timeouts=4) with peers still silent: conns_live=1 conns_active=0 bufs_held=19; after killing the peers: conns_live=0 bufs_held=0
+zcrig	Run the rig	2026-09-04T23:32:44.9833648Z FINDING #21-hold: CONFIRMED — connections were hostage to the silent peer (stuck at 1, released only by the peer's RST)
+zcrig	Run the rig	2026-09-04T23:32:45.4976080Z === phase D: 4 slowread(hold), SIGTERM mid-hold, drain_timeout 3 s ===
+zcrig	Run the rig	2026-09-04T23:32:59.2483262Z FINDING #21-drain: CONFIRMED — zl4 still alive 8 s after SIGTERM (drain_timeout 3 s): the forced close cannot unstick the ZC send
+zcrig	Run the rig	2026-09-04T23:32:59.2507255Z FINDING #21-drain: peer death released the drain (~0 s) — shutdown was hostage to the silent peer
+zcrig	Run the rig	2026-09-04T23:32:59.2526284Z [info ] final counters:
+zcrig	Run the rig	2026-09-04T23:32:59.2547256Z [info ] zl4_uptime_seconds 13
+zcrig	Run the rig	2026-09-04T23:32:59.2547990Z [info ] zl4_workers 1
+zcrig	Run the rig	2026-09-04T23:32:59.2569352Z [info ] # TYPE zl4_conns_accepted counter
+zcrig	Run the rig	2026-09-04T23:32:59.2579543Z [info ] zl4_conns_accepted 4
+zcrig	Run the rig	2026-09-04T23:32:59.2610044Z [info ] # TYPE zl4_conns_rejected counter
+zcrig	Run the rig	2026-09-04T23:32:59.2629474Z [info ] zl4_conns_rejected 0
+zcrig	Run the rig	2026-09-04T23:32:59.2630166Z [info ] # TYPE zl4_conns_closed counter
+zcrig	Run the rig	2026-09-04T23:32:59.2658469Z [info ] zl4_conns_closed 4
+zcrig	Run the rig	2026-09-04T23:32:59.2659258Z [info ] # TYPE zl4_connect_failed counter
+zcrig	Run the rig	2026-09-04T23:32:59.2663590Z [info ] zl4_connect_failed 0
+zcrig	Run the rig	2026-09-04T23:32:59.2663991Z [info ] # TYPE zl4_connect_retried counter
+zcrig	Run the rig	2026-09-04T23:32:59.2664588Z === phase E: bulk x3 through the ZC listener ===
+zcrig	Run the rig	2026-09-04T23:33:00.0923011Z bulk conns=4 bytes=134217728: 1746 MB/s relayed in 0.61s  errors=0
+zcrig	Run the rig	2026-09-04T23:33:00.6966417Z bulk conns=4 bytes=134217728: 1781 MB/s relayed in 0.60s  errors=0
+zcrig	Run the rig	2026-09-04T23:33:01.3157191Z bulk conns=4 bytes=134217728: 1738 MB/s relayed in 0.62s  errors=0
+zcrig	Run the rig	2026-09-04T23:33:01.3540547Z FINDING #20-price: bulk median of 3 = 1746 MB/s through the zerocopy listener (zerocopy_sends=24782 zc_bytes=3139930525 zc_copied=24780 zc_enomem=2)
+zcrig	Run the rig	2026-09-04T23:33:01.3544350Z FINDING #61-identity(E): zc_copied - (zerocopy_sends - zc_enomem) = 0 (zerocopy_sends=24782 zc_copied=24780 zc_enomem=2; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)
+zcrig	Run the rig	2026-09-04T23:33:01.8574540Z === phase F: bulk x1 through the ZC listener under a 2048 KiB memlock hard limit ===
+zcrig	Run the rig	2026-09-04T23:33:02.6887538Z bulk conns=4 bytes=134217728: 1766 MB/s relayed in 0.61s  errors=0
+zcrig	Run the rig	2026-09-04T23:33:03.7467106Z FINDING #61-limit: bulk x1 = 1766 MB/s under memlock hard 2048 KiB (runner default 8192 KiB): zerocopy_sends=8139 zc_bytes=600878406 zc_copied=4697 zc_enomem=3442
+zcrig	Run the rig	2026-09-04T23:33:03.7469643Z FINDING #61-identity(F): zc_copied - (zerocopy_sends - zc_enomem) = 0 (zerocopy_sends=8139 zc_copied=4697 zc_enomem=3442; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)
+zcrig	Run the rig	2026-09-04T23:33:03.7471614Z FINDING #72-backoff-control: zc_enomem=3442 with zc_no_slot=0 and no_slot histogram=0 under 2048 KiB
+zcrig	Run the rig	2026-09-04T23:33:04.2500462Z === phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ===
+zcrig	Run the rig	2026-09-04T23:33:07.6358702Z rr conns=4 size=64: 38623 req/s  p50=95us p99=193us p99.9=225us  errors=0
+zcrig	Run the rig	2026-09-04T23:33:07.6360682Z rr-split conns=4: first n=4 p50:232us p99:244us max:244us | steady n=77243 p50:95us p99:193us p99.9:225us max:2363us
+zcrig	Run the rig	2026-09-04T23:33:07.6361472Z rr-slow conns=4: ge:200ms n:0 dropped:0 clusters:0 listed:0 gap:50ms
+zcrig	Run the rig	2026-09-04T23:33:07.6362155Z zcslots prefill=12288 burst=32768 bursts=32 rcvbuf=8192 window_clamp=5568
+zcrig	Run the rig	2026-09-04T23:33:07.6371795Z FINDING #72-plumbing(4-slot): zc_no_slot=2 eligible sends copied after all 4 slots filled behind a closed loopback receive window (bursts=32; histogram counts: zerocopy=36 no_slot=2; zc_enomem=0; 64 B precheck: both 0)
+zcrig	Run the rig	2026-09-04T23:33:08.1402372Z zc rig complete; logs in /tmp/zc-rig-s4
+zcrig	Run the rig	2026-09-04T23:33:08.1530691Z === phase A: 10 slowread(fin) x 8 MiB, stall 6 s, 16 rr victims ===
+zcrig	Run the rig	2026-09-04T23:33:23.7663211Z slowread t=1s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7664124Z slowread t=2s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7664837Z slowread t=3s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7665660Z slowread t=4s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7666577Z slowread t=5s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7667439Z slowread t=6s sent=76676748 got=2048000 stalled=9 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7668251Z slowread t=7s sent=79058352 got=65235578 stalled=0 held=0 done=7 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7669970Z slowread t=8s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7670785Z slowread t=9s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7671615Z slowread t=10s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7672424Z slowread t=11s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7673237Z slowread t=12s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7674030Z slowread t=13s sent=82371934 got=70524644 stalled=1 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7674858Z slowread t=14s sent=82371934 got=78244433 stalled=0 held=0 done=8 errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7675832Z slowread conns=10 bytes=8388608 mode=fin: verified=83886080 corrupt=0 first_bad=0 errors=0 in 14.45s
+zcrig	Run the rig	2026-09-04T23:33:23.7676999Z rr conns=16 size=64: 26490 req/s  p50=387us p99=941us p99.9=3223us  errors=0
+zcrig	Run the rig	2026-09-04T23:33:23.7678077Z rr-split conns=16: first n=16 p50:2394us p99:2646us max:2646us | steady n=370848 p50:387us p99:939us p99.9:3223us max:4294967us
+zcrig	Run the rig	2026-09-04T23:33:23.7679399Z rr-slow conns=16: ge:200ms n:12 dropped:0 clusters:1 listed:1 gap:50ms
+zcrig	Run the rig	2026-09-04T23:33:23.7680335Z rr-slow-cluster t:+6100ms mono:129453ms span:0ms n:12 first:0 conns:12 lat:4295.0-4295.0ms
+zcrig	Run the rig	2026-09-04T23:33:23.7695475Z FINDING #20: peak zc_held_down=635176 bytes pinned outside recv_high accounting (backpressure=152, victims parked buf_exhausted=208; timeline in a-metrics.log)
+zcrig	Run the rig	2026-09-04T23:33:23.7698060Z FINDING #24-precondition: zc_partial=1003 partial zero-copy completions
+zcrig	Run the rig	2026-09-04T23:33:23.7700145Z FINDING #24: no corruption observed this run (corrupt=0; the window needs the partial's remainder released before its notification)
+zcrig	Run the rig	2026-09-04T23:33:24.2730208Z === phase B: 4 slowread(rst) x 4 MiB, stall 3 s ===
+zcrig	Run the rig	2026-09-04T23:33:42.2846544Z slowread t=1s sent=15033200 got=193482 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2847376Z slowread t=2s sent=15033200 got=193482 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2848110Z slowread t=3s sent=15033200 got=193482 stalled=1 held=0 done=0 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2848965Z slowread t=4s sent=16777216 got=790772 stalled=2 held=0 done=1 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2849626Z slowread t=5s sent=16777216 got=790772 stalled=2 held=0 done=1 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2850225Z slowread t=6s sent=16777216 got=790772 stalled=2 held=0 done=1 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2850788Z slowread t=7s sent=16777216 got=872180 stalled=1 held=0 done=3 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2851392Z slowread t=8s sent=16777216 got=872180 stalled=1 held=0 done=3 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2851961Z slowread t=9s sent=16777216 got=872180 stalled=1 held=0 done=3 errors=0
+zcrig	Run the rig	2026-09-04T23:33:42.2852682Z slowread conns=4 bytes=4194304 mode=rst: verified=872180 corrupt=0 first_bad=0 errors=0 in 9.76s
+zcrig	Run the rig	2026-09-04T23:33:42.2857021Z FINDING #21-rst: conns_live=0 conns_active=0 bufs_held=0 after RST teardown and 8 s idle (all should be 0)
+zcrig	Run the rig	2026-09-04T23:33:42.7910387Z === phase C: 4 slowread(hold) x 4 MiB, idle_timeout must reap ===
+zcrig	Run the rig	2026-09-04T23:34:03.5960613Z FINDING #21-hold: after reap (timeouts=4) with peers still silent: conns_live=4 conns_active=0 bufs_held=179; after killing the peers: conns_live=0 bufs_held=0
+zcrig	Run the rig	2026-09-04T23:34:03.5970619Z FINDING #21-hold: CONFIRMED — connections were hostage to the silent peer (stuck at 4, released only by the peer's RST)
+zcrig	Run the rig	2026-09-04T23:34:04.1010374Z === phase D: 4 slowread(hold), SIGTERM mid-hold, drain_timeout 3 s ===
+zcrig	Run the rig	2026-09-04T23:34:20.8817045Z FINDING #21-drain: CONFIRMED — zl4 still alive 8 s after SIGTERM (drain_timeout 3 s): the forced close cannot unstick the ZC send
+zcrig	Run the rig	2026-09-04T23:34:20.8840264Z FINDING #21-drain: peer death released the drain (~0 s) — shutdown was hostage to the silent peer
+zcrig	Run the rig	2026-09-04T23:34:20.8859653Z [info ] final counters:
+zcrig	Run the rig	2026-09-04T23:34:20.8861670Z [info ] zl4_uptime_seconds 16
+zcrig	Run the rig	2026-09-04T23:34:20.8862228Z [info ] zl4_workers 1
+zcrig	Run the rig	2026-09-04T23:34:20.8862714Z [info ] # TYPE zl4_conns_accepted counter
+zcrig	Run the rig	2026-09-04T23:34:20.8863622Z [info ] zl4_conns_accepted 4
+zcrig	Run the rig	2026-09-04T23:34:20.8864356Z [info ] # TYPE zl4_conns_rejected counter
+zcrig	Run the rig	2026-09-04T23:34:20.8865176Z [info ] zl4_conns_rejected 0
+zcrig	Run the rig	2026-09-04T23:34:20.8865879Z [info ] # TYPE zl4_conns_closed counter
+zcrig	Run the rig	2026-09-04T23:34:20.8866608Z [info ] zl4_conns_closed 4
+zcrig	Run the rig	2026-09-04T23:34:20.8867111Z [info ] # TYPE zl4_connect_failed counter
+zcrig	Run the rig	2026-09-04T23:34:20.8867676Z [info ] zl4_connect_failed 0
+zcrig	Run the rig	2026-09-04T23:34:20.8868358Z [info ] # TYPE zl4_connect_retried counter
+zcrig	Run the rig	2026-09-04T23:34:20.8869264Z === phase E: bulk x3 through the ZC listener ===
+zcrig	Run the rig	2026-09-04T23:34:21.7108050Z bulk conns=4 bytes=134217728: 1787 MB/s relayed in 0.60s  errors=0
+zcrig	Run the rig	2026-09-04T23:34:22.3248479Z bulk conns=4 bytes=134217728: 1753 MB/s relayed in 0.61s  errors=0
+zcrig	Run the rig	2026-09-04T23:34:22.9250893Z bulk conns=4 bytes=134217728: 1793 MB/s relayed in 0.60s  errors=0
+zcrig	Run the rig	2026-09-04T23:34:22.9614940Z FINDING #20-price: bulk median of 3 = 1787 MB/s through the zerocopy listener (zerocopy_sends=24816 zc_bytes=3149660453 zc_copied=24816 zc_enomem=0)
+zcrig	Run the rig	2026-09-04T23:34:22.9617703Z FINDING #61-identity(E): zc_copied - (zerocopy_sends - zc_enomem) = 0 (zerocopy_sends=24816 zc_copied=24816 zc_enomem=0; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)
+zcrig	Run the rig	2026-09-04T23:34:23.4649177Z === phase F: bulk x1 through the ZC listener under a 2048 KiB memlock hard limit ===
+zcrig	Run the rig	2026-09-04T23:34:24.2832720Z bulk conns=4 bytes=134217728: 1806 MB/s relayed in 0.59s  errors=0
+zcrig	Run the rig	2026-09-04T23:34:25.3413891Z FINDING #61-limit: bulk x1 = 1806 MB/s under memlock hard 2048 KiB (runner default 8192 KiB): zerocopy_sends=8140 zc_bytes=649836082 zc_copied=5100 zc_enomem=3040
+zcrig	Run the rig	2026-09-04T23:34:25.3416376Z FINDING #61-identity(F): zc_copied - (zerocopy_sends - zc_enomem) = 0 (zerocopy_sends=8140 zc_copied=5100 zc_enomem=3040; 0 = a refused send's notification no longer counts as a copy, zc_enomem = it still does)
+zcrig	Run the rig	2026-09-04T23:34:25.3418297Z FINDING #72-backoff-control: zc_enomem=3040 with zc_no_slot=0 and no_slot histogram=0 under 2048 KiB
+zcrig	Run the rig	2026-09-04T23:34:25.8460431Z === phase G: 64 B control, then one closed-window slot fixture on the 16 KiB listener ===
+zcrig	Run the rig	2026-09-04T23:34:29.5531156Z rr conns=4 size=64: 38640 req/s  p50=95us p99=192us p99.9=226us  errors=0
+zcrig	Run the rig	2026-09-04T23:34:29.5537208Z rr-split conns=4: first n=4 p50:627us p99:639us max:639us | steady n=77278 p50:95us p99:192us p99.9:225us max:799us
+zcrig	Run the rig	2026-09-04T23:34:29.5538681Z rr-slow conns=4: ge:200ms n:0 dropped:0 clusters:0 listed:0 gap:50ms
+zcrig	Run the rig	2026-09-04T23:34:29.5539980Z zcslots prefill=12288 burst=32768 bursts=64 rcvbuf=8192 window_clamp=5568
+zcrig	Run the rig	2026-09-04T23:34:29.5540997Z RIG-BROKEN: stalled eligible stream never counted slot exhaustion (zc_no_slot=0)
+zcrig	Run the rig	2026-09-04T23:34:29.7540931Z ##[error]Process completed with exit code 1.

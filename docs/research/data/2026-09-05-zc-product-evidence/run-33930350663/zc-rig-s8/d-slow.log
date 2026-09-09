@@ -1,0 +1,14 @@
+slowread t=1s sent=16777216 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=2s sent=16777216 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=3s sent=16777216 got=892928 stalled=4 held=0 done=0 errors=0
+slowread holding 4 conns
+slowread t=4s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=5s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=6s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=7s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=8s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=9s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=10s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=11s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=12s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0
+slowread t=13s sent=16777216 got=892928 stalled=0 held=4 done=0 errors=0

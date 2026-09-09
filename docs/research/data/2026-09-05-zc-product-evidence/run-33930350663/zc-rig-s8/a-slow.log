@@ -1,0 +1,14 @@
+slowread t=1s sent=51689831 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=2s sent=51689831 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=3s sent=51689831 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=4s sent=51689831 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=5s sent=51689831 got=892928 stalled=4 held=0 done=0 errors=0
+slowread t=6s sent=51689831 got=892928 stalled=4 held=0 done=1 errors=1
+slowread t=7s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=8s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=9s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=10s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=11s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=12s sent=60542756 got=17978824 stalled=2 held=0 done=5 errors=4
+slowread t=13s sent=60542756 got=27088186 stalled=0 held=0 done=7 errors=5
+slowread conns=10 bytes=8388608 mode=fin: verified=42248192 corrupt=0 first_bad=0 errors=5 in 14.06s

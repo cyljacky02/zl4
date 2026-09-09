@@ -7,6 +7,9 @@
 //! Modes:
 //!   bench server   <[host:]port>                        epoll echo server (the backend)
 //!   bench rr       <[host:]port> <conns> <size> <secs>  request/response, latency
+//!                                                       optional: --generator-id N
+//!                                                                 --backend-id N
+//!                                                                 --request-evidence
 //!   bench bulk     <[host:]port> <conns> <bytes>        bulk transfer, throughput
 //!   bench churn    <[host:]port> <conns> <secs>         connect/request/close rate
 //!   bench idle     <[host:]port> <conns>                hold N idle connections
@@ -35,10 +38,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
+const requestEvidence = @import("request_evidence.zig");
 
 const MAX_EVENTS = 512;
-/// Latency samples a histogram keeps per run; `Hist.add` drops silently past
-/// it. 16 MiB of u32 per histogram, touched only as filled.
+/// Latency samples a histogram keeps per run. Evidence rows must report
+/// overflow rather than silently dropping samples. 32 MiB of u64 per
+/// histogram, touched only as filled.
 const MAX_SAMPLES = 4_000_000;
 const IOBUF = 1 << 20;
 
@@ -51,16 +56,41 @@ fn die(comptime fmt: []const u8, args: anytype) noreturn {
     linux.exit(1);
 }
 
+const OutputSink = struct {
+    fd: i32,
+
+    pub fn write(self: OutputSink, bytes: []const u8) !usize {
+        const rc = linux.write(self.fd, bytes.ptr, bytes.len);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => rc,
+            .INTR => error.Interrupted,
+            else => error.WriteFailed,
+        };
+    }
+};
+
+fn outputDrain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    const sink = OutputSink{ .fd = 1 };
+    requestEvidence.writeAll(sink, writer.buffered()) catch return error.WriteFailed;
+    writer.end = 0;
+    for (data[0 .. data.len - 1]) |bytes|
+        requestEvidence.writeAll(sink, bytes) catch return error.WriteFailed;
+    for (0..splat) |_|
+        requestEvidence.writeAll(sink, data[data.len - 1]) catch return error.WriteFailed;
+    return std.Io.Writer.countSplat(data, splat);
+}
+
 fn out(comptime fmt: []const u8, args: anytype) void {
     var b: [2048]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch return;
-    _ = linux.write(1, s.ptr, s.len);
+    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch die("output record too long", .{});
+    requestEvidence.writeAll(OutputSink{ .fd = 1 }, s) catch |err| die("output: {s}", .{@errorName(err)});
 }
 
 fn nowNs() u64 {
     var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    const rc = linux.clock_gettime(.MONOTONIC, &ts);
+    if (linux.errno(rc) != .SUCCESS) die("clock_gettime: {s}", .{@tagName(linux.errno(rc))});
+    return requestEvidence.monotonicNs(ts.sec, ts.nsec) catch |err| die("monotonic clock: {s}", .{@errorName(err)});
 }
 
 /// The address every mode uses, in network order: what `server` binds and what
@@ -265,13 +295,16 @@ fn runServer(port: u16) noreturn {
 // ---------------------------------------------------------------------------
 
 const Hist = struct {
-    samples: []u32,
+    samples: []u64,
     n: usize = 0,
+    dropped: u64 = 0,
 
     fn add(self: *Hist, ns: u64) void {
         if (self.n < self.samples.len) {
-            self.samples[self.n] = @intCast(@min(ns, std.math.maxInt(u32)));
+            self.samples[self.n] = ns;
             self.n += 1;
+        } else {
+            self.dropped += 1;
         }
     }
     fn pct(self: *Hist, p: f64) f64 {
@@ -280,7 +313,7 @@ const Hist = struct {
         return @as(f64, @floatFromInt(self.samples[i])) / 1000.0; // microseconds
     }
     fn sort(self: *Hist) void {
-        std.mem.sort(u32, self.samples[0..self.n], {}, std.sort.asc(u32));
+        std.mem.sort(u64, self.samples[0..self.n], {}, std.sort.asc(u64));
     }
     /// Smallest sample, in microseconds; call after `sort`.
     fn min(self: *Hist) f64 {
@@ -309,7 +342,50 @@ const Conn = struct {
     /// and its upstream connect on top of one round trip; every later one
     /// is a steady-state round trip on warm sockets.
     reqs: u64 = 0,
+    request: requestEvidence.Request = .{},
 };
+
+const RequestRecord = requestEvidence.Record;
+const RequestTrace = requestEvidence.Trace;
+
+/// Request evidence is opt-in because emitting and retaining every request is
+/// intentionally more expensive than the normal benchmark output. Overflow
+/// is explicit and invalidates the evidence consumer rather than dropping a
+/// sample silently.
+const REQUEST_TRACE_CAP = 1_000_000;
+
+fn currentCpu() i32 {
+    var cpu: usize = 0;
+    const rc = linux.getcpu(&cpu, null);
+    if (linux.errno(rc) != .SUCCESS) return -1;
+    return @intCast(cpu);
+}
+
+fn beginRequest(trace: *RequestTrace, c: *Conn, connection: usize, at: u64) !bool {
+    if (trace.enabled() and !try trace.begin(&c.request, @intCast(connection), c.reqs == 0, at, currentCpu()))
+        return false;
+    c.start = at;
+    return true;
+}
+
+fn recordRequestFailure(trace: *RequestTrace, c: *Conn, failure: requestEvidence.Failure) !void {
+    if (!trace.enabled()) return;
+    try trace.finish(&c.request, .failed, nowNs(), currentCpu(), failure);
+}
+
+fn rearmRequest(trace: *RequestTrace, c: *Conn, ep: i32, mask: u32, idx: usize) !bool {
+    if (!trace.enabled()) {
+        epollMod(ep, c.fd, mask, idx);
+        return true;
+    }
+    var event = linux.epoll_event{ .events = mask, .data = .{ .u64 = idx } };
+    const err = linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, c.fd, &event));
+    if (err == .SUCCESS) return true;
+    try recordRequestFailure(trace, c, .{ .kind = .epoll, .code = @intCast(@intFromEnum(err)) });
+    _ = linux.close(c.fd);
+    c.fd = -1;
+    return false;
+}
 
 /// One exchange at or above `SLOW_NS`, with the monotonic time it completed
 /// at and the connection it ran on (issue #64). On the Linode rig at 256
@@ -324,7 +400,8 @@ const Conn = struct {
 /// completing within a few ms of each other. A percentile cannot say
 /// whether its slow samples cluster in time; the `rr-slow` lines can.
 ///
-/// Consecutive slow completions closer than `SLOW_GAP_NS` form one cluster,
+/// Consecutive slow completions no more than `SLOW_GAP_NS` apart form one
+/// cluster,
 /// printed with its first completion's time (relative to this generator's
 /// start, and absolute CLOCK_MONOTONIC — every generator on the load host
 /// shares that clock, so clusters line up across the per-generator files),
@@ -340,42 +417,40 @@ const Slow = struct {
     /// CLOCK_MONOTONIC ns at which the exchange completed.
     at: u64,
     conn: u32,
-    /// Its latency in ns, saturated the way `Hist` saturates its samples.
-    lat: u32,
+    /// Its complete latency in ns; unlike the old histogram this is never
+    /// saturated to u32.
+    lat: u64,
     first: bool,
 };
 /// The slow line: above every steady p99.9 the Linode rig's zl4 rows read
 /// outside the mode (38–196 ms), below the mode itself.
 const SLOW_NS: u64 = 200 * 1_000_000;
-/// Consecutive slow completions closer than this belong to one cluster. A
-/// stall's samples complete within a few ms of each other; two scattered
-/// slow samples that happen to fall inside the gap make a two-sample
-/// cluster that its `n` and `span` still read as scattered.
-const SLOW_GAP_NS: u64 = 50 * 1_000_000;
+/// Consecutive slow completions no more than this far apart belong to one
+/// transitive cluster. This matches the validation contract's 100 ms window.
+const SLOW_GAP_NS: u64 = 100 * 1_000_000;
 /// Slow samples kept per run; past it only `dropped:` grows. 1.5 MiB. A
 /// run in the mode at one sample per thousand is a few hundred per
 /// generator; 15 s of nothing but 240 ms stalls at 256 in flight is about
 /// 16,000.
 const MAX_SLOW = 65_536;
-/// Cluster lines printed per run; the rest are counted on the header line.
-/// The rig's worst row for timeouts so far (403 over 16 generators) would
-/// be about 25 singletons per generator if every one of them were on its
-/// own; no row has printed these lines yet, so that is the bound, not a
-/// reading.
-const MAX_SLOW_LINES = 64;
-
 /// Index one past the cluster that starts at `i`: the run of samples each
 /// within `SLOW_GAP_NS` of the one before it. `slow` is in completion order
 /// by construction, so no sort is needed.
 fn clusterEnd(slow: []const Slow, i: usize) usize {
     var j = i + 1;
-    while (j < slow.len and slow[j].at - slow[j - 1].at < SLOW_GAP_NS) j += 1;
+    while (j < slow.len and slow[j].at - slow[j - 1].at <= SLOW_GAP_NS) j += 1;
     return j;
 }
 
-fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocator) !void {
+fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, backend: ?u32, request_evidence: bool, gpa: std.mem.Allocator) !void {
+    if (request_evidence) {
+        _ = try requestEvidence.budgetNs(size);
+        if (nconns > std.math.maxInt(u32)) return error.TooManyConnections;
+        if (nconns == 0 or secs == 0) return error.EmptyEvidenceRun;
+    }
+    const duration_ns = try std.math.mul(u64, secs, 1_000_000_000);
     const conns = try gpa.alloc(Conn, nconns);
-    const hist_mem = try gpa.alloc(u32, MAX_SAMPLES);
+    const hist_mem = try gpa.alloc(u64, MAX_SAMPLES);
     var hist = Hist{ .samples = hist_mem };
     // The same samples split by cohort: each connection's first exchange
     // versus everything after it (issue #45). A run of N connections
@@ -383,69 +458,168 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
     // whole-run p99.9 is read from inside that cohort, and reads it whenever
     // the cohort is slower than the steady tail — so the two are
     // reported apart, and `hist` above stays the whole run so every earlier
-    // number remains comparable. Past MAX_SAMPLES both drop silently, so the
-    // split describes the same samples as the whole run only below the cap.
-    const first_mem = try gpa.alloc(u32, nconns);
+    // number remains comparable. Once MAX_SAMPLES is reached, additional
+    // samples are counted as dropped, so the split describes the same samples
+    // as the whole run only below the cap;
+    // overflow is reported explicitly by the evidence output.
+    const first_mem = try gpa.alloc(u64, nconns);
     var first = Hist{ .samples = first_mem };
-    const steady_mem = try gpa.alloc(u32, MAX_SAMPLES);
+    const steady_mem = try gpa.alloc(u64, MAX_SAMPLES);
     var steady = Hist{ .samples = steady_mem };
     // The slow samples, in completion order (issue #64; the doc on `Slow`).
     const slow_mem = try gpa.alloc(Slow, MAX_SLOW);
     var slow_n: usize = 0;
     var slow_dropped: u64 = 0;
+    var no_request_mem: [0]RequestRecord = .{};
+    const request_mem: []RequestRecord = if (request_evidence)
+        try gpa.alloc(RequestRecord, REQUEST_TRACE_CAP)
+    else
+        &no_request_mem;
+    var request_trace = RequestTrace{
+        .rows = request_mem,
+        .size = size,
+        .run_cutoff_ns = 0,
+        .generator = generator orelse 0,
+        .backend = backend orelse 0,
+    };
+    var setup = requestEvidence.Setup{};
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
 
-    const ep: i32 = @intCast(linux.epoll_create1(0));
+    const ep_result = linux.epoll_create1(0);
+    if (linux.errno(ep_result) != .SUCCESS) return error.EpollCreateFailed;
+    const ep: i32 = @intCast(ep_result);
+    defer _ = linux.close(ep);
     var sa = addrOf(port);
 
+    var setup_errors: u64 = 0;
     for (conns, 0..) |*c, i| {
-        c.* = .{ .fd = tcpSocket() };
-        _ = linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
-        epollAdd(ep, c.fd, EPOLLOUT, i);
+        c.* = .{};
+        if (request_evidence) {
+            setup.attempted += 1;
+            const socket = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(socket) != .SUCCESS) {
+                setup.failed += 1;
+                setup_errors += 1;
+                continue;
+            }
+            c.fd = @intCast(socket);
+            var one: i32 = 1;
+            if (linux.errno(linux.setsockopt(c.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4)) != .SUCCESS) {
+                setup.failed += 1;
+                setup_errors += 1;
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                continue;
+            }
+        } else c.fd = tcpSocket();
+        const connected = linux.errno(linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)));
+        if (connected != .SUCCESS and connected != .INPROGRESS and connected != .AGAIN) {
+            if (request_evidence) setup.failed += 1;
+            setup_errors += 1;
+            _ = linux.close(c.fd);
+            c.fd = -1;
+            continue;
+        }
+        if (request_evidence) {
+            var event = linux.epoll_event{ .events = EPOLLOUT, .data = .{ .u64 = i } };
+            const added = linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, c.fd, &event);
+            if (linux.errno(added) != .SUCCESS) {
+                setup.failed += 1;
+                setup_errors += 1;
+                _ = linux.close(c.fd);
+                c.fd = -1;
+            }
+        } else epollAdd(ep, c.fd, EPOLLOUT, i);
     }
 
     var events: [MAX_EVENTS]linux.epoll_event = undefined;
-    const deadline = nowNs() + secs * 1_000_000_000;
+    const deadline = try std.math.add(u64, nowNs(), duration_ns);
+    request_trace.run_cutoff_ns = deadline;
     var completed: u64 = 0;
-    var errors: u64 = 0;
+    var window_completed: u64 = 0;
+    var errors: u64 = setup_errors;
     const t0 = nowNs();
 
-    while (nowNs() < deadline) {
-        const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
-        if (linux.errno(n) != .SUCCESS) continue;
+    while (true) {
+        const at = nowNs();
+        if (!request_trace.shouldContinue(at)) break;
+        var wait_ms: i32 = 200;
+        if (request_evidence) {
+            var wake_at: u64 = if (at < deadline) deadline else std.math.maxInt(u64);
+            for (conns) |*c| {
+                if (c.request.active) wake_at = @min(wake_at, c.request.deadline_ns);
+            }
+            wait_ms = requestEvidence.waitMillis(at, wake_at);
+        }
+        const waited = linux.epoll_wait(ep, &events, MAX_EVENTS, wait_ms);
+        const wait_error = linux.errno(waited);
+        if (wait_error == .INTR and !request_evidence) continue;
+        if (wait_error != .SUCCESS and wait_error != .INTR) return error.EpollWaitFailed;
+        // An interrupted evidence wait still runs the deadline sweep.
+        const n = if (wait_error == .INTR) 0 else waited;
         for (events[0..n]) |ev| {
             const idx: usize = @intCast(ev.data.u64);
             const c = &conns[idx];
             if (c.fd < 0) continue;
             if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                if (c.connecting) {
+                    if (request_evidence) setup.failed += 1;
+                } else {
+                    try recordRequestFailure(&request_trace, c, .{ .kind = .epoll, .code = @intCast(ev.events) });
+                }
                 errors += 1;
                 _ = linux.close(c.fd);
                 c.fd = -1;
                 continue;
             }
             if (c.connecting) {
+                if (request_evidence) {
+                    var socket_error: i32 = 0;
+                    var len: linux.socklen_t = @sizeOf(i32);
+                    const rc = linux.getsockopt(c.fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_error), &len);
+                    if (linux.errno(rc) != .SUCCESS or socket_error != 0) {
+                        setup.failed += 1;
+                        errors += 1;
+                        _ = linux.close(c.fd);
+                        c.fd = -1;
+                        continue;
+                    }
+                    setup.ready += 1;
+                }
                 c.connecting = false;
-                c.start = nowNs();
-                c.sent = 0;
-                c.got = 0;
+                // Readiness observation is not the kernel handshake timestamp.
+                if (!try beginRequest(&request_trace, c, idx, nowNs())) {
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    continue;
+                }
             }
             // write phase
             while (c.sent < size) {
                 const w = linux.write(c.fd, payload.ptr + c.sent, size - c.sent);
                 const we = linux.errno(w);
                 if (we == .AGAIN) break;
-                if (we != .SUCCESS) {
+                if (we == .INTR) {
+                    if (request_evidence and nowNs() >= c.request.deadline_ns) break;
+                    continue;
+                }
+                if (we != .SUCCESS or w == 0) {
+                    try recordRequestFailure(&request_trace, c, .{
+                        .kind = if (we == .SUCCESS) .write_zero else .write,
+                        .code = @intCast(@intFromEnum(we)),
+                    });
                     errors += 1;
                     _ = linux.close(c.fd);
                     c.fd = -1;
                     break;
                 }
                 c.sent += w;
+                if (request_evidence and c.sent < size and nowNs() >= c.request.deadline_ns) break;
             }
             if (c.fd < 0) continue;
             if (c.sent < size) {
-                epollMod(ep, c.fd, EPOLLOUT, idx);
+                if (!try rearmRequest(&request_trace, c, ep, EPOLLOUT, idx)) errors += 1;
                 continue;
             }
             // read phase
@@ -453,20 +627,31 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
                 const r = linux.read(c.fd, &buf, @min(buf.len, size - c.got));
                 const re = linux.errno(r);
                 if (re == .AGAIN) break;
+                if (re == .INTR) {
+                    if (request_evidence and nowNs() >= c.request.deadline_ns) break;
+                    continue;
+                }
                 if (re != .SUCCESS or r == 0) {
+                    try recordRequestFailure(&request_trace, c, .{
+                        .kind = if (re == .SUCCESS) .peer_eof else .read,
+                        .code = @intCast(@intFromEnum(re)),
+                    });
                     errors += 1;
                     _ = linux.close(c.fd);
                     c.fd = -1;
                     break;
                 }
                 c.got += r;
+                if (request_evidence and c.got < size and nowNs() >= c.request.deadline_ns) break;
             }
             if (c.fd < 0) continue;
             if (c.got < size) {
-                epollMod(ep, c.fd, EPOLLIN, idx);
+                if (!try rearmRequest(&request_trace, c, ep, EPOLLIN, idx)) errors += 1;
                 continue;
             }
             const done = nowNs();
+            if (request_evidence)
+                try request_trace.finish(&c.request, .completed, done, currentCpu(), .{});
             const lat = done - c.start;
             hist.add(lat);
             if (c.reqs == 0) first.add(lat) else steady.add(lat);
@@ -475,7 +660,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
                     slow_mem[slow_n] = .{
                         .at = done,
                         .conn = @intCast(idx),
-                        .lat = @intCast(@min(lat, std.math.maxInt(u32))),
+                        .lat = lat,
                         .first = c.reqs == 0,
                     };
                     slow_n += 1;
@@ -483,25 +668,73 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
             }
             c.reqs += 1;
             completed += 1;
-            c.start = nowNs();
+            if (request_evidence and done < deadline) window_completed += 1;
+            // Include the wait for the next writable event in steady latency.
+            if (!try beginRequest(&request_trace, c, idx, nowNs())) {
+                _ = linux.close(c.fd);
+                c.fd = -1;
+                continue;
+            }
             c.sent = 0;
             c.got = 0;
-            epollMod(ep, c.fd, EPOLLOUT, idx);
+            if (!try rearmRequest(&request_trace, c, ep, EPOLLOUT, idx)) errors += 1;
+        }
+        if (request_evidence) {
+            // Ready outcomes above retain their exact observation. Only requests
+            // still unresolved after this batch may expire as outstanding.
+            for (conns) |*c| {
+                if (c.fd < 0) continue;
+                const observed = nowNs();
+                if (c.connecting) {
+                    if (observed < deadline) continue;
+                    setup.outstanding += 1;
+                } else {
+                    if (!c.request.active or observed < c.request.deadline_ns) continue;
+                    if (!try request_trace.expire(&c.request, observed, currentCpu())) continue;
+                }
+                _ = linux.close(c.fd);
+                c.fd = -1;
+            }
         }
     }
-    const el = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    const stopped_at = nowNs();
+    for (conns) |*c| {
+        if (c.fd < 0) continue;
+        if (request_evidence) {
+            if (c.connecting) {
+                setup.outstanding += 1;
+            } else if (c.request.active) {
+                try request_trace.finish(&c.request, .outstanding, stopped_at, currentCpu(), .{});
+            }
+        }
+        _ = linux.close(c.fd);
+        c.fd = -1;
+    }
+    const elapsed_ns = if (request_evidence) duration_ns else stopped_at - t0;
+    const el = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
     hist.sort();
     first.sort();
     steady.sort();
     out("rr conns={d} size={d}: {d:.0} req/s  p50={d:.0}us p99={d:.0}us p99.9={d:.0}us  errors={d}", .{
         nconns,
         size,
-        @as(f64, @floatFromInt(completed)) / el,
+        @as(f64, @floatFromInt(if (request_evidence) window_completed else completed)) / el,
         hist.pct(0.50),
         hist.pct(0.99),
         hist.pct(0.999),
         errors,
     });
+    if (request_evidence)
+        out("rr-window duration:{d} cutoff:{d} stopped:{d} completed:{d} drain-completed:{d} drain-ns:{d} latency-cohort:all-admitted", .{
+            duration_ns, deadline, stopped_at, window_completed, completed - window_completed, stopped_at -| deadline,
+        });
+    if (hist.dropped != 0 or first.dropped != 0 or steady.dropped != 0)
+        out("rr-samples dropped:{d} whole:{d} first:{d} steady:{d}", .{
+            hist.dropped + first.dropped + steady.dropped,
+            hist.dropped,
+            first.dropped,
+            steady.dropped,
+        });
     // The split, on its own line with colon-separated keys. Every rig
     // script harvests the line above with `sed 's/.*p99=\([0-9]*\)us.*/'`
     // and folds each matching line into a worst-of; `p99:` matches none of
@@ -534,7 +767,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
         slow.len,
         slow_dropped,
         clusters,
-        @min(clusters, MAX_SLOW_LINES),
+        clusters,
         SLOW_GAP_NS / 1_000_000,
     });
     // Per connection, the 1-based id of the last cluster it was counted
@@ -544,13 +777,13 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
     @memset(seen, 0);
     var id: usize = 0;
     i = 0;
-    while (i < slow.len and id < MAX_SLOW_LINES) {
+    while (i < slow.len) {
         const j = clusterEnd(slow, i);
         id += 1;
         var n_first: usize = 0;
         var distinct: usize = 0;
-        var lo: u32 = std.math.maxInt(u32);
-        var hi: u32 = 0;
+        var lo: u64 = std.math.maxInt(u64);
+        var hi: u64 = 0;
         for (slow[i..j]) |s| {
             if (s.first) n_first += 1;
             if (seen[s.conn] != id) {
@@ -585,6 +818,11 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, gpa: std.mem.Allocato
             });
         }
         i = j;
+    }
+    if (request_evidence) {
+        var output_buffer: [4096]u8 = undefined;
+        var writer = std.Io.Writer{ .buffer = &output_buffer, .vtable = &.{ .drain = outputDrain } };
+        try request_trace.emit(&writer, @intCast(linux.getpid()), setup);
     }
 }
 
@@ -637,7 +875,7 @@ fn epollPwait2(ep: i32, events: [*]linux.epoll_event, ts: *const linux.timespec)
 fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(BurstConn, nconns);
     @memset(conns, .{});
-    var lat = Hist{ .samples = try gpa.alloc(u32, nconns) };
+    var lat = Hist{ .samples = try gpa.alloc(u64, nconns) };
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
 
@@ -890,7 +1128,7 @@ fn runBulk(port: u16, nconns: usize, total: usize, gpa: std.mem.Allocator) !void
 
 fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void {
     const conns = try gpa.alloc(Conn, parallel);
-    const hist_mem = try gpa.alloc(u32, MAX_SAMPLES);
+    const hist_mem = try gpa.alloc(u64, MAX_SAMPLES);
     var hist = Hist{ .samples = hist_mem };
     const msg = "ping";
 
@@ -948,6 +1186,8 @@ fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void
     out("churn parallel={d}: {d:.0} conn/s  p50={d:.0}us p99={d:.0}us  errors={d}", .{
         parallel, @as(f64, @floatFromInt(completed)) / el, hist.pct(0.50), hist.pct(0.99), errors,
     });
+    if (hist.dropped != 0)
+        out("churn-samples dropped:{d}", .{hist.dropped});
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1519,67 @@ fn rearm(ep: i32, c: *SlowConn, idx: usize, total: usize) void {
 
 // ---------------------------------------------------------------------------
 
+test "latency samples retain u64 values and report overflow" {
+    var storage: [1]u64 = undefined;
+    var hist = Hist{ .samples = &storage };
+    const large = @as(u64, std.math.maxInt(u32)) + 1;
+    hist.add(large);
+    hist.add(7);
+    try std.testing.expectEqual(@as(usize, 1), hist.n);
+    try std.testing.expectEqual(@as(u64, 1), hist.dropped);
+    try std.testing.expectEqual(large, hist.samples[0]);
+}
+
+test "portable request evidence regressions" {
+    std.testing.refAllDecls(requestEvidence);
+}
+
+test "steady timing and accounting precede writable readiness" {
+    var storage: [2]RequestRecord = undefined;
+    var trace = RequestTrace{ .rows = &storage, .size = 64, .run_cutoff_ns = 1000 };
+    var c = Conn{};
+    try std.testing.expect(try beginRequest(&trace, &c, 4, 100));
+    try trace.finish(&c.request, .completed, 150, -1, .{});
+    c.reqs += 1;
+    try std.testing.expect(try beginRequest(&trace, &c, 4, 151));
+    try std.testing.expectEqual(@as(u64, 151), c.start);
+    try std.testing.expectEqual(@as(u64, 2), trace.started);
+    try std.testing.expect(c.request.active);
+    try trace.finish(&c.request, .completed, 250, -1, .{});
+    try std.testing.expectEqual(@as(u64, 99), storage[1].latency_ns);
+    try std.testing.expect(!storage[1].first);
+    try std.testing.expect(!try beginRequest(&trace, &c, 4, 1000));
+
+    var disabled = RequestTrace{ .rows = &.{}, .size = 1, .run_cutoff_ns = 0 };
+    try std.testing.expect(try beginRequest(&disabled, &c, 4, 2000));
+    try std.testing.expectEqual(@as(u64, 2000), c.start);
+    try std.testing.expectEqual(@as(u64, 0), disabled.started);
+}
+
+test "evidence rearm errors terminate the request instead of silently waiting" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [1]RequestRecord = undefined;
+    var trace = RequestTrace{ .rows = &rows, .size = 64, .run_cutoff_ns = std.math.maxInt(u64) };
+    var c = Conn{};
+    try std.testing.expect(try beginRequest(&trace, &c, 0, nowNs()));
+    try std.testing.expect(!try rearmRequest(&trace, &c, -1, EPOLLIN, 0));
+    try std.testing.expectEqual(@as(usize, 1), trace.used);
+    try std.testing.expectEqual(requestEvidence.Status.failed, rows[0].status);
+    try std.testing.expectEqual(requestEvidence.FailureKind.epoll, rows[0].failure.kind);
+    try std.testing.expect(rows[0].failure.code != 0);
+    try std.testing.expectEqual(@as(u64, 0), trace.active);
+    try std.testing.expectEqual(@as(i32, -1), c.fd);
+}
+
+test "slow completion clusters use a transitive 100ms gap" {
+    const samples = [_]Slow{
+        .{ .at = 100, .conn = 1, .lat = SLOW_NS, .first = false },
+        .{ .at = 100 + SLOW_GAP_NS, .conn = 2, .lat = SLOW_NS, .first = false },
+        .{ .at = 100 + 2 * SLOW_GAP_NS, .conn = 3, .lat = SLOW_NS, .first = false },
+    };
+    try std.testing.expectEqual(@as(usize, 3), clusterEnd(&samples, 0));
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -1301,7 +1602,23 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const a3 = std.fmt.parseInt(u64, a3_given orelse "5", 10) catch 5;
 
     if (std.mem.eql(u8, mode, "rr")) {
-        runRr(port, a1, a2, a3, gpa) catch die("rr failed", .{});
+        var generator: ?u32 = null;
+        var backend: ?u32 = null;
+        var request_evidence = false;
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--generator-id")) {
+                generator = std.fmt.parseInt(u32, args.next() orelse die("--generator-id requires an integer", .{}), 10) catch
+                    die("bad --generator-id", .{});
+            } else if (std.mem.eql(u8, arg, "--backend-id")) {
+                backend = std.fmt.parseInt(u32, args.next() orelse die("--backend-id requires an integer", .{}), 10) catch
+                    die("bad --backend-id", .{});
+            } else if (std.mem.eql(u8, arg, "--request-evidence")) {
+                request_evidence = true;
+            } else die("unknown rr option {s}", .{arg});
+        }
+        if (request_evidence and (generator == null or backend == null))
+            die("--request-evidence requires --generator-id and --backend-id", .{});
+        runRr(port, a1, a2, a3, generator, backend, request_evidence, gpa) catch |err| die("rr failed: {s}", .{@errorName(err)});
     } else if (std.mem.eql(u8, mode, "bulk")) {
         runBulk(port, a1, a2, gpa) catch die("bulk failed", .{});
     } else if (std.mem.eql(u8, mode, "churn")) {

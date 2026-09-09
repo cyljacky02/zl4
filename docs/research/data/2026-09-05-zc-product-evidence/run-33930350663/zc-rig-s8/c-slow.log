@@ -1,0 +1,19 @@
+slowread t=1s sent=13887696 got=223232 stalled=1 held=0 done=0 errors=0
+slowread t=2s sent=13887696 got=223232 stalled=1 held=0 done=0 errors=0
+slowread t=3s sent=13887696 got=223232 stalled=1 held=0 done=0 errors=0
+slowread t=4s sent=13887696 got=223232 stalled=0 held=1 done=0 errors=0
+slowread t=5s sent=13887696 got=223232 stalled=0 held=1 done=0 errors=0
+slowread t=6s sent=13887696 got=223232 stalled=0 held=1 done=0 errors=0
+slowread holding 1 conns
+slowread t=7s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=8s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=9s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=10s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=11s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=12s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=13s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=14s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=15s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=16s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=17s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3
+slowread t=18s sent=13887696 got=223232 stalled=0 held=1 done=3 errors=3

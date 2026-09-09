@@ -1,0 +1,3 @@
+bulk conns=4 bytes=134217728: 1804 MB/s relayed in 0.60s  errors=0
+bulk conns=4 bytes=134217728: 1857 MB/s relayed in 0.58s  errors=0
+bulk conns=4 bytes=134217728: 1874 MB/s relayed in 0.57s  errors=0

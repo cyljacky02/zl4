@@ -15,6 +15,10 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const tcp = @import("tcp.zig");
 const udp = @import("udp.zig");
+const evidence = @import("evidence.zig");
+const evidence_linux = @import("evidence_linux.zig");
+pub const evidence_capacity = @import("build_options").evidence_events;
+pub const evidence_enabled = evidence_capacity != 0;
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -38,6 +42,7 @@ pub const Op = enum(u6) {
     udp_send_up,
     udp_send_cli,
     udp_close,
+    evidence_cancel,
 };
 
 /// Every submission carries its full identity in `user_data`: which object,
@@ -118,6 +123,8 @@ pub const Shared = struct {
     connect_ts: []linux.kernel_timespec,
     stop: *std.atomic.Value(bool),
     stats: []metrics.Stats,
+    evidence_dir: ?[]const u8 = null,
+    run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
 };
 
 // ---------------------------------------------------------------------------
@@ -155,6 +162,7 @@ pub const Worker = struct {
     cpu: u32,
     shared: *Shared,
     stats: *metrics.Stats,
+    trace: if (evidence_enabled) evidence_linux.Trace else void = if (evidence_enabled) .{} else {},
 
     ring: linux.IoUring = undefined,
     /// `io_uring_params.features` as reported at ring setup; consulted for
@@ -304,6 +312,12 @@ pub const Worker = struct {
         // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
+        // Pre-fault evidence on the assigned CPU, just like the receive arena.
+        // main exports it even when a later initialization step fails.
+        if (comptime evidence_enabled) {
+            self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
+            self.trace.recorder.run_id = self.shared.run_id;
+        }
 
         for (cfg.listeners) |*l| {
             if (l.proto == .tcp) self.has_tcp = true else self.has_udp = true;
@@ -425,19 +439,97 @@ pub const Worker = struct {
         });
         params.flags |= linux.IORING_SETUP_CQSIZE;
 
-        self.ring = linux.IoUring.init_params(cfg.sq_entries, &params) catch |e| {
+        self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
             // DEFER_TASKRUN/SINGLE_ISSUER need >= 6.0; retry without them.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
             var basic = std.mem.zeroInit(linux.io_uring_params, .{
                 .flags = linux.IORING_SETUP_CLAMP,
                 .sq_thread_idle = cfg.sqpoll_idle_ms,
             });
-            self.ring = try linux.IoUring.init_params(cfg.sq_entries, &basic);
+            self.ring = try self.setupRing(cfg.sq_entries, &basic);
             self.features = basic.features;
             self.ring_fallback = true;
             return;
         };
         self.features = params.features;
+    }
+
+    /// Zig 0.16 init_params mirror: only the syscall/outcome boundary differs.
+    /// Queue mapping remains in the standard library's public constructors.
+    pub fn setupRing(self: *Worker, entries: u16, p: *linux.io_uring_params) !linux.IoUring {
+        if (comptime !evidence_enabled) return linux.IoUring.init_params(entries, p);
+        const assert = std.debug.assert;
+        assert(self.trace.setup_attempts < 2);
+        const id = self.trace.setup_attempts;
+        self.trace.setup_attempts += 1;
+        var captured = evidence_linux.captureSnapshot(self.id, id, .setup);
+        defer captured.close(); // Namespace identity stays alive through setup/mapping.
+        captured.snapshot.setup = .{ .requested_flags = p.flags };
+        const observed = &captured.snapshot.setup.?;
+        defer {
+            captured.snapshot.end_ns = evidence_linux.nowNs();
+            self.trace.snapshots[id] = captured.snapshot;
+            _ = self.recordEvidence(.{ .kind = .ring_setup_attempt, .snapshot_id = id });
+        }
+        errdefer |err| observed.error_name = @errorName(err);
+        if (entries == 0) return error.EntriesZero;
+        if (!std.math.isPowerOfTwo(entries)) return error.EntriesNotPowerOfTwo;
+        assert(p.sq_entries == 0);
+        assert(p.cq_entries == 0 or p.flags & linux.IORING_SETUP_CQSIZE != 0);
+        assert(p.features == 0);
+        assert(p.wq_fd == 0 or p.flags & linux.IORING_SETUP_ATTACH_WQ != 0);
+        assert(p.resv[0] == 0);
+        assert(p.resv[1] == 0);
+        assert(p.resv[2] == 0);
+        observed.stage = .raw_setup;
+        observed.raw.begin_ns = evidence_linux.nowNs();
+        const res = linux.io_uring_setup(entries, p);
+        observed.raw.end_ns = evidence_linux.nowNs();
+        if (linux.errno(res) == .SUCCESS) {
+            observed.raw.value = @intCast(res);
+            observed.returned_flags = p.flags;
+            observed.returned_features = p.features;
+        } else observed.raw.errno = @intCast(@intFromEnum(linux.errno(res)));
+        switch (linux.errno(res)) {
+            .SUCCESS => {},
+            .FAULT => return error.ParamsOutsideAccessibleAddressSpace,
+            .INVAL => return error.ArgumentsInvalid,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOMEM => return error.SystemResources,
+            .PERM => return error.PermissionDenied,
+            .NOSYS => return error.SystemOutdated,
+            else => |errno| return @as(error{Unexpected}!linux.IoUring, posix.unexpectedErrno(errno)),
+        }
+        const fd: linux.fd_t = @intCast(res);
+        assert(fd >= 0);
+        errdefer _ = linux.close(fd);
+        observed.stage = .single_mmap;
+        if ((p.features & linux.IORING_FEAT_SINGLE_MMAP) == 0) return error.SystemOutdated;
+        assert(p.sq_entries != 0);
+        assert(p.cq_entries != 0);
+        assert(p.cq_entries >= p.sq_entries);
+        observed.stage = .submission_queue;
+        var sq = try linux.IoUring.SubmissionQueue.init(fd, p.*);
+        errdefer sq.deinit();
+        observed.stage = .completion_queue;
+        var cq = try linux.IoUring.CompletionQueue.init(fd, p.*, sq);
+        errdefer cq.deinit();
+        assert(sq.head.* == 0);
+        assert(sq.tail.* == 0);
+        assert(sq.mask == p.sq_entries - 1);
+        assert(sq.dropped.* == 0);
+        assert(sq.array.len == p.sq_entries);
+        assert(sq.sqes.len == p.sq_entries);
+        assert(sq.sqe_head == 0);
+        assert(sq.sqe_tail == 0);
+        assert(cq.head.* == 0);
+        assert(cq.tail.* == 0);
+        assert(cq.mask == p.cq_entries - 1);
+        assert(cq.overflow.* == 0);
+        assert(cq.cqes.len == p.cq_entries);
+        observed.stage = .complete;
+        return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
     pub fn deinit(self: *Worker) void {
@@ -514,10 +606,48 @@ pub const Worker = struct {
         return (self.reserve(1) orelse return null)[0];
     }
 
+    pub inline fn recordEvidence(self: *Worker, event: evidence.Event) ?u64 {
+        if (evidence_enabled) return self.trace.record(event);
+        return null;
+    }
+
+    pub fn recordTerminal(self: *Worker, kind: evidence.Kind) void {
+        if (comptime evidence_enabled) {
+            if (!self.trace.recorder.enabled) return;
+            std.debug.assert(kind == .worker_stopped or kind == .worker_init_failed);
+            var captured = evidence_linux.captureSnapshot(self.id, 2, .exit);
+            defer captured.close();
+            self.trace.snapshots[2] = captured.snapshot;
+            _ = self.recordEvidence(.{ .kind = kind, .snapshot_id = 2 });
+        }
+    }
+
     pub fn cancelByUserData(self: *Worker, ud: u64) void {
-        const s = self.sqe() orelse return;
+        const request = self.recordEvidence(.{ .kind = .cancel_requested, .target_user_data = ud });
+        const s = self.sqe() orelse {
+            _ = self.recordEvidence(.{ .kind = .cancel_submit_failed, .target_user_data = ud, .cause_sequence = request });
+            return;
+        };
         s.prep_cancel(ud, 0);
         s.user_data = (UD{ .op = .ignore }).pack();
+        if (evidence_enabled) {
+            if (self.recordEvidence(.{ .kind = .cancel_submitted, .target_user_data = ud, .cause_sequence = request })) |sequence| {
+                // A record is never reused. Capacity is u24, so every retained
+                // submission fits directly in idx without a connection ref.
+                s.user_data = (UD{ .op = .evidence_cancel, .idx = @intCast(sequence) }).pack();
+                const target = UD.unpack(ud);
+                if (target.op == .tcp_recv) {
+                    _ = self.recordEvidence(.{
+                        .kind = .receive_cancel_submitted,
+                        .connection = @intCast(target.idx),
+                        .generation = target.gen,
+                        .direction = target.dir,
+                        .target_user_data = ud,
+                        .cause_sequence = sequence,
+                    });
+                }
+            }
+        }
     }
 
     pub fn closeFdAsync(self: *Worker, fd: sys.fd_t, ud: UD) bool {
@@ -668,7 +798,7 @@ pub const Worker = struct {
                 const n = self.ring.copy_cqes(&cqes, 0) catch 0;
                 if (n == 0) break;
                 self.stats.cqes.add(n);
-                for (cqes[0..n]) |cqe| self.dispatch(cqe);
+                self.dispatchBatch(cqes[0..n]);
                 if (n < CQE_BATCH) break;
             }
 
@@ -699,10 +829,73 @@ pub const Worker = struct {
         _ = self.ring.submit() catch {};
     }
 
-    fn dispatch(self: *Worker, cqe: linux.io_uring_cqe) void {
+    /// Batch intake shared by the ring loop and deterministic fixtures. Every
+    /// completion here is already owned by userspace: one naming a provided
+    /// buffer occupies that buffer from the moment `copy_cqes` returned, not
+    /// from the moment it is dispatched. The census is therefore sampled
+    /// before any dispatch in the batch, because that instant is the batch's
+    /// physical-occupancy maximum — dispatch only trades intake for
+    /// ownership. A copied batch must not be dispatched any other way, or its
+    /// buffers stay invisible to occupancy accounting.
+    pub fn dispatchBatch(self: *Worker, cqes: []const linux.io_uring_cqe) void {
+        if (evidence_enabled) {
+            _ = self.recordEvidence(.{ .kind = .intake_copied, .intake = .{
+                .copied = @intCast(cqes.len),
+                .held = self.br.held,
+                .unpublished = self.br.pending,
+                .cq_ready = self.ring.cq_ready(),
+                .bundles = self.shared.cfg.recv_bundle,
+            } });
+        }
+        for (cqes) |cqe| self.dispatch(cqe);
+    }
+
+    /// Completion intake shared by the ring loop and deterministic fixtures.
+    /// Prefer `dispatchBatch`; a bare single completion is only equivalent
+    /// when intake and ownership coincide, which holds for one CQE alone.
+    pub fn dispatch(self: *Worker, cqe: linux.io_uring_cqe) void {
         const ud = UD.unpack(cqe.user_data);
+        var completion = evidence.Event{
+            .kind = .completion,
+            .user_data = cqe.user_data,
+            .result = cqe.res,
+            .cqe_flags = cqe.flags,
+        };
+        switch (ud.op) {
+            .tcp_connect, .tcp_close => {
+                completion.connection = @intCast(ud.idx);
+                completion.generation = ud.gen;
+            },
+            .tcp_recv => {
+                completion.connection = @intCast(ud.idx);
+                completion.generation = ud.gen;
+                completion.direction = ud.dir;
+                // Names the buffer this completion took physical ownership of
+                // at intake, so occupancy can retire it without the consumer
+                // decoding io_uring flag layouts.
+                if (evidence_enabled) completion.buffer_id = bufferOf(cqe);
+            },
+            .tcp_send => {
+                completion.connection = @intCast(ud.idx);
+                completion.generation = ud.gen;
+                completion.direction = ud.dir;
+                if (ud.aux != 0xFFFF) completion.slot = @intCast(ud.aux);
+            },
+            else => {},
+        }
+        if (comptime evidence_enabled) {
+            if (cqe.res == -@as(i32, @intFromEnum(linux.E.NOMEM))) {
+                const read = evidence_linux.readLimits();
+                completion.limit_read = read.value orelse if (read.errno) |errno| evidence.LimitRead.unavailable(errno) else .unknown;
+            }
+        }
+        _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
+            .evidence_cancel => {
+                if (evidence_enabled)
+                    _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
+            },
             .tick => self.onTick(cqe),
             .wake => self.onWake(cqe),
             .accept => self.onAccept(ud, cqe),
@@ -848,6 +1041,1011 @@ pub const Worker = struct {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+test "ENOMEM handling alone samples limits and terminal snapshot never touches a ring" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    // Undefined ring and shared state: ignored completions and exit may not
+    // inspect either. The limit is observed now, not at a prior kernel charge.
+    var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+    var records: [3]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(3, &records);
+    w.dispatch(.{ .user_data = 0, .res = 0, .flags = 0 });
+    w.dispatch(.{ .user_data = 0, .res = -12, .flags = 0 });
+    w.recordTerminal(.worker_init_failed);
+    const events = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(?evidence.LimitRead, null), events[0].event.limit_read);
+    try std.testing.expect(events[1].event.limit_read != null);
+    try std.testing.expectEqual(@as(?i32, -12), events[1].event.result);
+    try std.testing.expectEqual(@as(?u8, 2), events[2].event.snapshot_id);
+    try std.testing.expectEqual(@as(?u32, @intCast(linux.gettid())), w.trace.snapshots[2].tid.value);
+    try std.testing.expect(w.trace.snapshots[2].setup == null);
+    var absent = Worker{ .id = 4, .cpu = 0, .shared = undefined, .stats = &stats };
+    absent.recordTerminal(.worker_init_failed);
+    try std.testing.expectEqual(@as(usize, 0), absent.trace.recorder.used);
+}
+
+test "setup seam matches std constructor and records validation and raw setup outcomes" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+    var records: [2]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(3, &records);
+    var invalid = std.mem.zeroes(linux.io_uring_params);
+    try std.testing.expectError(error.EntriesZero, w.setupRing(0, &invalid));
+    try std.testing.expectEqual(evidence.Kind.ring_setup_attempt, w.trace.recorder.records()[0].event.kind);
+    try std.testing.expectEqualStrings("EntriesZero", w.trace.snapshots[0].setup.?.error_name.?);
+    try std.testing.expectEqual(@as(?i32, null), w.trace.snapshots[0].setup.?.raw.value);
+    invalid.flags = 1 << 31;
+    try std.testing.expectError(error.ArgumentsInvalid, w.setupRing(8, &invalid));
+    try std.testing.expectEqual(@as(?u16, 22), w.trace.snapshots[1].setup.?.raw.errno);
+    try std.testing.expectEqual(@as(?u8, 1), w.trace.recorder.records()[1].event.snapshot_id);
+}
+
+test "setup seam modern and basic queues are mapped usable and equivalent to std" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+    for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
+        var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
+        var reference = linux.IoUring.init_params(8, &reference_params) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => continue,
+            else => return err,
+        };
+        defer reference.deinit();
+        var stats = metrics.Stats{};
+        var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
+        var records: [1]evidence.Record = undefined;
+        w.trace.recorder = evidence.Recorder.init(3, &records);
+        var params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
+        var observed = try w.setupRing(8, &params);
+        defer observed.deinit();
+        try std.testing.expectEqual(reference.flags, observed.flags);
+        try std.testing.expectEqual(reference.features, observed.features);
+        try std.testing.expectEqual(reference.sq.sqes.len, observed.sq.sqes.len);
+        try std.testing.expectEqual(reference.cq.cqes.len, observed.cq.cqes.len);
+        for ([_]*linux.IoUring{ &reference, &observed }) |ring| {
+            const sqe = try ring.get_sqe();
+            sqe.prep_nop();
+            sqe.user_data = 123;
+            _ = try ring.submit_and_wait(1);
+            const cqe = try ring.copy_cqe();
+            try std.testing.expectEqual(@as(u64, 123), cqe.user_data);
+            try std.testing.expectEqual(@as(i32, 0), cqe.res);
+        }
+        try std.testing.expectEqual(@as(?u32, params.features), w.trace.snapshots[0].setup.?.returned_features);
+        try std.testing.expectEqual(@as(?i32, observed.fd), w.trace.snapshots[0].setup.?.raw.value);
+        try std.testing.expectEqual(@as(?[]const u8, null), w.trace.snapshots[0].setup.?.error_name);
+    }
+}
+
+test "evidence correlates a real cancel CQE to its exact target without a connection reference" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    var storage: [4]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+    // No SQE has this target, so the kernel must return ENOENT. There is no
+    // connection table: cancel completion must never dereference the target.
+    const target = (UD{ .op = .tcp_send, .idx = 42, .gen = 9, .dir = 1, .aux = 7 }).pack();
+    w.cancelByUserData(target);
+    _ = try w.ring.submit_and_wait(1);
+    const cqe = try w.ring.copy_cqe();
+    w.dispatch(cqe);
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 4), records.len);
+    try std.testing.expectEqual(evidence.Kind.cancel_requested, records[0].event.kind);
+    try std.testing.expectEqual(evidence.Kind.cancel_submitted, records[1].event.kind);
+    try std.testing.expectEqual(evidence.Kind.cancel_completed, records[3].event.kind);
+    try std.testing.expectEqual(@as(?u64, target), records[3].event.target_user_data);
+    try std.testing.expectEqual(@as(?u64, 2), records[3].event.cause_sequence);
+    try std.testing.expectEqual(@as(?i32, -2), records[3].event.result);
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "receive cancellation submission identifies its operation and direction" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    var storage: [3]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    const target = (UD{ .op = .tcp_recv, .idx = 11, .dir = 1, .gen = 5 }).pack();
+    w.cancelByUserData(target);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 3), records.len);
+    try std.testing.expectEqual(evidence.Kind.cancel_submitted, records[1].event.kind);
+    try std.testing.expectEqual(evidence.Kind.receive_cancel_submitted, records[2].event.kind);
+    try std.testing.expectEqual(@as(?u32, 11), records[2].event.connection);
+    try std.testing.expectEqual(@as(?u16, 5), records[2].event.generation);
+    try std.testing.expectEqual(@as(?u1, 1), records[2].event.direction);
+    try std.testing.expectEqual(@as(?u64, target), records[2].event.target_user_data);
+}
+
+test "dispatch emits connection-free evidence before recycling the connection" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 37, .state = .closing, .refs = 1 };
+    var storage: [2]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = c.gen }).pack();
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqual(evidence.Kind.completion, records[0].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[0].event.connection);
+    try std.testing.expectEqual(@as(?u16, 37), records[0].event.generation);
+    try std.testing.expectEqual(evidence.Kind.connection_free, records[1].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[1].event.connection);
+    try std.testing.expectEqual(@as(?u16, 37), records[1].event.generation);
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+    try std.testing.expectEqual(tcp.State.free, c.state);
+}
+
+test "kick emits the selected zero-copy slot and opcode" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{ .zerocopy_min = 1 };
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 12, .lid = 0, .fd_c = 1, .fd_u = 1, .state = .active };
+    w.br.take(0, 0, 128);
+    c.dirs[0] = .{ .head = 0, .tail = 0, .queued = 128 };
+    var storage: [1]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    tcp.kick(&w, ci, 0);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    try std.testing.expectEqual(evidence.Kind.send_selected, records[0].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[0].event.connection);
+    try std.testing.expectEqual(@as(?u16, 12), records[0].event.generation);
+    try std.testing.expectEqual(@as(?u1, 0), records[0].event.direction);
+    try std.testing.expectEqual(@as(?u8, 0), records[0].event.slot);
+    try std.testing.expectEqual(evidence.Opcode.send_zc, records[0].event.opcode.?);
+    try std.testing.expectEqual(@as(?u32, 128), records[0].event.payload_bytes);
+    try std.testing.expectEqual(@as(?u32, 128), records[0].event.whole_chain_bytes);
+    try std.testing.expectEqual(@as(?u16, 1), records[0].event.refs);
+}
+
+test "kick emits SENDMSG_ZC for a multi-buffer chain" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    try w.sendctx.init(1);
+    defer w.sendctx.deinit();
+
+    var lc = config.Listener{ .zerocopy_min = 1 };
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 14, .lid = 0, .fd_c = 1, .fd_u = 1, .state = .active };
+    w.br.take(0, 0, 128);
+    w.br.take(1, 0, 64);
+    w.br.next[0] = 1;
+    c.dirs[0] = .{ .head = 0, .tail = 1, .queued = 192 };
+    var storage: [1]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    tcp.kick(&w, ci, 0);
+
+    const record = w.trace.recorder.records()[0];
+    try std.testing.expectEqual(evidence.Kind.send_selected, record.event.kind);
+    try std.testing.expectEqual(evidence.Opcode.sendmsg_zc, record.event.opcode.?);
+    try std.testing.expectEqual(@as(?u32, 192), record.event.payload_bytes);
+    try std.testing.expectEqual(@as(?u32, 192), record.event.whole_chain_bytes);
+}
+
+test "dispatch emits a TCP send completion for its exact slot" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 21, .lid = 0, .state = .active, .refs = 1 };
+    c.dirs[1].flags.send_busy = true;
+    const slot = tcp.ZC_SLOTS - 1;
+    c.dirs[1].send_aux = slot;
+    var storage: [4]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
+    cqe.res = -@as(i32, @intCast(@intFromEnum(linux.E.CANCELED)));
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqual(evidence.Kind.send_completed, records[1].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[1].event.connection);
+    try std.testing.expectEqual(@as(?u16, 21), records[1].event.generation);
+    try std.testing.expectEqual(@as(?u1, 1), records[1].event.direction);
+    try std.testing.expectEqual(@as(?u8, slot), records[1].event.slot);
+    try std.testing.expectEqual(@as(?i32, -125), records[1].event.result);
+
+    c.refs = 1;
+    c.dirs[1].flags.send_busy = true;
+    var success = std.mem.zeroes(linux.io_uring_cqe);
+    success.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
+    success.res = 64;
+    success.flags = linux.IORING_CQE_F_MORE;
+    w.dispatch(success);
+    const all_records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 4), all_records.len);
+    try std.testing.expectEqual(evidence.Kind.send_completed, all_records[3].event.kind);
+    try std.testing.expectEqual(@as(?u32, 64), all_records[3].event.payload_bytes);
+}
+
+test "dispatch records notification completion and release separately" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 29, .lid = 0, .state = .active, .refs = 1 };
+    w.br.take(0, 0, 128);
+    w.br.take(1, 0, 64);
+    w.br.off[1] = 32;
+    w.br.len[1] = 32;
+    w.br.pin(1);
+    w.br.release(1);
+    c.dirs[0].zc[0] = 0;
+    c.dirs[0].zc_pin[0] = 1;
+    c.dirs[0].evidence_prefix[0] = 32;
+    c.dirs[0].zc_pending = 1;
+    c.dirs[0].queued = 128;
+    w.stats.zc_held_up.add(128);
+    var storage: [6]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+    cqe.flags = linux.IORING_CQE_F_NOTIF;
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 6), records.len);
+    try std.testing.expectEqual(evidence.Kind.notification_completed, records[1].event.kind);
+    try std.testing.expectEqual(evidence.Kind.buffer_released, records[2].event.kind);
+    try std.testing.expectEqual(@as(?u16, 0), records[2].event.buffer_id);
+    try std.testing.expectEqual(evidence.Ownership.ring, records[2].event.ownership.?);
+    try std.testing.expectEqual(@as(?u8, 1), records[2].event.zc_pin);
+    try std.testing.expectEqual(evidence.Kind.chain_released, records[3].event.kind);
+    try std.testing.expectEqual(@as(?u32, 128), records[3].event.whole_chain_bytes);
+    try std.testing.expectEqual(@as(?u8, 0), records[3].event.slot);
+    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, records[4].event.kind);
+    try std.testing.expectEqual(@as(?u16, 1), records[4].event.buffer_id);
+    try std.testing.expectEqual(@as(?u32, 32), records[4].event.partial_prefix_bytes);
+    try std.testing.expectEqual(evidence.Ownership.ring, records[4].event.ownership.?);
+    try std.testing.expectEqual(evidence.Kind.notification_released, records[5].event.kind);
+    try std.testing.expectEqual(@as(?u8, 0), records[5].event.slot);
+    try std.testing.expectEqual(@as(?u32, 128), records[5].event.whole_chain_bytes);
+    try std.testing.expectEqual(@as(?u8, 0), records[4].event.pin_count);
+    try std.testing.expectEqual(@as(?u8, 0), records[5].event.zc_pending);
+    try std.testing.expect(w.br.flush());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch records full-buffer ownership in the zero-copy chain" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 30, .lid = 0, .state = .closing, .refs = 1 };
+    w.br.take(4, 0, 128);
+    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    var storage: [4]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+    cqe.res = 128;
+    cqe.flags = linux.IORING_CQE_F_MORE;
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(evidence.Kind.buffer_owned, records[2].event.kind);
+    try std.testing.expectEqual(@as(?u16, 4), records[2].event.buffer_id);
+    try std.testing.expectEqual(evidence.Ownership.zc_held, records[2].event.ownership.?);
+    try std.testing.expectEqual(@as(?u8, 0), records[2].event.slot);
+    try std.testing.expectEqual(@as(?u32, 128), records[2].event.payload_bytes);
+    try std.testing.expectEqual(@as(?u8, 1), records[2].event.zc_pending);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch records the buffer and partial prefix pinned by a send" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 31, .lid = 0, .state = .closing, .refs = 1 };
+    w.br.take(4, 0, 128);
+    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    var storage: [4]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+    cqe.res = 32;
+    cqe.flags = linux.IORING_CQE_F_MORE;
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(evidence.Kind.buffer_pinned, records[2].event.kind);
+    try std.testing.expectEqual(@as(?u16, 4), records[2].event.buffer_id);
+    try std.testing.expectEqual(@as(?u32, 32), records[2].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 1), records[2].event.pin_count);
+    try std.testing.expectEqual(@as(?u8, 1), records[2].event.zc_pin);
+    try std.testing.expectEqual(evidence.Ownership.partial_prefix, records[2].event.ownership.?);
+    try std.testing.expectEqual(@as(?u8, 1), records[2].event.zc_pending);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch retains a drained buffer until both partial-prefix notifications release it" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 32, .lid = 0, .state = .active, .refs = 1 };
+    w.br.take(4, 0, 128);
+    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    var storage: [24]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+    cqe.res = 32;
+    cqe.flags = linux.IORING_CQE_F_MORE;
+    w.dispatch(cqe);
+    c.refs += 1;
+    c.dirs[0].flags.send_busy = true;
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
+    cqe.res = 16;
+    w.dispatch(cqe);
+
+    // A copying send drains the suffix, but both earlier prefixes still pin it.
+    c.refs += 1;
+    c.dirs[0].flags.send_busy = true;
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF }).pack();
+    cqe.res = 80;
+    cqe.flags = 0;
+    w.dispatch(cqe);
+    const drained = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 9), drained.len);
+    try std.testing.expectEqual(evidence.Kind.buffer_release_deferred, drained[8].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.partial_prefix, drained[8].event.ownership.?);
+    try std.testing.expectEqual(@as(?u32, 48), drained[8].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 2), drained[8].event.pin_count);
+
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+    cqe.res = 0;
+    cqe.flags = linux.IORING_CQE_F_NOTIF;
+    w.dispatch(cqe);
+    const first = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 13), first.len);
+    try std.testing.expectEqual(@as(?u32, 32), first[10].event.partial_prefix_bytes);
+    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, first[11].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.partial_prefix, first[11].event.ownership.?);
+    try std.testing.expectEqual(@as(?u32, 32), first[11].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 1), first[11].event.pin_count);
+    try std.testing.expectEqual(@as(?u8, 2), first[11].event.zc_pin);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
+    w.dispatch(cqe);
+    const last = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 17), last.len);
+    try std.testing.expectEqual(@as(?u32, 16), last[14].event.partial_prefix_bytes);
+    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, last[15].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.ring, last[15].event.ownership.?);
+    try std.testing.expectEqual(@as(?u16, 4), last[15].event.buffer_id);
+    try std.testing.expectEqual(@as(?u32, 16), last[15].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 0), last[15].event.pin_count);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch preserves ownership when a partial pin and a later held chain release in either order" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    for ([_][2]u16{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var stats = metrics.Stats{};
+        var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+        w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+        defer w.ring.deinit();
+        w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+        defer w.br.deinit();
+        try w.conns.init(1);
+        defer w.conns.deinit();
+
+        var lc = config.Listener{};
+        var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+        w.listeners = &listeners;
+        const ci = w.conns.alloc().?;
+        const c = w.conns.at(ci);
+        c.* = .{ .gen = 34, .lid = 0, .state = .active, .refs = 1 };
+        w.br.take(4, 0, 128);
+        c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+        var storage: [24]evidence.Record = undefined;
+        w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+        var cqe = std.mem.zeroes(linux.io_uring_cqe);
+        cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
+        cqe.res = 32;
+        cqe.flags = linux.IORING_CQE_F_MORE;
+        w.dispatch(cqe);
+        c.refs += 1;
+        c.dirs[0].flags.send_busy = true;
+        cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
+        cqe.res = 96;
+        w.dispatch(cqe);
+        const held = w.trace.recorder.records();
+        try std.testing.expectEqual(@as(usize, 6), held.len);
+        try std.testing.expectEqual(evidence.Ownership.zc_held, held[5].event.ownership.?);
+        try std.testing.expectEqual(@as(?u32, 32), held[5].event.partial_prefix_bytes);
+
+        cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = order[0] }).pack();
+        cqe.res = 0;
+        cqe.flags = linux.IORING_CQE_F_NOTIF;
+        w.dispatch(cqe);
+        const retained = w.trace.recorder.records()[8].event;
+        try std.testing.expectEqual(@as(?u16, 4), retained.buffer_id);
+        if (order[0] == 0) {
+            try std.testing.expectEqual(evidence.Kind.buffer_unpinned, retained.kind);
+            try std.testing.expectEqual(evidence.Ownership.zc_held, retained.ownership.?);
+            try std.testing.expectEqual(@as(?u8, 0), retained.pin_count);
+        } else {
+            try std.testing.expectEqual(evidence.Kind.buffer_release_deferred, retained.kind);
+            try std.testing.expectEqual(evidence.Ownership.partial_prefix, retained.ownership.?);
+            try std.testing.expectEqual(@as(?u32, 32), retained.partial_prefix_bytes);
+            try std.testing.expectEqual(@as(?u8, 1), retained.pin_count);
+        }
+        try std.testing.expectEqual(@as(u32, 63), w.br.available());
+
+        cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = order[1] }).pack();
+        w.dispatch(cqe);
+        const released = w.trace.recorder.records();
+        try std.testing.expectEqual(@as(usize, 15), released.len);
+        try std.testing.expectEqual(evidence.Ownership.ring, released[if (order[0] == 0) 12 else 13].event.ownership.?);
+        try std.testing.expectEqual(@as(u32, 64), w.br.available());
+        try std.testing.expectEqual(@as(?u8, 0), released[14].event.zc_pending);
+        try std.testing.expect(w.trace.recorder.summary().loss_free);
+    }
+}
+
+test "stale notification completion is classified without dereferencing the freed connection" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    const ci = w.conns.alloc().?;
+    w.conns.free(ci);
+    var storage: [2]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = 0, .aux = 0 }).pack();
+    cqe.flags = linux.IORING_CQE_F_NOTIF;
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqual(evidence.Kind.completion, records[0].event.kind);
+    try std.testing.expectEqual(evidence.Kind.notification_completed, records[1].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[1].event.connection);
+    try std.testing.expectEqual(@as(?u16, 0), records[1].event.generation);
+    try std.testing.expectEqual(@as(?u8, 0), records[1].event.slot);
+    try std.testing.expectEqual(@as(u64, 1), stats.stale_free.get());
+}
+
+test "stale receive buffer cleanup retains the old generation and signed error result" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    for ([_]i32{ 64, -125 }) |result| {
+        var stats = metrics.Stats{};
+        var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
+        defer cfg.deinit();
+        var stop = std.atomic.Value(bool).init(false);
+        var shared = Shared{
+            .cfg = &cfg,
+            .groups = &.{},
+            .backend_sa = &.{},
+            .backend_salen = &.{},
+            .connect_ts = &.{},
+            .stop = &stop,
+            .stats = &.{},
+        };
+        var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+        w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+        defer w.ring.deinit();
+        w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+        defer w.br.deinit();
+        try w.conns.init(1);
+        defer w.conns.deinit();
+        const ci = w.conns.alloc().?;
+        w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+        var storage: [3]evidence.Record = undefined;
+        w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+        var cqe = std.mem.zeroes(linux.io_uring_cqe);
+        cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 37, .dir = 1 }).pack();
+        cqe.res = result;
+        cqe.flags = linux.IORING_CQE_F_BUFFER;
+        w.dispatch(cqe);
+
+        const records = w.trace.recorder.records();
+        try std.testing.expectEqual(@as(usize, 3), records.len);
+        try std.testing.expectEqual(@as(?i32, result), records[0].event.result);
+        try std.testing.expectEqual(evidence.Kind.buffer_owned, records[1].event.kind);
+        try std.testing.expectEqual(evidence.Kind.buffer_released, records[2].event.kind);
+        for (records[1..]) |record| {
+            try std.testing.expectEqual(@as(?u16, 0), record.event.buffer_id);
+            try std.testing.expectEqual(@as(?u16, 37), record.event.generation);
+            try std.testing.expectEqual(@as(?u1, 1), record.event.direction);
+            try std.testing.expectEqual(@as(?u16, null), record.event.refs);
+            // An error CQE's buffer carries no payload, reported as zero.
+            try std.testing.expectEqual(@as(?u32, if (result == 64) 64 else 0), record.event.payload_bytes);
+        }
+        try std.testing.expectEqual(evidence.Ownership.ring, records[2].event.ownership.?);
+        try std.testing.expectEqual(@as(u32, 64), w.br.available());
+        try std.testing.expect(w.trace.recorder.summary().loss_free);
+
+        // The records this path emits must be classifiable: a stale error
+        // CQE carrying a buffer must not invalidate the retention summary.
+        var tracker = evidence.OwnershipTracker.init(std.testing.allocator);
+        defer tracker.deinit();
+        for (records) |record| try tracker.apply(record);
+        try std.testing.expectEqual(@as(u64, 0), tracker.summary().invalid_events);
+        try std.testing.expectEqual(@as(u32, 0), tracker.summary().current_union_buffers);
+    }
+}
+
+test "a copied batch holds every buffer it names before dispatch retires them" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
+    defer cfg.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = Shared{
+        .cfg = &cfg,
+        .groups = &.{},
+        .backend_sa = &.{},
+        .backend_salen = &.{},
+        .connect_ts = &.{},
+        .stop = &stop,
+        .stats = &.{},
+    };
+    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    const ci = w.conns.alloc().?;
+    w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+    var storage: [8]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    // Two already-completed closing receives in one batch. Each is retired
+    // inside its own dispatch, so ownership peaks never see them together.
+    var batch: [2]linux.io_uring_cqe = undefined;
+    for (&batch, 0..) |*cqe, i| {
+        cqe.* = std.mem.zeroes(linux.io_uring_cqe);
+        cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 37, .dir = 0 }).pack();
+        cqe.res = 64;
+        cqe.flags = linux.IORING_CQE_F_BUFFER | (@as(u32, @intCast(i)) << linux.IORING_CQE_BUFFER_SHIFT);
+    }
+    w.dispatchBatch(&batch);
+
+    const records = w.trace.recorder.records();
+    // The census must precede every completion it accounts for.
+    try std.testing.expectEqual(evidence.Kind.intake_copied, records[0].event.kind);
+    try std.testing.expectEqual(@as(u16, 2), records[0].event.intake.?.copied);
+    try std.testing.expectEqual(@as(u32, 0), records[0].event.intake.?.held);
+    try std.testing.expectEqual(@as(u16, 0), records[0].event.intake.?.unpublished);
+    try std.testing.expect(!records[0].event.intake.?.bundles);
+
+    var tracker = evidence.OccupancyTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    for (records) |record| try tracker.apply(record);
+    const summary = tracker.summary();
+    try std.testing.expectEqual(@as(u32, 1), summary.ownership.union_peak.buffers);
+    try std.testing.expectEqual(@as(u32, 2), summary.physical_peak.buffers);
+    try std.testing.expectEqual(@as(u64, 1), summary.batches);
+    try std.testing.expectEqual(@as(u64, 0), summary.framing_errors);
+    try std.testing.expect(summary.established);
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch preserves zero-copy snapshots across receive pause and cancellation" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
+    defer cfg.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = Shared{
+        .cfg = &cfg,
+        .groups = &.{},
+        .backend_sa = &.{},
+        .backend_salen = &.{},
+        .connect_ts = &.{},
+        .stop = &stop,
+        .stats = &.{},
+    };
+    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{ .recv_high = 128 };
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 39, .lid = 0, .state = .active, .refs = 3 };
+    w.br.take(4, 0, 128);
+    w.br.off[4] = 32;
+    w.br.len[4] = 96;
+    w.br.pin(4);
+    c.dirs[1] = .{
+        .head = 4,
+        .tail = 4,
+        .queued = 96,
+        .zc_pending = 3,
+        .zc_failed = 2,
+        .flags = .{ .recv_armed = true },
+    };
+    c.dirs[1].zc_pin[0] = 4;
+    c.dirs[1].evidence_prefix[0] = 32;
+    var storage: [16]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = receive;
+    cqe.res = 64;
+    cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE;
+    w.dispatch(cqe);
+    cqe.res = 64;
+    cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE | (1 << linux.IORING_CQE_BUFFER_SHIFT);
+    w.dispatch(cqe);
+    cqe.res = -125;
+    cqe.flags = 0;
+    w.dispatch(cqe);
+
+    var pauses: usize = 0;
+    var arrivals: usize = 0;
+    var pause_sequence: ?u64 = null;
+    for (w.trace.recorder.records()) |record| {
+        const event = record.event;
+        if (event.kind != .pause_requested and event.kind != .receive_after_pause) continue;
+        if (event.kind == .pause_requested) {
+            pauses += 1;
+            pause_sequence = record.sequence;
+            try std.testing.expectEqual(@as(?u16, 3), event.refs);
+        } else {
+            arrivals += 1;
+            try std.testing.expectEqual(@as(?u64, pause_sequence.?), event.cause_sequence);
+            if (event.payload_bytes) |payload| {
+                try std.testing.expectEqual(@as(?u16, 3), event.refs);
+                try std.testing.expectEqual(@as(?u16, 1), event.buffer_id);
+                try std.testing.expectEqual(@as(u32, 64), payload);
+                try std.testing.expectEqual(evidence.Ownership.queued, event.ownership.?);
+                try std.testing.expectEqual(@as(?i32, 64), event.result);
+            } else {
+                try std.testing.expectEqual(@as(?u16, 2), event.refs);
+                try std.testing.expectEqual(@as(?u16, null), event.buffer_id);
+                try std.testing.expectEqual(@as(?i32, -125), event.result);
+                try std.testing.expectEqual(@as(?evidence.Ownership, null), event.ownership);
+            }
+        }
+        try std.testing.expectEqual(@as(?u32, ci), event.connection);
+        try std.testing.expectEqual(@as(?u16, 39), event.generation);
+        try std.testing.expectEqual(@as(?u1, 1), event.direction);
+        try std.testing.expectEqual(@as(?u8, 3), event.zc_pending);
+        try std.testing.expectEqual(@as(?u8, 2), event.zc_failed);
+        try std.testing.expectEqual(@as(?u8, 1), event.zc_pin);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pauses);
+    try std.testing.expectEqual(@as(usize, 2), arrivals);
+
+    var cancel_events: usize = 0;
+    for (w.trace.recorder.records()) |record| {
+        const event = record.event;
+        if (event.kind != .receive_cancel_submitted) continue;
+        cancel_events += 1;
+        try std.testing.expectEqual(@as(?u32, ci), event.connection);
+        try std.testing.expectEqual(@as(?u16, 39), event.generation);
+        try std.testing.expectEqual(@as(?u1, 1), event.direction);
+        try std.testing.expectEqual(@as(?u64, receive), event.target_user_data);
+        try std.testing.expect(event.cause_sequence != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), cancel_events);
+    try std.testing.expectEqual(@as(u32, 61), w.br.available());
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "dispatch retains pause correlation through send-driven unpause until a new receive" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
+    defer cfg.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = Shared{
+        .cfg = &cfg,
+        .groups = &.{},
+        .backend_sa = &.{},
+        .backend_salen = &.{},
+        .connect_ts = &.{},
+        .stop = &stop,
+        .stats = &.{},
+    };
+    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+    defer w.br.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    const source = try sys.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    defer sys.closeFd(source);
+    var lc = config.Listener{ .recv_high = 128 };
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    // Forged completions exercise the real dispatch path. The source socket
+    // permits actual rearm SQE preparation; no receive is submitted to Linux.
+    // The absent destination prevents kick from submitting another send.
+    c.* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 2, .fd_u = source };
+    c.dirs[1].flags = .{ .recv_armed = true, .send_busy = true };
+    var storage: [32]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+    const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = receive;
+    cqe.res = 128;
+    cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE;
+    w.dispatch(cqe);
+    try std.testing.expect(c.dirs[1].flags.paused);
+
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .dir = 1, .aux = 0xFFFF }).pack();
+    cqe.flags = 0;
+    w.dispatch(cqe);
+    try std.testing.expect(!c.dirs[1].flags.paused);
+    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    try std.testing.expectEqual(@as(u32, 0), c.dirs[1].queued);
+
+    cqe.user_data = receive;
+    cqe.res = 32;
+    cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE | (1 << linux.IORING_CQE_BUFFER_SHIFT);
+    w.dispatch(cqe);
+    cqe.res = -125;
+    cqe.flags = 0;
+    w.dispatch(cqe);
+    // The terminal CQE rearms a genuinely new receive. Its arrival must not
+    // inherit the old pause, even though the encoded user_data is identical.
+    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    cqe.res = 32;
+    cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE | (2 << linux.IORING_CQE_BUFFER_SHIFT);
+    w.dispatch(cqe);
+
+    var pause_sequence: ?u64 = null;
+    var arrivals: usize = 0;
+    for (w.trace.recorder.records()) |record| {
+        const event = record.event;
+        if (event.kind == .pause_requested) {
+            try std.testing.expectEqual(@as(?u64, null), pause_sequence);
+            pause_sequence = record.sequence;
+        }
+        if (event.kind != .receive_after_pause) continue;
+        try std.testing.expect(pause_sequence != null);
+        try std.testing.expectEqual(pause_sequence, event.cause_sequence);
+        try std.testing.expectEqual(@as(?u32, ci), event.connection);
+        try std.testing.expectEqual(@as(?u16, 41), event.generation);
+        try std.testing.expectEqual(@as(?u1, 1), event.direction);
+        switch (arrivals) {
+            0 => {
+                try std.testing.expectEqual(@as(?i32, 32), event.result);
+                try std.testing.expectEqual(@as(?u16, 1), event.buffer_id);
+                try std.testing.expectEqual(@as(?evidence.Ownership, .queued), event.ownership);
+            },
+            1 => {
+                try std.testing.expectEqual(@as(?i32, -125), event.result);
+                try std.testing.expectEqual(@as(?u16, null), event.buffer_id);
+            },
+            else => return error.UnexpectedPauseAttribution,
+        }
+        arrivals += 1;
+    }
+    try std.testing.expect(pause_sequence != null);
+    try std.testing.expectEqual(@as(usize, 2), arrivals);
+    try std.testing.expect(w.trace.recorder.summary().loss_free);
+}
+
+test "closing paused receives retain per-buffer arrival evidence before release" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    inline for (.{ false, true }) |bundled| {
+        var stats = metrics.Stats{};
+        var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = bundled };
+        defer cfg.deinit();
+        var stop = std.atomic.Value(bool).init(false);
+        var shared = Shared{
+            .cfg = &cfg,
+            .groups = &.{},
+            .backend_sa = &.{},
+            .backend_salen = &.{},
+            .connect_ts = &.{},
+            .stop = &stop,
+            .stats = &.{},
+        };
+        var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats };
+        w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+        defer w.ring.deinit();
+        w.br.init(w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
+        defer w.br.deinit();
+        try w.conns.init(1);
+        defer w.conns.deinit();
+        const ci = w.conns.alloc().?;
+        const c = w.conns.at(ci);
+        c.* = .{ .gen = 4, .state = .closing, .refs = 2 };
+        c.dirs[0].flags = .{ .paused = true, .recv_armed = true };
+        var storage: [16]evidence.Record = undefined;
+        w.trace.recorder = evidence.Recorder.init(0, &storage);
+        const pause = w.recordEvidence(.{ .kind = .pause_requested, .connection = ci, .generation = c.gen, .direction = 0 }).?;
+        c.dirs[0].evidence_pause_sequence = @intCast(pause);
+        var cqe = std.mem.zeroes(linux.io_uring_cqe);
+        cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 0 }).pack();
+        cqe.res = if (bundled) 5000 else 64;
+        cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE;
+        w.dispatch(cqe);
+
+        var tracker = evidence.OwnershipTracker.init(std.testing.allocator);
+        defer tracker.deinit();
+        var arrivals: usize = 0;
+        for (w.trace.recorder.records()) |record| {
+            try tracker.apply(record);
+            if (record.event.kind != .receive_after_pause) continue;
+            try std.testing.expectEqual(@as(?u16, @intCast(arrivals)), record.event.buffer_id);
+            try std.testing.expectEqual(@as(?u32, if (!bundled) 64 else if (arrivals == 0) 4096 else 904), record.event.payload_bytes);
+            try std.testing.expectEqual(@as(?i32, cqe.res), record.event.result);
+            try std.testing.expectEqual(@as(?u64, pause), record.event.cause_sequence);
+            // The observation occurs while the just-arrived buffer is held.
+            try std.testing.expectEqual(@as(u32, 1), tracker.summary().current_union_buffers);
+            arrivals += 1;
+        }
+        try std.testing.expectEqual(@as(usize, if (bundled) 2 else 1), arrivals);
+        try std.testing.expectEqual(@as(u32, 0), tracker.summary().current_union_buffers);
+        try std.testing.expectEqual(@as(u64, 0), tracker.summary().invalid_events);
+        try std.testing.expect(w.trace.recorder.summary().loss_free);
+    }
+}
+
+test "dispatch classifies a receive completion that arrives after pause" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 33, .lid = 0, .state = .active, .refs = 1 };
+    c.dirs[1].flags.recv_armed = true;
+    c.dirs[1].flags.paused = true;
+    var storage: [2]evidence.Record = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &storage);
+
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = c.gen }).pack();
+    cqe.res = 0;
+    w.dispatch(cqe);
+
+    const records = w.trace.recorder.records();
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqual(evidence.Kind.receive_after_pause, records[1].event.kind);
+    try std.testing.expectEqual(@as(?u32, ci), records[1].event.connection);
+    try std.testing.expectEqual(@as(?u16, 33), records[1].event.generation);
+    try std.testing.expectEqual(@as(?u1, 1), records[1].event.direction);
+    try std.testing.expectEqual(@as(?i32, 0), records[1].event.result);
+}
 
 test "user_data round-trips every field" {
     const ud = UD{ .idx = 0xABCDEF, .op = .tcp_send, .dir = 1, .gen = 0x1234, .aux = 0x9876 };
