@@ -71,6 +71,14 @@ pub fn build(b: *std.Build) void {
     benchmark_test_step.dependOn(&b.addRunArtifact(benchmark_tests).step);
     test_step.dependOn(benchmark_test_step);
     test_compile_step.dependOn(&benchmark_tests.step);
+    // Issue 77 A7 store durability fixtures: Linux-only, skipped elsewhere.
+    const validation_store_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/validation_store.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
+    test_compile_step.dependOn(&validation_store_tests.step);
     const evidence_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/evidence.zig"),
         .target = b.graph.host,
@@ -91,6 +99,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(payload_tests).step);
+    // Issue 77 A7 foundation: identity, schemas, reason registry, classifier (portable).
+    const validation_manifest_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/validation_manifest.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(validation_manifest_tests).step);
     const analyzer_module = b.createModule(.{
         .root_source_file = b.path("bench/evidence.zig"),
         .target = b.graph.host,

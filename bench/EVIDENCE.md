@@ -400,6 +400,109 @@ leave an empty artifact, and must be treated as incomplete evidence. The
 silent-peer recovery rows will require an additional live capture mechanism;
 this exit-only adapter cannot establish their pending-notification history.
 
+## Validation Attempt Store (A7 foundation)
+
+`bench/validation_manifest.zig` (portable) and `bench/validation_store.zig`
+(Linux durability) are the Issue 77 Step 2B A7 foundation. They record what a
+validation attempt declared, observed and collected, and they classify one
+attempt at a time. They contain no runner or supervisor, compute no medians,
+ratios, effective attempts or comparison-set verdicts, contain no A1–A6
+producers or verifiers, and cannot express a product decision: every result
+carries the literal `product_decision: "not-derived-by-a7"` and a reader
+rejects anything else. Nothing here has been run against a validation row.
+
+Identity. A row is the SHA-256 of
+`"zl4.issue77.row-spec.v1\0" || canonical_json(row_spec)` where the canonical
+form is `std.json` output in declared field order with no whitespace, enums as
+tag strings, exact integers and explicit `null`s. The row specification holds
+every distinction that forbids reuse of a measurement: family, comparison
+purpose and set, role, workload/shape and concurrency, contender, threshold
+semantics, effective configuration (including zero-copy on/off and
+`zerocopy_min`), CPU placement, memlock case, kernel cell, round/order and
+required evidence/tools. The authoritative `row_id` is
+`r<6-digit ordinal>-<16 hex of the digest>`; the human slug is diagnostic
+only. An attempt is `run_id/row_id/attempt_no`; there is no random attempt
+nonce. Readers recompute every digest and reject mismatches.
+
+Cohort. One run binds one source commit, dirty flag, Zig version and evidence
+build capacity. Every observed binary must reconcile to it; the only
+permitted compile-time contender difference is `experimental_zc_slots`, which
+must equal the row's contender layout. Zero-copy enablement and threshold are
+runtime configuration reconciled field by field against the captured effective
+configuration, never a cohort exception.
+
+Artifacts. `run.json`, `manifest.json` (declared once: identity, row spec,
+supersession, assigned invocation identities such as A8 `payload-run-id`),
+`arming.json` (published once when armed: binaries, host with `boot_id`,
+actors with observed identities such as the proxy `process.json` `run_id`,
+effective configuration, clock anchors) and `result.json` are write-once,
+published as `tmp` + fsync + `RENAME_NOREPLACE` + directory fsync.
+`milestones.jsonl` is append-only with dense sequence numbers and ends at
+`collected` or `aborted`; there is no `classified` milestone. Raw producer
+files may be created and appended while the actor is live and are frozen when
+`collected` hashes them; later divergence is invalid evidence. A missing
+`result.json` means unclassified; `.tmp` leftovers are reported and never
+read; re-derivations are numbered `result.<k>.json` with an adjacent
+`supersedes_result`. Parsing is strict: schema name and version are checked
+first and unknown fields in a known version are rejected.
+
+Supersession. The store only records attempts. A new attempt in the same run
+may follow an `invalid`, `unestablished` or `aborted` attempt (with a reason);
+declaring over an unclassified attempt or over a valid `failed`/`pass`
+attempt is refused. Correcting a valid failure requires a new run cohort.
+Selecting an effective attempt, and the contract's no-rerun-until-preferred
+rule, belong to the later comparison layer.
+
+Reasons. Registry version 1 is a finite table of `zl4.issue77.<category>.<name>`
+codes, each with one fixed status class; categories are organizational and
+detail values (`path`, `evidence_key`, `field`, `collector`, …) never mint
+new codes. Status is `invalid > unestablished > failed > pass` over the
+applied codes; notes never affect status; a forged stored class is ignored in
+favour of the registry. Missing or unavailable provenance/probes/attestation
+are `unestablished`; contradictory identity, cohort or config drift, malformed
+evidence, dropped/clipped samples, missing CPU attribution, migration and
+unarmed harness-controlled verifiers/collectors are `invalid`; complete valid
+evidence violating a safety or teardown gate is `failed`, including the B4
+override (wrong `idle_timeout` is `invalid`; a reaped slow reader under the
+correct timeout is `failed`). Comparison-level conditions are not attempt
+reasons.
+
+Evidence keys. Only `a8_payload_verification` has a production verifier: it
+parses `rr-request-evidence version:3` with an armed header whose
+`payload-run-id` equals the assigned actor identity and an armed footer, and
+reads `integrity-failures` exactly (nonzero is `gate.corrupt_bytes`). Version 2
+output is `absent`, hence `harness.verifier_not_armed` and `invalid`. The keys
+for A1, A2, A4, A5, A6, B6 and B7 are reserved: with no artifact they are
+`absent` under their fixed codes; with an artifact they are `unverifiable`
+(`evidence.no_typed_verifier`). A file's existence or a hand-authored marker
+can never make them `present`; unit tests inject mock verifiers through a
+test-only entry point to exercise the generic machinery.
+
+Clocks. `CLOCK_MONOTONIC` on one boot is the join domain. Realtime and
+BOOTTIME anchors are recorded for provenance only and are not interchangeable
+with monotonic. A timing-dependent key whose producer reports another domain
+is `unverifiable` and `provenance.clock_domain_mismatch`; a producer from
+another `boot_id` is `provenance.boot_id_mismatch`. Cross-host joining is
+unsupported.
+
+Tested. Portable tests (`zig build test-evidence`, Debug and ReleaseFast)
+cover canonical serialization and digest domain separation, injectivity over
+purpose/concurrency/threshold/kernel cell/round/order, dense ordinals and
+duplicate refusal, registry coverage and precedence, the B4 pair, supersession
+rules, manifest and milestone verification, the A8 verifier states, reserved
+key behaviour with and without mock verifiers, the classifier (pass, corrupt
+bytes, cohort/config drift, mutated raw artifact, foreign boot, missing
+arming, unobserved identity, unarmed A8, aborted, retry note) and strict
+round-trips of every artifact. Linux fixtures (`zig build test-bench`, skipped
+off Linux) exercise the lifecycle in `/tmp`: exclusive run and attempt
+directories, write-once manifest/arming/result, append-only milestones with
+sequence and terminal checks, live raw append then freeze at `collected`,
+unclassified until `result.json`, `.tmp` reporting and replacement, numbered
+re-derivation, refusal to retry over unclassified or valid attempts, and
+retry over aborted attempts. These fixtures require a recorded Linux
+correctness run before merge; they are not validation rows, not Task 4, and
+not evidence for any gate.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real
