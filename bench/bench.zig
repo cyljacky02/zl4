@@ -10,6 +10,8 @@
 //!                                                       optional: --generator-id N
 //!                                                                 --backend-id N
 //!                                                                 --request-evidence
+//!                                                                 --verify-payload
+//!                                                                 --payload-run-id <32 hex>
 //!   bench bulk     <[host:]port> <conns> <bytes>        bulk transfer, throughput
 //!   bench churn    <[host:]port> <conns> <secs>         connect/request/close rate
 //!   bench idle     <[host:]port> <conns>                hold N idle connections
@@ -39,6 +41,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const requestEvidence = @import("request_evidence.zig");
+const requestPayload = requestEvidence.payload;
 
 const MAX_EVENTS = 512;
 /// Latency samples a histogram keeps per run. Evidence rows must report
@@ -343,10 +346,60 @@ const Conn = struct {
     /// is a steady-state round trip on warm sockets.
     reqs: u64 = 0,
     request: requestEvidence.Request = .{},
+    /// Armed verification only: this connection's expected payload, filled
+    /// once per admitted request and reused unchanged by every retry.
+    payload: []u8 = &.{},
+    /// Slot generation; a replacement socket would increment it. No reconnect
+    /// schedule exists yet, so it stays 1.
+    generation: u64 = 1,
+    /// Per-connection request sequence, incremented on admission.
+    sequence: u64 = 0,
+    verifier: requestPayload.Verifier = .{},
 };
 
 const RequestRecord = requestEvidence.Record;
 const RequestTrace = requestEvidence.Trace;
+
+/// `rr` options after the positional arguments. Payload verification is an
+/// explicit evidence mode: ordinary `rr` never verifies, and a validation row
+/// that needs it must ask for it by name.
+const RrOptions = struct {
+    generator: ?u32 = null,
+    backend: ?u32 = null,
+    request_evidence: bool = false,
+    verify_payload: bool = false,
+    payload_run_id: ?requestPayload.RunId = null,
+
+    fn armed(self: RrOptions) bool {
+        return self.verify_payload;
+    }
+};
+
+/// Every option error is reported before any socket is opened.
+fn parseRrOptions(args: anytype) !RrOptions {
+    var opts = RrOptions{};
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--generator-id")) {
+            opts.generator = std.fmt.parseInt(u32, args.next() orelse return error.GeneratorIdRequiresInteger, 10) catch
+                return error.BadGeneratorId;
+        } else if (std.mem.eql(u8, arg, "--backend-id")) {
+            opts.backend = std.fmt.parseInt(u32, args.next() orelse return error.BackendIdRequiresInteger, 10) catch
+                return error.BadBackendId;
+        } else if (std.mem.eql(u8, arg, "--request-evidence")) {
+            opts.request_evidence = true;
+        } else if (std.mem.eql(u8, arg, "--verify-payload")) {
+            opts.verify_payload = true;
+        } else if (std.mem.eql(u8, arg, "--payload-run-id")) {
+            opts.payload_run_id = try requestPayload.parseRunId(args.next() orelse return error.PayloadRunIdRequiresHex);
+        } else return error.UnknownRrOption;
+    }
+    if (opts.request_evidence and (opts.generator == null or opts.backend == null))
+        return error.EvidenceRequiresIds;
+    if (opts.verify_payload and !opts.request_evidence) return error.VerifyRequiresEvidence;
+    if (opts.verify_payload and opts.payload_run_id == null) return error.VerifyRequiresRunId;
+    if (opts.payload_run_id != null and !opts.verify_payload) return error.RunIdRequiresVerify;
+    return opts;
+}
 
 /// Request evidence is opt-in because emitting and retaining every request is
 /// intentionally more expensive than the normal benchmark output. Overflow
@@ -368,9 +421,91 @@ fn beginRequest(trace: *RequestTrace, c: *Conn, connection: usize, at: u64) !boo
     return true;
 }
 
+/// Byte progress at a terminal outcome. Unarmed traces ignore it.
+fn progressOf(c: *const Conn) requestEvidence.Progress {
+    return .{
+        .sent = c.sent,
+        .received = c.got,
+        .verified = c.verifier.verified,
+        .excess = c.verifier.excess,
+        .mismatch = c.verifier.mismatch,
+    };
+}
+
 fn recordRequestFailure(trace: *RequestTrace, c: *Conn, failure: requestEvidence.Failure) !void {
     if (!trace.enabled()) return;
-    try trace.finish(&c.request, .failed, nowNs(), currentCpu(), failure);
+    try trace.finishObserved(&c.request, .failed, nowNs(), currentCpu(), failure, progressOf(c));
+}
+
+/// Armed only: assign the wire identity and fill the expected payload once for
+/// this request. Sequence overflow is an error, never a wrap.
+fn armRequest(trace: *const RequestTrace, c: *Conn, connection: usize) !void {
+    const verify = trace.verify orelse return error.NotArmed;
+    c.sequence = try std.math.add(u64, c.sequence, 1);
+    c.request.generation = c.generation;
+    c.request.sequence = c.sequence;
+    try requestPayload.fill(c.payload, .{
+        .run_id = verify.run_id,
+        .generator = trace.generator,
+        .connection = @intCast(connection),
+        .generation = c.generation,
+        .sequence = c.sequence,
+        .length = c.payload.len,
+    });
+    c.verifier.reset(c.payload);
+}
+
+fn admitRequest(trace: *RequestTrace, c: *Conn, connection: usize, at: u64) !bool {
+    if (!try beginRequest(trace, c, connection, at)) return false;
+    if (trace.armed()) try armRequest(trace, c, connection);
+    return true;
+}
+
+const ReadOutcome = union(enum) {
+    /// Nothing more to read now, or the request deadline passed mid-read;
+    /// the caller re-arms and the deadline sweep decides.
+    pending,
+    complete,
+    eof,
+    err: linux.E,
+    mismatch,
+    /// Bytes observed beyond the expected response; none were accepted.
+    excess: u64,
+};
+
+/// Armed read phase. The read is not clipped to the remaining expected bytes,
+/// so a completing read can reveal bytes beyond the response; after a complete
+/// response one bounded nonblocking probe reports any already-queued byte as
+/// excess. Stale bytes that arrive later are caught by the next request's
+/// identity. Nothing here requires or awaits EOF.
+fn readVerified(c: *Conn, deadline_ns: u64) ReadOutcome {
+    while (true) {
+        const r = linux.read(c.fd, &buf, buf.len);
+        const re = linux.errno(r);
+        if (re == .AGAIN) return .pending;
+        if (re == .INTR) {
+            if (nowNs() >= deadline_ns) return .pending;
+            continue;
+        }
+        if (re != .SUCCESS) return .{ .err = re };
+        if (r == 0) return .eof;
+        c.got += r;
+        switch (c.verifier.feed(buf[0..r])) {
+            .mismatch => return .mismatch,
+            .excess => return .{ .excess = c.verifier.excess },
+            .incomplete => if (nowNs() >= deadline_ns) return .pending,
+            .complete => {
+                const p = linux.read(c.fd, &buf, buf.len);
+                if (linux.errno(p) == .SUCCESS and p > 0) {
+                    c.got += p;
+                    _ = c.verifier.feed(buf[0..p]);
+                    return .{ .excess = c.verifier.excess };
+                }
+                // EOF or an error here is left for the next request to observe.
+                return .complete;
+            },
+        }
+    }
 }
 
 fn rearmRequest(trace: *RequestTrace, c: *Conn, ep: i32, mask: u32, idx: usize) !bool {
@@ -442,12 +577,16 @@ fn clusterEnd(slow: []const Slow, i: usize) usize {
     return j;
 }
 
-fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, backend: ?u32, request_evidence: bool, gpa: std.mem.Allocator) !void {
+fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa: std.mem.Allocator) !void {
+    const request_evidence = opts.request_evidence;
+    const armed = opts.armed();
+    if (armed and !request_evidence) return error.VerifyRequiresEvidence;
     if (request_evidence) {
         _ = try requestEvidence.budgetNs(size);
         if (nconns > std.math.maxInt(u32)) return error.TooManyConnections;
         if (nconns == 0 or secs == 0) return error.EmptyEvidenceRun;
     }
+    if (armed and !requestPayload.supportedLength(size)) return error.UnsupportedPayloadLength;
     const duration_ns = try std.math.mul(u64, secs, 1_000_000_000);
     const conns = try gpa.alloc(Conn, nconns);
     const hist_mem = try gpa.alloc(u64, MAX_SAMPLES);
@@ -479,10 +618,12 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
         .rows = request_mem,
         .size = size,
         .run_cutoff_ns = 0,
-        .generator = generator orelse 0,
-        .backend = backend orelse 0,
+        .generator = opts.generator orelse 0,
+        .backend = opts.backend orelse 0,
+        .verify = if (armed) .{ .run_id = opts.payload_run_id orelse return error.VerifyRequiresRunId } else null,
     };
     var setup = requestEvidence.Setup{};
+    // Ordinary rr: one shared constant payload, never verified.
     const payload = try gpa.alloc(u8, size);
     @memset(payload, 'a');
 
@@ -495,6 +636,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
     var setup_errors: u64 = 0;
     for (conns, 0..) |*c, i| {
         c.* = .{};
+        if (armed) c.payload = try gpa.alloc(u8, size);
         if (request_evidence) {
             setup.attempted += 1;
             const socket = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
@@ -589,15 +731,16 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
                 }
                 c.connecting = false;
                 // Readiness observation is not the kernel handshake timestamp.
-                if (!try beginRequest(&request_trace, c, idx, nowNs())) {
+                if (!try admitRequest(&request_trace, c, idx, nowNs())) {
                     _ = linux.close(c.fd);
                     c.fd = -1;
                     continue;
                 }
             }
             // write phase
+            const source = if (armed) c.payload else payload;
             while (c.sent < size) {
-                const w = linux.write(c.fd, payload.ptr + c.sent, size - c.sent);
+                const w = linux.write(c.fd, source.ptr + c.sent, size - c.sent);
                 const we = linux.errno(w);
                 if (we == .AGAIN) break;
                 if (we == .INTR) {
@@ -623,7 +766,25 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
                 continue;
             }
             // read phase
-            while (c.got < size) {
+            if (armed) {
+                switch (readVerified(c, c.request.deadline_ns)) {
+                    .pending => {
+                        if (!try rearmRequest(&request_trace, c, ep, EPOLLIN, idx)) errors += 1;
+                        continue;
+                    },
+                    .complete => {},
+                    .eof => try recordRequestFailure(&request_trace, c, .{ .kind = .peer_eof }),
+                    .err => |e| try recordRequestFailure(&request_trace, c, .{ .kind = .read, .code = @intCast(@intFromEnum(e)) }),
+                    .mismatch => try recordRequestFailure(&request_trace, c, .{ .kind = .payload_mismatch }),
+                    .excess => |extra| try recordRequestFailure(&request_trace, c, .{ .kind = .excess, .code = @intCast(@min(extra, std.math.maxInt(i32))) }),
+                }
+                if (!c.verifier.complete()) {
+                    errors += 1;
+                    _ = linux.close(c.fd);
+                    c.fd = -1;
+                    continue;
+                }
+            } else while (c.got < size) {
                 const r = linux.read(c.fd, &buf, @min(buf.len, size - c.got));
                 const re = linux.errno(r);
                 if (re == .AGAIN) break;
@@ -649,9 +810,10 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
                 if (!try rearmRequest(&request_trace, c, ep, EPOLLIN, idx)) errors += 1;
                 continue;
             }
+            // Armed: only a fully byte-verified response reaches this point.
             const done = nowNs();
             if (request_evidence)
-                try request_trace.finish(&c.request, .completed, done, currentCpu(), .{});
+                try request_trace.finishObserved(&c.request, .completed, done, currentCpu(), .{}, progressOf(c));
             const lat = done - c.start;
             hist.add(lat);
             if (c.reqs == 0) first.add(lat) else steady.add(lat);
@@ -670,7 +832,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
             completed += 1;
             if (request_evidence and done < deadline) window_completed += 1;
             // Include the wait for the next writable event in steady latency.
-            if (!try beginRequest(&request_trace, c, idx, nowNs())) {
+            if (!try admitRequest(&request_trace, c, idx, nowNs())) {
                 _ = linux.close(c.fd);
                 c.fd = -1;
                 continue;
@@ -823,6 +985,9 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, generator: ?u32, back
         var output_buffer: [4096]u8 = undefined;
         var writer = std.Io.Writer{ .buffer = &output_buffer, .vtable = &.{ .drain = outputDrain } };
         try request_trace.emit(&writer, @intCast(linux.getpid()), setup);
+        // The evidence is exported first; an observed integrity failure then
+        // makes the armed run exit nonzero, distinct from an export failure.
+        if (armed and request_trace.integrityFailures() != 0) return error.IntegrityFailure;
     }
 }
 
@@ -1556,6 +1721,336 @@ test "steady timing and accounting precede writable readiness" {
     try std.testing.expectEqual(@as(u64, 0), disabled.started);
 }
 
+const ArgList = struct {
+    items: []const []const u8,
+    index: usize = 0,
+    fn next(self: *ArgList) ?[]const u8 {
+        if (self.index == self.items.len) return null;
+        self.index += 1;
+        return self.items[self.index - 1];
+    }
+};
+
+fn parseArgs(items: []const []const u8) !RrOptions {
+    var list = ArgList{ .items = items };
+    return parseRrOptions(&list);
+}
+
+const RUN_ID_TEXT = "0123456789abcdef0123456789abcdef";
+
+test "ordinary rr options never arm verification" {
+    const plain = try parseArgs(&.{});
+    try std.testing.expect(!plain.request_evidence);
+    try std.testing.expect(!plain.armed());
+    try std.testing.expect(plain.payload_run_id == null);
+    const evidence = try parseArgs(&.{ "--generator-id", "1", "--backend-id", "2", "--request-evidence" });
+    try std.testing.expect(evidence.request_evidence);
+    try std.testing.expect(!evidence.armed());
+    try std.testing.expectEqual(@as(?u32, 1), evidence.generator);
+    try std.testing.expectEqual(@as(?u32, 2), evidence.backend);
+}
+
+test "verification is armed only by the complete explicit option set" {
+    const armed = try parseArgs(&.{ "--request-evidence", "--verify-payload", "--payload-run-id", RUN_ID_TEXT, "--generator-id", "3", "--backend-id", "4" });
+    try std.testing.expect(armed.armed());
+    try std.testing.expectEqualSlices(u8, &(try requestPayload.parseRunId(RUN_ID_TEXT)), &armed.payload_run_id.?);
+    try std.testing.expectError(error.VerifyRequiresEvidence, parseArgs(&.{ "--verify-payload", "--payload-run-id", RUN_ID_TEXT }));
+    try std.testing.expectError(error.VerifyRequiresRunId, parseArgs(&.{ "--request-evidence", "--verify-payload", "--generator-id", "3", "--backend-id", "4" }));
+    try std.testing.expectError(error.RunIdRequiresVerify, parseArgs(&.{ "--request-evidence", "--payload-run-id", RUN_ID_TEXT, "--generator-id", "3", "--backend-id", "4" }));
+    try std.testing.expectError(error.EvidenceRequiresIds, parseArgs(&.{ "--request-evidence", "--verify-payload", "--payload-run-id", RUN_ID_TEXT, "--generator-id", "3" }));
+    try std.testing.expectError(error.EvidenceRequiresIds, parseArgs(&.{"--request-evidence"}));
+    try std.testing.expectError(error.InvalidRunId, parseArgs(&.{ "--request-evidence", "--verify-payload", "--payload-run-id", "abc", "--generator-id", "3", "--backend-id", "4" }));
+    try std.testing.expectError(error.PayloadRunIdRequiresHex, parseArgs(&.{ "--request-evidence", "--verify-payload", "--payload-run-id" }));
+    try std.testing.expectError(error.GeneratorIdRequiresInteger, parseArgs(&.{"--generator-id"}));
+    try std.testing.expectError(error.BadBackendId, parseArgs(&.{ "--backend-id", "x" }));
+    try std.testing.expectError(error.UnknownRrOption, parseArgs(&.{"--verify"}));
+    // Shape errors are rejected before any socket exists.
+    var opts = armed;
+    opts.request_evidence = false;
+    try std.testing.expectError(error.VerifyRequiresEvidence, runRr(1, 1, 64, 1, opts, std.testing.allocator));
+    try std.testing.expectError(error.UnsupportedEvidenceShape, runRr(1, 1, 4096, 1, armed, std.testing.allocator));
+    try std.testing.expectError(error.UnsupportedEvidenceShape, runRr(1, 1, 65, 1, armed, std.testing.allocator));
+}
+
+fn armedTrace(rows: []RequestRecord, size: usize) RequestTrace {
+    return .{
+        .rows = rows,
+        .size = size,
+        .run_cutoff_ns = 1_000_000_000_000,
+        .generator = 9,
+        .backend = 1,
+        .verify = .{ .run_id = requestPayload.parseRunId(RUN_ID_TEXT) catch unreachable },
+    };
+}
+
+test "admission assigns wire identity and fills the payload once per request" {
+    var rows: [4]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    var storage: [64]u8 = undefined;
+    var c = Conn{ .payload = &storage };
+    try std.testing.expect(try admitRequest(&trace, &c, 5, 10));
+    try std.testing.expectEqual(@as(u64, 1), c.sequence);
+    try std.testing.expectEqual(@as(u64, 1), c.request.sequence);
+    try std.testing.expectEqual(@as(u64, 1), c.request.generation);
+    var expected: [64]u8 = undefined;
+    try requestPayload.fill(&expected, .{ .run_id = trace.verify.?.run_id, .generator = 9, .connection = 5, .generation = 1, .sequence = 1, .length = 64 });
+    try std.testing.expectEqualSlices(u8, &expected, c.payload);
+    try std.testing.expectEqual(c.payload.ptr, c.verifier.expected.ptr);
+    // A verified response completes; the next admission changes the sequence
+    // and therefore the bytes, so the previous echo is stale.
+    try std.testing.expectEqual(requestPayload.Outcome.complete, c.verifier.feed(&expected));
+    c.got = 64;
+    c.sent = 64;
+    try trace.finishObserved(&c.request, .completed, 20, -1, .{}, progressOf(&c));
+    c.reqs += 1;
+    try std.testing.expect(try admitRequest(&trace, &c, 5, 21));
+    try std.testing.expectEqual(@as(u64, 2), c.request.sequence);
+    try std.testing.expect(!std.mem.eql(u8, &expected, c.payload));
+    try std.testing.expectEqual(@as(usize, 0), c.verifier.verified);
+    try std.testing.expectEqual(requestPayload.Outcome.mismatch, c.verifier.feed(&expected));
+    try std.testing.expectEqual(@as(u64, 40), c.verifier.mismatch.?.offset);
+    c.got = 64;
+    try trace.finishObserved(&c.request, .failed, 25, -1, .{ .kind = .payload_mismatch }, progressOf(&c));
+    try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[0].integrity);
+    try std.testing.expectEqual(requestEvidence.Integrity.mismatch, rows[1].integrity);
+    try std.testing.expectEqual(@as(u64, 40), rows[1].progress.verified);
+    try std.testing.expectEqual(@as(u64, 1), trace.completed);
+    try std.testing.expectEqual(@as(u64, 1), trace.mismatches);
+    // Sequence overflow is an error, not a wrap.
+    c.reqs += 1;
+    c.sequence = std.math.maxInt(u64);
+    try std.testing.expectError(error.Overflow, admitRequest(&trace, &c, 5, 30));
+    // Admission past the cutoff neither assigns identity nor fills anything.
+    var late = Conn{ .payload = &storage };
+    try std.testing.expect(!try admitRequest(&trace, &late, 5, trace.run_cutoff_ns));
+    try std.testing.expectEqual(@as(u64, 0), late.sequence);
+}
+
+test "unarmed admission leaves the verifier and identity untouched" {
+    var rows: [1]RequestRecord = undefined;
+    var trace = RequestTrace{ .rows = &rows, .size = 64, .run_cutoff_ns = 1000 };
+    var c = Conn{};
+    try std.testing.expect(try admitRequest(&trace, &c, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), c.sequence);
+    try std.testing.expectEqual(@as(u64, 0), c.request.sequence);
+    try std.testing.expectEqual(@as(usize, 0), c.payload.len);
+    try std.testing.expectEqual(@as(usize, 0), c.verifier.expected.len);
+    try std.testing.expectError(error.NotArmed, armRequest(&trace, &c, 0));
+    var disabled = RequestTrace{ .rows = &.{}, .size = 64, .run_cutoff_ns = 0 };
+    var d = Conn{};
+    try std.testing.expect(try admitRequest(&disabled, &d, 0, 5));
+    try std.testing.expectEqual(@as(u64, 0), d.sequence);
+}
+
+// Linux: the armed read phase over a real nonblocking stream socket pair.
+
+const Pair = struct {
+    client: Conn,
+    peer: i32,
+    storage: [64]u8 = undefined,
+
+    fn open() !Pair {
+        var fds: [2]i32 = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS)
+            return error.SocketPairFailed;
+        return .{ .client = .{ .fd = fds[0] }, .peer = fds[1] };
+    }
+
+    fn close(self: *Pair) void {
+        if (self.client.fd >= 0) _ = linux.close(self.client.fd);
+        self.closePeer();
+        self.client.fd = -1;
+    }
+
+    fn closePeer(self: *Pair) void {
+        if (self.peer >= 0) _ = linux.close(self.peer);
+        self.peer = -1;
+    }
+
+    fn peerWrite(self: *Pair, bytes: []const u8) !void {
+        const n = linux.write(self.peer, bytes.ptr, bytes.len);
+        if (linux.errno(n) != .SUCCESS or n != bytes.len) return error.PeerWriteFailed;
+    }
+
+    fn peerReadAll(self: *Pair, into: []u8) !void {
+        var got: usize = 0;
+        while (got < into.len) {
+            const n = linux.read(self.peer, into.ptr + got, into.len - got);
+            if (linux.errno(n) != .SUCCESS or n == 0) return error.PeerReadFailed;
+            got += n;
+        }
+    }
+
+    fn arm(self: *Pair, trace: *RequestTrace) !void {
+        self.client.payload = &self.storage;
+        try std.testing.expect(try admitRequest(trace, &self.client, 2, 1));
+    }
+};
+
+const FAR: u64 = std.math.maxInt(u64);
+
+test "linux: a correct echo completes only once every byte is verified" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [1]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    var pair = try Pair.open();
+    defer pair.close();
+    try pair.arm(&trace);
+    // Nothing queued: pending, nothing consumed.
+    try std.testing.expectEqual(ReadOutcome.pending, readVerified(&pair.client, FAR));
+    try std.testing.expectEqual(@as(usize, 0), pair.client.got);
+    // The request travels the socket unchanged; the echo arrives fragmented.
+    var echoed: [64]u8 = undefined;
+    const written = linux.write(pair.client.fd, pair.client.payload.ptr, 64);
+    if (written != 64) return error.ClientWriteFailed;
+    pair.client.sent = written;
+    try pair.peerReadAll(&echoed);
+    try std.testing.expectEqualSlices(u8, pair.client.payload, &echoed);
+    try pair.peerWrite(echoed[0..1]);
+    try std.testing.expectEqual(ReadOutcome.pending, readVerified(&pair.client, FAR));
+    try std.testing.expectEqual(@as(usize, 1), pair.client.got);
+    try std.testing.expectEqual(@as(usize, 1), pair.client.verifier.verified);
+    try pair.peerWrite(echoed[1..40]);
+    try std.testing.expectEqual(ReadOutcome.pending, readVerified(&pair.client, FAR));
+    try std.testing.expect(!pair.client.verifier.complete());
+    try pair.peerWrite(echoed[40..]);
+    try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
+    try std.testing.expect(pair.client.verifier.complete());
+    try std.testing.expectEqual(@as(usize, 64), pair.client.got);
+    try std.testing.expectEqual(@as(usize, 64), pair.client.sent);
+    try trace.finishObserved(&pair.client.request, .completed, 50, -1, .{}, progressOf(&pair.client));
+    try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[0].integrity);
+    try std.testing.expectEqual(@as(u64, 64), rows[0].progress.verified);
+}
+
+test "linux: a corrupt echo is a mismatch at its offset and never a completion" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [1]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    var pair = try Pair.open();
+    defer pair.close();
+    try pair.arm(&trace);
+    var corrupt: [64]u8 = undefined;
+    @memcpy(&corrupt, pair.client.payload);
+    corrupt[63] ^= 0x40;
+    try pair.peerWrite(corrupt[0..50]);
+    try std.testing.expectEqual(ReadOutcome.pending, readVerified(&pair.client, FAR));
+    try pair.peerWrite(corrupt[50..]);
+    try std.testing.expectEqual(ReadOutcome.mismatch, readVerified(&pair.client, FAR));
+    try std.testing.expectEqual(@as(u64, 63), pair.client.verifier.mismatch.?.offset);
+    try std.testing.expectEqual(@as(usize, 63), pair.client.verifier.verified);
+    try std.testing.expectEqual(@as(usize, 64), pair.client.got);
+    try std.testing.expect(!pair.client.verifier.complete());
+    try recordRequestFailure(&trace, &pair.client, .{ .kind = .payload_mismatch });
+    try std.testing.expectEqual(requestEvidence.Integrity.mismatch, rows[0].integrity);
+    try std.testing.expectEqual(@as(u64, 0), trace.completed);
+    try std.testing.expectEqual(@as(u64, 1), trace.mismatches);
+}
+
+test "linux: bytes beyond the response are excess whether they arrive with it or are already queued" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [2]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    // Excess inside the completing read: the read is not clipped to the response.
+    {
+        var pair = try Pair.open();
+        defer pair.close();
+        try pair.arm(&trace);
+        var over: [67]u8 = undefined;
+        @memcpy(over[0..64], pair.client.payload);
+        @memset(over[64..], 'Z');
+        try pair.peerWrite(&over);
+        const outcome = readVerified(&pair.client, FAR);
+        try std.testing.expectEqual(ReadOutcome{ .excess = 3 }, outcome);
+        try std.testing.expectEqual(@as(usize, 67), pair.client.got);
+        try std.testing.expectEqual(@as(usize, 64), pair.client.verifier.verified);
+        try std.testing.expect(!pair.client.verifier.complete());
+        try recordRequestFailure(&trace, &pair.client, .{ .kind = .excess, .code = 3 });
+    }
+    // Excess found by the bounded probe: the response was already consumed by
+    // an exact-length read, then a later byte is queued before the probe.
+    {
+        var pair = try Pair.open();
+        defer pair.close();
+        try pair.arm(&trace);
+        try pair.peerWrite(pair.client.payload[0..63]);
+        try std.testing.expectEqual(ReadOutcome.pending, readVerified(&pair.client, FAR));
+        try pair.peerWrite(pair.client.payload[63..64]);
+        try pair.peerWrite("q");
+        // Both writes may coalesce into one read or split across read and
+        // probe; either way the byte is excess and nothing is accepted.
+        try std.testing.expectEqual(ReadOutcome{ .excess = 1 }, readVerified(&pair.client, FAR));
+        try std.testing.expectEqual(@as(usize, 65), pair.client.got);
+        try recordRequestFailure(&trace, &pair.client, .{ .kind = .excess, .code = 1 });
+    }
+    try std.testing.expectEqual(requestEvidence.Integrity.excess, rows[0].integrity);
+    try std.testing.expectEqual(requestEvidence.Integrity.excess, rows[1].integrity);
+    try std.testing.expectEqual(@as(u64, 3), rows[0].progress.excess);
+    try std.testing.expectEqual(@as(u64, 1), rows[1].progress.excess);
+    try std.testing.expectEqual(@as(u64, 2), trace.excess);
+    try std.testing.expectEqual(@as(u64, 0), trace.completed);
+}
+
+test "linux: peer EOF truncates the response and a clean close after completion is not a failure" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [2]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    {
+        var pair = try Pair.open();
+        defer pair.close();
+        try pair.arm(&trace);
+        try pair.peerWrite(pair.client.payload[0..32]);
+        pair.closePeer();
+        try std.testing.expectEqual(ReadOutcome.eof, readVerified(&pair.client, FAR));
+        try std.testing.expectEqual(@as(usize, 32), pair.client.got);
+        try std.testing.expectEqual(@as(usize, 32), pair.client.verifier.verified);
+        try recordRequestFailure(&trace, &pair.client, .{ .kind = .peer_eof });
+        try std.testing.expectEqual(requestEvidence.Integrity.truncated, rows[0].integrity);
+    }
+    {
+        var pair = try Pair.open();
+        defer pair.close();
+        try pair.arm(&trace);
+        try pair.peerWrite(pair.client.payload);
+        pair.closePeer();
+        // No EOF is required or awaited: the response is complete on its own.
+        try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
+        pair.client.sent = 64; // the 64-byte request was written in full
+        try trace.finishObserved(&pair.client.request, .completed, 9, -1, .{}, progressOf(&pair.client));
+        try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[1].integrity);
+    }
+    try std.testing.expectEqual(@as(u64, 1), trace.truncated);
+    try std.testing.expectEqual(@as(u64, 1), trace.completed);
+}
+
+test "linux: a stale prior echo is rejected by the new request identity" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var rows: [2]RequestRecord = undefined;
+    var trace = armedTrace(&rows, 64);
+    var pair = try Pair.open();
+    defer pair.close();
+    try pair.arm(&trace);
+    var first: [64]u8 = undefined;
+    @memcpy(&first, pair.client.payload);
+    try pair.peerWrite(&first);
+    try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
+    pair.client.sent = 64; // the 64-byte request was written in full
+    try trace.finishObserved(&pair.client.request, .completed, 5, -1, .{}, progressOf(&pair.client));
+    pair.client.reqs += 1;
+    pair.client.sent = 0;
+    pair.client.got = 0;
+    try std.testing.expect(try admitRequest(&trace, &pair.client, 2, 6));
+    try std.testing.expectEqual(@as(u64, 2), pair.client.request.sequence);
+    // The peer replays the previous response instead of echoing the new one.
+    try pair.peerWrite(&first);
+    try std.testing.expectEqual(ReadOutcome.mismatch, readVerified(&pair.client, FAR));
+    try std.testing.expectEqual(@as(u64, 40), pair.client.verifier.mismatch.?.offset);
+    try recordRequestFailure(&trace, &pair.client, .{ .kind = .payload_mismatch });
+    try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[0].integrity);
+    try std.testing.expectEqual(requestEvidence.Integrity.mismatch, rows[1].integrity);
+    try std.testing.expectEqual(@as(u64, 2), rows[1].sequence);
+}
+
 test "evidence rearm errors terminate the request instead of silently waiting" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var rows: [1]RequestRecord = undefined;
@@ -1602,23 +2097,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const a3 = std.fmt.parseInt(u64, a3_given orelse "5", 10) catch 5;
 
     if (std.mem.eql(u8, mode, "rr")) {
-        var generator: ?u32 = null;
-        var backend: ?u32 = null;
-        var request_evidence = false;
-        while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--generator-id")) {
-                generator = std.fmt.parseInt(u32, args.next() orelse die("--generator-id requires an integer", .{}), 10) catch
-                    die("bad --generator-id", .{});
-            } else if (std.mem.eql(u8, arg, "--backend-id")) {
-                backend = std.fmt.parseInt(u32, args.next() orelse die("--backend-id requires an integer", .{}), 10) catch
-                    die("bad --backend-id", .{});
-            } else if (std.mem.eql(u8, arg, "--request-evidence")) {
-                request_evidence = true;
-            } else die("unknown rr option {s}", .{arg});
-        }
-        if (request_evidence and (generator == null or backend == null))
-            die("--request-evidence requires --generator-id and --backend-id", .{});
-        runRr(port, a1, a2, a3, generator, backend, request_evidence, gpa) catch |err| die("rr failed: {s}", .{@errorName(err)});
+        const opts = parseRrOptions(&args) catch |err| switch (err) {
+            error.EvidenceRequiresIds => die("--request-evidence requires --generator-id and --backend-id", .{}),
+            error.VerifyRequiresEvidence => die("--verify-payload requires --request-evidence", .{}),
+            error.VerifyRequiresRunId => die("--verify-payload requires --payload-run-id <32 hex digits>", .{}),
+            error.RunIdRequiresVerify => die("--payload-run-id requires --verify-payload", .{}),
+            error.InvalidRunId => die("--payload-run-id must be exactly 32 hexadecimal digits", .{}),
+            error.UnknownRrOption => die("unknown rr option", .{}),
+            else => die("bad rr option: {s}", .{@errorName(err)}),
+        };
+        if (opts.armed() and !requestPayload.supportedLength(a2))
+            die("--verify-payload needs a nonzero payload size that is a multiple of {d}", .{requestPayload.BLOCK});
+        runRr(port, a1, a2, a3, opts, gpa) catch |err| die("rr failed: {s}", .{@errorName(err)});
     } else if (std.mem.eql(u8, mode, "bulk")) {
         runBulk(port, a1, a2, gpa) catch die("bulk failed", .{});
     } else if (std.mem.eql(u8, mode, "churn")) {

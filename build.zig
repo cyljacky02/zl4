@@ -85,6 +85,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(request_tests).step);
+    const payload_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/request_payload.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(payload_tests).step);
     const analyzer_module = b.createModule(.{
         .root_source_file = b.path("bench/evidence.zig"),
         .target = b.graph.host,

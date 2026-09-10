@@ -4,10 +4,29 @@
 //! Deadline flags describe only the request budget, not the severe-sample gate
 //! or an attributed product verdict. A Request has one owner and is not copied.
 const std = @import("std");
+pub const payload = @import("request_payload.zig");
 
 pub const Status = enum { completed, failed, outstanding };
-pub const FailureKind = enum { none, read, write, peer_eof, write_zero, epoll };
+/// `payload_mismatch` and `excess` exist only in verified (version 3) output.
+/// A transport EOF keeps its `peer_eof` identity; `integrity` says whether it
+/// truncated a verified response.
+pub const FailureKind = enum { none, read, write, peer_eof, write_zero, epoll, payload_mismatch, excess };
 pub const Failure = struct { kind: FailureKind = .none, code: i32 = 0 };
+
+/// `unverified` is the only value version 2 can carry: unarmed output never
+/// implies verification. In armed output a `completed` request is always
+/// `verified`; every other outcome names how far verification got.
+pub const Integrity = enum { unverified, verified, mismatch, excess, truncated, incomplete };
+
+/// Byte progress observed by the caller at the terminal outcome. Absent
+/// mismatch details remain absent, never a zero-valued observation.
+pub const Progress = struct {
+    sent: u64 = 0,
+    received: u64 = 0,
+    verified: u64 = 0,
+    excess: u64 = 0,
+    mismatch: ?payload.Mismatch = null,
+};
 
 pub const Request = struct {
     active: bool = false,
@@ -17,6 +36,9 @@ pub const Request = struct {
     start_ns: u64 = 0,
     deadline_ns: u64 = 0,
     cpu: i32 = -1,
+    /// Wire identity in armed mode; the caller sets both after `begin`.
+    generation: u64 = 0,
+    sequence: u64 = 0,
 };
 
 pub const Record = struct {
@@ -24,6 +46,10 @@ pub const Record = struct {
     connection: u32,
     first: bool,
     status: Status,
+    generation: u64 = 0,
+    sequence: u64 = 0,
+    integrity: Integrity = .unverified,
+    progress: Progress = .{},
     start_ns: u64,
     complete_ns: u64,
     observed_ns: u64,
@@ -55,12 +81,17 @@ pub fn budgetNs(size: usize) !u64 {
     };
 }
 
+/// Armed payload verification. The run identifier is the wire seed of this
+/// generator invocation, not the manifest's canonical run/attempt key.
+pub const Verify = struct { run_id: payload.RunId };
+
 pub const Trace = struct {
     rows: []Record,
     size: usize,
     run_cutoff_ns: u64,
     generator: u32 = 0,
     backend: u32 = 0,
+    verify: ?Verify = null,
     used: usize = 0,
     dropped: u64 = 0,
     started: u64 = 0,
@@ -69,9 +100,26 @@ pub const Trace = struct {
     failed: u64 = 0,
     outstanding: u64 = 0,
     deadline_incomplete: u64 = 0,
+    mismatches: u64 = 0,
+    truncated: u64 = 0,
+    excess: u64 = 0,
 
     pub fn enabled(self: *const Trace) bool {
         return self.rows.len != 0;
+    }
+
+    pub fn armed(self: *const Trace) bool {
+        return self.enabled() and self.verify != null;
+    }
+
+    /// Version 2 is unarmed output; version 3 is armed. A reader must never
+    /// infer verification from version 2.
+    pub fn version(self: *const Trace) u8 {
+        return if (self.armed()) 3 else 2;
+    }
+
+    pub fn integrityFailures(self: *const Trace) u64 {
+        return self.mismatches + self.truncated + self.excess;
     }
 
     /// A steady request begins immediately after prior completion accounting,
@@ -106,9 +154,38 @@ pub const Trace = struct {
     }
 
     pub fn finish(self: *Trace, request: *Request, status: Status, at: u64, cpu: i32, failure: Failure) !void {
+        return self.finishObserved(request, status, at, cpu, failure, .{});
+    }
+
+    /// In armed mode a completion is admitted only with exactly one complete
+    /// request written and the whole response verified; anything else is a
+    /// caller defect, not a sample. Integrity is
+    /// classified from status, failure kind and progress, never inferred from
+    /// version 2 input.
+    pub fn finishObserved(self: *Trace, request: *Request, status: Status, at: u64, cpu: i32, failure: Failure, progress: Progress) !void {
         if (!self.enabled()) return;
         if (!request.active) return error.NoActiveRequest;
         if (at < request.start_ns) return error.ClockWentBackwards;
+        var integrity: Integrity = .unverified;
+        if (self.armed()) {
+            if (request.sequence == 0 or request.generation == 0) return error.MissingIdentity;
+            integrity = switch (status) {
+                .completed => blk: {
+                    if (progress.sent != self.size or progress.verified != self.size or progress.mismatch != null or progress.excess != 0 or progress.received != self.size)
+                        return error.UnverifiedCompletion;
+                    break :blk .verified;
+                },
+                .failed => switch (failure.kind) {
+                    .payload_mismatch => .mismatch,
+                    .excess => .excess,
+                    .peer_eof => .truncated,
+                    else => .incomplete,
+                },
+                .outstanding => .incomplete,
+            };
+            if (integrity == .mismatch and progress.mismatch == null) return error.MissingMismatch;
+            if (integrity == .excess and progress.excess == 0) return error.MissingExcess;
+        } else if (failure.kind == .payload_mismatch or failure.kind == .excess) return error.UnarmedIntegrityFailure;
         const observed_status = status;
         const observed_at = at;
         const latency = observed_at - request.start_ns;
@@ -132,6 +209,10 @@ pub const Trace = struct {
             .connection = request.connection,
             .first = request.first,
             .status = observed_status,
+            .generation = request.generation,
+            .sequence = request.sequence,
+            .integrity = integrity,
+            .progress = progress,
             .start_ns = request.start_ns,
             .complete_ns = if (observed_status == .completed) observed_at else 0,
             .observed_ns = observed_at,
@@ -159,6 +240,12 @@ pub const Trace = struct {
             self.used += 1;
         }
         count.* = next_count;
+        switch (integrity) {
+            .mismatch => self.mismatches += 1,
+            .truncated => self.truncated += 1,
+            .excess => self.excess += 1,
+            else => {},
+        }
         if (outstanding and !reached) self.deadline_incomplete += 1;
         self.active -= 1;
         request.active = false;
@@ -171,23 +258,45 @@ pub const Trace = struct {
         if (self.active != 0) return error.UnfinishedRequests;
         const setup_terminal = try std.math.add(u64, setup.ready, try std.math.add(u64, setup.failed, setup.outstanding));
         if (setup_terminal != setup.attempted) return error.UnreconciledSetup;
-        try writer.print("rr-request-evidence version:2 generator:{d} backend:{d} pid:{d} listed:{d} dropped:{d} size:{d} request-budget:{d} run-cutoff:{d} cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved\n", .{
-            self.generator, self.backend, pid, self.used, self.dropped, self.size, try budgetNs(self.size), self.run_cutoff_ns,
+        try writer.print("rr-request-evidence version:{d} generator:{d} backend:{d} pid:{d} listed:{d} dropped:{d} size:{d} request-budget:{d} run-cutoff:{d} cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved", .{
+            self.version(), self.generator, self.backend, pid, self.used, self.dropped, self.size, try budgetNs(self.size), self.run_cutoff_ns,
         });
+        if (self.verify) |verify| {
+            var hex: [32]u8 = undefined;
+            try writer.print(" verification-armed:1 payload-scheme:{s} payload-run-id:{s} completion-rule:full-response-byte-verified stream-completeness:not-claimed", .{
+                payload.SCHEME, payload.formatRunId(verify.run_id, &hex),
+            });
+        }
+        try writer.writeByte('\n');
         for (self.rows[0..self.used]) |row| {
-            try writer.print("rr-request id:{d} generator:{d} backend:{d} conn:{d} first:{d} status:{s} start:{d} complete:{d} observed:{d} latency:{d} measurement:{d} request-deadline:{d} deadline-reached:{d} deadline-violation:{d} clipped:{d} outstanding:{d} latency-lower-bound:{d} error-kind:{s} error-code:{d} generator-cpu-start:{d} generator-cpu-end:{d} generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved\n", .{
+            try writer.print("rr-request id:{d} generator:{d} backend:{d} conn:{d} first:{d} status:{s} start:{d} complete:{d} observed:{d} latency:{d} measurement:{d} request-deadline:{d} deadline-reached:{d} deadline-violation:{d} clipped:{d} outstanding:{d} latency-lower-bound:{d} error-kind:{s} error-code:{d} generator-cpu-start:{d} generator-cpu-end:{d} generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved", .{
                 row.id,                                                       self.generator,                self.backend,                       row.connection,                       @intFromBool(row.first),
                 if (row.status == .failed) "error" else @tagName(row.status), row.start_ns,                  row.complete_ns,                    row.observed_ns,                      row.latency_ns,
                 row.measurement_ns,                                           row.request_deadline_ns,       @intFromBool(row.deadline_reached), @intFromBool(row.deadline_violation), @intFromBool(row.clipped),
                 @intFromBool(row.outstanding),                                @intFromBool(row.outstanding), @tagName(row.failure.kind),         row.failure.code,                     row.generator_cpu_start,
                 row.generator_cpu_end,
             });
+            if (self.armed()) {
+                try writer.print(" generation:{d} sequence:{d} sent:{d} received:{d} verified:{d} integrity:{s} excess-bytes:{d}", .{
+                    row.generation, row.sequence, row.progress.sent, row.progress.received, row.progress.verified, @tagName(row.integrity), row.progress.excess,
+                });
+                if (row.progress.mismatch) |m| {
+                    try writer.print(" mismatch-offset:{d} mismatch-expected:{d} mismatch-actual:{d}", .{ m.offset, m.expected, m.actual });
+                } else try writer.writeAll(" mismatch:none");
+            }
+            try writer.writeByte('\n');
         }
         try writer.flush();
-        try writer.print("rr-request-summary started:{d} recorded:{d} dropped:{d} completed:{d} failed:{d} outstanding:{d} active:{d} setup-attempted:{d} setup-ready:{d} setup-failed:{d} setup-outstanding:{d} loss-free:{d} deadline-incomplete:{d} deadline-drain:{s} generator-health:unobserved\n", .{
+        try writer.print("rr-request-summary started:{d} recorded:{d} dropped:{d} completed:{d} failed:{d} outstanding:{d} active:{d} setup-attempted:{d} setup-ready:{d} setup-failed:{d} setup-outstanding:{d} loss-free:{d} deadline-incomplete:{d} deadline-drain:{s} generator-health:unobserved", .{
             self.started,    self.used,   self.dropped, self.completed,    self.failed,                     self.outstanding,         self.active,
             setup.attempted, setup.ready, setup.failed, setup.outstanding, @intFromBool(self.dropped == 0), self.deadline_incomplete, if (self.deadline_incomplete == 0) @as([]const u8, "complete") else "incomplete",
         });
+        if (self.armed()) {
+            try writer.print(" verification-armed:1 verified:{d} integrity-failures:{d} mismatch:{d} truncated:{d} excess:{d}", .{
+                self.completed, self.integrityFailures(), self.mismatches, self.truncated, self.excess,
+            });
+        }
+        try writer.writeByte('\n');
         try writer.flush();
     }
 };
@@ -524,5 +633,155 @@ test "serialization keeps health unobserved and requires checked records and ter
         try std.testing.expectEqual(fail_at, probe.calls);
         const has_footer = std.mem.indexOf(u8, probe.writer.buffered(), "rr-request-summary") != null;
         try std.testing.expectEqual(fail_at == 2, has_footer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// armed payload verification (version 3)
+// ---------------------------------------------------------------------------
+
+const test_run_id: payload.RunId = .{ 0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb };
+
+fn armedTrace(rows: []Record, size: usize) Trace {
+    return .{ .rows = rows, .size = size, .run_cutoff_ns = 10_000_000_000, .generator = 4, .backend = 2, .verify = .{ .run_id = test_run_id } };
+}
+
+fn identified(trace: *Trace, request: *Request, connection: u32, first: bool, at: u64, sequence: u64) !void {
+    try std.testing.expect(try trace.begin(request, connection, first, at, -1));
+    request.generation = 1;
+    request.sequence = sequence;
+}
+
+const HEALTH = "generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved";
+
+test "unarmed output is version 2 and carries no verification vocabulary" {
+    var rows: [1]Record = undefined;
+    var trace = Trace{ .rows = &rows, .size = 64, .run_cutoff_ns = 1000 };
+    try std.testing.expect(!trace.armed());
+    try std.testing.expectEqual(@as(u8, 2), trace.version());
+    var request = Request{};
+    try std.testing.expect(try trace.begin(&request, 0, true, 1, -1));
+    try trace.finish(&request, .completed, 5, -1, .{});
+    try std.testing.expectEqual(Integrity.unverified, rows[0].integrity);
+    var bytes: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try trace.emit(&writer, 1, .{});
+    const text = writer.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, text, "rr-request-evidence version:2 generator:0 backend:0 pid:1 listed:1 dropped:0 size:64 request-budget:100000000 run-cutoff:1000 cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request " ++ HEALTH ++ "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "verif") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "integrity") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "payload") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sequence") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "generator-cpu-end:-1 " ++ HEALTH ++ "\nrr-request-summary") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "deadline-drain:complete generator-health:unobserved\n"));
+    // Integrity failure kinds do not exist in unarmed mode.
+    try std.testing.expect(try trace.begin(&request, 0, false, 6, -1));
+    try std.testing.expectError(error.UnarmedIntegrityFailure, trace.finish(&request, .failed, 7, -1, .{ .kind = .payload_mismatch }));
+    try std.testing.expectError(error.UnarmedIntegrityFailure, trace.finish(&request, .failed, 7, -1, .{ .kind = .excess, .code = 3 }));
+}
+
+test "armed completion requires the whole response verified" {
+    var rows: [1]Record = undefined;
+    var trace = armedTrace(&rows, 64);
+    try std.testing.expect(trace.armed());
+    try std.testing.expectEqual(@as(u8, 3), trace.version());
+    var request = Request{};
+    try identified(&trace, &request, 0, true, 1, 1);
+    const full = Progress{ .sent = 64, .received = 64, .verified = 64 };
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 64, .received = 64, .verified = 63 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 64, .received = 66, .verified = 64, .excess = 2 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 64, .received = 64, .verified = 64, .mismatch = .{ .offset = 0, .expected = 1, .actual = 2 } }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{}));
+    // A verified response certifies nothing unless exactly one complete
+    // request payload was written.
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 63, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 0, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 65, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 128, .received = 64, .verified = 64 }));
+    try std.testing.expect(request.active);
+    try std.testing.expectEqual(@as(u64, 0), trace.completed);
+    try trace.finishObserved(&request, .completed, 5, -1, .{}, full);
+    try std.testing.expectEqual(Integrity.verified, rows[0].integrity);
+    try std.testing.expectEqual(@as(u64, 1), rows[0].sequence);
+    try std.testing.expectEqual(@as(u64, 1), trace.completed);
+    try std.testing.expectEqual(@as(u64, 0), trace.integrityFailures());
+    // Identity is mandatory once armed.
+    try std.testing.expect(try trace.begin(&request, 0, false, 6, -1));
+    try std.testing.expectError(error.MissingIdentity, trace.finishObserved(&request, .completed, 7, -1, .{}, full));
+    request.generation = 1;
+    try std.testing.expectError(error.MissingIdentity, trace.finishObserved(&request, .completed, 7, -1, .{}, full));
+}
+
+test "corruption truncation and excess are retained failures and never completions" {
+    var rows: [6]Record = undefined;
+    var trace = armedTrace(&rows, 64);
+    var request = Request{};
+    const mismatch = payload.Mismatch{ .offset = 40, .expected = 7, .actual = 6 };
+    try identified(&trace, &request, 1, true, 1, 1);
+    try std.testing.expectError(error.MissingMismatch, trace.finishObserved(&request, .failed, 2, -1, .{ .kind = .payload_mismatch }, .{ .sent = 64, .received = 64, .verified = 40 }));
+    try trace.finishObserved(&request, .failed, 2, -1, .{ .kind = .payload_mismatch }, .{ .sent = 64, .received = 64, .verified = 40, .mismatch = mismatch });
+    try identified(&trace, &request, 1, false, 3, 2);
+    try trace.finishObserved(&request, .failed, 4, -1, .{ .kind = .peer_eof }, .{ .sent = 64, .received = 10, .verified = 10 });
+    try identified(&trace, &request, 1, false, 5, 3);
+    try std.testing.expectError(error.MissingExcess, trace.finishObserved(&request, .failed, 6, -1, .{ .kind = .excess, .code = 2 }, .{ .sent = 64, .received = 66, .verified = 64 }));
+    try trace.finishObserved(&request, .failed, 6, -1, .{ .kind = .excess, .code = 2 }, .{ .sent = 64, .received = 66, .verified = 64, .excess = 2 });
+    try identified(&trace, &request, 1, false, 7, 4);
+    try trace.finishObserved(&request, .failed, 8, -1, .{ .kind = .read, .code = 104 }, .{ .sent = 64, .received = 3, .verified = 3 });
+    try identified(&trace, &request, 1, false, 9, 5);
+    // Corruption observed during deadline drain keeps its exact late outcome.
+    try trace.finishObserved(&request, .failed, 10_000_000_500, -1, .{ .kind = .payload_mismatch }, .{ .sent = 64, .received = 1, .verified = 0, .mismatch = .{ .offset = 0, .expected = 'Z', .actual = 'x' } });
+    try identified(&trace, &request, 1, false, 11, 6);
+    try trace.finishObserved(&request, .outstanding, 100_000_011, -1, .{}, .{ .sent = 20, .received = 0, .verified = 0 });
+
+    try std.testing.expectEqual(Integrity.mismatch, rows[0].integrity);
+    try std.testing.expectEqual(Integrity.truncated, rows[1].integrity);
+    try std.testing.expectEqual(Integrity.excess, rows[2].integrity);
+    try std.testing.expectEqual(Integrity.incomplete, rows[3].integrity);
+    try std.testing.expectEqual(Integrity.mismatch, rows[4].integrity);
+    try std.testing.expectEqual(Integrity.incomplete, rows[5].integrity);
+    try std.testing.expectEqual(@as(u64, 10_000_000_500), rows[4].observed_ns);
+    try std.testing.expect(rows[4].deadline_violation);
+    try std.testing.expectEqual(@as(u64, 0), trace.completed);
+    try std.testing.expectEqual(@as(u64, 5), trace.failed);
+    try std.testing.expectEqual(@as(u64, 2), trace.mismatches);
+    try std.testing.expectEqual(@as(u64, 1), trace.truncated);
+    try std.testing.expectEqual(@as(u64, 1), trace.excess);
+    try std.testing.expectEqual(@as(u64, 4), trace.integrityFailures());
+
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try trace.emit(&writer, 9, .{ .attempted = 1, .ready = 1 });
+    const text = writer.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, text, "rr-request-evidence version:3 generator:4 backend:2 pid:9 listed:6 dropped:0 size:64 "));
+    try std.testing.expect(std.mem.indexOf(u8, text, HEALTH ++ " verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id:deadbeef000102030405060708090a0b completion-rule:full-response-byte-verified stream-completeness:not-claimed\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "status:error start:1 complete:0 observed:2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:payload_mismatch error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:1 sent:64 received:64 verified:40 integrity:mismatch excess-bytes:0 mismatch-offset:40 mismatch-expected:7 mismatch-actual:6\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:peer_eof error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:2 sent:64 received:10 verified:10 integrity:truncated excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:excess error-code:2 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:3 sent:64 received:66 verified:64 integrity:excess excess-bytes:2 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sequence:4 sent:64 received:3 verified:3 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "status:outstanding ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "sequence:6 sent:20 received:0 verified:0 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mismatch-offset:0 mismatch-expected:90 mismatch-actual:120\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "deadline-incomplete:0 deadline-drain:complete generator-health:unobserved verification-armed:1 verified:0 integrity-failures:4 mismatch:2 truncated:1 excess:1\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "integrity:verified") == null);
+}
+
+test "armed output survives every required size and reports overflow with terminal integrity totals" {
+    for ([_]usize{ 64, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024 }) |size| {
+        var rows: [1]Record = undefined;
+        var trace = armedTrace(&rows, size);
+        var request = Request{};
+        try identified(&trace, &request, 0, true, 1, 1);
+        try trace.finishObserved(&request, .completed, 2, -1, .{}, .{ .sent = size, .received = size, .verified = size });
+        try identified(&trace, &request, 0, false, 3, 2);
+        try trace.finishObserved(&request, .failed, 4, -1, .{ .kind = .excess, .code = 1 }, .{ .sent = size, .received = size + 1, .verified = size, .excess = 1 });
+        try std.testing.expectEqual(@as(u64, 1), trace.dropped);
+        var bytes: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try trace.emit(&writer, 1, .{});
+        const text = writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, text, "integrity:verified excess-bytes:0 mismatch:none\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "loss-free:0") != null);
+        try std.testing.expect(std.mem.endsWith(u8, text, "verification-armed:1 verified:1 integrity-failures:1 mismatch:0 truncated:0 excess:1\n"));
     }
 }
