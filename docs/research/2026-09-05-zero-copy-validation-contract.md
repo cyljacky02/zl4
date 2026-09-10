@@ -249,7 +249,9 @@ section 8's algebra:
   required stream or lifecycle outcome was not met → the row is `failed`;
 - in neither case is the row re-read as a clean arena, backpressure or
   isolation result. The reap is a recorded outcome that decides the row's
-  status; it is not a sample to exclude. Start the 16 independent victim connections after all slow readers
+  status; it is not a sample to exclude.
+
+Start the 16 independent victim connections after all slow readers
 have entered their pause, and run the closed-loop 64-byte request/response
 workload for 15 seconds. *(Amended 2026-09-10, B2.)* This 15-second victim
 measurement window is the mixed row's duration; section 7's 5-second warmup
