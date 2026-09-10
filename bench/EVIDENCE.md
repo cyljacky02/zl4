@@ -326,8 +326,8 @@ starts and reused unchanged by every retry; verification is a linear compare at
 the running response offset across fragments with no per-retry allocation,
 regeneration or hashing.
 
-A request completes only after all bytes are written, exactly `size` bytes are
-received, every byte matches, and one bounded nonblocking probe after the
+A request completes only after exactly one complete request payload (`sent ==
+size`) is written, exactly `size` bytes are received, every byte matches, and one bounded nonblocking probe after the
 completing read finds nothing queued; the completion timestamp follows
 verification. Armed reads are not clipped to the remaining response, so a
 completing read can reveal bytes beyond it. The first mismatch is retained
@@ -549,9 +549,12 @@ passes (including 9 request-payload tests and 18 request-evidence tests);
 `zig test bench/bench.zig` on the host reports 35 passed, 6 skipped (the five
 new Linux socketpair fixtures and the pre-existing Linux rearm fixture);
 `zig test bench/bench.zig -target x86_64-linux --test-no-exec` and
-`zig build -Dtarget=x86_64-linux` succeed. The Linux fixtures have not been
-executed locally and no correctness run has been dispatched for this slice;
-until one is, the armed read path has cross-compiled only.
+`zig build -Dtarget=x86_64-linux` succeed. The Linux socketpair fixtures are
+not executed locally (no Linux runtime on the development host); the armed
+read path counts as executed only when a recorded Linux correctness run
+(`test.yml`) covering the exact merge candidate reports the benchmark fixture
+step without skips. Such a run is required before this slice merges, and its
+run id and counts belong in the pull request record, not here.
 
 The ownership review corrected the notification fixture's undersized recorder
 and wrong slot expectation, and made the send-completion fixture select the

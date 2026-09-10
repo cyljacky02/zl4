@@ -1901,7 +1901,9 @@ test "linux: a correct echo completes only once every byte is verified" {
     try std.testing.expectEqual(@as(usize, 0), pair.client.got);
     // The request travels the socket unchanged; the echo arrives fragmented.
     var echoed: [64]u8 = undefined;
-    if (linux.write(pair.client.fd, pair.client.payload.ptr, 64) != 64) return error.ClientWriteFailed;
+    const written = linux.write(pair.client.fd, pair.client.payload.ptr, 64);
+    if (written != 64) return error.ClientWriteFailed;
+    pair.client.sent = written;
     try pair.peerReadAll(&echoed);
     try std.testing.expectEqualSlices(u8, pair.client.payload, &echoed);
     try pair.peerWrite(echoed[0..1]);
@@ -1915,7 +1917,7 @@ test "linux: a correct echo completes only once every byte is verified" {
     try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
     try std.testing.expect(pair.client.verifier.complete());
     try std.testing.expectEqual(@as(usize, 64), pair.client.got);
-    pair.client.sent = 128;
+    try std.testing.expectEqual(@as(usize, 64), pair.client.sent);
     try trace.finishObserved(&pair.client.request, .completed, 50, -1, .{}, progressOf(&pair.client));
     try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[0].integrity);
     try std.testing.expectEqual(@as(u64, 64), rows[0].progress.verified);
@@ -2013,7 +2015,7 @@ test "linux: peer EOF truncates the response and a clean close after completion 
         pair.closePeer();
         // No EOF is required or awaited: the response is complete on its own.
         try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
-        pair.client.sent = 128;
+        pair.client.sent = 64; // the 64-byte request was written in full
         try trace.finishObserved(&pair.client.request, .completed, 9, -1, .{}, progressOf(&pair.client));
         try std.testing.expectEqual(requestEvidence.Integrity.verified, rows[1].integrity);
     }
@@ -2032,7 +2034,7 @@ test "linux: a stale prior echo is rejected by the new request identity" {
     @memcpy(&first, pair.client.payload);
     try pair.peerWrite(&first);
     try std.testing.expectEqual(ReadOutcome.complete, readVerified(&pair.client, FAR));
-    pair.client.sent = 128;
+    pair.client.sent = 64; // the 64-byte request was written in full
     try trace.finishObserved(&pair.client.request, .completed, 5, -1, .{}, progressOf(&pair.client));
     pair.client.reqs += 1;
     pair.client.sent = 0;

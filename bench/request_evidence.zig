@@ -157,8 +157,9 @@ pub const Trace = struct {
         return self.finishObserved(request, status, at, cpu, failure, .{});
     }
 
-    /// In armed mode a completion is admitted only with the whole response
-    /// verified; anything else is a caller defect, not a sample. Integrity is
+    /// In armed mode a completion is admitted only with exactly one complete
+    /// request written and the whole response verified; anything else is a
+    /// caller defect, not a sample. Integrity is
     /// classified from status, failure kind and progress, never inferred from
     /// version 2 input.
     pub fn finishObserved(self: *Trace, request: *Request, status: Status, at: u64, cpu: i32, failure: Failure, progress: Progress) !void {
@@ -170,7 +171,7 @@ pub const Trace = struct {
             if (request.sequence == 0 or request.generation == 0) return error.MissingIdentity;
             integrity = switch (status) {
                 .completed => blk: {
-                    if (progress.verified != self.size or progress.mismatch != null or progress.excess != 0 or progress.received != self.size)
+                    if (progress.sent != self.size or progress.verified != self.size or progress.mismatch != null or progress.excess != 0 or progress.received != self.size)
                         return error.UnverifiedCompletion;
                     break :blk .verified;
                 },
@@ -691,6 +692,12 @@ test "armed completion requires the whole response verified" {
     try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 64, .received = 66, .verified = 64, .excess = 2 }));
     try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 64, .received = 64, .verified = 64, .mismatch = .{ .offset = 0, .expected = 1, .actual = 2 } }));
     try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{}));
+    // A verified response certifies nothing unless exactly one complete
+    // request payload was written.
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 63, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 0, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 65, .received = 64, .verified = 64 }));
+    try std.testing.expectError(error.UnverifiedCompletion, trace.finishObserved(&request, .completed, 5, -1, .{}, .{ .sent = 128, .received = 64, .verified = 64 }));
     try std.testing.expect(request.active);
     try std.testing.expectEqual(@as(u64, 0), trace.completed);
     try trace.finishObserved(&request, .completed, 5, -1, .{}, full);
