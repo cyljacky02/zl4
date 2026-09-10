@@ -301,10 +301,66 @@ all observed completions of admitted requests, including drain completions;
 their cohort is explicitly `all-admitted`. Zero-duration or zero-connection
 evidence runs are rejected.
 
-RR still counts received bytes without checking payload contents.
-Per-connection setup identity, detailed setup failures, CPU/health interval
-attribution, and byte-integrity proof remain missing. The Linux deadline loop
+Ordinary RR, and `--request-evidence` without `--verify-payload`, still count
+received bytes without checking payload contents; version-2 output never implies
+verification. Per-connection setup identity, detailed setup failures, and
+CPU/health interval attribution remain missing. The Linux deadline loop
 has only cross-compiled here; no runtime deadline claim is established.
+
+### Payload verification (version 3)
+
+`rr --request-evidence --verify-payload --payload-run-id <32 hex>` (with both
+IDs) arms response byte verification; every option error is rejected before a
+socket opens, and the size must be a nonzero multiple of 64 within the evidence
+shapes. Any Issue 77 RR or victim row must arm it; an unarmed row cannot claim
+byte integrity. Off/zc contenders use the same verifier.
+
+`bench/request_payload.zig` defines scheme `rr-identity-v1`: 64-byte blocks of
+`ZL4RRV01`, the 128-bit run id, generator, connection slot, slot generation,
+per-connection request sequence (from 1, incremented on admission, overflow is
+an error), total length, and the block's absolute offset, all little-endian.
+The `payload-run-id` is a wire seed for this generator invocation only; it is
+not the manifest's canonical run/attempt identity. Each connection owns one
+expected buffer of `size`, filled once per admitted request after the timer
+starts and reused unchanged by every retry; verification is a linear compare at
+the running response offset across fragments with no per-retry allocation,
+regeneration or hashing.
+
+A request completes only after all bytes are written, exactly `size` bytes are
+received, every byte matches, and one bounded nonblocking probe after the
+completing read finds nothing queued; the completion timestamp follows
+verification. Armed reads are not clipped to the remaining response, so a
+completing read can reveal bytes beyond it. The first mismatch is retained
+(offset, expected, actual, verified prefix), the connection is closed, and the
+request is a failure, never a completion. Peer EOF before the full response is
+`peer_eof` with integrity `truncated`; bytes beyond the response are `excess`
+with the count; other errors and expiry stay `incomplete`. Stale bytes that
+arrive after the next request is admitted fail its identity compare. No
+end-of-run FIN/EOF is required or awaited and the final connection close is
+unchanged, so this slice does not claim final TCP stream completeness; strict
+FIN/EOF observation remains separate work.
+
+Armed output is `rr-request-evidence version:3`, additive on version 2: the
+header adds `verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id
+completion-rule stream-completeness:not-claimed`; each row adds `generation
+sequence sent received verified integrity excess-bytes` and either
+`mismatch:none` or `mismatch-offset/expected/actual`; the summary adds
+`verified integrity-failures mismatch truncated excess`. Unarmed output stays
+version 2, byte for byte. An armed run exports its evidence and then exits
+nonzero when any integrity failure was observed. The `rr` summary line is
+unchanged.
+
+What is tested: portable payload tests (block layout, run-id parsing, all five
+shapes, fragmentation, first/middle/last-byte corruption, stale/foreign/
+misframed echoes, truncation, excess, determinism), portable evidence tests
+(version 2 unchanged and free of verification vocabulary, armed completion
+requires the whole response verified, retained mismatch/truncated/excess rows,
+summary totals), portable option/admission tests, and Linux `socketpair`
+fixtures for the armed read path (fragmented correct echo, corruption offset,
+excess in the completing read and via the probe, truncating EOF, clean close
+after completion, stale prior echo). These prove the verifier and the read
+path against a local Unix stream, not any proxy, kernel, or Issue 77 row: no
+validation workload has run with verification armed.
 
 CPU value `-1` means unavailable. A terminal `rr-request-summary` follows all
 request records and reports accounting, overflow and setup totals. Missing
@@ -433,8 +489,8 @@ step that runs `bench/bench.zig`'s tests, so a Linux job executes the proxy
 layouts, the portable suites, and the benchmark fixtures together. Both
 suites follow the requested optimize mode.
 
-The first command runs portable recorder, request-evidence, and analyzer tests
-on the host. The second
+The first command runs portable recorder, request-evidence, request-payload, and
+analyzer tests on the host. The second
 cross-compiles the full test suite for both four/eight-slot layouts with
 recording disabled and enabled. The third requires a Linux execution
 environment; the real cancellation test additionally needs io_uring support
@@ -487,6 +543,15 @@ build for Linux. The RR executable and benchmark test module also explicitly
 cross-build for Linux. No local Linux runtime is available,
 so the real cancellation, TCP-transition, and Linux file-export tests were not
 executed locally; the Actions runs above executed them on Linux. Zig 0.17 has not been verified in this environment.
+
+Payload-verification slice, Windows, Zig 0.16.0: `zig build test-evidence`
+passes (including 9 request-payload tests and 18 request-evidence tests);
+`zig test bench/bench.zig` on the host reports 35 passed, 6 skipped (the five
+new Linux socketpair fixtures and the pre-existing Linux rearm fixture);
+`zig test bench/bench.zig -target x86_64-linux --test-no-exec` and
+`zig build -Dtarget=x86_64-linux` succeed. The Linux fixtures have not been
+executed locally and no correctness run has been dispatched for this slice;
+until one is, the armed read path has cross-compiled only.
 
 The ownership review corrected the notification fixture's undersized recorder
 and wrong slot expectation, and made the send-completion fixture select the
