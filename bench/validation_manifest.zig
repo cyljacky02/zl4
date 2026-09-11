@@ -104,6 +104,8 @@ pub const RrParams = struct {
     size_bytes: u32,
     connections: u32,
     generators: u32,
+    /// Stable actor keys, independently bound to required A8 artifacts.
+    generator_actor_ids: []const []const u8,
     closed_loop: bool,
     think_time_us: u32,
     reconnect: ReconnectPolicy,
@@ -541,6 +543,41 @@ pub fn declareRows(allocator: std.mem.Allocator, specs: []const RowSpec, slug_st
 fn verifyRr(rr: RrParams) !void {
     if (rr.size_bytes == 0 or rr.connections == 0 or rr.generators == 0) return error.InvalidWorkloadParameters;
     if (rr.min_first_exchanges == 0 or rr.min_steady_exchanges == 0) return error.InvalidWorkloadParameters;
+    if (rr.generator_actor_ids.len != rr.generators) return error.GeneratorCountMismatch;
+    for (rr.generator_actor_ids, 0..) |key, i| {
+        if (std.mem.trim(u8, key, " \t\r\n\x0b\x0c").len == 0) return error.EmptyGeneratorActor;
+        for (rr.generator_actor_ids[0..i]) |prior| if (std.mem.eql(u8, key, prior)) return error.DuplicateGeneratorActor;
+    }
+}
+
+/// Every reuse of RR shares the same actor/requirement contract.
+fn rrParams(workload: Workload) ?RrParams {
+    return switch (workload) {
+        .rr => |rr| rr,
+        .mixed => |mixed| mixed.victims,
+        .exhaustion => |exhaustion| exhaustion.mixed.victims,
+        .rst => |rst| rst.background,
+        .timeout => |timeout| timeout.background,
+        .silent_peer => |silent| silent.background,
+        .rollback => |rollback| rollback.background,
+        else => null,
+    };
+}
+
+fn verifyRrRequirements(spec: RowSpec) !void {
+    const rr = rrParams(spec.shape.workload) orelse return;
+    try verifyRr(rr);
+    var count: usize = 0;
+    for (spec.required_evidence) |req| if (req.key == .a8_payload_verification) {
+        if (!std.mem.eql(u8, req.subject_actor_id, req.producer_actor_id)) return error.GeneratorRequirementMismatch;
+        var found = false;
+        for (rr.generator_actor_ids) |key| found = found or std.mem.eql(u8, key, req.subject_actor_id);
+        if (!found) return error.GeneratorRequirementMismatch;
+        count += 1;
+    };
+    // Duplicate triples are rejected first. Membership and cardinality then
+    // prove exact coverage because subject and producer must be equal.
+    if (count != rr.generators) return error.GeneratorRequirementMismatch;
 }
 
 fn verifyFin(fin: FinSlowReaderParams) !void {
@@ -608,6 +645,7 @@ fn verifyRowSpec(spec: RowSpec) !void {
         else => {},
     }
     try verifyRequirements(spec.required_evidence);
+    try verifyRrRequirements(spec);
 }
 
 fn verifyRequirements(requirements: []const EvidenceRequirement) !void {
@@ -738,7 +776,12 @@ pub fn verifyManifestSelf(manifest: Manifest) !void {
     for (manifest.assigned_identities, 0..) |identity, i| {
         if (identity.origin != .assigned) return error.ObservedIdentityInManifest;
         if (identity.actor_id.len == 0 or identity.role.len == 0 or identity.value.len == 0) return error.MalformedActorIdentity;
-        if (identity.kind == .payload_run_id) _ = RunIdHex.parse(identity.value) catch return error.MalformedActorIdentity;
+        if (identity.kind == .payload_run_id) {
+            _ = RunIdHex.parse(identity.value) catch return error.MalformedActorIdentity;
+            var required = false;
+            for (manifest.row_spec.required_evidence) |req| required = required or (req.key == .a8_payload_verification and std.mem.eql(u8, req.subject_actor_id, identity.actor_id));
+            if (!required) return error.UnrequiredPayloadIdentity;
+        }
         for (manifest.assigned_identities[0..i]) |prior| {
             if (prior.kind == identity.kind and std.mem.eql(u8, prior.actor_id, identity.actor_id)) return error.DuplicateActorIdentity;
             if (identity.kind == .payload_run_id and prior.kind == .payload_run_id and std.mem.eql(u8, prior.value, identity.value)) return error.DuplicatePayloadIdentity;
@@ -1179,6 +1222,16 @@ pub const VerifyOutcome = struct {
     state: EvidenceState,
     /// A8 only: the exact `integrity-failures` count read from the footer.
     integrity_failures: ?u64 = null,
+    dropped: u64 = 0,
+    nonintegrity_failures: u64 = 0,
+    outstanding: u64 = 0,
+    setup_failed: u64 = 0,
+    setup_outstanding: u64 = 0,
+    deadline_incomplete: u64 = 0,
+    clipped: u64 = 0,
+    /// Completed requests with a deadline violation; integrity failures retain
+    /// the corrupt-bytes gate independently of their non-completion flag.
+    deadline_violations: u64 = 0,
 };
 
 /// A typed verifier is the only thing that can mark a key `present`.
@@ -1205,10 +1258,22 @@ fn tokenInt(line: []const u8, key: []const u8) ?u64 {
     return std.fmt.parseInt(u64, tokenValue(line, key) orelse return null, 10) catch null;
 }
 
-/// A8: `rr-request-evidence version:3` with an armed header whose
-/// `payload-run-id` equals the assigned actor identity and an armed footer
-/// carrying an exact `integrity-failures` count. Version 2 output is `absent`
-/// (nothing was verified); anything structurally off is `malformed`.
+fn tokenBool(line: []const u8, key: []const u8) ?bool {
+    const value = tokenInt(line, key) orelse return null;
+    return switch (value) {
+        0 => false,
+        1 => true,
+        else => null,
+    };
+}
+
+/// A8 checks the armed header's assigned payload-run-id, selected request
+/// progress/status fields, and terminal aggregate accounting. Valid negative
+/// observations remain present and carry counters for separate verdict reasons.
+/// With drops, retained category counts are lower bounds on footer totals.
+/// This does NOT replay payload bytes, prove request/connection identity
+/// continuity or uniqueness, or validate the full timestamp/CPU/health trace.
+/// Version 2 is absent; contradictory or missing checked fields are malformed.
 pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     const text = input.artifact.content;
     const header_end = std.mem.indexOfScalar(u8, text, '\n') orelse return .{ .state = .malformed };
@@ -1254,58 +1319,106 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     const mismatches = tokenInt(footer, "mismatch") orelse return .{ .state = .malformed };
     const truncated = tokenInt(footer, "truncated") orelse return .{ .state = .malformed };
     const excess = tokenInt(footer, "excess") orelse return .{ .state = .malformed };
-    if (!std.mem.eql(u8, tokenValue(footer, "loss-free") orelse return .{ .state = .malformed }, "1")) return .{ .state = .malformed };
-    if (!std.mem.eql(u8, tokenValue(footer, "deadline-incomplete") orelse return .{ .state = .malformed }, "0")) return .{ .state = .malformed };
-    if (!std.mem.eql(u8, tokenValue(footer, "deadline-drain") orelse return .{ .state = .malformed }, "complete")) return .{ .state = .malformed };
-    if (header_dropped != 0 or dropped != 0 or listed != recorded or recorded != started) return .{ .state = .malformed };
-    const terminal_count = std.math.add(u64, completed, failed) catch return .{ .state = .malformed };
-    if (terminal_count != started or outstanding != 0) return .{ .state = .malformed };
-    if (setup_failed != 0 or setup_outstanding != 0 or setup_attempted != setup_ready) return .{ .state = .malformed };
-    if (verified != completed) return .{ .state = .malformed };
+    const loss_free = tokenBool(footer, "loss-free") orelse return .{ .state = .malformed };
+    const deadline_incomplete = tokenInt(footer, "deadline-incomplete") orelse return .{ .state = .malformed };
+    const drain = tokenValue(footer, "deadline-drain") orelse return .{ .state = .malformed };
+    if (!std.mem.eql(u8, drain, if (deadline_incomplete == 0) "complete" else "incomplete")) return .{ .state = .malformed };
+    if (loss_free != (dropped == 0) or header_dropped != dropped or listed != recorded) return .{ .state = .malformed };
+    if ((std.math.add(u64, recorded, dropped) catch return .{ .state = .malformed }) != started) return .{ .state = .malformed };
+    if ((tokenInt(footer, "active") orelse return .{ .state = .malformed }) != 0) return .{ .state = .malformed };
+    const terminal_count = std.math.add(u64, std.math.add(u64, completed, failed) catch return .{ .state = .malformed }, outstanding) catch return .{ .state = .malformed };
+    if (terminal_count != started or deadline_incomplete > outstanding) return .{ .state = .malformed };
+    const setup_total = std.math.add(u64, std.math.add(u64, setup_ready, setup_failed) catch return .{ .state = .malformed }, setup_outstanding) catch return .{ .state = .malformed };
+    if (setup_attempted != setup_total or verified != completed) return .{ .state = .malformed };
     const integrity_total = std.math.add(u64, std.math.add(u64, mismatches, truncated) catch return .{ .state = .malformed }, excess) catch return .{ .state = .malformed };
-    if (integrity_total != failures or failed != failures) return .{ .state = .malformed };
+    if (integrity_total != failures or failures > failed) return .{ .state = .malformed };
 
-    // Every recorded request row must carry the armed identity/progress fields;
-    // summary-only or clipped exports cannot become positive evidence.
+    // Retained rows must reconcile with the footer. Lost rows cannot be
+    // reconstructed; their explicit deficit invalidates evidence in assessWith.
     var row_count: u64 = 0;
     var completed_rows: u64 = 0;
     var mismatch_rows: u64 = 0;
     var truncated_rows: u64 = 0;
     var excess_rows: u64 = 0;
+    var nonintegrity_rows: u64 = 0;
+    var outstanding_rows: u64 = 0;
+    var incomplete_rows: u64 = 0;
+    var clipped_rows: u64 = 0;
+    var deadline_violations: u64 = 0;
     var lines = std.mem.splitScalar(u8, text[header_end + 1 .. footer_at], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (!std.mem.startsWith(u8, line, "rr-request ")) return .{ .state = .malformed };
-        _ = tokenInt(line, "generation") orelse return .{ .state = .malformed };
-        _ = tokenInt(line, "sequence") orelse return .{ .state = .malformed };
+        // Require the exported identity and timing fields without claiming
+        // sequence continuity or full interval/CPU attribution.
+        inline for (.{ "id", "generation", "sequence" }) |field| {
+            if ((tokenInt(line, field) orelse return .{ .state = .malformed }) == 0) return .{ .state = .malformed };
+        }
+        inline for (.{ "generator", "backend", "conn", "start", "complete", "observed", "latency", "measurement", "request-deadline" }) |field| {
+            _ = tokenInt(line, field) orelse return .{ .state = .malformed };
+        }
+        inline for (.{ "first", "latency-lower-bound" }) |field| {
+            _ = tokenBool(line, field) orelse return .{ .state = .malformed };
+        }
+        inline for (.{ "generator-cpu-start", "generator-cpu-end" }) |field| {
+            _ = std.fmt.parseInt(i32, tokenValue(line, field) orelse return .{ .state = .malformed }, 10) catch return .{ .state = .malformed };
+        }
+        inline for (.{ "generator-health", "proxy-health", "backend-health", "collector-health" }) |field| {
+            if (!std.mem.eql(u8, tokenValue(line, field) orelse return .{ .state = .malformed }, "unobserved")) return .{ .state = .malformed };
+        }
         const status = tokenValue(line, "status") orelse return .{ .state = .malformed };
+        const row_outstanding = tokenBool(line, "outstanding") orelse return .{ .state = .malformed };
+        const clipped = tokenBool(line, "clipped") orelse return .{ .state = .malformed };
+        const reached = tokenBool(line, "deadline-reached") orelse return .{ .state = .malformed };
+        const violation = tokenBool(line, "deadline-violation") orelse return .{ .state = .malformed };
+        if (row_outstanding != std.mem.eql(u8, status, "outstanding") or (row_outstanding and !clipped)) return .{ .state = .malformed };
+        clipped_rows += @intFromBool(clipped);
+        deadline_violations += @intFromBool(violation and std.mem.eql(u8, status, "completed"));
+        incomplete_rows += @intFromBool(row_outstanding and !reached);
+        const failure_kind = tokenValue(line, "error-kind") orelse return .{ .state = .malformed };
+        _ = std.fmt.parseInt(i32, tokenValue(line, "error-code") orelse return .{ .state = .malformed }, 10) catch return .{ .state = .malformed };
         const sent = tokenInt(line, "sent") orelse return .{ .state = .malformed };
         const received = tokenInt(line, "received") orelse return .{ .state = .malformed };
         const row_verified = tokenInt(line, "verified") orelse return .{ .state = .malformed };
         const excess_bytes = tokenInt(line, "excess-bytes") orelse return .{ .state = .malformed };
         const integrity = tokenValue(line, "integrity") orelse return .{ .state = .malformed };
         if (std.mem.eql(u8, integrity, "verified")) {
-            if (!std.mem.eql(u8, status, "completed") or sent != request_size or received != request_size or row_verified != request_size or excess_bytes != 0) return .{ .state = .malformed };
+            if (!std.mem.eql(u8, failure_kind, "none") or !std.mem.eql(u8, status, "completed") or sent != request_size or received != request_size or row_verified != request_size or excess_bytes != 0) return .{ .state = .malformed };
             if (!std.mem.eql(u8, tokenValue(line, "mismatch") orelse return .{ .state = .malformed }, "none")) return .{ .state = .malformed };
             completed_rows += 1;
         } else if (std.mem.eql(u8, integrity, "mismatch")) {
-            if (!std.mem.eql(u8, status, "error")) return .{ .state = .malformed };
+            if (!std.mem.eql(u8, status, "error") or !std.mem.eql(u8, failure_kind, "payload_mismatch")) return .{ .state = .malformed };
             _ = tokenInt(line, "mismatch-offset") orelse return .{ .state = .malformed };
             _ = tokenInt(line, "mismatch-expected") orelse return .{ .state = .malformed };
             _ = tokenInt(line, "mismatch-actual") orelse return .{ .state = .malformed };
             mismatch_rows += 1;
         } else if (std.mem.eql(u8, integrity, "truncated")) {
-            if (!std.mem.eql(u8, status, "error")) return .{ .state = .malformed };
+            if (!std.mem.eql(u8, status, "error") or !std.mem.eql(u8, failure_kind, "peer_eof")) return .{ .state = .malformed };
             truncated_rows += 1;
         } else if (std.mem.eql(u8, integrity, "excess")) {
-            if (!std.mem.eql(u8, status, "error") or excess_bytes == 0) return .{ .state = .malformed };
+            if (!std.mem.eql(u8, status, "error") or !std.mem.eql(u8, failure_kind, "excess") or excess_bytes == 0) return .{ .state = .malformed };
             excess_rows += 1;
+        } else if (std.mem.eql(u8, integrity, "incomplete")) {
+            if (excess_bytes != 0 or !std.mem.eql(u8, tokenValue(line, "mismatch") orelse return .{ .state = .malformed }, "none")) return .{ .state = .malformed };
+            if (row_outstanding) {
+                if (!std.mem.eql(u8, failure_kind, "none")) return .{ .state = .malformed };
+                outstanding_rows += 1;
+            } else if (std.mem.eql(u8, status, "error")) {
+                var transport = false;
+                inline for (.{ "read", "write", "write_zero", "epoll" }) |kind| transport = transport or std.mem.eql(u8, failure_kind, kind);
+                if (!transport) return .{ .state = .malformed };
+                nonintegrity_rows += 1;
+            } else return .{ .state = .malformed };
         } else return .{ .state = .malformed };
         if (sent < row_verified or received < row_verified) return .{ .state = .malformed };
         row_count += 1;
     }
-    if (row_count != recorded or completed_rows != completed or mismatch_rows != mismatches or truncated_rows != truncated or excess_rows != excess) return .{ .state = .malformed };
-    return .{ .state = .present, .integrity_failures = failures };
+    if (row_count != recorded) return .{ .state = .malformed };
+    const retained = [_]u64{ completed_rows, mismatch_rows, truncated_rows, excess_rows, nonintegrity_rows, outstanding_rows };
+    const totals = [_]u64{ completed, mismatches, truncated, excess, failed - failures, outstanding };
+    for (retained, totals) |n, total| if (n > total or total - n > dropped) return .{ .state = .malformed };
+    if (incomplete_rows > deadline_incomplete or deadline_incomplete - incomplete_rows > outstanding - outstanding_rows) return .{ .state = .malformed };
+    return .{ .state = .present, .integrity_failures = failures, .dropped = dropped, .nonintegrity_failures = failed - failures, .outstanding = outstanding, .setup_failed = setup_failed, .setup_outstanding = setup_outstanding, .deadline_incomplete = deadline_incomplete, .clipped = clipped_rows, .deadline_violations = deadline_violations };
 }
 
 /// Production registry: exactly A8. Reserved keys have no verifier here and
@@ -1404,7 +1517,23 @@ fn assessWith(
         const outcome = verifier.verify(.{ .key = key, .subject_actor_id = subject, .artifact = artifact, .assigned_identity = if (key == .a8_payload_verification) assignedFor(manifest, subject, .payload_run_id) else null });
         try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = outcome.state, .verifier = verifier.name, .verifier_version = verifier.version, .artifact = artifact.ref.path });
         switch (outcome.state) {
-            .present => if (outcome.integrity_failures) |n| if (n != 0) try reasons.append(allocator, reason(.gate_corrupt_bytes, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .count = n })),
+            .present => {
+                if (outcome.integrity_failures) |n| if (n != 0) try reasons.append(allocator, reason(.gate_corrupt_bytes, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .count = n }));
+                const observations = .{
+                    .{ outcome.dropped, ReasonCode.evidence_dropped_samples, "dropped" },
+                    .{ outcome.nonintegrity_failures, ReasonCode.evidence_generator_failure, "nonintegrity-failures" },
+                    .{ outcome.nonintegrity_failures, ReasonCode.evidence_cpu_attribution_missing, "nonintegrity-failures" },
+                    .{ outcome.outstanding, ReasonCode.evidence_clipped_sample, "outstanding" },
+                    .{ outcome.setup_failed, ReasonCode.evidence_generator_failure, "setup-failed" },
+                    .{ outcome.setup_outstanding, ReasonCode.evidence_generator_failure, "setup-outstanding" },
+                    .{ outcome.deadline_incomplete, ReasonCode.evidence_generator_failure, "deadline-incomplete" },
+                    .{ outcome.clipped, ReasonCode.evidence_clipped_sample, "clipped" },
+                    // A8 has no interval attribution verifier. A late outcome
+                    // alone cannot establish an attributed product failure.
+                    .{ outcome.deadline_violations, ReasonCode.evidence_cpu_attribution_missing, "deadline-violation" },
+                };
+                inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
+            },
             .absent => try reasons.append(allocator, absentReason(req)),
             .ambiguous => try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
             .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
@@ -1441,6 +1570,8 @@ pub const ResultInputs = struct {
     raw_artifacts: []const ArtifactRef,
 };
 
+pub const ResultCorrection = struct { defect: []const u8, correction: []const u8 };
+
 /// The classification commit marker. Its atomically published existence is
 /// what makes an attempt classified; there is no `classified` milestone.
 pub const Result = struct {
@@ -1459,9 +1590,13 @@ pub const Result = struct {
     product_decision: []const u8 = PRODUCT_DECISION,
     /// Set when a newer analyzer re-derives an existing attempt (`result.<k>.json`).
     supersedes_result: ?u32,
+    correction_reason: ?ResultCorrection = null,
 };
 
 pub fn verifyResult(result: Result) !void {
+    if (result.correction_reason) |correction| {
+        if (std.mem.trim(u8, correction.defect, " \t\r\n\x0b\x0c").len == 0 or std.mem.trim(u8, correction.correction, " \t\r\n\x0b\x0c").len == 0) return error.MissingCorrectionReason;
+    } else if (result.supersedes_result != null) return error.MissingCorrectionReason;
     if (!std.mem.eql(u8, result.schema, SCHEMA_RESULT)) return error.WrongSchema;
     if (result.schema_version != SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
     if (result.reason_registry_version != REASON_REGISTRY_VERSION) return error.UnsupportedReasonRegistry;
@@ -1490,6 +1625,7 @@ pub const ClassifyInput = struct {
     classified: ClockAnchor,
     analyzer_source_commit: CommitHex,
     supersedes_result: ?u32 = null,
+    correction_reason: ?ResultCorrection = null,
 };
 
 pub const Classified = struct {
@@ -1762,6 +1898,7 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
         .reasons = all,
         .classification = classify(all),
         .supersedes_result = input.supersedes_result,
+        .correction_reason = input.correction_reason,
     };
     return .{ .result = result, .completeness = completeness, .extra = extra_slice };
 }
@@ -1884,8 +2021,8 @@ pub const fixtures = struct {
         .so_rcvbuf = null,
     };
 
-    pub const rr16k: RrParams = .{ .size_bytes = 16384, .connections = 64, .generators = 1, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = null };
-    pub const victim64: RrParams = .{ .size_bytes = 64, .connections = 16, .generators = 2, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = 100 };
+    pub const rr16k: RrParams = .{ .size_bytes = 16384, .connections = 64, .generators = 1, .generator_actor_ids = &.{"gen0"}, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = null };
+    pub const victim64: RrParams = .{ .size_bytes = 64, .connections = 16, .generators = 2, .generator_actor_ids = &.{ "gen0", "gen1" }, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = 100 };
 
     pub fn spec(contender: Contender, round: u8) RowSpec {
         var c = config;
@@ -1939,7 +2076,7 @@ pub const fixtures = struct {
             .row_spec_sha256 = row.row_spec_sha256,
             .row_spec = row.row_spec,
             .supersession = null,
-            .assigned_identities = &assigned,
+            .assigned_identities = if (rrParams(row.row_spec.shape.workload)) |rr| assigned[0..rr.generators] else &.{},
         };
     }
 
@@ -2038,7 +2175,7 @@ test "canonical json is byte-stable and the digest is domain-separated" {
     try t.expectEqualStrings(ja, jb);
     try t.expect(std.mem.indexOfScalar(u8, ja, ' ') == null);
     try t.expect(std.mem.startsWith(u8, ja, "{\"family\":\"perf\",\"comparison\":\"slot_three_way\",\"comparison_set\":1,"));
-    try t.expect(std.mem.indexOf(u8, ja, "\"workload\":{\"rr\":{\"size_bytes\":16384,\"connections\":64,\"generators\":1,\"closed_loop\":true,\"think_time_us\":0,\"reconnect\":\"as_needed\",") != null);
+    try t.expect(std.mem.indexOf(u8, ja, "\"workload\":{\"rr\":{\"size_bytes\":16384,\"connections\":64,\"generators\":1,\"generator_actor_ids\":[\"gen0\"],\"closed_loop\":true,\"think_time_us\":0,\"reconnect\":\"as_needed\",") != null);
     try t.expect(std.mem.indexOf(u8, ja, "\"so_sndbuf\":null") != null);
     try t.expect(std.mem.indexOf(u8, ja, "\"required_evidence\":[{\"key\":\"a8.payload_verification\",\"subject_actor_id\":\"gen0\",\"producer_actor_id\":\"gen0\"}]") != null);
     const digest = try rowSpecDigest(s);
@@ -2116,6 +2253,89 @@ test "declareRows assigns dense ordinals, refuses duplicates, and verifyRun reco
     const inc_rows = try declareRows(t.allocator, &inc, &slugs);
     defer t.allocator.free(inc_rows);
     try t.expectError(error.ContenderConfigInconsistent, verifyRun(fixtures.run(inc_rows)));
+}
+
+test "RR generator keys require exact A8 coverage in every reused workload" {
+    const fin: FinSlowReaderParams = .{ .request_bytes = 8 * 1024 * 1024, .initial_read_bytes = 128 * 1024, .pause_ms = 6000, .shutdown_write_required = true, .require_eof = true, .backend_half_close = true, .slow_readers = 10, .slow_reader_generators = 1 };
+    const mixed: MixedParams = .{ .slow_readers = fin, .victims = fixtures.victim64, .start_victims_after_all_readers_paused = true, .separate_backend_listeners = true };
+    const workloads = [_]Workload{
+        .{ .rr = fixtures.victim64 },
+        .{ .mixed = mixed },
+        .{ .exhaustion = .{ .arena_bytes = 16 * 1024 * 1024, .mixed = mixed, .occupancy_report_threshold_percent = 95, .deliberate_exhaustion_counter_is_failure = false } },
+        .{ .rst = .{ .request_bytes = 64, .reset_after_bytes = 1, .victims = 10, .victim_window_s = 15, .background = fixtures.victim64 } },
+        .{ .timeout = .{ .request_bytes = 64, .silent_for_s = 6, .expect_idle_reap = true, .victims = 10, .victim_window_s = 15, .background = fixtures.victim64 } },
+        .{ .silent_peer = .{ .victims = 10, .hardstop_s = 15, .replacement_s = 30, .victim_window_s = 15, .background = fixtures.victim64 } },
+        .{ .rollback = .{ .swap_at_s = 10, .byte_verify = true, .background = fixtures.victim64 } },
+    };
+    for (workloads) |workload| {
+        var spec = fixtures.spec(.zc4, 0);
+        spec.shape.workload = workload;
+        spec.required_evidence = &fixtures.required_a8_two;
+        try verifyRowSpec(spec);
+        spec.required_evidence = &.{};
+        try t.expectError(error.GeneratorRequirementMismatch, verifyRowSpec(spec));
+        spec.required_evidence = &fixtures.required_a8;
+        try t.expectError(error.GeneratorRequirementMismatch, verifyRowSpec(spec));
+        var reqs = fixtures.required_a8_two;
+        spec.required_evidence = &reqs;
+        reqs[1].producer_actor_id = "gen0";
+        try t.expectError(error.GeneratorRequirementMismatch, verifyRowSpec(spec));
+        reqs[1] = .{ .key = .a8_payload_verification, .subject_actor_id = "extra", .producer_actor_id = "extra" };
+        try t.expectError(error.GeneratorRequirementMismatch, verifyRowSpec(spec));
+        reqs[1] = reqs[0];
+        try t.expectError(error.DuplicateRequirement, verifyRowSpec(spec));
+        const extra = fixtures.required_a8_two ++ [_]EvidenceRequirement{.{ .key = .a8_payload_verification, .subject_actor_id = "extra", .producer_actor_id = "extra" }};
+        spec.required_evidence = &extra;
+        try t.expectError(error.GeneratorRequirementMismatch, verifyRowSpec(spec));
+    }
+    var rr = fixtures.victim64;
+    rr.generators = 1;
+    try t.expectError(error.GeneratorCountMismatch, verifyRr(rr));
+    rr.generators = 0;
+    try t.expectError(error.InvalidWorkloadParameters, verifyRr(rr));
+    rr = fixtures.victim64;
+    rr.generator_actor_ids = &.{ "gen0", "gen0" };
+    try t.expectError(error.DuplicateGeneratorActor, verifyRr(rr));
+    rr.generator_actor_ids = &.{ "gen0", "" };
+    try t.expectError(error.EmptyGeneratorActor, verifyRr(rr));
+    rr.generator_actor_ids = &.{ "gen0", " \t\r\n" };
+    try t.expectError(error.EmptyGeneratorActor, verifyRr(rr));
+    var spec = fixtures.spec(.zc4, 0);
+    const before = try rowSpecDigest(spec);
+    spec.shape.workload.rr.generator_actor_ids = &.{"other"};
+    try t.expect(!before.eql(try rowSpecDigest(spec)));
+}
+
+test "manifest payload identities exactly match the precommitted generator set" {
+    var spec = fixtures.spec(.zc4, 0);
+    spec.shape.workload.rr = fixtures.victim64;
+    spec.required_evidence = &fixtures.required_a8_two;
+    var slugs: [128]u8 = undefined;
+    const rows = try declareRows(t.allocator, &.{spec}, &slugs);
+    defer t.allocator.free(rows);
+    const run = fixtures.run(rows);
+    try verifyRun(run);
+    var manifest = fixtures.manifest(rows[0]);
+    try verifyManifest(manifest, run);
+    manifest.assigned_identities = fixtures.assigned[0..1];
+    try t.expectError(error.RequiredSubjectWithoutIdentity, verifyManifest(manifest, run));
+    var ids = fixtures.assigned;
+    ids[1].actor_id = "other";
+    manifest.assigned_identities = &ids;
+    try t.expectError(error.UnrequiredPayloadIdentity, verifyManifest(manifest, run));
+    ids = fixtures.assigned;
+    ids[1].value = ids[0].value;
+    try t.expectError(error.DuplicatePayloadIdentity, verifyManifest(manifest, run));
+    ids = fixtures.assigned;
+    ids[1] = ids[0];
+    try t.expectError(error.DuplicateActorIdentity, verifyManifest(manifest, run));
+    manifest.assigned_identities = &fixtures.assigned;
+    var buffer: [16384]u8 = undefined;
+    const json = try canonicalJson(manifest, &buffer);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const parsed = try parseManifestLeaky(arena.allocator(), json, run);
+    try t.expectEqualStrings("gen1", parsed.row_spec.shape.workload.rr.generator_actor_ids[1]);
 }
 
 test "evidence keys have fixed dotted external names that round-trip through JSON" {
@@ -2227,9 +2447,10 @@ test "manifest verification binds run, row digest, supersession shape and A8 sub
     try t.expectError(error.ObservedIdentityInManifest, verifyManifest(bad, run));
     // an A8 requirement whose subject has no assigned payload identity cannot be verified
     bad = m;
-    const gen1_only = [_]ActorIdentity{fixtures.assigned[1]};
-    bad.assigned_identities = &gen1_only;
+    bad.assigned_identities = &.{};
     try t.expectError(error.RequiredSubjectWithoutIdentity, verifyManifest(bad, run));
+    bad.assigned_identities = &fixtures.assigned;
+    try t.expectError(error.UnrequiredPayloadIdentity, verifyManifest(bad, run));
 }
 
 test "milestones: strict sequence ending at collected or a causally recorded abort" {
@@ -2314,6 +2535,123 @@ test "A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatc
     try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(summary_only, assigned)).state);
 }
 
+const A8Case = enum { clean, transport, outstanding, early_stop, setup_failed, setup_outstanding, dropped, dropped_corrupt, clipped, late64, corrupt64 };
+
+/// Producer-generated fixtures exercise the actual version-3 wire format,
+/// including counters for rows the bounded recorder did not retain.
+fn generatedA8(case: A8Case, buffer: []u8) ![]const u8 {
+    const evidence = @import("request_evidence.zig");
+    var records: [1]evidence.Record = undefined;
+    var trace = evidence.Trace{ .rows = &records, .size = if (case == .clipped) 16384 else 64, .run_cutoff_ns = 1000, .verify = .{ .run_id = try evidence.payload.parseRunId(fixtures.payload_run_id) } };
+    const setup: evidence.Setup = switch (case) {
+        .setup_failed => .{ .attempted = 1, .failed = 1 },
+        .setup_outstanding => .{ .attempted = 1, .outstanding = 1 },
+        else => .{ .attempted = 1, .ready = 1 },
+    };
+    if (case != .setup_failed and case != .setup_outstanding) {
+        const count: usize = if (case == .dropped or case == .dropped_corrupt) 2 else 1;
+        for (0..count) |i| {
+            var request: evidence.Request = .{};
+            try t.expect(try trace.begin(&request, 0, i == 0, 1 + i, -1));
+            request.generation = 1;
+            request.sequence = 1 + i;
+            if (case == .transport) {
+                try trace.finishObserved(&request, .failed, 10, -1, .{ .kind = .read, .code = 104 }, .{ .sent = 64, .received = 8, .verified = 8 });
+            } else if (case == .outstanding or case == .early_stop) {
+                try trace.finishObserved(&request, .outstanding, if (case == .early_stop) 10 else request.deadline_ns, -1, .{}, .{});
+            } else if (case == .corrupt64 or (case == .dropped_corrupt and i == 1)) {
+                try trace.finishObserved(&request, .failed, 10, -1, .{ .kind = .payload_mismatch }, .{ .sent = 64, .received = 64, .mismatch = .{ .offset = 0, .expected = 1, .actual = 2 } });
+            } else {
+                try trace.finishObserved(&request, .completed, if (case == .clipped or case == .late64) request.deadline_ns + 1 else 10, -1, .{}, .{ .sent = trace.size, .received = trace.size, .verified = trace.size });
+            }
+        }
+    }
+    var writer = std.Io.Writer.fixed(buffer);
+    try trace.emit(&writer, 1, setup);
+    return writer.buffered();
+}
+
+fn hasObservation(reasons: []const Reason, code: ReasonCode, field: []const u8, count: u64) bool {
+    for (reasons) |r| if (r.code == code and r.detail.field != null and std.mem.eql(u8, r.detail.field.?, field) and r.detail.count == count) return true;
+    return false;
+}
+
+test "A8 producer negatives are structurally present and classified by explicit contract reasons" {
+    inline for (std.meta.tags(A8Case)) |case| {
+        var text: [8192]u8 = undefined;
+        const content = try generatedA8(case, &text);
+        const outcome = verifyA8(a8Input(content, fixtures.payload_run_id));
+        try t.expectEqual(EvidenceState.present, outcome.state);
+        var slugs: [128]u8 = undefined;
+        const bins = fixtures.binaries(4);
+        var scenario = try Scenario.init(t.allocator, &slugs, &bins, content);
+        defer scenario.deinit(t.allocator);
+        const classified = try classifyAttempt(t.allocator, scenario.input());
+        defer classified.deinit(t.allocator);
+        const reasons = classified.result.reasons;
+        try t.expect(!hasCode(reasons, .evidence_malformed));
+        try t.expectEqual(if (case == .clean) Classification.pass else if (case == .corrupt64) Classification.failed else Classification.invalid, classified.result.classification);
+        switch (case) {
+            .clean => {},
+            .transport => {
+                try t.expectEqual(@as(u64, 1), outcome.nonintegrity_failures);
+                try t.expect(hasObservation(reasons, .evidence_generator_failure, "nonintegrity-failures", 1));
+                try t.expect(hasObservation(reasons, .evidence_cpu_attribution_missing, "nonintegrity-failures", 1));
+                try t.expect(!hasCode(reasons, .gate_corrupt_bytes));
+            },
+            .outstanding, .early_stop => {
+                try t.expectEqual(@as(u64, 1), outcome.outstanding);
+                try t.expect(hasObservation(reasons, .evidence_clipped_sample, "outstanding", 1));
+                if (case == .early_stop) try t.expect(hasObservation(reasons, .evidence_generator_failure, "deadline-incomplete", 1));
+            },
+            .setup_failed => try t.expect(hasObservation(reasons, .evidence_generator_failure, "setup-failed", 1)),
+            .setup_outstanding => try t.expect(hasObservation(reasons, .evidence_generator_failure, "setup-outstanding", 1)),
+            .dropped, .dropped_corrupt => {
+                try t.expectEqual(@as(u64, 1), outcome.dropped);
+                try t.expect(hasObservation(reasons, .evidence_dropped_samples, "dropped", 1));
+                if (case == .dropped_corrupt) try t.expect(hasCode(reasons, .gate_corrupt_bytes));
+            },
+            .clipped => try t.expect(hasObservation(reasons, .evidence_clipped_sample, "clipped", 1)),
+            .late64 => try t.expect(hasObservation(reasons, .evidence_cpu_attribution_missing, "deadline-violation", 1)),
+            .corrupt64 => try t.expect(hasCode(reasons, .gate_corrupt_bytes)),
+        }
+    }
+}
+
+test "A8 malformed controls contradict producer status, totals, or terminal framing" {
+    var buffer: [8192]u8 = undefined;
+    const transport = try generatedA8(.transport, &buffer);
+    const mutations = .{
+        .{ "failed:1", "failed:0" },
+        .{ "integrity:incomplete", "integrity:verified" },
+        .{ "integrity:incomplete", "integrity:unknown" },
+        .{ "status:error", "status:completed" },
+        .{ "error-kind:read", "error-kind:none" },
+        .{ "error-code:104", "error-code:bogus" },
+        .{ "outstanding:0", "outstanding:1" },
+        .{ "active:0", "active:1" },
+        .{ "setup-attempted:1", "setup-attempted:0" },
+        .{ "recorded:1", "recorded:1 recorded:1" },
+        .{ "started:1", "started:18446744073709551616" },
+        .{ "generation:1", "generation:0" },
+        .{ "sequence:1", "sequence:0" },
+        .{ "id:1", "id:0" },
+        .{ "conn:0", "" },
+        .{ "observed:10", "observed:bogus" },
+        .{ "generator-cpu-start:-1", "" },
+        .{ "clipped:0", "clipped:2" },
+    };
+    inline for (mutations) |mutation| {
+        const bad = try std.mem.replaceOwned(u8, t.allocator, transport, mutation[0], mutation[1]);
+        defer t.allocator.free(bad);
+        try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(bad, fixtures.payload_run_id)).state);
+    }
+    const dropped = try generatedA8(.dropped, &buffer);
+    const bad = try std.mem.replaceOwned(u8, t.allocator, dropped, "completed:2", "completed:1");
+    defer t.allocator.free(bad);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(bad, fixtures.payload_run_id)).state);
+}
+
 test "proxy process.json identity parses strictly enough to reconcile and never more" {
     switch (parseProcessIdentity(t.allocator, fixtures.process_json)) {
         .observed => |hex| try t.expectEqualStrings(fixtures.proxy_run_id, hex.slice()),
@@ -2366,6 +2704,8 @@ test "completeness: every predeclared A8 generator is required and verified on i
     defer t.allocator.free(rows);
     var m = fixtures.manifest(rows[0]);
     m.row_spec.required_evidence = &fixtures.required_a8_two;
+    m.row_spec.shape.workload.rr = fixtures.victim64;
+    m.assigned_identities = &fixtures.assigned;
     const gen0 = fixtures.artifact(fixtures.a8Text("0"), &fixtures.a8_keys, .monotonic);
     const gen1 = fixtures.artifactFrom("raw/gen1.rr", "gen1", &fixtures.subject_gen1, fixtures.a8TextFor(fixtures.payload_run_id_1, "0"), &fixtures.a8_keys, .monotonic);
     // one clean generator does not satisfy the other's requirement
@@ -2612,6 +2952,48 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expectEqual(@as(usize, 2), milestones[4].raw_artifacts.?.len);
     try t.expectEqual(@as(u64, 2_004), milestones[4].boottime_ns);
     try t.expectError(error.MalformedArtifact, parseMilestonesLeaky(arena.allocator(), s.milestones_bytes[0 .. s.milestones_bytes.len - 1]));
+}
+
+test "result corrections require nonblank defect and correction and survive classification and JSON" {
+    var slugs: [128]u8 = undefined;
+    const bins = fixtures.binaries(4);
+    var scenario = try Scenario.init(t.allocator, &slugs, &bins, fixtures.a8Text("0"));
+    defer scenario.deinit(t.allocator);
+    const base = try classifyAttempt(t.allocator, scenario.input());
+    defer base.deinit(t.allocator);
+    try verifyResult(base.result);
+    var result = base.result;
+    result.supersedes_result = 0;
+    try t.expectError(error.MissingCorrectionReason, verifyResult(result));
+    const bad = [_]ResultCorrection{
+        .{ .defect = "", .correction = "fixed parser" },
+        .{ .defect = " \t\r\n", .correction = "fixed parser" },
+        .{ .defect = "parser defect", .correction = "" },
+        .{ .defect = "parser defect", .correction = " \t\r\n" },
+        .{ .defect = "\x0b\x0c", .correction = "fixed parser" },
+        .{ .defect = "parser defect", .correction = "\x0b\x0c" },
+    };
+    for (bad) |correction| {
+        result.correction_reason = correction;
+        try t.expectError(error.MissingCorrectionReason, verifyResult(result));
+    }
+    var input = scenario.input();
+    input.supersedes_result = 0;
+    input.correction_reason = .{ .defect = "parser rejected transport observations", .correction = "separated parsing from verdict reasons" };
+    const corrected = try classifyAttempt(t.allocator, input);
+    defer corrected.deinit(t.allocator);
+    try verifyResult(corrected.result);
+    try t.expectEqualStrings(input.correction_reason.?.defect, corrected.result.correction_reason.?.defect);
+    try t.expectEqualStrings(input.correction_reason.?.correction, corrected.result.correction_reason.?.correction);
+    var buffer: [32768]u8 = undefined;
+    const json = try canonicalJson(corrected.result, &buffer);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const parsed = try parseResultLeaky(arena.allocator(), json);
+    try t.expectEqualStrings(input.correction_reason.?.defect, parsed.correction_reason.?.defect);
+    result = corrected.result;
+    result.supersedes_result = null;
+    try verifyResult(result); // a base may optionally retain a valid explanation
 }
 
 test "classifier: corrupt bytes fail; cohort, build-fingerprint, config and identity drift invalidate" {

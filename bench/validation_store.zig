@@ -385,8 +385,7 @@ pub fn resolveResults(allocator: std.mem.Allocator, attempt_dir: fd_t) !ResultCh
         var name: [256]u8 = undefined;
         const bytes = (try readFile(arena, attempt_dir, try resultName(&name, k))) orelse return error.ResultChainUntrusted;
         const result = vm.parseResultLeaky(arena, bytes) catch return error.ResultChainUntrusted;
-        const expected_prev: ?u32 = if (k == 0) null else k - 1;
-        if (result.supersedes_result != expected_prev) return error.ResultChainUntrusted;
+        verifyResultLink(result, k, chain.latest) catch return error.ResultChainUntrusted;
         if (!boundToStored(result, attempt, stored)) return error.ResultChainUntrusted;
         chain.latest = result;
         chain.latest_bytes = bytes;
@@ -573,11 +572,20 @@ pub fn freeRaw(allocator: std.mem.Allocator, files: []RawFile) void {
     allocator.free(files);
 }
 
+/// Shared by publication and disk resolution: untrusted writers cannot bypass
+/// re-derivation rules. Source commits may change when correcting an analyzer.
+fn verifyResultLink(result: vm.Result, index: u32, prior: ?vm.Result) !void {
+    try vm.verifyResult(result);
+    const expected_prev: ?u32 = if (index == 0) null else index - 1;
+    if (result.supersedes_result != expected_prev) return error.ResultSupersessionNotAdjacent;
+    if (prior) |previous| {
+        if (result.analyzer.version <= previous.analyzer.version) return error.AnalyzerVersionNotIncreased;
+    } else if (index != 0) return error.ResultSupersessionNotAdjacent;
+}
+
 /// Publish the classification commit marker for this attempt. The result
-/// must be bound to the stored files as they are now (attempt identity and
-/// every input hash), the attempt must be terminal, and the result must
-/// extend the trusted chain: `result.json` first, then `result.<k>.json`
-/// superseding exactly `k-1`. An untrusted chain refuses any publication.
+/// must bind the current stored inputs and extend the trusted chain. A numbered
+/// correction names k-1, explains its correction, and increases analyzer version.
 pub fn publishResult(allocator: std.mem.Allocator, attempt_dir: fd_t, result: vm.Result) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
     try vm.verifyResult(result);
@@ -590,12 +598,7 @@ pub fn publishResult(allocator: std.mem.Allocator, attempt_dir: fd_t, result: vm
     var chain = try resolveResults(allocator, attempt_dir);
     defer chain.deinit();
     const k = chain.count;
-    const expected_prev: ?u32 = if (k == 0) null else k - 1;
-    if (result.supersedes_result != expected_prev) return error.ResultSupersessionNotAdjacent;
-    if (chain.latest) |prior| {
-        if (result.analyzer.version <= prior.analyzer.version) return error.AnalyzerVersionNotIncreased;
-        if (!result.analyzer.source_commit.eql(prior.analyzer.source_commit)) return error.AnalyzerSourceChangedWithinChain;
-    }
+    try verifyResultLink(result, k, chain.latest);
     const bytes = try serialize(allocator, result);
     defer allocator.free(bytes);
     var name: [256]u8 = undefined;
@@ -897,10 +900,12 @@ test "linux: typed store lifecycle, unique temporaries, raw freeze and trusted c
     var unrelated = classified.result;
     unrelated.inputs.manifest_sha256 = vm.sha256Hex("not the stored manifest");
     unrelated.supersedes_result = 0;
+    unrelated.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
     try t.expectError(error.ResultNotBoundToAttempt, publishResult(gpa, setup.attempt_dir, unrelated));
     unrelated = classified.result;
     unrelated.attempt.attempt_no = 9;
     unrelated.supersedes_result = 0;
+    unrelated.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
     try t.expectError(error.ResultNotBoundToAttempt, publishResult(gpa, setup.attempt_dir, unrelated));
 }
 
@@ -994,6 +999,9 @@ test "linux: latest contiguous trusted result controls priorState; gaps and malf
         const revised_reasons = [_]vm.Reason{vm.reason(.harness_operator_abort, .{ .actual = "analyzer correction" })};
         var revised = base.result;
         revised.analyzer.version += 1;
+        revised.analyzer.source_commit = try vm.CommitHex.parse("1111111111111111111111111111111111111111");
+        try t.expect(!revised.analyzer.source_commit.eql(base.result.analyzer.source_commit));
+        revised.correction_reason = .{ .defect = "prior analyzer omitted the harness outcome", .correction = "include the recorded harness outcome" };
         revised.reasons = &revised_reasons;
         revised.classification = .invalid;
         revised.supersedes_result = 0;
@@ -1071,9 +1079,75 @@ test "linux: latest contiguous trusted result controls priorState; gaps and malf
         var foreign = base.result;
         foreign.attempt.attempt_no = 99;
         foreign.supersedes_result = 0;
+        foreign.analyzer.version += 1;
+        foreign.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
         const bytes = try serialize(gpa, foreign);
         defer gpa.free(bytes);
         try atomicPublish(setup.attempt_dir, "result.1.json", bytes);
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+}
+
+test "linux: publisher and direct disk links enforce identical re-derivation invariants" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    const Defect = enum { equal_version, decreasing_version, missing_reason, empty_reason, wrong_predecessor, foreign_analyzer, bad_hash };
+    inline for (std.meta.tags(Defect)) |defect| {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer classified.deinit(gpa);
+        var base = classified.result;
+        base.analyzer.version = 2;
+        try publishResult(gpa, setup.attempt_dir, base);
+        var bad = base;
+        bad.supersedes_result = 0;
+        bad.analyzer.version = 3;
+        bad.correction_reason = .{ .defect = "omitted observation", .correction = "retain observation" };
+        const expected_error = switch (defect) {
+            .equal_version => blk: {
+                bad.analyzer.version = 2;
+                break :blk error.AnalyzerVersionNotIncreased;
+            },
+            .decreasing_version => blk: {
+                bad.analyzer.version = 1;
+                break :blk error.AnalyzerVersionNotIncreased;
+            },
+            .missing_reason => blk: {
+                bad.correction_reason = null;
+                break :blk error.MissingCorrectionReason;
+            },
+            .empty_reason => blk: {
+                bad.correction_reason.?.correction = " \t\n";
+                break :blk error.MissingCorrectionReason;
+            },
+            .wrong_predecessor => blk: {
+                bad.supersedes_result = 4;
+                break :blk error.ResultSupersessionNotAdjacent;
+            },
+            .foreign_analyzer => blk: {
+                bad.analyzer.name = "foreign";
+                break :blk error.UnknownAnalyzer;
+            },
+            .bad_hash => blk: {
+                bad.inputs.run_sha256 = vm.sha256Hex("foreign run");
+                break :blk error.ResultNotBoundToAttempt;
+            },
+        };
+        try t.expectError(expected_error, publishResult(gpa, setup.attempt_dir, bad));
+        // Bypass publication completely: the trusted reader must still reject it.
+        const bytes = try serialize(gpa, bad);
+        defer gpa.free(bytes);
+        try atomicPublish(setup.attempt_dir, "result.1.json", bytes);
+        try t.expectError(error.ResultChainUntrusted, resolveResults(gpa, setup.attempt_dir));
         try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
     }
 }

@@ -438,12 +438,22 @@ binaries carry no slot-layout requirement. Runtime zero-copy enablement and
 
 Evidence. A requirement is `(fixed dotted EvidenceKey, subject_actor_id,
 producer_actor_id)`, so collector-produced evidence about another actor is
-unambiguous and each A8 RR/victim generator is independently required. A
-clean generator cannot satisfy a missing peer. Each artifact lists zero or more evidence keys,
+unambiguous. RR parameters predeclare distinct generator actor keys in the
+canonical row specification, with cardinality matching the generator count.
+Every RR generator (including mixed-row victims) requires exactly one A8
+requirement with that actor as both subject and producer; assigned payload
+identities must correspond to those generators. A clean generator cannot
+satisfy a missing peer. Each artifact lists zero or more evidence keys,
 which allows one worker trace to serve A1 and A4 later; duplicate artifacts
 for one requirement are `evidence.ambiguous_artifacts`, never first-match.
 Only `a8.payload_verification` has a production verifier: it checks the armed
-version-3 scheme, assigned payload identity, footer and exact integrity count.
+version-3 scheme, assigned payload identity, required request fields and
+internally reconciled rows/footer. `present` means armed, structurally
+trustworthy evidence, not a successful workload. Valid transport/setup,
+deadline/outstanding/clipped and recorder-loss observations retain explicit
+reasons rather than becoming parser corruption; mismatch/truncation/excess
+retain `gate.corrupt_bytes`. Request identity fields are checked, but the A7
+parser does not claim per-connection sequence continuity.
 A3 is reserved as `a3.fin_eof`; A1–A6, B6 and B7 cannot become `present` in
 production. Offering one without a typed A7 verifier is the invalid analyzer
 code `evidence.no_typed_verifier`; environment-side unavailability retains
@@ -468,7 +478,12 @@ fsync. Another writer's `*.tmp` is reported, ignored and never removed. Before
 publishing a result, the store checks its attempt identity and manifest,
 arming, milestone and raw hashes/associations against disk. Trusted reads
 repeat those checks and resolve the complete contiguous
-`result.json -> result.1.json -> ...` chain. Missing, gapped, malformed,
+`result.json -> result.1.json -> ...` chain using the same link validator as
+publication. The base has no predecessor and needs no correction rationale.
+Each numbered result names its immediate predecessor, carries a non-empty
+structured `correction_reason` (defect and correction), and strictly increases
+the canonical A7 analyzer's version. Analyzer source commits may differ: an
+analyzer correction normally changes its source. Missing, gapped, malformed,
 foreign or input-divergent chains are untrusted and never fall back to an
 older favourable result; `priorState` uses the latest trusted link. The proxy
 `process.json.run_id` is parsed and reconciled with the observed proxy
@@ -484,14 +499,25 @@ non-timeout-row setting is failed.
 
 Tested. Portable tests (`zig build test-evidence`, Debug and ReleaseFast)
 cover typed row-schedule identity perturbations, dotted key round-trips,
-per-subject A8 cardinality and ambiguity, multi-key artifacts, A3/reserved-key
-non-presence, causal aborts and supersession, full build-fingerprint drift,
+exact RR generator-key/A8 cardinality (including mixed victims), per-subject
+ambiguity, multi-key artifacts, A3/reserved-key non-presence, causal aborts and
+supersession, full build-fingerprint drift,
 non-proxy slot handling, A8 and proxy-process identity reconciliation, clocks,
-registry precedence and strict artifact round-trips. Linux fixtures
+registry precedence and strict artifact round-trips. Producer-generated v3
+fixtures retain explicit invalid reasons for non-integrity read failure,
+setup failure/outstanding, request deadline/early stop, clipped/late observations
+and recorder drops; corrupt-byte fixtures retain their failure gate. Malformed
+controls contradict status, accounting, required fields or terminal framing.
+A8 does not establish request identity uniqueness or continuity, replay payload
+bytes, or validate full timing/CPU/health attribution. Linux fixtures
 (`zig build test-bench`, skipped off Linux) cover typed publication, live-temp
 non-interference, raw freeze, result input binding and re-hashing, post-result
 raw/manifest mutation, latest-result authority, chain gaps/malformed links,
-and causally classified repair attempts. They still require a separately
+and causally classified repair attempts. Re-derivation fixtures accept a newer
+analyzer from a different source commit and reject equal/decreasing versions,
+missing/empty rationales, wrong predecessors, foreign analyzers and bad hashes
+through both publication and directly introduced disk links.
+They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
