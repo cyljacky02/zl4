@@ -521,6 +521,30 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
+## External task-stat observation prerequisite (partial Lane 4)
+
+`bench/external_observation.zig` reads an explicit PID/TID roster from the
+collector's `/proc` view using Linux syscalls. Two reads check task start-time
+identity consistency, MONOTONIC timestamps bracket the reads, and field 39 is
+retained as the **last-executed processor**, not continuous running-CPU evidence.
+Malformed or unavailable reads retain an error and null identity/processor;
+zero is not substituted for an unknown observation. The caller owns the
+returned snapshot array. There is no CLI or persisted collector artifact yet.
+
+The portable parser fixture covers complex comm fields, field offsets and TID
+mismatch. The Linux self-task fixture performs real reads and tests an unavailable
+TID. It skips explicitly off Linux and must execute without skips on Linux.
+`test-compile` additionally compiles the target-specific module; host-only
+compilation does not establish that its Linux path compiles.
+
+This is not A5/B6/A6 completion. It reads no namespace handles, capabilities,
+effective affinity, boot identity or actual ring-creator provenance. It does not
+observe scheduler intervals, component health, or live notification history.
+No independently authenticated host reference or surviving proxy publication
+exists in this subset. Full integration remains blocked on those producers.
+Earlier Lane 4 commit wording mentioning namespace errors was inaccurate: only
+task-stat read/parse failures are observed here.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real

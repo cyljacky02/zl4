@@ -112,7 +112,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(external_observation_tests).step);
-    test_compile_step.dependOn(&external_observation_tests.step);
+    // Compile the Linux branch even on non-Linux development hosts.
+    const external_observation_target_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/external_observation.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_compile_step.dependOn(&external_observation_target_tests.step);
     const analyzer_module = b.createModule(.{
         .root_source_file = b.path("bench/evidence.zig"),
         .target = b.graph.host,
