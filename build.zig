@@ -106,6 +106,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(validation_manifest_tests).step);
+    const kernel_qualification_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/kernel/qualification.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(kernel_qualification_tests).step);
     const analyzer_module = b.createModule(.{
         .root_source_file = b.path("bench/evidence.zig"),
         .target = b.graph.host,
