@@ -400,6 +400,127 @@ leave an empty artifact, and must be treated as incomplete evidence. The
 silent-peer recovery rows will require an additional live capture mechanism;
 this exit-only adapter cannot establish their pending-notification history.
 
+## Validation Attempt Store (A7 foundation)
+
+`bench/validation_manifest.zig` (portable) and `bench/validation_store.zig`
+(Linux durability) are the Issue 77 Step 2B A7 foundation. They record and
+classify one attempt at a time. They contain no runner/supervisor, medians,
+ratios, effective-attempt selection or comparison verdicts, and no A1–A6
+producer/verifier. Every result has
+`product_decision: "not-derived-by-a7"`; a reader rejects anything else.
+Nothing here has run a validation row.
+
+Identity and scenario. A row is
+`SHA-256("zl4.issue77.row-spec.v1\0" || canonical_json(row_spec))`; canonical
+JSON uses declared field order, no whitespace, exact integers and explicit
+`null`s. The tagged workload union precommits the parameters that prevent
+measurement reuse: RR closed-loop, think-time, reconnect, sample and deadline
+semantics; paced exchanges/burst, inter-burst interval, burst count and sample
+requirements; FIN slow-reader request/initial-read/pause/shutdown/EOF/backend
+half-close; mixed-row reader/victim start and listener isolation; churn
+request/echo/FIN/EOF/close; RST/timeout/exhaustion/silent-peer/rollback and
+bulk parameters. Fresh process/arena/backend, warmup, settle, duration,
+harness deadline and typed rotation are also authoritative. The spec further
+binds purpose/set/role, contender and threshold semantics, effective runtime
+configuration, CPU placement, memlock, kernel cell, typed round order/lead
+allocation, and evidence/tool requirements. `row_id` is
+`r<6-digit ordinal>-<16 digest hex>`; the human slug is diagnostic only. An
+attempt is `run_id/row_id/attempt_no`; there is no attempt nonce. Readers
+recompute each digest.
+
+Cohort. One run binds source/dirty state, Zig version and Zig binary hash,
+target, optimize mode, canonical base build options, evidence-event capacity,
+and accepted output-binary hashes. An observed binary must match that
+fingerprint. `experimental_zc_slots` is the sole contender build delta: it is
+required and matched only for the proxy binary. Bench/backend/collector
+binaries carry no slot-layout requirement. Runtime zero-copy enablement and
+`zerocopy_min` remain row/effective-config fields and are never build deltas.
+
+Evidence. A requirement is `(fixed dotted EvidenceKey, subject_actor_id,
+producer_actor_id)`, so collector-produced evidence about another actor is
+unambiguous. RR parameters predeclare distinct generator actor keys in the
+canonical row specification, with cardinality matching the generator count.
+Every RR generator (including mixed-row victims) requires exactly one A8
+requirement with that actor as both subject and producer; assigned payload
+identities must correspond to those generators. A clean generator cannot
+satisfy a missing peer. Each artifact lists zero or more evidence keys,
+which allows one worker trace to serve A1 and A4 later; duplicate artifacts
+for one requirement are `evidence.ambiguous_artifacts`, never first-match.
+Only `a8.payload_verification` has a production verifier: it checks the armed
+version-3 scheme, assigned payload identity, required request fields and
+internally reconciled rows/footer. `present` means armed, structurally
+trustworthy evidence, not a successful workload. Valid transport/setup,
+deadline/outstanding/clipped and recorder-loss observations retain explicit
+reasons rather than becoming parser corruption; mismatch/truncation/excess
+retain `gate.corrupt_bytes`. Request identity fields are checked, but the A7
+parser does not claim per-connection sequence continuity.
+A3 is reserved as `a3.fin_eof`; A1–A6, B6 and B7 cannot become `present` in
+production. Offering one without a typed A7 verifier is the invalid analyzer
+code `evidence.no_typed_verifier`; environment-side unavailability retains
+its specific unestablished code. Mock verifiers are test-only.
+
+Lifecycle and supersession. Milestones are append-only and carry realtime,
+MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
+join/gate domain, while the others are provenance. `collected` freezes and
+hashes the raw set. `aborted` carries a structured causal reason and detail:
+a probe/source/attestation-unavailable cause is unestablished, while an
+affinity/operator/harness cause is invalid. `note.attempt_aborted` records the
+lifecycle fact without changing status. A repair attempt may follow only a
+trusted invalid/unestablished result (including a causally classified abort),
+and its structured supersession restates the prior outcome, cites causes that
+result actually recorded, and states the correction. An unclassified or
+valid failed/pass attempt cannot be superseded in the run.
+
+Durability and trust. Typed store APIs serialize their values; they never
+accept an object plus unrelated caller bytes. Write-once artifacts use a
+unique per-publication temporary, file fsync, `RENAME_NOREPLACE` and directory
+fsync. Another writer's `*.tmp` is reported, ignored and never removed. Before
+publishing a result, the store checks its attempt identity and manifest,
+arming, milestone and raw hashes/associations against disk. Trusted reads
+repeat those checks and resolve the complete contiguous
+`result.json -> result.1.json -> ...` chain using the same link validator as
+publication. The base has no predecessor and needs no correction rationale.
+Each numbered result names its immediate predecessor, carries a non-empty
+structured `correction_reason` (defect and correction), and strictly increases
+the canonical A7 analyzer's version. Analyzer source commits may differ: an
+analyzer correction normally changes its source. Missing, gapped, malformed,
+foreign or input-divergent chains are untrusted and never fall back to an
+older favourable result; `priorState` uses the latest trusted link. The proxy
+`process.json.run_id` is parsed and reconciled with the observed proxy
+invocation identity in `arming.json` as provenance, not as positive A1–A6
+evidence. Strict known-version JSON parsing rejects unknown fields.
+
+Reasons remain a finite version-1 registry of fixed
+`zl4.issue77.<category>.<name>` codes and structured details, with
+`invalid > unestablished > failed > pass`; notes do not decide status.
+Comparison-level conditions are outside this module. The B4 override remains:
+a wrong `idle_timeout` is invalid, while a reaped slow reader under the correct
+non-timeout-row setting is failed.
+
+Tested. Portable tests (`zig build test-evidence`, Debug and ReleaseFast)
+cover typed row-schedule identity perturbations, dotted key round-trips,
+exact RR generator-key/A8 cardinality (including mixed victims), per-subject
+ambiguity, multi-key artifacts, A3/reserved-key non-presence, causal aborts and
+supersession, full build-fingerprint drift,
+non-proxy slot handling, A8 and proxy-process identity reconciliation, clocks,
+registry precedence and strict artifact round-trips. Producer-generated v3
+fixtures retain explicit invalid reasons for non-integrity read failure,
+setup failure/outstanding, request deadline/early stop, clipped/late observations
+and recorder drops; corrupt-byte fixtures retain their failure gate. Malformed
+controls contradict status, accounting, required fields or terminal framing.
+A8 does not establish request identity uniqueness or continuity, replay payload
+bytes, or validate full timing/CPU/health attribution. Linux fixtures
+(`zig build test-bench`, skipped off Linux) cover typed publication, live-temp
+non-interference, raw freeze, result input binding and re-hashing, post-result
+raw/manifest mutation, latest-result authority, chain gaps/malformed links,
+and causally classified repair attempts. Re-derivation fixtures accept a newer
+analyzer from a different source commit and reject equal/decreasing versions,
+missing/empty rationales, wrong predecessors, foreign analyzers and bad hashes
+through both publication and directly introduced disk links.
+They still require a separately
+authorized recorded Linux correctness run before merge. These fixtures are
+not validation rows, Task 4 or product evidence.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real

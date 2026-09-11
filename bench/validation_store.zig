@@ -1,0 +1,1207 @@
+//! Issue 77 validation foundation (Step 2B, A7): Linux durability for the
+//! attempt store. Create-only directories, atomic write-once publication
+//! (tmp + fsync + RENAME_NOREPLACE + directory fsync), append-only
+//! milestones, raw artifacts that freeze at `collected`, and a reader that
+//! ignores `.tmp` leftovers and treats a missing `result.json` as
+//! unclassified. Schema, identity and classification logic live in
+//! `validation_manifest.zig`; this file never interprets evidence.
+//!
+//! Layout under one run directory:
+//!   run.json
+//!   rows/<row_id>/attempt-<n>/manifest.json
+//!   rows/<row_id>/attempt-<n>/arming.json
+//!   rows/<row_id>/attempt-<n>/milestones.jsonl
+//!   rows/<row_id>/attempt-<n>/raw/<producer file>
+//!   rows/<row_id>/attempt-<n>/result.json | result.<k>.json
+//!
+//! No Windows durability is claimed; every operation reports
+//! `error.UnsupportedPlatform` off Linux and the fixtures skip there.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const vm = @import("validation_manifest.zig");
+
+const linux = std.os.linux;
+const enabled = builtin.os.tag == .linux;
+
+pub const fd_t = i32;
+const MAX_FILE = 64 * 1024 * 1024;
+
+fn check(rc: usize) !void {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .EXIST => error.AlreadyExists,
+        .NOENT => error.NotFound,
+        .NOTDIR => error.NotFound,
+        .ACCES, .PERM => error.PermissionDenied,
+        .NOSPC, .DQUOT => error.NoSpace,
+        .IO => error.InputOutput,
+        else => error.Unexpected,
+    };
+}
+
+fn fdOf(rc: usize) !fd_t {
+    try check(rc);
+    return @intCast(rc);
+}
+
+pub fn closeFd(fd: fd_t) void {
+    if (comptime !enabled) return;
+    _ = linux.close(fd);
+}
+
+fn zpath(buffer: *[256]u8, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
+    return std.fmt.bufPrintZ(buffer, fmt, args) catch error.NameTooLong;
+}
+
+/// Open (or create exclusively) a directory relative to `parent`.
+pub fn openDir(parent: fd_t, name: [:0]const u8, mode: enum { must_create, may_exist, must_exist }) !fd_t {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    if (mode != .must_exist) {
+        const rc = linux.mkdirat(parent, name.ptr, 0o700);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                // a new directory entry is durable only after its parent is synced
+                try check(linux.fsync(parent));
+            },
+            .EXIST => if (mode == .must_create) return error.AlreadyExists,
+            else => try check(rc),
+        }
+    }
+    return fdOf(linux.openat(parent, name.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
+}
+
+fn writeAll(fd: fd_t, bytes: []const u8) !void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const rc = linux.write(fd, bytes[done..].ptr, bytes.len - done);
+        try check(rc);
+        if (rc == 0) return error.InputOutput;
+        done += rc;
+    }
+}
+
+fn exists(dir: fd_t, name: [:0]const u8) bool {
+    const rc = linux.openat(dir, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    closeFd(@intCast(rc));
+    return true;
+}
+
+var publish_nonce: std.atomic.Value(u64) = .init(0);
+
+fn monotonicNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+/// Write-once atomic publication. The temporary is uniquely named
+/// (`<name>.<pid>.<monotonic ns>.tmp`) so a concurrent or crashed writer's
+/// temporary is never touched; readers ignore every `*.tmp`. The final
+/// rename never replaces an existing artifact.
+fn atomicPublish(dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    if (exists(dir, name)) return error.AlreadyExists;
+    var tmp_buffer: [256]u8 = undefined;
+    const nonce = publish_nonce.fetchAdd(1, .monotonic);
+    const tmp = try zpath(&tmp_buffer, "{s}.{d}.{d}.{d}.tmp", .{ name, linux.getpid(), monotonicNs(), nonce });
+    const fd = try fdOf(linux.openat(dir, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+    var published = false;
+    defer if (!published) {
+        _ = linux.unlinkat(dir, tmp.ptr, 0);
+    };
+    {
+        defer closeFd(fd);
+        try writeAll(fd, bytes);
+        try check(linux.fsync(fd));
+    }
+    try check(linux.renameat2(dir, tmp.ptr, dir, name.ptr, .{ .NOREPLACE = true }));
+    published = true;
+    try check(linux.fsync(dir));
+}
+
+/// Serialize a typed artifact value exactly as the store publishes it.
+pub fn serialize(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    vm.writeJson(value, &aw.writer) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+/// Read a whole file; `null` when it does not exist.
+pub fn readFile(allocator: std.mem.Allocator, dir: fd_t, name: [:0]const u8) !?[]u8 {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    const rc = linux.openat(dir, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) == .NOENT) return null;
+    const fd = try fdOf(rc);
+    defer closeFd(fd);
+    var bytes_out: std.ArrayList(u8) = .empty;
+    errdefer bytes_out.deinit(allocator);
+    var chunk: [65536]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &chunk, chunk.len);
+        try check(n);
+        if (n == 0) break;
+        if (bytes_out.items.len + n > MAX_FILE) return error.FileTooLarge;
+        try bytes_out.appendSlice(allocator, chunk[0..n]);
+    }
+    return try bytes_out.toOwnedSlice(allocator);
+}
+
+const DirEntry = struct { name: []const u8, kind: u8 };
+
+/// Visit every entry of a directory (excluding `.` and `..`).
+fn forEachEntry(dir: fd_t, context: anytype, comptime visit: anytype) !void {
+    _ = linux.lseek(dir, 0, 0);
+    var buffer: [16384]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        try check(n);
+        if (n == 0) break;
+        var offset: usize = 0;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name_ptr: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            const name = std.mem.span(name_ptr);
+            offset += entry.reclen;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            try visit(context, .{ .name = name, .kind = entry.type });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run and attempt directories
+// ---------------------------------------------------------------------------
+
+/// Create `<root>/<run_id>/` exclusively and publish `run.json` from the
+/// typed value. The store serializes; callers never supply bytes.
+pub fn createRun(allocator: std.mem.Allocator, root: fd_t, run: vm.Run) !fd_t {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    try vm.verifyRun(run);
+    const bytes = try serialize(allocator, run);
+    defer allocator.free(bytes);
+    var name: [256]u8 = undefined;
+    const dir = try openDir(root, try zpath(&name, "{s}", .{run.run_id.slice()}), .must_create);
+    errdefer closeFd(dir);
+    try atomicPublish(dir, "run.json", bytes);
+    const rows = try openDir(dir, "rows", .must_create);
+    closeFd(rows);
+    return dir;
+}
+
+pub fn attemptDirName(buffer: *[256]u8, attempt_no: u32) ![:0]const u8 {
+    return zpath(buffer, "attempt-{d}", .{attempt_no});
+}
+
+fn openAttemptDir(run_dir: fd_t, row_id: vm.RowId, attempt_no: u32, mode: enum { must_create, must_exist }) !fd_t {
+    const rows = try openDir(run_dir, "rows", .must_exist);
+    defer closeFd(rows);
+    var row_name: [256]u8 = undefined;
+    const row = try openDir(rows, try zpath(&row_name, "{s}", .{row_id.slice()}), if (mode == .must_create) .may_exist else .must_exist);
+    defer closeFd(row);
+    var attempt_name: [256]u8 = undefined;
+    return openDir(row, try attemptDirName(&attempt_name, attempt_no), if (mode == .must_create) .must_create else .must_exist);
+}
+
+pub fn openAttempt(run_dir: fd_t, row_id: vm.RowId, attempt_no: u32) !fd_t {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    return openAttemptDir(run_dir, row_id, attempt_no, .must_exist);
+}
+
+/// The stored attempt identity, read from `manifest.json` without trusting
+/// anything else in it.
+const ManifestIdentity = struct { schema: []const u8, schema_version: u32, attempt: vm.AttemptId };
+
+fn storedAttempt(arena: std.mem.Allocator, attempt_dir: fd_t) !vm.AttemptId {
+    const bytes = (try readFile(arena, attempt_dir, "manifest.json")) orelse return error.ManifestMissing;
+    const id = std.json.parseFromSliceLeaky(ManifestIdentity, arena, bytes, .{ .ignore_unknown_fields = true }) catch return error.MalformedArtifact;
+    if (!std.mem.eql(u8, id.schema, vm.SCHEMA_MANIFEST) or id.schema_version != vm.SCHEMA_VERSION) return error.WrongSchema;
+    return id.attempt;
+}
+
+fn loadMilestones(arena: std.mem.Allocator, attempt_dir: fd_t) ![]vm.Milestone {
+    const bytes = (try readFile(arena, attempt_dir, "milestones.jsonl")) orelse return &.{};
+    return vm.parseMilestonesLeaky(arena, bytes);
+}
+
+// ---------------------------------------------------------------------------
+// result chain
+// ---------------------------------------------------------------------------
+
+pub fn resultName(buffer: *[256]u8, k: u32) ![:0]const u8 {
+    return if (k == 0) zpath(buffer, "result.json", .{}) else zpath(buffer, "result.{d}.json", .{k});
+}
+
+/// Parse `result.json` / `result.<k>.json`; other names are not results.
+fn resultIndex(name: []const u8) ?u32 {
+    if (std.mem.eql(u8, name, "result.json")) return 0;
+    if (!std.mem.startsWith(u8, name, "result.") or !std.mem.endsWith(u8, name, ".json")) return null;
+    const digits = name["result.".len .. name.len - ".json".len];
+    if (digits.len == 0 or digits[0] == '0') return null;
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+const Listing = struct {
+    max_result: ?u32 = null,
+    result_count: u32 = 0,
+    pending_tmp: bool = false,
+    malformed_result_name: bool = false,
+    fn visit(self: *Listing, e: DirEntry) !void {
+        if (std.mem.endsWith(u8, e.name, ".tmp")) self.pending_tmp = true;
+        if (resultIndex(e.name)) |k| {
+            self.result_count = std.math.add(u32, self.result_count, 1) catch return error.ResultChainUntrusted;
+            self.max_result = if (self.max_result) |m| @max(m, k) else k;
+        } else if (std.mem.startsWith(u8, e.name, "result.") and std.mem.endsWith(u8, e.name, ".json")) {
+            self.malformed_result_name = true;
+        }
+    }
+};
+
+fn list(attempt_dir: fd_t) !Listing {
+    var l: Listing = .{};
+    try forEachEntry(attempt_dir, &l, Listing.visit);
+    return l;
+}
+
+/// The hashes of the stored inputs a result must be bound to.
+const StoredInputs = struct {
+    run_sha256: vm.Sha256Hex,
+    manifest_sha256: vm.Sha256Hex,
+    arming_sha256: ?vm.Sha256Hex,
+    milestones_sha256: vm.Sha256Hex,
+    raw: []RawFile,
+    collected_refs: []const vm.ArtifactRef,
+    requirements: []const vm.EvidenceRequirement,
+};
+
+fn storedInputs(arena: std.mem.Allocator, attempt_dir: fd_t) !StoredInputs {
+    const run_dir = try fdOf(linux.openat(attempt_dir, "../../..", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer closeFd(run_dir);
+    const run_bytes = (try readFile(arena, run_dir, "run.json")) orelse return error.NotFound;
+    const run = try vm.parseRunLeaky(arena, run_bytes);
+    const manifest_bytes = (try readFile(arena, attempt_dir, "manifest.json")) orelse return error.ManifestMissing;
+    const manifest = try vm.parseStrictLeaky(vm.Manifest, arena, manifest_bytes, vm.SCHEMA_MANIFEST);
+    try vm.verifyManifest(manifest, run);
+    const arming_bytes = try readFile(arena, attempt_dir, "arming.json");
+    if (arming_bytes) |bytes| {
+        const arming = try vm.parseArmingLeaky(arena, bytes);
+        if (!arming.attempt.eql(manifest.attempt)) return error.ForeignAttempt;
+    }
+    const milestone_bytes = (try readFile(arena, attempt_dir, "milestones.jsonl")) orelse return error.NoMilestones;
+    const milestones = try vm.parseMilestonesLeaky(arena, milestone_bytes);
+    try vm.verifyMilestones(manifest.attempt, milestones);
+    const terminal = vm.milestonesTerminal(milestones) orelse return error.AttemptNotTerminal;
+    return .{
+        .run_sha256 = vm.sha256Hex(run_bytes),
+        .manifest_sha256 = vm.sha256Hex(manifest_bytes),
+        .arming_sha256 = if (arming_bytes) |a| vm.sha256Hex(a) else null,
+        .milestones_sha256 = vm.sha256Hex(milestone_bytes),
+        // Partial output of an aborted attempt was never collected as
+        // evidence and is deliberately outside the trusted result inputs.
+        .raw = if (terminal == .collected) try hashRaw(arena, attempt_dir, false) else &.{},
+        .collected_refs = if (terminal == .collected) milestones[milestones.len - 1].raw_artifacts.? else &.{},
+        .requirements = if (terminal == .collected) manifest.row_spec.required_evidence else &.{},
+    };
+}
+
+/// Does `result` describe exactly the stored files?
+fn artifactRefEql(a: vm.ArtifactRef, b: vm.ArtifactRef) bool {
+    if (!std.mem.eql(u8, a.path, b.path) or a.bytes != b.bytes or !a.sha256.eql(b.sha256)) return false;
+    if (!std.mem.eql(u8, a.producer_actor_id, b.producer_actor_id) or a.clock_domain != b.clock_domain or a.role != b.role) return false;
+    if (a.subject_actor_ids.len != b.subject_actor_ids.len) return false;
+    for (a.subject_actor_ids, b.subject_actor_ids) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    if (a.evidence_keys.len != b.evidence_keys.len) return false;
+    for (a.evidence_keys, b.evidence_keys) |x, y| if (x != y) return false;
+    return true;
+}
+
+fn boundToStored(result: vm.Result, attempt: vm.AttemptId, stored: StoredInputs) bool {
+    if (!result.attempt.eql(attempt)) return false;
+    if (!result.inputs.run_sha256.eql(stored.run_sha256)) return false;
+    if (!result.inputs.manifest_sha256.eql(stored.manifest_sha256)) return false;
+    if (!result.inputs.milestones_sha256.eql(stored.milestones_sha256)) return false;
+    if ((result.inputs.arming_sha256 == null) != (stored.arming_sha256 == null)) return false;
+    if (result.inputs.arming_sha256) |h| if (!h.eql(stored.arming_sha256.?)) return false;
+    if (result.evidence.len != stored.requirements.len) return false;
+    for (result.evidence, 0..) |entry, i| {
+        var found = false;
+        for (stored.requirements) |req| {
+            found = found or (entry.key == req.key and std.mem.eql(u8, entry.subject_actor_id, req.subject_actor_id) and std.mem.eql(u8, entry.producer_actor_id, req.producer_actor_id));
+        }
+        if (!found) return false;
+        for (result.evidence[0..i]) |prior| {
+            if (prior.key == entry.key and std.mem.eql(u8, prior.subject_actor_id, entry.subject_actor_id) and std.mem.eql(u8, prior.producer_actor_id, entry.producer_actor_id)) return false;
+        }
+    }
+    if (result.inputs.raw_artifacts.len != stored.raw.len or result.inputs.raw_artifacts.len != stored.collected_refs.len) return false;
+    for (result.inputs.raw_artifacts) |ref| {
+        if (!std.mem.startsWith(u8, ref.path, "raw/")) return false;
+        var file_found = false;
+        for (stored.raw) |f| {
+            if (std.mem.eql(u8, f.name, ref.path[4..])) file_found = f.bytes == ref.bytes and f.sha256.eql(ref.sha256);
+        }
+        if (!file_found) return false;
+        var metadata_found = false;
+        for (stored.collected_refs) |declared| {
+            metadata_found = metadata_found or artifactRefEql(ref, declared);
+        }
+        if (!metadata_found) return false;
+    }
+    return true;
+}
+
+pub const ResultChain = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Number of trusted results; `latest` is `result.<count-1>.json`.
+    count: u32,
+    latest: ?vm.Result,
+    latest_bytes: ?[]const u8,
+    pub fn deinit(self: *ResultChain) void {
+        self.arena.deinit();
+    }
+};
+
+/// Resolve `result.json -> result.1.json -> ...`. Every link must parse,
+/// name this attempt, supersede exactly its predecessor and hash the stored
+/// inputs as they are now. A gap, a foreign or malformed link, or any hash
+/// divergence makes the whole chain untrusted: there is no fallback to an
+/// older result.
+pub fn resolveResults(allocator: std.mem.Allocator, attempt_dir: fd_t) !ResultChain {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    var chain: ResultChain = .{ .arena = std.heap.ArenaAllocator.init(allocator), .count = 0, .latest = null, .latest_bytes = null };
+    errdefer chain.deinit();
+    const arena = chain.arena.allocator();
+    const listing = try list(attempt_dir);
+    if (listing.malformed_result_name) return error.ResultChainUntrusted;
+    const max = listing.max_result orelse return chain;
+    const expected_count = std.math.add(u32, max, 1) catch return error.ResultChainUntrusted;
+    if (listing.result_count != expected_count) return error.ResultChainUntrusted;
+    const attempt = storedAttempt(arena, attempt_dir) catch return error.ResultChainUntrusted;
+    const stored = storedInputs(arena, attempt_dir) catch return error.ResultChainUntrusted;
+    var k: u32 = 0;
+    while (true) {
+        var name: [256]u8 = undefined;
+        const bytes = (try readFile(arena, attempt_dir, try resultName(&name, k))) orelse return error.ResultChainUntrusted;
+        const result = vm.parseResultLeaky(arena, bytes) catch return error.ResultChainUntrusted;
+        verifyResultLink(result, k, chain.latest) catch return error.ResultChainUntrusted;
+        if (!boundToStored(result, attempt, stored)) return error.ResultChainUntrusted;
+        chain.latest = result;
+        chain.latest_bytes = bytes;
+        chain.count = k + 1;
+        if (k == max) break;
+        k += 1;
+    }
+    return chain;
+}
+
+/// What the store knows about a prior attempt, from its trusted files alone.
+/// `reason_codes` is owned by `arena`.
+pub fn priorState(arena: std.mem.Allocator, run_dir: fd_t, row_id: vm.RowId, attempt_no: u32) !vm.PriorAttemptState {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    const dir = openAttemptDir(run_dir, row_id, attempt_no, .must_exist) catch |err| switch (err) {
+        error.NotFound => return .none,
+        else => return err,
+    };
+    defer closeFd(dir);
+    var chain = try resolveResults(arena, dir);
+    defer chain.deinit();
+    const result = chain.latest orelse return .unclassified;
+    const run_bytes = (try readFile(arena, run_dir, "run.json")) orelse return error.ResultChainUntrusted;
+    const run = vm.parseRunLeaky(arena, run_bytes) catch return error.ResultChainUntrusted;
+    if (!result.attempt.run_id.eql(run.run_id) or !result.attempt.row_id.eql(row_id) or result.attempt.attempt_no != attempt_no) return error.ResultChainUntrusted;
+    const codes = try arena.alloc(vm.ReasonCode, result.reasons.len);
+    for (result.reasons, 0..) |r, i| codes[i] = r.code;
+    const milestones = try loadMilestones(arena, dir);
+    return .{ .classified = .{
+        .classification = result.classification,
+        .aborted = vm.milestonesTerminal(milestones) == .aborted,
+        .reason_codes = codes,
+    } };
+}
+
+/// Declare attempt `manifest.attempt.attempt_no` for its row: enforces the
+/// same-run supersession rule against the prior attempt's trusted result,
+/// creates the attempt directory exclusively and publishes `manifest.json`
+/// once from the typed value. Returns the attempt directory.
+pub fn declareAttempt(allocator: std.mem.Allocator, run_dir: fd_t, run: vm.Run, manifest: vm.Manifest) !fd_t {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    try vm.verifyManifest(manifest, run);
+    const run_bytes = try serialize(allocator, run);
+    defer allocator.free(run_bytes);
+    const stored_run = (try readFile(allocator, run_dir, "run.json")) orelse return error.NotFound;
+    defer allocator.free(stored_run);
+    if (!std.mem.eql(u8, run_bytes, stored_run)) return error.RunCohortMismatch;
+    const n = manifest.attempt.attempt_no;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const prior: vm.PriorAttemptState = if (n == 1) .none else try priorState(arena.allocator(), run_dir, manifest.attempt.row_id, n - 1);
+    try vm.checkDeclaration(n, prior, manifest.supersession);
+    const bytes = try serialize(allocator, manifest);
+    defer allocator.free(bytes);
+    const dir = try openAttemptDir(run_dir, manifest.attempt.row_id, n, .must_create);
+    errdefer closeFd(dir);
+    const raw = try openDir(dir, "raw", .must_create);
+    closeFd(raw);
+    try atomicPublish(dir, "manifest.json", bytes);
+    return dir;
+}
+
+/// `arming.json` is published once, atomically, from the typed value, and
+/// must name the attempt whose manifest is stored here.
+pub fn publishArming(allocator: std.mem.Allocator, attempt_dir: fd_t, arming: vm.Arming) !void {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    if (!arming.attempt.eql(try storedAttempt(arena.allocator(), attempt_dir))) return error.ForeignAttempt;
+    const bytes = try serialize(allocator, arming);
+    defer allocator.free(bytes);
+    try atomicPublish(attempt_dir, "arming.json", bytes);
+}
+
+/// Append one milestone. The sequence number must equal the count already
+/// recorded, no milestone may follow `collected`/`aborted`, and nothing may
+/// be appended once a result exists.
+pub fn appendMilestone(allocator: std.mem.Allocator, attempt_dir: fd_t, milestone: vm.Milestone) !void {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    if (exists(attempt_dir, "result.json")) return error.AlreadyClassified;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const attempt = try storedAttempt(arena.allocator(), attempt_dir);
+    if (!milestone.attempt.eql(attempt)) return error.ForeignAttempt;
+    const existing = try loadMilestones(arena.allocator(), attempt_dir);
+    if (vm.milestonesTerminal(existing) != null) return error.LifecycleTerminal;
+    if (milestone.seq != existing.len) return error.MilestoneSequence;
+    var candidate = try arena.allocator().alloc(vm.Milestone, existing.len + 1);
+    @memcpy(candidate[0..existing.len], existing);
+    candidate[existing.len] = milestone;
+    try vm.verifyMilestones(attempt, candidate);
+    if (milestone.milestone == .collected) {
+        // the collected list must be exactly the frozen raw set
+        const raw = try hashRaw(arena.allocator(), attempt_dir, true);
+        const refs = milestone.raw_artifacts.?;
+        if (refs.len != raw.len) return error.CollectedListMismatch;
+        for (refs) |ref| {
+            var found = false;
+            for (raw) |f| if (std.mem.eql(u8, f.name, ref.path[4..])) {
+                found = f.bytes == ref.bytes and f.sha256.eql(ref.sha256);
+            };
+            if (!found) return error.CollectedListMismatch;
+        }
+    }
+    const bytes = try serialize(allocator, milestone);
+    defer allocator.free(bytes);
+    const fd = try fdOf(linux.openat(attempt_dir, "milestones.jsonl", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600));
+    defer closeFd(fd);
+    try writeAll(fd, bytes);
+    try check(linux.fsync(fd));
+    if (existing.len == 0) try check(linux.fsync(attempt_dir));
+}
+
+/// A live producer may create and append its own raw output until the
+/// attempt is collected; afterwards the raw set is frozen.
+pub fn openRawForAppend(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8) !fd_t {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) != null) return error.RawFrozen;
+    const raw = try openDir(attempt_dir, "raw", .must_exist);
+    defer closeFd(raw);
+    return fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600));
+}
+
+pub const RawFile = struct { name: []const u8, bytes: u64, sha256: vm.Sha256Hex };
+
+const RawHasher = struct {
+    allocator: std.mem.Allocator,
+    raw: fd_t,
+    sync: bool,
+    files: std.ArrayList(RawFile) = .empty,
+    fn visit(self: *RawHasher, e: DirEntry) !void {
+        _ = e.kind; // d_type may legally be DT_UNKNOWN; inspect the opened fd.
+        var zname: [256]u8 = undefined;
+        const z = try zpath(&zname, "{s}", .{e.name});
+        const fd = try fdOf(linux.openat(self.raw, z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
+        defer closeFd(fd);
+        var stat: linux.Statx = undefined;
+        try check(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stat));
+        if ((stat.mode & linux.S.IFMT) != linux.S.IFREG) return error.RawNotRegularFile;
+        if (self.sync) try check(linux.fsync(fd));
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var bytes: u64 = 0;
+        var chunk: [65536]u8 = undefined;
+        while (true) {
+            const n = linux.read(fd, &chunk, chunk.len);
+            try check(n);
+            if (n == 0) break;
+            bytes = try std.math.add(u64, bytes, n);
+            hasher.update(chunk[0..n]);
+        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        try self.files.append(self.allocator, .{ .name = try self.allocator.dupe(u8, e.name), .bytes = bytes, .sha256 = vm.Sha256Hex.fromBytes(&digest) });
+    }
+};
+
+fn hashRaw(allocator: std.mem.Allocator, attempt_dir: fd_t, sync: bool) ![]RawFile {
+    const raw = try openDir(attempt_dir, "raw", .must_exist);
+    defer closeFd(raw);
+    var h: RawHasher = .{ .allocator = allocator, .raw = raw, .sync = sync };
+    errdefer {
+        for (h.files.items) |f| allocator.free(f.name);
+        h.files.deinit(allocator);
+    }
+    try forEachEntry(raw, &h, RawHasher.visit);
+    if (sync) try check(linux.fsync(raw));
+    return h.files.toOwnedSlice(allocator);
+}
+
+/// Fsync every raw file and hash it. The caller turns these into
+/// `ArtifactRef`s (adding producer, clock domain, role and evidence keys)
+/// for the `collected` milestone, which the store checks against the same
+/// set; from then on any divergence is invalid evidence.
+pub fn collectRaw(allocator: std.mem.Allocator, attempt_dir: fd_t) ![]RawFile {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    return hashRaw(allocator, attempt_dir, true);
+}
+
+pub fn freeRaw(allocator: std.mem.Allocator, files: []RawFile) void {
+    for (files) |f| allocator.free(f.name);
+    allocator.free(files);
+}
+
+/// Shared by publication and disk resolution: untrusted writers cannot bypass
+/// re-derivation rules. Source commits may change when correcting an analyzer.
+fn verifyResultLink(result: vm.Result, index: u32, prior: ?vm.Result) !void {
+    try vm.verifyResult(result);
+    const expected_prev: ?u32 = if (index == 0) null else index - 1;
+    if (result.supersedes_result != expected_prev) return error.ResultSupersessionNotAdjacent;
+    if (prior) |previous| {
+        if (result.analyzer.version <= previous.analyzer.version) return error.AnalyzerVersionNotIncreased;
+    } else if (index != 0) return error.ResultSupersessionNotAdjacent;
+}
+
+/// Publish the classification commit marker for this attempt. The result
+/// must bind the current stored inputs and extend the trusted chain. A numbered
+/// correction names k-1, explains its correction, and increases analyzer version.
+pub fn publishResult(allocator: std.mem.Allocator, attempt_dir: fd_t, result: vm.Result) !void {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    try vm.verifyResult(result);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) == null) return error.AttemptNotTerminal;
+    const attempt = try storedAttempt(arena.allocator(), attempt_dir);
+    const stored = try storedInputs(arena.allocator(), attempt_dir);
+    if (!boundToStored(result, attempt, stored)) return error.ResultNotBoundToAttempt;
+    var chain = try resolveResults(allocator, attempt_dir);
+    defer chain.deinit();
+    const k = chain.count;
+    try verifyResultLink(result, k, chain.latest);
+    const bytes = try serialize(allocator, result);
+    defer allocator.free(bytes);
+    var name: [256]u8 = undefined;
+    try atomicPublish(attempt_dir, try resultName(&name, k), bytes);
+}
+
+// ---------------------------------------------------------------------------
+// reader
+// ---------------------------------------------------------------------------
+
+pub const AttemptFiles = struct {
+    manifest: ?[]u8,
+    arming: ?[]u8,
+    milestones: ?[]u8,
+    /// Bytes of the latest trusted result, re-hashed against the stored
+    /// inputs; `null` means unclassified.
+    result: ?[]u8,
+    result_index: ?u32,
+    /// A temporary file is present; it is not evidence.
+    pending_tmp: bool,
+
+    pub fn classified(self: AttemptFiles) bool {
+        return self.result != null;
+    }
+    pub fn deinit(self: AttemptFiles, allocator: std.mem.Allocator) void {
+        if (self.manifest) |b| allocator.free(b);
+        if (self.arming) |b| allocator.free(b);
+        if (self.milestones) |b| allocator.free(b);
+        if (self.result) |b| allocator.free(b);
+    }
+};
+
+/// Read the attempt's authoritative files. Temporary files are never read;
+/// an untrusted result chain is an error, never an older result.
+pub fn readAttempt(allocator: std.mem.Allocator, attempt_dir: fd_t) !AttemptFiles {
+    if (comptime !enabled) return error.UnsupportedPlatform;
+    var files: AttemptFiles = .{ .manifest = null, .arming = null, .milestones = null, .result = null, .result_index = null, .pending_tmp = false };
+    errdefer files.deinit(allocator);
+    files.manifest = try readFile(allocator, attempt_dir, "manifest.json");
+    files.arming = try readFile(allocator, attempt_dir, "arming.json");
+    files.milestones = try readFile(allocator, attempt_dir, "milestones.jsonl");
+    files.pending_tmp = (try list(attempt_dir)).pending_tmp;
+    var chain = try resolveResults(allocator, attempt_dir);
+    defer chain.deinit();
+    if (chain.latest_bytes) |b| {
+        files.result = try allocator.dupe(u8, b);
+        files.result_index = chain.count - 1;
+    }
+    return files;
+}
+
+// ---------------------------------------------------------------------------
+// Linux fixtures
+// ---------------------------------------------------------------------------
+
+const t = std.testing;
+const fx = vm.fixtures;
+
+fn removeTree(dir: fd_t) void {
+    var buffer: [16384]u8 align(8) = undefined;
+    while (true) {
+        _ = linux.lseek(dir, 0, 0);
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var offset: usize = 0;
+        var removed_any = false;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name_ptr: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            const name = std.mem.span(name_ptr);
+            offset += entry.reclen;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            removed_any = true;
+            if (entry.type == linux.DT.DIR) {
+                const rc = linux.openat(dir, name_ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+                if (linux.errno(rc) == .SUCCESS) {
+                    const child: fd_t = @intCast(rc);
+                    removeTree(child);
+                    closeFd(child);
+                }
+                _ = linux.unlinkat(dir, name_ptr, linux.AT.REMOVEDIR);
+            } else {
+                _ = linux.unlinkat(dir, name_ptr, 0);
+            }
+        }
+        if (!removed_any) break;
+    }
+}
+
+const TempRoot = struct {
+    path: [256]u8,
+    len: usize,
+    fd: fd_t,
+    fn init() !TempRoot {
+        var root: TempRoot = undefined;
+        const path = try std.fmt.bufPrintZ(&root.path, "/tmp/zl4-validation-store-{d}-{d}", .{ linux.getpid(), monotonicNs() });
+        root.len = path.len;
+        if (linux.errno(linux.mkdir(path.ptr, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+        root.fd = try fdOf(linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
+        return root;
+    }
+    fn deinit(self: *TempRoot) void {
+        removeTree(self.fd);
+        closeFd(self.fd);
+        _ = linux.rmdir(self.path[0..self.len :0].ptr);
+    }
+};
+
+/// Bypass the store to simulate post-classification mutation.
+fn tamper(dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
+    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .APPEND = true, .CLOEXEC = true }, 0));
+    defer closeFd(fd);
+    try writeAll(fd, bytes);
+}
+
+fn createEmpty(dir: fd_t, name: [:0]const u8) !void {
+    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+    closeFd(fd);
+}
+
+const Loaded = struct {
+    arena: std.heap.ArenaAllocator,
+    files: AttemptFiles,
+    run: vm.Run,
+    run_bytes: []const u8,
+    manifest: vm.Manifest,
+    arming: ?vm.Arming,
+    milestones: []vm.Milestone,
+    artifacts: []vm.ArtifactInput,
+
+    fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
+        self.files.deinit(allocator);
+        self.arena.deinit();
+    }
+    fn input(self: *const Loaded, supersedes: ?u32) vm.ClassifyInput {
+        return .{
+            .run = self.run,
+            .run_bytes = self.run_bytes,
+            .manifest = self.manifest,
+            .manifest_bytes = self.files.manifest.?,
+            .arming = self.arming,
+            .arming_bytes = self.files.arming,
+            .milestones = self.milestones,
+            .milestones_bytes = self.files.milestones.?,
+            .artifacts = self.artifacts,
+            .classified = .{ .realtime_ns = 1, .monotonic_ns = 2_000, .boottime_ns = 3 },
+            .analyzer_source_commit = fx.commit,
+            .supersedes_result = supersedes,
+        };
+    }
+};
+
+/// Load an attempt back exactly as an analyzer does.
+fn load(gpa: std.mem.Allocator, run_dir: fd_t, attempt_dir: fd_t) !Loaded {
+    var loaded: Loaded = .{
+        .arena = std.heap.ArenaAllocator.init(gpa),
+        .files = undefined,
+        .run = undefined,
+        .run_bytes = undefined,
+        .manifest = undefined,
+        .arming = null,
+        .milestones = &.{},
+        .artifacts = &.{},
+    };
+    errdefer loaded.arena.deinit();
+    const arena = loaded.arena.allocator();
+    loaded.files = try readAttempt(gpa, attempt_dir);
+    errdefer loaded.files.deinit(gpa);
+    loaded.run_bytes = (try readFile(arena, run_dir, "run.json")).?;
+    loaded.run = try vm.parseRunLeaky(arena, loaded.run_bytes);
+    loaded.manifest = try vm.parseManifestLeaky(arena, loaded.files.manifest.?, loaded.run);
+    if (loaded.files.arming) |bytes| loaded.arming = try vm.parseArmingLeaky(arena, bytes);
+    loaded.milestones = try vm.parseMilestonesLeaky(arena, loaded.files.milestones.?);
+    if (vm.milestonesTerminal(loaded.milestones) == .collected) {
+        const refs = loaded.milestones[loaded.milestones.len - 1].raw_artifacts.?;
+        const raw = try openDir(attempt_dir, "raw", .must_exist);
+        defer closeFd(raw);
+        const artifacts = try arena.alloc(vm.ArtifactInput, refs.len);
+        for (refs, 0..) |ref, i| {
+            var name: [256]u8 = undefined;
+            const content = (try readFile(arena, raw, try zpath(&name, "{s}", .{ref.path[4..]}))) orelse return error.NotFound;
+            artifacts[i] = .{ .ref = ref, .content = content, .boot_id = fx.boot_id };
+        }
+        loaded.artifacts = artifacts;
+    }
+    return loaded;
+}
+
+fn appendRaw(gpa: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
+    const fd = try openRawForAppend(gpa, attempt_dir, name);
+    defer closeFd(fd);
+    try writeAll(fd, bytes);
+}
+
+fn rawRef(files: []const RawFile, name: []const u8, producer: []const u8, subjects: []const []const u8, role: vm.ArtifactRole, keys: []const vm.EvidenceKey, path: []const u8) !vm.ArtifactRef {
+    for (files) |f| if (std.mem.eql(u8, f.name, name)) return .{
+        .path = path,
+        .bytes = f.bytes,
+        .sha256 = f.sha256,
+        .producer_actor_id = producer,
+        .subject_actor_ids = subjects,
+        .clock_domain = if (role == .evidence) .monotonic else .none,
+        .role = role,
+        .evidence_keys = keys,
+    };
+    return error.NotFound;
+}
+
+fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !struct { run_dir: fd_t, attempt_dir: fd_t, rows: []vm.RowEntry } {
+    var slugs: [256]u8 = undefined;
+    const specs = [_]vm.RowSpec{fx.spec(.zc4, 0)};
+    const rows = try vm.declareRows(gpa, &specs, &slugs);
+    errdefer gpa.free(rows);
+    rows[0].row_slug = "fixture"; // survives this helper's stack frame
+    const run = fx.run(rows);
+    const run_dir = try createRun(gpa, root, run);
+    errdefer closeFd(run_dir);
+    const manifest = fx.manifest(rows[0]);
+    const attempt = try declareAttempt(gpa, run_dir, run, manifest);
+    errdefer closeFd(attempt);
+    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .declared, 0, null));
+    const bins = fx.binaries(4);
+    try publishArming(gpa, attempt, fx.arming(manifest, &bins));
+    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .armed, 1, null));
+    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .started, 2, null));
+    try appendRaw(gpa, attempt, "gen0.rr", fx.a8Text("0"));
+    try appendRaw(gpa, attempt, "process.json", fx.process_json);
+    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .stopped, 3, null));
+    const raw = try collectRaw(gpa, attempt);
+    defer freeRaw(gpa, raw);
+    const refs = [_]vm.ArtifactRef{
+        try rawRef(raw, "gen0.rr", "gen0", &fx.subject_gen0, .evidence, &fx.a8_keys, "raw/gen0.rr"),
+        try rawRef(raw, "process.json", "proxy", &fx.subject_proxy, .proxy_process_provenance, &fx.no_keys, "raw/process.json"),
+    };
+    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .collected, 4, &refs));
+    return .{ .run_dir = run_dir, .attempt_dir = attempt, .rows = rows };
+}
+
+test "linux: typed store lifecycle, unique temporaries, raw freeze and trusted classification" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    var root = try TempRoot.init();
+    defer root.deinit();
+
+    const setup = try setupCollected(gpa, root.fd);
+    defer {
+        closeFd(setup.attempt_dir);
+        closeFd(setup.run_dir);
+        gpa.free(setup.rows);
+    }
+
+    // Typed objects are serialized by the store; no unrelated byte slice is accepted.
+    const run_bytes = (try readFile(gpa, setup.run_dir, "run.json")).?;
+    defer gpa.free(run_bytes);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const stored_run = try vm.parseRunLeaky(arena.allocator(), run_bytes);
+    try t.expect(stored_run.run_id.eql(fx.run_id));
+    try t.expectError(error.AlreadyExists, createRun(gpa, root.fd, fx.run(setup.rows)));
+
+    const manifest = fx.manifest(setup.rows[0]);
+    const bins = fx.binaries(4);
+    var foreign = fx.arming(manifest, &bins);
+    foreign.attempt.attempt_no = 2;
+    try t.expectError(error.ForeignAttempt, publishArming(gpa, setup.attempt_dir, foreign));
+    try t.expectError(error.AlreadyExists, publishArming(gpa, setup.attempt_dir, fx.arming(manifest, &bins)));
+    try t.expectError(error.RawFrozen, openRawForAppend(gpa, setup.attempt_dir, "late.log"));
+    try t.expectError(error.LifecycleTerminal, appendMilestone(gpa, setup.attempt_dir, fx.milestone(manifest.attempt, .collected, 5, &.{})));
+
+    // A temporary belonging to another live writer is never removed.
+    try createEmpty(setup.attempt_dir, "note.json.999.1.tmp");
+    try atomicPublish(setup.attempt_dir, "note.json", "{}\n");
+    try t.expect(exists(setup.attempt_dir, "note.json.999.1.tmp"));
+    try t.expect(exists(setup.attempt_dir, "note.json"));
+    var before = try readAttempt(gpa, setup.attempt_dir);
+    defer before.deinit(gpa);
+    try t.expect(before.pending_tmp);
+    try t.expect(!before.classified());
+
+    // The classifier reads stored bytes; the store checks the returned result
+    // against those same bytes before publishing it.
+    var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+    defer loaded.deinit(gpa);
+    const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+    defer classified.deinit(gpa);
+    try t.expectEqual(vm.Classification.pass, classified.result.classification);
+    try publishResult(gpa, setup.attempt_dir, classified.result);
+
+    var after = try readAttempt(gpa, setup.attempt_dir);
+    defer after.deinit(gpa);
+    try t.expect(after.classified());
+    try t.expectEqual(@as(?u32, 0), after.result_index);
+    const result = try vm.parseResultLeaky(arena.allocator(), after.result.?);
+    try t.expectEqual(vm.Classification.pass, result.classification);
+    try t.expect(result.inputs.manifest_sha256.eql(vm.sha256Hex(after.manifest.?)));
+    try t.expect(result.inputs.milestones_sha256.eql(vm.sha256Hex(after.milestones.?)));
+
+    // A typed result that contains hashes from unrelated bytes is refused.
+    var unrelated = classified.result;
+    unrelated.inputs.manifest_sha256 = vm.sha256Hex("not the stored manifest");
+    unrelated.supersedes_result = 0;
+    unrelated.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
+    try t.expectError(error.ResultNotBoundToAttempt, publishResult(gpa, setup.attempt_dir, unrelated));
+    unrelated = classified.result;
+    unrelated.attempt.attempt_no = 9;
+    unrelated.supersedes_result = 0;
+    unrelated.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
+    try t.expectError(error.ResultNotBoundToAttempt, publishResult(gpa, setup.attempt_dir, unrelated));
+}
+
+test "linux: post-classification manifest or raw mutation makes the complete result chain untrusted" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+
+    // Raw mutation.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer classified.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, classified.result);
+        const raw = try openDir(setup.attempt_dir, "raw", .must_exist);
+        defer closeFd(raw);
+        try tamper(raw, "gen0.rr", "post-classification mutation\n");
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try t.expectError(error.ResultChainUntrusted, priorState(arena.allocator(), setup.run_dir, setup.rows[0].row_id, 1));
+    }
+
+    // Manifest mutation.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer classified.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, classified.result);
+        try tamper(setup.attempt_dir, "manifest.json", " \n");
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+
+    // Run cohort mutation.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer classified.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, classified.result);
+        try tamper(setup.run_dir, "run.json", " \n");
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+}
+
+test "linux: latest contiguous trusted result controls priorState; gaps and malformed links never fall back" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+
+    // result.1 changes the authoritative classification from pass to invalid.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const base = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer base.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, base.result);
+
+        const revised_reasons = [_]vm.Reason{vm.reason(.harness_operator_abort, .{ .actual = "analyzer correction" })};
+        var revised = base.result;
+        revised.analyzer.version += 1;
+        revised.analyzer.source_commit = try vm.CommitHex.parse("1111111111111111111111111111111111111111");
+        try t.expect(!revised.analyzer.source_commit.eql(base.result.analyzer.source_commit));
+        revised.correction_reason = .{ .defect = "prior analyzer omitted the harness outcome", .correction = "include the recorded harness outcome" };
+        revised.reasons = &revised_reasons;
+        revised.classification = .invalid;
+        revised.supersedes_result = 0;
+        try publishResult(gpa, setup.attempt_dir, revised);
+
+        var files = try readAttempt(gpa, setup.attempt_dir);
+        defer files.deinit(gpa);
+        try t.expectEqual(@as(?u32, 1), files.result_index);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const latest = try vm.parseResultLeaky(arena.allocator(), files.result.?);
+        try t.expectEqual(vm.Classification.invalid, latest.classification);
+        const prior = try priorState(arena.allocator(), setup.run_dir, setup.rows[0].row_id, 1);
+        try t.expectEqual(vm.Classification.invalid, prior.classified.classification);
+        try t.expectEqual(vm.ReasonCode.harness_operator_abort, prior.classified.reason_codes[0]);
+    }
+
+    // A numbered result without its predecessor is a gap, not a base-result fallback.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const base = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer base.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, base.result);
+        var result2 = base.result;
+        result2.supersedes_result = 1;
+        const bytes = try serialize(gpa, result2);
+        defer gpa.free(bytes);
+        try atomicPublish(setup.attempt_dir, "result.2.json", bytes);
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+
+    // A malformed intermediate link is equally untrusted.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const base = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer base.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, base.result);
+        try atomicPublish(setup.attempt_dir, "result.1.json", "not json\n");
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+
+    // A well-formed link naming another attempt is foreign and untrusted.
+    {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const base = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer base.deinit(gpa);
+        try publishResult(gpa, setup.attempt_dir, base.result);
+        var foreign = base.result;
+        foreign.attempt.attempt_no = 99;
+        foreign.supersedes_result = 0;
+        foreign.analyzer.version += 1;
+        foreign.correction_reason = .{ .defect = "test defect", .correction = "test correction" };
+        const bytes = try serialize(gpa, foreign);
+        defer gpa.free(bytes);
+        try atomicPublish(setup.attempt_dir, "result.1.json", bytes);
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+}
+
+test "linux: publisher and direct disk links enforce identical re-derivation invariants" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    const Defect = enum { equal_version, decreasing_version, missing_reason, empty_reason, wrong_predecessor, foreign_analyzer, bad_hash };
+    inline for (std.meta.tags(Defect)) |defect| {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupCollected(gpa, root.fd);
+        defer {
+            closeFd(setup.attempt_dir);
+            closeFd(setup.run_dir);
+            gpa.free(setup.rows);
+        }
+        var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+        defer loaded.deinit(gpa);
+        const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+        defer classified.deinit(gpa);
+        var base = classified.result;
+        base.analyzer.version = 2;
+        try publishResult(gpa, setup.attempt_dir, base);
+        var bad = base;
+        bad.supersedes_result = 0;
+        bad.analyzer.version = 3;
+        bad.correction_reason = .{ .defect = "omitted observation", .correction = "retain observation" };
+        const expected_error = switch (defect) {
+            .equal_version => blk: {
+                bad.analyzer.version = 2;
+                break :blk error.AnalyzerVersionNotIncreased;
+            },
+            .decreasing_version => blk: {
+                bad.analyzer.version = 1;
+                break :blk error.AnalyzerVersionNotIncreased;
+            },
+            .missing_reason => blk: {
+                bad.correction_reason = null;
+                break :blk error.MissingCorrectionReason;
+            },
+            .empty_reason => blk: {
+                bad.correction_reason.?.correction = " \t\n";
+                break :blk error.MissingCorrectionReason;
+            },
+            .wrong_predecessor => blk: {
+                bad.supersedes_result = 4;
+                break :blk error.ResultSupersessionNotAdjacent;
+            },
+            .foreign_analyzer => blk: {
+                bad.analyzer.name = "foreign";
+                break :blk error.UnknownAnalyzer;
+            },
+            .bad_hash => blk: {
+                bad.inputs.run_sha256 = vm.sha256Hex("foreign run");
+                break :blk error.ResultNotBoundToAttempt;
+            },
+        };
+        try t.expectError(expected_error, publishResult(gpa, setup.attempt_dir, bad));
+        // Bypass publication completely: the trusted reader must still reject it.
+        const bytes = try serialize(gpa, bad);
+        defer gpa.free(bytes);
+        try atomicPublish(setup.attempt_dir, "result.1.json", bytes);
+        try t.expectError(error.ResultChainUntrusted, resolveResults(gpa, setup.attempt_dir));
+        try t.expectError(error.ResultChainUntrusted, readAttempt(gpa, setup.attempt_dir));
+    }
+}
+
+test "linux: causally classified aborts permit structured same-run repair, unclassified and valid attempts do not" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    var root = try TempRoot.init();
+    defer root.deinit();
+
+    var slugs: [256]u8 = undefined;
+    const specs = [_]vm.RowSpec{fx.spec(.zc4, 0)};
+    const rows = try vm.declareRows(gpa, &specs, &slugs);
+    defer gpa.free(rows);
+    const run = fx.run(rows);
+    const run_dir = try createRun(gpa, root.fd, run);
+    defer closeFd(run_dir);
+    const m1 = fx.manifest(rows[0]);
+    const a1 = try declareAttempt(gpa, run_dir, run, m1);
+    defer closeFd(a1);
+    try appendMilestone(gpa, a1, fx.milestone(m1.attempt, .declared, 0, null));
+    // Partial producer output is retained diagnostically but was never
+    // collected as evidence; it must not make the causal abort unclassifiable.
+    try appendRaw(gpa, a1, "partial.log", "partial output before abort\n");
+    var abort = fx.aborted(m1.attempt, 1, .arming_probe_unavailable, .{ .path = "/proc/self/status", .field = "VmLck" });
+    abort.detail = "required environment probe unavailable";
+    try appendMilestone(gpa, a1, abort);
+
+    // Aborted is only a lifecycle fact; until its causal result is committed,
+    // a retry is refused as unclassified.
+    const causes = [_]vm.ReasonCode{.arming_probe_unavailable};
+    var m2 = m1;
+    m2.attempt.attempt_no = 2;
+    m2.supersession = fx.supersession(1, .unestablished, true, &causes);
+    try t.expectError(error.PriorAttemptUnclassified, declareAttempt(gpa, run_dir, run, m2));
+
+    var loaded = try load(gpa, run_dir, a1);
+    defer loaded.deinit(gpa);
+    const result = try vm.classifyAttempt(gpa, loaded.input(null));
+    defer result.deinit(gpa);
+    try t.expectEqual(vm.Classification.unestablished, result.result.classification);
+    try t.expectEqual(vm.ReasonCode.arming_probe_unavailable, result.result.reasons[0].code);
+    try t.expectEqual(vm.ReasonCode.note_attempt_aborted, result.result.reasons[1].code);
+    try publishResult(gpa, a1, result.result);
+
+    // The structured supersession cites the actual causal code and correction.
+    const a2 = try declareAttempt(gpa, run_dir, run, m2);
+    defer closeFd(a2);
+    try t.expect(exists(a2, "manifest.json"));
+
+    // A generic or unrecorded cause is refused.
+    var m3 = m2;
+    m3.attempt.attempt_no = 3;
+    const wrong = [_]vm.ReasonCode{.harness_affinity_failed};
+    m3.supersession = fx.supersession(2, .invalid, false, &wrong);
+    try t.expectError(error.PriorAttemptUnclassified, declareAttempt(gpa, run_dir, run, m3));
+}
