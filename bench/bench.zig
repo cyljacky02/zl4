@@ -42,6 +42,8 @@ const linux = std.os.linux;
 const posix = std.posix;
 const requestEvidence = @import("request_evidence.zig");
 const requestPayload = requestEvidence.payload;
+const fin = @import("fin.zig");
+const finLinux = @import("fin_linux.zig");
 
 const MAX_EVENTS = 512;
 /// Latency samples a histogram keeps per run. Evidence rows must report
@@ -1511,6 +1513,11 @@ inline fn pat(seed: usize, off: usize) u8 {
 }
 
 fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, gpa: std.mem.Allocator) !void {
+    if (end == .fin) {
+        var storage: [4096]u8 = undefined;
+        var writer = std.Io.Writer{ .buffer = &storage, .vtable = &.{ .drain = outputDrain } };
+        return finLinux.run(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer);
+    }
     const PRE: usize = 128 << 10;
     if (total <= PRE) die("slowread bytes must exceed the {d}-byte pre-stall read", .{PRE});
     const conns = try gpa.alloc(SlowConn, nconns);
@@ -1693,6 +1700,20 @@ test "latency samples retain u64 values and report overflow" {
     try std.testing.expectEqual(@as(usize, 1), hist.n);
     try std.testing.expectEqual(@as(u64, 1), hist.dropped);
     try std.testing.expectEqual(large, hist.samples[0]);
+}
+
+test "portable FIN regressions" {
+    std.testing.refAllDecls(fin);
+}
+
+test "Linux FIN socketpair production pump positive and negative peers" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    inline for (std.meta.tags(finLinux.Peer)) |peer| try finLinux.fixture(false, peer);
+}
+
+test "Linux FIN ephemeral TCP production pump positive and negative peers" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    inline for (std.meta.tags(finLinux.Peer)) |peer| try finLinux.fixture(true, peer);
 }
 
 test "portable request evidence regressions" {
@@ -2088,7 +2109,44 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     g_addr = target.addr;
     const port = target.port;
 
-    if (std.mem.eql(u8, mode, "server")) runServer(port);
+    if (std.mem.eql(u8, mode, "server")) {
+        if (args.next()) |option| {
+            if (!std.mem.eql(u8, option, "--fin")) runServer(port);
+            var values: [4][]const u8 = undefined;
+            var count: usize = 0;
+            while (args.next()) |value| {
+                if (count == values.len) die("too many FIN backend arguments", .{});
+                values[count] = value;
+                count += 1;
+            }
+            const options = fin.Options.parseBackend(values[0..count]) catch |err| die("FIN backend options: {s}", .{@errorName(err)});
+            var storage: [4096]u8 = undefined;
+            var writer = std.Io.Writer{ .buffer = &storage, .vtable = &.{ .drain = outputDrain } };
+            @import("fin_backend.zig").run(addrOf(port), options, gpa, &writer) catch |err| die("FIN backend: {s}", .{@errorName(err)});
+            return 0;
+        }
+        runServer(port);
+    }
+
+    // FIN is parsed before the legacy permissive numeric defaults. RST/hold
+    // retain their existing parser and transport unchanged.
+    if (std.mem.eql(u8, mode, "slowread")) {
+        var peek = args;
+        var values: [5][]const u8 = undefined;
+        var count: usize = 0;
+        while (count < 4) {
+            const value = peek.next() orelse break;
+            values[count] = value;
+            count += 1;
+        }
+        const legacy = count >= 4 and (std.mem.eql(u8, values[3], "rst") or std.mem.eql(u8, values[3], "hold"));
+        if (!legacy) {
+            if (peek.next() != null) die("trailing FIN argument", .{});
+            const options = fin.Options.parse(values[0..count]) catch |err| die("FIN options: {s}", .{@errorName(err)});
+            runSlowread(port, options.connections, options.bytes, options.pause_ms, .fin, gpa) catch |err| die("FIN: {s}", .{@errorName(err)});
+            return 0;
+        }
+    }
 
     const a1_text = args.next();
     const a1 = std.fmt.parseInt(usize, a1_text orelse "1", 10) catch 1;
