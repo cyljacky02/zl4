@@ -95,7 +95,102 @@ pub const Family = enum { safety, memlock, perf, teardown, rollback };
 /// Why the row exists. Two rows that differ only here are not interchangeable.
 pub const Comparison = enum { none, slot_three_way, off_layout_two_way, zc_effect, memlock_matrix, safety_rounds };
 pub const Role = enum { standalone, candidate, baseline, bracket_first, bracket_last };
-pub const Workload = enum { rr64, rr16k, rr32k, rr64k, rr128k, paced, mixed, churn, bulk, fin, rst, timeout, exhaustion, silent_peer, rollback };
+pub const CloseMode = enum { fin, rst };
+pub const BulkDirection = enum { client_to_backend, backend_to_client, bidirectional };
+pub const ReconnectPolicy = enum { never, as_needed, every_request };
+
+/// Closed-loop request/response traffic (§4/§5).
+pub const RrParams = struct {
+    size_bytes: u32,
+    connections: u32,
+    generators: u32,
+    closed_loop: bool,
+    think_time_us: u32,
+    reconnect: ReconnectPolicy,
+    rotate_connections_for_first_samples: bool,
+    min_first_exchanges: u32,
+    min_steady_exchanges: u32,
+    per_request_deadline_ms: ?u32,
+};
+/// Paced bursts: `exchanges_per_burst` exchanges, then
+/// `inter_burst_interval_us` idle, for `burst_count` bursts per connection.
+pub const PacedParams = struct {
+    size_bytes: u32,
+    connections: u32,
+    exchanges_per_burst: u32,
+    inter_burst_interval_us: u32,
+    burst_count: u32,
+    rotate_connections_for_first_samples: bool,
+    min_first_exchanges: u32,
+    min_total_exchanges: u32,
+};
+/// FIN slow-reader row (§4, A3): the victim writes `request_bytes`, reads
+/// `initial_read_bytes`, pauses `pause_ms`, then reads to EOF. The strict
+/// completion requires the shutdown-write, the EOF and the backend
+/// half-close exactly as declared.
+pub const FinSlowReaderParams = struct {
+    request_bytes: u32,
+    initial_read_bytes: u32,
+    pause_ms: u32,
+    shutdown_write_required: bool,
+    require_eof: bool,
+    backend_half_close: bool,
+    slow_readers: u32,
+    slow_reader_generators: u32,
+};
+/// Mixed bulk + independent 64-byte victims. The slow readers carry the FIN
+/// schedule; victims start only after every reader reports paused.
+pub const MixedParams = struct {
+    slow_readers: FinSlowReaderParams,
+    victims: RrParams,
+    start_victims_after_all_readers_paused: bool,
+    separate_backend_listeners: bool,
+};
+/// Connection churn: each active slot sends the request, requires its echo,
+/// issues FIN, requires EOF and closes as independently declared.
+pub const ChurnParams = struct {
+    active_slots: u32,
+    request_bytes: u32,
+    requests_per_connection: u32,
+    require_echo: bool,
+    shutdown_write_required: bool,
+    require_eof: bool,
+    close: CloseMode,
+    min_completed_connections: u32,
+};
+pub const BulkParams = struct { size_bytes: u32, connections: u32, direction: BulkDirection, bytes_per_connection: u64 };
+/// RST teardown victims: reset after `reset_after_bytes` of the response.
+pub const RstParams = struct { request_bytes: u32, reset_after_bytes: u32, victims: u32, victim_window_s: u32, background: ?RrParams };
+/// Idle-timeout victims: silent for `silent_for_s`; B4 says whether the
+/// reap is intentional for this row.
+pub const TimeoutParams = struct { request_bytes: u32, silent_for_s: u32, expect_idle_reap: bool, victims: u32, victim_window_s: u32, background: ?RrParams };
+pub const ExhaustionParams = struct {
+    arena_bytes: u64,
+    mixed: MixedParams,
+    occupancy_report_threshold_percent: u8,
+    deliberate_exhaustion_counter_is_failure: bool,
+};
+/// Silent-peer recovery (§4): hard stop within `hardstop_s`, replacement
+/// within `replacement_s`.
+pub const SilentPeerParams = struct { victims: u32, hardstop_s: u32, replacement_s: u32, victim_window_s: u32, background: ?RrParams };
+pub const RollbackParams = struct { swap_at_s: u32, byte_verify: bool, background: RrParams };
+
+/// Typed, precommitted workload semantics. The tag and every parameter are
+/// part of the row identity; free-form text never is.
+pub const Workload = union(enum) {
+    rr: RrParams,
+    paced: PacedParams,
+    fin_slow_reader: FinSlowReaderParams,
+    mixed: MixedParams,
+    churn: ChurnParams,
+    bulk: BulkParams,
+    rst: RstParams,
+    timeout: TimeoutParams,
+    exhaustion: ExhaustionParams,
+    silent_peer: SilentPeerParams,
+    rollback: RollbackParams,
+};
+pub const RotationRule = enum { none, partial, full };
 pub const Contender = enum {
     off4,
     off8,
@@ -148,37 +243,39 @@ pub const Memlock = struct {
     opcode: ZcOpcode,
 };
 
+pub const LeadCount = struct { contender: Contender, rounds_led: u8 };
 pub const Schedule = struct {
     round_index: u8,
+    round_count: u8,
     round_order: []const Contender,
-    lead_allocation: []const u8,
+    lead_allocation: []const LeadCount,
     position_in_round: u8,
 };
 
 pub const Shape = struct {
     workload: Workload,
-    size_bytes: u32,
-    connections: u32,
-    slow_readers: u32,
-    victims: u32,
-    victim_generators: u32,
     backend_listeners: u32,
+    fresh_proxy: bool,
+    fresh_arena: bool,
+    fresh_backends: bool,
+    byte_verified_warmup_exchanges: u32,
     warmup_s: u32,
+    settle_s: u32,
     duration_s: u32,
-    victim_window_s: ?u32,
-    min_first_exchanges: u32,
-    min_steady_exchanges: u32,
-    rotation_rule: []const u8,
+    harness_deadline_s: u32,
+    rotation: RotationRule,
 };
 
 pub const ToolConstraint = struct { role: []const u8, name: []const u8, version_constraint: []const u8 };
 
 /// Required-evidence keys. Only `a8_payload_verification` has a production
-/// verifier in this slice; the others are reserved.
+/// verifier in this slice; the others are reserved. The external schema
+/// identity is the fixed dotted string, never the Zig tag name.
 pub const EvidenceKey = enum {
     a8_payload_verification,
     a1_opcode_identity,
     a2_charged_pages,
+    a3_fin_eof,
     a4_transition_refcount,
     a5_cpu_attribution,
     a5_component_health,
@@ -186,13 +283,55 @@ pub const EvidenceKey = enum {
     b6_creator_attestation,
     b7_kernel_source_identity,
 
+    const texts = [_][]const u8{
+        "a8.payload_verification",
+        "a1.opcode_identity",
+        "a2.charged_pages",
+        "a3.fin_eof",
+        "a4.transition_refcount",
+        "a5.cpu_attribution",
+        "a5.component_health",
+        "a6.hardstop_history",
+        "b6.creator_attestation",
+        "b7.kernel_source_identity",
+    };
+    comptime {
+        if (texts.len != @typeInfo(EvidenceKey).@"enum".fields.len) @compileError("every evidence key needs its external name");
+    }
+    pub fn text(self: EvidenceKey) []const u8 {
+        return texts[@intFromEnum(self)];
+    }
+    pub fn parse(name: []const u8) ?EvidenceKey {
+        for (texts, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return @enumFromInt(i);
+        return null;
+    }
+    pub fn jsonStringify(self: EvidenceKey, jws: anytype) !void {
+        try jws.write(self.text());
+    }
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !EvidenceKey {
+        const name = try std.json.innerParse([]const u8, allocator, source, options);
+        return parse(name) orelse error.UnexpectedToken;
+    }
+
     /// Keys whose evidence is a timeline that must join on CLOCK_MONOTONIC.
     pub fn timingDependent(self: EvidenceKey) bool {
         return switch (self) {
-            .a2_charged_pages, .a4_transition_refcount, .a5_cpu_attribution, .a5_component_health, .a6_hardstop_history => true,
+            .a2_charged_pages, .a3_fin_eof, .a4_transition_refcount, .a5_cpu_attribution, .a5_component_health, .a6_hardstop_history => true,
             .a8_payload_verification, .a1_opcode_identity, .b6_creator_attestation, .b7_kernel_source_identity => false,
         };
     }
+};
+
+/// One required evidence item: a key produced by a named subject. Every
+/// predeclared producer is required and verified independently; one clean
+/// producer never satisfies the requirement of another.
+pub const EvidenceRequirement = struct {
+    key: EvidenceKey,
+    /// Entity the evidence is about.
+    subject_actor_id: []const u8,
+    /// Actor expected to produce the artifact (may differ from the subject,
+    /// e.g. the collector tracing the proxy).
+    producer_actor_id: []const u8,
 };
 
 /// Everything that forbids reusing one measurement for another row. The
@@ -210,7 +349,7 @@ pub const RowSpec = struct {
     memlock: Memlock,
     kernel_cell: []const u8,
     schedule: Schedule,
-    required_evidence: []const EvidenceKey,
+    required_evidence: []const EvidenceRequirement,
     required_tools: []const ToolConstraint,
 };
 
@@ -273,7 +412,7 @@ pub const RowId = struct {
 /// Diagnostic only. Never parsed, never a key; collisions are irrelevant.
 pub fn rowSlug(spec: RowSpec, buffer: []u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}.{s}.{s}.{s}.r{d}", .{
-        @tagName(spec.family), @tagName(spec.shape.workload), @tagName(spec.contender), spec.kernel_cell, spec.schedule.round_index,
+        @tagName(spec.family), @tagName(std.meta.activeTag(spec.shape.workload)), @tagName(spec.contender), spec.kernel_cell, spec.schedule.round_index,
     }) catch buffer[0..0];
 }
 
@@ -294,15 +433,60 @@ pub const AttemptId = struct {
 // run declaration and cohort
 // ---------------------------------------------------------------------------
 
+pub const Optimize = enum { Debug, ReleaseSafe, ReleaseFast, ReleaseSmall };
+
+/// The accepted toolchain/build fingerprint. Every observed binary must
+/// reconcile to it field by field.
+pub const Toolchain = struct {
+    zig_version: []const u8,
+    zig_binary_sha256: Sha256Hex,
+    target: []const u8,
+    optimize: Optimize,
+    /// Evidence build capacity is a cohort setting, identical across contenders.
+    evidence_events: u32,
+    /// Base `-D` options common to every binary, sorted and canonical.
+    base_build_options: []const []const u8,
+
+    pub fn eql(a: Toolchain, b: Toolchain) bool {
+        if (!std.mem.eql(u8, a.zig_version, b.zig_version)) return false;
+        if (!a.zig_binary_sha256.eql(b.zig_binary_sha256)) return false;
+        if (!std.mem.eql(u8, a.target, b.target)) return false;
+        if (a.optimize != b.optimize or a.evidence_events != b.evidence_events) return false;
+        if (a.base_build_options.len != b.base_build_options.len) return false;
+        for (a.base_build_options, b.base_build_options) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+    /// First differing field name, for structured detail.
+    pub fn firstDifference(a: Toolchain, b: Toolchain) ?[]const u8 {
+        if (!std.mem.eql(u8, a.zig_version, b.zig_version)) return "zig_version";
+        if (!a.zig_binary_sha256.eql(b.zig_binary_sha256)) return "zig_binary_sha256";
+        if (!std.mem.eql(u8, a.target, b.target)) return "target";
+        if (a.optimize != b.optimize) return "optimize";
+        if (a.evidence_events != b.evidence_events) return "evidence_events";
+        if (!a.eql(b)) return "base_build_options";
+        return null;
+    }
+};
+
+pub const BinaryKind = enum { proxy, bench, backend, collector, other };
+
+/// Accepted output binary. Proxy artifacts are listed once per allowed slot
+/// layout; every non-proxy artifact has `experimental_zc_slots == null`.
+pub const AcceptedBinary = struct {
+    role: []const u8,
+    kind: BinaryKind,
+    sha256: Sha256Hex,
+    experimental_zc_slots: ?u8,
+};
+
 /// One run binds one source/toolchain/build cohort. Every binary in every
-/// attempt reconciles to it except for `experimental_zc_slots`, which must
-/// equal the row's contender layout.
+/// attempt reconciles to it; the proxy contender binary alone may differ in
+/// `experimental_zc_slots`, which must equal the row's contender layout.
 pub const Cohort = struct {
     source_commit: CommitHex,
     dirty: bool,
-    zig_version: []const u8,
-    /// Evidence build capacity is a cohort setting, identical across contenders.
-    evidence_events: u32,
+    toolchain: Toolchain,
+    accepted_binaries: []const AcceptedBinary,
     /// Name of the single allowed compile-time contender delta. Fixed.
     contender_build_delta: []const u8 = CONTENDER_BUILD_DELTA,
 };
@@ -354,6 +538,87 @@ pub fn declareRows(allocator: std.mem.Allocator, specs: []const RowSpec, slug_st
     return rows;
 }
 
+fn verifyRr(rr: RrParams) !void {
+    if (rr.size_bytes == 0 or rr.connections == 0 or rr.generators == 0) return error.InvalidWorkloadParameters;
+    if (rr.min_first_exchanges == 0 or rr.min_steady_exchanges == 0) return error.InvalidWorkloadParameters;
+}
+
+fn verifyFin(fin: FinSlowReaderParams) !void {
+    if (fin.request_bytes == 0 or fin.initial_read_bytes >= fin.request_bytes or fin.pause_ms == 0) return error.InvalidWorkloadParameters;
+    if (fin.slow_readers == 0 or fin.slow_reader_generators == 0) return error.InvalidWorkloadParameters;
+}
+
+fn verifyRowSpec(spec: RowSpec) !void {
+    if (spec.shape.backend_listeners == 0 or spec.shape.duration_s == 0 or spec.shape.harness_deadline_s < spec.shape.duration_s) return error.InvalidWorkloadParameters;
+    switch (spec.shape.workload) {
+        .rr => |rr| try verifyRr(rr),
+        .paced => |paced| if (paced.size_bytes == 0 or paced.connections == 0 or paced.exchanges_per_burst == 0 or paced.inter_burst_interval_us == 0 or paced.burst_count == 0 or paced.min_first_exchanges == 0 or paced.min_total_exchanges == 0) return error.InvalidWorkloadParameters,
+        .fin_slow_reader => |fin| try verifyFin(fin),
+        .mixed => |mixed| {
+            try verifyFin(mixed.slow_readers);
+            try verifyRr(mixed.victims);
+        },
+        .churn => |churn| if (churn.active_slots == 0 or churn.request_bytes == 0 or churn.requests_per_connection == 0 or churn.min_completed_connections == 0) return error.InvalidWorkloadParameters,
+        .bulk => |bulk| if (bulk.size_bytes == 0 or bulk.connections == 0 or bulk.bytes_per_connection == 0) return error.InvalidWorkloadParameters,
+        .rst => |rst| if (rst.request_bytes == 0 or rst.victims == 0) return error.InvalidWorkloadParameters,
+        .timeout => |timeout| if (timeout.request_bytes == 0 or timeout.silent_for_s == 0 or timeout.victims == 0) return error.InvalidWorkloadParameters,
+        .exhaustion => |exhaustion| {
+            if (exhaustion.arena_bytes == 0 or exhaustion.occupancy_report_threshold_percent > 100) return error.InvalidWorkloadParameters;
+            try verifyFin(exhaustion.mixed.slow_readers);
+            try verifyRr(exhaustion.mixed.victims);
+        },
+        .silent_peer => |silent| if (silent.victims == 0 or silent.hardstop_s == 0 or silent.replacement_s < silent.hardstop_s) return error.InvalidWorkloadParameters,
+        .rollback => |rollback| {
+            if (!rollback.byte_verify or rollback.swap_at_s >= spec.shape.duration_s) return error.InvalidWorkloadParameters;
+            try verifyRr(rollback.background);
+        },
+    }
+    if (spec.schedule.round_count == 0 or spec.schedule.round_index >= spec.schedule.round_count) return error.InvalidSchedule;
+    if (spec.schedule.round_order.len == 0 or spec.schedule.position_in_round >= spec.schedule.round_order.len) return error.InvalidSchedule;
+    if (spec.schedule.round_order[spec.schedule.position_in_round] != spec.contender) return error.ScheduleContenderMismatch;
+    for (spec.schedule.round_order, 0..) |contender, i| for (spec.schedule.round_order[0..i]) |prior| if (prior == contender) return error.InvalidSchedule;
+    var total_leads: u32 = 0;
+    for (spec.schedule.lead_allocation, 0..) |lead, i| {
+        if (lead.rounds_led == 0) return error.InvalidSchedule;
+        total_leads += lead.rounds_led;
+        var scheduled = false;
+        for (spec.schedule.round_order) |contender| scheduled = scheduled or contender == lead.contender;
+        if (!scheduled) return error.InvalidSchedule;
+        for (spec.schedule.lead_allocation[0..i]) |prior| if (prior.contender == lead.contender) return error.InvalidSchedule;
+    }
+    if (spec.schedule.lead_allocation.len != spec.schedule.round_order.len or total_leads != spec.schedule.round_count) return error.InvalidSchedule;
+    switch (spec.comparison) {
+        .slot_three_way => {
+            if (spec.schedule.round_order.len != 3) return error.InvalidSchedule;
+            inline for (.{ Contender.zc4, Contender.zc8, Contender.off4 }) |needed| {
+                var found = false;
+                for (spec.schedule.round_order) |contender| found = found or contender == needed;
+                if (!found) return error.InvalidSchedule;
+            }
+        },
+        .off_layout_two_way => {
+            if (spec.schedule.round_order.len != 2) return error.InvalidSchedule;
+            inline for (.{ Contender.off4, Contender.off8 }) |needed| {
+                var found = false;
+                for (spec.schedule.round_order) |contender| found = found or contender == needed;
+                if (!found) return error.InvalidSchedule;
+            }
+        },
+        .none => if (spec.schedule.round_order.len != 1) return error.InvalidSchedule,
+        else => {},
+    }
+    try verifyRequirements(spec.required_evidence);
+}
+
+fn verifyRequirements(requirements: []const EvidenceRequirement) !void {
+    for (requirements, 0..) |req, i| {
+        if (req.subject_actor_id.len == 0 or req.producer_actor_id.len == 0) return error.EmptyEvidenceSubject;
+        for (requirements[0..i]) |prior| {
+            if (prior.key == req.key and std.mem.eql(u8, prior.subject_actor_id, req.subject_actor_id) and std.mem.eql(u8, prior.producer_actor_id, req.producer_actor_id)) return error.DuplicateRequirement;
+        }
+    }
+}
+
 /// A reader recomputes every digest; a run whose rows do not match their
 /// own specification is rejected.
 pub fn verifyRun(run: Run) !void {
@@ -361,11 +626,35 @@ pub fn verifyRun(run: Run) !void {
     if (run.schema_version != SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
     if (run.reason_registry_version != REASON_REGISTRY_VERSION) return error.UnsupportedReasonRegistry;
     if (!std.mem.eql(u8, run.cohort.contender_build_delta, CONTENDER_BUILD_DELTA)) return error.UnknownContenderBuildDelta;
+    if (run.cohort.toolchain.zig_version.len == 0 or run.cohort.toolchain.target.len == 0 or run.cohort.toolchain.evidence_events == 0) return error.IncompleteToolchainFingerprint;
+    var has_proxy4 = false;
+    var has_proxy8 = false;
+    var has_non_proxy = false;
+    for (run.cohort.accepted_binaries) |binary| {
+        has_non_proxy = has_non_proxy or binary.kind != .proxy;
+        has_proxy4 = has_proxy4 or (binary.kind == .proxy and binary.experimental_zc_slots == 4);
+        has_proxy8 = has_proxy8 or (binary.kind == .proxy and binary.experimental_zc_slots == 8);
+    }
+    if (!has_proxy4 or !has_proxy8 or !has_non_proxy) return error.IncompleteAcceptedBinaries;
+    for (run.cohort.toolchain.base_build_options, 0..) |option, i| {
+        if (option.len == 0 or std.mem.indexOf(u8, option, CONTENDER_BUILD_DELTA) != null) return error.InvalidBaseBuildOption;
+        if (i > 0 and std.mem.order(u8, run.cohort.toolchain.base_build_options[i - 1], option) != .lt) return error.BaseBuildOptionsNotCanonical;
+    }
+    for (run.cohort.accepted_binaries, 0..) |binary, i| {
+        if (binary.kind == .proxy) {
+            const slots = binary.experimental_zc_slots orelse return error.ProxyBinaryMissingSlotLayout;
+            if (slots != 4 and slots != 8) return error.InvalidSlotLayout;
+        } else if (binary.experimental_zc_slots != null) return error.NonProxyBinaryHasSlotLayout;
+        for (run.cohort.accepted_binaries[0..i]) |prior| {
+            if (std.mem.eql(u8, prior.role, binary.role) and prior.kind == binary.kind and prior.experimental_zc_slots == binary.experimental_zc_slots) return error.DuplicateAcceptedBinary;
+        }
+    }
     for (run.rows, 0..) |row, i| {
         if (row.row_ordinal != i) return error.RowOrdinalNotDense;
         const digest = try rowSpecDigest(row.row_spec);
         if (!digest.eql(row.row_spec_sha256)) return error.RowSpecDigestMismatch;
         if (!row.row_id.eql(try RowId.make(row.row_ordinal, digest))) return error.RowIdMismatch;
+        try verifyRowSpec(row.row_spec);
         var known = false;
         for (run.kernel_cells) |cell| known = known or std.mem.eql(u8, cell.key, row.row_spec.kernel_cell);
         if (!known) return error.UnknownKernelCell;
@@ -399,37 +688,87 @@ pub const Manifest = struct {
     row_ordinal: u32,
     row_spec_sha256: Sha256Hex,
     row_spec: RowSpec,
-    supersedes_attempt_no: ?u32,
-    supersession_reason: ?ReasonCode,
+    /// Present exactly when `attempt_no > 1`.
+    supersession: ?Supersession,
     /// Only `origin == .assigned` entries may appear here.
     assigned_identities: []const ActorIdentity,
 };
 
-pub fn verifyManifest(manifest: Manifest, run: Run) !void {
-    if (!std.mem.eql(u8, manifest.schema, SCHEMA_MANIFEST)) return error.WrongSchema;
-    if (manifest.schema_version != SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
-    if (!manifest.attempt.run_id.eql(run.run_id)) return error.RunIdMismatch;
-    if (manifest.attempt.attempt_no == 0) return error.AttemptNumberZero;
-    if (manifest.row_ordinal >= run.rows.len) return error.UnknownRow;
-    const row = run.rows[manifest.row_ordinal];
-    const digest = try rowSpecDigest(manifest.row_spec);
-    if (!digest.eql(manifest.row_spec_sha256) or !digest.eql(row.row_spec_sha256)) return error.RowSpecDigestMismatch;
-    if (!manifest.attempt.row_id.eql(row.row_id)) return error.RowIdMismatch;
-    if ((manifest.supersedes_attempt_no == null) != (manifest.supersession_reason == null)) return error.SupersessionIncomplete;
-    if (manifest.supersedes_attempt_no) |prior| {
-        if (prior + 1 != manifest.attempt.attempt_no) return error.SupersessionNotAdjacent;
-    } else if (manifest.attempt.attempt_no != 1) return error.SupersessionIncomplete;
-    for (manifest.assigned_identities) |identity| if (identity.origin != .assigned) return error.ObservedIdentityInManifest;
+pub const CorrectionKind = enum { harness_repair, environment_repair, rerun_unchanged };
+
+/// Structured provenance of a same-run repair attempt: the prior attempt's
+/// recorded outcome, the causal codes it carried and what was corrected.
+pub const Supersession = struct {
+    prior_attempt_no: u32,
+    prior_classification: Classification,
+    prior_aborted: bool,
+    /// Non-empty; every code must be invalid/unestablished and recorded on
+    /// the prior attempt's result.
+    prior_reason_codes: []const ReasonCode,
+    correction_kind: CorrectionKind,
+    correction: []const u8,
+};
+
+pub fn verifySupersession(attempt_no: u32, supersession: ?Supersession) !void {
+    const s = supersession orelse {
+        if (attempt_no != 1) return error.SupersessionIncomplete;
+        return;
+    };
+    if (attempt_no == 1) return error.SupersessionOnFirstAttempt;
+    if (s.prior_attempt_no + 1 != attempt_no) return error.SupersessionNotAdjacent;
+    if (s.prior_classification == .failed or s.prior_classification == .pass) return error.ValidAttemptNotSupersedable;
+    if (s.prior_reason_codes.len == 0 or s.correction.len == 0) return error.SupersessionIncomplete;
+    for (s.prior_reason_codes) |code| switch (code.statusClass()) {
+        .invalid, .unestablished => {},
+        .failed, .note => return error.SupersessionCauseNotCausal,
+    };
 }
 
+/// Validate all manifest invariants that do not require `run.json`.
+pub fn verifyManifestSelf(manifest: Manifest) !void {
+    if (!std.mem.eql(u8, manifest.schema, SCHEMA_MANIFEST)) return error.WrongSchema;
+    if (manifest.schema_version != SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
+    if (manifest.reason_registry_version != REASON_REGISTRY_VERSION) return error.UnsupportedReasonRegistry;
+    if (manifest.attempt.attempt_no == 0) return error.AttemptNumberZero;
+    try verifyRowSpec(manifest.row_spec);
+    const digest = try rowSpecDigest(manifest.row_spec);
+    if (!digest.eql(manifest.row_spec_sha256)) return error.RowSpecDigestMismatch;
+    if (!manifest.attempt.row_id.eql(try RowId.make(manifest.row_ordinal, digest))) return error.RowIdMismatch;
+    try verifySupersession(manifest.attempt.attempt_no, manifest.supersession);
+    for (manifest.assigned_identities, 0..) |identity, i| {
+        if (identity.origin != .assigned) return error.ObservedIdentityInManifest;
+        if (identity.actor_id.len == 0 or identity.role.len == 0 or identity.value.len == 0) return error.MalformedActorIdentity;
+        if (identity.kind == .payload_run_id) _ = RunIdHex.parse(identity.value) catch return error.MalformedActorIdentity;
+        for (manifest.assigned_identities[0..i]) |prior| {
+            if (prior.kind == identity.kind and std.mem.eql(u8, prior.actor_id, identity.actor_id)) return error.DuplicateActorIdentity;
+            if (identity.kind == .payload_run_id and prior.kind == .payload_run_id and std.mem.eql(u8, prior.value, identity.value)) return error.DuplicatePayloadIdentity;
+        }
+    }
+    try verifyRequirements(manifest.row_spec.required_evidence);
+    for (manifest.row_spec.required_evidence) |req| {
+        if (req.key == .a8_payload_verification and assignedFor(manifest, req.subject_actor_id, .payload_run_id) == null) return error.RequiredSubjectWithoutIdentity;
+    }
+}
+
+pub fn verifyManifest(manifest: Manifest, run: Run) !void {
+    try verifyManifestSelf(manifest);
+    if (!manifest.attempt.run_id.eql(run.run_id)) return error.RunIdMismatch;
+    if (manifest.row_ordinal >= run.rows.len) return error.UnknownRow;
+    const row = run.rows[manifest.row_ordinal];
+    if (!manifest.row_spec_sha256.eql(row.row_spec_sha256)) return error.RowSpecDigestMismatch;
+    if (!manifest.attempt.row_id.eql(row.row_id)) return error.RowIdMismatch;
+}
+
+/// A binary as observed at arming. Only `kind == .proxy` carries the slot
+/// layout; bench, backend and collector binaries have no such field to match.
 pub const ObservedBinary = struct {
     role: []const u8,
+    kind: BinaryKind,
     sha256: Sha256Hex,
     source_commit: CommitHex,
     dirty: bool,
-    zig_version: []const u8,
-    experimental_zc_slots: u8,
-    evidence_events: u32,
+    toolchain: Toolchain,
+    experimental_zc_slots: ?u8,
 };
 
 pub const Host = struct {
@@ -472,15 +811,33 @@ pub const Arming = struct {
 pub const MilestoneKind = enum { declared, armed, started, stopped, collected, aborted };
 pub const ClockDomain = enum { monotonic, boottime, realtime, none };
 
-/// A raw artifact as hashed at `collected`. Immutable from then on.
+pub const ArtifactRole = enum { evidence, proxy_process_provenance };
+
+/// A raw artifact as hashed at `collected`. Immutable from then on. One
+/// artifact may support several evidence keys (a worker trace later serving
+/// A1 and A4); the producer is what associates it with a requirement.
 pub const ArtifactRef = struct {
     path: []const u8,
     bytes: u64,
     sha256: Sha256Hex,
     producer_actor_id: []const u8,
+    /// Subjects supported by this artifact. A generator export names itself;
+    /// collector traces may name several actors.
+    subject_actor_ids: []const []const u8,
     clock_domain: ClockDomain,
-    evidence_key: ?EvidenceKey,
+    role: ArtifactRole,
+    evidence_keys: []const EvidenceKey,
+
+    pub fn supports(self: ArtifactRef, key: EvidenceKey) bool {
+        if (self.role != .evidence) return false;
+        for (self.evidence_keys) |k| if (k == key) return true;
+        return false;
+    }
 };
+
+/// Why an attempt aborted. Its code decides the status; the lifecycle fact
+/// itself is only a note.
+pub const AbortRecord = struct { code: ReasonCode, detail: ReasonDetail };
 
 pub const Milestone = struct {
     schema: []const u8 = SCHEMA_MILESTONE,
@@ -488,11 +845,16 @@ pub const Milestone = struct {
     attempt: AttemptId,
     milestone: MilestoneKind,
     seq: u32,
+    /// CLOCK_MONOTONIC: the only join domain. Realtime and BOOTTIME are
+    /// provenance only.
     monotonic_ns: u64,
     realtime_ns: u64,
+    boottime_ns: u64,
     detail: ?[]const u8,
     /// Present only on `collected`.
     raw_artifacts: ?[]const ArtifactRef,
+    /// Present only on `aborted`.
+    abort: ?AbortRecord,
 };
 
 /// The lifecycle ends at `collected` or `aborted`; classification is the
@@ -504,10 +866,21 @@ pub fn verifyMilestones(attempt: AttemptId, milestones: []const Milestone) !void
     for (milestones, 0..) |m, i| {
         if (!m.attempt.eql(attempt)) return error.ForeignMilestone;
         if (m.seq != i) return error.MilestoneSequence;
-        if (i > 0 and m.monotonic_ns < milestones[i - 1].monotonic_ns) return error.MilestoneClockRegression;
+        if (i > 0 and (m.monotonic_ns < milestones[i - 1].monotonic_ns or m.boottime_ns < milestones[i - 1].boottime_ns)) return error.MilestoneClockRegression;
         if ((m.raw_artifacts != null) != (m.milestone == .collected)) return error.MilestoneArtifactsMisplaced;
+        if ((m.abort != null) != (m.milestone == .aborted)) return error.MilestoneAbortMisplaced;
+        if (m.raw_artifacts) |refs| for (refs, 0..) |ref, j| {
+            if (!std.mem.startsWith(u8, ref.path, "raw/") or ref.path.len == 4) return error.ArtifactPathNotRaw;
+            if (std.mem.indexOf(u8, ref.path[4..], "/") != null or std.mem.eql(u8, ref.path[4..], "..")) return error.ArtifactPathNotRaw;
+            for (refs[0..j]) |prior| if (std.mem.eql(u8, prior.path, ref.path)) return error.DuplicateArtifactPath;
+            for (ref.evidence_keys, 0..) |key, k| for (ref.evidence_keys[0..k]) |prior| if (prior == key) return error.DuplicateArtifactEvidenceKey;
+        };
         if (m.milestone == .aborted) {
             if (i + 1 != milestones.len) return error.MilestoneAfterTerminal;
+            switch (m.abort.?.code.statusClass()) {
+                .invalid, .unestablished => {},
+                .failed, .note => return error.AbortCodeNotCausal,
+            }
             return;
         }
         if (next == order.len or m.milestone != order[next]) return error.MilestoneSequence;
@@ -560,9 +933,11 @@ pub const ReasonCode = enum {
     harness_insufficient_exclusive_cpus,
     harness_milestone_sequence,
     harness_arming_missing,
-    harness_attempt_aborted,
+    harness_preflight_failed,
+    harness_operator_abort,
     harness_manifest_or_arming_mutated,
     harness_wide_stall,
+    evidence_ambiguous_artifacts,
     gate_corrupt_bytes,
     gate_stale_completion,
     gate_io_errors,
@@ -584,7 +959,8 @@ pub const ReasonCode = enum {
     note_loopback_profile_only,
     note_cleanup_is_test_tolerance,
     note_vendor_kernel_audited,
-    supersession_prior_not_valid,
+    note_attempt_aborted,
+    note_supersedes_attempt,
 
     pub fn text(self: ReasonCode) []const u8 {
         return registry[@intFromEnum(self)].text;
@@ -620,7 +996,7 @@ pub const registry = [_]RegistryEntry{
     entry(.arming_probe_unavailable, "arming.probe_unavailable", .unestablished, "§3/A2 required environment probe unavailable"),
     entry(.arming_no_positive_refusal_constrained_cell, "arming.no_positive_refusal_constrained_cell", .unestablished, "§6"),
     entry(.arming_no_charge_by_design_v612_sendmsg_zc, "arming.no_charge_by_design_v612_sendmsg_zc", .unestablished, "§8 refusal gate only"),
-    entry(.evidence_no_typed_verifier, "evidence.no_typed_verifier", .unestablished, "A7: artifact referenced for a reserved key (detail.evidence_key)"),
+    entry(.evidence_no_typed_verifier, "evidence.no_typed_verifier", .invalid, "A7 analyzer defect: artifact offered for a key without a typed verifier (detail.evidence_key)"),
     entry(.provenance_actor_identity_mismatch, "provenance.actor_identity_mismatch", .invalid, "contradictory identity (detail.actor_id)"),
     entry(.provenance_cohort_mismatch, "provenance.cohort_mismatch", .invalid, "A7 one run, one cohort (detail.field)"),
     entry(.provenance_row_spec_digest_mismatch, "provenance.row_spec_digest_mismatch", .invalid, "A7 row identity"),
@@ -642,9 +1018,11 @@ pub const registry = [_]RegistryEntry{
     entry(.harness_insufficient_exclusive_cpus, "harness.insufficient_exclusive_cpus", .invalid, "§2/B3"),
     entry(.harness_milestone_sequence, "harness.milestone_sequence", .invalid, "A7 lifecycle"),
     entry(.harness_arming_missing, "harness.arming_missing", .invalid, "A7 lifecycle"),
-    entry(.harness_attempt_aborted, "harness.attempt_aborted", .invalid, "A7 lifecycle"),
+    entry(.harness_preflight_failed, "harness.preflight_failed", .invalid, "A7 abort cause: harness preflight (detail.field/path)"),
+    entry(.harness_operator_abort, "harness.operator_abort", .invalid, "A7 abort cause: operator intervention"),
     entry(.harness_manifest_or_arming_mutated, "harness.manifest_or_arming_mutated", .invalid, "A7 immutability"),
     entry(.harness_wide_stall, "harness.wide_stall", .invalid, "§8"),
+    entry(.evidence_ambiguous_artifacts, "evidence.ambiguous_artifacts", .invalid, "A7: more than one artifact offered for one requirement (detail.evidence_key, detail.actor_id, detail.count)"),
     entry(.gate_corrupt_bytes, "gate.corrupt_bytes", .failed, "§8 safety"),
     entry(.gate_stale_completion, "gate.stale_completion", .failed, "§8 safety"),
     entry(.gate_io_errors, "gate.io_errors", .failed, "§8 safety"),
@@ -666,7 +1044,8 @@ pub const registry = [_]RegistryEntry{
     entry(.note_loopback_profile_only, "note.loopback_profile_only", .note, "B8/D2"),
     entry(.note_cleanup_is_test_tolerance, "note.cleanup_is_test_tolerance", .note, "B8/D1"),
     entry(.note_vendor_kernel_audited, "note.vendor_kernel_audited", .note, "B7"),
-    entry(.supersession_prior_not_valid, "supersession.prior_not_valid", .note, "A7 same-run retry of an invalid/unestablished/aborted attempt"),
+    entry(.note_attempt_aborted, "note.attempt_aborted", .note, "A7 lifecycle fact; the causal code decides status"),
+    entry(.note_supersedes_attempt, "note.supersedes_attempt", .note, "A7 same-run repair attempt (detail.count = prior attempt)"),
 };
 
 comptime {
@@ -724,43 +1103,56 @@ pub fn classify(reasons: []const Reason) Classification {
 // supersession
 // ---------------------------------------------------------------------------
 
+/// What the prior attempt's trusted result says. An aborted attempt is
+/// `unclassified` until its causal result is published.
+pub const PriorClassified = struct { classification: Classification, aborted: bool, reason_codes: []const ReasonCode };
 pub const PriorAttemptState = union(enum) {
     none,
     unclassified,
-    aborted,
-    classified: Classification,
+    classified: PriorClassified,
 };
 
-/// Same-run retries are only for invalid, unestablished or aborted prior
-/// attempts. A valid `failed` or `pass` is never superseded inside the run; a
-/// correction that changes code or build is a new run cohort.
-pub fn checkDeclaration(attempt_no: u32, prior: PriorAttemptState, supersession_reason: ?ReasonCode) !void {
+/// Same-run retries are only for invalid or unestablished prior attempts
+/// (including causally classified aborts). A valid `failed` or `pass` is
+/// never superseded inside the run; a correction that changes code or build
+/// is a new run cohort. The declared supersession must restate the prior
+/// outcome and cite only causes the prior result actually recorded.
+pub fn checkDeclaration(attempt_no: u32, prior: PriorAttemptState, supersession: ?Supersession) !void {
     if (attempt_no == 0) return error.AttemptNumberZero;
+    try verifySupersession(attempt_no, supersession);
     if (attempt_no == 1) {
         if (prior != .none) return error.FirstAttemptHasPrior;
-        if (supersession_reason != null) return error.SupersessionOnFirstAttempt;
         return;
     }
+    const s = supersession.?;
     switch (prior) {
         .none => return error.PriorAttemptMissing,
         .unclassified => return error.PriorAttemptUnclassified,
-        .aborted => {},
-        .classified => |c| switch (c) {
-            .invalid, .unestablished => {},
-            .failed, .pass => return error.ValidAttemptNotSupersedable,
+        .classified => |c| {
+            switch (c.classification) {
+                .invalid, .unestablished => {},
+                .failed, .pass => return error.ValidAttemptNotSupersedable,
+            }
+            if (c.classification != s.prior_classification or c.aborted != s.prior_aborted) return error.SupersessionOutcomeMismatch;
+            for (s.prior_reason_codes) |cited| {
+                var recorded = false;
+                for (c.reason_codes) |actual| recorded = recorded or actual == cited;
+                if (!recorded) return error.SupersessionCauseNotRecorded;
+            }
         },
     }
-    if (supersession_reason == null) return error.SupersessionReasonRequired;
 }
 
 // ---------------------------------------------------------------------------
 // evidence verifiers and completeness
 // ---------------------------------------------------------------------------
 
-pub const EvidenceState = enum { present, absent, malformed, mismatched, unverifiable };
+pub const EvidenceState = enum { present, absent, ambiguous, malformed, mismatched, unverifiable };
 
 pub const EvidenceEntry = struct {
     key: EvidenceKey,
+    subject_actor_id: []const u8,
+    producer_actor_id: []const u8,
     state: EvidenceState,
     verifier: ?[]const u8,
     verifier_version: ?u32,
@@ -777,8 +1169,9 @@ pub const ArtifactInput = struct {
 
 pub const VerifyInput = struct {
     key: EvidenceKey,
+    subject_actor_id: []const u8,
     artifact: ArtifactInput,
-    /// The identity the manifest assigned to the producing actor, if any.
+    /// The identity the manifest assigned to the subject actor, if any.
     assigned_identity: ?[]const u8,
 };
 
@@ -797,11 +1190,19 @@ pub const Verifier = struct {
 };
 
 fn tokenValue(line: []const u8, key: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
     var it = std.mem.tokenizeScalar(u8, line, ' ');
     while (it.next()) |tok| {
-        if (tok.len > key.len and std.mem.startsWith(u8, tok, key) and tok[key.len] == ':') return tok[key.len + 1 ..];
+        if (tok.len > key.len and std.mem.startsWith(u8, tok, key) and tok[key.len] == ':') {
+            if (found != null) return null; // duplicated fields are ambiguous
+            found = tok[key.len + 1 ..];
+        }
     }
-    return null;
+    return found;
+}
+
+fn tokenInt(line: []const u8, key: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, tokenValue(line, key) orelse return null, 10) catch null;
 }
 
 /// A8: `rr-request-evidence version:3` with an armed header whose
@@ -834,8 +1235,76 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     const footer = footer_line[0..footer_end];
     const footer_armed = tokenValue(footer, "verification-armed") orelse return .{ .state = .malformed };
     if (!std.mem.eql(u8, footer_armed, "1")) return .{ .state = .malformed };
-    const failures_text = tokenValue(footer, "integrity-failures") orelse return .{ .state = .malformed };
-    const failures = std.fmt.parseInt(u64, failures_text, 10) catch return .{ .state = .malformed };
+
+    const listed = tokenInt(header, "listed") orelse return .{ .state = .malformed };
+    const request_size = tokenInt(header, "size") orelse return .{ .state = .malformed };
+    const header_dropped = tokenInt(header, "dropped") orelse return .{ .state = .malformed };
+    const started = tokenInt(footer, "started") orelse return .{ .state = .malformed };
+    const recorded = tokenInt(footer, "recorded") orelse return .{ .state = .malformed };
+    const dropped = tokenInt(footer, "dropped") orelse return .{ .state = .malformed };
+    const completed = tokenInt(footer, "completed") orelse return .{ .state = .malformed };
+    const failed = tokenInt(footer, "failed") orelse return .{ .state = .malformed };
+    const outstanding = tokenInt(footer, "outstanding") orelse return .{ .state = .malformed };
+    const setup_attempted = tokenInt(footer, "setup-attempted") orelse return .{ .state = .malformed };
+    const setup_ready = tokenInt(footer, "setup-ready") orelse return .{ .state = .malformed };
+    const setup_failed = tokenInt(footer, "setup-failed") orelse return .{ .state = .malformed };
+    const setup_outstanding = tokenInt(footer, "setup-outstanding") orelse return .{ .state = .malformed };
+    const verified = tokenInt(footer, "verified") orelse return .{ .state = .malformed };
+    const failures = tokenInt(footer, "integrity-failures") orelse return .{ .state = .malformed };
+    const mismatches = tokenInt(footer, "mismatch") orelse return .{ .state = .malformed };
+    const truncated = tokenInt(footer, "truncated") orelse return .{ .state = .malformed };
+    const excess = tokenInt(footer, "excess") orelse return .{ .state = .malformed };
+    if (!std.mem.eql(u8, tokenValue(footer, "loss-free") orelse return .{ .state = .malformed }, "1")) return .{ .state = .malformed };
+    if (!std.mem.eql(u8, tokenValue(footer, "deadline-incomplete") orelse return .{ .state = .malformed }, "0")) return .{ .state = .malformed };
+    if (!std.mem.eql(u8, tokenValue(footer, "deadline-drain") orelse return .{ .state = .malformed }, "complete")) return .{ .state = .malformed };
+    if (header_dropped != 0 or dropped != 0 or listed != recorded or recorded != started) return .{ .state = .malformed };
+    const terminal_count = std.math.add(u64, completed, failed) catch return .{ .state = .malformed };
+    if (terminal_count != started or outstanding != 0) return .{ .state = .malformed };
+    if (setup_failed != 0 or setup_outstanding != 0 or setup_attempted != setup_ready) return .{ .state = .malformed };
+    if (verified != completed) return .{ .state = .malformed };
+    const integrity_total = std.math.add(u64, std.math.add(u64, mismatches, truncated) catch return .{ .state = .malformed }, excess) catch return .{ .state = .malformed };
+    if (integrity_total != failures or failed != failures) return .{ .state = .malformed };
+
+    // Every recorded request row must carry the armed identity/progress fields;
+    // summary-only or clipped exports cannot become positive evidence.
+    var row_count: u64 = 0;
+    var completed_rows: u64 = 0;
+    var mismatch_rows: u64 = 0;
+    var truncated_rows: u64 = 0;
+    var excess_rows: u64 = 0;
+    var lines = std.mem.splitScalar(u8, text[header_end + 1 .. footer_at], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (!std.mem.startsWith(u8, line, "rr-request ")) return .{ .state = .malformed };
+        _ = tokenInt(line, "generation") orelse return .{ .state = .malformed };
+        _ = tokenInt(line, "sequence") orelse return .{ .state = .malformed };
+        const status = tokenValue(line, "status") orelse return .{ .state = .malformed };
+        const sent = tokenInt(line, "sent") orelse return .{ .state = .malformed };
+        const received = tokenInt(line, "received") orelse return .{ .state = .malformed };
+        const row_verified = tokenInt(line, "verified") orelse return .{ .state = .malformed };
+        const excess_bytes = tokenInt(line, "excess-bytes") orelse return .{ .state = .malformed };
+        const integrity = tokenValue(line, "integrity") orelse return .{ .state = .malformed };
+        if (std.mem.eql(u8, integrity, "verified")) {
+            if (!std.mem.eql(u8, status, "completed") or sent != request_size or received != request_size or row_verified != request_size or excess_bytes != 0) return .{ .state = .malformed };
+            if (!std.mem.eql(u8, tokenValue(line, "mismatch") orelse return .{ .state = .malformed }, "none")) return .{ .state = .malformed };
+            completed_rows += 1;
+        } else if (std.mem.eql(u8, integrity, "mismatch")) {
+            if (!std.mem.eql(u8, status, "error")) return .{ .state = .malformed };
+            _ = tokenInt(line, "mismatch-offset") orelse return .{ .state = .malformed };
+            _ = tokenInt(line, "mismatch-expected") orelse return .{ .state = .malformed };
+            _ = tokenInt(line, "mismatch-actual") orelse return .{ .state = .malformed };
+            mismatch_rows += 1;
+        } else if (std.mem.eql(u8, integrity, "truncated")) {
+            if (!std.mem.eql(u8, status, "error")) return .{ .state = .malformed };
+            truncated_rows += 1;
+        } else if (std.mem.eql(u8, integrity, "excess")) {
+            if (!std.mem.eql(u8, status, "error") or excess_bytes == 0) return .{ .state = .malformed };
+            excess_rows += 1;
+        } else return .{ .state = .malformed };
+        if (sent < row_verified or received < row_verified) return .{ .state = .malformed };
+        row_count += 1;
+    }
+    if (row_count != recorded or completed_rows != completed or mismatch_rows != mismatches or truncated_rows != truncated or excess_rows != excess) return .{ .state = .malformed };
     return .{ .state = .present, .integrity_failures = failures };
 }
 
@@ -854,16 +1323,19 @@ fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
     return null;
 }
 
-fn absentReason(key: EvidenceKey) Reason {
+fn absentReason(req: EvidenceRequirement) Reason {
+    const key = req.key;
+    const subject = req.subject_actor_id;
     return switch (key) {
-        .a8_payload_verification => reason(.harness_verifier_not_armed, .{ .evidence_key = key }),
-        .a5_cpu_attribution => reason(.harness_collector_not_armed, .{ .collector = "a5.attributed_collector", .evidence_key = key }),
-        .a5_component_health => reason(.harness_collector_not_armed, .{ .collector = "a5.component_health", .evidence_key = key }),
-        .a6_hardstop_history => reason(.harness_collector_not_armed, .{ .collector = "a6.live_capture", .evidence_key = key }),
-        .a1_opcode_identity, .a4_transition_refcount => reason(.harness_evidence_not_armed, .{ .evidence_key = key }),
-        .a2_charged_pages => reason(.arming_probe_unavailable, .{ .evidence_key = key }),
-        .b6_creator_attestation => reason(.provenance_creator_attestation_unavailable, .{ .evidence_key = key }),
-        .b7_kernel_source_identity => reason(.provenance_kernel_source_identity_unavailable, .{ .evidence_key = key }),
+        .a8_payload_verification => reason(.harness_verifier_not_armed, .{ .evidence_key = key, .actor_id = subject }),
+        .a3_fin_eof => reason(.harness_verifier_not_armed, .{ .evidence_key = key, .actor_id = subject }),
+        .a5_cpu_attribution => reason(.harness_collector_not_armed, .{ .collector = "a5.attributed_collector", .evidence_key = key, .actor_id = subject }),
+        .a5_component_health => reason(.harness_collector_not_armed, .{ .collector = "a5.component_health", .evidence_key = key, .actor_id = subject }),
+        .a6_hardstop_history => reason(.harness_collector_not_armed, .{ .collector = "a6.live_capture", .evidence_key = key, .actor_id = subject }),
+        .a1_opcode_identity, .a4_transition_refcount => reason(.harness_evidence_not_armed, .{ .evidence_key = key, .actor_id = subject }),
+        .a2_charged_pages => reason(.arming_probe_unavailable, .{ .evidence_key = key, .actor_id = subject }),
+        .b6_creator_attestation => reason(.provenance_creator_attestation_unavailable, .{ .evidence_key = key, .actor_id = subject }),
+        .b7_kernel_source_identity => reason(.provenance_kernel_source_identity_unavailable, .{ .evidence_key = key, .actor_id = subject }),
     };
 }
 
@@ -876,8 +1348,8 @@ pub const Completeness = struct {
     }
 };
 
-fn assignedFor(manifest: Manifest, actor_id: []const u8) ?[]const u8 {
-    for (manifest.assigned_identities) |id| if (std.mem.eql(u8, id.actor_id, actor_id)) return id.value;
+fn assignedFor(manifest: Manifest, actor_id: []const u8, kind: IdentityKind) ?[]const u8 {
+    for (manifest.assigned_identities) |id| if (id.kind == kind and std.mem.eql(u8, id.actor_id, actor_id)) return id.value;
     return null;
 }
 
@@ -891,35 +1363,53 @@ fn assessWith(
     errdefer entries.deinit(allocator);
     var reasons: std.ArrayList(Reason) = .empty;
     errdefer reasons.deinit(allocator);
-    for (manifest.row_spec.required_evidence) |key| {
+    for (manifest.row_spec.required_evidence, 0..) |req, i| {
+        for (manifest.row_spec.required_evidence[0..i]) |prior| {
+            if (prior.key == req.key and std.mem.eql(u8, prior.subject_actor_id, req.subject_actor_id) and std.mem.eql(u8, prior.producer_actor_id, req.producer_actor_id)) return error.DuplicateRequirement;
+        }
+        const key = req.key;
+        const subject = req.subject_actor_id;
+        const producer = req.producer_actor_id;
+        // candidates: artifacts from the expected producer declaring this key
         var candidate: ?ArtifactInput = null;
-        for (artifacts) |a| if (a.ref.evidence_key == key) {
-            candidate = a;
-            break;
+        var count: u64 = 0;
+        for (artifacts) |a| if (a.ref.supports(key) and std.mem.eql(u8, a.ref.producer_actor_id, producer)) {
+            var supports_subject = false;
+            for (a.ref.subject_actor_ids) |artifact_subject| supports_subject = supports_subject or std.mem.eql(u8, artifact_subject, subject);
+            if (supports_subject) {
+                count += 1;
+                candidate = a;
+            }
         };
+        if (count > 1) {
+            try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = .ambiguous, .verifier = null, .verifier_version = null, .artifact = null });
+            try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .evidence_key = key, .actor_id = subject, .count = count }));
+            continue;
+        }
         const artifact = candidate orelse {
-            try entries.append(allocator, .{ .key = key, .state = .absent, .verifier = null, .verifier_version = null, .artifact = null });
-            try reasons.append(allocator, absentReason(key));
+            try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = .absent, .verifier = null, .verifier_version = null, .artifact = null });
+            try reasons.append(allocator, absentReason(req));
             continue;
         };
         if (key.timingDependent() and artifact.ref.clock_domain != .monotonic) {
-            try entries.append(allocator, .{ .key = key, .state = .unverifiable, .verifier = null, .verifier_version = null, .artifact = artifact.ref.path });
-            try reasons.append(allocator, reason(.provenance_clock_domain_mismatch, .{ .evidence_key = key, .artifact = artifact.ref.path, .actual = @tagName(artifact.ref.clock_domain) }));
+            try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = .unverifiable, .verifier = null, .verifier_version = null, .artifact = artifact.ref.path });
+            try reasons.append(allocator, reason(.provenance_clock_domain_mismatch, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .actual = @tagName(artifact.ref.clock_domain) }));
             continue;
         }
         const verifier = findVerifier(verifiers, key) orelse {
-            try entries.append(allocator, .{ .key = key, .state = .unverifiable, .verifier = null, .verifier_version = null, .artifact = artifact.ref.path });
-            try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .artifact = artifact.ref.path }));
+            try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = .unverifiable, .verifier = null, .verifier_version = null, .artifact = artifact.ref.path });
+            try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path }));
             continue;
         };
-        const outcome = verifier.verify(.{ .key = key, .artifact = artifact, .assigned_identity = assignedFor(manifest, artifact.ref.producer_actor_id) });
-        try entries.append(allocator, .{ .key = key, .state = outcome.state, .verifier = verifier.name, .verifier_version = verifier.version, .artifact = artifact.ref.path });
+        const outcome = verifier.verify(.{ .key = key, .subject_actor_id = subject, .artifact = artifact, .assigned_identity = if (key == .a8_payload_verification) assignedFor(manifest, subject, .payload_run_id) else null });
+        try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = outcome.state, .verifier = verifier.name, .verifier_version = verifier.version, .artifact = artifact.ref.path });
         switch (outcome.state) {
-            .present => if (outcome.integrity_failures) |n| if (n != 0) try reasons.append(allocator, reason(.gate_corrupt_bytes, .{ .evidence_key = key, .artifact = artifact.ref.path, .count = n })),
-            .absent => try reasons.append(allocator, absentReason(key)),
-            .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .evidence_key = key, .artifact = artifact.ref.path })),
-            .mismatched => try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .evidence_key = key, .actor_id = artifact.ref.producer_actor_id, .artifact = artifact.ref.path })),
-            .unverifiable => try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .artifact = artifact.ref.path })),
+            .present => if (outcome.integrity_failures) |n| if (n != 0) try reasons.append(allocator, reason(.gate_corrupt_bytes, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .count = n })),
+            .absent => try reasons.append(allocator, absentReason(req)),
+            .ambiguous => try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
+            .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
+            .mismatched => try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
+            .unverifiable => try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
         }
     }
     return .{ .entries = try entries.toOwnedSlice(allocator), .reasons = try reasons.toOwnedSlice(allocator) };
@@ -944,6 +1434,7 @@ pub fn assessForTest(allocator: std.mem.Allocator, manifest: Manifest, artifacts
 pub const Analyzer = struct { name: []const u8, version: u32, source_commit: CommitHex };
 
 pub const ResultInputs = struct {
+    run_sha256: Sha256Hex,
     manifest_sha256: Sha256Hex,
     arming_sha256: ?Sha256Hex,
     milestones_sha256: Sha256Hex,
@@ -975,15 +1466,20 @@ pub fn verifyResult(result: Result) !void {
     if (result.schema_version != SCHEMA_VERSION) return error.UnsupportedSchemaVersion;
     if (result.reason_registry_version != REASON_REGISTRY_VERSION) return error.UnsupportedReasonRegistry;
     if (!std.mem.eql(u8, result.product_decision, PRODUCT_DECISION)) return error.ProductDecisionForbidden;
+    if (!std.mem.eql(u8, result.analyzer.name, ANALYZER_NAME) or result.analyzer.version == 0) return error.UnknownAnalyzer;
     if (result.scope.len != SCOPE.len) return error.ScopeMismatch;
     for (result.scope, SCOPE) |a, b| if (!std.mem.eql(u8, a, b)) return error.ScopeMismatch;
     for (result.reasons) |r| if (r.status_class != r.code.statusClass()) return error.ReasonClassForged;
     if (result.classification != classify(result.reasons)) return error.ClassificationInconsistent;
-    for (result.evidence) |e| if (e.state == .present and e.verifier == null) return error.PresentWithoutVerifier;
+    for (result.evidence) |e| if (e.state == .present) {
+        if (e.key != .a8_payload_verification) return error.ReservedEvidenceMarkedPresent;
+        if (e.verifier == null or !std.mem.eql(u8, e.verifier.?, production_verifiers[0].name) or e.verifier_version != production_verifiers[0].version) return error.PresentWithoutProductionVerifier;
+    };
 }
 
 pub const ClassifyInput = struct {
     run: Run,
+    run_bytes: []const u8,
     manifest: Manifest,
     manifest_bytes: []const u8,
     arming: ?Arming,
@@ -1007,14 +1503,118 @@ pub const Classified = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// proxy invocation identity (provenance reconciliation, not evidence)
+// ---------------------------------------------------------------------------
+
+pub const PROCESS_SCHEMA = "zl4-process-provenance";
+pub const PROCESS_VERSION: u32 = 1;
+
+/// Identity-bearing prefix of the existing
+/// `src/evidence.zig::ProcessProvenance` schema. Unknown fields are accepted
+/// because the producer owns the rest of that larger schema; these typed
+/// fields are the complete identity contract reconciled by A7.
+pub const ProcessIdentity = struct {
+    schema: []const u8,
+    version: u32,
+    run_id: ?[16]u8 = null,
+    run_id_errno: ?u16 = null,
+    run_id_error: ?[]const u8 = null,
+};
+
+pub const ProcessIdentityOutcome = union(enum) { observed: RunIdHex, unavailable, malformed };
+
+/// Parse the existing proxy `process.json` identity and return it as hex.
+/// This is provenance reconciliation only.
+pub fn parseProcessIdentity(allocator: std.mem.Allocator, bytes: []const u8) ProcessIdentityOutcome {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const p = std.json.parseFromSliceLeaky(ProcessIdentity, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .malformed;
+    if (!std.mem.eql(u8, p.schema, PROCESS_SCHEMA) or p.version != PROCESS_VERSION) return .malformed;
+    if (p.run_id) |id| {
+        if (p.run_id_errno != null or p.run_id_error != null) return .malformed;
+        return .{ .observed = RunIdHex.fromBytes(&id) };
+    }
+    return .unavailable;
+}
+
+fn appendProxyIdentityChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reason), arming: Arming, artifacts: []const ArtifactInput) !void {
+    var proxies: u64 = 0;
+    for (arming.actors) |actor| {
+        if (!std.mem.eql(u8, actor.role, "proxy")) continue;
+        proxies += 1;
+        const identity = actor.identity orelse {
+            try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "arming.actors.identity" }));
+            continue;
+        };
+        if (identity.kind != .proxy_process_run_id or identity.origin != .observed) {
+            try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .field = "identity.kind_or_origin" }));
+            continue;
+        }
+        var candidate: ?ArtifactInput = null;
+        var count: u64 = 0;
+        for (artifacts) |a| if (a.ref.role == .proxy_process_provenance and std.mem.eql(u8, a.ref.producer_actor_id, actor.actor_id)) {
+            count += 1;
+            candidate = a;
+        };
+        if (count > 1) {
+            try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .actor_id = actor.actor_id, .path = "process.json", .count = count }));
+            continue;
+        }
+        const a = candidate orelse {
+            try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "process.json" }));
+            continue;
+        };
+        switch (parseProcessIdentity(allocator, a.content)) {
+            .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .actor_id = actor.actor_id, .artifact = a.ref.path })),
+            .unavailable => try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "process.json.run_id", .artifact = a.ref.path })),
+            .observed => |hex| if (!std.mem.eql(u8, hex.slice(), identity.value))
+                try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .artifact = a.ref.path, .expected = identity.value })),
+        }
+    }
+    if (proxies != 1) try reasons.append(allocator, reason(.provenance_missing_field, .{ .path = "arming.actors.proxy", .count = proxies }));
+}
+
 fn appendCohortChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reason), run: Run, manifest: Manifest, arming: Arming) !void {
     for (arming.binaries) |b| {
         if (!b.source_commit.eql(run.cohort.source_commit)) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "source_commit", .actor_id = b.role }));
         if (b.dirty != run.cohort.dirty) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "dirty", .actor_id = b.role }));
-        if (!std.mem.eql(u8, b.zig_version, run.cohort.zig_version)) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "zig_version", .actor_id = b.role }));
-        if (b.evidence_events != run.cohort.evidence_events) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "evidence_events", .actor_id = b.role }));
-        if (b.experimental_zc_slots != manifest.row_spec.contender.slots()) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = CONTENDER_BUILD_DELTA, .actor_id = b.role }));
+        if (b.toolchain.firstDifference(run.cohort.toolchain)) |field| try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = field, .actor_id = b.role }));
+        var accepted: ?AcceptedBinary = null;
+        if (b.kind == .proxy) {
+            const slots = b.experimental_zc_slots orelse {
+                try reasons.append(allocator, reason(.provenance_missing_field, .{ .path = CONTENDER_BUILD_DELTA, .actor_id = b.role }));
+                continue;
+            };
+            if (slots != manifest.row_spec.contender.slots()) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = CONTENDER_BUILD_DELTA, .actor_id = b.role }));
+            for (run.cohort.accepted_binaries) |declared| {
+                if (declared.kind == .proxy and declared.experimental_zc_slots == slots and std.mem.eql(u8, declared.role, b.role)) accepted = declared;
+            }
+        } else {
+            // Non-proxy binaries must not claim the proxy-only build delta.
+            if (b.experimental_zc_slots != null) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = CONTENDER_BUILD_DELTA, .actor_id = b.role }));
+            for (run.cohort.accepted_binaries) |declared| {
+                if (declared.kind == b.kind and std.mem.eql(u8, declared.role, b.role)) accepted = declared;
+            }
+        }
+        if (accepted) |declared| {
+            if (!declared.sha256.eql(b.sha256)) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "binary_sha256", .actor_id = b.role }));
+        } else try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = "accepted_binary", .actor_id = b.role }));
     }
+    // The attempt observes exactly the cohort subset applicable to its row:
+    // one proxy layout plus every non-proxy accepted binary.
+    for (run.cohort.accepted_binaries) |declared| {
+        if (declared.kind == .proxy and declared.experimental_zc_slots.? != manifest.row_spec.contender.slots()) continue;
+        var count: u64 = 0;
+        for (arming.binaries) |observed| {
+            if (observed.kind != declared.kind or !std.mem.eql(u8, observed.role, declared.role)) continue;
+            if (declared.kind == .proxy and observed.experimental_zc_slots != declared.experimental_zc_slots) continue;
+            count += 1;
+        }
+        if (count != 1) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .field = if (count == 0) "binary_missing" else "binary_duplicate", .actor_id = declared.role, .count = count }));
+    }
+    if (arming.settle_s != manifest.row_spec.shape.settle_s) try reasons.append(allocator, reason(.harness_required_config_wrong, .{ .field = "settle_s" }));
+    if (manifest.row_spec.shape.byte_verified_warmup_exchanges > 0 and !arming.warmup_byte_verified) try reasons.append(allocator, reason(.harness_verifier_not_armed, .{ .field = "warmup_byte_verified" }));
     inline for (@typeInfo(Config).@"struct".fields) |f| {
         if (!std.meta.eql(@field(arming.effective_config, f.name), @field(manifest.row_spec.config, f.name)))
             try reasons.append(allocator, reason(.harness_required_config_wrong, .{ .field = f.name }));
@@ -1028,7 +1628,18 @@ fn appendCohortChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reas
     }
     for (arming.actors) |actor| if (actor.identity) |identity| {
         if (!std.mem.eql(u8, identity.actor_id, actor.actor_id)) try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id }));
+        if (identity.kind == .proxy_process_run_id and identity.origin != .observed) try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .field = "identity.origin" }));
     };
+}
+
+fn artifactRefEqual(a: ArtifactRef, b: ArtifactRef) bool {
+    if (!std.mem.eql(u8, a.path, b.path) or a.bytes != b.bytes or !a.sha256.eql(b.sha256)) return false;
+    if (!std.mem.eql(u8, a.producer_actor_id, b.producer_actor_id) or a.clock_domain != b.clock_domain or a.role != b.role) return false;
+    if (a.subject_actor_ids.len != b.subject_actor_ids.len) return false;
+    for (a.subject_actor_ids, b.subject_actor_ids) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    if (a.evidence_keys.len != b.evidence_keys.len) return false;
+    for (a.evidence_keys, b.evidence_keys) |x, y| if (x != y) return false;
+    return true;
 }
 
 fn appendArtifactChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reason), input: ClassifyInput, collected: []const ArtifactRef) !void {
@@ -1045,9 +1656,14 @@ fn appendArtifactChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Re
         const actual = sha256Hex(a.content);
         if (!actual.eql(ref.sha256) or !actual.eql(a.ref.sha256) or a.content.len != ref.bytes)
             try reasons.append(allocator, reason(.provenance_artifact_hash_mismatch, .{ .artifact = a.ref.path }));
+        if (!artifactRefEqual(a.ref, ref))
+            try reasons.append(allocator, reason(.evidence_malformed, .{ .artifact = a.ref.path, .actual = "artifact association differs from collected metadata" }));
         if (input.arming) |arming| {
-            if (a.boot_id) |boot| if (!std.mem.eql(u8, boot, arming.host.boot_id))
-                try reasons.append(allocator, reason(.provenance_boot_id_mismatch, .{ .artifact = a.ref.path }));
+            var timing_dependent = false;
+            for (a.ref.evidence_keys) |key| timing_dependent = timing_dependent or key.timingDependent();
+            if (a.boot_id) |boot| {
+                if (!std.mem.eql(u8, boot, arming.host.boot_id)) try reasons.append(allocator, reason(.provenance_boot_id_mismatch, .{ .artifact = a.ref.path }));
+            } else if (timing_dependent) try reasons.append(allocator, reason(.provenance_missing_field, .{ .artifact = a.ref.path, .path = "artifact.boot_id" }));
             var known_actor = false;
             for (arming.actors) |actor| known_actor = known_actor or std.mem.eql(u8, actor.actor_id, a.ref.producer_actor_id);
             if (!known_actor) try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = a.ref.producer_actor_id, .artifact = a.ref.path }));
@@ -1060,10 +1676,30 @@ fn appendArtifactChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Re
     }
 }
 
-/// Classify one terminal attempt. Refuses attempts that have not reached
-/// `collected` or `aborted`; the caller publishes the returned result
-/// atomically as the classification commit.
+fn typedObjectMatchesBytes(allocator: std.mem.Allocator, value: anytype, bytes: []const u8) !bool {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    try writeJson(value, &writer.writer);
+    return std.mem.eql(u8, writer.written(), bytes);
+}
+
+fn typedMilestonesMatchBytes(allocator: std.mem.Allocator, milestones: []const Milestone, bytes: []const u8) !bool {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    for (milestones) |milestone| try writeJson(milestone, &writer.writer);
+    return std.mem.eql(u8, writer.written(), bytes);
+}
+
+/// Classify one terminal attempt. The typed values must serialize to exactly
+/// the supplied stored bytes; callers cannot pair trusted objects with
+/// unrelated hashes. Refuses attempts that have not reached `collected` or
+/// `aborted`; the caller publishes the returned result atomically.
 pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Classified {
+    if (!try typedObjectMatchesBytes(allocator, input.run, input.run_bytes)) return error.TypedBytesMismatch;
+    if (!try typedObjectMatchesBytes(allocator, input.manifest, input.manifest_bytes)) return error.TypedBytesMismatch;
+    if ((input.arming == null) != (input.arming_bytes == null)) return error.TypedBytesMismatch;
+    if (input.arming) |arming| if (!try typedObjectMatchesBytes(allocator, arming, input.arming_bytes.?)) return error.TypedBytesMismatch;
+    if (!try typedMilestonesMatchBytes(allocator, input.milestones, input.milestones_bytes)) return error.TypedBytesMismatch;
     const terminal = milestonesTerminal(input.milestones) orelse return error.AttemptNotTerminal;
     var extra: std.ArrayList(Reason) = .empty;
     errdefer extra.deinit(allocator);
@@ -1075,14 +1711,21 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
     verifyMilestones(input.manifest.attempt, input.milestones) catch {
         try extra.append(allocator, reason(.harness_milestone_sequence, .{}));
     };
-    if (terminal == .aborted) try extra.append(allocator, reason(.harness_attempt_aborted, .{ .path = input.milestones[input.milestones.len - 1].detail }));
-    if (input.manifest.supersedes_attempt_no) |prior| try extra.append(allocator, reason(.supersession_prior_not_valid, .{ .count = prior }));
+    if (terminal == .aborted) {
+        const last = input.milestones[input.milestones.len - 1];
+        if (last.abort) |abort| {
+            try extra.append(allocator, reason(abort.code, abort.detail));
+        } else try extra.append(allocator, reason(.harness_milestone_sequence, .{ .field = "abort" }));
+        try extra.append(allocator, reason(.note_attempt_aborted, .{ .path = last.detail }));
+    }
+    if (input.manifest.supersession) |s| try extra.append(allocator, reason(.note_supersedes_attempt, .{ .count = s.prior_attempt_no, .field = @tagName(s.correction_kind) }));
 
     var reached_armed = false;
     for (input.milestones) |m| reached_armed = reached_armed or m.milestone == .armed;
     if (input.arming) |arming| {
         if (!arming.attempt.eql(input.manifest.attempt)) try extra.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .field = "arming.attempt" }));
         try appendCohortChecks(allocator, &extra, input.run, input.manifest, arming);
+        if (terminal == .collected) try appendProxyIdentityChecks(allocator, &extra, arming, input.artifacts);
     } else if (reached_armed) try extra.append(allocator, reason(.harness_arming_missing, .{}));
 
     const collected: []const ArtifactRef = if (terminal == .collected) (input.milestones[input.milestones.len - 1].raw_artifacts orelse &.{}) else &.{};
@@ -1109,6 +1752,7 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
         .classified_realtime_ns = input.classified.realtime_ns,
         .classified_monotonic_ns = input.classified.monotonic_ns,
         .inputs = .{
+            .run_sha256 = sha256Hex(input.run_bytes),
             .manifest_sha256 = sha256Hex(input.manifest_bytes),
             .arming_sha256 = if (input.arming_bytes) |b| sha256Hex(b) else null,
             .milestones_sha256 = sha256Hex(input.milestones_bytes),
@@ -1190,10 +1834,40 @@ pub const fixtures = struct {
     pub const commit = CommitHex{ .bytes = "0ec60cace7729bf49dee97026b9da101f8fcf40f".* };
     pub const other_commit = CommitHex{ .bytes = "283f4890ac0d776ef9364296771c295218e1db69".* };
     pub const payload_run_id = "deadbeef000102030405060708090a0b";
+    pub const payload_run_id_1 = "deadbeef000102030405060708090a0c";
+    pub const proxy_run_id = "00112233445566778899aabbccddeeff";
     pub const boot_id = "5f1b6c2e-0000-4000-8000-000000000001";
     pub const order = [_]Contender{ .zc4, .zc8, .off4 };
-    pub const required_a8 = [_]EvidenceKey{.a8_payload_verification};
+    pub const order_off8 = [_]Contender{.off8};
+    pub const lead_off8 = [_]LeadCount{.{ .contender = .off8, .rounds_led = 1 }};
+    pub const lead_allocation = [_]LeadCount{ .{ .contender = .zc4, .rounds_led = 1 }, .{ .contender = .zc8, .rounds_led = 1 }, .{ .contender = .off4, .rounds_led = 1 } };
+    pub const required_a8 = [_]EvidenceRequirement{.{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .producer_actor_id = "gen0" }};
+    pub const required_a8_two = [_]EvidenceRequirement{ .{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .producer_actor_id = "gen0" }, .{ .key = .a8_payload_verification, .subject_actor_id = "gen1", .producer_actor_id = "gen1" } };
     pub const tools = [_]ToolConstraint{.{ .role = "tracer", .name = "bpftrace", .version_constraint = ">=0.20" }};
+    pub const a8_keys = [_]EvidenceKey{.a8_payload_verification};
+    pub const no_keys = [_]EvidenceKey{};
+    pub const subject_gen0 = [_][]const u8{"gen0"};
+    pub const subject_gen1 = [_][]const u8{"gen1"};
+    pub const subject_proxy = [_][]const u8{"proxy"};
+    pub const subject_kernel = [_][]const u8{"kernel"};
+    pub const base_options = [_][]const u8{ "-Devidence-events=65536", "-Devidence=true" };
+    pub const proxy4_sha = Sha256Hex{ .bytes = "4444444444444444444444444444444444444444444444444444444444444444".* };
+    pub const proxy8_sha = Sha256Hex{ .bytes = "8888888888888888888888888888888888888888888888888888888888888888".* };
+    pub const bench_sha = Sha256Hex{ .bytes = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".* };
+    pub const accepted_binaries = [_]AcceptedBinary{
+        .{ .role = "proxy", .kind = .proxy, .sha256 = proxy4_sha, .experimental_zc_slots = 4 },
+        .{ .role = "proxy", .kind = .proxy, .sha256 = proxy8_sha, .experimental_zc_slots = 8 },
+        .{ .role = "bench", .kind = .bench, .sha256 = bench_sha, .experimental_zc_slots = null },
+    };
+
+    pub const toolchain: Toolchain = .{
+        .zig_version = "0.16.0",
+        .zig_binary_sha256 = .{ .bytes = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00".* },
+        .target = "x86_64-linux-gnu",
+        .optimize = .ReleaseFast,
+        .evidence_events = 65536,
+        .base_build_options = &base_options,
+    };
 
     pub const config: Config = .{
         .workers = 1,
@@ -1210,36 +1884,30 @@ pub const fixtures = struct {
         .so_rcvbuf = null,
     };
 
+    pub const rr16k: RrParams = .{ .size_bytes = 16384, .connections = 64, .generators = 1, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = null };
+    pub const victim64: RrParams = .{ .size_bytes = 64, .connections = 16, .generators = 2, .closed_loop = true, .think_time_us = 0, .reconnect = .as_needed, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_steady_exchanges = 10_000, .per_request_deadline_ms = 100 };
+
     pub fn spec(contender: Contender, round: u8) RowSpec {
         var c = config;
         c.zerocopy = contender.zerocopy();
         return .{
             .family = .perf,
-            .comparison = .slot_three_way,
+            .comparison = if (contender == .off8) .none else .slot_three_way,
             .comparison_set = 1,
-            .role = .candidate,
-            .shape = .{
-                .workload = .rr16k,
-                .size_bytes = 16384,
-                .connections = 64,
-                .slow_readers = 0,
-                .victims = 0,
-                .victim_generators = 0,
-                .backend_listeners = 1,
-                .warmup_s = 5,
-                .duration_s = 30,
-                .victim_window_s = null,
-                .min_first_exchanges = 1,
-                .min_steady_exchanges = 1000,
-                .rotation_rule = "partial",
-            },
+            .role = if (contender == .off8) .standalone else .candidate,
+            .shape = .{ .workload = .{ .rr = rr16k }, .backend_listeners = 1, .fresh_proxy = true, .fresh_arena = true, .fresh_backends = true, .byte_verified_warmup_exchanges = 1, .warmup_s = 5, .settle_s = 5, .duration_s = 30, .harness_deadline_s = 60, .rotation = .partial },
             .contender = contender,
             .threshold_semantics = .shape_declared,
             .config = c,
             .placement = .{ .proxy_cpu = 0, .backend_cpu = 1, .generator_cpu = 2, .collector_cpu = 3 },
             .memlock = .{ .case = .provisioned, .soft_bytes = null, .hard_bytes = null, .expect_positive_refusal = false, .opcode = .send_zc },
             .kernel_cell = "v6.17",
-            .schedule = .{ .round_index = round, .round_order = &order, .lead_allocation = "first", .position_in_round = 0 },
+            .schedule = .{ .round_index = round, .round_count = if (contender == .off8) 1 else 3, .round_order = if (contender == .off8) &order_off8 else &order, .lead_allocation = if (contender == .off8) &lead_off8 else &lead_allocation, .position_in_round = switch (contender) {
+                .zc4 => 0,
+                .zc8 => 1,
+                .off4 => 2,
+                .off8 => 0,
+            } },
             .required_evidence = &required_a8,
             .required_tools = &tools,
         };
@@ -1253,13 +1921,16 @@ pub const fixtures = struct {
     pub fn run(rows: []const RowEntry) Run {
         return .{
             .run_id = run_id,
-            .cohort = .{ .source_commit = commit, .dirty = false, .zig_version = "0.16.0", .evidence_events = 65536 },
+            .cohort = .{ .source_commit = commit, .dirty = false, .toolchain = toolchain, .accepted_binaries = &accepted_binaries },
             .kernel_cells = &cells,
             .rows = rows,
         };
     }
 
-    pub const assigned = [_]ActorIdentity{.{ .actor_id = "gen0", .role = "generator", .kind = .payload_run_id, .origin = .assigned, .value = payload_run_id }};
+    pub const assigned = [_]ActorIdentity{
+        .{ .actor_id = "gen0", .role = "generator", .kind = .payload_run_id, .origin = .assigned, .value = payload_run_id },
+        .{ .actor_id = "gen1", .role = "generator", .kind = .payload_run_id, .origin = .assigned, .value = payload_run_id_1 },
+    };
 
     pub fn manifest(row: RowEntry) Manifest {
         return .{
@@ -1267,21 +1938,30 @@ pub const fixtures = struct {
             .row_ordinal = row.row_ordinal,
             .row_spec_sha256 = row.row_spec_sha256,
             .row_spec = row.row_spec,
-            .supersedes_attempt_no = null,
-            .supersession_reason = null,
+            .supersession = null,
             .assigned_identities = &assigned,
         };
     }
 
+    pub const retry_causes = [_]ReasonCode{.harness_verifier_not_armed};
+    pub fn supersession(prior: u32, classification: Classification, prior_aborted: bool, causes: []const ReasonCode) Supersession {
+        return .{ .prior_attempt_no = prior, .prior_classification = classification, .prior_aborted = prior_aborted, .prior_reason_codes = causes, .correction_kind = .harness_repair, .correction = "re-armed the payload verifier" };
+    }
+
     pub const argv = [_][]const u8{"zl4"};
-    pub const proxy_identity: ActorIdentity = .{ .actor_id = "proxy", .role = "proxy", .kind = .proxy_process_run_id, .origin = .observed, .value = "00112233445566778899aabbccddeeff" };
+    pub const proxy_identity: ActorIdentity = .{ .actor_id = "proxy", .role = "proxy", .kind = .proxy_process_run_id, .origin = .observed, .value = proxy_run_id };
     pub const actors = [_]Actor{
         .{ .actor_id = "proxy", .role = "proxy", .pid = 100, .tids = &.{ 100, 101 }, .affinity_effective = "0", .argv = &argv, .identity = proxy_identity },
         .{ .actor_id = "gen0", .role = "generator", .pid = 200, .tids = &.{200}, .affinity_effective = "2", .argv = &argv, .identity = assigned[0] },
+        .{ .actor_id = "gen1", .role = "generator", .pid = 201, .tids = &.{201}, .affinity_effective = "2", .argv = &argv, .identity = assigned[1] },
     };
 
-    pub fn binaries(slots: u8) [1]ObservedBinary {
-        return .{.{ .role = "proxy", .sha256 = sha256Hex("binary"), .source_commit = commit, .dirty = false, .zig_version = "0.16.0", .experimental_zc_slots = slots, .evidence_events = 65536 }};
+    /// A proxy contender binary plus a bench binary that carries no slot layout.
+    pub fn binaries(slots: u8) [2]ObservedBinary {
+        return .{
+            .{ .role = "proxy", .kind = .proxy, .sha256 = if (slots == 4) proxy4_sha else proxy8_sha, .source_commit = commit, .dirty = false, .toolchain = toolchain, .experimental_zc_slots = slots },
+            .{ .role = "bench", .kind = .bench, .sha256 = bench_sha, .source_commit = commit, .dirty = false, .toolchain = toolchain, .experimental_zc_slots = null },
+        };
     }
 
     pub fn arming(m: Manifest, bins: []const ObservedBinary) Arming {
@@ -1292,13 +1972,19 @@ pub const fixtures = struct {
             .actors = &actors,
             .effective_config = m.row_spec.config,
             .warmup_byte_verified = true,
-            .settle_s = 2,
+            .settle_s = m.row_spec.shape.settle_s,
             .clock = .{ .realtime_ns = 1_700_000_000_000_000_000, .monotonic_ns = 1_000, .boottime_ns = 2_000 },
         };
     }
 
     pub fn milestone(attempt: AttemptId, kind: MilestoneKind, seq: u32, raw: ?[]const ArtifactRef) Milestone {
-        return .{ .attempt = attempt, .milestone = kind, .seq = seq, .monotonic_ns = 1_000 + @as(u64, seq), .realtime_ns = 1_700_000_000_000_000_000 + @as(u64, seq), .detail = null, .raw_artifacts = raw };
+        return .{ .attempt = attempt, .milestone = kind, .seq = seq, .monotonic_ns = 1_000 + @as(u64, seq), .realtime_ns = 1_700_000_000_000_000_000 + @as(u64, seq), .boottime_ns = 2_000 + @as(u64, seq), .detail = null, .raw_artifacts = raw, .abort = null };
+    }
+
+    pub fn aborted(attempt: AttemptId, seq: u32, code: ReasonCode, detail: ReasonDetail) Milestone {
+        var m = milestone(attempt, .aborted, seq, null);
+        m.abort = .{ .code = code, .detail = detail };
+        return m;
     }
 
     pub fn lifecycle(attempt: AttemptId, raw: []const ArtifactRef) [5]Milestone {
@@ -1312,16 +1998,32 @@ pub const fixtures = struct {
     }
 
     pub const HEALTH = "generator-health:unobserved proxy-health:unobserved backend-health:unobserved collector-health:unobserved";
-    pub fn a8Text(comptime failures: []const u8) []const u8 {
+    pub fn a8TextFor(comptime identity: []const u8, comptime failures: []const u8) []const u8 {
+        const clean = comptime std.mem.eql(u8, failures, "0");
         return "rr-request-evidence version:3 generator:0 backend:0 pid:1 listed:1 dropped:0 size:16384 request-budget:1 run-cutoff:1 cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request " ++ HEALTH ++
-            " verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id:" ++ payload_run_id ++ " completion-rule:full-response-byte-verified stream-completeness:not-claimed\n" ++
-            "0 1 0 1 1 ...\n" ++
-            "rr-request-summary started:1 recorded:1 dropped:0 completed:1 failed:0 outstanding:0 active:0 setup-attempted:1 setup-ready:1 setup-failed:0 setup-outstanding:0 loss-free:1 deadline-incomplete:0 deadline-drain:complete generator-health:unobserved verification-armed:1 verified:1 integrity-failures:" ++ failures ++ " mismatch:0 truncated:0 excess:0\n";
+            " verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id:" ++ identity ++ " completion-rule:full-response-byte-verified stream-completeness:not-claimed\n" ++
+            "rr-request id:1 generator:0 backend:0 conn:0 first:1 status:" ++ (if (clean) "completed" else "error") ++ " start:1 complete:2 observed:2 latency:1 measurement:1 request-deadline:3 deadline-reached:0 deadline-violation:0 clipped:0 outstanding:0 latency-lower-bound:0 error-kind:" ++ (if (clean) "none" else "payload_mismatch") ++ " error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:1 sent:16384 received:16384 verified:" ++ (if (clean) "16384" else "0") ++ " integrity:" ++ (if (clean) "verified" else "mismatch") ++ " excess-bytes:0 " ++ (if (clean) "mismatch:none" else "mismatch-offset:0 mismatch-expected:1 mismatch-actual:2") ++ "\n" ++
+            "rr-request-summary started:1 recorded:1 dropped:0 completed:" ++ (if (clean) "1" else "0") ++ " failed:" ++ (if (clean) "0" else "1") ++ " outstanding:0 active:0 setup-attempted:1 setup-ready:1 setup-failed:0 setup-outstanding:0 loss-free:1 deadline-incomplete:0 deadline-drain:complete generator-health:unobserved verification-armed:1 verified:" ++ (if (clean) "1" else "0") ++ " integrity-failures:" ++ failures ++ " mismatch:" ++ failures ++ " truncated:0 excess:0\n";
+    }
+    pub fn a8Text(comptime failures: []const u8) []const u8 {
+        return a8TextFor(payload_run_id, failures);
     }
     pub const a8_v2 = "rr-request-evidence version:2 generator:0 backend:0 pid:1 listed:1 dropped:0 size:64 request-budget:1 run-cutoff:1 cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request " ++ HEALTH ++ "\nrr-request-summary started:1 recorded:1 dropped:0 completed:1 failed:0 outstanding:0 active:0 setup-attempted:1 setup-ready:1 setup-failed:0 setup-outstanding:0 loss-free:1 deadline-incomplete:0 deadline-drain:complete generator-health:unobserved\n";
 
-    pub fn artifact(content: []const u8, key: ?EvidenceKey, domain: ClockDomain) ArtifactInput {
-        return .{ .ref = .{ .path = "raw/gen0.rr", .bytes = content.len, .sha256 = sha256Hex(content), .producer_actor_id = "gen0", .clock_domain = domain, .evidence_key = key }, .content = content };
+    /// The proxy's `process.json` with its 16-byte run identity as the JSON
+    /// array form `src/evidence.zig` emits for non-UTF-8 bytes.
+    pub const process_json = "{\"schema\":\"zl4-process-provenance\",\"version\":1,\"run_id\":[0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255],\"run_id_errno\":null,\"run_id_error\":null,\"begin_ns\":1,\"end_ns\":null,\"memlock\":{\"units\":\"bytes\"}}\n";
+    pub const process_json_other = "{\"schema\":\"zl4-process-provenance\",\"version\":1,\"run_id\":[1,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255]}\n";
+    pub const process_json_no_id = "{\"schema\":\"zl4-process-provenance\",\"version\":1,\"run_id\":null,\"run_id_errno\":38,\"run_id_error\":\"ENOSYS\"}\n";
+
+    pub fn artifactFrom(path: []const u8, producer: []const u8, subjects: []const []const u8, content: []const u8, keys: []const EvidenceKey, domain: ClockDomain) ArtifactInput {
+        return .{ .ref = .{ .path = path, .bytes = content.len, .sha256 = sha256Hex(content), .producer_actor_id = producer, .subject_actor_ids = subjects, .clock_domain = domain, .role = .evidence, .evidence_keys = keys }, .content = content };
+    }
+    pub fn artifact(content: []const u8, keys: []const EvidenceKey, domain: ClockDomain) ArtifactInput {
+        return artifactFrom("raw/gen0.rr", "gen0", &subject_gen0, content, keys, domain);
+    }
+    pub fn processArtifact(content: []const u8) ArtifactInput {
+        return .{ .ref = .{ .path = "raw/process.json", .bytes = content.len, .sha256 = sha256Hex(content), .producer_actor_id = "proxy", .subject_actor_ids = &.{"proxy"}, .clock_domain = .none, .role = .proxy_process_provenance, .evidence_keys = &no_keys }, .content = content };
     }
 };
 
@@ -1336,7 +2038,9 @@ test "canonical json is byte-stable and the digest is domain-separated" {
     try t.expectEqualStrings(ja, jb);
     try t.expect(std.mem.indexOfScalar(u8, ja, ' ') == null);
     try t.expect(std.mem.startsWith(u8, ja, "{\"family\":\"perf\",\"comparison\":\"slot_three_way\",\"comparison_set\":1,"));
-    try t.expect(std.mem.indexOf(u8, ja, "\"victim_window_s\":null") != null);
+    try t.expect(std.mem.indexOf(u8, ja, "\"workload\":{\"rr\":{\"size_bytes\":16384,\"connections\":64,\"generators\":1,\"closed_loop\":true,\"think_time_us\":0,\"reconnect\":\"as_needed\",") != null);
+    try t.expect(std.mem.indexOf(u8, ja, "\"so_sndbuf\":null") != null);
+    try t.expect(std.mem.indexOf(u8, ja, "\"required_evidence\":[{\"key\":\"a8.payload_verification\",\"subject_actor_id\":\"gen0\",\"producer_actor_id\":\"gen0\"}]") != null);
     const digest = try rowSpecDigest(s);
     var plain: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(ja, &plain, .{});
@@ -1350,23 +2054,34 @@ test "canonical json is byte-stable and the digest is domain-separated" {
     try t.expect(digest.eql(Sha256Hex.fromBytes(&expected)));
 }
 
-test "row identity is injective over purpose, concurrency, threshold, kernel cell, round and order" {
+test "row identity is injective over purpose, workload parameters, threshold, kernel cell, round and order" {
     const base = fixtures.spec(.zc4, 0);
-    var variants: [8]RowSpec = .{ base, base, base, base, base, base, base, base };
+    var variants: [14]RowSpec = undefined;
+    for (&variants) |*v| v.* = base;
     variants[1].comparison = .zc_effect;
-    variants[2].shape.connections = 65;
+    variants[2].shape.workload.rr.connections = 65;
     variants[3].threshold_semantics = .variant_32k;
     variants[4].kernel_cell = "v6.12";
     variants[5].schedule.round_index = 1;
     const other = [_]Contender{ .off4, .zc4, .zc8 };
     variants[6].schedule.round_order = &other;
     variants[7].config.idle_timeout_s = 61;
-    var digests: [8]Sha256Hex = undefined;
+    variants[8].shape.workload.rr.think_time_us = 100;
+    variants[9].shape.workload = .{ .paced = .{ .size_bytes = 16384, .connections = 64, .exchanges_per_burst = 10, .inter_burst_interval_us = 1000, .burst_count = 1000, .rotate_connections_for_first_samples = true, .min_first_exchanges = 100, .min_total_exchanges = 10_000 } };
+    variants[10].shape.workload = .{ .fin_slow_reader = .{ .request_bytes = 8 * 1024 * 1024, .initial_read_bytes = 128 * 1024, .pause_ms = 6000, .shutdown_write_required = true, .require_eof = true, .backend_half_close = true, .slow_readers = 10, .slow_reader_generators = 1 } };
+    variants[11] = variants[10];
+    variants[11].shape.workload.fin_slow_reader.pause_ms = 2001;
+    variants[12].shape.workload = .{ .churn = .{ .active_slots = 16, .request_bytes = 4, .requests_per_connection = 1, .require_echo = true, .shutdown_write_required = true, .require_eof = true, .close = .fin, .min_completed_connections = 10_000 } };
+    variants[13] = variants[12];
+    variants[13].shape.workload.churn.require_eof = false;
+    var digests: [variants.len]Sha256Hex = undefined;
     for (variants, 0..) |v, i| digests[i] = try rowSpecDigest(v);
     for (digests, 0..) |d, i| for (digests[i + 1 ..]) |e| try t.expect(!d.eql(e));
+    // the slug is diagnostic: it collides where the identity does not
     var slug_a: [128]u8 = undefined;
     var slug_b: [128]u8 = undefined;
     try t.expectEqualStrings(rowSlug(variants[0], &slug_a), rowSlug(variants[2], &slug_b));
+    try t.expectEqualStrings("perf.fin_slow_reader.zc4.v6.17.r0", rowSlug(variants[10], &slug_a));
     const id0 = try RowId.make(0, digests[0]);
     const id2 = try RowId.make(0, digests[2]);
     try t.expect(!id0.eql(id2));
@@ -1384,13 +2099,13 @@ test "declareRows assigns dense ordinals, refuses duplicates, and verifyRun reco
     const rows = try declareRows(t.allocator, &specs, &slugs);
     defer t.allocator.free(rows);
     try t.expectEqual(@as(u32, 2), rows[2].row_ordinal);
-    try t.expectEqualStrings("perf.rr16k.zc8.v6.17.r0", rows[1].row_slug);
+    try t.expectEqualStrings("perf.rr.zc8.v6.17.r0", rows[1].row_slug);
     const run = fixtures.run(rows);
     try verifyRun(run);
     const dup = [_]RowSpec{ specs[0], specs[0] };
     try t.expectError(error.DuplicateRowSpec, declareRows(t.allocator, &dup, &slugs));
     var forged = rows[1];
-    forged.row_spec.shape.connections = 1;
+    forged.row_spec.shape.workload.rr.connections = 1;
     const forged_rows = [_]RowEntry{ rows[0], forged, rows[2] };
     var bad = run;
     bad.rows = &forged_rows;
@@ -1403,12 +2118,31 @@ test "declareRows assigns dense ordinals, refuses duplicates, and verifyRun reco
     try t.expectError(error.ContenderConfigInconsistent, verifyRun(fixtures.run(inc_rows)));
 }
 
+test "evidence keys have fixed dotted external names that round-trip through JSON" {
+    try t.expectEqualStrings("a8.payload_verification", EvidenceKey.a8_payload_verification.text());
+    try t.expectEqualStrings("a3.fin_eof", EvidenceKey.a3_fin_eof.text());
+    try t.expectEqual(EvidenceKey.b7_kernel_source_identity, EvidenceKey.parse("b7.kernel_source_identity").?);
+    try t.expect(EvidenceKey.parse("a8_payload_verification") == null);
+    const all = std.enums.values(EvidenceKey);
+    var buffer: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(all, .{}, &w);
+    try t.expectEqualStrings("[\"a8.payload_verification\",\"a1.opcode_identity\",\"a2.charged_pages\",\"a3.fin_eof\",\"a4.transition_refcount\",\"a5.cpu_attribution\",\"a5.component_health\",\"a6.hardstop_history\",\"b6.creator_attestation\",\"b7.kernel_source_identity\"]", w.buffered());
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky([]EvidenceKey, arena.allocator(), w.buffered(), .{});
+    try t.expectEqualSlices(EvidenceKey, all, parsed);
+    try t.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(EvidenceKey, arena.allocator(), "\"a3_fin_eof\"", .{}));
+}
+
 test "reason registry: fixed class per code, namespace, precedence, no comparison-level codes" {
     try t.expectEqualStrings("zl4.issue77.harness.required_config_wrong", ReasonCode.harness_required_config_wrong.text());
     try t.expectEqual(StatusClass.invalid, ReasonCode.harness_required_config_wrong.statusClass());
     try t.expectEqual(StatusClass.unestablished, ReasonCode.provenance_missing_field.statusClass());
+    try t.expectEqual(StatusClass.invalid, ReasonCode.evidence_no_typed_verifier.statusClass());
     try t.expectEqual(StatusClass.failed, ReasonCode.gate_slow_reader_reaped_non_intentional.statusClass());
     try t.expectEqual(StatusClass.note, ReasonCode.note_loopback_profile_only.statusClass());
+    try t.expectEqual(StatusClass.note, ReasonCode.note_attempt_aborted.statusClass());
     for (registry) |e| {
         try t.expect(std.mem.startsWith(u8, e.text, "zl4.issue77."));
         try t.expectEqual(e.code, ReasonCode.parse(e.text).?);
@@ -1433,21 +2167,43 @@ test "B4 override: wrong idle_timeout is invalid, correct timeout with a reaped 
     try t.expectEqual(Classification.failed, classify(&.{reason(.gate_slow_reader_reaped_non_intentional, .{})}));
 }
 
-test "supersession: retries only over invalid/unestablished/aborted, never over failed/pass" {
+test "supersession: structured cause tied to the prior result; never over failed/pass" {
+    const causes = [_]ReasonCode{.harness_verifier_not_armed};
+    const sup = fixtures.supersession(1, .invalid, false, &causes);
     try checkDeclaration(1, .none, null);
     try t.expectError(error.FirstAttemptHasPrior, checkDeclaration(1, .unclassified, null));
-    try t.expectError(error.SupersessionOnFirstAttempt, checkDeclaration(1, .none, .supersession_prior_not_valid));
-    try t.expectError(error.PriorAttemptMissing, checkDeclaration(2, .none, .supersession_prior_not_valid));
-    try t.expectError(error.PriorAttemptUnclassified, checkDeclaration(2, .unclassified, .supersession_prior_not_valid));
-    try checkDeclaration(2, .aborted, .supersession_prior_not_valid);
-    try checkDeclaration(2, .{ .classified = .invalid }, .supersession_prior_not_valid);
-    try checkDeclaration(3, .{ .classified = .unestablished }, .supersession_prior_not_valid);
-    try t.expectError(error.SupersessionReasonRequired, checkDeclaration(2, .{ .classified = .invalid }, null));
-    try t.expectError(error.ValidAttemptNotSupersedable, checkDeclaration(2, .{ .classified = .failed }, .supersession_prior_not_valid));
-    try t.expectError(error.ValidAttemptNotSupersedable, checkDeclaration(2, .{ .classified = .pass }, .supersession_prior_not_valid));
+    try t.expectError(error.SupersessionOnFirstAttempt, checkDeclaration(1, .none, sup));
+    try t.expectError(error.SupersessionIncomplete, checkDeclaration(2, .none, null));
+    try t.expectError(error.PriorAttemptMissing, checkDeclaration(2, .none, sup));
+    try t.expectError(error.PriorAttemptUnclassified, checkDeclaration(2, .unclassified, sup));
+    const prior_invalid: PriorAttemptState = .{ .classified = .{ .classification = .invalid, .aborted = false, .reason_codes = &causes } };
+    try checkDeclaration(2, prior_invalid, sup);
+    // the cited cause must be one the prior result recorded
+    const uncited = [_]ReasonCode{.harness_affinity_failed};
+    try t.expectError(error.SupersessionCauseNotRecorded, checkDeclaration(2, prior_invalid, fixtures.supersession(1, .invalid, false, &uncited)));
+    // the declared prior outcome must match the recorded one
+    try t.expectError(error.SupersessionOutcomeMismatch, checkDeclaration(2, prior_invalid, fixtures.supersession(1, .unestablished, false, &causes)));
+    try t.expectError(error.SupersessionOutcomeMismatch, checkDeclaration(2, prior_invalid, fixtures.supersession(1, .invalid, true, &causes)));
+    // aborted prior with an unestablished cause
+    const probe = [_]ReasonCode{.arming_probe_unavailable};
+    const prior_aborted: PriorAttemptState = .{ .classified = .{ .classification = .unestablished, .aborted = true, .reason_codes = &[_]ReasonCode{ .arming_probe_unavailable, .note_attempt_aborted } } };
+    try checkDeclaration(2, prior_aborted, fixtures.supersession(1, .unestablished, true, &probe));
+    // causes must be causal: notes and gate failures are not
+    const note = [_]ReasonCode{.note_attempt_aborted};
+    try t.expectError(error.SupersessionCauseNotCausal, checkDeclaration(2, prior_aborted, fixtures.supersession(1, .unestablished, true, &note)));
+    try t.expectError(error.SupersessionNotAdjacent, checkDeclaration(3, prior_invalid, sup));
+    var empty = sup;
+    empty.prior_reason_codes = &.{};
+    try t.expectError(error.SupersessionIncomplete, checkDeclaration(2, prior_invalid, empty));
+    empty = sup;
+    empty.correction = "";
+    try t.expectError(error.SupersessionIncomplete, checkDeclaration(2, prior_invalid, empty));
+    const gate = [_]ReasonCode{.gate_corrupt_bytes};
+    try t.expectError(error.ValidAttemptNotSupersedable, checkDeclaration(2, .{ .classified = .{ .classification = .failed, .aborted = false, .reason_codes = &gate } }, fixtures.supersession(1, .failed, false, &gate)));
+    try t.expectError(error.ValidAttemptNotSupersedable, checkDeclaration(2, .{ .classified = .{ .classification = .pass, .aborted = false, .reason_codes = &.{} } }, sup));
 }
 
-test "manifest verification binds run, row digest and supersession shape" {
+test "manifest verification binds run, row digest, supersession shape and A8 subject identities" {
     const specs = [_]RowSpec{fixtures.spec(.zc4, 0)};
     var slugs: [128]u8 = undefined;
     const rows = try declareRows(t.allocator, &specs, &slugs);
@@ -1461,8 +2217,7 @@ test "manifest verification binds run, row digest and supersession shape" {
     bad = m;
     bad.attempt.attempt_no = 2;
     try t.expectError(error.SupersessionIncomplete, verifyManifest(bad, run));
-    bad.supersedes_attempt_no = 1;
-    bad.supersession_reason = .supersession_prior_not_valid;
+    bad.supersession = fixtures.supersession(1, .invalid, false, &fixtures.retry_causes);
     try verifyManifest(bad, run);
     bad.attempt.attempt_no = 3;
     try t.expectError(error.SupersessionNotAdjacent, verifyManifest(bad, run));
@@ -1470,9 +2225,14 @@ test "manifest verification binds run, row digest and supersession shape" {
     const observed = [_]ActorIdentity{fixtures.proxy_identity};
     bad.assigned_identities = &observed;
     try t.expectError(error.ObservedIdentityInManifest, verifyManifest(bad, run));
+    // an A8 requirement whose subject has no assigned payload identity cannot be verified
+    bad = m;
+    const gen1_only = [_]ActorIdentity{fixtures.assigned[1]};
+    bad.assigned_identities = &gen1_only;
+    try t.expectError(error.RequiredSubjectWithoutIdentity, verifyManifest(bad, run));
 }
 
-test "milestones: strict sequence ending at collected or aborted" {
+test "milestones: strict sequence ending at collected or a causally recorded abort" {
     const attempt: AttemptId = .{ .run_id = fixtures.run_id, .row_id = try RowId.parse("r000000-0123456789abcdef"), .attempt_no = 1 };
     const raw = [_]ArtifactRef{};
     const ok = fixtures.lifecycle(attempt, &raw);
@@ -1491,36 +2251,79 @@ test "milestones: strict sequence ending at collected or aborted" {
     var misplaced = ok;
     misplaced[1].raw_artifacts = &raw;
     try t.expectError(error.MilestoneArtifactsMisplaced, verifyMilestones(attempt, &misplaced));
-    const aborted = [_]Milestone{ ok[0], ok[1], fixtures.milestone(attempt, .aborted, 2, null) };
+    // artifact paths live under raw/ and are unique
+    const escape = [_]ArtifactRef{.{ .path = "../manifest.json", .bytes = 0, .sha256 = sha256Hex(""), .producer_actor_id = "gen0", .subject_actor_ids = &.{"gen0"}, .clock_domain = .none, .role = .evidence, .evidence_keys = &fixtures.no_keys }};
+    var escaped = ok;
+    escaped[4].raw_artifacts = &escape;
+    try t.expectError(error.ArtifactPathNotRaw, verifyMilestones(attempt, &escaped));
+    const twice = [_]ArtifactRef{ fixtures.artifact("", &fixtures.a8_keys, .monotonic).ref, fixtures.artifact("x", &fixtures.a8_keys, .monotonic).ref };
+    escaped[4].raw_artifacts = &twice;
+    try t.expectError(error.DuplicateArtifactPath, verifyMilestones(attempt, &escaped));
+    // aborts carry a causal code; a bare aborted milestone or a non-causal code is refused
+    const aborted = [_]Milestone{ ok[0], ok[1], fixtures.aborted(attempt, 2, .harness_affinity_failed, .{ .actor_id = "proxy" }) };
     try verifyMilestones(attempt, &aborted);
-    const after = [_]Milestone{ ok[0], fixtures.milestone(attempt, .aborted, 1, null), fixtures.milestone(attempt, .started, 2, null) };
+    const bare = [_]Milestone{ ok[0], fixtures.milestone(attempt, .aborted, 1, null) };
+    try t.expectError(error.MilestoneAbortMisplaced, verifyMilestones(attempt, &bare));
+    var stray = ok;
+    stray[1].abort = .{ .code = .harness_affinity_failed, .detail = .{} };
+    try t.expectError(error.MilestoneAbortMisplaced, verifyMilestones(attempt, &stray));
+    const gate_abort = [_]Milestone{ ok[0], fixtures.aborted(attempt, 1, .gate_corrupt_bytes, .{}) };
+    try t.expectError(error.AbortCodeNotCausal, verifyMilestones(attempt, &gate_abort));
+    const note_abort = [_]Milestone{ ok[0], fixtures.aborted(attempt, 1, .note_attempt_aborted, .{}) };
+    try t.expectError(error.AbortCodeNotCausal, verifyMilestones(attempt, &note_abort));
+    const after = [_]Milestone{ ok[0], fixtures.aborted(attempt, 1, .harness_operator_abort, .{}), fixtures.milestone(attempt, .started, 2, null) };
     try t.expectError(error.MilestoneAfterTerminal, verifyMilestones(attempt, &after));
     const foreign_attempt: AttemptId = .{ .run_id = fixtures.run_id, .row_id = attempt.row_id, .attempt_no = 2 };
     try t.expectError(error.ForeignMilestone, verifyMilestones(foreign_attempt, &ok));
 }
 
+fn a8Input(content: []const u8, assigned: ?[]const u8) VerifyInput {
+    return .{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .artifact = fixtures.artifact(content, &fixtures.a8_keys, .monotonic), .assigned_identity = assigned };
+}
+
 test "A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatched, structural defects malformed" {
     const assigned: ?[]const u8 = fixtures.payload_run_id;
     const good = fixtures.a8Text("0");
-    const ok = verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(good, .a8_payload_verification, .monotonic), .assigned_identity = assigned });
+    const ok = verifyA8(a8Input(good, assigned));
     try t.expectEqual(EvidenceState.present, ok.state);
     try t.expectEqual(@as(u64, 0), ok.integrity_failures.?);
-    const corrupt = verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(fixtures.a8Text("4"), .a8_payload_verification, .monotonic), .assigned_identity = assigned });
+    const corrupt = verifyA8(a8Input(fixtures.a8Text("1"), assigned));
     try t.expectEqual(EvidenceState.present, corrupt.state);
-    try t.expectEqual(@as(u64, 4), corrupt.integrity_failures.?);
-    try t.expectEqual(EvidenceState.absent, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(fixtures.a8_v2, .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
-    try t.expectEqual(EvidenceState.mismatched, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(good, .a8_payload_verification, .monotonic), .assigned_identity = "deadbeef000102030405060708090a0c" }).state);
-    try t.expectEqual(EvidenceState.mismatched, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(good, .a8_payload_verification, .monotonic), .assigned_identity = null }).state);
-    // header only, no footer
+    try t.expectEqual(@as(u64, 1), corrupt.integrity_failures.?);
+    try t.expectEqual(EvidenceState.absent, verifyA8(a8Input(fixtures.a8_v2, assigned)).state);
+    try t.expectEqual(EvidenceState.mismatched, verifyA8(a8Input(good, fixtures.payload_run_id_1)).state);
+    try t.expectEqual(EvidenceState.mismatched, verifyA8(a8Input(good, null)).state);
     const header_end = std.mem.indexOfScalar(u8, good, '\n').?;
-    try t.expectEqual(EvidenceState.malformed, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(good[0 .. header_end + 1], .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
-    // truncated footer (no trailing newline)
-    try t.expectEqual(EvidenceState.malformed, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(good[0 .. good.len - 1], .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
-    // v3 without an armed header: nothing verified
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(good[0 .. header_end + 1], assigned)).state);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(good[0 .. good.len - 1], assigned)).state);
     const unarmed_v3 = "rr-request-evidence version:3 generator:0 backend:0 " ++ fixtures.HEALTH ++ "\nrr-request-summary started:0 generator-health:unobserved\n";
-    try t.expectEqual(EvidenceState.absent, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact(unarmed_v3, .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
-    try t.expectEqual(EvidenceState.malformed, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact("garbage\n", .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
-    try t.expectEqual(EvidenceState.malformed, verifyA8(.{ .key = .a8_payload_verification, .artifact = fixtures.artifact("", .a8_payload_verification, .monotonic), .assigned_identity = assigned }).state);
+    try t.expectEqual(EvidenceState.absent, verifyA8(a8Input(unarmed_v3, assigned)).state);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input("garbage\n", assigned)).state);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input("", assigned)).state);
+    const lossy = try std.mem.replaceOwned(u8, t.allocator, good, "loss-free:1", "loss-free:0");
+    defer t.allocator.free(lossy);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(lossy, assigned)).state);
+    const dropped = try std.mem.replaceOwned(u8, t.allocator, good, "dropped:0", "dropped:1");
+    defer t.allocator.free(dropped);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(dropped, assigned)).state);
+    const incomplete = try std.mem.replaceOwned(u8, t.allocator, good, "deadline-incomplete:0", "deadline-incomplete:1");
+    defer t.allocator.free(incomplete);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(incomplete, assigned)).state);
+    const summary_only = try std.fmt.allocPrint(t.allocator, "{s}{s}", .{ good[0 .. header_end + 1], good[std.mem.lastIndexOf(u8, good, "rr-request-summary ").?..] });
+    defer t.allocator.free(summary_only);
+    try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(summary_only, assigned)).state);
+}
+
+test "proxy process.json identity parses strictly enough to reconcile and never more" {
+    switch (parseProcessIdentity(t.allocator, fixtures.process_json)) {
+        .observed => |hex| try t.expectEqualStrings(fixtures.proxy_run_id, hex.slice()),
+        else => return error.TestUnexpectedResult,
+    }
+    try t.expectEqual(ProcessIdentityOutcome.unavailable, parseProcessIdentity(t.allocator, fixtures.process_json_no_id));
+    try t.expectEqual(ProcessIdentityOutcome.malformed, parseProcessIdentity(t.allocator, "{\"schema\":\"zl4-evidence\",\"version\":1}"));
+    try t.expectEqual(ProcessIdentityOutcome.malformed, parseProcessIdentity(t.allocator, "{\"schema\":\"zl4-process-provenance\",\"version\":2,\"run_id\":null}"));
+    try t.expectEqual(ProcessIdentityOutcome.malformed, parseProcessIdentity(t.allocator, "{\"schema\":\"zl4-process-provenance\",\"version\":1,\"run_id\":[1,2,3]}"));
+    try t.expectEqual(ProcessIdentityOutcome.malformed, parseProcessIdentity(t.allocator, "not json"));
 }
 
 fn singleRow(allocator: std.mem.Allocator, contender: Contender, slugs: []u8) ![]RowEntry {
@@ -1528,12 +2331,92 @@ fn singleRow(allocator: std.mem.Allocator, contender: Contender, slugs: []u8) ![
     return declareRows(allocator, &specs, slugs);
 }
 
-test "completeness: reserved keys can never be present in production, only via a test-only mock" {
+const TestInputBytes = struct { run: [65536]u8, manifest: [65536]u8, arming: [65536]u8, milestones: [65536]u8 };
+
+fn refreshInputBytes(input: *ClassifyInput, storage: *TestInputBytes) !void {
+    var writer = std.Io.Writer.fixed(&storage.run);
+    try writeJson(input.run, &writer);
+    input.run_bytes = writer.buffered();
+    writer = std.Io.Writer.fixed(&storage.manifest);
+    try writeJson(input.manifest, &writer);
+    input.manifest_bytes = writer.buffered();
+    if (input.arming) |arming| {
+        writer = std.Io.Writer.fixed(&storage.arming);
+        try writeJson(arming, &writer);
+        input.arming_bytes = writer.buffered();
+    } else input.arming_bytes = null;
+    writer = std.Io.Writer.fixed(&storage.milestones);
+    for (input.milestones) |milestone| try writeJson(milestone, &writer);
+    input.milestones_bytes = writer.buffered();
+}
+
+fn hasCode(reasons: []const Reason, code: ReasonCode) bool {
+    for (reasons) |r| if (r.code == code) return true;
+    return false;
+}
+
+fn entryFor(entries: []const EvidenceEntry, key: EvidenceKey, subject: []const u8) ?EvidenceEntry {
+    for (entries) |e| if (e.key == key and std.mem.eql(u8, e.subject_actor_id, subject)) return e;
+    return null;
+}
+
+test "completeness: every predeclared A8 generator is required and verified on its own" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);
     defer t.allocator.free(rows);
     var m = fixtures.manifest(rows[0]);
-    const reserved = [_]EvidenceKey{ .a1_opcode_identity, .a2_charged_pages, .a4_transition_refcount, .a5_cpu_attribution, .a5_component_health, .a6_hardstop_history, .b6_creator_attestation, .b7_kernel_source_identity };
+    m.row_spec.required_evidence = &fixtures.required_a8_two;
+    const gen0 = fixtures.artifact(fixtures.a8Text("0"), &fixtures.a8_keys, .monotonic);
+    const gen1 = fixtures.artifactFrom("raw/gen1.rr", "gen1", &fixtures.subject_gen1, fixtures.a8TextFor(fixtures.payload_run_id_1, "0"), &fixtures.a8_keys, .monotonic);
+    // one clean generator does not satisfy the other's requirement
+    const only0 = try assess(t.allocator, m, &.{gen0});
+    defer only0.deinit(t.allocator);
+    try t.expectEqual(EvidenceState.present, entryFor(only0.entries, .a8_payload_verification, "gen0").?.state);
+    try t.expectEqual(EvidenceState.absent, entryFor(only0.entries, .a8_payload_verification, "gen1").?.state);
+    try t.expectEqual(Classification.invalid, classify(only0.reasons));
+    try t.expectEqual(ReasonCode.harness_verifier_not_armed, only0.reasons[0].code);
+    try t.expectEqualStrings("gen1", only0.reasons[0].detail.actor_id.?);
+    // both present: complete
+    const both = try assess(t.allocator, m, &.{ gen0, gen1 });
+    defer both.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), both.reasons.len);
+    try t.expectEqual(@as(usize, 2), both.entries.len);
+    // a generator that ran under the other's identity is mismatched, not borrowed
+    const swapped = fixtures.artifactFrom("raw/gen1.rr", "gen1", &fixtures.subject_gen1, fixtures.a8Text("0"), &fixtures.a8_keys, .monotonic);
+    const cross = try assess(t.allocator, m, &.{ gen0, swapped });
+    defer cross.deinit(t.allocator);
+    try t.expectEqual(EvidenceState.mismatched, entryFor(cross.entries, .a8_payload_verification, "gen1").?.state);
+    try t.expect(hasCode(cross.reasons, .provenance_actor_identity_mismatch));
+    // two artifacts for one requirement are ambiguous, never resolved by order
+    const dup = fixtures.artifactFrom("raw/gen0-again.rr", "gen0", &fixtures.subject_gen0, fixtures.a8Text("7"), &fixtures.a8_keys, .monotonic);
+    const ambiguous = try assess(t.allocator, m, &.{ gen0, dup, gen1 });
+    defer ambiguous.deinit(t.allocator);
+    try t.expectEqual(EvidenceState.ambiguous, entryFor(ambiguous.entries, .a8_payload_verification, "gen0").?.state);
+    try t.expectEqual(ReasonCode.evidence_ambiguous_artifacts, ambiguous.reasons[0].code);
+    try t.expectEqual(@as(u64, 2), ambiguous.reasons[0].detail.count.?);
+    try t.expectEqual(Classification.invalid, classify(ambiguous.reasons));
+    // duplicate requirements are a plan defect
+    const twice = [_]EvidenceRequirement{ fixtures.required_a8[0], fixtures.required_a8[0] };
+    m.row_spec.required_evidence = &twice;
+    try t.expectError(error.DuplicateRequirement, assess(t.allocator, m, &.{gen0}));
+}
+
+test "completeness: reserved keys (A1-A6, B6, B7) can never be present in production, only via a test-only mock" {
+    var slugs: [128]u8 = undefined;
+    const rows = try singleRow(t.allocator, .zc4, &slugs);
+    defer t.allocator.free(rows);
+    var m = fixtures.manifest(rows[0]);
+    const reserved = [_]EvidenceRequirement{
+        .{ .key = .a1_opcode_identity, .subject_actor_id = "proxy", .producer_actor_id = "proxy" },
+        .{ .key = .a2_charged_pages, .subject_actor_id = "proxy", .producer_actor_id = "collector" },
+        .{ .key = .a3_fin_eof, .subject_actor_id = "gen0", .producer_actor_id = "gen0" },
+        .{ .key = .a4_transition_refcount, .subject_actor_id = "proxy", .producer_actor_id = "proxy" },
+        .{ .key = .a5_cpu_attribution, .subject_actor_id = "proxy", .producer_actor_id = "collector" },
+        .{ .key = .a5_component_health, .subject_actor_id = "proxy", .producer_actor_id = "collector" },
+        .{ .key = .a6_hardstop_history, .subject_actor_id = "proxy", .producer_actor_id = "collector" },
+        .{ .key = .b6_creator_attestation, .subject_actor_id = "proxy", .producer_actor_id = "collector" },
+        .{ .key = .b7_kernel_source_identity, .subject_actor_id = "kernel", .producer_actor_id = "collector" },
+    };
     m.row_spec.required_evidence = &reserved;
     // no artifacts: every reserved key is absent with its fixed code
     const none = try assess(t.allocator, m, &.{});
@@ -1542,57 +2425,73 @@ test "completeness: reserved keys can never be present in production, only via a
     for (none.entries) |e| try t.expectEqual(EvidenceState.absent, e.state);
     try t.expectEqual(ReasonCode.harness_evidence_not_armed, none.reasons[0].code);
     try t.expectEqual(ReasonCode.arming_probe_unavailable, none.reasons[1].code);
-    try t.expectEqual(ReasonCode.harness_collector_not_armed, none.reasons[3].code);
-    try t.expectEqualStrings("a5.attributed_collector", none.reasons[3].detail.collector.?);
-    try t.expectEqual(ReasonCode.provenance_creator_attestation_unavailable, none.reasons[6].code);
-    try t.expectEqual(ReasonCode.provenance_kernel_source_identity_unavailable, none.reasons[7].code);
+    try t.expectEqual(ReasonCode.harness_verifier_not_armed, none.reasons[2].code);
+    try t.expectEqual(EvidenceKey.a3_fin_eof, none.reasons[2].detail.evidence_key.?);
+    try t.expectEqual(ReasonCode.harness_collector_not_armed, none.reasons[4].code);
+    try t.expectEqualStrings("a5.attributed_collector", none.reasons[4].detail.collector.?);
+    try t.expectEqual(ReasonCode.provenance_creator_attestation_unavailable, none.reasons[7].code);
+    try t.expectEqual(ReasonCode.provenance_kernel_source_identity_unavailable, none.reasons[8].code);
     try t.expectEqual(Classification.invalid, classify(none.reasons));
-    // a hand-authored file claiming presence under a reserved key is unverifiable, never present
+    // a hand-authored file claiming presence under reserved keys is unverifiable (analyzer defect: invalid), never present
     const marker = "present: true\n";
-    var a = fixtures.artifact(marker, .b7_kernel_source_identity, .none);
-    a.ref.path = "raw/kernel.txt";
-    const with_file = try assess(t.allocator, m, &.{a});
-    defer with_file.deinit(t.allocator);
-    for (with_file.entries) |e| {
-        try t.expect(e.state != .present);
-        if (e.key == .b7_kernel_source_identity) {
-            try t.expectEqual(EvidenceState.unverifiable, e.state);
-            try t.expect(e.verifier == null);
-        }
-    }
-    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_file.reasons[7].code);
+    const a3 = [_]EvidenceKey{.a3_fin_eof};
+    const fin = fixtures.artifactFrom("raw/gen0.fin", "gen0", &fixtures.subject_gen0, marker, &a3, .monotonic);
+    const b7 = [_]EvidenceKey{.b7_kernel_source_identity};
+    const kernel = fixtures.artifactFrom("raw/kernel.txt", "collector", &fixtures.subject_kernel, marker, &b7, .none);
+    // one worker trace offered for both A1 and A4
+    const a1a4 = [_]EvidenceKey{ .a1_opcode_identity, .a4_transition_refcount };
+    const trace = fixtures.artifactFrom("raw/worker.jsonl", "proxy", &fixtures.subject_proxy, marker, &a1a4, .monotonic);
+    const with_files = try assess(t.allocator, m, &.{ fin, kernel, trace });
+    defer with_files.deinit(t.allocator);
+    for (with_files.entries) |e| try t.expect(e.state != .present);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(with_files.entries, .a3_fin_eof, "gen0").?.state);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(with_files.entries, .b7_kernel_source_identity, "kernel").?.state);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(with_files.entries, .a1_opcode_identity, "proxy").?.state);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(with_files.entries, .a4_transition_refcount, "proxy").?.state);
+    try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a1_opcode_identity, "proxy").?.artifact.?);
+    try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a4_transition_refcount, "proxy").?.artifact.?);
+    try t.expect(entryFor(with_files.entries, .a3_fin_eof, "gen0").?.verifier == null);
+    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_files.reasons[0].code);
+    try t.expectEqual(Classification.invalid, classify(with_files.reasons));
     // timing-dependent key with a non-monotonic producer is unverifiable and invalid
-    var timed = fixtures.artifact(marker, .a5_cpu_attribution, .boottime);
-    timed.ref.path = "raw/cpu.jsonl";
+    const a5 = [_]EvidenceKey{.a5_cpu_attribution};
+    const timed = fixtures.artifactFrom("raw/cpu.jsonl", "collector", &fixtures.subject_proxy, marker, &a5, .boottime);
     const wrong_clock = try assess(t.allocator, m, &.{timed});
     defer wrong_clock.deinit(t.allocator);
-    try t.expectEqual(EvidenceState.unverifiable, wrong_clock.entries[3].state);
-    try t.expectEqual(ReasonCode.provenance_clock_domain_mismatch, wrong_clock.reasons[3].code);
-    try t.expectEqualStrings("boottime", wrong_clock.reasons[3].detail.actual.?);
-    // the generic machinery accepts a typed verifier when tests inject one
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(wrong_clock.entries, .a5_cpu_attribution, "proxy").?.state);
+    try t.expectEqual(ReasonCode.provenance_clock_domain_mismatch, wrong_clock.reasons[4].code);
+    try t.expectEqualStrings("boottime", wrong_clock.reasons[4].detail.actual.?);
+    // the generic machinery accepts typed verifiers only when tests inject them
     const Mock = struct {
         fn verify(input: VerifyInput) VerifyOutcome {
             return .{ .state = if (std.mem.eql(u8, input.artifact.content, "present: true\n")) .present else .malformed };
         }
     };
-    const mock = [_]Verifier{.{ .key = .b7_kernel_source_identity, .name = "test.mock_b7", .version = 0, .verify = &Mock.verify }};
-    const mocked = try assessForTest(t.allocator, m, &.{a}, &mock);
+    const mock = [_]Verifier{
+        .{ .key = .b7_kernel_source_identity, .name = "test.mock_b7", .version = 0, .verify = &Mock.verify },
+        .{ .key = .a1_opcode_identity, .name = "test.mock_a1", .version = 0, .verify = &Mock.verify },
+        .{ .key = .a4_transition_refcount, .name = "test.mock_a4", .version = 0, .verify = &Mock.verify },
+    };
+    const mocked = try assessForTest(t.allocator, m, &.{ kernel, trace }, &mock);
     defer mocked.deinit(t.allocator);
-    try t.expectEqual(EvidenceState.present, mocked.entries[7].state);
-    try t.expectEqualStrings("test.mock_b7", mocked.entries[7].verifier.?);
-    try t.expectEqual(reserved.len - 1, mocked.reasons.len);
-    var bad = a;
+    try t.expectEqual(EvidenceState.present, entryFor(mocked.entries, .b7_kernel_source_identity, "kernel").?.state);
+    try t.expectEqualStrings("test.mock_b7", entryFor(mocked.entries, .b7_kernel_source_identity, "kernel").?.verifier.?);
+    // the single trace satisfies both A1 and A4 under their own verifiers
+    try t.expectEqual(EvidenceState.present, entryFor(mocked.entries, .a1_opcode_identity, "proxy").?.state);
+    try t.expectEqual(EvidenceState.present, entryFor(mocked.entries, .a4_transition_refcount, "proxy").?.state);
+    try t.expectEqual(reserved.len - 3, mocked.reasons.len);
+    var bad = kernel;
     bad.content = "nope\n";
     const mocked_bad = try assessForTest(t.allocator, m, &.{bad}, &mock);
     defer mocked_bad.deinit(t.allocator);
-    try t.expectEqual(EvidenceState.malformed, mocked_bad.entries[7].state);
-    try t.expectEqual(ReasonCode.evidence_malformed, mocked_bad.reasons[7].code);
-    try t.expectEqual(EvidenceKey.b7_kernel_source_identity, mocked_bad.reasons[7].detail.evidence_key.?);
+    try t.expectEqual(EvidenceState.malformed, entryFor(mocked_bad.entries, .b7_kernel_source_identity, "kernel").?.state);
+    try t.expect(hasCode(mocked_bad.reasons, .evidence_malformed));
 }
 
 const Scenario = struct {
     rows: []RowEntry,
     run: Run,
+    run_bytes: []const u8,
     manifest: Manifest,
     manifest_bytes: []const u8,
     arming: Arming,
@@ -1601,7 +2500,7 @@ const Scenario = struct {
     milestones_bytes: []const u8,
     artifact: ArtifactInput,
     buffers: *Buffers,
-    const Buffers = struct { refs: [1]ArtifactRef, artifacts: [1]ArtifactInput, manifest: [32768]u8, arming: [8192]u8, milestones: [8192]u8 };
+    const Buffers = struct { refs: [2]ArtifactRef, artifacts: [2]ArtifactInput, run: [65536]u8, manifest: [65536]u8, arming: [65536]u8, milestones: [65536]u8 };
 
     fn init(allocator: std.mem.Allocator, slugs: []u8, bins: []const ObservedBinary, content: []const u8) !Scenario {
         var s: Scenario = undefined;
@@ -1610,11 +2509,15 @@ const Scenario = struct {
         s.run = fixtures.run(s.rows);
         s.manifest = fixtures.manifest(s.rows[0]);
         s.arming = fixtures.arming(s.manifest, bins);
-        s.artifact = fixtures.artifact(content, .a8_payload_verification, .monotonic);
-        s.buffers.refs = .{s.artifact.ref};
-        s.buffers.artifacts = .{s.artifact};
+        s.artifact = fixtures.artifact(content, &fixtures.a8_keys, .monotonic);
+        const process = fixtures.processArtifact(fixtures.process_json);
+        s.buffers.refs = .{ s.artifact.ref, process.ref };
+        s.buffers.artifacts = .{ s.artifact, process };
         s.milestones = fixtures.lifecycle(s.manifest.attempt, &s.buffers.refs);
-        var w = std.Io.Writer.fixed(&s.buffers.manifest);
+        var w = std.Io.Writer.fixed(&s.buffers.run);
+        try writeJson(s.run, &w);
+        s.run_bytes = w.buffered();
+        w = std.Io.Writer.fixed(&s.buffers.manifest);
         try writeJson(s.manifest, &w);
         s.manifest_bytes = w.buffered();
         w = std.Io.Writer.fixed(&s.buffers.arming);
@@ -1632,6 +2535,7 @@ const Scenario = struct {
     fn input(self: *const Scenario) ClassifyInput {
         return .{
             .run = self.run,
+            .run_bytes = self.run_bytes,
             .manifest = self.manifest,
             .manifest_bytes = self.manifest_bytes,
             .arming = self.arming,
@@ -1645,11 +2549,6 @@ const Scenario = struct {
     }
 };
 
-fn hasCode(reasons: []const Reason, code: ReasonCode) bool {
-    for (reasons) |r| if (r.code == code) return true;
-    return false;
-}
-
 test "classifier: a complete, armed, byte-verified attempt passes and the result round-trips strictly" {
     var slugs: [128]u8 = undefined;
     const bins = fixtures.binaries(4);
@@ -1660,8 +2559,11 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expectEqual(Classification.pass, c.result.classification);
     try t.expectEqual(@as(usize, 0), c.result.reasons.len);
     try t.expectEqual(EvidenceState.present, c.result.evidence[0].state);
+    try t.expectEqualStrings("gen0", c.result.evidence[0].subject_actor_id);
     try t.expectEqualStrings(PRODUCT_DECISION, c.result.product_decision);
+    try t.expect(c.result.inputs.run_sha256.eql(sha256Hex(s.run_bytes)));
     try t.expect(c.result.inputs.manifest_sha256.eql(sha256Hex(s.manifest_bytes)));
+    try t.expectEqual(@as(usize, 2), c.result.inputs.raw_artifacts.len);
     try verifyResult(c.result);
 
     var buffer: [32768]u8 = undefined;
@@ -1674,8 +2576,13 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expect(parsed.attempt.eql(s.manifest.attempt));
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\"product_decision\":\"not-derived-by-a7\"") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\"scope\":[\"local\",\"loopback\"]") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"key\":\"a8.payload_verification\"") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "a8_payload_verification") == null);
+    var forged_present = c.result;
+    const fake_a3 = [_]EvidenceEntry{.{ .key = .a3_fin_eof, .subject_actor_id = "gen0", .producer_actor_id = "gen0", .state = .present, .verifier = "fake", .verifier_version = 1, .artifact = "raw/gen0.fin" }};
+    forged_present.evidence = &fake_a3;
+    try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged_present));
 
-    // unknown field in a known version is rejected; a foreign product decision is rejected
     const json = w.buffered();
     const with_extra = try std.fmt.allocPrint(t.allocator, "{s},\"winner\":\"zc8\"}}\n", .{json[0 .. json.len - 2]});
     defer t.allocator.free(with_extra);
@@ -1690,53 +2597,108 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     defer t.allocator.free(v2);
     try t.expectError(error.UnsupportedSchemaVersion, parseResultLeaky(arena.allocator(), v2));
 
-    // run / manifest / arming / milestones round-trip through the strict codec
     var rb: [32768]u8 = undefined;
     w = std.Io.Writer.fixed(&rb);
     try writeJson(s.run, &w);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"optimize\":\"ReleaseFast\"") != null);
     const run = try parseRunLeaky(arena.allocator(), w.buffered());
     const manifest = try parseManifestLeaky(arena.allocator(), s.manifest_bytes, run);
     try t.expect(manifest.attempt.eql(s.manifest.attempt));
     const arming = try parseArmingLeaky(arena.allocator(), s.arming_bytes);
     try t.expectEqualStrings(fixtures.boot_id, arming.host.boot_id);
+    try t.expect(arming.binaries[1].experimental_zc_slots == null);
     const milestones = try parseMilestonesLeaky(arena.allocator(), s.milestones_bytes);
     try verifyMilestones(manifest.attempt, milestones);
-    try t.expectEqual(@as(usize, 1), milestones[4].raw_artifacts.?.len);
+    try t.expectEqual(@as(usize, 2), milestones[4].raw_artifacts.?.len);
+    try t.expectEqual(@as(u64, 2_004), milestones[4].boottime_ns);
     try t.expectError(error.MalformedArtifact, parseMilestonesLeaky(arena.allocator(), s.milestones_bytes[0 .. s.milestones_bytes.len - 1]));
 }
 
-test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutated raw artifacts invalidate" {
+test "classifier: corrupt bytes fail; cohort, build-fingerprint, config and identity drift invalidate" {
     var slugs: [128]u8 = undefined;
     const bins4 = fixtures.binaries(4);
-    var s = try Scenario.init(t.allocator, &slugs, &bins4, fixtures.a8Text("3"));
+    var s = try Scenario.init(t.allocator, &slugs, &bins4, fixtures.a8Text("1"));
     defer s.deinit(t.allocator);
+    var bytes: TestInputBytes = undefined;
     const failed = try classifyAttempt(t.allocator, s.input());
     defer failed.deinit(t.allocator);
     try t.expectEqual(Classification.failed, failed.result.classification);
     try t.expect(hasCode(failed.result.reasons, .gate_corrupt_bytes));
-    try t.expectEqual(@as(u64, 3), failed.result.reasons[0].detail.count.?);
+    try t.expectEqual(@as(u64, 1), failed.result.reasons[0].detail.count.?);
 
-    // wrong slot layout for the contender and a foreign commit are cohort mismatches
+    // wrong slot layout on the proxy contender
     var bad_bins = fixtures.binaries(8);
     var drift = s.input();
     var arming = s.arming;
     arming.binaries = &bad_bins;
     drift.arming = arming;
+    try refreshInputBytes(&drift, &bytes);
     const c1 = try classifyAttempt(t.allocator, drift);
     defer c1.deinit(t.allocator);
     try t.expectEqual(Classification.invalid, c1.result.classification);
-    try t.expect(hasCode(c1.result.reasons, .provenance_cohort_mismatch));
     try t.expectEqualStrings(CONTENDER_BUILD_DELTA, c1.result.reasons[0].detail.field.?);
-    bad_bins[0].experimental_zc_slots = 4;
+    // a foreign commit
+    bad_bins = fixtures.binaries(4);
     bad_bins[0].source_commit = fixtures.other_commit;
+    try refreshInputBytes(&drift, &bytes);
     const c2 = try classifyAttempt(t.allocator, drift);
     defer c2.deinit(t.allocator);
     try t.expectEqualStrings("source_commit", c2.result.reasons[0].detail.field.?);
-    bad_bins[0].source_commit = fixtures.commit;
-    bad_bins[0].evidence_events = 1024;
+    // Debug versus ReleaseFast, a different zig binary, and evidence capacity are fingerprint drift
+    bad_bins = fixtures.binaries(4);
+    bad_bins[1].toolchain.optimize = .Debug;
+    try refreshInputBytes(&drift, &bytes);
     const c3 = try classifyAttempt(t.allocator, drift);
     defer c3.deinit(t.allocator);
-    try t.expectEqualStrings("evidence_events", c3.result.reasons[0].detail.field.?);
+    try t.expectEqual(Classification.invalid, c3.result.classification);
+    try t.expectEqualStrings("optimize", c3.result.reasons[0].detail.field.?);
+    try t.expectEqualStrings("bench", c3.result.reasons[0].detail.actor_id.?);
+    bad_bins = fixtures.binaries(4);
+    bad_bins[0].toolchain.zig_binary_sha256 = sha256Hex("zig-0.16.1");
+    try refreshInputBytes(&drift, &bytes);
+    const c3b = try classifyAttempt(t.allocator, drift);
+    defer c3b.deinit(t.allocator);
+    try t.expectEqualStrings("zig_binary_sha256", c3b.result.reasons[0].detail.field.?);
+    bad_bins = fixtures.binaries(4);
+    bad_bins[0].sha256 = fixtures.bench_sha;
+    try refreshInputBytes(&drift, &bytes);
+    const c3hash = try classifyAttempt(t.allocator, drift);
+    defer c3hash.deinit(t.allocator);
+    try t.expectEqualStrings("binary_sha256", c3hash.result.reasons[0].detail.field.?);
+    bad_bins = fixtures.binaries(4);
+    bad_bins[0].toolchain.evidence_events = 1024;
+    try refreshInputBytes(&drift, &bytes);
+    const c3c = try classifyAttempt(t.allocator, drift);
+    defer c3c.deinit(t.allocator);
+    try t.expectEqualStrings("evidence_events", c3c.result.reasons[0].detail.field.?);
+    const other_opts = [_][]const u8{"-Devidence=false"};
+    bad_bins = fixtures.binaries(4);
+    bad_bins[0].toolchain.base_build_options = &other_opts;
+    try refreshInputBytes(&drift, &bytes);
+    const c3d = try classifyAttempt(t.allocator, drift);
+    defer c3d.deinit(t.allocator);
+    try t.expectEqualStrings("base_build_options", c3d.result.reasons[0].detail.field.?);
+    // a non-proxy binary has no slot layout; a proxy without one is missing provenance
+    bad_bins = fixtures.binaries(4);
+    try t.expect(bad_bins[1].experimental_zc_slots == null);
+    bad_bins[0].experimental_zc_slots = null;
+    try refreshInputBytes(&drift, &bytes);
+    const c3f = try classifyAttempt(t.allocator, drift);
+    defer c3f.deinit(t.allocator);
+    try t.expect(hasCode(c3f.result.reasons, .provenance_missing_field));
+    try t.expectEqualStrings(CONTENDER_BUILD_DELTA, c3f.result.reasons[0].detail.path.?);
+
+    // Omitting the proxy/bench fingerprint does not evade cohort checks.
+    arming = s.arming;
+    arming.binaries = &.{};
+    drift = s.input();
+    drift.arming = arming;
+    try refreshInputBytes(&drift, &bytes);
+    const missing_bins = try classifyAttempt(t.allocator, drift);
+    defer missing_bins.deinit(t.allocator);
+    try t.expectEqual(Classification.invalid, missing_bins.result.classification);
+    try t.expect(hasCode(missing_bins.result.reasons, .provenance_cohort_mismatch));
+    try t.expectEqualStrings("binary_missing", missing_bins.result.reasons[0].detail.field.?);
 
     // effective config drift (zerocopy threshold and B4 idle timeout) is invalid
     arming = s.arming;
@@ -1744,6 +2706,7 @@ test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutate
     arming.effective_config.idle_timeout_s = 0;
     drift = s.input();
     drift.arming = arming;
+    try refreshInputBytes(&drift, &bytes);
     const c4 = try classifyAttempt(t.allocator, drift);
     defer c4.deinit(t.allocator);
     try t.expectEqual(Classification.invalid, c4.result.classification);
@@ -1754,7 +2717,7 @@ test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutate
     var mutated = s.input();
     var changed = s.artifact;
     changed.content = fixtures.a8Text("0");
-    mutated.artifacts = &.{changed};
+    mutated.artifacts = &.{ changed, s.buffers.artifacts[1] };
     const c5 = try classifyAttempt(t.allocator, mutated);
     defer c5.deinit(t.allocator);
     try t.expectEqual(Classification.invalid, c5.result.classification);
@@ -1764,7 +2727,7 @@ test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutate
     var foreign = s.input();
     var other_boot = s.artifact;
     other_boot.boot_id = "00000000-0000-4000-8000-00000000dead";
-    foreign.artifacts = &.{other_boot};
+    foreign.artifacts = &.{ other_boot, s.buffers.artifacts[1] };
     const c6 = try classifyAttempt(t.allocator, foreign);
     defer c6.deinit(t.allocator);
     try t.expect(hasCode(c6.result.reasons, .provenance_boot_id_mismatch));
@@ -1773,6 +2736,7 @@ test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutate
     var missing = s.input();
     missing.arming = null;
     missing.arming_bytes = null;
+    try refreshInputBytes(&missing, &bytes);
     const c7 = try classifyAttempt(t.allocator, missing);
     defer c7.deinit(t.allocator);
     try t.expect(hasCode(c7.result.reasons, .harness_arming_missing));
@@ -1782,16 +2746,83 @@ test "classifier: corrupt bytes fail, cohort and config drift invalidate, mutate
     arming.actors = &proxy_only;
     var unobserved = s.input();
     unobserved.arming = arming;
+    try refreshInputBytes(&unobserved, &bytes);
     const c8 = try classifyAttempt(t.allocator, unobserved);
     defer c8.deinit(t.allocator);
     try t.expect(hasCode(c8.result.reasons, .provenance_actor_identity_mismatch));
 }
 
-test "classifier: unarmed A8 output is invalid, aborted attempts are invalid, unfinished attempts are refused" {
+test "classifier: proxy process.json run_id must reconcile with the observed proxy identity" {
+    var slugs: [128]u8 = undefined;
+    const bins = fixtures.binaries(4);
+    var s = try Scenario.init(t.allocator, &slugs, &bins, fixtures.a8Text("0"));
+    defer s.deinit(t.allocator);
+    var bytes: TestInputBytes = undefined;
+    // different run_id in process.json than the arming record observed
+    var other = s.buffers.artifacts[1];
+    other.content = fixtures.process_json_other;
+    var refs = s.buffers.refs;
+    refs[1].sha256 = sha256Hex(other.content);
+    refs[1].bytes = other.content.len;
+    other.ref = refs[1];
+    var ms = s.milestones;
+    ms[4].raw_artifacts = &refs;
+    var in = s.input();
+    in.milestones = &ms;
+    in.artifacts = &.{ s.artifact, other };
+    try refreshInputBytes(&in, &bytes);
+    const c1 = try classifyAttempt(t.allocator, in);
+    defer c1.deinit(t.allocator);
+    try t.expectEqual(Classification.invalid, c1.result.classification);
+    try t.expect(hasCode(c1.result.reasons, .provenance_actor_identity_mismatch));
+    try t.expectEqualStrings("proxy", c1.result.reasons[0].detail.actor_id.?);
+    try t.expectEqualStrings(fixtures.proxy_run_id, c1.result.reasons[0].detail.expected.?);
+    // the proxy could not read its own identity: unestablished, not invalid
+    other.content = fixtures.process_json_no_id;
+    refs[1].sha256 = sha256Hex(other.content);
+    refs[1].bytes = other.content.len;
+    other.ref = refs[1];
+    in.artifacts = &.{ s.artifact, other };
+    try refreshInputBytes(&in, &bytes);
+    const c2 = try classifyAttempt(t.allocator, in);
+    defer c2.deinit(t.allocator);
+    try t.expectEqual(Classification.unestablished, c2.result.classification);
+    try t.expectEqualStrings("process.json.run_id", c2.result.reasons[0].detail.path.?);
+    // no process.json collected at all for an actor with an observed identity
+    const rr_only = [_]ArtifactRef{s.artifact.ref};
+    ms[4].raw_artifacts = &rr_only;
+    in.artifacts = &.{s.artifact};
+    try refreshInputBytes(&in, &bytes);
+    const c3 = try classifyAttempt(t.allocator, in);
+    defer c3.deinit(t.allocator);
+    try t.expectEqual(Classification.unestablished, c3.result.classification);
+    try t.expectEqualStrings("process.json", c3.result.reasons[0].detail.path.?);
+    // this reconciliation is not evidence: no evidence entry mentions it
+    try t.expectEqual(@as(usize, 1), c3.result.evidence.len);
+
+    // Omitting the proxy actor cannot make process reconciliation optional.
+    var no_proxy = s.input();
+    var no_proxy_arming = s.arming;
+    const generators = [_]Actor{ fixtures.actors[1], fixtures.actors[2] };
+    no_proxy_arming.actors = &generators;
+    no_proxy.arming = no_proxy_arming;
+    try refreshInputBytes(&no_proxy, &bytes);
+    const c4 = try classifyAttempt(t.allocator, no_proxy);
+    defer c4.deinit(t.allocator);
+    try t.expectEqual(Classification.invalid, c4.result.classification);
+    var found_proxy_missing = false;
+    for (c4.result.reasons) |r| if (r.code == .provenance_missing_field and r.detail.path != null and std.mem.eql(u8, r.detail.path.?, "arming.actors.proxy")) {
+        found_proxy_missing = true;
+    };
+    try t.expect(found_proxy_missing);
+}
+
+test "classifier: aborts follow their causal code; unarmed A8 is invalid; unfinished attempts are refused" {
     var slugs: [128]u8 = undefined;
     const bins = fixtures.binaries(4);
     var s = try Scenario.init(t.allocator, &slugs, &bins, fixtures.a8_v2);
     defer s.deinit(t.allocator);
+    var bytes: TestInputBytes = undefined;
     const unarmed = try classifyAttempt(t.allocator, s.input());
     defer unarmed.deinit(t.allocator);
     try t.expectEqual(Classification.invalid, unarmed.result.classification);
@@ -1800,36 +2831,60 @@ test "classifier: unarmed A8 output is invalid, aborted attempts are invalid, un
 
     var partial = s.input();
     partial.milestones = s.milestones[0..3];
+    try refreshInputBytes(&partial, &bytes);
     try t.expectError(error.AttemptNotTerminal, classifyAttempt(t.allocator, partial));
+    var mismatch = s.input();
+    mismatch.manifest_bytes = "{}\n";
+    try t.expectError(error.TypedBytesMismatch, classifyAttempt(t.allocator, mismatch));
 
-    var aborted_ms = [_]Milestone{ s.milestones[0], s.milestones[1], fixtures.milestone(s.manifest.attempt, .aborted, 2, null) };
-    aborted_ms[2].detail = "preflight: affinity refused";
+    // harness abort (affinity refused) is invalid
+    var harness_ms = [_]Milestone{ s.milestones[0], s.milestones[1], fixtures.aborted(s.manifest.attempt, 2, .harness_affinity_failed, .{ .actor_id = "proxy", .expected = "0", .actual = "0-7" }) };
+    harness_ms[2].detail = "preflight: affinity refused";
     var aborted = s.input();
-    aborted.milestones = &aborted_ms;
+    aborted.milestones = &harness_ms;
     aborted.artifacts = &.{};
+    try refreshInputBytes(&aborted, &bytes);
     const c = try classifyAttempt(t.allocator, aborted);
     defer c.deinit(t.allocator);
     try t.expectEqual(Classification.invalid, c.result.classification);
-    try t.expect(hasCode(c.result.reasons, .harness_attempt_aborted));
-    try t.expectEqualStrings("preflight: affinity refused", c.result.reasons[0].detail.path.?);
+    try t.expectEqual(ReasonCode.harness_affinity_failed, c.result.reasons[0].code);
+    try t.expectEqualStrings("0-7", c.result.reasons[0].detail.actual.?);
+    try t.expect(hasCode(c.result.reasons, .note_attempt_aborted));
+    try t.expectEqualStrings("preflight: affinity refused", c.result.reasons[1].detail.path.?);
     try t.expectEqual(@as(usize, 0), c.result.evidence.len);
     try t.expectEqual(@as(usize, 0), c.result.inputs.raw_artifacts.len);
 
-    // a retry records its supersession as a note only
+    // environment abort (required probe unavailable) is unestablished, not invalid
+    const probe_ms = [_]Milestone{ s.milestones[0], fixtures.aborted(s.manifest.attempt, 1, .arming_probe_unavailable, .{ .path = "/proc/self/status", .field = "VmLck" }) };
+    var probe = s.input();
+    probe.milestones = &probe_ms;
+    probe.arming = null;
+    probe.arming_bytes = null;
+    probe.artifacts = &.{};
+    try refreshInputBytes(&probe, &bytes);
+    const p = try classifyAttempt(t.allocator, probe);
+    defer p.deinit(t.allocator);
+    try t.expectEqual(Classification.unestablished, p.result.classification);
+    try t.expectEqual(ReasonCode.arming_probe_unavailable, p.result.reasons[0].code);
+    try t.expect(hasCode(p.result.reasons, .note_attempt_aborted));
+    try t.expect(!hasCode(p.result.reasons, .harness_arming_missing));
+
+    // a repair attempt records its structured supersession as a note only
     var retry = s.input();
     var m2 = s.manifest;
     m2.attempt.attempt_no = 2;
-    m2.supersedes_attempt_no = 1;
-    m2.supersession_reason = .supersession_prior_not_valid;
+    m2.supersession = fixtures.supersession(1, .invalid, false, &fixtures.retry_causes);
     retry.manifest = m2;
     var ms2 = fixtures.lifecycle(m2.attempt, &s.buffers.refs);
     retry.milestones = &ms2;
     var a2 = s.arming;
     a2.attempt = m2.attempt;
     retry.arming = a2;
+    try refreshInputBytes(&retry, &bytes);
     const r = try classifyAttempt(t.allocator, retry);
     defer r.deinit(t.allocator);
-    try t.expect(hasCode(r.result.reasons, .supersession_prior_not_valid));
+    try t.expect(hasCode(r.result.reasons, .note_supersedes_attempt));
     try t.expectEqual(@as(u64, 1), r.result.reasons[0].detail.count.?);
+    try t.expectEqualStrings("harness_repair", r.result.reasons[0].detail.field.?);
     try t.expectEqual(Classification.invalid, r.result.classification); // still v2 output: unarmed
 }
