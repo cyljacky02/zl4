@@ -55,7 +55,7 @@ test "stat parser handles parentheses and identity reuse" {
 
 test "linux observes self task" {
     if (@import("builtin").os.tag != .linux) return;
-    const pid = std.os.linux.getpid();
+    const pid: u32 = @intCast(std.os.linux.getpid());
     const rows = try snapshot(std.testing.allocator, pid, &.{pid});
     defer std.testing.allocator.free(rows);
     try std.testing.expect(rows[0].identity.starttime != 0);
