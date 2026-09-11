@@ -182,6 +182,29 @@ fn zcPinMask(d: *const Dir) u8 {
     return mask;
 }
 
+/// Transition-local post-state, before any continuation can acquire another
+/// reference, change the slot, or recycle the connection. Callers gate argument
+/// evaluation as well as recording. user_data is the prepared/completed token.
+fn recordTransition(w: *Worker, kind: evidence.Kind, ci: u32, user_data: u64) void {
+    if (comptime !wrk.evidence_enabled) return;
+    const c = w.conns.at(ci);
+    const ud = UD.unpack(user_data);
+    const directional = ud.op == .tcp_recv or ud.op == .tcp_send;
+    const d = &c.dirs[ud.dir];
+    _ = w.recordEvidence(.{
+        .kind = kind,
+        .user_data = user_data,
+        .connection = ci,
+        .generation = c.gen,
+        .direction = if (directional) ud.dir else null,
+        .slot = if (ud.op == .tcp_send and ud.aux < ZC_SLOTS) @intCast(ud.aux) else null,
+        .refs = c.refs,
+        .zc_pending = if (directional) d.zc_pending else null,
+        .zc_failed = if (directional) d.zc_failed else null,
+        .zc_pin = if (directional) zcPinMask(d) else null,
+    });
+}
+
 fn chainBytes(w: *Worker, head: u16) u32 {
     var b = head;
     var bytes: u32 = 0;
@@ -379,7 +402,10 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         .tcp_recv => onRecv(w, ci, ud.dir, cqe),
         .tcp_send => onSend(w, ci, ud.dir, ud.aux, cqe),
         .tcp_close => {
-            if (!wrk.hasMore(cqe)) c.refs -= 1;
+            if (!wrk.hasMore(cqe)) {
+                c.refs -= 1;
+                if (comptime wrk.evidence_enabled) recordTransition(w, .reference_released, ci, cqe.user_data);
+            }
             maybeFree(w, ci);
         },
         else => unreachable,
@@ -477,6 +503,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     s.prep_connect(fd, @ptrCast(&w.shared.backend_sa[gid]), w.shared.backend_salen[gid]);
     s.user_data = (UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack();
     c.refs += 1;
+    if (comptime wrk.evidence_enabled) recordTransition(w, .reference_acquired, ci, s.user_data);
 
     // The connect deadline rides along as a linked timeout, so a black-holed
     // backend costs no timer bookkeeping of our own.
@@ -489,7 +516,10 @@ fn startConnect(w: *Worker, ci: u32) void {
 
 fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
     const c = w.conns.at(ci);
-    if (!wrk.hasMore(cqe)) c.refs -= 1;
+    if (!wrk.hasMore(cqe)) {
+        c.refs -= 1;
+        if (comptime wrk.evidence_enabled) recordTransition(w, .reference_released, ci, cqe.user_data);
+    }
     if (c.state != .connecting) {
         maybeFree(w, ci);
         return;
@@ -590,6 +620,7 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     s.user_data = recvUd(ci, dir, c.gen);
     d.flags.recv_armed = true;
     c.refs += 1;
+    if (comptime wrk.evidence_enabled) recordTransition(w, .reference_acquired, ci, s.user_data);
 }
 
 /// Correlation only: buffer_owned/released are the ownership mutations.
@@ -630,6 +661,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
     if (!more) {
         d.flags.recv_armed = false;
         c.refs -= 1;
+        if (comptime wrk.evidence_enabled) recordTransition(w, .reference_released, ci, cqe.user_data);
     }
 
     if (cqe.res > 0) {
@@ -912,12 +944,11 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     d.send_aux = slot;
     d.flags.send_busy = true;
     c.refs += 1;
-    _ = w.recordEvidence(.{
+    if (comptime wrk.evidence_enabled) recordTransition(w, .reference_acquired, ci, s.user_data);
+    if (comptime wrk.evidence_enabled) _ = w.recordEvidence(.{
         .kind = .send_selected,
-        .opcode = if (slot != 0xFFFF)
-            (if (multi) .sendmsg_zc else .send_zc)
-        else
-            (if (multi) .sendmsg else .send),
+        .opcode = @import("evidence_linux.zig").sendOpcode(s.opcode),
+        .user_data = s.user_data,
         .payload_bytes = @intCast(send_size),
         .whole_chain_bytes = @intCast(total),
         .connection = ci,
@@ -944,6 +975,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     if (is_notification) {
         _ = w.recordEvidence(.{
             .kind = .notification_completed,
+            .user_data = if (comptime wrk.evidence_enabled) cqe.user_data else null,
             .buffer_id = notification_buffer,
             .whole_chain_bytes = if (slot < ZC_SLOTS and d.zc[slot] != NILB) chainBytes(w, d.zc[slot]) else null,
             .partial_prefix_bytes = if (wrk.evidence_enabled and slot < ZC_SLOTS and d.zc_pin[slot] != NILB) d.evidence_prefix[slot] else null,
@@ -962,6 +994,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     } else {
         _ = w.recordEvidence(.{
             .kind = .send_completed,
+            .user_data = if (comptime wrk.evidence_enabled) cqe.user_data else null,
             .payload_bytes = if (cqe.res >= 0) @intCast(cqe.res) else null,
             .buffer_id = if (d.head != NILB) d.head else null,
             .whole_chain_bytes = chainBytes(w, d.head),
@@ -1019,9 +1052,14 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
         // backoff to the next real notification, or to `kick` once nothing
         // is owed on the direction.
         if (!failed) d.flags.zc_backoff = false;
-        if (!wrk.hasMore(cqe)) c.refs -= 1;
+        if (!wrk.hasMore(cqe)) {
+            c.refs -= 1;
+            if (comptime wrk.evidence_enabled) recordTransition(w, .reference_released, ci, cqe.user_data);
+        }
+        if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
         _ = w.recordEvidence(.{
             .kind = .notification_released,
+            .user_data = if (comptime wrk.evidence_enabled) cqe.user_data else null,
             .buffer_id = notification_buffer,
             .connection = ci,
             .generation = c.gen,
@@ -1044,7 +1082,10 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     }
 
     const more = wrk.hasMore(cqe);
-    if (!more) c.refs -= 1;
+    if (!more) {
+        c.refs -= 1;
+        if (comptime wrk.evidence_enabled) recordTransition(w, .reference_released, ci, cqe.user_data);
+    }
     // Any zero-copy completion that owes a notification — success, partial,
     // or error — keeps its slot busy until that notification arrives.
     if (slot < ZC_SLOTS and more) d.zc_pending |= @as(u8, 1) << @intCast(slot);
@@ -1057,12 +1098,17 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     if (cqe.res < 0) {
         switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
-            .CANCELED => {},
+            .CANCELED => {
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
+            },
             // Nothing was consumed and the backlog is intact, but nothing
             // else re-kicks a direction whose send just vanished — without
             // this the relay stalls until an unrelated completion or the
             // idle reap (#30).
-            .INTR => kick(w, ci, dir),
+            .INTR => {
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
+                kick(w, ci, dir);
+            },
             .INVAL => if (slot < ZC_SLOTS and d.flags.zc_reported) {
                 // IORING_SEND_ZC_REPORT_USAGE is Linux 6.2: an older kernel
                 // rejects the SQE at prep, so no bytes moved and the backlog
@@ -1077,8 +1123,10 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
                     w.zc_report = false;
                     sys.err("worker {d}: kernel refused IORING_SEND_ZC_REPORT_USAGE on a zero-copy send (Linux 6.2 accepts it): zc_copied says nothing from here, zc_unreported counts", .{w.id});
                 }
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
                 kick(w, ci, dir);
             } else {
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
                 sys.debug("conn {d} dir {d} send failed: INVAL", .{ ci, dir });
                 w.stats.io_errors.inc();
                 beginClose(w, ci);
@@ -1106,15 +1154,18 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
                 w.stats.zc_enomem.inc();
                 d.flags.zc_backoff = true;
                 if (more) d.zc_failed |= @as(u8, 1) << @intCast(slot);
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
                 kick(w, ci, dir);
             } else {
                 // A plain send has no zero-copy accounting to blame; treat
                 // ENOMEM there as the genuine failure it is.
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
                 sys.debug("conn {d} dir {d} send failed: NOMEM (plain)", .{ ci, dir });
                 w.stats.io_errors.inc();
                 beginClose(w, ci);
             },
             else => |e| {
+                if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
                 sys.debug("conn {d} dir {d} send failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
                 beginClose(w, ci);
@@ -1132,6 +1183,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
     zcHeld(w, dir).add(consume(w, ci, dir, d, @intCast(cqe.res), hold));
     c.last_ms = w.now;
+    if (comptime wrk.evidence_enabled) recordTransition(w, .send_state_settled, ci, cqe.user_data);
 
     maybeUnpause(w, ci, dir);
     kick(w, ci, dir);
@@ -1258,11 +1310,17 @@ pub fn beginClose(w: *Worker, ci: u32) void {
 
     const close_ud = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = c.gen };
     if (c.fd_c >= 0) {
-        if (w.closeFdAsync(c.fd_c, close_ud)) c.refs += 1;
+        if (w.closeFdAsync(c.fd_c, close_ud)) {
+            c.refs += 1;
+            if (comptime wrk.evidence_enabled) recordTransition(w, .reference_acquired, ci, close_ud.pack());
+        }
         c.fd_c = -1;
     }
     if (c.fd_u >= 0) {
-        if (w.closeFdAsync(c.fd_u, close_ud)) c.refs += 1;
+        if (w.closeFdAsync(c.fd_u, close_ud)) {
+            c.refs += 1;
+            if (comptime wrk.evidence_enabled) recordTransition(w, .reference_acquired, ci, close_ud.pack());
+        }
         c.fd_u = -1;
     }
 
@@ -1336,10 +1394,11 @@ fn maybeFree(w: *Worker, ci: u32) void {
         w.listeners[c.lid].group.release(c.backend);
         c.acquired = false;
     }
-    _ = w.recordEvidence(.{
+    if (comptime wrk.evidence_enabled) _ = w.recordEvidence(.{
         .kind = .connection_free,
         .connection = @intCast(ci),
         .generation = c.gen,
+        .refs = c.refs,
     });
     w.conn_wheel.remove(w.conns.items, ci);
     // A slot must leave the buffer-starvation list before it can be

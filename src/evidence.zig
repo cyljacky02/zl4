@@ -163,6 +163,9 @@ pub const Kind = enum {
     buffer_unpinned,
     chain_released,
     intake_copied,
+    reference_acquired,
+    reference_released,
+    send_state_settled,
 };
 
 /// Provided-buffer-ring census sampled once per `copy_cqes` batch, before any
@@ -840,6 +843,40 @@ fn unionBytes(self: *const OwnershipTracker) u64 {
     var it = self.union_holds.iterator();
     while (it.next()) |entry| bytes += entry.value_ptr.bytes;
     return bytes;
+}
+
+test "reference transitions retain optional exact fields through version one JSONL" {
+    var storage: [3]Record = undefined;
+    var recorder = Recorder.init(7, &storage);
+    for ([_]Kind{ .reference_acquired, .reference_released, .send_state_settled }, 0..) |kind, i| {
+        _ = recorder.record(i + 1, .{
+            .kind = kind,
+            .refs = if (i == 0) 65535 else 0,
+            .connection = 0xFFFFFF,
+            .generation = 65535,
+            .direction = 1,
+            .slot = 7,
+            .user_data = 0xFFFFFFFFFFFFFFFF,
+            .zc_pending = 128,
+            .zc_failed = 128,
+            .zc_pin = 0,
+        });
+    }
+    var bytes: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try recorder.serialize(&writer);
+    var lines = std.mem.tokenizeScalar(u8, writer.buffered(), '\n');
+    _ = lines.next().?;
+    const Row = struct { kind: []const u8, record: Record };
+    for (recorder.records()) |expected| {
+        const parsed = try std.json.parseFromSlice(Row, std.testing.allocator, lines.next().?, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(expected, parsed.value.record);
+    }
+    try std.testing.expect(recorder.summary().loss_free);
+    _ = recorder.record(4, .{ .kind = .reference_acquired, .refs = null });
+    try std.testing.expectEqual(@as(u64, 1), recorder.summary().dropped);
+    try std.testing.expect(!recorder.summary().loss_free);
 }
 
 test "raw creator evidence roundtrips and EPERM never proves initial namespace membership" {
