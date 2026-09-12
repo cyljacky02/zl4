@@ -305,7 +305,8 @@ class CaptureTests(unittest.TestCase):
         sampler.close()
 
     def selftest_evidence(self):
-        (self.out / "fixture.stdout").write_text(json.dumps({"tids": [11, 12], "cpus": [2, 3]}))
+        (self.out / "fixture.stdout").write_text(json.dumps({"tids": [11, 12], "cpus": [2, 3],
+            "syscalls": {str(tid): {"return": -1, "errno": 14} for tid in (11, 12)}}))
         lines = [event("sched:sched_process_exec", fields="pid=11 old_pid=11"),
                  event("sched:sched_process_fork", fields="parent_pid=11 child_pid=12")]
         for tid in (11, 12):
@@ -317,11 +318,49 @@ class CaptureTests(unittest.TestCase):
                 lines += [event(name, tid=tid, fields=fields)]
         (self.out / "events.jsonl").write_text("".join(json.dumps(capture.parse_event(line)) + "\n" for line in lines))
 
+    def test_syscall_normalization_preserves_success_and_error_domains(self):
+        for value in (0, 5, 4095, 1 << 40, -4096, -(1 << 63)):
+            with self.subTest(value=value):
+                raw = {"return": value, "errno": 14}
+                self.assertEqual(capture.normalize_syscall("libc", raw),
+                                 capture.normalize_syscall("kernel", value))
+                self.assertEqual(capture.normalize_syscall("kernel", value)["status"], "success")
+                self.assertEqual(raw, {"return": value, "errno": 14})
+        for errno in (1, 14, 4095):
+            self.assertEqual(capture.normalize_syscall("libc", {"return": -1, "errno": errno}),
+                             capture.normalize_syscall("kernel", -errno))
+        for raw in ({"return": -1}, {"return": -1, "errno": None},
+                    {"return": -1, "errno": 0}, {"return": -1, "errno": -14},
+                    {"return": -1, "errno": 4096}, {"return": -1, "errno": "14"},
+                    {"return": -1, "errno": True}, {}, -1):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                capture.normalize_syscall("libc", raw)
+        for value in (True, None, "-14", 1 << 63):
+            with self.assertRaises(ValueError):
+                capture.normalize_syscall("kernel", value)
+
+    def test_selftest_missing_and_mismatched_errno_are_rejected(self):
+        for raw, reason in (({"return": -1, "errno": 13}, "setup-return-mismatch:11"),
+                            ({"return": -1}, "invalid-setup-return:11"),
+                            (None, "invalid-setup-return:11")):
+            self.selftest_evidence()
+            path = self.out / "fixture.stdout"
+            fixture = json.loads(path.read_text())
+            fixture["syscalls"]["11"] = raw
+            path.write_text(json.dumps(fixture))
+            result = capture.verify_selftest(self.out, 11, 0, {"complete": True}, {"loss_free_observed": True})
+            self.assertFalse(result["correctness_selftest_passed"])
+            self.assertIn(reason, result["reasons"])
+
     def test_selftest_requires_actual_fixture_event_evidence(self):
         self.selftest_evidence()
         result = capture.verify_selftest(self.out, 11, 0, {"complete": True}, {"loss_free_observed": True})
         self.assertTrue(result["correctness_selftest_passed"])
         self.assertFalse(result["validation_row"])
+        row = result["syscall_comparisons"][0]
+        self.assertEqual(row["libc_raw"], {"return": -1, "errno": 14})
+        self.assertEqual(row["kernel_raw"], -14)
+        self.assertEqual(row["libc_semantic"], row["kernel_semantic"])
 
     def test_selftest_rejects_missing_migration_or_thread_trace(self):
         self.selftest_evidence()

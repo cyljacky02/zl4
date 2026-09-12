@@ -71,6 +71,16 @@ pub fn build(b: *std.Build) void {
     const collector_test_step = b.step("test-collect", "Run portable external collector tests (not live perf)");
     collector_test_step.dependOn(&collector_tests.step);
     test_step.dependOn(collector_test_step);
+    // One unprivileged read-only host inventory in the Debug Actions job only.
+    // Capability gaps are JSON classifications, not correctness/product gates.
+    // test-collect and local builds never execute the live diagnostic.
+    if (optimize == debug and std.mem.eql(u8, b.graph.environ_map.get("GITHUB_ACTIONS") orelse "", "true")) {
+        const host_preflight = b.addSystemCommand(&.{ python, "-B" });
+        host_preflight.addFileArg(b.path("bench/collect/host_preflight.py"));
+        host_preflight.addArg("--github-actions");
+        host_preflight.has_side_effects = true;
+        test_step.dependOn(&host_preflight.step);
+    }
     const benchmark_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,

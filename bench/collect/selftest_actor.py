@@ -57,7 +57,7 @@ def main():
     if thread.is_alive() or failures:
         raise RuntimeError(str(failures))
     print(json.dumps({"pid": os.getpid(), "tids": sorted(tids), "cpus": cpus,
-                      "syscalls": {tid: value["return"] for tid, value in syscall_results.items()}}), flush=True)
+                      "syscalls": syscall_results}), flush=True)
     return 0
 
 

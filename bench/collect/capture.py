@@ -521,8 +521,36 @@ def _raw_setup(fields, kind):
     return int(match[1]) if match else None
 
 
+def normalize_syscall(source, observation):
+    """Compare semantics, leaving libc and trace observations untouched.
+
+    Linux raw syscall errors occupy [-4095, -1], not all negative values.
+    libc errno is meaningful only on return -1; stale errno on success is
+    retained in the fixture but must not turn a success into a failure.
+    """
+    if source == "libc":
+        if not isinstance(observation, dict):
+            raise ValueError("missing libc return/errno observation")
+        value = observation.get("return")
+    elif source == "kernel":
+        value = observation
+    else:
+        raise ValueError("unknown syscall return domain")
+    if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+        raise ValueError("invalid signed syscall return")
+    if source == "libc" and value == -1:
+        errno = observation.get("errno")
+        if type(errno) is not int or not 1 <= errno <= 4095:
+            raise ValueError("missing or malformed libc failure errno")
+        return {"status": "failure", "errno": errno}
+    if source == "kernel" and -4095 <= value <= -1:
+        return {"status": "failure", "errno": -value}
+    return {"status": "success", "return": value}
+
+
 def verify_selftest(out, pid, code, captured, decoded):
     reasons = []
+    comparisons = []
     if not captured["complete"] or not decoded["loss_free_observed"] or code != 0:
         reasons.append("capture-loss-decode-or-fixture-failure")
     try:
@@ -577,9 +605,21 @@ def verify_selftest(out, pid, code, captured, decoded):
                     reasons.append("wrong-setup-arguments:%d" % tid)
                 if exit_ns < enter_ns:
                     reasons.append("setup-exit-before-entry:%d" % tid)
-                expected = fixture.get("syscalls", {}).get(str(tid), -14)
-                if ret != int(expected):
-                    reasons.append("setup-return-mismatch:%d" % tid)
+                observed = fixture.get("syscalls", {}).get(str(tid))
+                comparison = {"tid": tid, "libc_raw": observed, "kernel_raw": ret}
+                comparisons.append(comparison)
+                try:
+                    comparison["libc_semantic"] = normalize_syscall("libc", observed)
+                    comparison["kernel_semantic"] = normalize_syscall("kernel", ret)
+                except ValueError as exc:
+                    comparison["error"] = str(exc)
+                    reasons.append("invalid-setup-return:%d" % tid)
+                else:
+                    if comparison["libc_semantic"] != comparison["kernel_semantic"]:
+                        reasons.append("setup-return-mismatch:%d" % tid)
+                    elif comparison["kernel_semantic"]["status"] != "failure":
+                        # This particular fixture intentionally supplies NULL params.
+                        reasons.append("unexpected-setup-success:%d" % tid)
         if not tids.issubset(woken):
             reasons.append("missing-actor-wakeup")
         if not seen[pid]["sched:sched_process_exec"]:
@@ -589,6 +629,7 @@ def verify_selftest(out, pid, code, captured, decoded):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         reasons.append("invalid-fixture-evidence:" + str(exc))
     return {"correctness_selftest_passed": not reasons, "reasons": reasons,
+            "syscall_comparisons": comparisons,
             "validation_row": False, "full_a6": "prerequisite-blocked"}
 
 

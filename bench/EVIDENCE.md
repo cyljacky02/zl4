@@ -569,6 +569,15 @@ raw fork/exit/exec records, TID reuse, and newborn/short-lived thread events
 remain in the archive. There is not yet an offline lifetime/assignment join.
 Compat-ABI targets are not established by the native syscall filter.
 
+The correctness fixture preserves libc `return` and `errno` per thread;
+raw trace returns remain in the retained events. Self-test comparisons normalize
+libc `-1` with a positive errno and kernel returns in `[-4095, -1]` into
+`failure + errno`, otherwise `success + return`. Stale errno on success is
+not a failure. Missing/malformed failure errno or mismatched observations reject
+the comparison; no default EFAULT is fabricated. `selftest.json` retains both
+raw observations and the semantic comparison. This repairs the earlier
+libc/raw-kernel return-domain mismatch, not creator attestation or A7 admission.
+
 Every roughly 50 ms, all current threads of each roster PID are enumerated.
 Task stat, status (UID/GID/capabilities/affinity), limits and effective affinity
 observations are bracketed by MONOTONIC/realtime/BOOTTIME clocks. Start ticks
