@@ -62,6 +62,14 @@ pub fn build(b: *std.Build) void {
 
     const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
     const test_step = b.step("test", "Run proxy, portable evidence, and benchmark tests");
+    // Python is a test-only dependency; never part of the production artifact.
+    const kernel_tool_step = b.step("test-kernel-tools", "Run portable Python kernel-tool tests");
+    const python = if (b.graph.host.result.os.tag == .windows) "python" else "python3";
+    const kernel_tools = b.addSystemCommand(&.{ python, "-B", "-m", "unittest", "discover", "-s" });
+    kernel_tools.addDirectoryArg(b.path("bench/kernel"));
+    kernel_tools.addArgs(&.{ "-p", "test_*.py", "-v" });
+    kernel_tool_step.dependOn(&kernel_tools.step);
+    test_step.dependOn(kernel_tool_step);
     const benchmark_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,
@@ -112,6 +120,43 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(kernel_qualification_tests).step);
+    const kernel_send_accounting = b.addTest(.{
+        .filters = &.{"accounting"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/kernel/selftest.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    evidence_test_step.dependOn(&b.addRunArtifact(kernel_send_accounting).step);
+    const kernel_send_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/kernel/selftest.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_compile_step.dependOn(&kernel_send_tests.step);
+    const kernel_send_step = b.step("kernel-send-selftest", "Build Linux send correctness child; run only on Linux");
+    if (target.result.os.tag == .linux) {
+        const kernel_send = b.addExecutable(.{
+            .name = "kernel-send-selftest",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/kernel/selftest.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const install_child = b.addInstallArtifact(kernel_send, .{});
+        kernel_send_step.dependOn(&install_child.step);
+        test_compile_step.dependOn(&kernel_send.step);
+        if (b.graph.host.result.os.tag == .linux) {
+            // Executable JSONL is safe here; zig test --listen must not run
+            // the stdout-emitting Linux fixture. Missing capability fails.
+            const run_child = b.addRunArtifact(kernel_send);
+            run_child.addArg("--selftest");
+            kernel_send_step.dependOn(&run_child.step);
+            test_step.dependOn(&run_child.step);
+        }
+    }
     const analyzer_module = b.createModule(.{
         .root_source_file = b.path("bench/evidence.zig"),
         .target = b.graph.host,

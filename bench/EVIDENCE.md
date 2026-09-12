@@ -521,6 +521,58 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
+## A2/B7 narrow executable probe tooling (PR84 increment)
+
+`bench/kernel/resolve.py` resolves each named reviewed source/operand recipe
+using real `readelf`, `objdump`, and `perf probe --definition` subprocesses.
+`bench/kernel/collect.py` rechecks source/image/review hashes and running-kernel
+GNU build ID, checks tracefs/perf access, installs uniquely owned events, and
+records bounded system-wide monotonic perf output with raw formats, loss and
+kprobe-miss diagnostics, durable status and partial-setup cleanup. See
+[`kernel/README.md`](kernel/README.md) for the explicit reviewed profile format,
+commands, trust boundary, archive contract, and exit classes. No matched recipe
+or instruction offsets are shipped. Generated candidates do not establish
+semantic qualification; an external reviewed profile hash and exact generated-
+definition/disassembly hash matches are prerequisites to ARM. Synthetic recipes
+remain blocked by default. `qualification.zig` is still declaration-only.
+
+The separately implemented `bench/kernel/selftest.zig` child is build-wired:
+portable accounting-filter tests join `test-evidence`, target tests and the Linux
+executable join `test-compile`, and Linux aggregate `test` runs the executable
+`kernel-send-selftest --selftest`, not the stdout-emitting zig test runtime
+fixture. `kernel-send-selftest` is also an explicit build/run step (cross-build
+only on Windows). It is send/CQE correctness, not a full live probe self-test;
+Python does not yet launch or reconcile the send child. No charged-page result,
+A7 verifier, Task 4 readiness or product verdict is supplied by this increment.
+
+Executed locally on Windows, Zig 0.16.0:
+
+- `python -m unittest discover -s bench/kernel -p 'test_*.py'`: 19 tests pass.
+  These inject subprocess/tracefs behavior and exercise real temporary-file
+  archives; they are not fake kernel measurements or live acceptance.
+- Both Python `--help` commands execute. Real negative resolver `--preflight`
+  exits 2 (`environment-capability-blocker`: `readelf` unavailable); collector
+  `--preflight` with absent resolved evidence exits 3
+  (`unqualified-sites/evidence-prerequisite-blocker`). Both retain status under
+  `.zig-cache/kernel-{resolve,collect}-preflight-negative`.
+- `zig build test-evidence` and `zig build test-evidence -Drelease=true` succeed,
+  including the child's three portable accounting tests.
+- `zig test bench/kernel/selftest.zig -target x86_64-linux --test-no-exec`
+  succeeds in Debug and with `-OReleaseFast`.
+- `zig build kernel-send-selftest -Dtarget=x86_64-linux` succeeds, also with
+  `-Drelease=true`; `zig build test-compile -Dtarget=x86_64-linux` succeeds.
+- `zig build test-kernel-tools` reports `python3 unavailable` on this Windows
+  host; it did **not** run Python. The explicit `python` invocation above did.
+  Where `python3` is available, aggregate `zig build test` depends on these
+  Python tests. Python is a test-only dependency, never a production input.
+
+Unexecuted: real DWARF resolution, live attach/capture/cleanup, runtime kernel
+binding, the Linux send child, and known-length charged-page reconciliation.
+No local Linux environment, matched debug/source image, or reviewed instruction
+recipe exists. Every Python terminal status explicitly leaves live self-test
+`not-run` and acceptance `not-established`, even when raw capture succeeds.
+Missing evidence cannot become a clean charge observation or a row pass.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real
