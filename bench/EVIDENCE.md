@@ -545,6 +545,121 @@ exists in this subset. Full integration remains blocked on those producers.
 Earlier Lane 4 commit wording mentioning namespace errors was inaccurate: only
 task-stat read/parse failures are observed here.
 
+## External perf capture foundation (PR85 increment; incomplete A5/B6/A6)
+
+`bench/collect/capture.py` is a Python 3 standard-library executable external
+collector. It owns a bounded `perf record --all-cpus --clockid mono` child, not
+a proxy launcher or supervisor. An explicit existing PID roster is required
+for `capture`; the collector adds itself. It never signals an actor, stops
+recording because an actor died, or clears pending state on death. Only the
+separately named correctness `selftest_actor.py` child is launched by `selftest`.
+No proxy source, userspace publisher, A7 verifier, or workflow is changed.
+
+The fresh mode-0700 collector directory archives commands, perf version,
+`perf.data`, complete record/script/raw-dump stdout and stderr, runtime event
+format text and IDs, and before/after all-online/possible CPU lists, boot ID,
+collector status, kernel command line and interrupt observations. Required
+tracepoints are scheduler switch/wakeup/wakeup-new/fork/exec/exit and raw
+syscall entry/exit filtered to native `io_uring_setup` (425 on x86_64/aarch64;
+other ABIs are refused). io_uring submit/completion events are selected only
+when runtime format fields include context/request/user_data and opcode or
+result/flags respectively; unsupported optional formats remain explicit.
+System-wide capture is **not restricted to assigned CPUs or initial TIDs**:
+raw fork/exit/exec records, TID reuse, and newborn/short-lived thread events
+remain in the archive. There is not yet an offline lifetime/assignment join.
+Compat-ABI targets are not established by the native syscall filter.
+
+Every roughly 50 ms, all current threads of each roster PID are enumerated.
+Task stat, status (UID/GID/capabilities/affinity), limits and effective affinity
+observations are bracketed by MONOTONIC/realtime/BOOTTIME clocks. Start ticks
+are checked before/after; user/PID/mount/network/cgroup namespace handles are
+opened and retained until collection ends, with fstat device/inode recorded.
+Identity races and inaccessible/dead tasks retain errors, never zero values.
+These are **sampled** observations: a short-lived creator may disappear before
+its namespace can be opened, and credential/namespace changes between polls
+remain unknown. No `/proc/1` membership inference, homemade signature, hash
+as authentication, capability-bypass Boolean, or authenticated host reference
+is supplied. B6 stays blocked on a trusted independent reference and actual
+creator/setup-snapshot correlation.
+
+Each proc/boundary journal record is flushed and fsynced while actors run;
+records already persisted survive actor death. The collector continues through
+the declared duration and owns final perf draining/fsync. SIGINT and error
+cleanup stop only perf; a drain timeout forces perf termination and makes
+capture incomplete. Perf buffering is not synchronous per-event persistence:
+collector/host death or disk failure can still lose an unflushed suffix, and
+missing terminal files must not be accepted. Existing output directories are
+refused. Raw output can be large on busy hosts; duration is limited to
+0.5–120 seconds (selftest adds one second for fixture exit capture), not a
+disk-size or kernel-I/O latency guarantee.
+
+Both `perf script --ns` and `perf script -D` must decode successfully. Unknown
+nonempty event lines, empty captures, loss records (`PERF_RECORD_LOST` and
+`LOST_SAMPLES`), loss/corruption warnings, nonzero exits, and forced kills
+prevent positive transport evidence. Full diagnostic files are retained.
+`events.jsonl` preserves exact integer monotonic nanoseconds, CPU, PID/TID,
+event name and raw event fields; `setup-attempts.jsonl` is the unpaired raw
+setup entry/exit subset, including failed/retried attempts. It is **not** an
+identity-resolved creator attestation. No parsed line is a slot release.
+`loss_free_observed` describes the decoded transport checks only, not complete
+row coverage or a proof that unavailable records existed in the first place.
+
+Preflight keeps environment/tool/permission/tracepoint errors separate from
+missing audited kernel source/account-release probe, exact-binary userspace
+live-state descriptor, and independently authenticated host namespace reference.
+With available tooling it performs a 0.5-second real owned perf permission
+probe and archives it. `preflight` (also spelled `--preflight`) still exits 2
+because complete prerequisites are missing. `capture` exit 0 means transport
+checks completed only; `validation_ready` is always false. There is no usable
+exact-binary descriptor in this increment and no unused publisher is added.
+**Initial actor scheduling state and component progress remain missing, so
+whole-interval A5 coverage remains incomplete even after a clean capture.**
+Scheduling plus liveness is not component health. io_uring kernel completion
+history is kernel-only: it is neither version-matched charged-page accounting,
+userspace slot/pin release, nor full A6 hard-stop pending-notification history.
+Full A6 remains prerequisite-blocked, never inferred from process exit.
+
+Portable correctness (no privileges and no live perf):
+
+```sh
+python3 -B -m unittest discover -s bench/collect -p 'test_*.py' -v
+zig build test-collect
+```
+
+`zig build test` also runs this portable suite (host `python` on Windows,
+`python3` elsewhere). On Windows/Python 3.12.10/Zig 0.16.0, the injected suite
+and `zig build test-collect` each executed 35 tests, zero skips. These fixtures
+exercise parser failures, loss, timeout/interrupt/spawn cleanup, retained
+namespace handles, PID reuse, actor death, exclusive output, and positive and
+negative synthetic selftest inputs. Passing them does **not** prove live
+Linux capture, permissions, event-format compatibility, or a validation row.
+
+Separately authorized privileged **correctness-only** live commands on Linux
+(use a fresh output path for every attempt; do not overwrite failures):
+
+```sh
+sudo python3 bench/collect/capture.py --preflight --output /absolute/new-preflight
+sudo python3 bench/collect/capture.py selftest --duration 3 --output /absolute/new-selftest
+# Existing actors only; this command does not launch or supervise targets:
+sudo python3 bench/collect/capture.py capture --duration 10 --actor 123 --actor 456 --output /absolute/new-capture
+```
+
+The real selftest creates only the narrowly named fixture, exercises exec,
+newborn thread creation, wakeups, scheduling on two effective-affinity CPUs,
+and deliberately invalid raw `io_uring_setup` entry/exit in each fixture thread.
+A positive result requires actual captured fixture events, both CPUs for each
+thread, fork/exec/wakeup/exit, exactly one setup entry/exit per thread, and no
+observed transport loss or parse failure. A delay after spawning perf is **not**
+an arming handshake; missing events reject the test. It requires two usable
+CPUs. Missing perf rights or tracepoints is a nonzero failure, never a skip/pass.
+No positive live selftest has been run locally (Windows host). A positive
+selftest would establish this narrow capture fixture only, not A5 health,
+B6 authentication, kernel notification accounting, full A6, Task 4, or any
+product/default decision. Production acceptance additionally needs a reviewed
+arming/coverage protocol, hotplug/lifetime/reuse/assignment joins, continuous
+health/progress, source-matched probes, exact-binary live-state semantics,
+creator attestation and A7 integration; none is supplied by this increment.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real

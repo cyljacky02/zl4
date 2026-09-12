@@ -62,6 +62,15 @@ pub fn build(b: *std.Build) void {
 
     const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
     const test_step = b.step("test", "Run proxy, portable evidence, and benchmark tests");
+    // Portable injected collector tests only. Privileged live perf selftest is
+    // deliberately a separate manual command, never a silently skipped pass.
+    const python = if (b.graph.host.result.os.tag == .windows) "python" else "python3";
+    const collector_tests = b.addSystemCommand(&.{ python, "-B", "-m", "unittest", "discover", "-s" });
+    collector_tests.addDirectoryArg(b.path("bench/collect"));
+    collector_tests.addArgs(&.{ "-p", "test_*.py", "-v" });
+    const collector_test_step = b.step("test-collect", "Run portable external collector tests (not live perf)");
+    collector_test_step.dependOn(&collector_tests.step);
+    test_step.dependOn(collector_test_step);
     const benchmark_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,

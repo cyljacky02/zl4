@@ -1,0 +1,348 @@
+"""Portable injected fixtures: these are NOT a privileged live perf selftest."""
+import json
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import capture
+
+
+def stat(tid, start=123, cpu=7, comm="a tricky ) name"):
+    fields = ["S"] + ["0"] * 36
+    fields[19] = str(start)
+    fields[36] = str(cpu)
+    return "%d (%s) %s" % (tid, comm, " ".join(fields))
+
+
+def event(name="sched:sched_switch", tid=11, cpu=2, fields="prev_pid=0 prev_state=R next_pid=11"):
+    return " fixture 11/%d [%03d] 123.000000007: %s: %s\n" % (tid, cpu, name, fields)
+
+
+class FakePerf:
+    def __init__(self, code=0, alive=True, timeout=False):
+        self.pid = 900
+        self.code = code
+        self.alive = alive
+        self.timeout = timeout
+        self.signals = []
+        self.killed = False
+
+    def poll(self):
+        return None if self.alive else self.code
+
+    def send_signal(self, value):
+        self.signals.append(value)
+        if not self.timeout:
+            self.alive = False
+
+    def wait(self, timeout):
+        if self.timeout and not self.killed:
+            raise subprocess.TimeoutExpired("perf", timeout)
+        self.alive = False
+        return -9 if self.killed else self.code
+
+    def kill(self):
+        self.killed = True
+
+
+class NullSampler:
+    instances = []
+
+    def __init__(self, actors, journal):
+        self.actors, self.journal = actors, journal
+        self.closed = False
+        self.instances.append(self)
+
+    def sample(self):
+        self.journal.put({"kind": "fixture-observation"})
+
+    def close(self):
+        self.closed = True
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+        self.report = {"perf": "/fixture/perf", "setup_syscall": 425,
+                       "events": {name: {"usable": True} for name in capture.REQUIRED}}
+
+    def run_record(self, perf=None, on_started=None, popen=None):
+        perf = perf or FakePerf()
+        def spawn(argv, stdout, stderr):
+            (self.out / "perf.data").write_bytes(b"synthetic perf")
+            return perf
+        with mock.patch.object(capture, "boundary", return_value={"fixture": True}):
+            result = capture.record(self.out, self.report, [11], 0.001,
+                                    popen=popen or spawn, sampler_type=NullSampler,
+                                    on_started=on_started)
+        self.assertTrue(NullSampler.instances[-1].closed)
+        return result
+
+    def run_decode(self, text=None, dump="PERF_RECORD_SAMPLE\n", stderr="", code=0):
+        (self.out / "record.stderr").write_text("")
+        def run(argv, stdout, stderr, timeout):
+            is_dump = "-D" in argv
+            stdout.write((dump if is_dump else (event() if text is None else text)).encode())
+            stderr.write(self.decode_stderr.encode())
+            return subprocess.CompletedProcess(argv, code)
+        self.decode_stderr = stderr
+        return capture.decode(self.out, self.report, run=run)
+
+    def test_exact_nanoseconds_and_raw_fields(self):
+        row = capture.parse_event(event())
+        self.assertEqual(row["monotonic_ns"], 123000000007)
+        self.assertEqual(row["cpu"], 2)
+        self.assertEqual(row["tid"], 11)
+        self.assertEqual(row["fields"], "prev_pid=0 prev_state=R next_pid=11")
+
+    def test_short_fraction_and_wide_identity(self):
+        row = capture.parse_event("x 400000/400001 [1024] 42.1: raw_syscalls:sys_exit: NR 425 = -1\n")
+        self.assertEqual(row["monotonic_ns"], 42100000000)
+        self.assertEqual(row["tid"], 400001)
+
+    def test_malformed_event_rejected(self):
+        for text in ("", "garbage", event().replace("123.000000007", "123.0000000007")):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                capture.parse_event(text)
+
+    def test_format_array_fields(self):
+        self.assertEqual(capture.format_fields("field:unsigned long args[6]; offset:8;\nfield:int id;"), {"id", "args"})
+
+    def test_stat_complex_comm(self):
+        self.assertEqual(capture.stat_identity(stat(11), 11), {"start_ticks": 123, "last_processor": 7})
+
+    def test_stat_identity_and_short_input_rejected(self):
+        for text in (stat(12), "11 (x) S", "11 broken"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                capture.stat_identity(text, 11)
+
+    def test_all_cpu_command_never_filters_to_actor_or_assignment(self):
+        argv = capture.record_command(self.report, self.out)
+        self.assertIn("--all-cpus", argv)
+        self.assertEqual(argv[argv.index("--clockid") + 1], "mono")
+        self.assertNotIn("-p", argv)
+        self.assertNotIn("-C", argv)
+        self.assertNotIn("--", argv)  # no launched target command
+        self.assertEqual(argv.count("--filter"), 2)
+
+    def test_disabled_optional_event_not_armed(self):
+        self.report["events"]["io_uring:io_uring_complete"] = {"usable": False}
+        self.assertNotIn("io_uring:io_uring_complete", capture.record_command(self.report, self.out))
+
+    def test_preflight_environment_separate_from_prerequisites(self):
+        report = capture.environment(self.out, which=lambda _: None, system=lambda: "Windows", trace_roots=[])
+        classes = {e["class"] for e in report["environment_errors"]}
+        self.assertIn("tool-unavailable", classes)
+        self.assertIn("platform-unavailable", classes)
+        self.assertEqual(report["prerequisite_blockers"], capture.PREREQUISITES)
+        self.assertFalse(report["validation_ready"])
+
+    def test_runtime_format_missing_fields_is_unusable(self):
+        root = self.out / "trace"
+        for name in capture.REQUIRED:
+            folder = root.joinpath(*name.split(":"))
+            folder.mkdir(parents=True)
+            (folder / "id").write_text("123")
+            (folder / "format").write_text("field:int id; offset:0;")
+        report = capture.environment(self.out, which=lambda _: None, system=lambda: "Linux", trace_roots=[root])
+        self.assertFalse(report["events"]["sched:sched_switch"]["usable"])
+        self.assertIn("prev_pid", report["events"]["sched:sched_switch"]["missing_fields"])
+        self.assertEqual(report["events"]["sched:sched_switch"]["id"], 123)
+
+    def test_permission_classification(self):
+        (self.out / "record.stderr").write_text("Operation not permitted; perf_event_paranoid")
+        self.assertEqual(capture.permission_class(self.out), "permission")
+
+    def test_owned_perf_shutdown_and_boundaries(self):
+        perf = FakePerf()
+        result = self.run_record(perf)
+        self.assertTrue(result["complete"])
+        self.assertEqual(perf.signals, [signal.SIGINT])
+        rows = [json.loads(s) for s in (self.out / "observations.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["kind"], "boundary-before")
+        self.assertEqual(rows[-1]["kind"], "boundary-after")
+        self.assertEqual(rows[-1]["pending_state"], "unchanged-unknown")
+        self.assertEqual(result["whole_interval_coverage"], "incomplete")
+        self.assertEqual(result["full_a6"], "prerequisite-blocked")
+
+    def test_perf_early_exit_is_not_complete(self):
+        result = self.run_record(FakePerf(alive=False))
+        self.assertFalse(result["complete"])
+        self.assertIn("before capture deadline", result["error"])
+
+    def test_interruption_stops_owned_perf_and_retains_artifacts(self):
+        perf = FakePerf()
+        def interrupt():
+            raise KeyboardInterrupt()
+        result = self.run_record(perf, on_started=interrupt)
+        self.assertFalse(result["complete"])
+        self.assertEqual(perf.signals, [signal.SIGINT])
+        self.assertTrue((self.out / "capture.json").exists())
+
+    def test_spawn_failure_still_writes_final_boundary(self):
+        def fail(*args, **kwargs):
+            raise PermissionError("fixture denied")
+        result = self.run_record(popen=fail)
+        self.assertFalse(result["complete"])
+        self.assertIn("PermissionError", result["error"])
+        self.assertTrue((self.out / "capture.json").exists())
+
+    def test_timeout_kill_is_incomplete(self):
+        perf = FakePerf(timeout=True)
+        result = self.run_record(perf)
+        self.assertFalse(result["complete"])
+        self.assertTrue(perf.killed)
+        self.assertTrue(result["perf_exit"]["forced_kill"])
+
+    def test_stop_does_not_signal_exited_child(self):
+        perf = FakePerf(alive=False)
+        capture.stop_owned(perf)
+        self.assertEqual(perf.signals, [])
+
+    def test_decode_retains_fork_exit_reuse_and_raw_setup(self):
+        text = event("sched:sched_process_fork", fields="parent_pid=11 child_pid=12")
+        text += event("raw_syscalls:sys_enter", tid=12, fields="NR 425 (1, 0)")
+        text += event("sched:sched_process_exit", tid=12, fields="pid=12")
+        text += event("raw_syscalls:sys_exit", tid=12, fields="NR 425 = -14")
+        text += event("sched:sched_process_fork", fields="parent_pid=11 child_pid=12")
+        result = self.run_decode(text=text)
+        self.assertTrue(result["loss_free_observed"])
+        self.assertEqual(result["event_count"], 5)
+        attempts = [json.loads(s) for s in (self.out / "setup-attempts.jsonl").read_text().splitlines()]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1]["fields"], "NR 425 = -14")
+        self.assertEqual(attempts[0]["tid"], 12)
+
+    def test_lost_records_reject_positive_transport(self):
+        result = self.run_decode(dump="PERF_RECORD_LOST 0x123: lost 9\n")
+        self.assertFalse(result["loss_free_observed"])
+        self.assertTrue(result["loss_diagnostics"])
+
+    def test_lost_samples_rejected(self):
+        self.assertFalse(self.run_decode(dump="PERF_RECORD_LOST_SAMPLES 2\n")["loss_free_observed"])
+
+    def test_loss_warning_in_stderr_rejected(self):
+        self.assertFalse(self.run_decode(stderr="lost 3 chunks\n")["loss_free_observed"])
+
+    def test_malformed_decode_line_is_not_ignored(self):
+        result = self.run_decode(text=event() + "unparsed record\n")
+        self.assertFalse(result["loss_free_observed"])
+        self.assertEqual(result["parse_errors"], 1)
+
+    def test_empty_successful_script_not_positive(self):
+        self.assertFalse(self.run_decode(text="")["loss_free_observed"])
+
+    def test_empty_raw_dump_not_positive(self):
+        self.assertFalse(self.run_decode(dump="")["loss_free_observed"])
+
+    def test_nonzero_decode_not_positive(self):
+        self.assertFalse(self.run_decode(code=1)["loss_free_observed"])
+
+    def test_unselected_event_not_positive(self):
+        self.assertFalse(self.run_decode(text=event("unexpected:event"))["loss_free_observed"])
+
+    def test_decode_timeout_is_retained(self):
+        (self.out / "record.stderr").write_text("")
+        def timeout(*args, **kwargs):
+            raise subprocess.TimeoutExpired("fixture perf script", 120)
+        result = capture.decode(self.out, self.report, run=timeout)
+        self.assertFalse(result["loss_free_observed"])
+        self.assertIn("script_error", result)
+        self.assertTrue((self.out / "decode.json").exists())
+
+    def test_output_never_overwritten(self):
+        capture.durable_json(self.out / "x.json", {"first": True})
+        with self.assertRaises(FileExistsError):
+            capture.durable_json(self.out / "x.json", {"second": True})
+        self.assertEqual(json.loads((self.out / "x.json").read_text()), {"first": True})
+
+    def test_actor_disappearance_does_not_clear_pending(self):
+        journal = mock.Mock()
+        sampler = capture.ProcSampler([111], journal, root=self.out)
+        sampler.sample()
+        row = journal.put.call_args.args[0]
+        self.assertEqual(row["kind"], "actor-unavailable")
+        self.assertEqual(row["pending_state"], "unchanged-unknown")
+        sampler.close()
+
+    def test_namespace_fd_retained_across_death_and_closed(self):
+        task = self.out / "11" / "task" / "11"
+        (task / "ns").mkdir(parents=True)
+        for name in ("user", "pid", "mnt", "net", "cgroup"):
+            (task / "ns" / name).write_text("namespace fixture")
+        for name, value in (("stat", stat(11)), ("status", "CapEff: 0000"), ("limits", "Max locked memory 0 0")):
+            (task / name).write_text(value)
+        journal = mock.Mock()
+        sampler = capture.ProcSampler([11], journal, root=self.out)
+        sampler.sample()
+        row = journal.put.call_args.args[0]
+        self.assertTrue(row["identity_consistent"])
+        self.assertEqual(len(sampler.handles), 5)
+        self.assertTrue(row["namespaces"]["user"]["retained_handle"])
+        # Simulate no longer seeing the actor without removing open Windows files.
+        sampler.actors = [12]
+        sampler.sample()
+        self.assertEqual(len(sampler.handles), 5)
+        sampler.close()
+        self.assertEqual(sampler.handles, {})
+
+    def test_stat_reuse_is_not_identity_consistent(self):
+        sampler = capture.ProcSampler([11], mock.Mock(), root=self.out)
+        original = Path.read_text
+        reads = iter([stat(11, 1), stat(11, 2)])
+        def read(path, *args, **kwargs):
+            if path.name == "stat":
+                return next(reads)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read):
+            sampler.observe(11, 11, self.out)
+        self.assertFalse(sampler.journal.put.call_args.args[0]["identity_consistent"])
+        sampler.close()
+
+    def selftest_evidence(self):
+        (self.out / "fixture.stdout").write_text(json.dumps({"tids": [11, 12], "cpus": [2, 3]}))
+        lines = [event("sched:sched_process_exec", fields="pid=11 old_pid=11"),
+                 event("sched:sched_process_fork", fields="parent_pid=11 child_pid=12")]
+        for tid in (11, 12):
+            lines += [event("sched:sched_wakeup", fields="pid=%d target_cpu=2" % tid)]
+            for cpu in (2, 3):
+                lines += [event(tid=tid, cpu=cpu, fields="next_pid=%d" % tid)]
+            for name in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit", "sched:sched_process_exit"):
+                fields = "NR 425 (1, 0, 0, 0, 0, 0)" if name.endswith("sys_enter") else ("NR 425 = -14" if name.endswith("sys_exit") else "pid=%d" % tid)
+                lines += [event(name, tid=tid, fields=fields)]
+        (self.out / "events.jsonl").write_text("".join(json.dumps(capture.parse_event(line)) + "\n" for line in lines))
+
+    def test_selftest_requires_actual_fixture_event_evidence(self):
+        self.selftest_evidence()
+        result = capture.verify_selftest(self.out, 11, 0, {"complete": True}, {"loss_free_observed": True})
+        self.assertTrue(result["correctness_selftest_passed"])
+        self.assertFalse(result["validation_row"])
+
+    def test_selftest_rejects_missing_migration_or_thread_trace(self):
+        self.selftest_evidence()
+        path = self.out / "events.jsonl"
+        path.write_text("\n".join(line for line in path.read_text().splitlines() if json.loads(line)["cpu"] != 3))
+        result = capture.verify_selftest(self.out, 11, 0, {"complete": True}, {"loss_free_observed": True})
+        self.assertFalse(result["correctness_selftest_passed"])
+        self.assertIn("missing-actual-scheduling-migration:12", result["reasons"])
+
+    def test_selftest_rejects_loss_even_with_all_fixture_events(self):
+        self.selftest_evidence()
+        result = capture.verify_selftest(self.out, 11, 0, {"complete": True}, {"loss_free_observed": False})
+        self.assertFalse(result["correctness_selftest_passed"])
+
+    def test_cli_invalid_roster_or_duration_has_no_output(self):
+        for args in (["capture"], ["capture", "--actor", "0"], ["capture", "--actor", "1", "--actor", "1"],
+                     ["capture", "--actor", "1", "--duration", "nan"], ["selftest", "--actor", "1"]):
+            with self.subTest(args=args), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                capture.main([*args, "--output", str(self.out / "not-created")])
+            self.assertFalse((self.out / "not-created").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
