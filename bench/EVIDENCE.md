@@ -98,67 +98,6 @@ connection. A missing or wrong-kind token is counted as uncorrelated evidence.
 No new cancellation sites are added: reference-driven zero-copy notifications
 remain deliberately uncancelled under ADR-0006.
 
-## Lane 1: A1/A4 producers and fixtures (not Linux-established)
-
-`send_selected` now maps the **prepared SQE's `opcode`** in the Linux adapter
-and retains that SQE's exact `user_data`; it is not a second inference from
-chain shape. Like `cancel_submitted`, selection means prepared, not submitted
-or kernel-executed. The recorded payload length is the actual prepared length,
-including first-buffer fallback when the scatter/gather context is exhausted.
-
-The existing optional `Event.refs` carries transition-local post-acquire and
-post-terminal-release snapshots in additive `reference_acquired` and
-`reference_released` records. Connect, receive, send and async-close preparation
-and terminal completion are instrumented. Each names the exact prepared or
-completed `user_data`. `send_state_settled` records post-completion pending,
-failed and pin bitmaps and refs before re-kick, receive rearm or connection
-recycling, including partial, notification and every send-error branch. Existing
-pre-completion snapshots remain in their original phase. `connection_free`
-reads the actual zero reference count before recycling. Raw TCP completions
-borrow refs only from an in-bounds, generation-matching, non-free connection;
-stale completions retain null. Cancel tokens never borrow target refs.
-All new producer evaluation is compile-time evidence-gated; no connection
-fields, production defaults or forwarding policy were added.
-
-The `worker.test.` filter already used by `test.yml` includes two new fixtures:
-
-- A real nonblocking loopback TCP pair and io_uring, deterministic one-buffer
-  SEND_ZC and two-buffer SENDMSG_ZC, inspection of the same SQE's opcode, fd,
-  user_data, payload address/length or iovec addresses/lengths before submission,
-  byte verification and exact CQE correlation. Real notification CQEs are
-  copied out but withheld from dispatch to fill every slot, exercise slot 3/7,
-  and force all-slots copying. An exhausted SendCtx control submits only the
-  first buffer (its unsubmitted suffix is explicitly discarded by the fixture),
-  and zero-copy-disabled controls cover SEND and SENDMSG. Each accept/drain wait
-  has a five-second deadline. Owed notifications are eventually dispatched via
-  `dispatchBatch`; retained refs prevent closing/free and pool reuse until then.
-- A **synthetic**, never-submitted completion matrix for partial/full sends,
-  EINTR, ENOMEM, EINVAL without usage reporting, EPIPE and ECANCELED, with and
-  without F_MORE. It checks pre-completion versus settled snapshots, reference
-  continuity, pending-notification retention, final free and recorder capacity.
-  This is not real memlock refusal or fallback-recovery evidence.
-
-Existing fixture expectations account for the extra transition records; stale
-fixtures check absent raw refs. Worker Event round-trips and a portable JSONL
-fixture retain the additive kinds, exact optional refs and identities, including
-maximum-width integers. The analyzer already parses the shared Event/Kind type
-and ignores non-ownership transition kinds; no analyzer or A7 admission change
-was needed. These producers do **not** provide complete analyzer lifecycle
-reconciliation: user_data may repeat for successive operations (and both close
-SQEs already share a token), so tokens alone are not unique operation instances.
-Recorder loss-free status remains only recorder health.
-
-Local verification on Windows, Zig 0.16.0: `zig fmt` on the four changed Zig
-files; `zig build test-evidence --summary all` and the same command with
-`-Drelease=true` each report **121/121 passed** (26 recorder/tracker, 27 request,
-9 payload, 49 manifest, 10 analyzer). `zig build test-compile
--Dtarget=x86_64-linux --summary all`, Debug and `-Drelease=true`, each succeeds
-in all 11 build steps, including four/eight-slot, evidence-off/on proxy tests.
-No local Linux test ran; there is no Linux runtime, red/green runtime result,
-CI dispatch or validation row for this slice. Cross-compilation is not a claim
-of correctness. Kernel-accounting, NIC timing, complete lifecycle analysis,
-A7 verifier admission and product decisions remain outside Lane 1.
-
 ## Ownership Semantics
 
 A buffer's category describes its post-event retention: `zc_held` if a whole
@@ -582,88 +521,156 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
-## A3 strict FIN producer (Lane 2, not A7 admission)
+## A2/B7 narrow executable probe tooling (PR84 increment)
 
-`bench/fin.zig` supplies portable option validation, deterministic connection/
-absolute-offset payloads, exact initial-read/pause accounting, and checked
-version-1 client output. `slowread <target>` now defaults to 10 connections,
-8 MiB each, exactly 128 KiB initially read, and a 6000 ms no-read pause.
-Explicit syntax remains `slowread <target> <connections> <bytes> <pause_ms>
-fin`; malformed, overflowing, zero, invalid and trailing FIN arguments fail
-before socket setup. RST/hold retain the legacy parser and transport.
+`bench/kernel/resolve.py` resolves each named reviewed source/operand recipe
+using real `readelf`, `objdump`, and `perf probe --definition` subprocesses.
+`bench/kernel/collect.py` rechecks source/image/review hashes and running-kernel
+GNU build ID, checks tracefs/perf access, installs uniquely owned events, and
+records bounded system-wide monotonic perf output with raw formats, loss and
+kprobe-miss diagnostics, durable status and partial-setup cleanup. See
+[`kernel/README.md`](kernel/README.md) for the explicit reviewed profile format,
+commands, trust boundary, archive contract, and exit classes. No matched recipe
+or instruction offsets are shipped. Generated candidates do not establish
+semantic qualification; an external reviewed profile hash and exact generated-
+definition/disassembly hash matches are prerequisites to ARM. Synthetic recipes
+remain blocked by default. `qualification.zig` is still declaration-only.
 
-`bench/fin_linux.zig` is a separate bounded nonblocking pump. Its 60-second
-MONOTONIC deadline begins before allocation/connect setup. Each iteration does
-at most one bounded send/read per connection; sending continues during the
-read pause. It uses checked SO_ERROR after asynchronous connect, MSG_NOSIGNAL,
-checked shutdown exactly once after all bytes are sent, and actual read-zero
-EOF after all bytes verify. HUP is never EOF. EINTR/EAGAIN yield to the next
-deadline check; shutdown EINTR fails rather than repeating an ambiguous call.
-The loop uses checked poll (one millisecond maximum sleep), not epoll, so it
-has no registration/rearm operations to lose. No descriptors are included in
-the sleep poll, preventing paused HUP from creating a hot loop. This is a
-correctness producer, not a low-overhead performance claim.
+The separately implemented `bench/kernel/selftest.zig` child is build-wired:
+portable accounting-filter tests join `test-evidence`, target tests and the Linux
+executable join `test-compile`, and Linux aggregate `test` runs the executable
+`kernel-send-selftest --selftest`, not the stdout-emitting zig test runtime
+fixture. `kernel-send-selftest` is also an explicit build/run step (cross-build
+only on Windows). It is send/CQE correctness, not a full live probe self-test;
+The local follow-up below adds optional Python child orchestration and offline
+correlation; it has not executed a Linux send/probe attempt. No charged-page
+acceptance, A7 verifier, Task 4 readiness or product verdict is supplied.
 
-`server <target> --fin [connections [bytes [pause_ms]]]` selects the separate
-finite strict backend in `bench/fin_backend.zig`. It accepts the declared
-connection count within its own 60-second deadline, buffers at most 16 KiB per
-connection, applies backpressure, observes read-zero, drains queued echo, then
-checks its half-close. Bytes/pause are client parameters, not backend behavior.
-The ordinary server is unchanged. Backend EOF/shutdown and client EOF/shutdown
-are independently serialized; neither supplies proxy FIN observations or
-infers the other's observations. IDs are local connection/accept indices, not
-an externally correlated actor identity.
+Historical initial-increment verification on Windows, Zig 0.16.0 (not current
+local-candidate counts; see follow-up below):
 
-Client rows retain sent, actual received, consumed/verified bytes, mismatch
-offset, pause/resume, shutdown, EOF, successful local close and failure.
-A peer failure aborts other unfinished streams with an explicit unobserved
-terminal outcome, not an inferred duplicate peer failure. Truncation, excess,
-corruption, incomplete deadline and missing EOF are errors. Transport failures
-are exported with a terminal footer before nonzero return; output write/flush
-failure itself cannot promise a footer and is nonzero. Allocation or clock
-failure may also prevent export; retain stderr/exit status and treat missing
-output as missing, never successful. The footer is accounting, not a row
-verdict. `a3.fin_eof` remains reserved: no A7 manifest/store/registry admission
-or typed verifier changed.
+- `python -m unittest discover -s bench/kernel -p 'test_*.py'`: 19 tests pass.
+  These inject subprocess/tracefs behavior and exercise real temporary-file
+  archives; they are not fake kernel measurements or live acceptance.
+- Both Python `--help` commands execute. Real negative resolver `--preflight`
+  exits 2 (`environment-capability-blocker`: `readelf` unavailable); collector
+  `--preflight` with absent resolved evidence exits 3
+  (`unqualified-sites/evidence-prerequisite-blocker`). Both retain status under
+  `.zig-cache/kernel-{resolve,collect}-preflight-negative`.
+- `zig build test-evidence` and `zig build test-evidence -Drelease=true` succeed,
+  including the child's three portable accounting tests.
+- `zig test bench/kernel/selftest.zig -target x86_64-linux --test-no-exec`
+  succeeds in Debug and with `-OReleaseFast`.
+- `zig build kernel-send-selftest -Dtarget=x86_64-linux` succeeds, also with
+  `-Drelease=true`; `zig build test-compile -Dtarget=x86_64-linux` succeeds.
+- `zig build test-kernel-tools` reports `python3 unavailable` on this Windows
+  host; it did **not** run Python. The explicit `python` invocation above did.
+  Where `python3` is available, aggregate `zig build test` depends on these
+  Python tests. Python is a test-only dependency, never a production input.
 
-Correctness fixtures, not Task 4 rows: six portable FIN tests cover strict
-options, fragmented pattern verification, exact 128 KiB/6000 ms boundaries,
-truncation/excess/corruption, missing EOF, and output failure. Two required
-Linux tests in `bench/bench.zig` each exercise five peers through the production
-client/backend transport pumps: clean echo, corruption, excess, truncation,
-and withheld EOF, over socketpair and ephemeral loopback TCP respectively.
-Their intentionally smaller options are **one connection, 256 KiB, 1024-byte
-initial read, 20 ms pause, 1000 ms deadline** (ephemeral accept setup separately
-bounded at 1000 ms). They assert send progress during the pause and separately
-observed backend EOF/shutdown on success. These values are correctness fixture
-parameters, not the contract defaults. Off Linux only these Linux fixtures
-skip; socket/connect/bind/accept/poll prerequisites fail on Linux. Existing
-direct benchmark tests in test.yml therefore include them without CI edits.
+Unexecuted: real DWARF resolution, live attach/capture/cleanup, runtime kernel
+binding, the Linux send child, and known-length charged-page reconciliation.
+No local Linux environment, matched debug/source image, or reviewed instruction
+recipe exists. Every Python terminal status explicitly leaves live self-test
+`not-run` and acceptance `not-established`, even when raw capture succeeds.
+Missing evidence cannot become a clean charge observation or a row pass.
 
-Local verification on Windows, Zig 0.16.0, base
-`2fc51a6197d1df3af5f4bd6cba94b6829a99dee6` plus this uncommitted slice:
+### PR84 local attempt-lifecycle correction (uncommitted, review still required)
 
-- `zig fmt` and `git diff --check` succeeded.
-- `zig test bench/fin.zig`: **6/6**, Debug and ReleaseFast.
-- `zig build test-evidence`: **126/126**, Debug and ReleaseFast
-  (25 recorder, 27 request including imported payload, 9 standalone payload,
-  6 FIN, 49 manifest, 10 analyzer).
-- Native benchmark Debug: **42 passed, 8 skipped, 0 failed**, 50 total.
-  FIN-filtered ReleaseFast: **7 passed, 2 Linux skips**, 9 total.
-- Full native ReleaseFast still crashes with exit 5 at the existing armed
-  admission test; the separately selected existing unarmed admission test also
-  crashes with exit 5. The supplied handoff identifies both as reproduced at
-  b27; that baseline reproduction was not repeated in this lane. This is not
-  a Linux waiver or a successful full ReleaseFast benchmark run.
-- Benchmark test and executable Linux x86_64 cross-compilation succeeded in
-  Debug and ReleaseFast. **No Linux runtime test was executed here**. The ten
-  Linux peer cases remain runtime-unestablished until parent verification and
-  the separately authorized no-skip correctness run. No CI was dispatched.
+`bench/kernel/processes.py` replaces helper `communicate()` buffering with bounded
+retained output and finite waits. POSIX cleanup signals the owned group even
+when its leader has exited; timeout/overflow preserves raw captured prefixes and
+an explicit error, classified as observation failure. Windows remains child-only
+and cannot establish descendant cleanup. Its temporary files can exceed the cap
+between polls; only retained returned bytes are capped. See `kernel/README.md`.
 
-No proxy behavior/default, supervisor, runner, Task 4, infrastructure,
-coalescing or product decision changed. The full default-size FIN scenario,
-proxy forwarding, victims, cleanup gates, CPU/health attribution, real kernel
-notification lifetimes and all validation row verdicts remain unestablished.
+The local candidate implements the independently pinned v2 normalization
+profile grammar, exact nanosecond perf parser, and notification/epoch accounting
+ledger. No qualified v2 source/site profile is shipped. Fixed opcode/iovec
+recipes remain mandatory; SENDMSG SQE length is never imported byte length.
+
+Attempt-mode identity is an initialized `AttemptContext` generated immediately
+after CLI parsing, before output/preflight IO. Its cryptographic nonce never
+changes or originates during finalization. The command owns one terminalization
+path after process, post-child tail, perf, and probe cleanup. Partially initialized
+state and typed environment/qualification/observation/implementation/cleanup/gate
+causes remain distinguishable. Missing child images, missing child qualification,
+and an unavailable child launch are typed unestablished causes, not observation
+invalidity. Unavailable output storage cannot promise a durable outcome, even
+though the in-memory identity already exists.
+
+The child now accepts `--selftest --wait-start --attempt-nonce <32 hex>` and
+confirms that nonce plus PID/TID in every raw envelope. Parent-owned pipes,
+live proc PID/TID start times, executable inode/device/hash, and a bounded
+MONOTONIC lifetime enclose parsed operations; raw rows remain retained. The
+ledger requires the explicit expected nonce and this correlation context in
+addition to opcode/recipe/user_data. Kernel records do not contain a nonce or
+starttime. This is deterministic correlation, not source authentication.
+
+Synchronous creator-context events bind to the verified child's PID/TID and
+operation lifetime. Asynchronous unaccount/retirement may execute in another task
+or after child exit: the adapter retains the actual context and joins through a
+notification/allocation epoch originating in that child's verified operation,
+within the bounded captured tail. Retirement cannot introduce a notification;
+duplicate, foreign-epoch, after-tail, or unresolved lifecycle records cannot
+complete reconciliation. This is transitive lifecycle correlation, not proof
+that asynchronous releases executed in the child task.
+
+`attempt.json` is a non-authoritative progress diagnostic and never says complete.
+Single-write `attempt-material.json` also always says `attempt_complete=false`.
+Only the terminal marker, accepted under the publication lock after durable
+terminal publication and pending-marker acknowledgement, can confer completion;
+it binds the immutable material hash, which binds every
+archived input/evidence hash. `read_terminal()` fails closed for missing,
+changed, or durability-poisoned markers. The marker is publication authority,
+not a claim that asynchronous kernel releases ran in the child: release and
+retirement lineage remains joined by notification/allocation epoch and bounded
+MONOTONIC capture time, including events after child exit. Complete local
+correlation still has contract status `unestablished`, never live `pass`.
+Reported publication faults restore persistent pending poison before unlocking;
+readers refuse in-flight or pending publication. A crash after pending removal
+may expose the already-durable terminal. This is not a universal rollback
+promise when storage also refuses failure recording.
+
+Capture-only diagnostics have no attempt context or terminal marker. Recorder
+`perf.stderr` is archived and checked for lost/dropped warnings before capture
+completion; missing samples/incomplete normalization stay archived and reported
+as unestablished;
+malformed records, loss and actual tool failures still fail the command.
+
+Local Windows verification (Zig 0.16.0): explicit Python discovery reports
+**103 tests, 95 passed, 8 skipped**. Tests include command-level early-envelope,
+qualification, pre/post-enable, launch, capture, reconciliation and publication
+faults, original nonce continuity, cleanup precedence, terminal hash binding,
+foreign child identity/nonce/lifetime, and external-release retention. The full
+command pipeline runs through normalization, child parsing, ledger and terminal
+publication over synthetic transport. Four additional real Linux pipe/process
+supervision tests are among the skips; neither those nor proc identity observation
+have executed on Windows. Portable child protocol serialization/options and
+accounting tests are build-wired. `zig build test-evidence` and Linux
+`test-compile`/`kernel-send-selftest` cross-builds succeed in Debug and ReleaseFast.
+`zig build test-kernel-tools` now executes the same 103-test discovery successfully
+on this host (unlike the historical initial-increment invocation above).
+Exact local commands:
+
+```sh
+python -m unittest discover -s bench/kernel -p 'test_attempt*.py'
+python -m unittest discover -s bench/kernel -p test_child_protocol.py
+python -m unittest discover -s bench/kernel -p 'test_*.py'
+zig fmt --check build.zig bench/kernel/selftest.zig
+zig test bench/kernel/selftest.zig --test-filter protocol
+zig build test-evidence
+zig build test-evidence -Drelease=true
+zig build test-compile -Dtarget=x86_64-linux
+zig build test-compile -Dtarget=x86_64-linux -Drelease=true
+zig build kernel-send-selftest -Dtarget=x86_64-linux
+zig build kernel-send-selftest -Dtarget=x86_64-linux -Drelease=true
+zig build test-kernel-tools
+```
+
+All succeed on Windows; Linux binaries are not executed. These are implementation
+checks, not live charge measurements or Linux acceptance.
+Fresh adversarial review and exact-HEAD correctness CI remain outstanding.
 
 ## Remaining Work
 
@@ -690,15 +697,13 @@ It reports direction and union totals, count-peak category composition, and
 independent payload-byte peaks. Its successful status is `structurally_checked`,
 with `lifecycle=unverified`, not `reconciled` or a row pass. It does not yet
 reconcile every submission, notification, partial pin, cancellation, or pause
-correlation; an empty buffer set alone cannot prove those lifecycles complete.
-Lane 1 adds the reference/settled-state producers and deterministic opcode
-fixtures described above, not a lifecycle verifier or Linux establishment.
-Complete TCP state snapshots, pause/receive attribution beyond
+correlation; an empty buffer set alone cannot prove those lifecycles complete. The refcount
+and zero-copy state fields beyond the
+selection/notification snapshots, TCP state snapshots, deterministic opcode
+forcing, pause/receive attribution beyond
 these transition snapshots, complete
-mode-wide generator/deadline records remain incomplete. The A3 producer above
-now supplies strict FIN/EOF fixtures but not runtime establishment or A7
-admission; manifest/milestone capture and verdict classification are limited
-to the separately described A7 foundation.
+mode-wide generator/deadline records, strict FIN/EOF fixtures,
+manifest/milestone capture, and verdict classification remain unimplemented.
 The `rr` request
 trace covers generator-side request attribution only; proxy/backend/collector
 health and request traces for other generator modes still require an external
