@@ -1,0 +1,111 @@
+"""Durable joins of actual capture decode files; no A7 admission or live claims."""
+import json
+from intervals import Lifetimes, cpu_intervals, health_intervals, join_request, gap
+from creator import pair_setups, join_creators
+
+
+def validate_plan(plan):
+    if any(type(plan.get(k)) is not int for k in ("begin_ns", "end_ns")) or plan["begin_ns"] >= plan["end_ns"]:
+        raise ValueError("predeclared MONOTONIC measurement interval required")
+    assignments = plan.get("assignments")
+    if not isinstance(assignments, list) or not assignments:
+        raise ValueError("explicit lifetime assignments required")
+    seen, actor_ids = set(), set()
+    for actor in assignments:
+        identity = actor.get("identity", {})
+        if not actor.get("actor_id") or any(identity.get(k) is None for k in ("boot_id", "procfs_ns", "tgid", "tid", "start_ticks")):
+            raise ValueError("assignment actor/lifetime incomplete")
+        if not actor.get("cpus") or any(type(c) is not int or c < 0 for c in actor["cpus"]):
+            raise ValueError("explicit assigned CPUs required")
+        key = repr(sorted(identity.items()))
+        if key in seen:
+            raise ValueError("duplicate lifetime assignment")
+        seen.add(key)
+        if actor["actor_id"] in actor_ids:
+            raise ValueError("duplicate actor assignment")
+        actor_ids.add(actor["actor_id"])
+
+
+def load_rows(path):
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8") as stream:
+        return [{**json.loads(line), "source_ref": {"file": path.name, "line": number}}
+                for number, line in enumerate(stream, 1) if line.strip()]
+
+
+def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=()):
+    """Health/snapshot adapters may pass raw rows; persist before deriving.
+
+    No production health producer or authenticated host-reference adapter is
+    provided. Missing inputs retain implementation_missing, not unavailability.
+    """
+    from capture import JournalContext
+    events = load_rows(out / "events.jsonl")
+    observations = load_rows(out / "observations.jsonl")
+    health, snapshots, requests = list(health), list(snapshots), list(requests)
+    for filename, rows in (("health-source.jsonl", health), ("creator-source.jsonl", snapshots),
+                           ("request-source.jsonl", requests)):
+        with JournalContext(out / filename) as journal:
+            for row in rows:
+                journal.put(row)
+    health = load_rows(out / "health-source.jsonl")
+    snapshots = load_rows(out / "creator-source.jsonl")
+    requests = load_rows(out / "request-source.jsonl")
+    lifetimes = Lifetimes(observations, events)
+    pairs, gaps = pair_setups(events, lifetimes)
+    creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes)
+    gaps.extend(creator_gaps)
+    unjoined = [{**pair, "kind": "unjoined-native-setup", "reason": "creator-snapshot-missing"}
+                for pair in pairs if not any(pair in join["native_pairs"] for join in creators)]
+    creators.extend(unjoined)
+    intervals = []
+    if plan is None:
+        gaps.append(gap("measurement-and-assignments-not-predeclared", None, None))
+        begin, end = None, None
+    else:
+        validate_plan(plan)
+        begin, end = plan["begin_ns"], plan["end_ns"]
+        boundary_rows = [r for r in observations if r.get("kind") in ("boundary-before", "boundary-after")]
+        bounds = [r["value"]["observations"]["online_cpus"].get("text") for r in boundary_rows]
+        captured = json.loads((out / "capture.json").read_text()) if (out / "capture.json").exists() else {}
+        intervals, cpu_gaps = cpu_intervals(events, lifetimes, plan["assignments"], begin, end,
+                                           decoded["loss_free_observed"] and captured.get("complete", False),
+                                           bounds if len(bounds) == 2 and all(bounds) else None)
+        gaps.extend(cpu_gaps)
+    # These blockers are implementation omissions, never host unavailability.
+    if not health:
+        gaps.append(gap("health-source-implementation_missing", begin, end))
+    gaps.append(gap("live-proxy-publication-adapter-implementation_missing", begin, end))
+    normalized_health = health_intervals(health)
+    request_joins = []
+    if not requests:
+        gaps.append(gap("request-source-implementation_missing", begin, end))
+    if requests and plan is None:
+        raise ValueError("request input requires a join plan")
+    if plan is not None:
+        assignments = plan["assignments"]
+        for row in normalized_health:
+            if (not any(row["actor_id"] == a["actor_id"] and row["identity"] == a["identity"] for a in assignments)
+                    or row["begin_ns"] < begin or row["end_ns"] > end):
+                raise ValueError("health outside plan interval or unknown actor lifetime")
+        coverage = join_request({"begin_ns": begin, "end_ns": end}, assignments, intervals, normalized_health, [])
+        gaps.extend(g for g in coverage["gaps"] if g["reason"] == "health-coverage-missing")
+        for request in requests:
+            if (any(type(request.get(k)) is not int for k in ("begin_ns", "end_ns"))
+                    or not begin <= request["begin_ns"] < request["end_ns"] <= end):
+                raise ValueError("request outside plan interval")
+            actor_ids = request.get("actor_ids")
+            if (not isinstance(actor_ids, list) or not actor_ids or len(set(actor_ids)) != len(actor_ids)
+                    or any(actor_id not in [a["actor_id"] for a in assignments] for actor_id in actor_ids)):
+                raise ValueError("request requires declared actor_ids")
+            actors = [a for a in assignments if a["actor_id"] in actor_ids]
+            request_joins.append(join_request(request, actors, intervals, normalized_health, gaps))
+    for filename, rows in (("cpu-intervals.jsonl", intervals), ("health-intervals.jsonl", normalized_health),
+                           ("creator-joins.jsonl", creators), ("gaps.jsonl", gaps),
+                           ("request-joins.jsonl", request_joins)):
+        with JournalContext(out / filename) as journal:
+            for row in rows:
+                journal.put(row)
+    return {"cpu": intervals, "health": normalized_health, "creators": creators, "gaps": gaps,
+            "requests": request_joins}

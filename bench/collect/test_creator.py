@@ -1,0 +1,160 @@
+import copy
+import tempfile
+from pathlib import Path
+import unittest
+from creator import pair_setups, join_creators, native_device, snapshot_result
+from intervals import Lifetimes
+from joins import emit_joins, validate_plan
+from capture import JournalContext
+from test_intervals import observation, event, ID, ASSIGN
+
+
+class CreatorTests(unittest.TestCase):
+    def setUp(self):
+        self.events = [event(10, "NR 425 (1, 0, 0, 0, 0, 0)", name="raw_syscalls:sys_enter"),
+                       event(20, "NR 425 = -14", name="raw_syscalls:sys_exit")]
+        self.obs = [observation(0, 1), observation(12, 13), observation(99, 100)]
+        self.snapshot = {"kind": "snapshot", "source_ref": {"file": "worker-0.jsonl", "line": 2},
+                         "snapshot": {"worker": 0, "id": 0, "purpose": "setup", "tid": {"value": 11},
+                                      "namespace": {"stat": {"value": {"dev": (1 << 32) | 3, "inode": 8}}},
+                                      "setup": {"raw": {"begin_ns": 8, "end_ns": 22, "value": None, "errno": 14}}}}
+        self.link = {"kind": "event", "record": {"worker": 0, "sequence": 1,
+                     "event": {"kind": "ring_setup_attempt", "snapshot_id": 0}}}
+
+    def pairs(self):
+        return pair_setups(self.events, Lifetimes(self.obs, self.events))
+
+    def joins(self, snapshots=None, **kwargs):
+        pairs, gaps = self.pairs()
+        return join_creators(pairs, [self.snapshot, self.link] if snapshots is None else snapshots,
+                             self.obs, Lifetimes(self.obs, self.events), **kwargs)
+
+    def test_native_pair_retains_raw(self):
+        pairs, gaps = self.pairs()
+        self.assertEqual(gaps, [])
+        self.assertEqual(pairs[0]["return_raw"], -14)
+        self.assertEqual(pairs[0]["result"], {"status": "failure", "errno": 14})
+        self.assertEqual(pairs[0]["identity"], ID)
+        self.assertEqual(pairs[0]["sequence"], 1)
+
+    def test_missing_failure_errno(self):
+        with self.assertRaises(ValueError):
+            snapshot_result({"value": None, "errno": None})
+        self.snapshot["snapshot"]["setup"]["raw"].pop("errno")
+        self.assertIn("missing-or-invalid-raw-result", self.joins()[0][0]["reasons"])
+
+    def test_device_encoding(self):
+        self.assertEqual(native_device(259), (1, 3))
+        joins, gaps = self.joins()
+        self.assertNotIn("live-same-lifetime-namespace-handle-missing-or-mismatch", joins[0]["reasons"])
+        self.assertIn("independent-reference-authentication-missing", joins[0]["reasons"])
+
+    def test_declaration_is_not_authentication(self):
+        joins, gaps = self.joins(reference={"authenticated": True, "sha256": "a" * 64})
+        self.assertFalse(joins[0]["conditional_namespace_match"])
+
+    def test_injected_trusted_reference_only_conditional(self):
+        joins, gaps = self.joins(reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        self.assertTrue(joins[0]["conditional_namespace_match"])
+        self.assertEqual(joins[0]["kernel_capability_check"], "unobserved")
+
+    def test_no_live_handle(self):
+        self.obs[1]["namespaces"]["user"]["retained_handle"] = False
+        self.assertIn("live-same-lifetime-namespace-handle-missing-or-mismatch", self.joins()[0][0]["reasons"])
+
+    def test_no_namespace_forward_fill(self):
+        self.obs.pop(1)
+        self.assertIn("live-same-lifetime-namespace-handle-missing-or-mismatch", self.joins()[0][0]["reasons"])
+
+    def test_namespace_reuse(self):
+        self.obs[1]["start_ticks"] = 2
+        self.assertEqual(self.pairs()[0], [])
+
+    def test_duplicate_entry(self):
+        self.events.insert(1, copy.deepcopy(self.events[0]))
+        pairs, gaps = self.pairs()
+        self.assertEqual(pairs, [])
+        self.assertIn("duplicate-setup-entry", [g["reason"] for g in gaps])
+
+    def test_orphan_exit(self):
+        self.events.pop(0)
+        self.assertEqual(self.pairs()[1][0]["reason"], "orphan-setup-exit")
+
+    def test_duplicate_exit_retracts_pair(self):
+        self.events.append(copy.deepcopy(self.events[-1]))
+        self.assertEqual(self.pairs()[0], [])
+        self.assertIn("orphan-setup-exit", [g["reason"] for g in self.pairs()[1]])
+
+    def test_old_orphan_new_valid_incarnation(self):
+        self.obs = [observation(0, 1), observation(29, 30), observation(40, 41, 2), observation(99, 100, 2)]
+        self.events = [self.events[0], event(50, "NR 425 (1, 0, 0, 0, 0, 0)", name="raw_syscalls:sys_enter"),
+                       event(60, "NR 425 = -14", name="raw_syscalls:sys_exit")]
+        pairs, gaps = self.pairs()
+        self.assertEqual([p["identity"]["start_ticks"] for p in pairs], [2])
+        self.assertIn("orphan-setup-entry", [g["reason"] for g in gaps])
+
+    def test_old_valid_new_orphan_incarnation(self):
+        self.obs = [observation(0, 1), observation(29, 30), observation(40, 41, 2), observation(99, 100, 2)]
+        self.events.append(event(60, "NR 425 = -14", name="raw_syscalls:sys_exit"))
+        pairs, gaps = self.pairs()
+        self.assertEqual([p["identity"]["start_ticks"] for p in pairs], [1])
+        self.assertIn("orphan-setup-exit", [g["reason"] for g in gaps])
+
+    def test_distinct_snapshots_duplicate_native_pair_gaps(self):
+        other, link = copy.deepcopy(self.snapshot), copy.deepcopy(self.link)
+        other["snapshot"]["id"] = 1
+        link["record"]["event"]["snapshot_id"] = 1
+        joins, gaps = self.joins([self.snapshot, self.link, other, link],
+                                reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        self.assertTrue(all(not j["conditional_namespace_match"] for j in joins))
+        self.assertTrue(all(j["reasons"] == ["duplicate-native-pair-consumption"] for j in joins))
+        self.assertEqual([g["reason"] for g in gaps], ["duplicate-native-pair-consumption"] * 2)
+
+    def test_orphan_entry(self):
+        self.events.pop()
+        self.assertEqual(self.pairs()[1][0]["reason"], "orphan-setup-entry")
+
+    def test_duplicate_snapshot_retracts_all(self):
+        joins, gaps = self.joins([self.snapshot, copy.deepcopy(self.snapshot), self.link],
+                                reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        self.assertTrue(all(not j["conditional_namespace_match"] for j in joins))
+
+    def test_ambiguous_two_pairs_in_bounds(self):
+        self.events.extend([event(21, "NR 425 (1, 0, 0, 0, 0, 0)", name="raw_syscalls:sys_enter"),
+                            event(22, "NR 425 = -14", name="raw_syscalls:sys_exit")])
+        self.assertIn("setup-not-exactly-one", self.joins()[0][0]["reasons"])
+
+    def test_return_mismatch(self):
+        self.snapshot["snapshot"]["setup"]["raw"]["errno"] = 12
+        self.assertIn("setup-result-mismatch", self.joins()[0][0]["reasons"])
+
+    def test_missing_snapshot_link(self):
+        self.assertIn("snapshot-event-link-missing-or-ambiguous", self.joins([self.snapshot])[0][0]["reasons"])
+
+    def test_actual_decode_files_to_durable_outputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            for name, rows in (("events.jsonl", self.events), ("observations.jsonl", self.obs)):
+                with JournalContext(out / name) as journal:
+                    for row in rows:
+                        journal.put(row)
+            result = emit_joins(out, {"loss_free_observed": True},
+                                {"begin_ns": 5, "end_ns": 30, "assignments": [ASSIGN]},
+                                snapshots=[self.snapshot, self.link])
+            for name in ("cpu-intervals.jsonl", "health-intervals.jsonl", "creator-joins.jsonl", "gaps.jsonl"):
+                self.assertTrue((out / name).exists())
+            self.assertTrue(result["creators"][0]["source_refs"])
+            self.assertIn("health-source-implementation_missing", [g["reason"] for g in result["gaps"]])
+
+    def test_cross_cpu_equal_setup_is_ambiguous(self):
+        self.events[1]["cpu"] = 2
+        self.events[1]["monotonic_ns"] = 10
+        self.assertEqual(self.pairs()[0], [])
+
+    def test_plan_requires_explicit_identity(self):
+        with self.assertRaises(ValueError):
+            validate_plan({"begin_ns": 1, "end_ns": 2, "assignments": []})
+
+
+if __name__ == "__main__":
+    unittest.main()

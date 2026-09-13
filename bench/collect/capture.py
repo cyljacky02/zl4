@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""External, bounded raw perf capture. No validation verdict or target supervision.
+
+Only `selftest` launches a child, the named correctness fixture. All other
+actor processes must already exist. Python 3 standard library; Linux + perf
+required for live collection. See bench/EVIDENCE.md for the deliberate gaps.
+"""
+import argparse
+import collections
+from contextlib import contextmanager
+from functools import wraps
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+REQUIRED = {
+    "sched:sched_switch": {"prev_pid", "prev_state", "next_pid"},
+    "sched:sched_wakeup": {"pid", "target_cpu"},
+    "sched:sched_wakeup_new": {"pid", "target_cpu"},
+    "sched:sched_process_fork": {"parent_pid", "child_pid"},
+    "sched:sched_process_exec": {"pid", "old_pid"},
+    "sched:sched_process_exit": {"pid"},
+    "raw_syscalls:sys_enter": {"id", "args"},
+    "raw_syscalls:sys_exit": {"id", "ret"},
+}
+OPTIONAL = {
+    "io_uring:io_uring_submit_req": {"ctx", "req", "user_data", "opcode"},
+    "io_uring:io_uring_complete": {"ctx", "req", "user_data", "res", "cflags"},
+}
+PREREQUISITES = [
+    "missing-audited-running-kernel-source-and-account-release-probe",
+    "missing-usable-exact-binary-userspace-live-state-descriptor",
+    "missing-independently-authenticated-host-initial-user-namespace-reference",
+]
+EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+"
+                   r"\[(?P<cpu>\d+)\]\s+(?P<sec>\d+)\.(?P<frac>\d{1,9}):\s+"
+                   r"(?P<event>[\w]+:[\w]+):\s*(?P<fields>.*)$")
+# perf script -D record headers, not trace payloads/COMM task names.
+RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\b|"
+                        r"(?:0x[0-9a-f]+|\d+)(?:\s+(?:0x[0-9a-f]+|\d+))*\s+.*?:\s*"
+                        r"PERF_RECORD_(?P<header>SAMPLE|LOST|LOST_SAMPLES)\b)", re.I)
+# Stderr is diagnostic-only. Unknown nonempty diagnostics also fail closed;
+# only perf's normal, anchored progress summaries are allowlisted.
+PERF_PROGRESS = re.compile(r"^\[ perf record: (?:Woken up \d+ times to write data|"
+                           r"Captured and wrote .+) \]$")
+
+
+class SignalScope:
+    """Scoped handlers: first signal interrupts work; cleanup defers all signals."""
+    def __init__(self, deferred=False):
+        self.deferred = deferred
+        self.received = []
+        self.previous = {}
+
+    def handle(self, signum, frame):
+        self.received.append(signum)
+        if not self.deferred and len(self.received) == 1:
+            raise KeyboardInterrupt("collector signal %d" % signum)
+
+    def __enter__(self):
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self.previous[signum] = signal.signal(signum, self.handle)
+        return self
+
+    def __exit__(self, *args):
+        for signum, handler in self.previous.items():
+            signal.signal(signum, handler)
+
+
+def scoped_signals(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with SignalScope():
+            return function(*args, **kwargs)
+    return wrapped
+
+
+def clocks():
+    result = {"monotonic_ns": time.monotonic_ns(), "realtime_ns": time.time_ns()}
+    result["boottime_ns"] = (time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                             if hasattr(time, "CLOCK_BOOTTIME") else None)
+    return result
+
+
+def durable_json(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, sort_keys=True, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    if sys.platform == "linux":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class Journal:
+    def __init__(self, path):
+        self.stream = path.open("x", encoding="utf-8")
+        sync_directory(path.parent)
+
+    def put(self, value):
+        self.stream.write(json.dumps(value, sort_keys=True) + "\n")
+        self.stream.flush()
+        os.fsync(self.stream.fileno())
+
+    def close(self):
+        self.stream.close()
+
+
+def read_observation(path):
+    try:
+        return {"text": path.read_text(), "error": None}
+    except OSError as exc:
+        return {"text": None, "error": {"errno": exc.errno, "detail": str(exc)}}
+
+
+def boundary():
+    before = clocks()
+    values = {name: read_observation(Path(path)) for name, path in {
+        "online_cpus": "/sys/devices/system/cpu/online",
+        "possible_cpus": "/sys/devices/system/cpu/possible",
+        "boot_id": "/proc/sys/kernel/random/boot_id",
+        "kernel_cmdline": "/proc/cmdline",
+        "perf_event_paranoid": "/proc/sys/kernel/perf_event_paranoid",
+        "collector_status": "/proc/self/status",
+        "interrupts": "/proc/interrupts",
+    }.items()}
+    return {"before": before, "after": clocks(), "observations": values,
+            "uname": list(platform.uname())}
+
+
+def format_fields(text):
+    fields = set()
+    for declaration in re.findall(r"field:([^;]+);", text):
+        match = re.search(r"([A-Za-z_]\w*)(?:\[[^]]*\])?\s*$", declaration)
+        if match:
+            fields.add(match.group(1))
+    return fields
+
+
+def stat_identity(text, tid):
+    # comm may itself contain spaces and ')'; starttime is field 22.
+    end = text.rfind(")")
+    if end < 0 or text.split("(", 1)[0].strip() != str(tid):
+        raise ValueError("task stat identity malformed")
+    fields = text[end + 1:].split()
+    if len(fields) < 37:
+        raise ValueError("short task stat")
+    return {"start_ticks": int(fields[19]), "last_processor": int(fields[36])}
+
+
+class ProcSampler:
+    """Poll observations, not continuous coverage. Retain namespace FDs to end.
+
+    Start-time double reads expose races but cannot prove credential/namespace
+    stability between observations or capture every short-lived creator thread.
+    Never infer membership from PID 1, liveness, or NS_GET_PARENT failure.
+    """
+    def __init__(self, actors, journal, root=Path("/proc")):
+        self.actors = actors
+        self.journal = journal
+        self.root = root
+        self.handles = {}
+
+    def sample(self):
+        for pid in self.actors:
+            task = self.root / str(pid) / "task"
+            try:
+                tids = sorted(int(p.name) for p in task.iterdir() if p.name.isdigit())
+            except OSError as exc:
+                self.journal.put({"kind": "actor-unavailable", "pid": pid,
+                                  "clocks": clocks(), "error": str(exc),
+                                  "pending_state": "unchanged-unknown"})
+                continue
+            for tid in tids:
+                self.observe(pid, tid, task / str(tid))
+
+    def observe(self, pid, tid, path):
+        row = {"kind": "task-observation", "pid": pid, "tid": tid,
+               "before": clocks(), "identity_consistent": False}
+        try:
+            try:
+                row["boot_id"] = (self.root / "sys/kernel/random/boot_id").read_text().strip()
+                view = os.stat(self.root / "1/ns/pid")
+                row["procfs_ns"] = {"device": view.st_dev, "inode": view.st_ino}
+            except OSError as exc:
+                row["view_identity_error"] = str(exc)
+            first = (path / "stat").read_text()
+            identity = stat_identity(first, tid)
+            row.update(identity)
+            row["stat_before"] = first
+            row["status"] = read_observation(path / "status")
+            row["limits"] = read_observation(path / "limits")
+            try:
+                row["effective_affinity"] = sorted(os.sched_getaffinity(tid))
+            except (OSError, AttributeError) as exc:
+                row["effective_affinity"] = None
+                row["affinity_error"] = str(exc)
+            row["namespaces"] = {}
+            for name in ("user", "pid", "mnt", "net", "cgroup"):
+                try:
+                    fd = os.open(path / "ns" / name, os.O_RDONLY)
+                    try:
+                        info = os.fstat(fd)
+                        key = (pid, tid, identity["start_ticks"], name, info.st_dev, info.st_ino)
+                        if key not in self.handles:
+                            self.handles[key] = fd
+                            fd = None
+                        row["namespaces"][name] = {"device": info.st_dev, "inode": info.st_ino,
+                                                       "retained_handle": True}
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                except OSError as exc:
+                    row["namespaces"][name] = {"error": str(exc)}
+            last = (path / "stat").read_text()
+            row["stat_after"] = last
+            row["identity_consistent"] = stat_identity(last, tid)["start_ticks"] == identity["start_ticks"]
+        except (OSError, ValueError) as exc:
+            row["error"] = str(exc)
+        row["after"] = clocks()
+        self.journal.put(row)
+
+    def close(self):
+        for fd in self.handles.values():
+            os.close(fd)
+        self.handles.clear()
+
+
+def stop_owned(process, timeout=10):
+    """Bounded drain/kill/reap of an owned child only, never actors/groups.
+
+    Catch injected/interrupted waits too. SIGKILL of this collector cannot be
+    handled; a child stuck in kernel uninterruptible sleep may outlive the bound.
+    """
+    interrupted = False
+    code = None
+    escalated = False
+    with SignalScope(deferred=True) as scope:
+        for force in (False, True):
+            if process.poll() is None:
+                try:
+                    if force:
+                        escalated = True
+                        process.kill()
+                    else:
+                        process.send_signal(signal.SIGINT)
+                except ProcessLookupError:
+                    pass  # exited between poll and signal; still reap it
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                    break
+                except (KeyboardInterrupt, InterruptedError):
+                    interrupted = True
+                    if time.monotonic() >= deadline:
+                        break
+                except subprocess.TimeoutExpired:
+                    break
+            if code is not None:
+                break
+    return {"returncode": code, "forced_kill": escalated, "reaped": code is not None,
+            "interrupted": interrupted or bool(scope.received)}
+
+
+def environment(out, run=subprocess.run, which=shutil.which, system=platform.system,
+                trace_roots=None):
+    report = {"environment_errors": [], "prerequisite_blockers": PREREQUISITES,
+              "events": {}, "perf": which("perf"), "validation_ready": False}
+    if system() != "Linux":
+        report["environment_errors"].append({"class": "platform-unavailable"})
+    if report["perf"] is None:
+        report["environment_errors"].append({"class": "tool-unavailable", "tool": "perf"})
+    else:
+        try:
+            version = run([report["perf"], "version"], capture_output=True, text=True, timeout=10)
+            report["perf_version"] = {"code": version.returncode, "stdout": version.stdout,
+                                      "stderr": version.stderr}
+            if version.returncode:
+                report["environment_errors"].append({"class": "tool-unusable"})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            report["environment_errors"].append({"class": "tool-unusable", "detail": str(exc)})
+    roots = trace_roots if trace_roots is not None else [
+        Path("/sys/kernel/tracing/events"), Path("/sys/kernel/debug/tracing/events")]
+    for event, fields in {**REQUIRED, **OPTIONAL}.items():
+        failures = []
+        for root in roots:
+            try:
+                folder = root.joinpath(*event.split(":"))
+                text = (folder / "format").read_text()
+                event_id = int((folder / "id").read_text().strip())
+                missing = sorted(fields - format_fields(text))
+                report["events"][event] = {"id": event_id, "format": text,
+                                           "path": str(folder), "missing_fields": missing,
+                                           "usable": not missing}
+                break
+            except (OSError, ValueError) as exc:
+                failures.append({"detail": str(exc), "errno": getattr(exc, "errno", None)})
+        else:
+            report["events"][event] = {"usable": False, "errors": failures}
+        if not report["events"][event]["usable"] and event in REQUIRED:
+            denied = any(f.get("errno") in (1, 13) for f in failures)
+            report["environment_errors"].append({"class": "permission" if denied else
+                                                  "tracepoint-unavailable-or-unsupported", "event": event})
+    # Raw syscall number is ABI-specific. No guessed number on other ABIs.
+    report["setup_syscall"] = 425 if platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64") else None
+    if report["setup_syscall"] is None:
+        report["environment_errors"].append({"class": "unsupported-syscall-abi"})
+    durable_json(out / "environment.json", report)
+    return report
+
+
+def record_command(report, out):
+    command = [report["perf"], "record", "--all-cpus", "--clockid", "mono",
+               "--timestamp", "--sample-cpu", "-m", "1024", "-o", str(out / "perf.data")]
+    for event, spec in report["events"].items():
+        if spec["usable"]:
+            command += ["-e", event]
+            if event.startswith("raw_syscalls:"):
+                command += ["--filter", "id == %d" % report["setup_syscall"]]
+    return command
+
+
+@scoped_signals
+def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=ProcSampler,
+           on_started=None):
+    journal = Journal(out / "observations.jsonl")
+    sampler = sampler_type(actors, journal)
+    process = None
+    result = {"complete": False, "duration_requested_s": duration, "actors": actors,
+              "initial_scheduling_state": "missing", "component_progress": "missing",
+              "whole_interval_coverage": "incomplete", "full_a6": "prerequisite-blocked",
+              "host_namespace_authentication": "missing-trusted-reference"}
+    try:
+        journal.put({"kind": "boundary-before", "value": boundary()})
+        sampler.sample()
+        command = record_command(report, out)
+        durable_json(out / "command.json", {"argv": command, "before_spawn": clocks()})
+        with (out / "record.stdout").open("xb") as stdout, (out / "record.stderr").open("xb") as stderr:
+            try:
+                with SignalScope(deferred=True) as spawning:
+                    process = popen(command, stdout=stdout, stderr=stderr)
+                if spawning.received:
+                    raise KeyboardInterrupt("signal during perf spawn")
+                journal.put({"kind": "perf-spawned-not-armed", "pid": process.pid, "clocks": clocks()})
+                deadline = time.monotonic() + duration
+                if on_started is not None:
+                    on_started()
+                while time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        raise RuntimeError("perf exited before capture deadline")
+                    sampler.sample()
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            finally:
+                if process is not None:
+                    result["perf_exit"] = stop_owned(process)
+                for stream in (stdout, stderr):
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        result["complete"] = result["perf_exit"] == {
+            "returncode": 0, "forced_kill": False, "reaped": True, "interrupted": False}
+    except (OSError, RuntimeError, KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+        result["error"] = type(exc).__name__ + ": " + str(exc)
+    finally:
+        try:
+            sampler.sample()
+            journal.put({"kind": "boundary-after", "value": boundary(),
+                         "pending_state": "unchanged-unknown"})
+        finally:
+            sampler.close()
+            journal.close()
+        if (out / "perf.data").exists():
+            with (out / "perf.data").open("r+b") as stream:
+                os.fsync(stream.fileno())
+        durable_json(out / "capture.json", result)
+    return result
+
+
+def parse_event(line):
+    match = EVENT.match(line)
+    if not match:
+        raise ValueError("unsupported perf script event line")
+    row = match.groupdict()
+    for key in ("pid", "tid", "cpu"):
+        row[key] = int(row[key])
+    row["monotonic_ns"] = int(row.pop("sec")) * 1000000000 + int(row.pop("frac").ljust(9, "0"))
+    return row
+
+
+def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=()):
+    result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
+              "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
+              "loss_free_observed": False}
+    for name, options in (("script", ["--ns", "-F", "comm,pid,tid,cpu,time,event,trace"]),
+                          ("dump", ["-D"])):
+        with (out / (name + ".stdout")).open("xb") as stdout, (out / (name + ".stderr")).open("xb") as stderr:
+            try:
+                proc = run([report["perf"], "script", "-i", str(out / "perf.data"), *options],
+                           stdout=stdout, stderr=stderr, timeout=120)
+                result[name + "_returncode"] = proc.returncode
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                result[name + "_error"] = str(exc)
+            finally:
+                for stream in (stdout, stderr):
+                    stream.flush()
+                    os.fsync(stream.fileno())
+    # Never scan decoded sample payloads for diagnostic words. Retain unknown
+    # stderr diagnostics as blockers rather than silently accepting new warnings.
+    for filename in ("record.stderr", "script.stderr", "dump.stderr", "dump.stdout"):
+        path = out / filename
+        if not path.exists():
+            result["loss_diagnostics"].append({"file": filename, "missing": True})
+            continue
+        with path.open(errors="replace") as stream:
+            for number, line in enumerate(stream, 1):
+                if filename == "dump.stdout":
+                    header = RAW_RECORD.match(line)
+                    kind = (header and (header["bare"] or header["header"]))
+                    if kind and kind.upper() == "SAMPLE":
+                        result["raw_dump_samples_observed"] = True
+                    diagnostic = kind and kind.upper() in ("LOST", "LOST_SAMPLES")
+                else:
+                    diagnostic = line.strip() and not PERF_PROGRESS.fullmatch(line.strip())
+                if diagnostic:
+                    result["loss_diagnostics"].append({"file": filename, "line": number, "text": line.rstrip()})
+    counts = collections.Counter()
+    with JournalContext(out / "events.jsonl") as events, JournalContext(out / "setup-attempts.jsonl") as attempts:
+        with (out / "script.stdout").open(errors="replace") as stream:
+            for number, line in enumerate(stream, 1):
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                try:
+                    row = parse_event(line)
+                    if row["event"] not in report["events"] or not report["events"][row["event"]]["usable"]:
+                        raise ValueError("unselected event")
+                except ValueError:
+                    result["parse_errors"] += 1
+                    continue
+                row["source_line"] = number
+                events.put(row)
+                counts[row["event"]] += 1
+                if row["event"].startswith("raw_syscalls:"):
+                    # Unpaired raw TID records, including errors/retries. An exit,
+                    # task death or fd result never clears a pending notification.
+                    attempts.put(row)
+    result["events"] = dict(counts)
+    result["event_count"] = sum(counts.values())
+    result["decode_complete"] = all(result.get(name + "_returncode") == 0 for name in ("script", "dump")) and result["parse_errors"] == 0
+    result["loss_free_observed"] = (result["decode_complete"] and result["raw_dump_samples_observed"]
+                                    and not result["loss_diagnostics"] and result["event_count"] > 0)
+    durable_json(out / "decode.json", result)
+    from joins import emit_joins, load_rows
+    snapshots = [row for path in snapshot_paths for row in load_rows(path)]
+    health = [row for path in health_paths for row in load_rows(path)]
+    requests = [row for path in request_paths for row in load_rows(path)]
+    emit_joins(out, result, join_plan, health=health, snapshots=snapshots, requests=requests)
+    return result
+
+
+class JournalContext(Journal):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def permission_class(out):
+    text = (out / "record.stderr").read_text(errors="replace") if (out / "record.stderr").exists() else ""
+    return "permission" if re.search(r"permission|not permitted|access.*denied|perf_event_paranoid", text, re.I) else "perf-runtime-unavailable"
+
+
+@scoped_signals
+def live_selftest(out, report, duration):
+    # The only launcher in this module is this correctness-only fixture.
+    fixture = Path(__file__).with_name("selftest_actor.py")
+    with (out / "fixture.stdout").open("xb") as stdout, (out / "fixture.stderr").open("xb") as stderr:
+        with SignalScope(deferred=True) as spawning:
+            child = subprocess.Popen([sys.executable, str(fixture), str(duration)], stdin=subprocess.PIPE,
+                                     stdout=stdout, stderr=stderr)
+        try:
+            if spawning.received:
+                raise KeyboardInterrupt("signal during fixture spawn")
+            def release():
+                # No arming claim: delay is only to make fixture evidence likely.
+                # The positive decision below requires actual recorded events.
+                time.sleep(0.25)
+                child.stdin.write(b"go\n")
+                child.stdin.flush()
+                child.stdin.close()
+            captured = record(out, report, [child.pid, os.getpid()], duration + 1, on_started=release)
+            child.wait(timeout=5)
+        finally:
+            fixture_exit = stop_owned(child, timeout=5)
+            if child.stdin and not child.stdin.closed:
+                child.stdin.close()
+            for stream in (stdout, stderr):
+                stream.flush()
+                os.fsync(stream.fileno())
+    if fixture_exit["forced_kill"] or fixture_exit["interrupted"] or not fixture_exit["reaped"]:
+        captured["complete"] = False
+    decoded = decode(out, report)
+    result = verify_selftest(out, child.pid, child.returncode, captured, decoded)
+    durable_json(out / "selftest.json", result)
+    return result
+
+
+def _raw_setup(fields, kind):
+    if kind == "raw_syscalls:sys_enter":
+        match = re.fullmatch(r"\s*NR\s+(?:425|0x1a9)\s*\(([^)]*)\)\s*", fields, re.I)
+        if not match:
+            return None
+        values = [int(token, 0) for token in re.split(r"\s*,\s*", match[1].strip())]
+        return values if len(values) == 6 else None
+    match = re.fullmatch(r"\s*NR\s+(?:425|0x1a9)\s*=\s*(-?\d+)\s*", fields, re.I)
+    return int(match[1]) if match else None
+
+
+def normalize_syscall(source, observation):
+    """Compare semantics, leaving libc and trace observations untouched.
+
+    Linux raw syscall errors occupy [-4095, -1], not all negative values.
+    libc errno is meaningful only on return -1; stale errno on success is
+    retained in the fixture but must not turn a success into a failure.
+    """
+    if source == "libc":
+        if not isinstance(observation, dict):
+            raise ValueError("missing libc return/errno observation")
+        value = observation.get("return")
+    elif source == "kernel":
+        value = observation
+    else:
+        raise ValueError("unknown syscall return domain")
+    if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+        raise ValueError("invalid signed syscall return")
+    if source == "libc" and value == -1:
+        errno = observation.get("errno")
+        if type(errno) is not int or not 1 <= errno <= 4095:
+            raise ValueError("missing or malformed libc failure errno")
+        return {"status": "failure", "errno": errno}
+    if source == "kernel" and -4095 <= value <= -1:
+        return {"status": "failure", "errno": -value}
+    return {"status": "success", "return": value}
+
+
+def verify_selftest(out, pid, code, captured, decoded):
+    reasons = []
+    comparisons = []
+    if not captured["complete"] or not decoded["loss_free_observed"] or code != 0:
+        reasons.append("capture-loss-decode-or-fixture-failure")
+    try:
+        fixture = json.loads((out / "fixture.stdout").read_text())
+        tids = set(fixture["tids"])
+        cpus = set(fixture["cpus"])
+        if len(tids) < 2 or len(cpus) < 2:
+            raise ValueError("requires newborn thread and two usable CPUs")
+        seen = collections.defaultdict(collections.Counter)
+        setup = collections.defaultdict(lambda: {"enter": [], "exit": []})
+        switches = collections.defaultdict(set)
+        forked = set()
+        woken = set()
+        with (out / "events.jsonl").open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                name, fields = row["event"], row["fields"]
+                if row["pid"] == pid and row["tid"] in tids:
+                    seen[row["tid"]][name] += 1
+                    if name in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit"):
+                        parsed = _raw_setup(fields, name)
+                        side = "enter" if name.endswith("sys_enter") else "exit"
+                        if parsed is None:
+                            reasons.append("invalid-setup-%s:%d" % (side, row["tid"]))
+                        else:
+                            setup[row["tid"]][side].append((row["monotonic_ns"], parsed))
+                if name in ("sched:sched_wakeup", "sched:sched_wakeup_new"):
+                    match = re.search(r"\bpid=(\d+)\b", fields)
+                    if match:
+                        woken.add(int(match[1]))
+                if name == "sched:sched_switch":
+                    match = re.search(r"\bnext_pid=(\d+)\b", fields)
+                    if match and int(match[1]) in tids:
+                        switches[int(match[1])].add(row["cpu"])
+                if name == "sched:sched_process_fork":
+                    parent = re.search(r"\bparent_pid=(\d+)\b", fields)
+                    child = re.search(r"\bchild_pid=(\d+)\b", fields)
+                    if parent and child and int(parent[1]) in tids:
+                        forked.add(int(child[1]))
+        for tid in tids:
+            if not cpus.issubset(switches[tid]):
+                reasons.append("missing-actual-scheduling-migration:%d" % tid)
+            for event in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit", "sched:sched_process_exit"):
+                if event not in seen[tid]:
+                    reasons.append("missing-%s:%d" % (event, tid))
+            if seen[tid]["raw_syscalls:sys_enter"] != 1 or seen[tid]["raw_syscalls:sys_exit"] != 1:
+                reasons.append("missing-or-duplicate-setup-pair:%d" % tid)
+            elif len(setup[tid]["enter"]) == 1 and len(setup[tid]["exit"]) == 1:
+                enter_ns, args = setup[tid]["enter"][0]
+                exit_ns, ret = setup[tid]["exit"][0]
+                if args != [1, 0, 0, 0, 0, 0]:
+                    reasons.append("wrong-setup-arguments:%d" % tid)
+                if exit_ns < enter_ns:
+                    reasons.append("setup-exit-before-entry:%d" % tid)
+                observed = fixture.get("syscalls", {}).get(str(tid))
+                comparison = {"tid": tid, "libc_raw": observed, "kernel_raw": ret}
+                comparisons.append(comparison)
+                try:
+                    comparison["libc_semantic"] = normalize_syscall("libc", observed)
+                    comparison["kernel_semantic"] = normalize_syscall("kernel", ret)
+                except ValueError as exc:
+                    comparison["error"] = str(exc)
+                    reasons.append("invalid-setup-return:%d" % tid)
+                else:
+                    if comparison["libc_semantic"] != comparison["kernel_semantic"]:
+                        reasons.append("setup-return-mismatch:%d" % tid)
+                    elif comparison["kernel_semantic"]["status"] != "failure":
+                        # This particular fixture intentionally supplies NULL params.
+                        reasons.append("unexpected-setup-success:%d" % tid)
+        if not tids.issubset(woken):
+            reasons.append("missing-actor-wakeup")
+        if not seen[pid]["sched:sched_process_exec"]:
+            reasons.append("missing-fixture-exec")
+        if not (tids - {pid}).issubset(forked):
+            reasons.append("missing-newborn-thread-fork")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        reasons.append("invalid-fixture-evidence:" + str(exc))
+    return {"correctness_selftest_passed": not reasons, "reasons": reasons,
+            "syscall_comparisons": comparisons,
+            "validation_row": False, "full_a6": "prerequisite-blocked"}
+
+
+@scoped_signals
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("preflight", "capture", "selftest"))
+    parser.add_argument("--output", required=True, type=Path, help="new collector-owned directory")
+    parser.add_argument("--duration", type=float, default=3, help="bounded seconds, 0.5..120")
+    parser.add_argument("--actor", type=int, action="append", default=[], help="explicit existing actor PID; repeat")
+    parser.add_argument("--join-plan", type=Path, help="predeclared measurement interval and exact-lifetime CPU assignments JSON")
+    parser.add_argument("--creator-snapshot", type=Path, action="append", default=[], help="existing worker JSONL to archive/join after capture")
+    parser.add_argument("--request-source", type=Path, action="append", default=[], help="request interval JSONL with begin_ns, end_ns and declared actor_ids; not a producer")
+    parser.add_argument("--health-statements", type=Path, action="append", default=[], help="source-backed interval adapter JSONL, not a health producer")
+    args = parser.parse_args(["preflight" if a == "--preflight" else a for a in (sys.argv[1:] if argv is None else argv)])
+    if not math.isfinite(args.duration) or not 0.5 <= args.duration <= 120:
+        parser.error("duration must be finite and within 0.5..120 seconds")
+    if any(pid <= 0 for pid in args.actor) or len(set(args.actor)) != len(args.actor):
+        parser.error("actor PIDs must be positive and unique")
+    if args.mode == "capture" and not args.actor:
+        parser.error("capture requires an explicit --actor PID roster")
+    if args.mode != "capture" and args.actor:
+        parser.error("only capture accepts actor PIDs")
+    if args.request_source and not args.join_plan:
+        parser.error("--request-source requires --join-plan")
+    if (args.creator_snapshot or args.health_statements or args.request_source) and args.mode != "capture":
+        parser.error("join sources are capture-only")
+    join_plan = None
+    if args.join_plan:
+        if args.mode != "capture":
+            parser.error("--join-plan is capture-only")
+        from joins import validate_plan
+        join_plan = json.loads(args.join_plan.read_text())
+        validate_plan(join_plan)
+    args.output = args.output.resolve()
+    args.output.mkdir(mode=0o700, parents=False, exist_ok=False)
+    sync_directory(args.output.parent)
+    if join_plan is not None:
+        durable_json(args.output / "join-plan.json", join_plan)
+    report = environment(args.output)
+    if report["environment_errors"]:
+        print(json.dumps(report, sort_keys=True))
+        return 2
+    if args.mode == "selftest":
+        result = live_selftest(args.output, report, args.duration)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["correctness_selftest_passed"] else 2
+    actors = sorted(set(args.actor + [os.getpid()]))
+    captured = record(args.output, report, actors, 0.5 if args.mode == "preflight" else args.duration)
+    decoded = decode(args.output, report, join_plan=join_plan,
+                     snapshot_paths=args.creator_snapshot, health_paths=args.health_statements,
+                     request_paths=args.request_source)
+    result = {"capture_transport_complete": captured["complete"] and decoded["loss_free_observed"],
+              "validation_ready": False, "prerequisite_blockers": PREREQUISITES,
+              "whole_interval_coverage": "incomplete"}
+    if not captured["complete"]:
+        result["environment_error"] = permission_class(args.output)
+    durable_json(args.output / "result.json", result)
+    print(json.dumps(result, sort_keys=True))
+    # Preflight checks complete prerequisites, not just perf permission.
+    return 0 if result["capture_transport_complete"] and args.mode == "capture" else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(2)

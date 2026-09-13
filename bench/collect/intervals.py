@@ -1,0 +1,234 @@
+"""Offline, conservative MONOTONIC joins; observations are not health evidence."""
+import re
+
+
+def field(event, name):
+    match = re.search(r"\b" + name + r"=(-?\d+)\b", event["fields"])
+    return int(match[1]) if match else None
+
+
+def ref(row):
+    return row.get("source_ref", {"file": "script.stdout", "line": row.get("source_line")})
+
+
+def gap(reason, begin, end, **details):
+    return {"kind": "gap", "reason": reason, "begin_ns": begin, "end_ns": end, **details}
+
+
+class Lifetimes:
+    """Only bracketed procfs lifetimes; never convert fork ns into start ticks.
+
+    A fork/exit/exec inside a bracket retracts it. Reuse, absent procfs-view
+    identity and observation races remain unresolved rather than guessed.
+    """
+    def __init__(self, observations, events):
+        self.observations = observations
+        self.events = events
+        self.groups = {}
+        for row in observations:
+            if row.get("kind") != "task-observation" or not row.get("identity_consistent"):
+                continue
+            identity = {"boot_id": row.get("boot_id"), "procfs_ns": row.get("procfs_ns"),
+                        "tgid": row["pid"], "tid": row["tid"], "start_ticks": row["start_ticks"]}
+            if any(value is None for value in identity.values()):
+                continue
+            key = repr(sorted(identity.items()))
+            self.groups.setdefault(key, (identity, []))[1].append(row)
+        for identity, rows in self.groups.values():
+            rows.sort(key=lambda row: row["before"]["monotonic_ns"])
+
+    def resolve(self, tid, begin, end):
+        candidates = []
+        for identity, rows in self.groups.values():
+            if identity["tid"] != tid:
+                continue
+            left = [r for r in rows if r["after"]["monotonic_ns"] <= begin]
+            right = [r for r in rows if r["before"]["monotonic_ns"] >= end]
+            if not left or not right:
+                continue
+            a, b = left[-1], right[0]
+            lo, hi = a["after"]["monotonic_ns"], b["before"]["monotonic_ns"]
+            barriers = [e for e in self.events if lo <= e["monotonic_ns"] <= hi and (
+                (e["event"] == "sched:sched_process_fork" and field(e, "child_pid") == tid) or
+                (e["event"] in ("sched:sched_process_exit", "sched:sched_process_exec") and
+                 (field(e, "pid") == tid or field(e, "old_pid") == tid)))]
+            conflicting = [r for r in self.observations if r.get("kind") == "task-observation"
+                           and r.get("tid") == tid and r["before"]["monotonic_ns"] <= hi
+                           and r["after"]["monotonic_ns"] >= lo
+                           and (not r.get("identity_consistent") or r.get("start_ticks") != identity["start_ticks"]
+                                or r.get("boot_id") != identity["boot_id"] or r.get("procfs_ns") != identity["procfs_ns"])]
+            if not barriers and not conflicting:
+                candidates.append((identity, [ref(a), ref(b)]))
+        return candidates[0] if len(candidates) == 1 else (None, [])
+
+
+def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True, boundaries=None):
+    """Preserve each CPU's raw order, including equal timestamp switches.
+
+    Payload prev_pid/next_pid are TIDs, unrelated to the emitting task's TGID.
+    Exit is not switch-out. Cross-CPU overlaps/ties remain explicit ambiguity.
+    """
+    intervals, gaps = [], []
+    observed_cpus = {e["cpu"] for e in events}
+    if boundaries:
+        for boundary in boundaries:
+            for item in boundary.strip().split(","):
+                parts = item.split("-")
+                if not all(p.isdigit() for p in parts) or len(parts) > 2:
+                    gaps.append(gap("cpu-boundary-malformed", begin, end))
+                    continue
+                low, high = int(parts[0]), int(parts[-1])
+                if low > high or high > 1048576:
+                    gaps.append(gap("cpu-boundary-malformed", begin, end))
+                    continue
+                observed_cpus.update(range(low, high + 1))
+    cpus = sorted(observed_cpus)
+    if not transport_ok:
+        gaps.append(gap("transport-loss-or-incomplete", begin, end))
+    if not cpus:
+        gaps.append(gap("scheduler-cpus-unobserved", begin, end))
+    if boundaries is None or boundaries[0] != boundaries[1]:
+        gaps.append(gap("cpu-hotplug-or-boundaries-missing", begin, end))
+    for cpu in cpus:
+        current = None
+        initial_end = end
+        last_time = None
+        for event in (e for e in events if e["cpu"] == cpu and e["event"] == "sched:sched_switch"):
+            at = event["monotonic_ns"]
+            prev, nxt = field(event, "prev_pid"), field(event, "next_pid")
+            if last_time is not None and at < last_time:
+                gaps.append(gap("same-cpu-order-regression", begin, end, cpu=cpu, source_refs=[ref(event)]))
+                current = None
+            if prev is None or nxt is None:
+                gaps.append(gap("malformed-switch", begin, end, cpu=cpu, source_refs=[ref(event)]))
+                current = None
+                continue
+            if initial_end == end and begin <= at < end:
+                initial_end = at
+            if current is not None:
+                tid, start, source = current
+                lo, hi = max(begin, start), min(end, at)
+                if lo < hi:
+                    if tid == prev and start <= begin:
+                        initial_end = begin
+                    if tid != prev:
+                        gaps.append(gap("switch-state-discontinuity", lo, hi, cpu=cpu, source_refs=[source, ref(event)]))
+                    elif tid != 0:
+                        identity, refs = lifetimes.resolve(tid, start, at)
+                        assignment = next((a for a in assignments if a["identity"] == identity), None) if identity else None
+                        intervals.append({"kind": "cpu-interval", "begin_ns": lo, "end_ns": hi,
+                                          "cpu": cpu, "tid": tid, "identity": identity,
+                                          "actor_id": assignment["actor_id"] if assignment else None,
+                                          "outside_assignment": cpu not in assignment["cpus"] if assignment else None,
+                                          "source_refs": [source, ref(event), *refs]})
+                        if identity is None and any(a["identity"]["tid"] == tid for a in assignments):
+                            gaps.append(gap("unresolved-lifetime", lo, hi, cpu=cpu, tid=tid,
+                                            source_refs=[source, ref(event)]))
+            current = (nxt, at, ref(event))
+            last_time = at
+        # No arming/initial state is manufactured from the first switch-out.
+        if initial_end > begin:
+            gaps.append(gap("initial-cpu-state-missing", begin, initial_end, cpu=cpu))
+        if current and current[1] < end:
+            gaps.append(gap("final-switch-out-missing", max(begin, current[1]), end, cpu=cpu,
+                            tid=current[0], source_refs=[current[2]]))
+    for event in events:
+        if (event["event"] == "sched:sched_process_fork" and begin <= event["monotonic_ns"] < end
+                and any(a["identity"]["tid"] == field(event, "child_pid") for a in assignments)):
+            gaps.append(gap("newborn-coverage-unresolved", event["monotonic_ns"], end,
+                            tid=field(event, "child_pid"), source_refs=[ref(event)]))
+    by_identity = {}
+    for row in intervals:
+        if row["identity"]:
+            by_identity.setdefault(repr(sorted(row["identity"].items())), []).append(row)
+    for rows in by_identity.values():
+        rows.sort(key=lambda r: r["begin_ns"])
+        for left, right in zip(rows, rows[1:]):
+            if left["cpu"] != right["cpu"]:
+                right["migration"] = True
+                if left["end_ns"] >= right["begin_ns"]:
+                    gaps.append(gap("ambiguous-cross-cpu-order", left["begin_ns"], right["end_ns"],
+                                    identity=right["identity"], source_refs=left["source_refs"] + right["source_refs"]))
+    for assignment in assignments:
+        cursor = begin
+        for row in sorted((r for r in intervals if r["identity"] == assignment["identity"]),
+                          key=lambda r: r["begin_ns"]):
+            if row["begin_ns"] > cursor:
+                gaps.append(gap("actor-scheduling-state-uncovered", cursor, row["begin_ns"],
+                                actor_id=assignment["actor_id"], identity=assignment["identity"]))
+            cursor = max(cursor, row["end_ns"])
+        if cursor < end:
+            gaps.append(gap("actor-scheduling-state-uncovered", cursor, end,
+                            actor_id=assignment["actor_id"], identity=assignment["identity"]))
+    return intervals, [g for g in gaps if relevant_gap(g, assignments, intervals)]
+
+
+def health_intervals(statements):
+    """Adapter boundary, not a health producer or source authenticator.
+
+    Each statement explicitly covers an interval, names the actor lifetime and
+    source, and retains progress begin/end, deadline and counter observations.
+    Heartbeats/liveness have no translation to healthy here.
+    """
+    result = []
+    for raw in statements:
+        required = ("actor_id", "identity", "begin_ns", "end_ns", "source_refs", "state",
+                    "progress_begin", "progress_end", "deadline_ns", "counters")
+        if any(k not in raw for k in required) or not raw["source_refs"]:
+            raise ValueError("health statement lacks source-backed interval fields")
+        if raw["state"] not in ("healthy", "unhealthy", "unknown") or raw["begin_ns"] >= raw["end_ns"]:
+            raise ValueError("invalid health interval")
+        if not isinstance(raw["identity"], dict) or any(raw["identity"].get(k) is None for k in
+                ("boot_id", "procfs_ns", "tgid", "tid", "start_ticks")):
+            raise ValueError("health actor lifetime missing")
+        if raw["state"] == "healthy" and (
+                any(type(raw[k]) is not int for k in ("progress_begin", "progress_end", "deadline_ns"))
+                or not isinstance(raw["counters"], dict)):
+            raise ValueError("healthy statement requires observed progress/deadline/counters")
+        result.append({**raw, "kind": "health-interval"})
+    return result
+
+
+def relevant_gap(item, actors, cpu):
+    """Lifetime scope wins over numeric TIDs; transport loss has no scope."""
+    if item.get("identity") is not None:
+        return any(a["identity"] == item["identity"] for a in actors)
+    if item.get("actor_id") is not None:
+        return any(a["actor_id"] == item["actor_id"] for a in actors)
+    if item.get("tid") not in (None, 0):
+        return any(a["identity"]["tid"] == item["tid"] for a in actors)
+    if item.get("cpu") is not None:
+        relevant = {c for a in actors for c in a["cpus"]}
+        relevant.update(r["cpu"] for r in cpu if any(r.get("identity") == a["identity"] for a in actors))
+        return item["cpu"] in relevant
+    return True
+
+
+def join_request(request, actors, cpu, health, gaps):
+    """Return every intersecting segment AND uncovered portions of full request.
+
+    Non-running periods without an explicit scheduling-state proof remain gaps;
+    this intentionally cannot claim full A5 from running segments alone.
+    """
+    begin, end = request["begin_ns"], request["end_ns"]
+    if begin >= end:
+        raise ValueError("invalid request interval")
+    result = {"request": request, "actors": [], "gaps": [g for g in gaps
+              if relevant_gap(g, actors, cpu) and (g["begin_ns"] is None or g["end_ns"] is None or
+              (g["begin_ns"] < end and g["end_ns"] > begin))]}
+    for actor in actors:
+        joined = {"actor_id": actor["actor_id"], "cpu": [], "health": []}
+        for name, rows in (("cpu", cpu), ("health", health)):
+            selected = [r for r in rows if r.get("identity") == actor["identity"]
+                        and r["begin_ns"] < end and r["end_ns"] > begin]
+            joined[name] = selected
+            cursor = begin
+            for row in sorted(selected, key=lambda r: r["begin_ns"]):
+                lo, hi = max(begin, row["begin_ns"]), min(end, row["end_ns"])
+                if lo > cursor:
+                    result["gaps"].append(gap(name + "-coverage-missing", cursor, lo, actor_id=actor["actor_id"]))
+                cursor = max(cursor, hi)
+            if cursor < end:
+                result["gaps"].append(gap(name + "-coverage-missing", cursor, end, actor_id=actor["actor_id"]))
+        result["actors"].append(joined)
+    return result

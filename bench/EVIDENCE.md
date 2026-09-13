@@ -521,156 +521,219 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
-## A2/B7 narrow executable probe tooling (PR84 increment)
+## External task-stat observation prerequisite (partial Lane 4)
 
-`bench/kernel/resolve.py` resolves each named reviewed source/operand recipe
-using real `readelf`, `objdump`, and `perf probe --definition` subprocesses.
-`bench/kernel/collect.py` rechecks source/image/review hashes and running-kernel
-GNU build ID, checks tracefs/perf access, installs uniquely owned events, and
-records bounded system-wide monotonic perf output with raw formats, loss and
-kprobe-miss diagnostics, durable status and partial-setup cleanup. See
-[`kernel/README.md`](kernel/README.md) for the explicit reviewed profile format,
-commands, trust boundary, archive contract, and exit classes. No matched recipe
-or instruction offsets are shipped. Generated candidates do not establish
-semantic qualification; an external reviewed profile hash and exact generated-
-definition/disassembly hash matches are prerequisites to ARM. Synthetic recipes
-remain blocked by default. `qualification.zig` is still declaration-only.
+`bench/external_observation.zig` reads an explicit PID/TID roster from the
+collector's `/proc` view using Linux syscalls. Two reads check task start-time
+identity consistency, MONOTONIC timestamps bracket the reads, and field 39 is
+retained as the **last-executed processor**, not continuous running-CPU evidence.
+Malformed or unavailable reads retain an error and null identity/processor;
+zero is not substituted for an unknown observation. The caller owns the
+returned snapshot array. There is no CLI or persisted collector artifact yet.
 
-The separately implemented `bench/kernel/selftest.zig` child is build-wired:
-portable accounting-filter tests join `test-evidence`, target tests and the Linux
-executable join `test-compile`, and Linux aggregate `test` runs the executable
-`kernel-send-selftest --selftest`, not the stdout-emitting zig test runtime
-fixture. `kernel-send-selftest` is also an explicit build/run step (cross-build
-only on Windows). It is send/CQE correctness, not a full live probe self-test;
-The local follow-up below adds optional Python child orchestration and offline
-correlation; it has not executed a Linux send/probe attempt. No charged-page
-acceptance, A7 verifier, Task 4 readiness or product verdict is supplied.
+The portable parser fixture covers complex comm fields, field offsets and TID
+mismatch. The Linux self-task fixture performs real reads and tests an unavailable
+TID. It skips explicitly off Linux and must execute without skips on Linux.
+`test-compile` additionally compiles the target-specific module; host-only
+compilation does not establish that its Linux path compiles.
 
-Historical initial-increment verification on Windows, Zig 0.16.0 (not current
-local-candidate counts; see follow-up below):
+This is not A5/B6/A6 completion. It reads no namespace handles, capabilities,
+effective affinity, boot identity or actual ring-creator provenance. It does not
+observe scheduler intervals, component health, or live notification history.
+No independently authenticated host reference or surviving proxy publication
+exists in this subset. Full integration remains blocked on those producers.
+Earlier Lane 4 commit wording mentioning namespace errors was inaccurate: only
+task-stat read/parse failures are observed here.
 
-- `python -m unittest discover -s bench/kernel -p 'test_*.py'`: 19 tests pass.
-  These inject subprocess/tracefs behavior and exercise real temporary-file
-  archives; they are not fake kernel measurements or live acceptance.
-- Both Python `--help` commands execute. Real negative resolver `--preflight`
-  exits 2 (`environment-capability-blocker`: `readelf` unavailable); collector
-  `--preflight` with absent resolved evidence exits 3
-  (`unqualified-sites/evidence-prerequisite-blocker`). Both retain status under
-  `.zig-cache/kernel-{resolve,collect}-preflight-negative`.
-- `zig build test-evidence` and `zig build test-evidence -Drelease=true` succeed,
-  including the child's three portable accounting tests.
-- `zig test bench/kernel/selftest.zig -target x86_64-linux --test-no-exec`
-  succeeds in Debug and with `-OReleaseFast`.
-- `zig build kernel-send-selftest -Dtarget=x86_64-linux` succeeds, also with
-  `-Drelease=true`; `zig build test-compile -Dtarget=x86_64-linux` succeeds.
-- `zig build test-kernel-tools` reports `python3 unavailable` on this Windows
-  host; it did **not** run Python. The explicit `python` invocation above did.
-  Where `python3` is available, aggregate `zig build test` depends on these
-  Python tests. Python is a test-only dependency, never a production input.
+## External perf capture foundation (PR85 increment; incomplete A5/B6/A6)
 
-Unexecuted: real DWARF resolution, live attach/capture/cleanup, runtime kernel
-binding, the Linux send child, and known-length charged-page reconciliation.
-No local Linux environment, matched debug/source image, or reviewed instruction
-recipe exists. Every Python terminal status explicitly leaves live self-test
-`not-run` and acceptance `not-established`, even when raw capture succeeds.
-Missing evidence cannot become a clean charge observation or a row pass.
+`bench/collect/capture.py` is a Python 3 standard-library executable external
+collector. It owns a bounded `perf record --all-cpus --clockid mono` child, not
+a proxy launcher or supervisor. An explicit existing PID roster is required
+for `capture`; the collector adds itself. It never signals an actor, stops
+recording because an actor died, or clears pending state on death. Only the
+separately named correctness `selftest_actor.py` child is launched by `selftest`.
+No proxy source, userspace publisher, A7 verifier, or workflow is changed.
 
-### PR84 local attempt-lifecycle correction (uncommitted, review still required)
+The fresh mode-0700 collector directory archives commands, perf version,
+`perf.data`, complete record/script/raw-dump stdout and stderr, runtime event
+format text and IDs, and before/after all-online/possible CPU lists, boot ID,
+collector status, kernel command line and interrupt observations. Required
+tracepoints are scheduler switch/wakeup/wakeup-new/fork/exec/exit and raw
+syscall entry/exit filtered to native `io_uring_setup` (425 on x86_64/aarch64;
+other ABIs are refused). io_uring submit/completion events are selected only
+when runtime format fields include context/request/user_data and opcode or
+result/flags respectively; unsupported optional formats remain explicit.
+System-wide capture is **not restricted to assigned CPUs or initial TIDs**:
+raw fork/exit/exec records, TID reuse, and newborn/short-lived thread events
+remain in the archive. The conservative offline join described below resolves
+only procfs-bracketed lifetimes; uncovered intervals remain gaps.
+Compat-ABI targets are not established by the native syscall filter.
 
-`bench/kernel/processes.py` replaces helper `communicate()` buffering with bounded
-retained output and finite waits. POSIX cleanup signals the owned group even
-when its leader has exited; timeout/overflow preserves raw captured prefixes and
-an explicit error, classified as observation failure. Windows remains child-only
-and cannot establish descendant cleanup. Its temporary files can exceed the cap
-between polls; only retained returned bytes are capped. See `kernel/README.md`.
+The correctness fixture preserves libc `return` and `errno` per thread;
+raw trace returns remain in the retained events. Self-test comparisons normalize
+libc `-1` with a positive errno and kernel returns in `[-4095, -1]` into
+`failure + errno`, otherwise `success + return`. Stale errno on success is
+not a failure. Missing/malformed failure errno or mismatched observations reject
+the comparison; no default EFAULT is fabricated. `selftest.json` retains both
+raw observations and the semantic comparison. This repairs the earlier
+libc/raw-kernel return-domain mismatch, not creator attestation or A7 admission.
 
-The local candidate implements the independently pinned v2 normalization
-profile grammar, exact nanosecond perf parser, and notification/epoch accounting
-ledger. No qualified v2 source/site profile is shipped. Fixed opcode/iovec
-recipes remain mandatory; SENDMSG SQE length is never imported byte length.
+Every roughly 50 ms, all current threads of each roster PID are enumerated.
+Task stat, status (UID/GID/capabilities/affinity), limits and effective affinity
+observations are bracketed by MONOTONIC/realtime/BOOTTIME clocks. Start ticks
+are checked before/after; user/PID/mount/network/cgroup namespace handles are
+opened and retained until collection ends, with fstat device/inode recorded.
+Identity races and inaccessible/dead tasks retain errors, never zero values.
+These are **sampled** observations: a short-lived creator may disappear before
+its namespace can be opened, and credential/namespace changes between polls
+remain unknown. No `/proc/1` membership inference, homemade signature, hash
+as authentication, capability-bypass Boolean, or authenticated host reference
+is supplied. B6 stays blocked on a trusted independent reference and actual
+creator/setup-snapshot correlation.
 
-Attempt-mode identity is an initialized `AttemptContext` generated immediately
-after CLI parsing, before output/preflight IO. Its cryptographic nonce never
-changes or originates during finalization. The command owns one terminalization
-path after process, post-child tail, perf, and probe cleanup. Partially initialized
-state and typed environment/qualification/observation/implementation/cleanup/gate
-causes remain distinguishable. Missing child images, missing child qualification,
-and an unavailable child launch are typed unestablished causes, not observation
-invalidity. Unavailable output storage cannot promise a durable outcome, even
-though the in-memory identity already exists.
+Each proc/boundary journal record is flushed and fsynced while actors run;
+records already persisted survive actor death. The collector continues through
+the declared duration and owns final perf draining/fsync. SIGINT and error
+cleanup stop only perf; a drain timeout forces perf termination and makes
+capture incomplete. Perf buffering is not synchronous per-event persistence:
+collector/host death or disk failure can still lose an unflushed suffix, and
+missing terminal files must not be accepted. Existing output directories are
+refused. Raw output can be large on busy hosts; duration is limited to
+0.5–120 seconds (selftest adds one second for fixture exit capture), not a
+disk-size or kernel-I/O latency guarantee.
 
-The child now accepts `--selftest --wait-start --attempt-nonce <32 hex>` and
-confirms that nonce plus PID/TID in every raw envelope. Parent-owned pipes,
-live proc PID/TID start times, executable inode/device/hash, and a bounded
-MONOTONIC lifetime enclose parsed operations; raw rows remain retained. The
-ledger requires the explicit expected nonce and this correlation context in
-addition to opcode/recipe/user_data. Kernel records do not contain a nonce or
-starttime. This is deterministic correlation, not source authentication.
+Both `perf script --ns` and `perf script -D` must decode successfully. Unknown
+nonempty event lines, empty captures, loss records (`PERF_RECORD_LOST` and
+`LOST_SAMPLES`), loss/corruption warnings, nonzero exits, and forced kills
+prevent positive transport evidence. Full diagnostic files are retained.
+`events.jsonl` preserves exact integer monotonic nanoseconds, CPU, PID/TID,
+event name and raw event fields; `setup-attempts.jsonl` is the unpaired raw
+setup entry/exit subset, including failed/retried attempts. It is **not** an
+identity-resolved creator attestation. No parsed line is a slot release.
+`loss_free_observed` describes the decoded transport checks only, not complete
+row coverage or a proof that unavailable records existed in the first place.
 
-Synchronous creator-context events bind to the verified child's PID/TID and
-operation lifetime. Asynchronous unaccount/retirement may execute in another task
-or after child exit: the adapter retains the actual context and joins through a
-notification/allocation epoch originating in that child's verified operation,
-within the bounded captured tail. Retirement cannot introduce a notification;
-duplicate, foreign-epoch, after-tail, or unresolved lifecycle records cannot
-complete reconciliation. This is transitive lifecycle correlation, not proof
-that asynchronous releases executed in the child task.
+Preflight keeps environment/tool/permission/tracepoint errors separate from
+missing audited kernel source/account-release probe, exact-binary userspace
+live-state descriptor, and independently authenticated host namespace reference.
+With available tooling it performs a 0.5-second real owned perf permission
+probe and archives it. `preflight` (also spelled `--preflight`) still exits 2
+because complete prerequisites are missing. `capture` exit 0 means transport
+checks completed only; `validation_ready` is always false. There is no usable
+exact-binary descriptor in this increment and no unused publisher is added.
+**Initial actor scheduling state and component progress remain missing, so
+whole-interval A5 coverage remains incomplete even after a clean capture.**
+Scheduling plus liveness is not component health. io_uring kernel completion
+history is kernel-only: it is neither version-matched charged-page accounting,
+userspace slot/pin release, nor full A6 hard-stop pending-notification history.
+Full A6 remains prerequisite-blocked, never inferred from process exit.
 
-`attempt.json` is a non-authoritative progress diagnostic and never says complete.
-Single-write `attempt-material.json` also always says `attempt_complete=false`.
-Only the terminal marker, accepted under the publication lock after durable
-terminal publication and pending-marker acknowledgement, can confer completion;
-it binds the immutable material hash, which binds every
-archived input/evidence hash. `read_terminal()` fails closed for missing,
-changed, or durability-poisoned markers. The marker is publication authority,
-not a claim that asynchronous kernel releases ran in the child: release and
-retirement lineage remains joined by notification/allocation epoch and bounded
-MONOTONIC capture time, including events after child exit. Complete local
-correlation still has contract status `unestablished`, never live `pass`.
-Reported publication faults restore persistent pending poison before unlocking;
-readers refuse in-flight or pending publication. A crash after pending removal
-may expose the already-durable terminal. This is not a universal rollback
-promise when storage also refuses failure recording.
-
-Capture-only diagnostics have no attempt context or terminal marker. Recorder
-`perf.stderr` is archived and checked for lost/dropped warnings before capture
-completion; missing samples/incomplete normalization stay archived and reported
-as unestablished;
-malformed records, loss and actual tool failures still fail the command.
-
-Local Windows verification (Zig 0.16.0): explicit Python discovery reports
-**103 tests, 95 passed, 8 skipped**. Tests include command-level early-envelope,
-qualification, pre/post-enable, launch, capture, reconciliation and publication
-faults, original nonce continuity, cleanup precedence, terminal hash binding,
-foreign child identity/nonce/lifetime, and external-release retention. The full
-command pipeline runs through normalization, child parsing, ledger and terminal
-publication over synthetic transport. Four additional real Linux pipe/process
-supervision tests are among the skips; neither those nor proc identity observation
-have executed on Windows. Portable child protocol serialization/options and
-accounting tests are build-wired. `zig build test-evidence` and Linux
-`test-compile`/`kernel-send-selftest` cross-builds succeed in Debug and ReleaseFast.
-`zig build test-kernel-tools` now executes the same 103-test discovery successfully
-on this host (unlike the historical initial-increment invocation above).
-Exact local commands:
+Portable correctness (no privileges and no live perf):
 
 ```sh
-python -m unittest discover -s bench/kernel -p 'test_attempt*.py'
-python -m unittest discover -s bench/kernel -p test_child_protocol.py
-python -m unittest discover -s bench/kernel -p 'test_*.py'
-zig fmt --check build.zig bench/kernel/selftest.zig
-zig test bench/kernel/selftest.zig --test-filter protocol
-zig build test-evidence
-zig build test-evidence -Drelease=true
-zig build test-compile -Dtarget=x86_64-linux
-zig build test-compile -Dtarget=x86_64-linux -Drelease=true
-zig build kernel-send-selftest -Dtarget=x86_64-linux
-zig build kernel-send-selftest -Dtarget=x86_64-linux -Drelease=true
-zig build test-kernel-tools
+python3 -B -m unittest discover -s bench/collect -p 'test_*.py' -v
+zig build test-collect
 ```
 
-All succeed on Windows; Linux binaries are not executed. These are implementation
-checks, not live charge measurements or Linux acceptance.
-Fresh adversarial review and exact-HEAD correctness CI remain outstanding.
+`zig build test` also runs this portable suite (host `python` on Windows,
+`python3` elsewhere). On Windows/Python 3.12.10/Zig 0.16.0, the injected suite
+and `zig build test-collect` each executed 35 tests, zero skips. These fixtures
+exercise parser failures, loss, timeout/interrupt/spawn cleanup, retained
+namespace handles, PID reuse, actor death, exclusive output, and positive and
+negative synthetic selftest inputs. Passing them does **not** prove live
+Linux capture, permissions, event-format compatibility, or a validation row.
+
+Separately authorized privileged **correctness-only** live commands on Linux
+(use a fresh output path for every attempt; do not overwrite failures):
+
+```sh
+sudo python3 bench/collect/capture.py --preflight --output /absolute/new-preflight
+sudo python3 bench/collect/capture.py selftest --duration 3 --output /absolute/new-selftest
+# Existing actors only; this command does not launch or supervise targets:
+sudo python3 bench/collect/capture.py capture --duration 10 --actor 123 --actor 456 --output /absolute/new-capture
+```
+
+The real selftest creates only the narrowly named fixture, exercises exec,
+newborn thread creation, wakeups, scheduling on two effective-affinity CPUs,
+and deliberately invalid raw `io_uring_setup` entry/exit in each fixture thread.
+A positive result requires actual captured fixture events, both CPUs for each
+thread, fork/exec/wakeup/exit, exactly one setup entry/exit per thread, and no
+observed transport loss or parse failure. A delay after spawning perf is **not**
+an arming handshake; missing events reject the test. It requires two usable
+CPUs. Missing perf rights or tracepoints is a nonzero failure, never a skip/pass.
+No positive live selftest has been run locally (Windows host). A positive
+selftest would establish this narrow capture fixture only, not A5 health,
+B6 authentication, kernel notification accounting, full A6, Task 4, or any
+product/default decision. Production acceptance additionally needs a reviewed
+arming/coverage protocol, complete scheduling-state coverage, continuous
+health/progress, source-matched probes, exact-binary live-state semantics,
+authenticated creator attestation and A7 integration. The partial joins below
+do not complete these prerequisites.
+
+### Conservative offline joins (PR85 follow-up; not full acceptance)
+
+`bench/collect/intervals.py`, `creator.py`, and `joins.py` now consume the actual
+`events.jsonl` and bracketed `observations.jsonl` decode outputs. Every decode
+writes durable, exclusive `cpu-intervals.jsonl`, `health-intervals.jsonl`,
+`creator-joins.jsonl`, and `gaps.jsonl` into the collector directory. Source
+file/line references and raw setup results remain retained. Missing declarations
+produce a gap, never an inferred measurement interval or CPU assignment.
+
+Capture optionally accepts `--join-plan <JSON>` before recording. Its fields
+are exact integer `begin_ns`, `end_ns` (MONOTONIC, half-open), and `assignments`,
+a list of `{actor_id, identity, cpus}`. An identity is
+`{boot_id, procfs_ns: {device, inode}, tgid, tid, start_ticks}`;
+`procfs_ns` is the collector procfs view's PID namespace handle identity,
+not an authenticated host reference. The plan is archived before perf starts.
+Each actor thread needs its own explicit lifetime/assignment. Newborns are
+not automatically admitted to their parent's assignment.
+
+Switch payload `prev_pid`/`next_pid` values are TIDs, not the emitting PID.
+Switch-in/out forms running intervals; exit never fabricates a switch-out.
+Same-CPU input order is retained even at equal timestamps. Cross-CPU overlap
+or equal-time ordering is ambiguous; migrations and running outside assignments
+are reported. All event CPUs and boundary-online CPUs are included. Identity
+resolution requires consistent proc observations bracketing the interval;
+fork/exec/exit barriers, reuse, races, absent view identity, missing initial or
+final state, loss, and changed/missing hotplug boundaries retain explicit gaps.
+Fork nanoseconds are never converted to an exact proc start tick. This is a
+conservative partial join: non-running scheduling states and newborn/dead
+lifetimes without both proc brackets remain uncovered, and polling alone cannot
+exclude an unobserved hotplug cycle. It is not continuous A5 coverage.
+
+`health_intervals` accepts explicitly timestamped, source-backed interval
+statements naming an actor lifetime, state, progress begin/end, deadline and
+counters. `join_request` returns segments and missing subintervals across the
+**full** request, not just its endpoints. Unknown/unhealthy states remain raw;
+liveness and synthetic heartbeat have no healthy conversion. Optional capture
+`--health-statements <JSONL>` and `--creator-snapshot <worker JSONL>` inputs are
+archived as `health-source.jsonl` and `creator-source.jsonl` before joining.
+These input interfaces do not produce or authenticate their own source data.
+Actual proxy/generator/backend health sources remain **implementation_missing**;
+there is no claim a forged statement or collector heartbeat validates them.
+
+Creator pairing uses native setup entry/exit, resolved lifetime and per-lifetime
+sequence. Existing worker snapshot ID/event links, creator TID, raw syscall
+bounds and normalized fd/errno must select exactly one pair. Both raw domains
+are retained; missing failure errno, duplicate entries/snapshots, orphan events,
+reuse and ambiguous matches do not become successful joins. Proxy namespace
+`dev` (major in high 32 bits, minor low) is compared with decoded Linux `st_dev`,
+not integer-equaled across encodings. A positive conditional namespace match
+requires an external retained handle observed alive in that same lifetime and
+setup interval, plus a **separate independently authenticated reference**.
+Only an injected trusted adapter can authenticate; the CLI supplies none.
+Declarations, hashes and `/proc/1` do not authenticate anything. No capability
+bypass Boolean or kernel security-hook result is derived.
+
+The real proxy live-publication adapter also remains **implementation_missing**
+under the current external-only scope. No A6 dummy publisher was added. There
+is no A7 admission, Task 4 readiness, host qualification or live Linux result.
+Portable Python discovery and existing `zig build test-collect` each executed
+89 tests with zero skips on this Windows host. These include injected join,
+reuse/loss/ambiguity and source-gap fixtures only. The existing host-preflight
+build wiring was not changed here: the parent must ensure its separately
+one-run-authorized diagnostic cannot repeat on future correctness dispatches.
 
 ## Remaining Work
 
