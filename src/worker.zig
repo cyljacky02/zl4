@@ -619,6 +619,7 @@ pub const Worker = struct {
             defer captured.close();
             self.trace.snapshots[2] = captured.snapshot;
             _ = self.recordEvidence(.{ .kind = kind, .snapshot_id = 2 });
+            self.trace.health(self.stats, if (kind == .worker_stopped) .worker_stopped else .worker_init_failed, null);
         }
     }
 
@@ -766,6 +767,8 @@ pub const Worker = struct {
     // -----------------------------------------------------------------------
 
     pub fn run(self: *Worker) void {
+        if (comptime evidence_enabled) self.trace.health(self.stats, .loop_entry, null);
+        defer if (comptime evidence_enabled) self.trace.health(self.stats, .loop_exit, null);
         var cqes: [CQE_BATCH]linux.io_uring_cqe = undefined;
 
         for (self.listeners, 0..) |_, i| self.armListener(@intCast(i));
@@ -776,26 +779,35 @@ pub const Worker = struct {
         while (true) {
             self.stats.loop_iterations.inc();
             self.stats.enters.inc();
+            if (comptime evidence_enabled) self.trace.health(self.stats, .wait_enter, null);
             if (self.ring.submit_and_wait(1)) |_| {
+                if (comptime evidence_enabled) self.trace.health(self.stats, .wait_return, null);
                 enter_errors = 0;
-            } else |e| switch (e) {
-                error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
-                else => {
-                    enter_errors += 1;
-                    if (enter_errors <= 3 or enter_errors % 4096 == 0)
-                        sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
-                    if (enter_errors > 64) {
-                        sys.err("worker {d}: ring unusable, stopping", .{self.id});
-                        self.shared.stop.store(true, .release);
-                        return;
-                    }
-                    sys.sleepMs(5);
-                },
+            } else |e| {
+                if (comptime evidence_enabled) self.trace.health(self.stats, .wait_error, @errorName(e));
+                switch (e) {
+                    error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
+                    else => {
+                        enter_errors += 1;
+                        if (enter_errors <= 3 or enter_errors % 4096 == 0)
+                            sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
+                        if (enter_errors > 64) {
+                            sys.err("worker {d}: ring unusable, stopping", .{self.id});
+                            self.shared.stop.store(true, .release);
+                            if (comptime evidence_enabled) self.trace.health(self.stats, .ring_unusable, @errorName(e));
+                            return;
+                        }
+                        sys.sleepMs(5);
+                    },
+                }
             }
             self.now = sys.nowMs();
 
             while (true) {
-                const n = self.ring.copy_cqes(&cqes, 0) catch 0;
+                const n = self.ring.copy_cqes(&cqes, 0) catch |err| blk: {
+                    if (comptime evidence_enabled) self.trace.health(self.stats, .copy_error, @errorName(err));
+                    break :blk 0;
+                };
                 if (n == 0) break;
                 self.stats.cqes.add(n);
                 self.dispatchBatch(cqes[0..n]);
@@ -822,11 +834,14 @@ pub const Worker = struct {
             // copy and signals the ring is undersized for the load.
             const ovf: i64 = @intCast(@atomicLoad(u32, self.ring.cq.overflow, .monotonic));
             self.stats.cq_overflow.add(ovf - self.stats.cq_overflow.get());
+            if (comptime evidence_enabled) self.trace.health(self.stats, .iteration_end, null);
 
             if (self.draining and self.conns.live == 0 and self.sessions.live == 0) break;
         }
 
-        _ = self.ring.submit() catch {};
+        _ = self.ring.submit() catch |err| {
+            if (comptime evidence_enabled) self.trace.health(self.stats, .submit_error, @errorName(err));
+        };
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -905,7 +920,7 @@ pub const Worker = struct {
             .ignore => {},
             .evidence_cancel => {
                 if (evidence_enabled)
-                    _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
+                    _ = self.trace.cancelCompleted(ud.idx, cqe.res, cqe.flags);
             },
             .tick => self.onTick(cqe),
             .wake => self.onWake(cqe),

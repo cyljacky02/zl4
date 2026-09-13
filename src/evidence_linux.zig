@@ -1,10 +1,11 @@
-//! Linux storage/clock adapter for opt-in worker evidence. No I/O on record;
-//! the worker serializes only after its event loop stops. Hard stops therefore
-//! leave an incomplete artifact, never a substitute for live kernel tracing.
+//! Linux evidence adapter: retained records also publish to an append-only
+//! MAP_SHARED journal while alive (wire protocol in evidence_live.zig).
+//! Exit JSONL remains separate; neither artifact is live kernel tracing.
 const std = @import("std");
 const sys = @import("sys.zig");
 const evidence = @import("evidence.zig");
 const linux = sys.linux;
+const live = @import("evidence_live.zig");
 
 const enabled = @import("build_options").evidence_events != 0;
 
@@ -254,6 +255,11 @@ pub const Trace = struct {
     mem: []align(sys.page_size) u8 = &.{},
     fd: sys.fd_t = -1,
     failed: bool = false,
+    journal: live.Journal = .{},
+    live_started: bool = false,
+    published: usize = 0,
+    health_sequence: u64 = 0,
+    health_last_ns: ?u64 = null,
 
     pub fn init(directory: []const u8, worker: u32, capacity: u24) !Trace {
         if (capacity == 0) return error.EmptyEvidenceCapacity;
@@ -271,17 +277,79 @@ pub const Trace = struct {
         errdefer sys.closeFd(fd);
         const bytes = try std.math.mul(usize, capacity, @sizeOf(evidence.Record));
         const mem = try sys.mapAnon(bytes);
+        errdefer sys.unmap(mem);
+        const journal = try live.Journal.init(directory, worker, capacity);
         const records: [*]evidence.Record = @ptrCast(@alignCast(mem.ptr));
-        return .{ .recorder = evidence.Recorder.init(worker, records[0..capacity]), .mem = mem, .fd = fd };
+        return .{ .recorder = evidence.Recorder.init(worker, records[0..capacity]), .mem = mem, .fd = fd, .journal = journal };
     }
 
     pub inline fn record(self: *Trace, event: evidence.Event) ?u64 {
-        return self.recorder.record(nowNs(), event);
+        const sequence = self.recorder.record(nowNs(), event);
+        self.publishRetained();
+        return sequence;
+    }
+
+    /// cancelCompleted records internally: funnel both paths through the same
+    /// cursor so every retained Record is exported once, including cancel CQEs.
+    pub fn cancelCompleted(self: *Trace, submission: u64, result: i32, flags: u32) ?u64 {
+        const sequence = self.recorder.cancelCompleted(nowNs(), submission, result, flags);
+        self.publishRetained();
+        return sequence;
+    }
+
+    pub const HealthPhase = enum { loop_entry, wait_enter, wait_return, wait_error, copy_error, iteration_end, loop_exit, ring_unusable, submit_error, worker_stopped, worker_init_failed };
+
+    /// Called synchronously by the sole Stats writer. These are observations,
+    /// not a healthy Boolean or proof of progress between observation points.
+    pub fn health(self: *Trace, stats: *const @import("metrics.zig").Stats, phase: HealthPhase, error_name: ?[]const u8) void {
+        if (self.journal.fd < 0) return;
+        self.publishRetained();
+        const ns = nowNs();
+        if (ns == null or (self.health_last_ns != null and ns.? < self.health_last_ns.?)) {
+            self.journal.flag(2);
+            self.failed = true;
+        }
+        self.health_last_ns = ns;
+        self.health_sequence += 1;
+        self.publish(.{ .kind = "health", .worker = self.recorder.worker, .sequence = self.health_sequence, .monotonic_ns = ns, .record_sequence = self.recorder.attempted, .phase = phase, .error_name = error_name, .counters = .{ .io_errors = stats.io_errors.get(), .stale_gen = stats.stale_gen.get(), .stale_free = stats.stale_free.get(), .bundle_desync = stats.bundle_desync.get(), .sq_full = stats.sq_full.get(), .cq_overflow = stats.cq_overflow.get() }, .scenario_counters = .{ .timeouts = stats.timeouts.get(), .peer_resets = stats.peer_resets.get(), .buf_exhausted = stats.buf_exhausted.get(), .zc_enomem = stats.zc_enomem.get() }, .progress = .{ .loop_iterations = stats.loop_iterations.get(), .enters = stats.enters.get(), .cqes = stats.cqes.get(), .bytes_up = stats.bytes_up.get(), .bytes_down = stats.bytes_down.get(), .conns_accepted = stats.conns_accepted.get(), .conns_closed = stats.conns_closed.get() } });
+    }
+
+    fn publish(self: *Trace, value: anytype) void {
+        self.journal.append(value) catch {
+            self.failed = true;
+        };
+    }
+
+    fn publishRetained(self: *Trace) void {
+        if (self.journal.fd < 0) return; // in-memory fixtures / disabled owner
+        if (!self.live_started) {
+            // Worker sets run_id after init, before any setup/recording.
+            self.publish(.{ .kind = "header", .schema = "zl4-live-evidence", .version = 1, .run_id = self.recorder.run_id, .worker = self.recorder.worker, .pid = linux.getpid(), .tid = linux.gettid(), .capacity = self.recorder.storage.len, .clock = "MONOTONIC" });
+            self.live_started = true;
+        }
+        if (!self.recorder.summary().loss_free) self.journal.flag(2);
+        while (self.published < self.recorder.used) : (self.published += 1) {
+            const entry = self.recorder.records()[self.published];
+            if (entry.event.snapshot_id) |id| {
+                if (id >= self.snapshots.len) {
+                    self.journal.flag(1);
+                    self.failed = true;
+                    return;
+                }
+                self.publish(.{ .kind = "snapshot", .snapshot = self.snapshots[id] });
+            }
+            self.publish(.{ .kind = "event", .record = entry });
+        }
     }
 
     pub fn finish(self: *Trace) void {
         if (self.fd < 0) return;
         defer {
+            if (self.failed) self.journal.flag(4);
+            self.journal.close() catch {
+                self.failed = true;
+                sys.err("worker {d}: live evidence sync failed", .{self.recorder.worker});
+            };
             sys.closeFd(self.fd);
             self.fd = -1;
             sys.unmap(self.mem);
@@ -289,7 +357,9 @@ pub const Trace = struct {
             self.recorder = .{};
         }
         self.recorder.snapshots = &self.snapshots;
+        self.publishRetained();
         const summary = self.recorder.summary();
+        self.publish(.{ .kind = "summary", .summary = summary });
         if (!summary.loss_free) {
             self.failed = true;
             sys.err("worker {d}: invalid evidence: dropped={d} clock_regressions={d} clock_failures={d} uncorrelated_cancels={d}", .{
@@ -369,6 +439,9 @@ test "trace exports JSONL to a new artifact and refuses to overwrite an attempt"
     var artifact_path: [512]u8 = undefined;
     const artifact = try std.fmt.bufPrintZ(&artifact_path, "{s}/worker-3.jsonl", .{directory});
     defer _ = linux.unlink(artifact);
+    var live_path: [512]u8 = undefined;
+    const live_artifact = try std.fmt.bufPrintZ(&live_path, "{s}/worker-3.live", .{directory});
+    defer _ = linux.unlink(live_artifact);
 
     var trace = try Trace.init(directory, 3, 2);
     defer trace.finish();
@@ -408,10 +481,147 @@ test "trace exports JSONL to a new artifact and refuses to overwrite an attempt"
     try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
 }
 
+test "live Trace flags clock failure and recorder overflow without duplicating retained records" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var mem: [8192]u8 align(sys.page_size) = @splat(0);
+    var storage: [1]evidence.Record = undefined;
+    // Borrowed memory fixture: fd is only the publication-enabled sentinel;
+    // never call finish/close on this non-owning Trace.
+    var trace = Trace{ .recorder = evidence.Recorder.init(1, &storage), .journal = .{ .mem = &mem, .fd = 0 } };
+    _ = trace.recorder.record(null, .{ .kind = .worker_ready });
+    trace.publishRetained();
+    const first_end = trace.journal.end;
+    trace.publishRetained();
+    try std.testing.expectEqual(first_end, trace.journal.end);
+    try std.testing.expectEqual(@as(u64, 2), live.get(&mem, 32));
+    _ = trace.record(.{ .kind = .worker_stopped });
+    try std.testing.expectEqual(@as(u64, 1), trace.recorder.dropped);
+    try std.testing.expectEqual(first_end, trace.journal.end);
+    var cursor: usize = live.header_size;
+    _ = try live.nextFrame(&mem, &cursor, first_end);
+    const json = (try live.nextFrame(&mem, &cursor, first_end)).?;
+    const row = try std.json.parseFromSlice(struct { kind: []const u8, record: evidence.Record }, std.testing.allocator, json, .{});
+    defer row.deinit();
+    try std.testing.expectEqual(@as(?u64, null), row.value.record.monotonic_ns);
+}
+
+test "live Trace pending record and setup survive owning child SIGKILL without release" {
+    if (@import("builtin").os.tag != .linux or !enabled) return error.SkipZigTest;
+    var path: [256]u8 = undefined;
+    const directory = try std.fmt.bufPrintZ(&path, "/tmp/zl4-live-test-{d}-{d}", .{ linux.getpid(), nowNs().? });
+    if (linux.errno(linux.mkdir(directory, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+    defer _ = linux.rmdir(directory);
+    var live_path: [512]u8 = undefined;
+    const artifact = try std.fmt.bufPrintZ(&live_path, "{s}/worker-7.live", .{directory});
+    defer _ = linux.unlink(artifact);
+    var exit_path: [512]u8 = undefined;
+    const exit_artifact = try std.fmt.bufPrintZ(&exit_path, "{s}/worker-7.jsonl", .{directory});
+    defer _ = linux.unlink(exit_artifact);
+    var pipe: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.TestPipeFailed;
+    defer sys.closeFd(pipe[0]);
+    const child = linux.fork(); // Zig 0.16 Linux syscall wrapper, not std.posix.fork
+    if (linux.errno(child) != .SUCCESS) {
+        sys.closeFd(pipe[1]);
+        return error.TestForkFailed;
+    }
+    const run_id: evidence.RunId = @splat(0x47);
+    if (child == 0) {
+        sys.closeFd(pipe[0]);
+        var trace = Trace.init(directory, 7, 8) catch linux.exit_group(101);
+        trace.recorder.run_id = run_id; // same ordering as actual Worker.init
+        var captured = captureSnapshot(7, 0, .setup);
+        defer captured.close();
+        trace.snapshots[0] = captured.snapshot;
+        _ = trace.record(.{ .kind = .ring_setup_attempt, .snapshot_id = 0 });
+        _ = trace.record(.{ .kind = .worker_ready });
+        const submitted = trace.record(.{ .kind = .cancel_submitted, .target_user_data = 123 }).?;
+        _ = trace.cancelCompleted(submitted, -2, 0);
+        _ = trace.record(.{ .kind = .send_state_settled, .connection = 19, .generation = 37, .direction = 1, .slot = 3, .zc_pending = 8, .zc_failed = 0, .zc_pin = 8, .buffer_id = 4, .partial_prefix_bytes = 32, .refs = 2 });
+        if (trace.failed) linux.exit_group(102);
+        if (linux.write(pipe[1], "R", 1) != 1) linux.exit_group(103);
+        // No finish, no collector write/fsync by this child after publication.
+        while (true) {
+            const delay = linux.timespec{ .sec = 60, .nsec = 0 };
+            _ = linux.nanosleep(&delay, null);
+        }
+    }
+    sys.closeFd(pipe[1]);
+    const pid: linux.pid_t = @intCast(child);
+    var reaped = false;
+    defer if (!reaped) {
+        _ = linux.kill(pid, .KILL);
+        var status: u32 = undefined;
+        _ = linux.waitpid(pid, &status, 0);
+    };
+    var polls = [_]linux.pollfd{.{ .fd = pipe[0], .events = linux.POLL.IN, .revents = 0 }};
+    const ready = linux.poll(&polls, 1, 5000);
+    try std.testing.expect(linux.errno(ready) == .SUCCESS and ready > 0);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), linux.read(pipe[0], &byte, 1));
+    try std.testing.expectEqual(@as(u8, 'R'), byte[0]);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(pid, .KILL)));
+    var status: u32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.waitpid(pid, &status, 0)));
+    reaped = true;
+    try std.testing.expectEqual(@as(u32, @intFromEnum(linux.SIG.KILL)), status & 0x7f);
+    const rc = linux.openat(linux.AT.FDCWD, artifact, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(rc);
+    defer sys.closeFd(fd);
+    // External owner can now fsync the surviving file. This is SIGKILL/page-
+    // cache survival, not a power-loss or actual kernel notification fixture.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fsync(fd)));
+    var bytes: [32768]u8 = undefined;
+    const n = linux.read(fd, &bytes, bytes.len);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+    try std.testing.expectEqualStrings("ZL4LIVE1", bytes[0..8]);
+    try std.testing.expectEqual(@as(u64, 0), live.get(&bytes, 32));
+    const end: usize = @intCast(live.get(&bytes, 24));
+    var cursor: usize = live.header_size;
+    const Header = struct { kind: []const u8, schema: []const u8, version: u32, run_id: ?evidence.RunId, worker: u32, pid: u32, tid: u32, capacity: usize, clock: []const u8 };
+    const header = try std.json.parseFromSlice(Header, std.testing.allocator, (try live.nextFrame(bytes[0..n], &cursor, end)).?, .{});
+    defer header.deinit();
+    try std.testing.expectEqualDeep(@as(?evidence.RunId, run_id), header.value.run_id);
+    try std.testing.expectEqual(@as(u32, @intCast(pid)), header.value.pid);
+    try std.testing.expectEqual(header.value.pid, header.value.tid);
+    const snapshot = try std.json.parseFromSlice(struct { kind: []const u8, snapshot: evidence.Snapshot }, std.testing.allocator, (try live.nextFrame(bytes[0..n], &cursor, end)).?, .{});
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings("snapshot", snapshot.value.kind);
+    try std.testing.expectEqual(@as(?u32, @intCast(pid)), snapshot.value.snapshot.tid.value);
+    var sequence: u64 = 1;
+    var last: ?evidence.Record = null;
+    while (try live.nextFrame(bytes[0..n], &cursor, end)) |json| {
+        const row = try std.json.parseFromSlice(struct { kind: []const u8, record: evidence.Record }, std.testing.allocator, json, .{});
+        defer row.deinit();
+        try std.testing.expectEqualStrings("event", row.value.kind);
+        try std.testing.expectEqual(sequence, row.value.record.sequence);
+        try std.testing.expect(row.value.record.monotonic_ns != null);
+        if (sequence == 1) try std.testing.expectEqual(@as(?u8, 0), row.value.record.event.snapshot_id);
+        if (sequence == 4) {
+            try std.testing.expectEqual(evidence.Kind.cancel_completed, row.value.record.event.kind);
+            try std.testing.expectEqual(@as(?u64, 123), row.value.record.event.target_user_data);
+        }
+        last = row.value.record;
+        sequence += 1;
+    }
+    try std.testing.expectEqual(@as(u64, 6), sequence);
+    const pending = last.?.event;
+    try std.testing.expectEqual(evidence.Kind.send_state_settled, pending.kind);
+    try std.testing.expectEqual(@as(?u32, 19), pending.connection);
+    try std.testing.expectEqual(@as(?u16, 37), pending.generation);
+    try std.testing.expectEqual(@as(?u1, 1), pending.direction);
+    try std.testing.expectEqual(@as(?u8, 3), pending.slot);
+    try std.testing.expectEqual(@as(?u8, 8), pending.zc_pending);
+    try std.testing.expectEqual(@as(?u8, 8), pending.zc_pin);
+    try std.testing.expectEqual(@as(u64, 0), live.get(&bytes, end));
+}
+
 pub fn nowNs() ?u64 {
     var ts: linux.timespec = undefined;
-    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) return null;
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS or ts.sec < 0 or ts.nsec < 0 or ts.nsec >= 1_000_000_000) return null;
+    const seconds = std.math.mul(u64, @intCast(ts.sec), 1_000_000_000) catch return null;
+    return std.math.add(u64, seconds, @intCast(ts.nsec)) catch null;
 }
 
 /// Unlike diagnostic logging, evidence writes must propagate short-write and

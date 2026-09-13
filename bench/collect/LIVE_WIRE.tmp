@@ -1,0 +1,37 @@
+zl4 live evidence wire v1 (design scratch)
+
+File: worker-<id>.live, created O_EXCL mode 0600. Linux little-endian.
+Header is exactly 64 bytes: magic[8]="ZL4LIVE1"; u64 version=1 at 8; u64
+capacity_bytes at 16; u64 committed_end at 24; u64 sticky_flags at 32;
+reserved zero bytes 40..63. committed_end is an acquire-readable prefix.
+Flags: bit 0 overflow/JSON encoding/publication stop; bit 1 recorder or clock
+health failure; bit 2 export/fsync failure. A nonzero flag is never a pass.
+
+Frame at an 8-byte aligned offset: u64 payload_len; u64 commit_len; JSON
+payload bytes; zero padding to the next 8-byte boundary. Writer stores length,
+payload, then release-stores commit_len, then release-stores header committed_end.
+A reader accepts only frames fully below a captured committed_end and requires
+payload_len == commit_len != 0 and in-bounds. A partial terminal frame (including
+nonzero length with no commit) is incomplete, never a fabricated release.
+Writer never overwrites a committed frame. The mmap is MAP_SHARED and file
+space is preallocated; producer does not fsync or block per frame. Collector
+copies a chosen prefix and fsyncs externally. SIGKILL leaves the durable page
+cache/file prefix; this is not power-loss proof.
+
+JSON frames:
+header: {kind:"header",schema:"zl4-live-evidence",version:1,run_id,
+worker,pid,tid,capacity,clock:"MONOTONIC"}; run_id is the Trace recorder value,
+so it is published lazily after Worker assigns recorder.run_id.
+snapshot: {kind:"snapshot",snapshot:<evidence.Snapshot>}
+event: {kind:"event",record:<actual evidence.Record>}
+summary: {kind:"summary",summary:<evidence.Summary>}
+health: {kind:"health",worker,sequence,monotonic_ns,record_sequence,phase,
+error_name,counters,scenario_counters,progress}. Health is owner-thread
+Stats observation only, not a healthy label. counters are io_errors, stale_gen,
+stale_free, bundle_desync, sq_full, cq_overflow. scenario_counters are
+timeouts, peer_resets, buf_exhausted, zc_enomem. progress includes loop,
+wait, CQE, bytes and connection accepted/closed counters.
+
+Health wait phases bracket submit_and_wait; no CPU syscall is used. Snapshot
+phase/error/progress inputs are real worker sites. Main/collector must decode
+and join health externally; no A5 completion is claimed by this producer.
