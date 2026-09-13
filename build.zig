@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    collect_module.addImport("capture.zig", b.createModule(.{
+    collect_module.addImport("capture", b.createModule(.{
         .root_source_file = b.path("bench/collect/capture.zig"),
         .target = target,
         .optimize = optimize,
