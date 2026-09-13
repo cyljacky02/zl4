@@ -47,12 +47,79 @@ class JoinsTests(unittest.TestCase):
                join_plan=self.plan, request_paths=[source], health_paths=[health])
         joined = load_rows(self.out / "request-joins.jsonl")
         self.assertEqual(len(joined), 1)
+        self.assertEqual(joined[0]["health"], "unestablished")
+        self.assertFalse(joined[0]["health_established"])
         self.assertEqual(joined[0]["actors"][0]["cpu"][0]["begin_ns"], 10)
         self.assertEqual(joined[0]["request"]["source_ref"]["file"], "request-source.jsonl")
         self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["request_id"], "r1")
         gaps = load_rows(self.out / "gaps.jsonl")
         self.assertEqual([(g["begin_ns"], g["end_ns"]) for g in gaps if g["reason"] == "health-coverage-missing"], [(10, 12), (18, 20)])
         self.assertIn("live-proxy-publication-adapter-implementation_missing", [g["reason"] for g in gaps])
+
+    def seed_cpu(self, migrated=False, outside=False):
+        from test_intervals import event
+        def switch(at, prev, nxt, cpu=0):
+            return event(at, f"prev_pid={prev} next_pid={nxt}", cpu=cpu)
+        events = [switch(5, 0, 11), switch(15 if migrated else 25, 11, 0)]
+        if migrated:
+            events += [switch(16, 0, 11, cpu=1), switch(25, 11, 0, cpu=1)]
+            self.plan["assignments"] = [{**ASSIGN, "cpus": [0, 1]}]
+        if outside:
+            self.plan["assignments"] = [{**ASSIGN, "cpus": [1]}]
+        with JournalContext(self.out / "events.jsonl") as journal:
+            for event in events:
+                journal.put(event)
+
+    def test_persisted_authoritative_health(self):
+        self.seed_cpu()
+        self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20}], requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["health"], "healthy")
+        self.assertTrue(row["health_established"])
+        self.assertTrue(row["actors"][0]["health_established"])
+
+    def test_persisted_missing_health_not_inferred_from_cpu(self):
+        self.seed_cpu()
+        self.emit(requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["health"], "unestablished")
+        self.assertFalse(row["health_established"])
+
+    def test_persisted_invalid_counters_do_not_establish_health(self):
+        self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20,
+                           "counters": {"errors": None}}], requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["health"], "unestablished")
+        self.assertFalse(row["health_established"])
+
+    def test_persisted_unknown_does_not_establish_health(self):
+        self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20, "state": "unknown"}],
+                  requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["health"], "unestablished")
+        self.assertFalse(row["health_established"])
+
+    def test_persisted_unhealthy(self):
+        self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20, "state": "unhealthy"}],
+                  requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["health"], "unhealthy")
+        self.assertTrue(row["health_established"])
+
+    def test_persisted_migration_invalidates_even_within_assignment(self):
+        self.seed_cpu(migrated=True)
+        self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20}], requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["status"], "invalid")
+        self.assertTrue(row["cpu_violations"])
+        self.assertTrue(row["health_established"])
+
+    def test_persisted_outside_assignment_invalidates(self):
+        self.seed_cpu(outside=True)
+        self.emit(requests=[self.request])
+        row = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(row["status"], "invalid")
+        self.assertTrue(row["cpu_violations"])
 
     def test_missing_requests_explicit(self):
         result = self.emit()

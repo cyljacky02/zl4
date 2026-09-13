@@ -785,7 +785,18 @@ exclude an unobserved hotplug cycle. It is not continuous A5 coverage.
 `health_intervals` accepts explicitly timestamped, source-backed interval
 statements naming an actor lifetime, state, progress begin/end, deadline and
 counters. `join_request` returns segments and missing subintervals across the
-**full** request, not just its endpoints. Unknown/unhealthy states remain raw;
+**full** request, not just its endpoints. The actual decode/`emit_joins` path
+adapts these lifetime-resolved segments into `validation.py` and persists
+per-request `health` and `health_established`, plus per-actor `health_state`
+and `health_established`, in `request-joins.jsonl`. Establishment requires
+complete known-state coverage and structurally valid nonnegative integer
+counters; counter meanings belong to the source adapter, not this join.
+Overlapping unhealthy/unknown statements cannot be hidden by a wider healthy
+statement. CPU violations retain source rows in `cpu_violations`; migration
+(including between allowed CPUs), outside-assignment observations, and CPU
+coverage defects set request `status` to `invalid`. This is an A5 attribution
+status, not an A7 row verdict or evidence for missing component producers.
+Unknown/unhealthy states remain raw;
 liveness and synthetic heartbeat have no healthy conversion. Optional capture
 `--health-statements <JSONL>` and `--creator-snapshot <worker JSONL>` inputs are
 archived as `health-source.jsonl` and `creator-source.jsonl` before joining.

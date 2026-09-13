@@ -1,5 +1,6 @@
 """Offline, conservative MONOTONIC joins; observations are not health evidence."""
 import re
+from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
 def field(event, name):
@@ -231,4 +232,52 @@ def join_request(request, actors, cpu, health, gaps):
             if cursor < end:
                 result["gaps"].append(gap(name + "-coverage-missing", cursor, end, actor_id=actor["actor_id"]))
         result["actors"].append(joined)
+    # Adapt the lifetime-resolved, source-backed records, not scheduler/liveness
+    # guesses. Actor IDs are keys here because the plan admits multiple threads
+    # of a component; no thread may stand in for a missing peer.
+    health_rows, cpu_rows = [], []
+    for actor, joined in zip(actors, result["actors"]):
+        key = actor["actor_id"]
+        for row in joined["health"]:
+            counters = row.get("counters")
+            valid = (isinstance(counters, dict)
+                     and all(type(v) is int and v >= 0 for v in counters.values()))
+            health_rows.append(HealthInterval(
+                key, key, row["begin_ns"], row["end_ns"],
+                Status.UNESTABLISHED if row["state"] == "unknown" else Status(row["state"]), valid))
+        for row in joined["cpu"]:
+            cpu_rows.append(CpuObservation(
+                key, key, row["begin_ns"], row["end_ns"],
+                row["cpu"] if row["cpu"] in actor["cpus"] else -1,
+                row["cpu"], row.get("migration", False)))
+    if not actors:
+        result.update(health="unestablished", health_established=False,
+                      cpu_violations=[], status="unestablished")
+        return result
+    validation = validate_requests(
+        [Request(request.get("request_id"), begin, end,
+                 {a["actor_id"]: a["actor_id"] for a in actors})], cpu_rows, health_rows)[0]
+    for joined in result["actors"]:
+        component = validation.components[joined["actor_id"]]
+        joined["health_state"] = component.status.value
+        joined["health_established"] = (
+            component.covered_ns == end - begin and component.counter_valid
+            and component.status in (Status.HEALTHY, Status.UNHEALTHY))
+    states = [c.status for c in validation.components.values()]
+    result["health"] = ("unhealthy" if Status.UNHEALTHY in states else
+                        "healthy" if all(s == Status.HEALTHY for s in states) else "unestablished")
+    result["health_established"] = all(a["health_established"] for a in result["actors"])
+    result["cpu_violations"] = [row for a in result["actors"] for row in a["cpu"]
+                                if row.get("outside_assignment") or row.get("migration")
+                                or row["cpu"] not in next(x["cpus"] for x in actors
+                                                          if x["actor_id"] == a["actor_id"])]
+    cpu_gap_reasons = {
+        "transport-loss-or-incomplete", "scheduler-cpus-unobserved", "cpu-boundary-malformed",
+        "cpu-hotplug-or-boundaries-missing", "same-cpu-order-regression", "malformed-switch",
+        "switch-state-discontinuity", "unresolved-lifetime", "initial-cpu-state-missing",
+        "final-switch-out-missing", "newborn-coverage-unresolved", "ambiguous-cross-cpu-order",
+        "actor-scheduling-state-uncovered", "cpu-coverage-missing",
+    }
+    result["status"] = ("invalid" if any(g["reason"] in cpu_gap_reasons for g in result["gaps"])
+                        else validation.status.value)
     return result
