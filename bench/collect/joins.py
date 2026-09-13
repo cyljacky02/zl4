@@ -34,7 +34,7 @@ def load_rows(path):
                 for number, line in enumerate(stream, 1) if line.strip()]
 
 
-def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=()):
+def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), host_reference=None, authenticate=None):
     """Health/snapshot adapters may pass raw rows; persist before deriving.
 
     No production health producer or authenticated host-reference adapter is
@@ -54,7 +54,8 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=()):
     requests = load_rows(out / "request-source.jsonl")
     lifetimes = Lifetimes(observations, events)
     pairs, gaps = pair_setups(events, lifetimes)
-    creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes)
+    creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes,
+                                            reference=host_reference, authenticate=authenticate)
     gaps.extend(creator_gaps)
     unjoined = [{**pair, "kind": "unjoined-native-setup", "reason": "creator-snapshot-missing"}
                 for pair in pairs if not any(pair in join["native_pairs"] for join in creators)]

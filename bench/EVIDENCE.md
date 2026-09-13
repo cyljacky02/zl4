@@ -35,9 +35,16 @@ storage overflow remains explicit through its dropped count. The opt-in `rr`
 request trace accepts generator/backend IDs and records observed completed,
 failed, and deadline-outstanding requests with first/steady cohort, exact
 observed timestamps, u64 latency, generator CPU endpoints, and explicit trace
-overflow. Every component's health, including the generator's, remains
-`unobserved`; endpoint CPU snapshots cannot establish full-interval health or
-CPU assignment. Connection setup has aggregate attempted/ready/failed/outstanding
+overflow. A5 collector joins now provide per-request CPU assignment and
+source-backed component health. Any sampled migration or outside-assignment
+observation propagates `invalid` to the request. Health is accepted only from
+an explicit `HealthProducer`/adapter; complete interval coverage with valid
+counters is required for `healthy`, an unhealthy interval is `unhealthy`, and
+missing or gapped coverage is `unestablished`. Liveness and scheduler data are
+never used to invent health. The Python fixtures cover complete healthy joins,
+coverage gaps, unhealthy components, and migration/outside-assignment
+propagation. This proves the portable join semantics only; no Linux collector
+run or production row is established. Connection setup has aggregate attempted/ready/failed/outstanding
 counts, not per-connection setup outcomes. TCP buffer ownership, pin, unpin, deferred-release, and chain-release events identify
 buffer IDs and record partial-prefix bytes, ownership category, pin count,
 slot, and the live partial-pin bitmap. The platform-independent
@@ -395,10 +402,26 @@ wait for cancel CQEs beyond its existing drain condition. A terminal summary
 can therefore coexist with an outstanding cancel; that is not a proven clean
 cancellation lifecycle.
 
-This adapter does not stream or persist events during a row. A hard kill can
-leave an empty artifact, and must be treated as incomplete evidence. The
-silent-peer recovery rows will require an additional live capture mechanism;
-this exit-only adapter cannot establish their pending-notification history.
+The A6 collector now provides a separate live, collector-owned publication
+stream at `bench/collect`. It is append-only JSONL: each lifecycle or
+externally supplied notification snapshot is written, flushed and fsynced
+before the publisher advances. The injected `SnapshotProducer` interface is
+intentional: this code does not inspect inaccessible io_uring internals or
+claim to produce kernel notification truth. A platform adapter must supply
+snapshots externally. The CLI accepts `--output`, `--pid`, and
+`--snapshot-file`, where each input line is one producer snapshot.
+
+The stream records `armed`, `target_alive`, zero or more snapshots,
+`hard_stop` with the final snapshot, `target_exit`, and `capture_complete`.
+The verifier rejects truncated lines, schema/version errors, sequence gaps,
+clock regressions, lifecycle violations and contradictory pending/owed/released
+counts. It returns `unestablished` unless the stream is armed and complete
+through hard stop; an incomplete prefix remains useful as surviving
+observation, but cannot establish A6. The Linux fixture kills a child after
+fsynced publication and verifies that the prefix survives `SIGKILL`. This is
+publication/durability evidence only, not proof of io_uring notification state.
+The collector is not armed unless its explicit options and producer input are
+provided.
 
 ## Validation Attempt Store (A7 foundation)
 
@@ -540,8 +563,11 @@ compilation does not establish that its Linux path compiles.
 This is not A5/B6/A6 completion. It reads no namespace handles, capabilities,
 effective affinity, boot identity or actual ring-creator provenance. It does not
 observe scheduler intervals, component health, or live notification history.
-No independently authenticated host reference or surviving proxy publication
-exists in this subset. Full integration remains blocked on those producers.
+An independently authenticated host reference producer/verifier now exists in
+`bench/collect/host_reference.py`; surviving proxy publication remains absent.
+This implementation is exercised only with injected reference fixtures, so full
+integration remains blocked on trusted host provisioning and source-matched
+Linux validation.
 Earlier Lane 4 commit wording mentioning namespace errors was inaccurate: only
 task-stat read/parse failures are observed here.
 
@@ -554,6 +580,9 @@ for `capture`; the collector adds itself. It never signals an actor, stops
 recording because an actor died, or clears pending state on death. Only the
 separately named correctness `selftest_actor.py` child is launched by `selftest`.
 No proxy source, userspace publisher, A7 verifier, or workflow is changed.
+The separate `host_reference.py` module creates a signed reference artifact
+from explicitly supplied host data; it does not discover or infer host
+membership.
 
 The fresh mode-0700 collector directory archives commands, perf version,
 `perf.data`, complete record/script/raw-dump stdout and stderr, runtime event
@@ -587,10 +616,12 @@ opened and retained until collection ends, with fstat device/inode recorded.
 Identity races and inaccessible/dead tasks retain errors, never zero values.
 These are **sampled** observations: a short-lived creator may disappear before
 its namespace can be opened, and credential/namespace changes between polls
-remain unknown. No `/proc/1` membership inference, homemade signature, hash
-as authentication, capability-bypass Boolean, or authenticated host reference
-is supplied. B6 stays blocked on a trusted independent reference and actual
-creator/setup-snapshot correlation.
+remain unknown. No `/proc/1` membership inference, hash-as-authentication,
+capability-bypass Boolean, or security-hook result is supplied. The signed
+reference artifact is accepted only through its injected trusted verifier and
+is joined to the externally observed creator thread. B6 remains unestablished
+without trusted host key provisioning, complete creator correlation, and actual
+source-matched Linux validation.
 
 Each proc/boundary journal record is flushed and fsynced while actors run;
 records already persisted survive actor death. The collector continues through
@@ -767,10 +798,10 @@ forcing, pause/receive attribution beyond
 these transition snapshots, complete
 mode-wide generator/deadline records, strict FIN/EOF fixtures,
 manifest/milestone capture, and verdict classification remain unimplemented.
-The `rr` request
-trace covers generator-side request attribution only; proxy/backend/collector
-health and request traces for other generator modes still require an external
-collector or additional mode-specific instrumentation.
+The `rr` request trace covers generator-side request attribution; A5's
+portable collector join now defines the external proxy/backend/generator/
+collector CPU and health semantics. Runtime collection for other generator
+modes and a Linux validation run remain unestablished.
 Kernel charged-page probing remains a separate adapter under `bench/` and
 must report `unestablished` when a version-matched probe cannot be armed.
 Process identity and memlock provenance are **instrumented but not
@@ -798,9 +829,11 @@ published; authenticated initial-user-namespace membership for arbitrary
 deployed environments, for which a refused parent query is a resolved
 observation and not proof; version-matched charged-page account and release
 probing; production validation of the directional split and the
-reconciliation identity; and full hard-stop live notification history, since a
-hard kill can leave exit-only artifacts incomplete. The validation contract
-requires the per-row records above (sections 2 and 6), and issue #77 lists
+reconciliation identity; and a source-backed notification snapshot producer for full hard-stop live
+notification history. The A6 publication and conservative verifier are now
+implemented and tested, but no io_uring or kernel snapshot adapter has been
+run, so A6 remains unestablished. The validation contract requires the
+per-row records above (sections 2 and 6), and issue #77 lists
 unprivileged `RLIMIT_MEMLOCK` behaviour among its required decision evidence,
 so every row whose meaning depends on refusal-path or memlock provenance stays
 unestablished until those runs happen. Recording an observation does not
@@ -811,6 +844,8 @@ measurements.
 ## Verification
 
 ```sh
+zig test bench/collect/capture.zig
+zig build-exe -target x86_64-linux -OReleaseFast --dep capture -Mroot=bench/collect/main.zig -Mcapture=bench/collect/capture.zig --name collect
 zig build test-evidence
 zig build test-compile -Dtarget=x86_64-linux
 zig build test -Dtarget=x86_64-linux
