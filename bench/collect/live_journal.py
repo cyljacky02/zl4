@@ -49,14 +49,27 @@ def read(path, archive=None, max_bytes=256 << 20):
         os.close(fd)
 
 def lifecycle(rows):
-    """Extract actual userspace pending history; death never clears pending."""
+    """Validate actual userspace lifecycle; death never clears pending.
+
+    A committed prefix is only evidence when it has the producer header and a
+    terminal summary. A hard-stop capture may intentionally lack the summary,
+    but then it remains an incomplete history rather than a pass.
+    """
+    refs = rows.get("source_refs", []) if rows else []
     if not rows or not rows.get("loss_free"):
-        return {"kind": "live-journal-incomplete", "reason": "flags-or-empty-prefix",
-                "source_refs": rows.get("source_refs", []) if rows else []}
+        return {"kind": "live-journal-incomplete", "reason": "flags-or-empty-prefix", "source_refs": refs}
     frames = rows["frames"]
+    if not frames or frames[0].get("kind") != "header":
+        return {"kind": "live-journal-incomplete", "reason": "header-missing", "source_refs": refs}
+    if any(not isinstance(frame, dict) or frame.get("kind") not in {"header", "event", "snapshot", "health", "summary"}
+           for frame in frames):
+        return {"kind": "live-journal-incomplete", "reason": "unknown-frame-kind", "source_refs": refs}
+    if any(frame.get("kind") == "header" for frame in frames[1:]):
+        return {"kind": "live-journal-incomplete", "reason": "duplicate-header", "source_refs": refs}
+    terminal = [frame for frame in frames if frame.get("kind") == "summary"]
     pending = [f for f in frames if f.get("kind") in ("event", "snapshot")]
-    if not any(f.get("kind") == "header" for f in frames):
-        return {"kind": "live-journal-incomplete", "reason": "header-missing"}
+    if not terminal:
+        return {"kind": "live-journal-incomplete", "reason": "summary-not-observed-after-hard-stop", "pending_frames": pending, "source_refs": refs}
     return {"kind": "live-journal-history", "pending_frames": pending,
             "last_observed_pending": pending[-1] if pending else None,
-            "source_refs": rows["source_refs"]}
+            "source_refs": refs}
