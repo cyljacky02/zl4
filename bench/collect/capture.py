@@ -403,7 +403,7 @@ def parse_event(line):
     return row
 
 
-def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None, rr_sources=(), reference_context=None, creator_observation=None):
+def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None, rr_sources=(), reference_context=None, creator_observation=None, live_path=None):
     result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
               "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
               "loss_free_observed": False}
@@ -482,9 +482,19 @@ def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), h
             sync_directory(out)
             requests.extend(rr_requests(archive.read_text(encoding="utf-8"), join_plan,
                                         int(generator), int(backend), archive.name))
+    live_journal = None
+    if live_path is not None:
+        from live_journal import read, lifecycle
+        try:
+            live_journal = [lifecycle(read(live_path, out / "live-journal.bin"))]
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            live_journal = [{"kind": "live-journal-incomplete", "reason": str(exc)}]
+        with JournalContext(out / "live-journal.jsonl") as journal:
+            for row in live_journal: journal.put(row)
     emit_joins(out, result, join_plan, health=health, snapshots=snapshots, requests=requests,
                host_reference=host_reference, authenticate=authenticate,
-               reference_context=reference_context, creator_observation=creator_observation)
+               reference_context=reference_context, creator_observation=creator_observation,
+               live_journal=live_journal)
     return result
 
 
@@ -677,6 +687,7 @@ def main(argv=None):
     parser.add_argument("--host-reference-key", type=Path, help="trusted verifier key for the host reference")
     parser.add_argument("--reference-context", type=Path, help="collector-retained expected host binding and now_ns")
     parser.add_argument("--creator-observation", type=Path, help="collector-owned ptrace creator transcript")
+    parser.add_argument("--live-journal", type=Path, help="proxy worker ZL4LIVE1 committed-prefix journal")
     args = parser.parse_args(["preflight" if a == "--preflight" else a for a in (sys.argv[1:] if argv is None else argv)])
     if not math.isfinite(args.duration) or not 0.5 <= args.duration <= 120:
         parser.error("duration must be finite and within 0.5..120 seconds")
@@ -695,6 +706,9 @@ def main(argv=None):
     if args.host_reference and not args.reference_context:
         parser.error("--host-reference requires independently retained --reference-context")
     if args.creator_observation and args.mode != "capture":
+        parser.error("--creator-observation is capture-only")
+    if args.live_journal and args.mode != "capture":
+        parser.error("--live-journal is capture-only")
         parser.error("--creator-observation is capture-only")
     if (args.creator_snapshot or args.health_statements or args.request_source or args.rr_source) and args.mode != "capture":
         parser.error("join sources are capture-only")
@@ -750,7 +764,8 @@ def main(argv=None):
                      snapshot_paths=args.creator_snapshot, health_paths=args.health_statements,
                      request_paths=args.request_source, host_reference=host_reference,
                      authenticate=authenticate, rr_sources=args.rr_source,
-                     reference_context=reference_context, creator_observation=creator_observation)
+                     reference_context=reference_context, creator_observation=creator_observation,
+                     live_path=args.live_journal)
     result = {"capture_transport_complete": captured["complete"] and decoded["loss_free_observed"],
               "validation_ready": False, "prerequisite_blockers": PREREQUISITES,
               "whole_interval_coverage": "incomplete"}

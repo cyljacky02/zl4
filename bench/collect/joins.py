@@ -34,7 +34,7 @@ def load_rows(path):
                 for number, line in enumerate(stream, 1) if line.strip()]
 
 
-def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), host_reference=None, authenticate=None, reference_context=None, creator_observation=None):
+def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), host_reference=None, authenticate=None, reference_context=None, creator_observation=None, live_journal=None):
     """Health/snapshot adapters may pass raw rows; persist before deriving.
 
     No production health producer or authenticated host-reference adapter is
@@ -79,7 +79,12 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
     # These blockers are implementation omissions, never host unavailability.
     if not health:
         gaps.append(gap("health-source-implementation_missing", begin, end))
-    gaps.append(gap("live-proxy-publication-adapter-implementation_missing", begin, end))
+    if live_journal is None:
+        gaps.append(gap("live-proxy-publication-adapter-implementation_missing", begin, end))
+    else:
+        for row in live_journal:
+            if row.get("kind") == "live-journal-incomplete":
+                gaps.append(gap("live-journal-incomplete", begin, end, source_refs=row.get("source_refs", [])))
     normalized_health = health_intervals(health)
     request_joins = []
     if not requests:
