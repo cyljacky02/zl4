@@ -10,13 +10,15 @@ HEADER = 64
 def read(path, archive=None, max_bytes=256 << 20):
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        header = os.pread(fd, HEADER, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        header = os.read(fd, HEADER)
         if len(header) != HEADER or header[:8] != MAGIC:
             raise ValueError("live journal header")
         version, size, end, flags = struct.unpack_from("<QQQQ", header, 8)
         if version != 1 or size < HEADER or size > max_bytes or end < HEADER or end > size or end % 8:
             raise ValueError("live journal bounds")
-        data = os.pread(fd, end, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = os.read(fd, end)
         if len(data) != end:
             raise ValueError("live journal committed prefix unavailable")
         cursor, frames = HEADER, []
