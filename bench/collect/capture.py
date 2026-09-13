@@ -403,7 +403,7 @@ def parse_event(line):
     return row
 
 
-def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None):
+def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None, rr_sources=(), reference_context=None, creator_observation=None):
     result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
               "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
               "loss_free_observed": False}
@@ -469,8 +469,22 @@ def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), h
     snapshots = [row for path in snapshot_paths for row in load_rows(path)]
     health = [row for path in health_paths for row in load_rows(path)]
     requests = [row for path in request_paths for row in load_rows(path)]
+    if rr_sources:
+        if join_plan is None:
+            raise ValueError("RR source requires a predeclared attribution plan")
+        from rr_source import rr_requests
+        for index, (generator, backend, path) in enumerate(rr_sources):
+            archive = out / ("rr-source-%d.stdout" % index)
+            with archive.open("xb") as stream:
+                stream.write(Path(path).read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            sync_directory(out)
+            requests.extend(rr_requests(archive.read_text(encoding="utf-8"), join_plan,
+                                        int(generator), int(backend), archive.name))
     emit_joins(out, result, join_plan, health=health, snapshots=snapshots, requests=requests,
-               host_reference=host_reference, authenticate=authenticate)
+               host_reference=host_reference, authenticate=authenticate,
+               reference_context=reference_context, creator_observation=creator_observation)
     return result
 
 
@@ -656,8 +670,13 @@ def main(argv=None):
     parser.add_argument("--creator-snapshot", type=Path, action="append", default=[], help="existing worker JSONL to archive/join after capture")
     parser.add_argument("--request-source", type=Path, action="append", default=[], help="request interval JSONL with begin_ns, end_ns and declared actor_ids; not a producer")
     parser.add_argument("--health-statements", type=Path, action="append", default=[], help="source-backed interval adapter JSONL, not a health producer")
+    parser.add_argument("--rr-source", nargs=3, action="append", default=[],
+                        metavar=("GENERATOR", "BACKEND", "STDOUT"),
+                        help="actual RR v3 stdout; join all declared component threads")
     parser.add_argument("--host-reference", type=Path, help="authenticated host initial-user-namespace artifact")
     parser.add_argument("--host-reference-key", type=Path, help="trusted verifier key for the host reference")
+    parser.add_argument("--reference-context", type=Path, help="collector-retained expected host binding and now_ns")
+    parser.add_argument("--creator-observation", type=Path, help="collector-owned ptrace creator transcript")
     args = parser.parse_args(["preflight" if a == "--preflight" else a for a in (sys.argv[1:] if argv is None else argv)])
     if not math.isfinite(args.duration) or not 0.5 <= args.duration <= 120:
         parser.error("duration must be finite and within 0.5..120 seconds")
@@ -667,13 +686,17 @@ def main(argv=None):
         parser.error("capture requires an explicit --actor PID roster")
     if args.mode != "capture" and args.actor:
         parser.error("only capture accepts actor PIDs")
-    if args.request_source and not args.join_plan:
+    if (args.request_source or args.rr_source) and not args.join_plan:
         parser.error("--request-source requires --join-plan")
     if args.host_reference_key and not args.host_reference:
         parser.error("--host-reference-key requires --host-reference")
     if args.host_reference and not args.host_reference_key:
         parser.error("--host-reference requires --host-reference-key")
-    if (args.creator_snapshot or args.health_statements or args.request_source) and args.mode != "capture":
+    if args.host_reference and not args.reference_context:
+        parser.error("--host-reference requires independently retained --reference-context")
+    if args.creator_observation and args.mode != "capture":
+        parser.error("--creator-observation is capture-only")
+    if (args.creator_snapshot or args.health_statements or args.request_source or args.rr_source) and args.mode != "capture":
         parser.error("join sources are capture-only")
     join_plan = None
     if args.join_plan:
@@ -697,22 +720,37 @@ def main(argv=None):
         return 0 if result["correctness_selftest_passed"] else 2
     actors = sorted(set(args.actor + [os.getpid()]))
     captured = record(args.output, report, actors, 0.5 if args.mode == "preflight" else args.duration)
-    host_reference = authenticate = None
+    host_reference = authenticate = reference_context = creator_observation = None
+    if args.reference_context:
+        try:
+            reference_context = json.loads(args.reference_context.read_text(encoding="utf-8"))
+            durable_json(args.output / "reference-context.json", reference_context)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.error("invalid reference context: " + str(exc))
+    if args.creator_observation:
+        try:
+            creator_observation = json.loads(args.creator_observation.read_text(encoding="utf-8"))
+            durable_json(args.output / "creator-observation.json", creator_observation)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.error("invalid creator observation: " + str(exc))
     if args.host_reference:
         from host_reference import HmacSigner, verify
         try:
             artifact = json.loads(args.host_reference.read_text(encoding="utf-8"))
             signer = HmacSigner(args.host_reference_key.read_bytes())
-            host_reference = verify(artifact, signer)
+            host_reference = verify(artifact, signer,
+                                    expected_binding=reference_context["expected_binding"],
+                                    now_ns=reference_context["now_ns"])
             if host_reference is None:
-                parser.error("host reference authentication failed")
-            authenticate = lambda value: value
-        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                parser.error("host reference authentication or binding failed")
+            authenticate = lambda value, **context: host_reference
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             parser.error("invalid host reference: " + str(exc))
     decoded = decode(args.output, report, join_plan=join_plan,
                      snapshot_paths=args.creator_snapshot, health_paths=args.health_statements,
                      request_paths=args.request_source, host_reference=host_reference,
-                     authenticate=authenticate)
+                     authenticate=authenticate, rr_sources=args.rr_source,
+                     reference_context=reference_context, creator_observation=creator_observation)
     result = {"capture_transport_complete": captured["complete"] and decoded["loss_free_observed"],
               "validation_ready": False, "prerequisite_blockers": PREREQUISITES,
               "whole_interval_coverage": "incomplete"}

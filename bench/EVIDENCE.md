@@ -494,6 +494,55 @@ and its structured supersession restates the prior outcome, cites causes that
 result actually recorded, and states the correction. An unclassified or
 valid failed/pass attempt cannot be superseded in the run.
 
+Raw-freeze correction (local candidate; Linux execution pending). Raw output
+uses `withRawWriter`: its callback receives a borrowed opaque `RawWriter`,
+not a raw FD. One internal owner retains the writable FD and exclusive lease;
+callback return/error closes writable access before the lease, and explicit
+close is idempotent across callback-local aliases. The handle must not escape
+the callback, be used concurrently, or cross fork. Forgotten close blocks
+collection until callback exit or process death; there is no public operation
+that releases just the lease. This is ordinary Zig borrowed-lifetime safety,
+not protection from unsafe pointer casts or arbitrary same-UID tampering.
+
+Each attempt creates `.raw-freeze.lock` before publishing its manifest. Linux
+`flock` locks its open file description across processes. The regular,
+single-link inode records its own and its attempt directory's device/inode
+identity; missing locks are never recreated, symlinks/nonregular files and
+identity replacements are rejected, and identity is rechecked after acquiring
+the lock. Raw opens reject symlinks/nonregular files/hardlinks and use
+`O_NONBLOCK` to avoid FIFO hangs. The attempt directory remains store-owned;
+advisory locking does not defend against actors bypassing this API.
+
+All milestone mutations take the exclusive attempt lease. Collection waits
+for writers, fsyncs/hashes the quiescent raw set, checks the exact declared
+references, and retains the lease through milestone publication and directory
+fsync. `collectRaw` takes the shared attempt lease for its whole provisional
+hash, then rechecks the terminal milestone and result after acquisition; it
+returns `RawFrozen` for a post-collected attempt and
+`PublicationIndeterminate` for a durable pending marker. Thus it cannot race
+an exclusive collected milestone, and every error path releases the lease.
+Late writers recheck terminal state after obtaining their exclusive lease and
+return `RawFrozen`. Milestone history remains logically append-only but is
+published as a complete fsynced temporary plus atomic rename, avoiding a
+partially appended terminal record. No A7 schema or verifier admission
+changes.
+
+The local regression additions include a portable opaque-API check and
+Linux-only syscall fixtures: independent attempts, two-process writers, both
+writer/freezer race orders with pipe rendezvous after kernel lock refusal,
+writer/collector SIGKILL, callback alias/error cleanup, post-publication lock
+retention, lock/raw type/link integrity, actual milestone rename failure, and
+collection fault injection.
+They cross-compile but have **not executed on this Windows host** (no installed
+WSL distribution, Docker, or qemu-x86_64). Local cross-compilation is not Linux
+runtime evidence; exact-HEAD correctness runs and review verdicts belong in the
+draft PR record. The collection fault matrix deterministically covers the pending
+marker, raw read/hash, raw-file fsync, raw-directory fsync, milestone write,
+milestone fsync, and attempt-directory fsync windows; every injected failure
+is checked for absence of a collected success, and readers reject the
+indeterminate post-rename windows. No live charged-page or Task 4 evidence is
+established.
+
 Durability and trust. Typed store APIs serialize their values; they never
 accept an object plus unrelated caller bytes. Write-once artifacts use a
 unique per-publication temporary, file fsync, `RENAME_NOREPLACE` and directory
@@ -736,7 +785,18 @@ exclude an unobserved hotplug cycle. It is not continuous A5 coverage.
 `health_intervals` accepts explicitly timestamped, source-backed interval
 statements naming an actor lifetime, state, progress begin/end, deadline and
 counters. `join_request` returns segments and missing subintervals across the
-**full** request, not just its endpoints. Unknown/unhealthy states remain raw;
+**full** request, not just its endpoints. The actual decode/`emit_joins` path
+adapts these lifetime-resolved segments into `validation.py` and persists
+per-request `health` and `health_established`, plus per-actor `health_state`
+and `health_established`, in `request-joins.jsonl`. Establishment requires
+complete known-state coverage and structurally valid nonnegative integer
+counters; counter meanings belong to the source adapter, not this join.
+Overlapping unhealthy/unknown statements cannot be hidden by a wider healthy
+statement. CPU violations retain source rows in `cpu_violations`; migration
+(including between allowed CPUs), outside-assignment observations, and CPU
+coverage defects set request `status` to `invalid`. This is an A5 attribution
+status, not an A7 row verdict or evidence for missing component producers.
+Unknown/unhealthy states remain raw;
 liveness and synthetic heartbeat have no healthy conversion. Optional capture
 `--health-statements <JSONL>` and `--creator-snapshot <worker JSONL>` inputs are
 archived as `health-source.jsonl` and `creator-source.jsonl` before joining.

@@ -106,7 +106,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     const benchmark_test_step = b.step("test-bench", "Run benchmark unit tests (Linux required)");
-    benchmark_test_step.dependOn(&b.addRunArtifact(benchmark_tests).step);
+    if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(benchmark_tests).step);
     test_step.dependOn(benchmark_test_step);
     test_compile_step.dependOn(&benchmark_tests.step);
     // Issue 77 A7 store durability fixtures: Linux-only, skipped elsewhere.
@@ -115,7 +115,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }) });
-    benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
+    if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
     test_compile_step.dependOn(&validation_store_tests.step);
     const evidence_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/evidence.zig"),
@@ -184,7 +184,7 @@ pub fn build(b: *std.Build) void {
                 .root_module = test_module,
             });
             test_compile_step.dependOn(&tests.step);
-            test_step.dependOn(&b.addRunArtifact(tests).step);
+            if (target.result.os.tag == .linux) test_step.dependOn(&b.addRunArtifact(tests).step);
         }
     }
 }

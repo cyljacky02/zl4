@@ -69,8 +69,8 @@ class IntervalsTests(unittest.TestCase):
     def test_same_cpu_equal_timestamp_order(self):
         rows, gaps = self.collect([event(10, "prev_pid=0 next_pid=11"), event(10, "prev_pid=11 next_pid=0"),
                                    event(12, "prev_pid=0 next_pid=11"), self.events[1]])
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["begin_ns"], 12)
+        self.assertEqual([r["state"] for r in rows], ["non-running", "running"])
+        self.assertEqual(rows[1]["begin_ns"], 12)
 
     def test_all_cpus_outside_assignment_migration(self):
         rows, gaps = self.collect(self.events + [event(21, "prev_pid=0 next_pid=11", 2), event(25, "prev_pid=11 next_pid=0", 2)], boundaries=["0-3", "0-3"])
@@ -143,6 +143,75 @@ class IntervalsTests(unittest.TestCase):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], cpu, [health],
                               [{"begin_ns": 10, "end_ns": 20, "identity": foreign, "tid": 11, "reason": "foreign"}])
         self.assertEqual(result["gaps"], [])
+
+    def test_run_sleep_wakeup_run_covers_without_health_inference(self):
+        events = [event(3, "prev_pid=0 next_pid=11"),
+                  event(12, "prev_pid=11 prev_state=S next_pid=0"),
+                  event(16, "pid=11", name="sched:sched_wakeup"),
+                  event(22, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
+        rows, gaps = self.collect(events)
+        self.assertEqual(gaps, [])
+        self.assertEqual([r["state"] for r in rows], ["running", "sleeping", "runnable", "running"])
+        self.assertEqual([r["cpu"] for r in rows], [0, None, None, 0])
+        result = join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)
+        self.assertEqual(result["status"], "unestablished")
+        self.assertEqual(result["cpu_violations"], [])
+        health = {**self.statement(), "begin_ns": 5, "end_ns": 30}
+        self.assertEqual(join_request(result["request"], [ASSIGN], rows, [health], gaps)["status"], "healthy")
+
+    def test_sleep_brackets_and_negative_evidence(self):
+        base = [event(3, "prev_pid=11 prev_state=S next_pid=0"),
+                event(35, "prev_pid=0 next_pid=11")]
+        rows, gaps = self.collect(base)
+        self.assertEqual(gaps, [])
+        self.assertEqual([(r["begin_ns"], r["end_ns"], r["state"]) for r in rows], [(5, 30, "sleeping")])
+        variants = [base[:1], base[1:],
+                    [base[0], event(15, "prev_pid=0 next_pid=11", 2), base[1]],
+                    [base[0], event(15, "pid=11", name="sched:sched_process_exit"), base[1]]]
+        for events in variants:
+            with self.subTest(events=events):
+                rows, gaps = self.collect(events)
+                self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        rows, gaps = self.collect(base, transport_ok=False)
+        self.assertFalse(any(r["cpu"] is None for r in rows))
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+
+    def test_sleep_migration_and_row_wide_violation(self):
+        events = [event(3, "prev_pid=0 next_pid=11"), event(12, "prev_pid=11 next_pid=0"),
+                  event(22, "prev_pid=0 next_pid=11", 2), event(35, "prev_pid=11 next_pid=0", 2)]
+        rows, gaps = self.collect(events)
+        self.assertTrue(rows[-1]["migration"])
+        self.assertTrue(rows[-1]["outside_assignment"])
+        # Violation later in the same row cannot be hidden by an earlier request.
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+
+    def test_unplanned_actor_descendant_and_observed_peer_invalid(self):
+        base = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
+        peer = {**observation(14, 15), "tid": 12}
+        for events, obs in ((base, self.obs + [peer]),
+                            (base + [event(15, "parent_pid=11 child_pid=12", name="sched:sched_process_fork")], self.obs)):
+            rows, gaps = self.collect(events, obs)
+            self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
+            self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+
+    def test_unbracketed_outside_execution_still_invalidates_whole_row(self):
+        events = [event(3, "prev_pid=0 next_pid=11"), event(12, "prev_pid=11 next_pid=0"),
+                  event(22, "prev_pid=0 next_pid=11", 2)]
+        rows, gaps = self.collect(events)
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+
+    def test_bracketed_unplanned_peer_not_silently_ignored(self):
+        events = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
+        obs = self.obs + [{**row, "tid": 12} for row in self.obs]
+        rows, gaps = self.collect(events, obs)
+        self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
+
+    def test_unplanned_emitting_thread_is_actor_evidence(self):
+        events = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0"),
+                  {**event(15, "id=425", name="raw_syscalls:sys_enter"), "tid": 12}]
+        rows, gaps = self.collect(events)
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
 
     def test_gap_only_intersecting_request(self):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],

@@ -93,7 +93,7 @@ pub fn sha256Hex(bytes: []const u8) Sha256Hex {
 
 pub const Family = enum { safety, memlock, perf, teardown, rollback };
 /// Why the row exists. Two rows that differ only here are not interchangeable.
-pub const Comparison = enum { none, slot_three_way, off_layout_two_way, zc_effect, memlock_matrix, safety_rounds };
+pub const Comparison = enum { none, slot_three_way, off_layout_two_way, zc_effect, memlock_matrix, safety_rounds, zc8_off8_two_way };
 pub const Role = enum { standalone, candidate, baseline, bracket_first, bracket_last };
 pub const CloseMode = enum { fin, rst };
 pub const BulkDirection = enum { client_to_backend, backend_to_client, bidirectional };
@@ -252,6 +252,7 @@ pub const Schedule = struct {
     round_order: []const Contender,
     lead_allocation: []const LeadCount,
     position_in_round: u8,
+    bracket_baseline: ?Contender,
 };
 
 pub const Shape = struct {
@@ -636,6 +637,14 @@ fn verifyRowSpec(spec: RowSpec) !void {
         .off_layout_two_way => {
             if (spec.schedule.round_order.len != 2) return error.InvalidSchedule;
             inline for (.{ Contender.off4, Contender.off8 }) |needed| {
+                var found = false;
+                for (spec.schedule.round_order) |contender| found = found or contender == needed;
+                if (!found) return error.InvalidSchedule;
+            }
+        },
+        .zc8_off8_two_way => {
+            if (spec.schedule.round_order.len != 2 or spec.schedule.round_count != 3) return error.InvalidSchedule;
+            inline for (.{ Contender.zc8, Contender.off8 }) |needed| {
                 var found = false;
                 for (spec.schedule.round_order) |contender| found = found or contender == needed;
                 if (!found) return error.InvalidSchedule;
@@ -1975,8 +1984,13 @@ pub const fixtures = struct {
     pub const proxy_run_id = "00112233445566778899aabbccddeeff";
     pub const boot_id = "5f1b6c2e-0000-4000-8000-000000000001";
     pub const order = [_]Contender{ .zc4, .zc8, .off4 };
+    pub const order_round_1 = [_]Contender{ .zc8, .off4, .zc4 };
+    pub const order_round_2 = [_]Contender{ .off4, .zc4, .zc8 };
     pub const order_off8 = [_]Contender{.off8};
+    pub const order_zc8_off8 = [_]Contender{ .zc8, .off8 };
+    pub const order_zc8_off8_alt = [_]Contender{ .off8, .zc8 };
     pub const lead_off8 = [_]LeadCount{.{ .contender = .off8, .rounds_led = 1 }};
+    pub const lead_zc8_off8 = [_]LeadCount{ .{ .contender = .zc8, .rounds_led = 2 }, .{ .contender = .off8, .rounds_led = 1 } };
     pub const lead_allocation = [_]LeadCount{ .{ .contender = .zc4, .rounds_led = 1 }, .{ .contender = .zc8, .rounds_led = 1 }, .{ .contender = .off4, .rounds_led = 1 } };
     pub const required_a8 = [_]EvidenceRequirement{.{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .producer_actor_id = "gen0" }};
     pub const required_a8_two = [_]EvidenceRequirement{ .{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .producer_actor_id = "gen0" }, .{ .key = .a8_payload_verification, .subject_actor_id = "gen1", .producer_actor_id = "gen1" } };
@@ -2029,9 +2043,9 @@ pub const fixtures = struct {
         c.zerocopy = contender.zerocopy();
         return .{
             .family = .perf,
-            .comparison = if (contender == .off8) .none else .slot_three_way,
+            .comparison = if (contender == .off8) .zc8_off8_two_way else .slot_three_way,
             .comparison_set = 1,
-            .role = if (contender == .off8) .standalone else .candidate,
+            .role = if (contender == .off8) .candidate else .candidate,
             .shape = .{ .workload = .{ .rr = rr16k }, .backend_listeners = 1, .fresh_proxy = true, .fresh_arena = true, .fresh_backends = true, .byte_verified_warmup_exchanges = 1, .warmup_s = 5, .settle_s = 5, .duration_s = 30, .harness_deadline_s = 60, .rotation = .partial },
             .contender = contender,
             .threshold_semantics = .shape_declared,
@@ -2039,12 +2053,18 @@ pub const fixtures = struct {
             .placement = .{ .proxy_cpu = 0, .backend_cpu = 1, .generator_cpu = 2, .collector_cpu = 3 },
             .memlock = .{ .case = .provisioned, .soft_bytes = null, .hard_bytes = null, .expect_positive_refusal = false, .opcode = .send_zc },
             .kernel_cell = "v6.17",
-            .schedule = .{ .round_index = round, .round_count = if (contender == .off8) 1 else 3, .round_order = if (contender == .off8) &order_off8 else &order, .lead_allocation = if (contender == .off8) &lead_off8 else &lead_allocation, .position_in_round = switch (contender) {
-                .zc4 => 0,
-                .zc8 => 1,
-                .off4 => 2,
-                .off8 => 0,
-            } },
+            .schedule = .{ .round_index = round, .round_count = 3, .round_order = if (contender == .off8)
+                (if (round == 1) &order_zc8_off8_alt else &order_zc8_off8)
+            else switch (round) {
+                0 => &order,
+                1 => &order_round_1,
+                else => &order_round_2,
+            }, .lead_allocation = if (contender == .off8) &lead_zc8_off8 else &lead_allocation, .position_in_round = switch (contender) {
+                .zc4 => if (round == 0) 0 else if (round == 1) 2 else 1,
+                .zc8 => if (contender == .off8) 0 else if (round == 0) 1 else if (round == 1) 0 else 2,
+                .off4 => if (round == 0) 2 else if (round == 1) 1 else 0,
+                .off8 => if (round == 1) 0 else 1,
+            }, .bracket_baseline = .off4 },
             .required_evidence = &required_a8,
             .required_tools = &tools,
         };

@@ -7,6 +7,8 @@ from intervals import Lifetimes
 from joins import emit_joins, validate_plan
 from capture import JournalContext
 from test_intervals import observation, event, ID, ASSIGN
+from host_reference import HmacSigner, create, verify
+from test_host_reference import reference_fixture
 
 
 class CreatorTests(unittest.TestCase):
@@ -28,6 +30,13 @@ class CreatorTests(unittest.TestCase):
         pairs, gaps = self.pairs()
         return join_creators(pairs, [self.snapshot, self.link] if snapshots is None else snapshots,
                              self.obs, Lifetimes(self.obs, self.events), **kwargs)
+
+    def authenticated(self, reference=None):
+        reference = reference_fixture(ID) if reference is None else reference
+        signer = HmacSigner(b"0123456789abcdef")
+        return {"reference": create(reference, signer),
+                "authenticate": lambda value, **context: verify(value, signer, **context),
+                "reference_context": {"expected_binding": copy.deepcopy(reference["binding"]), "now_ns": 25}}
 
     def test_native_pair_retains_raw(self):
         pairs, gaps = self.pairs()
@@ -54,19 +63,63 @@ class CreatorTests(unittest.TestCase):
         self.assertFalse(joins[0]["conditional_namespace_match"])
 
     def test_injected_trusted_reference_only_conditional(self):
-        reference = {"device_major_minor": [1, 3], "inode": 8,
-                     "provenance": {"source": "fixture"}}
-        joins, gaps = self.joins(reference=reference, authenticate=lambda value: value)
+        joins, gaps = self.joins(**self.authenticated())
         self.assertTrue(joins[0]["conditional_namespace_match"])
         self.assertEqual(joins[0]["kernel_capability_check"], "unobserved")
         self.assertEqual(joins[0]["namespace_assessment"], "conditional-match-only")
 
     def test_authenticated_reference_mismatch_is_unestablished(self):
-        reference = {"device_major_minor": [9, 9], "inode": 8,
-                     "provenance": {"source": "fixture"}}
-        joins, gaps = self.joins(reference=reference, authenticate=lambda value: value)
+        reference = reference_fixture(ID)
+        reference["device_major_minor"] = [9, 9]
+        joins, gaps = self.joins(**self.authenticated(reference))
         self.assertIn("authenticated-reference-mismatch", joins[0]["reasons"])
         self.assertFalse(joins[0]["conditional_namespace_match"])
+
+    def test_resolved_creator_must_match_signed_boot_view_and_incarnation(self):
+        for key, value in (("boot_id", "other-boot"), ("procfs_ns", {"device": 4, "inode": 99}),
+                           ("start_ticks", 2), ("tgid", 99), ("tid", 99)):
+            with self.subTest(key=key):
+                identity = copy.deepcopy(ID)
+                identity[key] = value
+                # Even a valid operator signature and matching supplied context
+                # cannot override the creator actually resolved from observations.
+                rows, _ = self.joins(**self.authenticated(reference_fixture(identity)))
+                self.assertIn("authenticated-reference-creator-binding-mismatch", rows[0]["reasons"])
+                self.assertFalse(rows[0]["conditional_namespace_match"])
+
+    def test_artifact_replay_other_attempt_challenge_or_collector(self):
+        for key in ("attempt_id", "challenge", "collector"):
+            options = self.authenticated()
+            binding = options["reference_context"]["expected_binding"]
+            if key == "collector":
+                binding[key]["mount_ns"]["inode"] += 1
+            else:
+                binding[key] = "bb" * 16
+            self.assertFalse(self.joins(**options)[0][0]["conditional_namespace_match"])
+
+    def test_boolean_and_malformed_authenticator_results_rejected(self):
+        for result in (True, {}, {"device_major_minor": [1, 3], "inode": 8}):
+            options = self.authenticated()
+            options["authenticate"] = lambda value, **context: result
+            self.assertIn("independent-reference-authentication-missing", self.joins(**options)[0][0]["reasons"])
+
+    def test_context_and_trusted_verifier_are_both_required(self):
+        for key in ("reference_context", "authenticate"):
+            options = self.authenticated()
+            options.pop(key)
+            self.assertFalse(self.joins(**options)[0][0]["conditional_namespace_match"])
+
+    def test_signed_reference_must_cover_setup_not_just_verification_time(self):
+        reference = reference_fixture(ID)
+        reference["validity"]["begin_ns"] = 21
+        reference["observation"].update(begin_ns=21, end_ns=22)
+        self.assertIn("authenticated-reference-setup-outside-validity",
+                      self.joins(**self.authenticated(reference))[0][0]["reasons"])
+
+    def test_observation_in_snapshot_but_outside_native_setup_is_missing(self):
+        self.obs[1] = observation(8, 9)
+        self.assertIn("live-same-lifetime-namespace-handle-missing-or-mismatch",
+                      self.joins(**self.authenticated())[0][0]["reasons"])
 
     def test_no_live_handle(self):
         self.obs[1]["namespaces"]["user"]["retained_handle"] = False
@@ -114,8 +167,7 @@ class CreatorTests(unittest.TestCase):
         other, link = copy.deepcopy(self.snapshot), copy.deepcopy(self.link)
         other["snapshot"]["id"] = 1
         link["record"]["event"]["snapshot_id"] = 1
-        joins, gaps = self.joins([self.snapshot, self.link, other, link],
-                                reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        joins, gaps = self.joins([self.snapshot, self.link, other, link], **self.authenticated())
         self.assertTrue(all(not j["conditional_namespace_match"] for j in joins))
         self.assertTrue(all(j["reasons"] == ["duplicate-native-pair-consumption"] for j in joins))
         self.assertEqual([g["reason"] for g in gaps], ["duplicate-native-pair-consumption"] * 2)
@@ -125,8 +177,7 @@ class CreatorTests(unittest.TestCase):
         self.assertEqual(self.pairs()[1][0]["reason"], "orphan-setup-entry")
 
     def test_duplicate_snapshot_retracts_all(self):
-        joins, gaps = self.joins([self.snapshot, copy.deepcopy(self.snapshot), self.link],
-                                reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        joins, gaps = self.joins([self.snapshot, copy.deepcopy(self.snapshot), self.link], **self.authenticated())
         self.assertTrue(all(not j["conditional_namespace_match"] for j in joins))
 
     def test_ambiguous_two_pairs_in_bounds(self):

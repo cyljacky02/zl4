@@ -1,9 +1,12 @@
 """Native setup pairing and existing worker snapshot correlation, not attestation.
 
 Authentication is a separately supplied trusted verifier, never a JSON Boolean,
-path declaration or digest. The capture CLI supplies no verifier.
+path declaration or digest. The capture CLI still needs version-2 binding
+context plumbing before its reference input can produce a positive match.
 """
 from intervals import gap, ref
+from host_reference import reference_matches, validate_binding
+from creator_observer import matched_observation
 
 
 def pair_setups(events, lifetimes):
@@ -93,13 +96,18 @@ def snapshot_result(raw):
     return normalize_syscall("kernel", value)
 
 
-def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None, authenticate=None):
+def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None, authenticate=None,
+                  *, reference_context=None, creator_observation=None):
     """Join exact-one native pairs to an externally authenticated reference.
 
     Require a live retained external handle observed during this setup's raw
     interval. Broader periodic observations cannot prove namespace stability.
     Authentication is supplied by an independently reviewed trust adapter; this
     function never derives it from parents, PID 1, liveness, or booleans.
+    reference_context is independently retained collection metadata with keys
+    expected_binding and now_ns, passed to the trusted authenticate adapter.
+    It must not be constructed from the offered artifact. A fresh challenge
+    binds each capture; offline re-analysis may reuse that capture's context.
     """
     joins, gaps = [], []
     seen = set()
@@ -146,11 +154,23 @@ def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None,
                     continue
                 if any(observation.get(k) != identity[k] for k in ("boot_id", "procfs_ns", "tid", "start_ticks")) or observation.get("pid") != identity["tgid"]:
                     continue
-                if not begin <= observation["before"]["monotonic_ns"] <= observation["after"]["monotonic_ns"] <= end:
+                if (len(matches) != 1 or not matches[0]["begin_ns"] <=
+                        observation["before"]["monotonic_ns"] <= observation["after"]["monotonic_ns"] <=
+                        matches[0]["end_ns"]):
                     continue
                 handle = observation.get("namespaces", {}).get("user", {})
                 if handle.get("retained_handle") and "device" in handle and "inode" in handle:
                     handles.append((handle, ref(observation)))
+        if creator_observation is not None and len(matches) == 1:
+            observed = matched_observation(creator_observation, matches[0], begin, end)
+            if observed is None:
+                reasons.append("ptrace-creator-observation-invalid")
+            else:
+                handle = observed.get("user_ns", {})
+                if handle.get("retained_handle") and "device" in handle and "inode" in handle:
+                    handles.append((handle, {"source": "creator_observer", "sequence": observed.get("identity")}))
+                else:
+                    reasons.append("ptrace-creator-namespace-handle-missing")
         ns = snapshot.get("namespace", {}).get("stat", {}).get("value")
         matching_handles = []
         if ns and type(ns.get("dev")) is int:
@@ -160,16 +180,31 @@ def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None,
             reasons.append("live-same-lifetime-namespace-handle-missing-or-mismatch")
         authenticated = False
         authenticated_reference = None
-        if authenticate is not None and reference is not None:
-            authenticated_reference = authenticate(reference)
-            if authenticated_reference is True:
-                authenticated_reference = reference
-            authenticated = isinstance(authenticated_reference, dict)
+        binding = None
+        try:
+            if not isinstance(reference_context, dict) or set(reference_context) != {"expected_binding", "now_ns"}:
+                raise ValueError("independent collection context missing")
+            binding = reference_context["expected_binding"]
+            validate_binding(binding)
+            if authenticate is not None and reference is not None:
+                authenticated_reference = authenticate(reference, **reference_context)
+                authenticated = reference_matches(authenticated_reference, **reference_context)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            authenticated = False
         if not authenticated:
             reasons.append("independent-reference-authentication-missing")
-        elif not matching_handles or any(native_device(h["device"]) != tuple(authenticated_reference["device_major_minor"]) or
-                                        h["inode"] != authenticated_reference["inode"] for h, _ in matching_handles):
-            reasons.append("authenticated-reference-mismatch")
+        else:
+            # Reconcile against the resolved creator, not just signed declarations
+            # or a caller-supplied boot/view. Include the full task incarnation.
+            if identity != binding["subject"]:
+                reasons.append("authenticated-reference-creator-binding-mismatch")
+            validity = authenticated_reference["validity"]
+            if (len(matches) != 1 or not validity["begin_ns"] <= matches[0]["begin_ns"] <=
+                    matches[0]["end_ns"] < validity["end_ns"]):
+                reasons.append("authenticated-reference-setup-outside-validity")
+            if not matching_handles or any(native_device(h["device"]) != tuple(authenticated_reference["device_major_minor"]) or
+                                            h["inode"] != authenticated_reference["inode"] for h, _ in matching_handles):
+                reasons.append("authenticated-reference-mismatch")
         joined = {"kind": "creator-join", "snapshot_id": list(marker), "snapshot_raw": snapshot,
                   "identity": identity, "native_pairs": matches, "reasons": reasons,
                   "conditional_namespace_match": not reasons,
