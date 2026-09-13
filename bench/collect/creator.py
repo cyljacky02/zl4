@@ -94,11 +94,12 @@ def snapshot_result(raw):
 
 
 def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None, authenticate=None):
-    """Compare exact-one native pair to raw setup bounds, not snapshot read bounds.
+    """Join exact-one native pairs to an externally authenticated reference.
 
     Require a live retained external handle observed during this setup's raw
     interval. Broader periodic observations cannot prove namespace stability.
-    Authentication callback belongs to an independently reviewed trust adapter.
+    Authentication is supplied by an independently reviewed trust adapter; this
+    function never derives it from parents, PID 1, liveness, or booleans.
     """
     joins, gaps = [], []
     seen = set()
@@ -158,19 +159,24 @@ def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None,
         if not matching_handles or len(matching_handles) != len(handles):
             reasons.append("live-same-lifetime-namespace-handle-missing-or-mismatch")
         authenticated = False
+        authenticated_reference = None
         if authenticate is not None and reference is not None:
-            authenticated = authenticate(reference) is True
+            authenticated_reference = authenticate(reference)
+            if authenticated_reference is True:
+                authenticated_reference = reference
+            authenticated = isinstance(authenticated_reference, dict)
         if not authenticated:
             reasons.append("independent-reference-authentication-missing")
-        elif not matching_handles or any(native_device(h["device"]) != tuple(reference["device_major_minor"]) or
-                                        h["inode"] != reference["inode"] for h, _ in matching_handles):
+        elif not matching_handles or any(native_device(h["device"]) != tuple(authenticated_reference["device_major_minor"]) or
+                                        h["inode"] != authenticated_reference["inode"] for h, _ in matching_handles):
             reasons.append("authenticated-reference-mismatch")
         joined = {"kind": "creator-join", "snapshot_id": list(marker), "snapshot_raw": snapshot,
                   "identity": identity, "native_pairs": matches, "reasons": reasons,
                   "conditional_namespace_match": not reasons,
                   "snapshot_event_sequence": links[0]["record"].get("sequence") if len(links) == 1 else None,
                   "source_refs": [ref(row), *[ref(link) for link in links], *[r for _, r in handles]],
-                  "kernel_capability_check": "unobserved"}
+                  "kernel_capability_check": "unobserved",
+                  "namespace_assessment": "conditional-match-only"}
         joins.append(joined)
     # A pair without an exported snapshot is not attested by being decoded.
     for pair in pairs:

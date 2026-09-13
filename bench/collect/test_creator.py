@@ -54,9 +54,19 @@ class CreatorTests(unittest.TestCase):
         self.assertFalse(joins[0]["conditional_namespace_match"])
 
     def test_injected_trusted_reference_only_conditional(self):
-        joins, gaps = self.joins(reference={"device_major_minor": [1, 3], "inode": 8}, authenticate=lambda _: True)
+        reference = {"device_major_minor": [1, 3], "inode": 8,
+                     "provenance": {"source": "fixture"}}
+        joins, gaps = self.joins(reference=reference, authenticate=lambda value: value)
         self.assertTrue(joins[0]["conditional_namespace_match"])
         self.assertEqual(joins[0]["kernel_capability_check"], "unobserved")
+        self.assertEqual(joins[0]["namespace_assessment"], "conditional-match-only")
+
+    def test_authenticated_reference_mismatch_is_unestablished(self):
+        reference = {"device_major_minor": [9, 9], "inode": 8,
+                     "provenance": {"source": "fixture"}}
+        joins, gaps = self.joins(reference=reference, authenticate=lambda value: value)
+        self.assertIn("authenticated-reference-mismatch", joins[0]["reasons"])
+        self.assertFalse(joins[0]["conditional_namespace_match"])
 
     def test_no_live_handle(self):
         self.obs[1]["namespaces"]["user"]["retained_handle"] = False

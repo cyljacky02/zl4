@@ -596,8 +596,11 @@ compilation does not establish that its Linux path compiles.
 This is not A5/B6/A6 completion. It reads no namespace handles, capabilities,
 effective affinity, boot identity or actual ring-creator provenance. It does not
 observe scheduler intervals, component health, or live notification history.
-No independently authenticated host reference or surviving proxy publication
-exists in this subset. Full integration remains blocked on those producers.
+An independently authenticated host reference producer/verifier now exists in
+`bench/collect/host_reference.py`; surviving proxy publication remains absent.
+This implementation is exercised only with injected reference fixtures, so full
+integration remains blocked on trusted host provisioning and source-matched
+Linux validation.
 Earlier Lane 4 commit wording mentioning namespace errors was inaccurate: only
 task-stat read/parse failures are observed here.
 
@@ -610,6 +613,9 @@ for `capture`; the collector adds itself. It never signals an actor, stops
 recording because an actor died, or clears pending state on death. Only the
 separately named correctness `selftest_actor.py` child is launched by `selftest`.
 No proxy source, userspace publisher, A7 verifier, or workflow is changed.
+The separate `host_reference.py` module creates a signed reference artifact
+from explicitly supplied host data; it does not discover or infer host
+membership.
 
 The fresh mode-0700 collector directory archives commands, perf version,
 `perf.data`, complete record/script/raw-dump stdout and stderr, runtime event
@@ -643,10 +649,12 @@ opened and retained until collection ends, with fstat device/inode recorded.
 Identity races and inaccessible/dead tasks retain errors, never zero values.
 These are **sampled** observations: a short-lived creator may disappear before
 its namespace can be opened, and credential/namespace changes between polls
-remain unknown. No `/proc/1` membership inference, homemade signature, hash
-as authentication, capability-bypass Boolean, or authenticated host reference
-is supplied. B6 stays blocked on a trusted independent reference and actual
-creator/setup-snapshot correlation.
+remain unknown. No `/proc/1` membership inference, hash-as-authentication,
+capability-bypass Boolean, or security-hook result is supplied. The signed
+reference artifact is accepted only through its injected trusted verifier and
+is joined to the externally observed creator thread. B6 remains unestablished
+without trusted host key provisioning, complete creator correlation, and actual
+source-matched Linux validation.
 
 Each proc/boundary journal record is flushed and fsynced while actors run;
 records already persisted survive actor death. The collector continues through
