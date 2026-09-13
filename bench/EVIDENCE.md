@@ -566,7 +566,8 @@ when runtime format fields include context/request/user_data and opcode or
 result/flags respectively; unsupported optional formats remain explicit.
 System-wide capture is **not restricted to assigned CPUs or initial TIDs**:
 raw fork/exit/exec records, TID reuse, and newborn/short-lived thread events
-remain in the archive. There is not yet an offline lifetime/assignment join.
+remain in the archive. The conservative offline join described below resolves
+only procfs-bracketed lifetimes; uncovered intervals remain gaps.
 Compat-ABI targets are not established by the native syscall filter.
 
 The correctness fixture preserves libc `return` and `errno` per thread;
@@ -665,9 +666,74 @@ No positive live selftest has been run locally (Windows host). A positive
 selftest would establish this narrow capture fixture only, not A5 health,
 B6 authentication, kernel notification accounting, full A6, Task 4, or any
 product/default decision. Production acceptance additionally needs a reviewed
-arming/coverage protocol, hotplug/lifetime/reuse/assignment joins, continuous
+arming/coverage protocol, complete scheduling-state coverage, continuous
 health/progress, source-matched probes, exact-binary live-state semantics,
-creator attestation and A7 integration; none is supplied by this increment.
+authenticated creator attestation and A7 integration. The partial joins below
+do not complete these prerequisites.
+
+### Conservative offline joins (PR85 follow-up; not full acceptance)
+
+`bench/collect/intervals.py`, `creator.py`, and `joins.py` now consume the actual
+`events.jsonl` and bracketed `observations.jsonl` decode outputs. Every decode
+writes durable, exclusive `cpu-intervals.jsonl`, `health-intervals.jsonl`,
+`creator-joins.jsonl`, and `gaps.jsonl` into the collector directory. Source
+file/line references and raw setup results remain retained. Missing declarations
+produce a gap, never an inferred measurement interval or CPU assignment.
+
+Capture optionally accepts `--join-plan <JSON>` before recording. Its fields
+are exact integer `begin_ns`, `end_ns` (MONOTONIC, half-open), and `assignments`,
+a list of `{actor_id, identity, cpus}`. An identity is
+`{boot_id, procfs_ns: {device, inode}, tgid, tid, start_ticks}`;
+`procfs_ns` is the collector procfs view's PID namespace handle identity,
+not an authenticated host reference. The plan is archived before perf starts.
+Each actor thread needs its own explicit lifetime/assignment. Newborns are
+not automatically admitted to their parent's assignment.
+
+Switch payload `prev_pid`/`next_pid` values are TIDs, not the emitting PID.
+Switch-in/out forms running intervals; exit never fabricates a switch-out.
+Same-CPU input order is retained even at equal timestamps. Cross-CPU overlap
+or equal-time ordering is ambiguous; migrations and running outside assignments
+are reported. All event CPUs and boundary-online CPUs are included. Identity
+resolution requires consistent proc observations bracketing the interval;
+fork/exec/exit barriers, reuse, races, absent view identity, missing initial or
+final state, loss, and changed/missing hotplug boundaries retain explicit gaps.
+Fork nanoseconds are never converted to an exact proc start tick. This is a
+conservative partial join: non-running scheduling states and newborn/dead
+lifetimes without both proc brackets remain uncovered, and polling alone cannot
+exclude an unobserved hotplug cycle. It is not continuous A5 coverage.
+
+`health_intervals` accepts explicitly timestamped, source-backed interval
+statements naming an actor lifetime, state, progress begin/end, deadline and
+counters. `join_request` returns segments and missing subintervals across the
+**full** request, not just its endpoints. Unknown/unhealthy states remain raw;
+liveness and synthetic heartbeat have no healthy conversion. Optional capture
+`--health-statements <JSONL>` and `--creator-snapshot <worker JSONL>` inputs are
+archived as `health-source.jsonl` and `creator-source.jsonl` before joining.
+These input interfaces do not produce or authenticate their own source data.
+Actual proxy/generator/backend health sources remain **implementation_missing**;
+there is no claim a forged statement or collector heartbeat validates them.
+
+Creator pairing uses native setup entry/exit, resolved lifetime and per-lifetime
+sequence. Existing worker snapshot ID/event links, creator TID, raw syscall
+bounds and normalized fd/errno must select exactly one pair. Both raw domains
+are retained; missing failure errno, duplicate entries/snapshots, orphan events,
+reuse and ambiguous matches do not become successful joins. Proxy namespace
+`dev` (major in high 32 bits, minor low) is compared with decoded Linux `st_dev`,
+not integer-equaled across encodings. A positive conditional namespace match
+requires an external retained handle observed alive in that same lifetime and
+setup interval, plus a **separate independently authenticated reference**.
+Only an injected trusted adapter can authenticate; the CLI supplies none.
+Declarations, hashes and `/proc/1` do not authenticate anything. No capability
+bypass Boolean or kernel security-hook result is derived.
+
+The real proxy live-publication adapter also remains **implementation_missing**
+under the current external-only scope. No A6 dummy publisher was added. There
+is no A7 admission, Task 4 readiness, host qualification or live Linux result.
+Portable Python discovery and existing `zig build test-collect` each executed
+89 tests with zero skips on this Windows host. These include injected join,
+reuse/loss/ambiguity and source-gap fixtures only. The existing host-preflight
+build wiring was not changed here: the parent must ensure its separately
+one-run-authorized diagnostic cannot repeat on future correctness dispatches.
 
 ## Remaining Work
 

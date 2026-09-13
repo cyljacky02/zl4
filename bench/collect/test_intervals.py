@@ -1,0 +1,154 @@
+import copy
+import unittest
+from intervals import Lifetimes, cpu_intervals, health_intervals, join_request
+
+ID = {"boot_id": "boot", "procfs_ns": {"device": 4, "inode": 5}, "tgid": 10, "tid": 11, "start_ticks": 1}
+ASSIGN = {"actor_id": "proxy", "identity": ID, "cpus": [0]}
+
+
+def observation(before, after, ticks=1):
+    return {"kind": "task-observation", "identity_consistent": True, "boot_id": "boot",
+            "procfs_ns": ID["procfs_ns"], "pid": 10, "tid": 11, "start_ticks": ticks,
+            "before": {"monotonic_ns": before}, "after": {"monotonic_ns": after},
+            "source_ref": {"file": "observations.jsonl", "line": before + 1},
+            "namespaces": {"user": {"device": 259, "inode": 8, "retained_handle": True}}}
+
+
+def event(at, fields, cpu=0, name="sched:sched_switch", line=None):
+    return {"monotonic_ns": at, "fields": fields, "cpu": cpu, "pid": 10, "tid": 11,
+            "event": name, "source_line": at if line is None else line}
+
+
+class IntervalsTests(unittest.TestCase):
+    def setUp(self):
+        self.obs = [observation(0, 1), observation(99, 100)]
+        self.events = [event(10, "prev_pid=0 next_pid=11"), event(20, "prev_pid=11 next_pid=0")]
+
+    def collect(self, events=None, obs=None, **kwargs):
+        events = self.events if events is None else events
+        return cpu_intervals(events, Lifetimes(self.obs if obs is None else obs, events), [ASSIGN], 5, 30,
+                             boundaries=kwargs.pop("boundaries", ["0", "0"]), **kwargs)
+
+    def test_payload_tid_not_emitter_pid(self):
+        self.events[0].update(pid=999, tid=998)
+        rows, gaps = self.collect()
+        self.assertEqual(rows[0]["identity"], ID)
+        self.assertEqual((rows[0]["begin_ns"], rows[0]["end_ns"]), (10, 20))
+        self.assertTrue(rows[0]["source_refs"])
+
+    def test_initial_and_final_gaps(self):
+        rows, gaps = self.collect()
+        self.assertIn("initial-cpu-state-missing", [g["reason"] for g in gaps])
+        self.assertIn("final-switch-out-missing", [g["reason"] for g in gaps])
+
+    def test_bracket_uncertainty(self):
+        self.assertIsNone(Lifetimes(self.obs, []).resolve(11, 0, 20)[0])
+        self.assertIsNone(Lifetimes(self.obs, []).resolve(11, 20, 100)[0])
+
+    def test_reuse_never_interpolated(self):
+        self.assertIsNone(Lifetimes([self.obs[0], observation(99, 100, 2)], []).resolve(11, 10, 20)[0])
+        rows, gaps = self.collect(obs=[self.obs[0], observation(15, 16, 2), self.obs[1]])
+        self.assertIsNone(rows[0]["identity"])
+
+    def test_missing_proc_view(self):
+        for row in self.obs:
+            row.pop("procfs_ns")
+        self.assertIsNone(self.collect()[0][0]["identity"])
+
+    def test_exit_is_not_switchout(self):
+        events = [self.events[0], event(15, "pid=11", name="sched:sched_process_exit"), self.events[1]]
+        rows, gaps = self.collect(events)
+        self.assertEqual(rows[0]["end_ns"], 20)
+        self.assertIsNone(rows[0]["identity"])
+
+    def test_newborn_gap_no_fork_start_ticks(self):
+        rows, gaps = self.collect([event(7, "parent_pid=10 child_pid=11", name="sched:sched_process_fork"), *self.events])
+        self.assertIsNone(rows[0]["identity"])
+        self.assertIn("newborn-coverage-unresolved", [g["reason"] for g in gaps])
+
+    def test_same_cpu_equal_timestamp_order(self):
+        rows, gaps = self.collect([event(10, "prev_pid=0 next_pid=11"), event(10, "prev_pid=11 next_pid=0"),
+                                   event(12, "prev_pid=0 next_pid=11"), self.events[1]])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["begin_ns"], 12)
+
+    def test_all_cpus_outside_assignment_migration(self):
+        rows, gaps = self.collect(self.events + [event(21, "prev_pid=0 next_pid=11", 2), event(25, "prev_pid=11 next_pid=0", 2)], boundaries=["0-3", "0-3"])
+        self.assertTrue(rows[-1]["outside_assignment"])
+        self.assertTrue(rows[-1]["migration"])
+        self.assertFalse(any(g.get("cpu") == 3 for g in gaps))
+
+    def test_cross_cpu_tie_ambiguous(self):
+        rows, gaps = self.collect(self.events + [event(20, "prev_pid=0 next_pid=11", 2), event(25, "prev_pid=11 next_pid=0", 2)])
+        self.assertIn("ambiguous-cross-cpu-order", [g["reason"] for g in gaps])
+
+    def test_loss_hotplug(self):
+        rows, gaps = self.collect(transport_ok=False, boundaries=["0", "0-1"])
+        self.assertIn("transport-loss-or-incomplete", [g["reason"] for g in gaps])
+        self.assertIn("cpu-hotplug-or-boundaries-missing", [g["reason"] for g in gaps])
+
+    def test_state_discontinuity(self):
+        self.events[1]["fields"] = "prev_pid=12 next_pid=0"
+        self.assertIn("switch-state-discontinuity", [g["reason"] for g in self.collect()[1]])
+
+    def statement(self):
+        return {"actor_id": "proxy", "identity": ID, "begin_ns": 12, "end_ns": 18, "state": "healthy",
+                "source_refs": [{"file": "fixture-only", "line": 1}], "progress_begin": 2,
+                "progress_end": 3, "deadline_ns": 19, "counters": {"errors": 0}}
+
+    def test_no_alive_to_health(self):
+        statement = self.statement()
+        statement["state"] = "alive"
+        with self.assertRaises(ValueError):
+            health_intervals([statement])
+
+    def test_no_sourceless_health(self):
+        statement = self.statement()
+        statement["source_refs"] = []
+        with self.assertRaises(ValueError):
+            health_intervals([statement])
+
+    def test_full_request_not_endpoints_or_forward_fill(self):
+        cpu, gaps = self.collect()
+        result = join_request({"begin_ns": 8, "end_ns": 22}, [ASSIGN], cpu,
+                              health_intervals([self.statement()]), gaps)
+        missing = [(g["begin_ns"], g["end_ns"]) for g in result["gaps"] if g["reason"] == "health-coverage-missing"]
+        self.assertEqual(missing, [(8, 12), (18, 22)])
+        self.assertTrue(any(g["reason"] == "cpu-coverage-missing" for g in result["gaps"]))
+
+    def test_prewindow_switch_brackets_measurement(self):
+        events = [event(5, "prev_pid=0 next_pid=11"), event(25, "prev_pid=11 next_pid=0")]
+        rows, gaps = cpu_intervals(events, Lifetimes(self.obs, events), [ASSIGN], 10, 20, boundaries=["0", "0"])
+        self.assertEqual(gaps, [])
+        self.assertEqual((rows[0]["begin_ns"], rows[0]["end_ns"]), (10, 20))
+
+    def test_prewindow_requires_matching_out(self):
+        events = [event(5, "prev_pid=0 next_pid=11"), event(25, "prev_pid=12 next_pid=0")]
+        rows, gaps = cpu_intervals(events, Lifetimes(self.obs, events), [ASSIGN], 10, 20, boundaries=["0", "0"])
+        self.assertEqual(rows, [])
+        self.assertIn("switch-state-discontinuity", [g["reason"] for g in gaps])
+
+    def test_unrelated_host_events_do_not_contaminate_request(self):
+        events = [event(5, "prev_pid=0 next_pid=11"), event(25, "prev_pid=11 next_pid=0"),
+                  event(6, "prev_pid=0 next_pid=99", 2), event(24, "prev_pid=99 next_pid=0", 2),
+                  event(15, "child_pid=99", 2, "sched:sched_process_fork")]
+        rows, gaps = cpu_intervals(events, Lifetimes(self.obs, events), [ASSIGN], 10, 20, boundaries=["0-3", "0-3"])
+        health = {**self.statement(), "begin_ns": 10, "end_ns": 20}
+        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], rows, [health], gaps)["gaps"], [])
+
+    def test_foreign_lifetime_gap_not_imported_by_tid(self):
+        foreign = {**ID, "start_ticks": 2}
+        health = {**self.statement(), "begin_ns": 10, "end_ns": 20}
+        cpu, _ = self.collect()
+        result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], cpu, [health],
+                              [{"begin_ns": 10, "end_ns": 20, "identity": foreign, "tid": 11, "reason": "foreign"}])
+        self.assertEqual(result["gaps"], [])
+
+    def test_gap_only_intersecting_request(self):
+        result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],
+                              [{"begin_ns": 20, "end_ns": 30, "reason": "later"}])
+        self.assertEqual(result["gaps"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

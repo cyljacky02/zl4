@@ -1,0 +1,88 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from capture import decode, JournalContext
+from joins import emit_joins, load_rows
+from test_intervals import observation, ASSIGN, ID
+
+
+class JoinsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+        self.plan = {"begin_ns": 10, "end_ns": 20, "assignments": [ASSIGN]}
+        self.health = {"actor_id": "proxy", "identity": ID, "begin_ns": 12, "end_ns": 18,
+                       "state": "healthy", "source_refs": [{"file": "fixture", "line": 1}],
+                       "progress_begin": 1, "progress_end": 2, "deadline_ns": 20, "counters": {}}
+        self.request = {"request_id": "r1", "begin_ns": 10, "end_ns": 20, "actor_ids": ["proxy"]}
+        rows = [observation(0, 1), observation(99, 100)]
+        rows += [{"kind": kind, "value": {"observations": {"online_cpus": {"text": "0"}}}}
+                 for kind in ("boundary-before", "boundary-after")]
+        with JournalContext(self.out / "observations.jsonl") as journal:
+            for row in rows:
+                journal.put(row)
+        (self.out / "capture.json").write_text(json.dumps({"complete": True}))
+
+    def emit(self, **kwargs):
+        return emit_joins(self.out, {"loss_free_observed": True}, self.plan, **kwargs)
+
+    def test_decode_persists_requests_and_full_interval_health_gaps(self):
+        (self.out / "record.stderr").write_text("")
+        source = self.out / "requests-input.jsonl"
+        source.write_text(json.dumps(self.request) + "\n")
+        health = self.out / "health-input.jsonl"
+        health.write_text(json.dumps(self.health) + "\n")
+        def run(argv, stdout, stderr, timeout):
+            text = "PERF_RECORD_SAMPLE\n" if "-D" in argv else (
+                "x 10/11 [000] 0.000000005: sched:sched_switch: prev_pid=0 next_pid=11\n"
+                "x 10/11 [000] 0.000000025: sched:sched_switch: prev_pid=11 next_pid=0\n")
+            stdout.write(text.encode())
+            return subprocess.CompletedProcess(argv, 0)
+        decode(self.out, {"perf": "/fixture/perf", "setup_syscall": 425,
+                          "events": {"sched:sched_switch": {"usable": True}}}, run=run,
+               join_plan=self.plan, request_paths=[source], health_paths=[health])
+        joined = load_rows(self.out / "request-joins.jsonl")
+        self.assertEqual(len(joined), 1)
+        self.assertEqual(joined[0]["actors"][0]["cpu"][0]["begin_ns"], 10)
+        self.assertEqual(joined[0]["request"]["source_ref"]["file"], "request-source.jsonl")
+        self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["request_id"], "r1")
+        gaps = load_rows(self.out / "gaps.jsonl")
+        self.assertEqual([(g["begin_ns"], g["end_ns"]) for g in gaps if g["reason"] == "health-coverage-missing"], [(10, 12), (18, 20)])
+        self.assertIn("live-proxy-publication-adapter-implementation_missing", [g["reason"] for g in gaps])
+
+    def test_missing_requests_explicit(self):
+        result = self.emit()
+        self.assertIn("request-source-implementation_missing", [g["reason"] for g in result["gaps"]])
+        self.assertEqual(load_rows(self.out / "request-joins.jsonl"), [])
+
+    def test_request_outside_plan_rejected_and_raw_retained(self):
+        with self.assertRaises(ValueError):
+            self.emit(requests=[{**self.request, "end_ns": 21}])
+        self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["end_ns"], 21)
+
+    def test_unknown_request_actor_rejected(self):
+        with self.assertRaises(ValueError):
+            self.emit(requests=[{**self.request, "actor_ids": ["host"]}])
+
+    def test_unknown_health_actor_rejected(self):
+        with self.assertRaises(ValueError):
+            self.emit(health=[{**self.health, "actor_id": "host"}])
+
+    def test_health_outside_plan_rejected(self):
+        with self.assertRaises(ValueError):
+            self.emit(health=[{**self.health, "end_ns": 21}])
+
+    def test_partial_actor_health_does_not_suppress_peer_gap(self):
+        other = {"actor_id": "backend", "identity": {**ID, "tid": 12}, "cpus": [1]}
+        self.plan["assignments"] = [ASSIGN, other]
+        result = self.emit(health=[self.health])
+        self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["actor_id"] == "backend"
+                            and (g["begin_ns"], g["end_ns"]) == (10, 20) for g in result["gaps"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -199,9 +199,10 @@ def mounts(text):
     for line in text.splitlines():
         left, separator, right = line.partition(" - ")
         fields, post = left.split(), right.split()
-        if separator and len(fields) >= 6 and len(post) >= 3:
-            result.append({"root": unescape_mount(fields[3]), "mountpoint": unescape_mount(fields[4]),
-                           "options": fields[5], "type": post[0], "super_options": post[2]})
+        if not separator or len(fields) < 6 or len(post) < 3:
+            continue
+        result.append({"root": unescape_mount(fields[3]), "mountpoint": unescape_mount(fields[4]),
+                       "options": fields[5], "type": post[0], "super_options": post[2]})
     return result
 
 

@@ -194,6 +194,12 @@ class ProcSampler:
         row = {"kind": "task-observation", "pid": pid, "tid": tid,
                "before": clocks(), "identity_consistent": False}
         try:
+            try:
+                row["boot_id"] = (self.root / "sys/kernel/random/boot_id").read_text().strip()
+                view = os.stat(self.root / "1/ns/pid")
+                row["procfs_ns"] = {"device": view.st_dev, "inode": view.st_ino}
+            except OSError as exc:
+                row["view_identity_error"] = str(exc)
             first = (path / "stat").read_text()
             identity = stat_identity(first, tid)
             row.update(identity)
@@ -397,7 +403,7 @@ def parse_event(line):
     return row
 
 
-def decode(out, report, run=subprocess.run):
+def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=()):
     result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
               "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
               "loss_free_observed": False}
@@ -459,6 +465,11 @@ def decode(out, report, run=subprocess.run):
     result["loss_free_observed"] = (result["decode_complete"] and result["raw_dump_samples_observed"]
                                     and not result["loss_diagnostics"] and result["event_count"] > 0)
     durable_json(out / "decode.json", result)
+    from joins import emit_joins, load_rows
+    snapshots = [row for path in snapshot_paths for row in load_rows(path)]
+    health = [row for path in health_paths for row in load_rows(path)]
+    requests = [row for path in request_paths for row in load_rows(path)]
+    emit_joins(out, result, join_plan, health=health, snapshots=snapshots, requests=requests)
     return result
 
 
@@ -640,6 +651,10 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path, help="new collector-owned directory")
     parser.add_argument("--duration", type=float, default=3, help="bounded seconds, 0.5..120")
     parser.add_argument("--actor", type=int, action="append", default=[], help="explicit existing actor PID; repeat")
+    parser.add_argument("--join-plan", type=Path, help="predeclared measurement interval and exact-lifetime CPU assignments JSON")
+    parser.add_argument("--creator-snapshot", type=Path, action="append", default=[], help="existing worker JSONL to archive/join after capture")
+    parser.add_argument("--request-source", type=Path, action="append", default=[], help="request interval JSONL with begin_ns, end_ns and declared actor_ids; not a producer")
+    parser.add_argument("--health-statements", type=Path, action="append", default=[], help="source-backed interval adapter JSONL, not a health producer")
     args = parser.parse_args(["preflight" if a == "--preflight" else a for a in (sys.argv[1:] if argv is None else argv)])
     if not math.isfinite(args.duration) or not 0.5 <= args.duration <= 120:
         parser.error("duration must be finite and within 0.5..120 seconds")
@@ -649,9 +664,22 @@ def main(argv=None):
         parser.error("capture requires an explicit --actor PID roster")
     if args.mode != "capture" and args.actor:
         parser.error("only capture accepts actor PIDs")
+    if args.request_source and not args.join_plan:
+        parser.error("--request-source requires --join-plan")
+    if (args.creator_snapshot or args.health_statements or args.request_source) and args.mode != "capture":
+        parser.error("join sources are capture-only")
+    join_plan = None
+    if args.join_plan:
+        if args.mode != "capture":
+            parser.error("--join-plan is capture-only")
+        from joins import validate_plan
+        join_plan = json.loads(args.join_plan.read_text())
+        validate_plan(join_plan)
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700, parents=False, exist_ok=False)
     sync_directory(args.output.parent)
+    if join_plan is not None:
+        durable_json(args.output / "join-plan.json", join_plan)
     report = environment(args.output)
     if report["environment_errors"]:
         print(json.dumps(report, sort_keys=True))
@@ -662,7 +690,9 @@ def main(argv=None):
         return 0 if result["correctness_selftest_passed"] else 2
     actors = sorted(set(args.actor + [os.getpid()]))
     captured = record(args.output, report, actors, 0.5 if args.mode == "preflight" else args.duration)
-    decoded = decode(args.output, report)
+    decoded = decode(args.output, report, join_plan=join_plan,
+                     snapshot_paths=args.creator_snapshot, health_paths=args.health_statements,
+                     request_paths=args.request_source)
     result = {"capture_transport_complete": captured["complete"] and decoded["loss_free_observed"],
               "validation_ready": False, "prerequisite_blockers": PREREQUISITES,
               "whole_interval_coverage": "incomplete"}

@@ -71,10 +71,10 @@ pub fn build(b: *std.Build) void {
     const collector_test_step = b.step("test-collect", "Run portable external collector tests (not live perf)");
     collector_test_step.dependOn(&collector_tests.step);
     test_step.dependOn(collector_test_step);
-    // One unprivileged read-only host inventory in the Debug Actions job only.
-    // Capability gaps are JSON classifications, not correctness/product gates.
-    // test-collect and local builds never execute the live diagnostic.
-    if (optimize == debug and std.mem.eql(u8, b.graph.environ_map.get("GITHUB_ACTIONS") orelse "", "true")) {
+    // The authorized one-shot inventory is retained in run 34700601936.
+    // Subsequent correctness runs must not repeat it without explicit opt-in.
+    const host_diagnostic = b.option(bool, "host-diagnostic", "Run separately authorized read-only Actions host diagnostic") orelse false;
+    if (host_diagnostic and optimize == debug and std.mem.eql(u8, b.graph.environ_map.get("GITHUB_ACTIONS") orelse "", "true")) {
         const host_preflight = b.addSystemCommand(&.{ python, "-B" });
         host_preflight.addFileArg(b.path("bench/collect/host_preflight.py"));
         host_preflight.addArg("--github-actions");

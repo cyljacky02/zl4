@@ -94,6 +94,11 @@ class HostPreflightTests(unittest.TestCase):
             self.assertIn("not a selftest failure", value["detail"])
             self.assertFalse(report["validation_ready"])
 
+    def test_malformed_mountinfo_line_is_ignored(self):
+        result = hp.mounts("malformed mountinfo line\n31 25 0:29 / /cg rw - cgroup2 cgroup rw\n")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["mountpoint"], "/cg")
+
     def test_cgroup_v2_subtree_mount_and_ancestor_limits(self):
         host = FakeHost({"/cg/job/child/cpu.max": "max 100000", "/cg/job/cpu.max": "200000 100000"})
         result = hp.cgroup_inventory(host, "0::/tenant/job/child\n", "31 25 0:29 /tenant /cg rw - cgroup2 cgroup rw\n")
