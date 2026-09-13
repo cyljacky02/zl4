@@ -120,7 +120,7 @@ class ToolsTest(unittest.TestCase):
             'coverage_review': {key: 'test-only, no semantic claim' for key in (
                 'parent_notification_binding', 'sendmsg_imported_length_not_sqe_len',
                 'account_refusal_and_committed_accumulation', 'every_linked_unaccount',
-                'every_linked_retirement')}, 
+                'every_linked_retirement')},
             'source_binding': binding, 'accounting_audit': binding, 'config': binding,
             'build_id': 'aabb',
             'sources': [{'file': 'net.c', 'sha256': r.sha(b'synthetic source')}],
