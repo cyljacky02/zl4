@@ -60,6 +60,23 @@ pub fn build(b: *std.Build) void {
     }
     b.step("run", "Run zl4").dependOn(&run_cmd.step);
 
+    const collect_module = b.createModule(.{
+        .root_source_file = b.path("bench/collect/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    collect_module.addImport("capture.zig", b.createModule(.{
+        .root_source_file = b.path("bench/collect/capture.zig"),
+        .target = target,
+        .optimize = optimize,
+    }));
+    const collect_exe = b.addExecutable(.{ .name = "collect", .root_module = collect_module });
+    b.installArtifact(collect_exe);
+    const collect_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/collect/capture.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
     const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
     const test_step = b.step("test", "Run proxy, portable evidence, and benchmark tests");
     // Portable injected collector tests only. Privileged live perf selftest is
@@ -71,6 +88,8 @@ pub fn build(b: *std.Build) void {
     const collector_test_step = b.step("test-collect", "Run portable external collector tests (not live perf)");
     collector_test_step.dependOn(&collector_tests.step);
     test_step.dependOn(collector_test_step);
+    test_step.dependOn(&b.addRunArtifact(collect_tests).step);
+    test_compile_step.dependOn(&collect_tests.step);
     // The authorized one-shot inventory is retained in run 34700601936.
     // Subsequent correctness runs must not repeat it without explicit opt-in.
     const host_diagnostic = b.option(bool, "host-diagnostic", "Run separately authorized read-only Actions host diagnostic") orelse false;

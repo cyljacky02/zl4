@@ -402,10 +402,26 @@ wait for cancel CQEs beyond its existing drain condition. A terminal summary
 can therefore coexist with an outstanding cancel; that is not a proven clean
 cancellation lifecycle.
 
-This adapter does not stream or persist events during a row. A hard kill can
-leave an empty artifact, and must be treated as incomplete evidence. The
-silent-peer recovery rows will require an additional live capture mechanism;
-this exit-only adapter cannot establish their pending-notification history.
+The A6 collector now provides a separate live, collector-owned publication
+stream at `bench/collect`. It is append-only JSONL: each lifecycle or
+externally supplied notification snapshot is written, flushed and fsynced
+before the publisher advances. The injected `SnapshotProducer` interface is
+intentional: this code does not inspect inaccessible io_uring internals or
+claim to produce kernel notification truth. A platform adapter must supply
+snapshots externally. The CLI accepts `--output`, `--pid`, and
+`--snapshot-file`, where each input line is one producer snapshot.
+
+The stream records `armed`, `target_alive`, zero or more snapshots,
+`hard_stop` with the final snapshot, `target_exit`, and `capture_complete`.
+The verifier rejects truncated lines, schema/version errors, sequence gaps,
+clock regressions, lifecycle violations and contradictory pending/owed/released
+counts. It returns `unestablished` unless the stream is armed and complete
+through hard stop; an incomplete prefix remains useful as surviving
+observation, but cannot establish A6. The Linux fixture kills a child after
+fsynced publication and verifies that the prefix survives `SIGKILL`. This is
+publication/durability evidence only, not proof of io_uring notification state.
+The collector is not armed unless its explicit options and producer input are
+provided.
 
 ## Validation Attempt Store (A7 foundation)
 
@@ -862,9 +878,11 @@ published; authenticated initial-user-namespace membership for arbitrary
 deployed environments, for which a refused parent query is a resolved
 observation and not proof; version-matched charged-page account and release
 probing; production validation of the directional split and the
-reconciliation identity; and full hard-stop live notification history, since a
-hard kill can leave exit-only artifacts incomplete. The validation contract
-requires the per-row records above (sections 2 and 6), and issue #77 lists
+reconciliation identity; and a source-backed notification snapshot producer for full hard-stop live
+notification history. The A6 publication and conservative verifier are now
+implemented and tested, but no io_uring or kernel snapshot adapter has been
+run, so A6 remains unestablished. The validation contract requires the
+per-row records above (sections 2 and 6), and issue #77 lists
 unprivileged `RLIMIT_MEMLOCK` behaviour among its required decision evidence,
 so every row whose meaning depends on refusal-path or memlock provenance stays
 unestablished until those runs happen. Recording an observation does not
@@ -875,6 +893,8 @@ measurements.
 ## Verification
 
 ```sh
+zig test bench/collect/capture.zig
+zig build-exe -target x86_64-linux -OReleaseFast --dep capture -Mroot=bench/collect/main.zig -Mcapture=bench/collect/capture.zig --name collect
 zig build test-evidence
 zig build test-compile -Dtarget=x86_64-linux
 zig build test -Dtarget=x86_64-linux
