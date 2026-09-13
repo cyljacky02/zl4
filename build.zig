@@ -99,6 +99,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(payload_tests).step);
+    const fin_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/fin.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(fin_tests).step);
     // Issue 77 A7 foundation: identity, schemas, reason registry, classifier (portable).
     const validation_manifest_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_manifest.zig"),

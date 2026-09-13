@@ -521,6 +521,89 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
+## A3 strict FIN producer (Lane 2, not A7 admission)
+
+`bench/fin.zig` supplies portable option validation, deterministic connection/
+absolute-offset payloads, exact initial-read/pause accounting, and checked
+version-1 client output. `slowread <target>` now defaults to 10 connections,
+8 MiB each, exactly 128 KiB initially read, and a 6000 ms no-read pause.
+Explicit syntax remains `slowread <target> <connections> <bytes> <pause_ms>
+fin`; malformed, overflowing, zero, invalid and trailing FIN arguments fail
+before socket setup. RST/hold retain the legacy parser and transport.
+
+`bench/fin_linux.zig` is a separate bounded nonblocking pump. Its 60-second
+MONOTONIC deadline begins before allocation/connect setup. Each iteration does
+at most one bounded send/read per connection; sending continues during the
+read pause. It uses checked SO_ERROR after asynchronous connect, MSG_NOSIGNAL,
+checked shutdown exactly once after all bytes are sent, and actual read-zero
+EOF after all bytes verify. HUP is never EOF. EINTR/EAGAIN yield to the next
+deadline check; shutdown EINTR fails rather than repeating an ambiguous call.
+The loop uses checked poll (one millisecond maximum sleep), not epoll, so it
+has no registration/rearm operations to lose. No descriptors are included in
+the sleep poll, preventing paused HUP from creating a hot loop. This is a
+correctness producer, not a low-overhead performance claim.
+
+`server <target> --fin [connections [bytes [pause_ms]]]` selects the separate
+finite strict backend in `bench/fin_backend.zig`. It accepts the declared
+connection count within its own 60-second deadline, buffers at most 16 KiB per
+connection, applies backpressure, observes read-zero, drains queued echo, then
+checks its half-close. Bytes/pause are client parameters, not backend behavior.
+The ordinary server is unchanged. Backend EOF/shutdown and client EOF/shutdown
+are independently serialized; neither supplies proxy FIN observations or
+infers the other's observations. IDs are local connection/accept indices, not
+an externally correlated actor identity.
+
+Client rows retain sent, actual received, consumed/verified bytes, mismatch
+offset, pause/resume, shutdown, EOF, successful local close and failure.
+A peer failure aborts other unfinished streams with an explicit unobserved
+terminal outcome, not an inferred duplicate peer failure. Truncation, excess,
+corruption, incomplete deadline and missing EOF are errors. Transport failures
+are exported with a terminal footer before nonzero return; output write/flush
+failure itself cannot promise a footer and is nonzero. Allocation or clock
+failure may also prevent export; retain stderr/exit status and treat missing
+output as missing, never successful. The footer is accounting, not a row
+verdict. `a3.fin_eof` remains reserved: no A7 manifest/store/registry admission
+or typed verifier changed.
+
+Correctness fixtures, not Task 4 rows: six portable FIN tests cover strict
+options, fragmented pattern verification, exact 128 KiB/6000 ms boundaries,
+truncation/excess/corruption, missing EOF, and output failure. Two required
+Linux tests in `bench/bench.zig` each exercise five peers through the production
+client/backend transport pumps: clean echo, corruption, excess, truncation,
+and withheld EOF, over socketpair and ephemeral loopback TCP respectively.
+Their intentionally smaller options are **one connection, 256 KiB, 1024-byte
+initial read, 20 ms pause, 1000 ms deadline** (ephemeral accept setup separately
+bounded at 1000 ms). They assert send progress during the pause and separately
+observed backend EOF/shutdown on success. These values are correctness fixture
+parameters, not the contract defaults. Off Linux only these Linux fixtures
+skip; socket/connect/bind/accept/poll prerequisites fail on Linux. Existing
+direct benchmark tests in test.yml therefore include them without CI edits.
+
+Local verification on Windows, Zig 0.16.0, base
+`2fc51a6197d1df3af5f4bd6cba94b6829a99dee6` plus this uncommitted slice:
+
+- `zig fmt` and `git diff --check` succeeded.
+- `zig test bench/fin.zig`: **6/6**, Debug and ReleaseFast.
+- `zig build test-evidence`: **126/126**, Debug and ReleaseFast
+  (25 recorder, 27 request including imported payload, 9 standalone payload,
+  6 FIN, 49 manifest, 10 analyzer).
+- Native benchmark Debug: **42 passed, 8 skipped, 0 failed**, 50 total.
+  FIN-filtered ReleaseFast: **7 passed, 2 Linux skips**, 9 total.
+- Full native ReleaseFast still crashes with exit 5 at the existing armed
+  admission test; the separately selected existing unarmed admission test also
+  crashes with exit 5. The supplied handoff identifies both as reproduced at
+  b27; that baseline reproduction was not repeated in this lane. This is not
+  a Linux waiver or a successful full ReleaseFast benchmark run.
+- Benchmark test and executable Linux x86_64 cross-compilation succeeded in
+  Debug and ReleaseFast. **No Linux runtime test was executed here**. The ten
+  Linux peer cases remain runtime-unestablished until parent verification and
+  the separately authorized no-skip correctness run. No CI was dispatched.
+
+No proxy behavior/default, supervisor, runner, Task 4, infrastructure,
+coalescing or product decision changed. The full default-size FIN scenario,
+proxy forwarding, victims, cleanup gates, CPU/health attribution, real kernel
+notification lifetimes and all validation row verdicts remain unestablished.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real
@@ -551,8 +634,10 @@ and zero-copy state fields beyond the
 selection/notification snapshots, TCP state snapshots, deterministic opcode
 forcing, pause/receive attribution beyond
 these transition snapshots, complete
-mode-wide generator/deadline records, strict FIN/EOF fixtures,
-manifest/milestone capture, and verdict classification remain unimplemented.
+mode-wide generator/deadline records remain incomplete. The A3 producer above
+now supplies strict FIN/EOF fixtures but not runtime establishment or A7
+admission; manifest/milestone capture and verdict classification are limited
+to the separately described A7 foundation.
 The `rr` request
 trace covers generator-side request attribution only; proxy/backend/collector
 health and request traces for other generator modes still require an external
