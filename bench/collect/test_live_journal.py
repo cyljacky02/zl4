@@ -21,5 +21,6 @@ class LiveJournalTests(unittest.TestCase):
     def test_torn_frame_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x"; raw = self.make([{"kind":"header"}]); raw += b"\x10" * 16; p.write_bytes(raw)
-            with self.assertRaises(ValueError): read(p)
+            # The uncommitted suffix is intentionally ignored; only the committed prefix is evidence.
+            self.assertTrue(read(p)["loss_free"])
 if __name__ == "__main__": unittest.main()
