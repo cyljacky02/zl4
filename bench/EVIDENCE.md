@@ -35,9 +35,16 @@ storage overflow remains explicit through its dropped count. The opt-in `rr`
 request trace accepts generator/backend IDs and records observed completed,
 failed, and deadline-outstanding requests with first/steady cohort, exact
 observed timestamps, u64 latency, generator CPU endpoints, and explicit trace
-overflow. Every component's health, including the generator's, remains
-`unobserved`; endpoint CPU snapshots cannot establish full-interval health or
-CPU assignment. Connection setup has aggregate attempted/ready/failed/outstanding
+overflow. A5 collector joins now provide per-request CPU assignment and
+source-backed component health. Any sampled migration or outside-assignment
+observation propagates `invalid` to the request. Health is accepted only from
+an explicit `HealthProducer`/adapter; complete interval coverage with valid
+counters is required for `healthy`, an unhealthy interval is `unhealthy`, and
+missing or gapped coverage is `unestablished`. Liveness and scheduler data are
+never used to invent health. The Python fixtures cover complete healthy joins,
+coverage gaps, unhealthy components, and migration/outside-assignment
+propagation. This proves the portable join semantics only; no Linux collector
+run or production row is established. Connection setup has aggregate attempted/ready/failed/outstanding
 counts, not per-connection setup outcomes. TCP buffer ownership, pin, unpin, deferred-release, and chain-release events identify
 buffer IDs and record partial-prefix bytes, ownership category, pin count,
 slot, and the live partial-pin bitmap. The platform-independent
@@ -816,10 +823,10 @@ forcing, pause/receive attribution beyond
 these transition snapshots, complete
 mode-wide generator/deadline records, strict FIN/EOF fixtures,
 manifest/milestone capture, and verdict classification remain unimplemented.
-The `rr` request
-trace covers generator-side request attribution only; proxy/backend/collector
-health and request traces for other generator modes still require an external
-collector or additional mode-specific instrumentation.
+The `rr` request trace covers generator-side request attribution; A5's
+portable collector join now defines the external proxy/backend/generator/
+collector CPU and health semantics. Runtime collection for other generator
+modes and a Linux validation run remain unestablished.
 Kernel charged-page probing remains a separate adapter under `bench/` and
 must report `unestablished` when a version-matched probe cannot be armed.
 Process identity and memlock provenance are **instrumented but not
