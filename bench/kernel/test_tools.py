@@ -26,6 +26,7 @@ class FakeOS(r.OS):
         self.access = True
         self.bad_id = False
         self.drop_output = False
+        self.stderr_lost = False
 
     def run(self, argv):
         self.calls.append(argv)
@@ -51,6 +52,8 @@ class FakeOS(r.OS):
         elif argv[:2] == ['perf', 'record']:
             if not self.no_data:
                 Path(argv[argv.index('-o') + 1]).write_bytes(b'synthetic perf file')
+            if self.stderr_lost:
+                err = b'perf: dropped 3 records\n'
         elif argv[:2] == ['perf', 'script']:
             out = b'PERF_RECORD_SAMPLE synthetic\n'
             if self.lost:
@@ -290,9 +293,9 @@ class ToolsTest(unittest.TestCase):
         self.assertIn(name, self.os.events)
         self.assertFalse(self.os.appended)
 
-    def test_loss_misses_missing_data_and_disk_failure_cannot_pass(self):
+    def test_loss_misses_missing_data_stderr_loss_and_disk_failure_cannot_pass(self):
         arc, args = self.resolved()
-        for flag in ('lost', 'misses', 'no_data', 'drop_output'):
+        for flag in ('lost', 'misses', 'no_data', 'stderr_lost', 'drop_output'):
             with self.subTest(flag=flag):
                 setattr(self.os, flag, True)
                 output = self.archive()

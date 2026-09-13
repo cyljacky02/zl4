@@ -6,21 +6,17 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
-import subprocess
 import sys
-import time
+import hashlib
+
+from processes import CommandTimeout, ProcessFailure, run as run_owned
 
 TOOL_TIMEOUT = 30.0
-DRAIN_ALLOWANCE = 5.0
 
 
 class CommandInterrupted(Exception):
     pass
 
-
-class CommandTimeout(Exception):
-    pass
 
 ENV = 'environment-capability-blocker'
 SITES = 'unqualified-sites/evidence-prerequisite-blocker'
@@ -36,6 +32,35 @@ ROLES = {
     'unaccount_loop': {'notif', 'next', 'accumulated_pages'},
     'retirement_loop': {'notif', 'next'},
 }
+
+
+# Explicit ledger-capable recipes coexist with capture-only v1 minima. These
+# are captured operands, not values manufactured by the resolver. A separately
+# pinned v2 profile must still review their types and field semantics.
+LEDGER_ROLES = {
+    'binding': 'binding', 'imported_length': 'imported_length',
+    'account_entry': 'account_entry', 'account_outcome': 'account_outcome',
+    'commit': 'commit', 'unaccount_loop': 'unaccount',
+    'retirement_loop': 'retirement', 'no_charge': 'no_charge',
+    'bypass': 'bypass', 'unaccount_skipped': 'unaccount_skipped',
+}
+
+
+def reviewed_roles(profile):
+    roles = {site['role'] for site in profile['sites'].values()}
+    require(set(ROLES) <= roles <= set(LEDGER_ROLES), 'required site recipe roles differ')
+
+
+def reviewed_operands(role, operands):
+    import ledger
+    fields = (ledger.COMMON | ledger.SCHEMAS[LEDGER_ROLES[role]]) - {
+        'kind', 'raw_ref', 'observed_ns', 'cpu', 'sequence', 'site',
+        'profile_sha256', 'attempt_id'}
+    if 'next' in fields:
+        fields = (fields - {'next'}) | {'next_notif', 'next_allocation_epoch'}
+    require(fields <= set(operands) or
+            (role in ROLES and ROLES[role] <= set(operands)),
+            f'{role}: incomplete operand recipe')
 
 
 class Blocked(Exception):
@@ -89,50 +114,8 @@ class OS:
         os.close(fd)
 
     def run(self, argv, timeout=None, process_group=True):
-        """Run only a collector-owned helper, with bounded tree cleanup.
-
-        POSIX helpers get a private process group.  Windows uses the portable
-        child-only fallback; it deliberately does not claim descendant-group
-        guarantees.
-        """
-        kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                      env={**os.environ, 'LC_ALL': 'C'})
-        if os.name == 'posix' and process_group:
-            kwargs['start_new_session'] = True
-        elif os.name == 'nt' and process_group:
-            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-        child = subprocess.Popen(argv, **kwargs)
-        try:
-            stdout, stderr = child.communicate(timeout=timeout)
-            return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
-        except subprocess.TimeoutExpired as exc:
-            self._stop_child(child)
-            raise CommandTimeout(f'{argv[0]} exceeded {timeout:.3f}s') from exc
-        except BaseException:
-            self._stop_child(child)
-            raise
-
-    @staticmethod
-    def _stop_child(child):
-        deadline = time.monotonic() + DRAIN_ALLOWANCE
-        try:
-            if child.poll() is None:
-                if os.name == 'posix':
-                    os.killpg(child.pid, signal.SIGTERM)
-                else:
-                    child.terminate()
-                child.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        if child.poll() is None:
-            try:
-                if os.name == 'posix':
-                    os.killpg(child.pid, signal.SIGKILL)
-                else:
-                    child.kill()
-            except OSError:
-                pass
-            child.wait()
+        return run_owned(argv, timeout=TOOL_TIMEOUT if timeout is None else timeout,
+                         process_group=process_group)
 
 
 class Archive:
@@ -148,9 +131,27 @@ class Archive:
         self.os.write(self.root / name, data)
 
     def status(self, state, detail=None):
-        self.save('status.tmp', encoded({'status': state, 'detail': detail,
-                  'live_selftest': 'not-run', 'acceptance': 'not-established'}))
+        # The marker is the publication point.  A reader must never infer a
+        # terminal result from a partially written status.json.
+        classes = {
+            'started': 'running', 'review-hashes-matched-not-live-qualified': 'unestablished',
+            'armed-capture-only-not-live-qualified': 'unestablished',
+            'capture-complete-unvalidated': 'unestablished',
+            'capture-ledger-consistent-child-unverified': 'unestablished',
+            'child-reconciled-not-live-qualified': 'unestablished',
+            'child-attempt-incomplete': 'invalid',
+            'capture-only-diagnostic': 'unestablished',
+            ENV: 'unestablished', SITES: 'unestablished', OBS: 'invalid',
+        }
+        payload = encoded({'status': state, 'status_class': classes.get(state, 'invalid'),
+                           'detail': detail, 'live_selftest': 'not-run',
+                           'acceptance': 'not-established'})
+        self.save('status.tmp', payload)
         self.os.replace(self.root / 'status.tmp', self.root / 'status.json')
+        marker = encoded({'version': 1, 'status_sha256': hashlib.sha256(payload).hexdigest(),
+                          'status': state})
+        self.save('status.commit.tmp', marker)
+        self.os.replace(self.root / 'status.commit.tmp', self.root / 'status.commit.json')
         # Persist directory entries as well as file contents on Linux.
         if sys.platform == 'linux':
             fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
@@ -169,9 +170,14 @@ class Archive:
             except TypeError:
                 # Existing injected OS fixtures intentionally have the old seam.
                 result = self.os.run(argv)
-        except (CommandInterrupted, CommandTimeout):
+        except (CommandInterrupted, ProcessFailure, KeyboardInterrupt) as e:
+            self.save(prefix + '.stdout', getattr(e, 'stdout', b''))
+            self.save(prefix + '.stderr', getattr(e, 'stderr', b''))
+            self.save(prefix + '.error', str(e).encode())
             raise
         except OSError as e:
+            self.save(prefix + '.stdout', getattr(e, 'stdout', b''))
+            self.save(prefix + '.stderr', getattr(e, 'stderr', b''))
             self.save(prefix + '.error', str(e).encode())
             raise Blocked(ENV, f'{argv[0]}: {e}') from e
         self.save(prefix + '.stdout', result.stdout)
@@ -269,16 +275,14 @@ def resolve(archive, args):
                              args.image, args.debug, args.source)
     disassembly = archive.run(['objdump', '-drw', str(absolute(args.debug))]).stdout
     archive.save('disassembly.txt', disassembly)
-    require({site['role'] for site in profile['sites'].values()} == set(ROLES),
-            'required site recipe roles differ')
+    reviewed_roles(profile)
     generated = {}
     errors = []
     error_categories = []
     for role, site in profile['sites'].items():
         try:
             require(re.fullmatch(r'[A-Za-z_]\w*', role), 'invalid named source site')
-            required = ROLES[site['role']]
-            require(required <= set(site['operands']), f'{role}: incomplete operand recipe')
+            reviewed_operands(site['role'], site['operands'])
             require(site['rationale'].strip(), f'{role}: missing semantic review rationale')
             require(site['source_file'] in [s['file'] for s in profile['sources']],
                     f'{role}: source not hash bound')
@@ -318,11 +322,11 @@ def check_review(profile, candidate):
             and review['reference'].strip(), 'synthetic/unreviewed recipe cannot ARM')
     require(review['instruction_sha256'] == candidate['disassembly_sha256'],
             'reviewed instruction hash mismatch')
-    require({site['role'] for site in profile['sites'].values()} == set(ROLES),
-            'incomplete reviewed roles')
+    reviewed_roles(profile)
     require(set(candidate['definitions']) == set(profile['sites']), 'incomplete generated sites')
     for role in profile['sites']:
         defs = candidate['definitions'][role]
+        reviewed_operands(profile['sites'][role]['role'], profile['sites'][role]['operands'])
         definitions(('\n'.join(defs) + '\n').encode(), role, profile['sites'][role]['operands'])
         require(sha(encoded(defs)) == review['definition_sha256'][role],
                 f'{role}: reviewed generated-definition hash mismatch')
@@ -333,8 +337,8 @@ def finish(archive, operation):
         operation()
         return 0
     except (Blocked, OSError, ValueError, KeyError, TypeError, KeyboardInterrupt,
-            CommandInterrupted, CommandTimeout) as e:
-        category = e.category if isinstance(e, Blocked) else (OBS if isinstance(e, (OSError, KeyboardInterrupt)) else SITES)
+            CommandInterrupted, ProcessFailure) as e:
+        category = e.category if isinstance(e, Blocked) else (OBS if isinstance(e, (OSError, KeyboardInterrupt, CommandInterrupted, ProcessFailure)) else SITES)
         try:
             archive.status(category, str(e))
         except OSError as failure:

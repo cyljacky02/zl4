@@ -542,10 +542,12 @@ executable join `test-compile`, and Linux aggregate `test` runs the executable
 `kernel-send-selftest --selftest`, not the stdout-emitting zig test runtime
 fixture. `kernel-send-selftest` is also an explicit build/run step (cross-build
 only on Windows). It is send/CQE correctness, not a full live probe self-test;
-Python does not yet launch or reconcile the send child. No charged-page result,
-A7 verifier, Task 4 readiness or product verdict is supplied by this increment.
+The local follow-up below adds optional Python child orchestration and offline
+correlation; it has not executed a Linux send/probe attempt. No charged-page
+acceptance, A7 verifier, Task 4 readiness or product verdict is supplied.
 
-Executed locally on Windows, Zig 0.16.0:
+Historical initial-increment verification on Windows, Zig 0.16.0 (not current
+local-candidate counts; see follow-up below):
 
 - `python -m unittest discover -s bench/kernel -p 'test_*.py'`: 19 tests pass.
   These inject subprocess/tracefs behavior and exercise real temporary-file
@@ -572,6 +574,103 @@ No local Linux environment, matched debug/source image, or reviewed instruction
 recipe exists. Every Python terminal status explicitly leaves live self-test
 `not-run` and acceptance `not-established`, even when raw capture succeeds.
 Missing evidence cannot become a clean charge observation or a row pass.
+
+### PR84 local attempt-lifecycle correction (uncommitted, review still required)
+
+`bench/kernel/processes.py` replaces helper `communicate()` buffering with bounded
+retained output and finite waits. POSIX cleanup signals the owned group even
+when its leader has exited; timeout/overflow preserves raw captured prefixes and
+an explicit error, classified as observation failure. Windows remains child-only
+and cannot establish descendant cleanup. Its temporary files can exceed the cap
+between polls; only retained returned bytes are capped. See `kernel/README.md`.
+
+The local candidate implements the independently pinned v2 normalization
+profile grammar, exact nanosecond perf parser, and notification/epoch accounting
+ledger. No qualified v2 source/site profile is shipped. Fixed opcode/iovec
+recipes remain mandatory; SENDMSG SQE length is never imported byte length.
+
+Attempt-mode identity is an initialized `AttemptContext` generated immediately
+after CLI parsing, before output/preflight IO. Its cryptographic nonce never
+changes or originates during finalization. The command owns one terminalization
+path after process, post-child tail, perf, and probe cleanup. Partially initialized
+state and typed environment/qualification/observation/implementation/cleanup/gate
+causes remain distinguishable. Missing child images, missing child qualification,
+and an unavailable child launch are typed unestablished causes, not observation
+invalidity. Unavailable output storage cannot promise a durable outcome, even
+though the in-memory identity already exists.
+
+The child now accepts `--selftest --wait-start --attempt-nonce <32 hex>` and
+confirms that nonce plus PID/TID in every raw envelope. Parent-owned pipes,
+live proc PID/TID start times, executable inode/device/hash, and a bounded
+MONOTONIC lifetime enclose parsed operations; raw rows remain retained. The
+ledger requires the explicit expected nonce and this correlation context in
+addition to opcode/recipe/user_data. Kernel records do not contain a nonce or
+starttime. This is deterministic correlation, not source authentication.
+
+Synchronous creator-context events bind to the verified child's PID/TID and
+operation lifetime. Asynchronous unaccount/retirement may execute in another task
+or after child exit: the adapter retains the actual context and joins through a
+notification/allocation epoch originating in that child's verified operation,
+within the bounded captured tail. Retirement cannot introduce a notification;
+duplicate, foreign-epoch, after-tail, or unresolved lifecycle records cannot
+complete reconciliation. This is transitive lifecycle correlation, not proof
+that asynchronous releases executed in the child task.
+
+`attempt.json` is a non-authoritative progress diagnostic and never says complete.
+Single-write `attempt-material.json` also always says `attempt_complete=false`.
+Only the terminal marker, accepted under the publication lock after durable
+terminal publication and pending-marker acknowledgement, can confer completion;
+it binds the immutable material hash, which binds every
+archived input/evidence hash. `read_terminal()` fails closed for missing,
+changed, or durability-poisoned markers. The marker is publication authority,
+not a claim that asynchronous kernel releases ran in the child: release and
+retirement lineage remains joined by notification/allocation epoch and bounded
+MONOTONIC capture time, including events after child exit. Complete local
+correlation still has contract status `unestablished`, never live `pass`.
+Reported publication faults restore persistent pending poison before unlocking;
+readers refuse in-flight or pending publication. A crash after pending removal
+may expose the already-durable terminal. This is not a universal rollback
+promise when storage also refuses failure recording.
+
+Capture-only diagnostics have no attempt context or terminal marker. Recorder
+`perf.stderr` is archived and checked for lost/dropped warnings before capture
+completion; missing samples/incomplete normalization stay archived and reported
+as unestablished;
+malformed records, loss and actual tool failures still fail the command.
+
+Local Windows verification (Zig 0.16.0): explicit Python discovery reports
+**103 tests, 95 passed, 8 skipped**. Tests include command-level early-envelope,
+qualification, pre/post-enable, launch, capture, reconciliation and publication
+faults, original nonce continuity, cleanup precedence, terminal hash binding,
+foreign child identity/nonce/lifetime, and external-release retention. The full
+command pipeline runs through normalization, child parsing, ledger and terminal
+publication over synthetic transport. Four additional real Linux pipe/process
+supervision tests are among the skips; neither those nor proc identity observation
+have executed on Windows. Portable child protocol serialization/options and
+accounting tests are build-wired. `zig build test-evidence` and Linux
+`test-compile`/`kernel-send-selftest` cross-builds succeed in Debug and ReleaseFast.
+`zig build test-kernel-tools` now executes the same 103-test discovery successfully
+on this host (unlike the historical initial-increment invocation above).
+Exact local commands:
+
+```sh
+python -m unittest discover -s bench/kernel -p 'test_attempt*.py'
+python -m unittest discover -s bench/kernel -p test_child_protocol.py
+python -m unittest discover -s bench/kernel -p 'test_*.py'
+zig fmt --check build.zig bench/kernel/selftest.zig
+zig test bench/kernel/selftest.zig --test-filter protocol
+zig build test-evidence
+zig build test-evidence -Drelease=true
+zig build test-compile -Dtarget=x86_64-linux
+zig build test-compile -Dtarget=x86_64-linux -Drelease=true
+zig build kernel-send-selftest -Dtarget=x86_64-linux
+zig build kernel-send-selftest -Dtarget=x86_64-linux -Drelease=true
+zig build test-kernel-tools
+```
+
+All succeed on Windows; Linux binaries are not executed. These are implementation
+checks, not live charge measurements or Linux acceptance.
+Fresh adversarial review and exact-HEAD correctness CI remain outstanding.
 
 ## Remaining Work
 

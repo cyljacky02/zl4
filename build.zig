@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) void {
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(kernel_qualification_tests).step);
     const kernel_send_accounting = b.addTest(.{
-        .filters = &.{"accounting"},
+        .filters = &.{ "accounting", "protocol" },
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/kernel/selftest.zig"),
             .target = b.graph.host,

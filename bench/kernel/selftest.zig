@@ -32,6 +32,29 @@ const Storage = struct {
     msg: linux.msghdr_const = undefined,
 };
 var storage: [recipes.len]Storage = undefined;
+var attempt_nonce: ?[]const u8 = null;
+
+const Options = struct {
+    wait_start: bool = false,
+    nonce: ?[]const u8 = null,
+
+    fn parse(argv: []const []const u8) !Options {
+        var result = Options{};
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            if (std.mem.eql(u8, argv[i], "--wait-start") and !result.wait_start) {
+                result.wait_start = true;
+            } else if (std.mem.eql(u8, argv[i], "--attempt-nonce") and result.nonce == null) {
+                i += 1;
+                if (i == argv.len or argv[i].len != 32) return error.Usage;
+                for (argv[i]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.Usage;
+                result.nonce = argv[i];
+            } else return error.Usage;
+        }
+        if (result.wait_start != (result.nonce != null)) return error.Usage;
+        return result;
+    }
+};
 
 const Accounting = struct {
     id: u64,
@@ -86,15 +109,21 @@ fn writeAll(bytes: []const u8) !void {
         }
     }
 }
-fn emit(kind: []const u8, detail: anytype) !void {
-    const bytes = try std.json.Stringify.valueAlloc(std.heap.page_allocator, .{
+fn recordBytes(kind: []const u8, detail: anytype, nonce: ?[]const u8, pid: i32, tid: i32, ns: ?u64) ![]u8 {
+    return std.json.Stringify.valueAlloc(std.heap.page_allocator, .{
         .schema = "zl4-kernel-selftest",
         .version = 1,
         .kind = kind,
-        .monotonic_ns = timestamp() catch null,
+        .monotonic_ns = ns,
+        .attempt_nonce = nonce,
+        .pid = pid,
+        .tid = tid,
         .live_probe_verified = false,
         .detail = detail,
     }, .{});
+}
+fn emit(kind: []const u8, detail: anytype) !void {
+    const bytes = try recordBytes(kind, detail, attempt_nonce, linux.getpid(), linux.gettid(), timestamp() catch null);
     defer std.heap.page_allocator.free(bytes);
     try writeAll(bytes);
     try writeAll("\n");
@@ -274,6 +303,9 @@ pub fn main(init: std.process.Init.Minimal) void {
         std.process.exit(1);
     }
     cli(init) catch |err| {
+        // A complete failed recipe already has its authoritative child summary.
+        // Do not append a second footer and turn a measured gate into corruption.
+        if (err == error.FixedRecipeFailed) std.process.exit(1);
         emit("failure", .{ .error_name = @errorName(err), .correctness_passed = false, .kernel_release_at_exit = "unobserved" }) catch {};
         std.process.exit(1);
     };
@@ -285,15 +317,47 @@ fn cli(init: std.process.Init.Minimal) !void {
     const command = args.next() orelse return error.Usage;
     if (std.mem.eql(u8, command, "--help")) {
         if (args.next() != null) return error.Usage;
-        try writeAll("Usage: selftest --help | --selftest [--wait-start]\n--wait-start: ready JSONL before ring creation; send exact start\\n on stdin within 60s.\nFixed 15s execution budget, no retries of partial/error sends. Exit 0 proves send/CQE correctness only; live_probe_verified=false.\n");
+        try writeAll("Usage: selftest --help | --selftest [--wait-start --attempt-nonce <32 lowercase hex>]\n--wait-start: ready JSONL before ring creation; send exact start\\n on stdin within 60s.\nFixed 15s execution budget, no retries of partial/error sends. Exit 0 proves send/CQE correctness only; live_probe_verified=false.\n");
         return;
     }
     if (!std.mem.eql(u8, command, "--selftest")) return error.Usage;
-    if (args.next()) |option| {
-        if (!std.mem.eql(u8, option, "--wait-start") or args.next() != null) return error.Usage;
-        try handshake();
+    var argv: [3][]const u8 = undefined;
+    var count: usize = 0;
+    while (args.next()) |option| {
+        if (count == argv.len) return error.Usage;
+        argv[count] = option;
+        count += 1;
     }
+    const options = try Options.parse(argv[0..count]);
+    attempt_nonce = options.nonce;
+    if (options.wait_start) try handshake();
     try run();
+}
+
+test "protocol options accept parent invocation and reject missing duplicate foreign nonce" {
+    const nonce = "0123456789abcdef0123456789abcdef";
+    const options = try Options.parse(&.{ "--wait-start", "--attempt-nonce", nonce });
+    try std.testing.expect(options.wait_start);
+    try std.testing.expectEqualStrings(nonce, options.nonce.?);
+    try std.testing.expectError(error.Usage, Options.parse(&.{"--wait-start"}));
+    try std.testing.expectError(error.Usage, Options.parse(&.{ "--attempt-nonce", nonce }));
+    try std.testing.expectError(error.Usage, Options.parse(&.{ "--wait-start", "--attempt-nonce", "bad" }));
+    try std.testing.expectError(error.Usage, Options.parse(&.{ "--wait-start", "--wait-start" }));
+    try std.testing.expect((try Options.parse(&.{})).nonce == null);
+}
+
+test "protocol envelope confirms nonce pid tid on operation without claiming parent observations" {
+    const bytes = try recordBytes("sqe", .{ .user_data = 1 }, "0123456789abcdef0123456789abcdef", 42, 42, 5);
+    defer std.heap.page_allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const row = parsed.value.object;
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", row.get("attempt_nonce").?.string);
+    try std.testing.expectEqual(@as(i64, 42), row.get("pid").?.integer);
+    try std.testing.expectEqual(@as(i64, 42), row.get("tid").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), row.get("monotonic_ns").?.integer);
+    try std.testing.expect(!row.get("live_probe_verified").?.bool);
+    try std.testing.expect(row.get("exe") == null);
 }
 
 test "accounting full, partial and error completions keep every F_MORE obligation" {
