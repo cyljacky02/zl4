@@ -17,7 +17,8 @@ class LiveJournalTests(unittest.TestCase):
     def test_committed_prefix_and_history(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "worker-0.live"; p.write_bytes(self.make([{"kind":"header"},{"kind":"event","pending":2}]))
-            result = read(p); self.assertTrue(result["loss_free"]); self.assertEqual(lifecycle(result)["last_observed_pending"]["pending"], 2)
+            result = read(p); self.assertTrue(result["loss_free"]); self.assertEqual(lifecycle(result)["reason"], "summary-not-observed-after-hard-stop")
+            self.assertEqual(lifecycle(result)["pending_frames"][-1]["pending"], 2)
     def test_torn_frame_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x"; raw = self.make([{"kind":"header"}]); raw += b"\x10" * 16; p.write_bytes(raw)
