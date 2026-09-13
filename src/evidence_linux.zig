@@ -7,6 +7,17 @@ const evidence = @import("evidence.zig");
 const linux = sys.linux;
 
 const enabled = @import("build_options").evidence_events != 0;
+
+/// The prepared SQE is authoritative; chain shape is not opcode evidence.
+pub fn sendOpcode(opcode: linux.IORING_OP) ?evidence.Opcode {
+    return switch (opcode) {
+        .SEND => .send,
+        .SENDMSG => .sendmsg,
+        .SEND_ZC => .send_zc,
+        .SENDMSG_ZC => .sendmsg_zc,
+        else => null,
+    };
+}
 // Linux nsfs UAPI: NS_GET_PARENT and NS_GET_NSTYPE, kept local because
 // Zig 0.16 does not expose these ioctl constants in std.os.linux.
 const NS_GET_PARENT: usize = (0xB7 << 8) | 2;

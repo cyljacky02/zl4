@@ -98,6 +98,67 @@ connection. A missing or wrong-kind token is counted as uncorrelated evidence.
 No new cancellation sites are added: reference-driven zero-copy notifications
 remain deliberately uncancelled under ADR-0006.
 
+## Lane 1: A1/A4 producers and fixtures (not Linux-established)
+
+`send_selected` now maps the **prepared SQE's `opcode`** in the Linux adapter
+and retains that SQE's exact `user_data`; it is not a second inference from
+chain shape. Like `cancel_submitted`, selection means prepared, not submitted
+or kernel-executed. The recorded payload length is the actual prepared length,
+including first-buffer fallback when the scatter/gather context is exhausted.
+
+The existing optional `Event.refs` carries transition-local post-acquire and
+post-terminal-release snapshots in additive `reference_acquired` and
+`reference_released` records. Connect, receive, send and async-close preparation
+and terminal completion are instrumented. Each names the exact prepared or
+completed `user_data`. `send_state_settled` records post-completion pending,
+failed and pin bitmaps and refs before re-kick, receive rearm or connection
+recycling, including partial, notification and every send-error branch. Existing
+pre-completion snapshots remain in their original phase. `connection_free`
+reads the actual zero reference count before recycling. Raw TCP completions
+borrow refs only from an in-bounds, generation-matching, non-free connection;
+stale completions retain null. Cancel tokens never borrow target refs.
+All new producer evaluation is compile-time evidence-gated; no connection
+fields, production defaults or forwarding policy were added.
+
+The `worker.test.` filter already used by `test.yml` includes two new fixtures:
+
+- A real nonblocking loopback TCP pair and io_uring, deterministic one-buffer
+  SEND_ZC and two-buffer SENDMSG_ZC, inspection of the same SQE's opcode, fd,
+  user_data, payload address/length or iovec addresses/lengths before submission,
+  byte verification and exact CQE correlation. Real notification CQEs are
+  copied out but withheld from dispatch to fill every slot, exercise slot 3/7,
+  and force all-slots copying. An exhausted SendCtx control submits only the
+  first buffer (its unsubmitted suffix is explicitly discarded by the fixture),
+  and zero-copy-disabled controls cover SEND and SENDMSG. Each accept/drain wait
+  has a five-second deadline. Owed notifications are eventually dispatched via
+  `dispatchBatch`; retained refs prevent closing/free and pool reuse until then.
+- A **synthetic**, never-submitted completion matrix for partial/full sends,
+  EINTR, ENOMEM, EINVAL without usage reporting, EPIPE and ECANCELED, with and
+  without F_MORE. It checks pre-completion versus settled snapshots, reference
+  continuity, pending-notification retention, final free and recorder capacity.
+  This is not real memlock refusal or fallback-recovery evidence.
+
+Existing fixture expectations account for the extra transition records; stale
+fixtures check absent raw refs. Worker Event round-trips and a portable JSONL
+fixture retain the additive kinds, exact optional refs and identities, including
+maximum-width integers. The analyzer already parses the shared Event/Kind type
+and ignores non-ownership transition kinds; no analyzer or A7 admission change
+was needed. These producers do **not** provide complete analyzer lifecycle
+reconciliation: user_data may repeat for successive operations (and both close
+SQEs already share a token), so tokens alone are not unique operation instances.
+Recorder loss-free status remains only recorder health.
+
+Local verification on Windows, Zig 0.16.0: `zig fmt` on the four changed Zig
+files; `zig build test-evidence --summary all` and the same command with
+`-Drelease=true` each report **121/121 passed** (26 recorder/tracker, 27 request,
+9 payload, 49 manifest, 10 analyzer). `zig build test-compile
+-Dtarget=x86_64-linux --summary all`, Debug and `-Drelease=true`, each succeeds
+in all 11 build steps, including four/eight-slot, evidence-off/on proxy tests.
+No local Linux test ran; there is no Linux runtime, red/green runtime result,
+CI dispatch or validation row for this slice. Cross-compilation is not a claim
+of correctness. Kernel-accounting, NIC timing, complete lifecycle analysis,
+A7 verifier admission and product decisions remain outside Lane 1.
+
 ## Ownership Semantics
 
 A buffer's category describes its post-event retention: `zc_held` if a whole
@@ -629,10 +690,10 @@ It reports direction and union totals, count-peak category composition, and
 independent payload-byte peaks. Its successful status is `structurally_checked`,
 with `lifecycle=unverified`, not `reconciled` or a row pass. It does not yet
 reconcile every submission, notification, partial pin, cancellation, or pause
-correlation; an empty buffer set alone cannot prove those lifecycles complete. The refcount
-and zero-copy state fields beyond the
-selection/notification snapshots, TCP state snapshots, deterministic opcode
-forcing, pause/receive attribution beyond
+correlation; an empty buffer set alone cannot prove those lifecycles complete.
+Lane 1 adds the reference/settled-state producers and deterministic opcode
+fixtures described above, not a lifecycle verifier or Linux establishment.
+Complete TCP state snapshots, pause/receive attribution beyond
 these transition snapshots, complete
 mode-wide generator/deadline records remain incomplete. The A3 producer above
 now supplies strict FIN/EOF fixtures but not runtime establishment or A7
