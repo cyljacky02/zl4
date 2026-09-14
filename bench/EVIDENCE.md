@@ -1147,7 +1147,9 @@ other than the one it asked about, and the findings against the identity it
 did ask about are then the only record that a denial happened at all. The
 headline status reported is that identity's own: with nothing recorded
 against it, a TID-level denial belongs to another identity and says only that
-this one was never watched, so it reads `uncovered`, not `contradicted`. An
+this one was never watched, so it reads `uncovered`, not `contradicted`;
+and a finding recorded against it is its denial however the TID as a whole
+came out. An
 assignment identity that is not exactly the five canonical fields is rejected
 before a frame is read, as the plan defect it is: left later it surfaced as a
 `KeyError` from the lifetime scan, as "wrong producer assignment" from the
@@ -1281,7 +1283,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 325 tests with 14 Linux-only skips.
+Windows host the portable suite is 326 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
