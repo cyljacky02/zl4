@@ -460,3 +460,30 @@ class ReadinessRetry(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             await_readiness(exchange, 10, clock=lambda: 0, sleep=lambda _: None)
+
+
+class HealthEpochBinding(unittest.TestCase):
+    """Each actor journal must carry the declared run's epoch.
+
+    `decode_actor` rejects a journal whose epoch is not the plan's. Observed on
+    Ubuntu 6.8.0-134-generic: with no epoch passed, every actor stamped its own
+    `getrandom` epoch (bs c65854e0..., bv1 fe1048c2..., v1 1d195150...) against
+    a plan epoch of f7829865..., and the decode raised "actor identity/sequence".
+    """
+    EPOCH = "f782986501c58dc65e6f93500f4bf78e"
+
+    def test_epoch_follows_the_gate(self):
+        built = actor_argv(["/b/bench", "rr", "127.0.0.1:8501"], "/o/v1.health", 9, self.EPOCH)
+        self.assertEqual(built, ["/b/bench", "--health-journal", "/o/v1.health", "rr",
+                                 "--measurement-gate-fd", "9",
+                                 "--health-epoch", self.EPOCH, "127.0.0.1:8501"])
+
+    def test_backend_gets_the_epoch_without_a_gate(self):
+        built = actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/bv1.health", None, self.EPOCH)
+        self.assertEqual(built, ["/b/bench", "--health-journal", "/o/bv1.health", "server",
+                                 "--health-epoch", self.EPOCH, "127.0.0.1:9501"])
+
+    def test_target_is_still_last_and_never_a_flag(self):
+        built = actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None, self.EPOCH)
+        self.assertEqual(built[-1], "127.0.0.1:9501")
+        self.assertFalse(built[3].startswith("--"))
