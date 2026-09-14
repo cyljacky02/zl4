@@ -1122,8 +1122,8 @@ reading favourably:
 bracketing pair, a fork/exec/exit barrier, a conflicting observation, and two
 candidate identities — so the domain could not be relaxed without discarding
 denials along with absences. `Lifetimes.classify` now returns
-`bracketed`/`uncovered`/`contradicted` and `Lifetimes.contradictions` answers
-for spans that were never bracketed. `resolve` is a wrapper whose behaviour is
+`bracketed`/`uncovered`/`contradicted`/`ambiguous`, with the findings behind a
+denial, and `Lifetimes.contradictions` answers for spans never bracketed. `resolve` is a wrapper whose behaviour is
 unchanged, so the CPU and creator joins read exactly what they read before.
 One input separates the two: an observation that does **not** state a whole
 identity is a denial inside a bracket, where it defeats the bracket's own
@@ -1144,7 +1144,10 @@ is reported as that separate fact instead of being blamed on the producer
 asked about. Findings ride every exit from `classify`, the successful one
 included: a caller can be handed a `bracketed` answer naming an identity
 other than the one it asked about, and the findings against the identity it
-did ask about are then the only record that a denial happened at all. An
+did ask about are then the only record that a denial happened at all. The
+headline status reported is that identity's own: with nothing recorded
+against it, a TID-level denial belongs to another identity and says only that
+this one was never watched, so it reads `uncovered`, not `contradicted`. An
 assignment identity that is not exactly the five canonical fields is rejected
 before a frame is read, as the plan defect it is: left later it surfaced as a
 `KeyError` from the lifetime scan, as "wrong producer assignment" from the

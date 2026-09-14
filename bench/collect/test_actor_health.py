@@ -5,7 +5,6 @@ import struct
 import tempfile
 import unittest
 
-import actor_health
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
                           PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
                           decode_actor, decode_proxy, read)
@@ -250,38 +249,46 @@ class ActorHealthTests(unittest.TestCase):
                          CoverageDomain(20, 30))
 
     def test_an_ambiguous_tid_is_not_reported_as_a_denial(self):
-        # A TID claimed by two clean brackets is `ambiguous`, not denied, and
-        # says so regardless of what an unrelated third identity's denial
-        # adds to the list. Gating that on an empty denial list, as this once
-        # did, made the two indistinguishable. No observation set can produce
-        # the status (see the note on the branch), so it is pinned at the
-        # seam; inventing a denial would be the favourable-reading error
-        # pointed the other way, and just as dishonest.
-        denial = [{"reason": "lifetime-barrier", "at_ns": 7, "identity": {"tid": 43},
-                   "source_refs": [{"file": "script.stdout", "line": 7}]}]
-
-        class Ambiguous:
-            def __init__(self, denials):
-                self.denials = denials
-
-            def classify(self, tid, begin, end):
-                return "ambiguous", None, [], self.denials
-
-        for denials in ([], denial):
-            with self.subTest(denials=len(denials)), \
-                    self.assertRaisesRegex(ValueError, r"\[20, 25\) is ambiguous"):
-                actor_health._bracket(IDENTITY, Ambiguous(denials), 20, 25)
+        # A TID claimed by two clean brackets is `ambiguous`, not denied.
+        # Gating that on an empty denial list, as this once did, made it
+        # indistinguishable from the all-denied case as soon as an unrelated
+        # identity contributed one; inventing a denial would be the
+        # favourable-reading error pointed the other way, and as dishonest.
+        #
+        # Reaching two clean brackets needs rows whose `before` follows their
+        # `after`, which `capture.observe` cannot write -- otherwise the
+        # wider window contains the narrower one's rows and denies it. The
+        # rows are forged here precisely because the branch is unreachable
+        # from the sampler and must still behave.
+        forged = [observation(100, 20), observation(30, 0),
+                  observation(100, 20, start_ticks=777), observation(30, 0, start_ticks=777)]
+        contested = Lifetimes(forged, [])
+        self.assertEqual(contested.classify(43, 20, 30)[0], "ambiguous")
+        with self.assertRaisesRegex(ValueError, r"\[20, 30\) is ambiguous$"):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         contested, CoverageDomain(20, 30))
+        # An unrelated identity's denial neither changes the status nor is
+        # blamed on this one.
+        noisy = Lifetimes(forged + [observation(0, 1, start_ticks=5),
+                                    observation(99, 100, start_ticks=5),
+                                    observation(50, 51, start_ticks=6)], [])
+        self.assertEqual(noisy.classify(43, 20, 30)[0], "ambiguous")
+        with self.assertRaisesRegex(ValueError, r"is ambiguous; another identity claiming "
+                                                r"the TID was denied: "):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         noisy, CoverageDomain(20, 30))
 
     def test_a_denial_against_another_identity_is_not_blamed_on_this_one(self):
         # The assigned identity is never bracketed here; a different identity
         # claiming the same TID is the one that was denied. Reporting that as
         # this producer's denial would invent evidence against a task nothing
-        # observed.
+        # observed -- and the headline is this identity's own status,
+        # `uncovered`, not the TID-level one.
         contested = Lifetimes([observation(0, 1, start_ticks=777),
                                observation(99, 100, start_ticks=777),
                                observation(50, 51)], [])
         with self.assertRaisesRegex(
-                ValueError, r"is contradicted; another identity claiming the TID was denied: "
+                ValueError, r"is uncovered; another identity claiming the TID was denied: "
                             r"conflicting-task-observation at 50 \(observations.jsonl:51\)$"):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          contested, CoverageDomain(20, 80))
