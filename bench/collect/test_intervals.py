@@ -1,5 +1,7 @@
 import copy
 import unittest
+
+import capture
 from intervals import Lifetimes, cpu_intervals, health_intervals, join_request
 
 ID = {"boot_id": "boot", "procfs_ns": {"device": 4, "inode": 5}, "tgid": 10, "tid": 11, "start_ticks": 1}
@@ -23,6 +25,12 @@ class IntervalsTests(unittest.TestCase):
     def setUp(self):
         self.obs = [observation(0, 1), observation(99, 100)]
         self.events = [event(10, "prev_pid=0 next_pid=11"), event(20, "prev_pid=11 next_pid=0")]
+
+    def rendered(self, at, fields, **kwargs):
+        """One event exactly as `capture.parse_event` would hand it to a join."""
+        row = event(at, fields, **kwargs)
+        derived = capture.canonical_fields(row["event"], fields)
+        return row if derived is None else {**row, "canonical_fields": derived}
 
     def collect(self, events=None, obs=None, **kwargs):
         events = self.events if events is None else events
@@ -220,6 +228,37 @@ class IntervalsTests(unittest.TestCase):
         peers = [{**observation(0, 1), "tid": 12}, {**observation(99, 100, 2), "tid": 12}]
         rows, gaps = self.collect(events, self.obs + peers)
         self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
+
+    def test_plugin_rendered_switches_produce_intervals_not_malformed_gaps(self):
+        # The joins run on what `perf script` actually printed. With
+        # libtraceevent's sched plugin loaded that is "comm:pid [prio] state
+        # ==> comm:pid [prio]", which carries no declared name at all: before
+        # the canonical derivation every switch was a malformed-switch gap and
+        # no CPU interval existed. The renderings here come from a real decode
+        # (Actions run 34860018882).
+        events = [self.rendered(10, "swapper/0:0 [120] R ==> zl4:11 [120]"),
+                  self.rendered(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
+        rows, gaps = self.collect(events)
+        self.assertNotIn("malformed-switch", [g["reason"] for g in gaps])
+        self.assertEqual([(r["begin_ns"], r["end_ns"], r["actor_id"]) for r in rows],
+                         [(10, 20, "proxy")])
+
+    def test_switch_whose_rendering_carries_no_declared_name_stays_malformed(self):
+        events = [event(10, "swapper/0:0 [120] R ==> zl4:11 [120]"),
+                  event(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
+        rows, gaps = self.collect(events)
+        self.assertIn("malformed-switch", [g["reason"] for g in gaps])
+        self.assertEqual(rows, [])
+
+    def test_unresolved_emitter_identity_still_attributes_the_payload(self):
+        # perf could not resolve the emitting thread (":-1  2463/-1"), so the
+        # record carries a null TID. Its CPU and payload are intact and the
+        # switch chain must not lose them.
+        events = [{**event(10, "prev_pid=0 next_pid=11"), "pid": 2463, "tid": None},
+                  event(20, "prev_pid=11 next_pid=0")]
+        rows, gaps = self.collect(events)
+        self.assertEqual([(r["begin_ns"], r["end_ns"], r["actor_id"]) for r in rows],
+                         [(10, 20, "proxy")])
 
     def test_gap_only_intersecting_request(self):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],

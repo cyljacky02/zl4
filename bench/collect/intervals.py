@@ -4,7 +4,15 @@ from validation import CpuObservation, HealthInterval, Request, Status, validate
 
 
 def field(event, name):
-    match = re.search(r"\b" + name + r"=(-?\d+)\b", event["fields"])
+    """One declared payload value, or None when the record does not carry it.
+
+    Reads the canonical text `capture.parse_event` derives for a record a
+    libtraceevent plugin rewrote, and the verbatim rendering otherwise. A
+    record whose rendering carried no declared names arrives here without
+    canonical text and yields None, which every caller reports as a gap.
+    """
+    match = re.search(r"\b" + name + r"=(-?\d+)\b",
+                      event.get("canonical_fields") or event["fields"])
     return int(match[1]) if match else None
 
 
@@ -191,7 +199,8 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                    and g["begin_ns"] < hi and g["end_ns"] > lo for g in gaps):
                 continue
             assignment = next((a for a in assignments if a["identity"] == identity), None)
-            match = re.search(r"\bprev_state=([^\s]+)", out["fields"])
+            match = re.search(r"\bprev_state=([^\s]+)",
+                              out.get("canonical_fields") or out["fields"])
             prev_state = match[1] if match else None
             state = ("runnable" if prev_state in ("R", "R+", "0") else
                      "sleeping" if prev_state in ("S", "D", "I", "1", "2", "1026") else "non-running")

@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 import capture
+import intervals
 
 
 def stat(tid, start=123, cpu=7, comm="a tricky ) name"):
@@ -108,8 +109,9 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(NullSampler.instances[-1].closed)
         return result
 
-    def run_decode(self, text=None, dump="PERF_RECORD_SAMPLE\n", stderr="", code=0):
-        (self.out / "record.stderr").write_text("")
+    def run_decode(self, text=None, dump="PERF_RECORD_SAMPLE\n", stderr="", code=0,
+                   record_stderr=""):
+        (self.out / "record.stderr").write_text(record_stderr)
         def run(argv, stdout, stderr, timeout):
             is_dump = "-D" in argv
             stdout.write((dump if is_dump else (event() if text is None else text)).encode())
@@ -272,6 +274,88 @@ class CaptureTests(unittest.TestCase):
 
     def test_empty_successful_script_not_positive(self):
         self.assertFalse(self.run_decode(text="")["loss_free_observed"])
+
+    # The records below are copied verbatim from a real `perf script` decode on
+    # ubuntu-24.04 / 6.17.0-1022-azure (GitHub Actions run 34860018882), where
+    # libtraceevent's plugin_sched_switch.so was loaded. Every one of them was
+    # unreadable to the joins before this rendering was recognised.
+    def test_plugin_rendered_scheduler_records_carry_the_declared_names(self):
+        for name, fields, expected in (
+                ("sched:sched_switch", "perf:2615 [120] R ==> migration/0:18 [0]",
+                 {"prev_pid": 2615, "next_pid": 18, "prev_prio": 120, "next_prio": 0}),
+                ("sched:sched_switch",
+                 "zl4-perf-fixt:2619 [120] X ==> zl4-perf-fixt:2613 [120]",
+                 {"prev_pid": 2619, "next_pid": 2613}),
+                ("sched:sched_wakeup", "python3:2609 [120] CPU:000",
+                 {"pid": 2609, "prio": 120, "target_cpu": 0}),
+                ("sched:sched_wakeup_new", "zl4-perf-fixt:2619 [120] CPU:001",
+                 {"pid": 2619, "target_cpu": 1}),
+                ("sched:sched_process_fork",
+                 "comm=zl4-perf-fixt pid=2613 child_comm=zl4-perf-fixt child_pid=2619",
+                 {"parent_pid": 2613, "child_pid": 2619})):
+            with self.subTest(name=name, fields=fields):
+                row = capture.parse_event(event(name=name, fields=fields))
+                self.assertEqual(row["fields"], fields)  # retained verbatim
+                for key, value in expected.items():
+                    self.assertEqual(intervals.field(row, key), value)
+
+    def test_comm_containing_the_switch_arrow_splits_on_the_separator(self):
+        row = capture.parse_event(event(fields="a ==> b:7 [120] R ==> next:9 [120]"))
+        self.assertEqual(intervals.field(row, "prev_pid"), 7)
+        self.assertEqual(intervals.field(row, "next_pid"), 9)
+
+    def test_declared_rendering_is_left_exactly_as_perf_printed_it(self):
+        for name, fields in (("sched:sched_switch", "prev_pid=4 prev_state=R next_pid=5"),
+                             ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3"),
+                             ("sched:sched_process_fork", "parent_pid=4 child_pid=5")):
+            with self.subTest(name=name):
+                row = capture.parse_event(event(name=name, fields=fields))
+                self.assertNotIn("canonical_fields", row)
+
+    def test_unrecognised_rendering_stays_unreadable(self):
+        for fields in ("prev:1 [120] R ==> next", "woken:2 [120] CPU:x", "1 ==> 2"):
+            with self.subTest(fields=fields):
+                row = capture.parse_event(event(fields=fields))
+                self.assertIsNone(row.get("canonical_fields"))
+                self.assertIsNone(intervals.field(row, "next_pid"))
+
+    def test_unresolved_identity_keeps_the_payload_and_refuses_an_identity(self):
+        line = ("             :-1    2463/-1      [000]   124.446727174:"
+                "           sched:sched_switch: pool-packagekit:2467 [120] X ==> swapper/0:0 [120]\n")
+        row = capture.parse_event(line)
+        self.assertIsNone(row["tid"])       # perf resolved no thread
+        self.assertEqual(row["pid"], 2463)  # but did resolve the group
+        self.assertTrue(row["unresolved_identity"])
+        self.assertEqual(row["cpu"], 0)
+        self.assertEqual(intervals.field(row, "prev_pid"), 2467)
+        result = self.run_decode(text=line)
+        self.assertEqual(result["parse_errors"], 0)
+        self.assertEqual(result["unresolved_identity_records"], 1)
+        self.assertTrue(result["loss_free_observed"])
+
+    def test_perf_control_acknowledgements_are_not_loss_diagnostics(self):
+        result = self.run_decode(
+            record_stderr="Events disabled\nEvents enabled\nEvents disabled\n"
+                          "[ perf record: Woken up 3 times to write data ]\n",
+            stderr="'trace' not valid for hardware events. Ignoring.\n"
+                   "'trace' not valid for hardware-cache events. Ignoring.\n")
+        self.assertEqual(result["loss_diagnostics"], [])
+        self.assertTrue(result["loss_free_observed"])
+
+    def test_allowlists_do_not_cross_streams_or_admit_unknown_text(self):
+        # Only the first case is allowlisted: the control acknowledgement
+        # belongs to record.stderr, the field notice to the script streams,
+        # and text matching neither is still a blocker on either stream.
+        for record, other, positive in (
+                ("Events enabled\n", "", True),
+                ("", "Events enabled\n", False),
+                ("'trace' not valid for hardware events. Ignoring.\n", "", False),
+                ("", "perf: something new happened\n", False)):
+            with self.subTest(record=record, other=other):
+                with tempfile.TemporaryDirectory() as fresh:
+                    self.out = Path(fresh)
+                    result = self.run_decode(record_stderr=record, stderr=other)
+                    self.assertEqual(result["loss_free_observed"], positive)
 
     def test_empty_raw_dump_not_positive(self):
         self.assertFalse(self.run_decode(dump="")["loss_free_observed"])
