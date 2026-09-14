@@ -352,6 +352,25 @@ class CaptureTests(unittest.TestCase):
                     self.assertNotIn(free_form, row["canonical_fields"])
                 self.assertEqual(row["fields"], fields)  # retained verbatim
 
+    def test_version_specific_fields_are_optional_not_required(self):
+        # `group_dead=` only appears in recent exit formats and `success=` only
+        # in old wakeup ones. Requiring either made the record underivable on
+        # every other kernel -- and for the lifetime barriers a missing field
+        # reads as "no barrier", so that failure was favourable, not closed.
+        for name, fields, expected in (
+                ("sched:sched_process_exit", "comm=victim pid=11 prio=120", {"pid": 11}),
+                ("sched:sched_process_exit", "comm=victim pid=11 prio=120 group_dead=false",
+                 {"pid": 11}),
+                ("sched:sched_wakeup", "comm=x pid=4 prio=120 success=1 target_cpu=3",
+                 {"pid": 4, "target_cpu": 3}),
+                ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3",
+                 {"pid": 4, "target_cpu": 3})):
+            with self.subTest(fields=fields):
+                row = capture.parse_event(event(name=name, fields=fields, verbatim=True))
+                self.assertIsNotNone(row.get("canonical_fields"))
+                for key, value in expected.items():
+                    self.assertEqual(intervals.field(row, key), value)
+
     def test_a_rendering_we_cannot_derive_yields_no_payload_at_all(self):
         # For the events a join reads there is no fallback: an unrecognised
         # rendering must cost the row, not be parsed out of whatever bytes it
@@ -421,6 +440,7 @@ class CaptureTests(unittest.TestCase):
                              ("sched:sched_process_exit", "comm=x pid=4 prio=120")):
             with self.subTest(fields=fields):
                 row = capture.parse_event(event(name=name, fields=fields))
+                self.assertTrue(capture.trace_fields(row))  # not vacuously equal
                 self.assertEqual(capture.trace_fields(row), intervals.payload(row))
 
     def test_unrecognised_rendering_stays_unreadable(self):

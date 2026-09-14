@@ -52,9 +52,13 @@ def rendering(name, shorthand):
     return shorthand
 
 
-def event(at, fields, cpu=0, name="sched:sched_switch", line=None):
-    """One event exactly as `capture.parse_event` would hand it to a join."""
-    text = rendering(name, fields)
+def event(at, fields, cpu=0, name="sched:sched_switch", line=None, verbatim=False):
+    """One event exactly as `capture.parse_event` would hand it to a join.
+
+    `verbatim` keeps the payload as given, for a caller exercising a rendering
+    of its own rather than a shorthand.
+    """
+    text = fields if verbatim else rendering(name, fields)
     row = {"monotonic_ns": at, "fields": text, "cpu": cpu, "pid": 10, "tid": 11,
            "event": name, "source_line": at if line is None else line}
     derived = capture.canonical_fields(name, text)
@@ -281,10 +285,28 @@ class IntervalsTests(unittest.TestCase):
     def test_switch_whose_rendering_is_not_one_we_derive_stays_malformed(self):
         # Neither the plugin nor the declared shape: the payload is whatever
         # the rendering happens to contain, so the joins are given nothing.
-        events = [event(10, "some future rendering 11"), event(20, "some future rendering 0")]
+        events = [event(10, "some future rendering 11", verbatim=True),
+                  event(20, "some future rendering 0", verbatim=True)]
         rows, gaps = self.collect(events)
         self.assertIn("malformed-switch", [g["reason"] for g in gaps])
         self.assertEqual(rows, [])
+
+    def test_an_underivable_rendering_costs_the_row(self):
+        # Suppressing the payload is fail-closed only where a missing field
+        # costs something. The lifetime barrier scan reads a missing field as
+        # "no barrier", which is favourable, so the record is reported.
+        events = self.events + [event(15, "some future exit rendering",
+                                      name="sched:sched_process_exit", verbatim=True)]
+        rows, gaps = self.collect(events)
+        reasons = [g["reason"] for g in gaps]
+        self.assertIn("underivable-rendering", reasons)
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")
+
+    def test_a_derivable_exit_rendering_costs_nothing(self):
+        events = self.events + [event(15, "pid=4242", name="sched:sched_process_exit")]
+        rows, gaps = self.collect(events)
+        self.assertNotIn("underivable-rendering", [g["reason"] for g in gaps])
 
     def test_unresolved_identity_inside_a_planned_process_invalidates(self):
         # The record is inside the proxy's own process but names no thread, so

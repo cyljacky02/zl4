@@ -15,8 +15,12 @@ def payload(event):
     read here the payload is the derived text or nothing: their renderings
     lead with a comm or filename the observed process chose, so reading the
     rendering directly would let that field shadow the declared one after it.
-    A record `capture.parse_event` could not derive therefore yields nothing,
-    and every caller reports it as a gap.
+    A record `capture.parse_event` could not derive therefore yields nothing.
+    That is only fail-closed where a missing field costs something: in the
+    switch chain it does, but the lifetime barriers and the newborn scan read
+    a missing field as "no barrier", which is favourable, so `cpu_intervals`
+    reports such a record as `underivable-rendering` rather than letting its
+    absence mean nothing.
     """
     derived = event.get("canonical_fields")
     if derived:
@@ -258,6 +262,16 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
         if begin <= event["monotonic_ns"] < end:
+            if event["event"] in DERIVED_ONLY and not payload(event):
+                # A rendering this collector cannot derive. Suppressing the
+                # payload is only fail-closed where a missing field costs
+                # something: for the lifetime barriers and the newborn scan a
+                # missing field reads as "no barrier", which is favourable, so
+                # the record is reported rather than left to mean nothing.
+                # `sched_switch` is excluded: its own loop already reports it.
+                if event["event"] != "sched:sched_switch":
+                    gaps.append(gap("underivable-rendering", begin, end,
+                                    event=event["event"], source_refs=[ref(event)]))
             if event.get("unresolved_identity") and event.get("pid") is None:
                 # Neither thread nor process resolved: the record cannot even
                 # be placed inside or outside a planned actor, so it is
@@ -436,7 +450,7 @@ def join_request(request, actors, cpu, health, gaps):
         "switch-state-discontinuity", "unresolved-lifetime", "initial-cpu-state-missing",
         "final-switch-out-missing", "newborn-coverage-unresolved", "ambiguous-cross-cpu-order",
         "actor-scheduling-state-uncovered", "cpu-coverage-missing", "ambiguous-switch-stream",
-        "unplanned-actor-thread", "unresolved-record-identity",
+        "unplanned-actor-thread", "unresolved-record-identity", "underivable-rendering",
         "unresolved-setup-record-identity", "row-cpu-violation",
     }
     result["status"] = ("invalid" if any(g["reason"] in cpu_gap_reasons for g in result["gaps"])
