@@ -803,14 +803,18 @@ names. Four separate findings, all corrected here:
    `trace_fields` and `intervals.payload` never fall back to the rendering for
    them, so a rendering this collector cannot derive is not parsed out of bytes
    the observed process chose. Yielding nothing is fail-closed only where a
-   missing field costs something, and mostly it does not: the lifetime
-   barriers and the newborn scan read a missing field as "no barrier", and the
-   off-CPU transition map simply loses the transition. So `cpu_intervals`
+   missing field costs something, and only the switch chain's per-CPU report
+   qualifies. Five consumers read a missing field as "nothing happened": the
+   lifetime barrier scan, the newborn scan, the off-CPU transition map that
+   drives migration, the fork-descendant propagation that raises
+   `unplanned-actor-thread`, and the wakeup scan. So `cpu_intervals`
    reports **every** underivable record of these events as
    `underivable-rendering`, and that reason gates the row. That report is
-   deliberately gated on **neither the window nor a CPU**, because no consumer
-   it protects is: the barrier scan spans the whole procfs bracket, which
-   extends past both ends of the window; the newborn scan has no lower bound;
+   deliberately gated on **neither the window nor a CPU**, because none of
+   those five is: the barrier scan spans the whole procfs bracket, which
+   extends past both ends of the window; the newborn scan and the
+   fork-descendant propagation have no lower bound; the wakeup scan follows
+   switch pairs that straddle the start;
    and the transition map is built from switches on every CPU, so it drives
    migration and `row-cpu-violation` from records the per-CPU
    `malformed-switch` cannot speak for — that gap carries a CPU, so
@@ -1140,7 +1144,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 280 tests with 14 Linux-only skips.
+Windows host the portable suite is 281 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
