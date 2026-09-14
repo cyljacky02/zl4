@@ -22,10 +22,16 @@ victim generators reach independent backends by using the same port on
 different loopback addresses, which is why `bench` takes `[host:]port` and why
 `runner.validate` compares only the port.
 
+A run cohort must accept both compiled layouts (`verifyRun` refuses an
+`IncompleteAcceptedBinaries` cohort), because the slot layout is the only
+precommitted build delta a contender may differ by. Both proxies are therefore
+declared from the same source and toolchain; this row runs the four-slot one.
+
 Usage:
-  make_plan.py --proxy <zl4> --bench <bench> --cli <zl4-validation>
-               --config <zl4.conf> --store <root> --commit <sha>
-               --zig <zig binary> --zig-version <v> --output <plan.json>
+  make_plan.py --proxy4 <zl4> --proxy8 <zl4> --bench <bench>
+               --cli <zl4-validation> --config <zl4.conf> --store <root>
+               --commit <sha> --zig <zig binary> --zig-version <v>
+               --output <plan.json>
 """
 import argparse
 import hashlib
@@ -74,14 +80,18 @@ def build(args):
                  "evidence_events": EVIDENCE_EVENTS,
                  "base_build_options": ["-Drelease=true",
                                         "-Devidence-events=%d" % EVIDENCE_EVENTS]}
-    proxy, bench, cli = sha256(args.proxy), sha256(args.bench), sha256(args.cli)
+    proxy, bench, cli = sha256(args.proxy4), sha256(args.bench), sha256(args.cli)
+    proxy8 = sha256(args.proxy8)
+    if proxy == proxy8:
+        raise SystemExit("the two proxy layouts hashed identically; check the build options")
 
     def binary(role, kind, digest, path, slots=None):
         return {"role": role, "kind": kind, "sha256": digest, "path": str(path),
                 "source_commit": args.commit, "dirty": False, "toolchain": toolchain,
                 "experimental_zc_slots": slots}
 
-    binaries = [binary("proxy", "proxy", proxy, args.proxy, SLOTS),
+    binaries = [binary("proxy4", "proxy", proxy, args.proxy4, 4),
+                binary("proxy8", "proxy", proxy8, args.proxy8, 8),
                 binary("bench", "bench", bench, args.bench),
                 binary("validation-cli", "collector", cli, args.cli)]
 
@@ -108,9 +118,9 @@ def build(args):
 
     actors = [
         {"actor_id": "p", "role": "proxy", "mode": None, "cpu": 0,
-         "argv": [str(args.proxy), "-c", str(args.config)], "sha256": proxy, "binary": "proxy",
-         "expected_setups": 1, "slots": SLOTS, "config_source": str(args.config),
-         "config_sha256": sha256(args.config)},
+         "argv": [str(args.proxy4), "-c", str(args.config)], "sha256": proxy,
+         "binary": "proxy4", "expected_setups": 1, "slots": SLOTS,
+         "config_source": str(args.config), "config_sha256": sha256(args.config)},
         {"actor_id": "slow", "role": "generator", "mode": "slow-reader", "cpu": 2,
          "argv": [str(args.bench), "slowread", "127.0.0.1:%d" % SLOW_PORT, str(SLOW_READERS),
                   str(SLOW_BYTES), str(SLOW_PAUSE_MS), "fin"],
@@ -166,8 +176,10 @@ def build(args):
                                    "cohort": {"source_commit": args.commit, "dirty": False,
                                               "toolchain": toolchain,
                                               "accepted_binaries": [
-                                                  {"role": "proxy", "kind": "proxy",
-                                                   "sha256": proxy, "experimental_zc_slots": SLOTS},
+                                                  {"role": "proxy4", "kind": "proxy",
+                                                   "sha256": proxy, "experimental_zc_slots": 4},
+                                                  {"role": "proxy8", "kind": "proxy",
+                                                   "sha256": proxy8, "experimental_zc_slots": 8},
                                                   {"role": "bench", "kind": "bench",
                                                    "sha256": bench, "experimental_zc_slots": None},
                                                   {"role": "validation-cli", "kind": "collector",
@@ -180,7 +192,7 @@ def build(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("proxy", "bench", "cli", "config", "store", "output", "zig"):
+    for name in ("proxy4", "proxy8", "bench", "cli", "config", "store", "output", "zig"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--zig-version", required=True)

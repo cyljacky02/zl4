@@ -181,12 +181,20 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/acq/build.log") 2>&1
           set -x
-          zig build -Drelease=true -Devidence-events=65536 --prefix "$RUNNER_TEMP/proxy"
+          # Both compiled layouts from one source and toolchain: the slot
+          # layout is the only precommitted build delta a contender may differ
+          # by, and `verifyRun` refuses a cohort that lacks either.
+          zig build -Drelease=true -Devidence-events=65536 \
+            --prefix "$RUNNER_TEMP/proxy4"
+          zig build -Drelease=true -Devidence-events=65536 -Dexperimental-zc-slots=8 \
+            --prefix "$RUNNER_TEMP/proxy8"
           zig build validation-cli -Drelease=true --prefix "$RUNNER_TEMP/validation-cli"
           zig build-exe bench/bench.zig -OReleaseFast -femit-bin="$RUNNER_TEMP/bench"
-          test -x "$RUNNER_TEMP/proxy/bin/zl4"
+          test -x "$RUNNER_TEMP/proxy4/bin/zl4"
+          test -x "$RUNNER_TEMP/proxy8/bin/zl4"
           test -x "$RUNNER_TEMP/validation-cli/bin/zl4-validation"
           test -x "$RUNNER_TEMP/bench"
+          sha256sum "$RUNNER_TEMP/proxy4/bin/zl4" "$RUNNER_TEMP/proxy8/bin/zl4"
 
       - name: Write and validate the acquisition plan
         if: ${{ env.STAGE == 'acquire' }}
@@ -200,7 +208,8 @@ jobs:
           # an absent root fails NotFound before any attempt is declared.
           install -d -m 0700 "$RUNNER_TEMP/store"
           python3 -B .github/acquisition/make_plan.py \
-            --proxy "$RUNNER_TEMP/proxy/bin/zl4" \
+            --proxy4 "$RUNNER_TEMP/proxy4/bin/zl4" \
+            --proxy8 "$RUNNER_TEMP/proxy8/bin/zl4" \
             --bench "$RUNNER_TEMP/bench" \
             --cli "$RUNNER_TEMP/validation-cli/bin/zl4-validation" \
             --config "$RUNNER_TEMP/zl4.conf" \
