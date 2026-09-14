@@ -85,8 +85,10 @@ RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\
 # Stderr is diagnostic-only. Unknown nonempty diagnostics also fail closed;
 # only perf's normal, anchored notices are allowlisted, per stream, and none
 # of them can describe lost or corrupt data.
-PERF_PROGRESS = re.compile(r"^\[ perf record: (?:Woken up \d+ times to write data|"
-                           r"Captured and wrote .+) \]$")
+PERF_PROGRESS = re.compile(r"^\[ perf record: Woken up \d+ times to write data \]$")
+# perf's own statement that it captured and wrote its output. It is the
+# positive evidence `perf_finished` requires before accepting a signal exit.
+PERF_WROTE = re.compile(r"^\[ perf record: Captured and wrote .+ \]$")
 # `perf record` acknowledges this collector's own `--control` enable/disable
 # on stderr (`perf_control.PerfControl`). Treating the reply to a command we
 # sent as an unknown diagnostic made `loss_free_observed` unreachable on every
@@ -96,7 +98,7 @@ PERF_CONTROL = re.compile(r"^Events (?:enabled|disabled)$")
 # class it knows, that `trace` does not apply to that class. It is emitted
 # before any record is read and says nothing about the captured data.
 PERF_FIELD_SCOPE = re.compile(r"^'[a-z,]+' not valid for [a-z -]+ events\. Ignoring\.$")
-STDERR_ALLOWED = {"record.stderr": (PERF_PROGRESS, PERF_CONTROL),
+STDERR_ALLOWED = {"record.stderr": (PERF_PROGRESS, PERF_WROTE, PERF_CONTROL),
                   "script.stderr": (PERF_FIELD_SCOPE,),
                   "dump.stderr": (PERF_FIELD_SCOPE,)}
 
@@ -293,6 +295,35 @@ class ProcSampler:
         self.handles.clear()
 
 
+def perf_wrote_output(out):
+    """perf's own statement that it captured and wrote its output file."""
+    try:
+        with (out / "record.stderr").open(errors="replace") as stream:
+            return any(PERF_WROTE.fullmatch(line.strip()) for line in stream)
+    except OSError:
+        return False
+
+
+def perf_finished(exit_record, out):
+    """Did the owned `perf record` stop cleanly, at this collector's request?
+
+    `perf record` restores the default handler and re-raises the terminating
+    signal once it has finished writing, so a capture that completed perfectly
+    and that the collector stopped with its own SIGINT is reaped as "killed by
+    SIGINT" and never as exit 0 (observed on perf 6.17: 18159 samples written,
+    `[ perf record: Captured and wrote ... ]` printed, status -SIGINT).
+    Accepting that status therefore also requires perf's own completion line,
+    which is more evidence than an exit code alone. A forced kill, an external
+    interrupt, an unreaped child, any other signal, or a nonzero exit is still
+    not a complete capture.
+    """
+    if exit_record["forced_kill"] or exit_record["interrupted"] or not exit_record["reaped"]:
+        return False
+    if exit_record["returncode"] == 0:
+        return True
+    return exit_record["returncode"] == -signal.SIGINT and perf_wrote_output(out)
+
+
 def stop_owned(process, timeout=10):
     """Bounded drain/kill/reap of an owned child only, never actors/groups.
 
@@ -452,8 +483,8 @@ def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=P
                 for stream in (stdout, stderr):
                     stream.flush()
                     os.fsync(stream.fileno())
-        result["complete"] = "perf_disarming" in result and result["perf_exit"] == {
-            "returncode": 0, "forced_kill": False, "reaped": True, "interrupted": False}
+        result["complete"] = ("perf_disarming" in result
+                              and perf_finished(result["perf_exit"], out))
     except (OSError, RuntimeError, KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
         result["error"] = type(exc).__name__ + ": " + str(exc)
     finally:

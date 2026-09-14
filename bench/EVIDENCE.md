@@ -802,14 +802,25 @@ names. Three separate findings, all corrected here:
    now per stream and anchored to exactly those two notices; unknown text on
    either stream is still a blocker, and nothing that could describe lost or
    corrupt data is allowlisted.
+4. **An exit status perf does not produce.** `record()` required
+   `perf_exit.returncode == 0`, but `perf record` restores the default handler
+   and re-raises the terminating signal once it has finished writing, so the
+   collector's own SIGINT stop is reaped as "killed by SIGINT". A capture that
+   wrote every sample (`18159 samples`, `[ perf record: Captured and wrote
+   ... ]`, decode loss-free) was therefore reported `complete: false`, which no
+   host could ever satisfy. `perf_finished` now accepts exactly that status,
+   and only alongside perf's own completion line — more evidence than an exit
+   code alone, not less. A forced kill, an external interrupt, an unreaped
+   child, any other signal or a nonzero exit remains incomplete.
 
-The regression fixtures for all three are the real captured records, cited by
-run id in the tests. Replaying that capture's `script.stdout` through the
-corrected decode resolves every criterion the live selftest checks (0 parse
-errors, no unreadable renamed records, both fixture threads observed on both
-CPUs, both woken, the newborn fork attributed, one setup pair each). **That
-replay is an offline check against retained output, not a passing live
-selftest**; no positive live selftest has been run.
+The regression fixtures for all four are the real captured records and
+statuses, cited by run id in the tests. Replaying the first capture's
+`script.stdout` through the corrected decode resolves every criterion the live
+selftest checks, and the second live run confirmed it on the host: the same
+fixture now decodes with 0 parse errors, `decode_complete` and
+`loss_free_observed` true, no loss diagnostics, and the three unresolved
+records retained and counted (run `34863065008`). Finding 4 was what that run
+then left, and is fixed here; **no positive live selftest has been run yet**.
 
 #### No acquisition has run end to end
 
@@ -825,6 +836,14 @@ permits ptrace of owned descendants), and a writable store root. The minimum
 host requirement is therefore a Linux machine with at least four exclusive
 CPUs and those same capabilities; none is available under current
 authorization.
+
+The A7 store root is supplied by the operator and is never created by the
+tooling: `validation_cli.openRoot` opens it `must_exist`, so `create-run`
+against an absent root fails `NotFound` before any attempt is declared, and
+the acquisition ends with no A7 attempt at all rather than an unpublishable
+one. That is the intended shape — a store the operator did not provide is not
+a store this tooling may invent — and an acquisition plan's `validation.root`
+must name a directory that already exists.
 
 ### Conservative offline joins (PR85 follow-up; not full acceptance)
 
@@ -1001,7 +1020,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 258 tests with 14 Linux-only skips.
+Windows host the portable suite is 262 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
