@@ -83,9 +83,29 @@ EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
 # comm that makes two readings possible (`victim:100 [120] R ==> a:1 [2] R
 # ==> b:4242 [120]`, next comm `a:1 [2] R ==> b`) leaves the record genuinely
 # ambiguous and it is refused rather than read either way.
+#
+# A rendering that already carries the declared names is derived too, not left
+# to be read verbatim. Leaving it alone put the free-form field back in front
+# of the real one: without the plugin loaded, `prev_comm=prev_pid=7 x
+# prev_pid=100 ...` read as 100's switch happening to pid 7. So for every
+# event whose payload a join reads, the payload is the derived text or there
+# is none, and a rendering matching no known shape costs the row rather than
+# being parsed out of attacker-chosen bytes.
+#
+# The patterns with two free-form groups are unambiguous only because a comm
+# is bounded by `TASK_COMM_LEN` (16 including the NUL): the shortest injection
+# that could shift `SCHED_FORK_PRINTED`'s split is `" pid=1 child_comm="`, 18
+# bytes, so it does not fit. A filename is not bounded, which is why
+# `SCHED_EXEC_PRINTED` keeps its only free-form group first.
 SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\]$")
 SCHED_SWITCH_OUT = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] (?P<state>\S+)$")
+SCHED_SWITCH_DECLARED = re.compile(
+    r"^prev_comm=(?P<prev_comm>.*) prev_pid=(?P<prev_pid>\d+) prev_prio=(?P<prev_prio>\d+) "
+    r"prev_state=(?P<prev_state>\S+) ==> next_comm=(?P<next_comm>.*) "
+    r"next_pid=(?P<next_pid>\d+) next_prio=(?P<next_prio>\d+)$")
 SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
+SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+) "
+                                   r"target_cpu=(?P<target_cpu>\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
 SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+) "
@@ -93,6 +113,12 @@ SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<p
 SCHED_EXEC_PRINTED = re.compile(r"^filename=(?P<filename>.*) pid=(?P<pid>\d+) "
                                 r"old_pid=(?P<old_pid>\d+)$")
 SCHED_SWITCH_ARROW = " ==> "
+# The events whose payload a join reads. For these the payload is the derived
+# text or nothing at all: no reader falls back to the rendering, because the
+# rendering leads with bytes the observed process chose.
+DERIVED_ONLY = ("sched:sched_switch", "sched:sched_wakeup", "sched:sched_wakeup_new",
+                "sched:sched_process_fork", "sched:sched_process_exit",
+                "sched:sched_process_exec")
 
 # perf script -D record headers, not trace payloads/COMM task names.
 RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\b|"
@@ -583,35 +609,41 @@ def parse_event(line):
 def trace_fields(row):
     """The `name=value` text to read a record's payload from.
 
-    The verbatim rendering unless perf renamed it, in which case the derived
-    canonical text. `intervals.payload` applies the same rule for the offline
-    joins; `creator` reads `raw_syscalls` text directly, which no plugin or
-    print format rewrites.
+    For an event a join reads (`DERIVED_ONLY`), the derived text or nothing:
+    those renderings lead with a comm or filename the observed process chose,
+    and reading the rendering directly lets such a field shadow the declared
+    one after it. A rendering this collector cannot derive therefore yields no
+    payload, so the record reads as malformed rather than as the bytes it
+    supplied. Every other event keeps its verbatim text, which no reader
+    parses by name. `intervals.payload` applies the same rule for the offline
+    joins.
     """
-    return row.get("canonical_fields") or row["fields"]
+    derived = row.get("canonical_fields")
+    if derived:
+        return derived
+    return "" if row["event"] in DERIVED_ONLY else row["fields"]
 
 
 def canonical_fields(event, fields):
     """Declared `name=value` text for a record perf rendered under other names.
 
-    `None` when the record is not one of the renamed events or is rendered in
-    a form this function does not recognise. That `None` is deliberate: the
-    caller then reads the verbatim text and, finding no declared name, reports
-    the record as malformed, which is what an unreadable record must be. Every
+    `None` when the record is not one of these events or is rendered in a form
+    this function does not recognise. That `None` is deliberate: for an event
+    a join reads, `trace_fields` then yields no payload at all and the record
+    reads as malformed, which is what an unreadable record must be. Every
     value here is copied from the rendering; none is inferred from another
     field or from the record's absence.
 
     **No free-form field is carried over, and recognition is structural.** A
     comm or filename is bytes the observed process chooses, and readers take
     the first `name=` match. Carrying one over would let a task named
-    `next_pid=9` be read as a switch's target; deciding whether a record was
-    already rendered with the declared names by looking for `prev_pid=` in it
-    would let the same comm suppress the derivation and be read exactly the
-    same way. So the rendering is recognised by shape alone, and only the
-    declared numeric fields and the scheduler state are derived. The free-form
-    fields stay in the verbatim rendering, which is always retained beside
-    this text and which no reader parses for fields. `prev_state` comes last,
-    and a state containing `=` is refused rather than emitted.
+    `next_pid=9` be read as a switch's target; so would deciding by substring
+    whether a record already carries the declared names, and so would leaving
+    an already-declared rendering to be read as it stands, since `prev_comm=`
+    precedes `prev_pid=`. Both renderings of each event are therefore derived,
+    by shape alone, and only the declared numeric fields and the scheduler
+    state come through. `prev_state` comes last, and a state containing `=` is
+    refused rather than emitted.
     """
     if event == "sched:sched_switch":
         # A comm may contain the separator, so which occurrence divides the
@@ -624,20 +656,24 @@ def canonical_fields(event, fields):
             out = SCHED_SWITCH_OUT.match(fields[:at])
             into = SCHED_TASK.match(fields[at + len(SCHED_SWITCH_ARROW):])
             if out is not None and into is not None and "=" not in out["state"]:
-                readings.append((out, into))
+                readings.append((out["pid"], out["prio"], into["pid"], into["prio"], out["state"]))
             at = fields.find(SCHED_SWITCH_ARROW, at + 1)
+        declared = SCHED_SWITCH_DECLARED.match(fields)
+        if declared is not None and "=" not in declared["prev_state"]:
+            readings.append((declared["prev_pid"], declared["prev_prio"], declared["next_pid"],
+                             declared["next_prio"], declared["prev_state"]))
         if len(readings) != 1:
             return None
-        out, into = readings[0]
+        prev_pid, prev_prio, next_pid, next_prio, state = readings[0]
         return ("prev_pid=%s prev_prio=%s next_pid=%s next_prio=%s prev_state=%s"
-                % (out["pid"], out["prio"], into["pid"], into["prio"], out["state"]))
+                % (prev_pid, prev_prio, next_pid, next_prio, state))
     if event == "sched:sched_process_fork":
         forked = SCHED_FORK_PRINTED.match(fields)
         if forked is None:
             return None
         return "parent_pid=%s child_pid=%s" % (forked["parent_pid"], forked["child_pid"])
     if event in ("sched:sched_wakeup", "sched:sched_wakeup_new"):
-        woken = SCHED_WAKEUP_PLUGIN.match(fields)
+        woken = SCHED_WAKEUP_PLUGIN.match(fields) or SCHED_WAKEUP_DECLARED.match(fields)
         if woken is None:
             return None
         return ("pid=%s prio=%s target_cpu=%d"

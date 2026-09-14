@@ -9,6 +9,7 @@ from unittest import mock
 
 import capture
 import intervals
+from test_intervals import rendering
 
 
 def stat(tid, start=123, cpu=7, comm="a tricky ) name"):
@@ -18,7 +19,15 @@ def stat(tid, start=123, cpu=7, comm="a tricky ) name"):
     return "%d (%s) %s" % (tid, comm, " ".join(fields))
 
 
-def event(name="sched:sched_switch", tid=11, cpu=2, fields="prev_pid=0 prev_state=R next_pid=11"):
+def event(name="sched:sched_switch", tid=11, cpu=2, fields="prev_pid=0 prev_state=R next_pid=11",
+          verbatim=False):
+    """One `perf script` line.
+
+    A shorthand payload is expanded into the rendering perf actually prints,
+    unless the caller is exercising a rendering of its own.
+    """
+    if not verbatim:
+        fields = rendering(name, fields)
     return " fixture 11/%d [%03d] 123.000000007: %s: %s\n" % (tid, cpu, name, fields)
 
 
@@ -124,7 +133,7 @@ class CaptureTests(unittest.TestCase):
         return capture.decode(self.out, self.report, run=run)
 
     def test_exact_nanoseconds_and_raw_fields(self):
-        row = capture.parse_event(event())
+        row = capture.parse_event(event(fields="prev_pid=0 prev_state=R next_pid=11", verbatim=True))
         self.assertEqual(row["monotonic_ns"], 123000000007)
         self.assertEqual(row["cpu"], 2)
         self.assertEqual(row["tid"], 11)
@@ -326,14 +335,36 @@ class CaptureTests(unittest.TestCase):
                 ("sched:sched_process_exit", "comm=pid=7 pid=2467 prio=120 group_dead=false",
                  {"pid": 2467}),
                 ("sched:sched_process_exec", "filename=/x/old_pid=9 pid=2613 old_pid=2613",
-                 {"pid": 2613, "old_pid": 2613})):
+                 {"pid": 2613, "old_pid": 2613}),
+                # The declared rendering, i.e. any host without the plugin:
+                # the free-form field precedes the real one there too.
+                ("sched:sched_switch",
+                 "prev_comm=prev_pid=7 x prev_pid=100 prev_prio=120 prev_state=R ==> "
+                 "next_comm=next_pid=9 next_pid=200 next_prio=120",
+                 {"prev_pid": 100, "next_pid": 200}),
+                ("sched:sched_wakeup", "comm=pid=9 pid=4 prio=120 target_cpu=3",
+                 {"pid": 4, "target_cpu": 3})):
             with self.subTest(fields=fields):
-                row = capture.parse_event(event(name=name, fields=fields))
+                row = capture.parse_event(event(name=name, fields=fields, verbatim=True))
                 for key, value in expected.items():
                     self.assertEqual(intervals.field(row, key), value)
                 for free_form in ("comm=", "filename="):
                     self.assertNotIn(free_form, row["canonical_fields"])
                 self.assertEqual(row["fields"], fields)  # retained verbatim
+
+    def test_a_rendering_we_cannot_derive_yields_no_payload_at_all(self):
+        # For the events a join reads there is no fallback: an unrecognised
+        # rendering must cost the row, not be parsed out of whatever bytes it
+        # happens to contain.
+        row = capture.parse_event(event(name="sched:sched_process_exit",
+                                        fields="comm=pid=9 pid=1 unexpected=1", verbatim=True))
+        self.assertEqual(capture.trace_fields(row), "")
+        self.assertEqual(intervals.payload(row), "")
+        self.assertIsNone(intervals.field(row, "pid"))
+        # An event no join reads keeps its verbatim text.
+        raw = capture.parse_event(event(name="raw_syscalls:sys_exit", fields="NR 425 = -14",
+                                        verbatim=True))
+        self.assertEqual(capture.trace_fields(raw), "NR 425 = -14")
 
     def test_a_scheduler_state_carrying_an_assignment_is_refused(self):
         row = capture.parse_event(event(fields="a:3 [120] prev_state=D ==> real:7 [120]"))
@@ -362,15 +393,24 @@ class CaptureTests(unittest.TestCase):
                 self.assertIsNone(intervals.field(row, "prev_pid"))
                 self.assertIsNone(intervals.field(row, "next_pid"))
 
-    def test_declared_rendering_is_read_exactly_as_perf_printed_it(self):
-        for name, fields, declared, value in (
-                ("sched:sched_switch", "prev_pid=4 prev_state=R next_pid=5", "next_pid", 5),
-                ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3", "target_cpu", 3),
-                ("sched:sched_process_fork", "parent_pid=4 child_pid=5", "parent_pid", 4)):
+    def test_a_declared_rendering_is_derived_too_not_read_as_it_stands(self):
+        # Without the plugin loaded perf prints the declared names itself --
+        # but behind `prev_comm=`, so reading the rendering as it stands put
+        # the free-form field in front of the real one. Both renderings are
+        # derived, to the same values.
+        for name, fields, expected in (
+                ("sched:sched_switch",
+                 "prev_comm=a prev_pid=4 prev_prio=120 prev_state=R ==> "
+                 "next_comm=b next_pid=5 next_prio=120", {"prev_pid": 4, "next_pid": 5}),
+                ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3",
+                 {"pid": 4, "target_cpu": 3}),
+                ("sched:sched_process_fork", "comm=a pid=4 child_comm=b child_pid=5",
+                 {"parent_pid": 4, "child_pid": 5})):
             with self.subTest(name=name):
-                row = capture.parse_event(event(name=name, fields=fields))
-                self.assertEqual(capture.trace_fields(row), fields)
-                self.assertEqual(intervals.field(row, declared), value)
+                row = capture.parse_event(event(name=name, fields=fields, verbatim=True))
+                self.assertEqual(row["fields"], fields)  # retained verbatim
+                for key, value in expected.items():
+                    self.assertEqual(intervals.field(row, key), value)
 
     def test_the_offline_join_reads_the_same_text_as_the_collector(self):
         # `capture.trace_fields` and `intervals.payload` are the same rule in

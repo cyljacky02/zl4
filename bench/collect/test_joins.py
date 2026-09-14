@@ -6,7 +6,7 @@ import unittest
 
 from capture import decode, JournalContext
 from joins import emit_joins, load_rows
-from test_intervals import observation, ASSIGN, ID
+from test_intervals import observation, rendering, ASSIGN, ID
 
 
 class JoinsTests(unittest.TestCase):
@@ -38,8 +38,10 @@ class JoinsTests(unittest.TestCase):
         health.write_text(json.dumps(self.health) + "\n")
         def run(argv, stdout, stderr, timeout):
             text = "PERF_RECORD_SAMPLE\n" if "-D" in argv else (
-                "x 10/11 [000] 0.000000005: sched:sched_switch: prev_pid=0 next_pid=11\n"
-                "x 10/11 [000] 0.000000025: sched:sched_switch: prev_pid=11 next_pid=0\n")
+                "x 10/11 [000] 0.000000005: sched:sched_switch: %s\n"
+                "x 10/11 [000] 0.000000025: sched:sched_switch: %s\n"
+                % (rendering("sched:sched_switch", "prev_pid=0 next_pid=11"),
+                   rendering("sched:sched_switch", "prev_pid=11 next_pid=0")))
             stdout.write(text.encode())
             return subprocess.CompletedProcess(argv, 0)
         decode(self.out, {"perf": "/fixture/perf", "setup_syscall": 425,
