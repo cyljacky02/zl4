@@ -477,16 +477,23 @@ class ResolveIsUnchangedTests(unittest.TestCase):
                            "sched:sched_switch": "prev_pid=%d next_pid=0" % pid}[name]
                 events.append(event(at, payload, name=name))
             life = Lifetimes(observations, events)
-            for tid in (11, 11, 12):
+            for tid in (11, 12):
                 self.assertEqual(life.resolve(tid, begin, end),
                                  original_resolve(life, tid, begin, end),
                                  (tid, begin, end, observations, events))
-                status = life.classify(tid, begin, end)[0]
-                seen[status] = seen.get(status, 0) + 1
+                # Only TID 11 counts toward the floor. No row carries TID 12,
+                # so it answers `uncovered` on every trial by construction --
+                # it exercises the no-group path, and counting it would let
+                # the `uncovered` floor hold while every interesting
+                # unbracketed case disappeared.
+                if tid == 11:
+                    status = life.classify(tid, begin, end)[0]
+                    seen[status] = seen.get(status, 0) + 1
         # The generator is part of what this test asserts. Without a floor on
-        # each outcome it can decay into comparing "uncovered" to "uncovered"
-        # and keep passing while pinning nothing, which is how it was first
-        # written.
+        # each reachable outcome it can decay into comparing "uncovered" to
+        # "uncovered" and keep passing while pinning nothing, which is how it
+        # was first written. `ambiguous` has no floor: it needs rows whose
+        # `before` follows their `after`, which the sampler cannot write.
         for status in ("bracketed", "contradicted", "uncovered"):
             self.assertGreater(seen.get(status, 0), 200, seen)
 
