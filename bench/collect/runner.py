@@ -113,7 +113,6 @@ def validate(plan):
     if operation == "silent-peer" and not plan.get("host_reference_authenticated"):
         raise ValueError("authenticated host reference required for live recovery")
     return plan
-    return plan
 
 
 def task_identity(pid, tid):

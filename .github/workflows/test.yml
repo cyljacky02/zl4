@@ -85,7 +85,7 @@ jobs:
       - name: Python collector and runner integration tests
         shell: bash
         run: |
-          python3 -m pytest -q bench/collect
+          python3 -B -m unittest discover -s bench/collect -p 'test_*.py'
 
       - name: Retain correctness logs
         if: always()
