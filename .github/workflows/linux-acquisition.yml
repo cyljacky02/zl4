@@ -119,7 +119,7 @@ jobs:
           sudo "$PERF" script -D -i "$RUNNER_TEMP/acq/probe.data" | head -5
 
       - name: perf script rendering formats (root cause probe)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.STAGE == 'probe' }}
         shell: bash
         run: |
           exec > >(tee "$RUNNER_TEMP/acq/format-probe.log") 2>&1
@@ -158,9 +158,9 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/acq/collector-preflight.log") 2>&1
           set -x
+          status=0
           sudo -E env "PATH=$PATH" python3 -B bench/collect/capture.py --preflight \
-            --output "$RUNNER_TEMP/acq/preflight"
-          status=$?
+            --output "$RUNNER_TEMP/acq/preflight" || status=$?
           echo "preflight exit: $status (2 is the documented expected value)"
 
       - name: Live perf selftest (real capture correctness fixture)
@@ -169,10 +169,71 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/acq/selftest.log") 2>&1
           set -x
+          status=0
           sudo -E env "PATH=$PATH" python3 -B bench/collect/capture.py selftest \
-            --duration 3 --output "$RUNNER_TEMP/acq/selftest"
-          echo "selftest exit: $?"
-          sudo cat "$RUNNER_TEMP/acq/selftest/selftest.json" | head -c 4000 || true
+            --duration 3 --output "$RUNNER_TEMP/acq/selftest" || status=$?
+          echo "selftest exit: $status"
+          sudo cat "$RUNNER_TEMP/acq/selftest/selftest.json" 2>/dev/null | head -c 6000 || true
+
+      - name: Build the acquisition artifacts
+        if: ${{ env.STAGE == 'acquire' }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/build.log") 2>&1
+          set -x
+          zig build -Drelease=true -Devidence-events=65536 --prefix "$RUNNER_TEMP/proxy"
+          zig build validation-cli -Drelease=true --prefix "$RUNNER_TEMP/validation-cli"
+          zig build-exe bench/bench.zig -OReleaseFast -femit-bin="$RUNNER_TEMP/bench"
+          test -x "$RUNNER_TEMP/proxy/bin/zl4"
+          test -x "$RUNNER_TEMP/validation-cli/bin/zl4-validation"
+          test -x "$RUNNER_TEMP/bench"
+
+      - name: Write and validate the acquisition plan
+        if: ${{ env.STAGE == 'acquire' }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/plan.log") 2>&1
+          set -x
+          cp .github/acquisition/zl4.conf "$RUNNER_TEMP/zl4.conf"
+          python3 -B .github/acquisition/make_plan.py \
+            --proxy "$RUNNER_TEMP/proxy/bin/zl4" \
+            --bench "$RUNNER_TEMP/bench" \
+            --cli "$RUNNER_TEMP/validation-cli/bin/zl4-validation" \
+            --config "$RUNNER_TEMP/zl4.conf" \
+            --store "$RUNNER_TEMP/store" \
+            --output "$RUNNER_TEMP/acq/plan.json" \
+            --zig "$(command -v zig)" \
+            --zig-version "$(zig version)" \
+            --commit "$(git rev-parse HEAD)"
+          # The same pure check the plan was authored against, now against the
+          # artifacts that will actually execute.
+          python3 -B .github/acquisition/check_plan.py "$RUNNER_TEMP/acq/plan.json"
+
+      - name: Owned acquisition
+        if: ${{ env.STAGE == 'acquire' }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/acquisition.log") 2>&1
+          set -x
+          status=0
+          sudo -E env "PATH=$PATH" python3 -B bench/collect/runner.py \
+            --plan "$RUNNER_TEMP/acq/plan.json" \
+            --output "$RUNNER_TEMP/acq/acquisition" || status=$?
+          echo "runner exit: $status (2 means the software pipeline did not complete)"
+          echo "---- acquisition-result.json"
+          sudo cat "$RUNNER_TEMP/acq/acquisition/acquisition-result.json" 2>/dev/null | head -c 20000 || true
+          echo
+          echo "---- A7 result chain"
+          sudo find "$RUNNER_TEMP/store" -name 'result.json' -exec echo '== {}' ';' -exec cat '{}' ';' 2>/dev/null | head -c 20000 || true
+
+      - name: Retain acquisition evidence
+        if: ${{ always() && env.STAGE == 'acquire' }}
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/store" "$RUNNER_TEMP/acq" || true
+          mkdir -p "$RUNNER_TEMP/acq/store"
+          cp -a "$RUNNER_TEMP/store/." "$RUNNER_TEMP/acq/store/" 2>/dev/null || true
+          find "$RUNNER_TEMP/acq" -name 'perf.data' -delete || true
 
       - name: Retain probe evidence
         if: always()
