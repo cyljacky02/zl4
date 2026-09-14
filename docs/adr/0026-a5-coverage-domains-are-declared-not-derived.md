@@ -103,10 +103,10 @@ The two questions part company on one input, and the split is deliberate. A
 task-observation the collector could **not read consistently** is a denial
 *inside a bracket* and is not one *over a bare span*. A bracket asserts that
 nothing changed between its ends, and an unreadable instant inside it cannot
-rule a change out — so `_disagreeing`, which `classify` uses, keeps the
+rule a change out — so `_breaks_bracket`, which `classify` uses, keeps the
 original treatment. A span asserts nothing, so there is nothing for the
-unreadable instant to undermine; `_conflicting`, which `contradictions` uses,
-requires a consistent read that names a different task. Without that split the
+unreadable instant to undermine; `_names_another_task`, which
+`contradictions` uses, requires a consistent read naming a different task. Without that split the
 full-span scan would let a single failed procfs read anywhere in a capture
 retract a row it says nothing about — absence converted into a denial, which
 is the same error as converting absence into a pass, pointed the other way.
@@ -116,6 +116,18 @@ is the same error as converting absence into a pass, pointed the other way.
 - **No row, no verdict.** This unblocks a decoder that was rejecting evidence
   the contract never required. It produces no validation row, no A7 product
   decision and no measurement. Issue #77 is unchanged.
+- **Unblocking the decode does not unblock the row, and the gate downstream
+  is currently tripped unconditionally.** `join_request` keys health rows on
+  an assignment's exact identity and iterates *every* assignment in the plan.
+  The plan enrols one assignment per thread of every actor, plus the proxy
+  and the collector, while `join_capture` decodes health only for non-proxy
+  actors and only for the assignment matching `startswith(actor_id + ":")` —
+  the actor's first TID. Every other assignment therefore receives no health
+  rows at all and contributes a full-row `health-coverage-missing` gap, so
+  `blockers` cannot presently be empty on health grounds whatever a producer
+  writes. That is a real remaining A5 gap, not a consequence of this change,
+  and this change neither widens nor closes it. It does mean the pipeline
+  reaching measurement is not the same as a row completing.
 - **Health is still never healthy.** Actor intervals remain `unknown` unless a
   counter says otherwise; no deadline or continuous-responsiveness statement
   exists on either wire, so per-request status stays `unestablished` for

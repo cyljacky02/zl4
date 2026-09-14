@@ -126,8 +126,10 @@ class JoinCaptureWiringTests(unittest.TestCase):
         # The evidence boundary is the domain handed to the decoder. Nothing
         # between the decode and the join may narrow what it admitted, or the
         # binding those extents were checked under would no longer describe
-        # the rows that get joined.
-        rows = [self.admitted(100, 140), self.admitted(160, 200)]
+        # the rows that get joined. The double deliberately returns extents
+        # reaching outside the row, because an extent wholly inside it would
+        # survive a post-hoc narrowing unchanged and prove nothing.
+        rows = [self.admitted(50, 140), self.admitted(160, 250)]
         seen = {}
 
         def emit_joins(out, decoded, plan, **kwargs):
