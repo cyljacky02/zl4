@@ -364,7 +364,17 @@ class CaptureTests(unittest.TestCase):
                 ("sched:sched_wakeup", "comm=x pid=4 prio=120 success=1 target_cpu=3",
                  {"pid": 4, "target_cpu": 3}),
                 ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3",
-                 {"pid": 4, "target_cpu": 3})):
+                 {"pid": 4, "target_cpu": 3}),
+                # The sched plugin prints `success=` too when the running
+                # kernel's format still declares it.
+                ("sched:sched_wakeup", "woken:2 [120] success=1 CPU:001",
+                 {"pid": 2, "target_cpu": 1}),
+                # A SCHED_DEADLINE task's priority is -1, printed with %d.
+                ("sched:sched_switch", "prev:1 [-1] R ==> next:2 [120]",
+                 {"prev_pid": 1, "next_pid": 2}),
+                ("sched:sched_wakeup", "comm=a pid=3 prio=-1 target_cpu=1",
+                 {"pid": 3, "target_cpu": 1}),
+                ("sched:sched_process_exit", "comm=a pid=3 prio=-1", {"pid": 3})):
             with self.subTest(fields=fields):
                 row = capture.parse_event(event(name=name, fields=fields, verbatim=True))
                 self.assertIsNotNone(row.get("canonical_fields"))

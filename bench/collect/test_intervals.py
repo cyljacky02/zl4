@@ -303,6 +303,18 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
                          "invalid")
 
+    def test_an_underivable_record_outside_the_window_still_costs_the_row(self):
+        # The consumers this protects read wider than the window: the barrier
+        # scan spans the whole procfs bracket and the newborn scan has no lower
+        # bound. A record before `begin` that should have retracted a lifetime
+        # must not go unreported just because it sits outside.
+        events = self.events + [event(2, "some future exit rendering",
+                                      name="sched:sched_process_exit", verbatim=True)]
+        rows, gaps = self.collect(events)
+        self.assertIn("underivable-rendering", [g["reason"] for g in gaps])
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")
+
     def test_a_derivable_exit_rendering_costs_nothing(self):
         events = self.events + [event(15, "pid=4242", name="sched:sched_process_exit")]
         rows, gaps = self.collect(events)

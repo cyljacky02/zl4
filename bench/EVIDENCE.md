@@ -807,10 +807,16 @@ names. Four separate findings, all corrected here:
    but the lifetime barriers and the newborn scan read a missing field as "no
    barrier", which is favourable — so `cpu_intervals` reports any other
    underivable record of these events as `underivable-rendering`, and that
-   reason gates the row. Version-specific fields are optional for the same
-   reason: `group_dead=` exists only in recent exit formats and `success=`
-   only in old wakeup ones, and requiring either would have made the record
-   underivable, and so the barrier silently absent, on every other kernel.
+   reason gates the row. That report is deliberately **not** gated on the
+   measurement window, because the consumers it protects are not: the barrier
+   scan spans the whole procfs bracket, which extends past both ends, and the
+   newborn scan has no lower bound. Version-specific fields are optional for
+   the same reason: `group_dead=` exists only in recent exit formats and
+   `success=` only in older wakeup ones — in both the declared and the plugin
+   rendering — and requiring either would have made the record underivable,
+   and so the barrier silently absent, on every other kernel. A priority is
+   printed with `%d` and a SCHED_DEADLINE task's is -1, so every priority is
+   read as signed; a pid never is.
    Only the declared
    numeric fields and the scheduler state come through, the state comes last, a
    state containing `=` is refused, and each pattern is anchored at both ends
@@ -1124,7 +1130,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 278 tests with 14 Linux-only skips.
+Windows host the portable suite is 279 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
