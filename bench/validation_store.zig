@@ -692,10 +692,20 @@ fn lockAttemptObserved(attempt_dir: fd_t, exclusive: bool, hook: ?FreezeHook) !f
 /// The attempt namespace must remain store-owned (0700); advisory flock does
 /// not defend against arbitrary same-UID filesystem tampering.
 pub fn withRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype) !void {
-    return withRawWriterObserved(allocator, attempt_dir, name, context, body, null);
+    return withRawWriterObserved(allocator, attempt_dir, name, context, body, null, .append);
 }
 
-fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype, hook: ?FreezeHook) !void {
+/// As `withRawWriter`, but the raw file must not exist yet: the exclusive
+/// create happens under the attempt lease, so two importers of one name
+/// cannot both pass an existence probe and append. `error.AlreadyExists`
+/// reports the second one.
+pub fn withNewRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype) !void {
+    return withRawWriterObserved(allocator, attempt_dir, name, context, body, null, .create);
+}
+
+const RawOpenMode = enum { append, create };
+
+fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype, hook: ?FreezeHook, mode: RawOpenMode) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -710,7 +720,7 @@ fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: 
     if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) != null or exists(attempt_dir, "result.json")) return error.RawFrozen;
     const raw = try openDir(attempt_dir, "raw", .must_exist);
     defer closeFd(raw);
-    const fd = try fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600));
+    const fd = try fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = mode == .create, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600));
     var owner: WriterOwner = .{ .fd = fd, .lease = lease };
     const writer: *RawWriter = @ptrCast(&owner);
     transferred = true;
@@ -1280,7 +1290,7 @@ test "linux: freezer wins race and late writer rechecks terminal state after exc
     var late = try TestChild.spawn(setup.attempt_dir, struct {
         fn child(dir: fd_t, channel: TestChannel) !void {
             var observed = channel;
-            try t.expectError(error.RawFrozen, withRawWriterObserved(std.heap.page_allocator, dir, "late", {}, body, .{ .context = &observed, .call = call }));
+            try t.expectError(error.RawFrozen, withRawWriterObserved(std.heap.page_allocator, dir, "late", {}, body, .{ .context = &observed, .call = call }, .append));
         }
         fn body(_: void, writer: *RawWriter) !void {
             try writer.write("bad");

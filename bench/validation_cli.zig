@@ -218,22 +218,14 @@ fn copyBody(copy: *Copy, writer: *store.RawWriter) !void {
 }
 
 /// Copy one source file into `raw/<name>` through the store's leased writer.
-/// A name already present is refused: raw artifacts are never appended twice.
+/// The raw file is created exclusively under the attempt lease, so a name
+/// already present is refused atomically: raw artifacts are never appended
+/// twice, even by two racing importers.
 pub fn rawImport(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, source: fd_t) !u64 {
     if (comptime !enabled) return error.UnsupportedPlatform;
     if (!validRawName(name)) return error.InvalidRawName;
-    {
-        const raw = try store.openDir(attempt_dir, "raw", .must_exist);
-        defer store.closeFd(raw);
-        const rc = linux.openat(raw, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
-        if (linux.errno(rc) == .SUCCESS) {
-            store.closeFd(@intCast(rc));
-            return error.AlreadyExists;
-        }
-        if (linux.errno(rc) != .NOENT) return error.RawOpenFailed;
-    }
     var copy: Copy = .{ .source = source };
-    try store.withRawWriter(allocator, attempt_dir, name, &copy, copyBody);
+    try store.withNewRawWriter(allocator, attempt_dir, name, &copy, copyBody);
     return copy.bytes;
 }
 

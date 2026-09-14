@@ -56,7 +56,20 @@ CONTRACT_PLACEMENT = {"proxy_cpu": 0, "backend_cpu": 1, "generator_cpu": 2, "col
 RUNNER_SUMMARY = "acquisition-result.json"
 A7_INPUTS = "a7-inputs"
 LIVE_WORKER = 0
+REPLACEMENT_SUFFIX = "-replacement"
 SAFE = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+# Stems of the runner's own output files; an actor may not be attributed the
+# collector's or the proxy's files by sharing a stem with them.
+RESERVED_ACTOR_IDS = {"collector", "perf", "recovery", "replacement-evidence", "process", "effective-config",
+                      "creator-gate", "creator-observation", "acquisition-plan", "acquisition-result",
+                      "join-plan", "warmup", "measurement-release", "environment", "command", "record",
+                      "observations", "events", "setup-attempts", "decode", "script", "dump", "capture",
+                      "live-journal", "runner-gaps", "recovery-precheck", "arming-observed",
+                      "collector-health-source", "health-source", "creator-source", "request-source",
+                      "cpu-intervals", "health-intervals", "creator-joins", "gaps", "request-joins",
+                      "host-topology", "host-reference-request", "host-reference-response",
+                      "reference-context", "host-reference", "attestor"}
+RESERVED_ACTOR_PREFIXES = ("worker-", "rr-source-", "live-")
 HEX = set("0123456789abcdef")
 # Runner-side timeline artifacts carry CLOCK_MONOTONIC nanoseconds.
 MONOTONIC_SUFFIXES = (".jsonl", ".health", ".live", ".bin")
@@ -129,7 +142,7 @@ def validate(plan):
         value = plan.get(key)
         if type(value) not in (float, int) or not 0 < value <= 120:
             raise ValueError("positive bounded timing required: " + key)
-    if plan["lead_s"] < 1 or plan["tail_s"] < 1 or plan["settle_s"] != 5:
+    if plan["lead_s"] < 1 or plan["tail_s"] < 1 or type(plan["settle_s"]) is not int or plan["settle_s"] != 5:
         raise ValueError("require >=1s trace brackets and contract 5s settle")
     if plan.get("collector_cpu") != 3:
         raise ValueError("contract collector CPU must be 3")
@@ -212,8 +225,10 @@ def validate(plan):
     names = set()
     for actor in actors:
         name = actor.get("actor_id")
-        if not isinstance(name, str) or not name or any(c not in SAFE for c in name) or name in names or name == "collector":
+        if not isinstance(name, str) or not name or any(c not in SAFE for c in name) or name in names:
             raise ValueError("unique safe actor id required")
+        if name in RESERVED_ACTOR_IDS or any(name.startswith(p) for p in RESERVED_ACTOR_PREFIXES):
+            raise ValueError("actor id collides with a runner artifact name: " + name)
         names.add(name)
         role = actor.get("role")
         if role not in CONTRACT_CPUS:
@@ -310,10 +325,14 @@ def validate(plan):
             if workload.get("swap_at_s") != swap:
                 raise ValueError("swap_at_s must equal the row's precommitted swap time")
             four = [b for b in cohort["accepted_binaries"] if b.get("kind") == "proxy" and b.get("experimental_zc_slots") == 4]
-            check_rollback_compatibility(operation, old_view={"slots": proxy["slots"], "zerocopy_min": zerocopy_min},
-                                         old_executable_sha256="sha256:" + proxy["sha256"],
-                                         old_config_sha256="sha256:" + proxy["config_sha256"], spec=spec,
-                                         four_slot_sha256=("sha256:" + four[0]["sha256"]) if len(four) == 1 else None)
+            try:
+                declared_view = dict(row_spec["config"], slots=proxy["slots"])
+                check_rollback_compatibility(operation, old_view=declared_view,
+                                             old_executable_sha256="sha256:" + proxy["sha256"],
+                                             old_config_sha256="sha256:" + proxy["config_sha256"], spec=spec,
+                                             four_slot_sha256=("sha256:" + four[0]["sha256"]) if len(four) == 1 else None)
+            except KeyError as exc:
+                raise ValueError("row config lacks a canonical field: " + repr(exc)) from exc
         else:
             try:
                 Deadlines(hard_stop_s=workload["hardstop_s"], recovery_s=workload["replacement_s"])
@@ -468,8 +487,91 @@ def artifact_metadata(relative, plan, rr_evidence):
         return proxy["actor_id"], [proxy["actor_id"]], monotonic, "evidence", []
     if stem in actor_ids and "/" not in text:
         return stem, [stem], monotonic, "evidence", []
-    subjects = [proxy["actor_id"]] if first in ("recovery", "replacement-evidence") else ["collector"]
+    # Files the replacement proxy wrote (its evidence directory, its captured
+    # streams) name the replacement as producer. Arming predates the swap, so
+    # the store records that producer as unknown to the roster; that reason is
+    # truthful, and a false "collector" provenance would not be.
+    replacement = proxy["actor_id"] + REPLACEMENT_SUFFIX
+    if first == "replacement-evidence" or text in ("recovery/replacement.stdout", "recovery/replacement.stderr"):
+        return replacement, [proxy["actor_id"], replacement], monotonic, "evidence", []
+    subjects = [proxy["actor_id"]] if first == "recovery" else ["collector"]
     return "collector", subjects, monotonic, "evidence", []
+
+
+def collect_requests(output, plan, joins, gaps, notes):
+    """Adapt each RR generator's own armed export into request joins."""
+    requests, rr_evidence = [], {}
+    for actor in plan["actors"]:
+        if actor["role"] != "generator" or actor.get("mode") != "rr":
+            continue
+        name = actor["actor_id"]
+        text = (output / (name + ".stdout")).read_text(encoding="utf-8", errors="replace")
+        block = attempt_store.rr_evidence_block(text)
+        if block is None:
+            gaps.append({"reason": "rr-evidence-export-missing", "actor_id": name})
+            continue
+        evidence_name = name + ".rr-evidence"
+        with (output / evidence_name).open("x", encoding="utf-8") as stream:
+            stream.write(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        rr_evidence[evidence_name] = name
+        backend = next(b for b in plan["actors"] if b["actor_id"] == actor["backend_id"])
+        try:
+            rows = rr_requests(block, joins, actor["wire_id"], backend["wire_id"], evidence_name)
+        except ValueError as exc:
+            gaps.append({"reason": "rr-source-rejected", "actor_id": name, "error": str(exc)})
+            continue
+        # Requests admitted or completed outside the declared window are not
+        # measurement samples; they stay in the retained export and are
+        # counted here without blocking software completion.
+        inside = [r for r in rows if joins["begin_ns"] <= r["begin_ns"] < r["end_ns"] <= joins["end_ns"]]
+        if len(inside) != len(rows):
+            notes.append({"note": "rr-requests-outside-measurement-window", "actor_id": name,
+                          "count": len(rows) - len(inside), "retained": evidence_name})
+        requests.extend(inside)
+    capture.sync_directory(output)
+    return requests, rr_evidence
+
+
+def join_capture(output, plan, joins, report, observer_capture, *, late_generators=(), decode_events=None):
+    """Decode the perf capture first, then join every producer over it.
+
+    `events.jsonl` and the transport verdict exist only after the decode step,
+    so it must precede the lifetimes, health, live-journal and RR joins.
+    Returns the decode result, the joins, the runner's own gaps and notes and
+    the RR export names that may claim A8.
+    """
+    decoded = (decode_events or capture.decode_events)(output, report)
+    lifetimes = Lifetimes(load_rows(output / "observations.jsonl"), load_rows(output / "events.jsonl"))
+    decoded_health = []
+    for actor in plan["actors"]:
+        if actor["role"] == "proxy":
+            continue
+        path = output / (actor["actor_id"] + ".health")
+        if not path.exists():
+            raise ValueError("missing actor health producer: " + actor["actor_id"])
+        assignment = next((x for x in joins["assignments"] if x["actor_id"].startswith(actor["actor_id"] + ":")), None)
+        if assignment is None:
+            raise ValueError("missing actor lifetime assignment")
+        decoded_health.extend(clip(decode_actor(read_health(path), assignment, plan["epoch"], lifetimes),
+                                   joins["begin_ns"], joins["end_ns"]))
+    proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
+    if not proxy_path.exists():
+        raise ValueError("missing proxy live producer")
+    # The live proxy wire is consumed by its strict reader; it is also the
+    # A6 source passed to joins. No actor-wire decoder may parse it.
+    live = [read_live(proxy_path, output / "live-journal.bin")]
+    runner_gaps, runner_notes = [], []
+    for name in late_generators:
+        runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
+    requests, rr_evidence = collect_requests(output, plan, joins, runner_gaps, runner_notes)
+    joined = emit_joins(output, decoded, joins, health=decoded_health, requests=requests, live_journal=live,
+                        creator_observation=observer_capture)
+    # Runner-side gaps are retained beside the join gaps so the raw set
+    # carries them; the summary file itself is not raw evidence.
+    capture.durable_json(output / "runner-gaps.json", {"gaps": runner_gaps, "notes": runner_notes})
+    return decoded, joined, runner_gaps, runner_notes, rr_evidence
 
 
 def output_files(output):
@@ -507,6 +609,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
     proxy_identity = {}
     recovery = {"thread": None, "result": None, "error": None, "spec": None, "precheck": None}
     warmup = bytes.fromhex(plan["warmup_hex"])
+    warmup_verified = {"value": False}
     root = str(Path(validation["root"]).resolve())
 
     def declare():
@@ -523,7 +626,9 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         cli.declare_attempt(root, attempt.run_id, attempt_store.manifest(attempt, row, assigned, validation.get("supersession")))
         session = AttemptSession(cli, root, attempt)
         session.declared(detail="bench/collect/runner.py operation=" + operation)
-        state["a7"].update(attempt=attempt.render(), run_created=created, row_slug=row["row_slug"])
+        state["a7"].update(attempt=attempt.render(), run_created=created, row_slug=row["row_slug"],
+                           authority="%s/%s/rows/%s/attempt-%d/result.json (the store's result chain; this summary is a copy)"
+                           % (root, attempt.run_id, attempt.row_id, attempt.attempt_no))
         return attempt
 
     def proxy_startup():
@@ -600,9 +705,24 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             except BaseException as exc:  # retained; the join decides the attempt's fate
                 recovery["error"] = type(exc).__name__ + ": " + str(exc)
         recovery["swap_ns"] = time.monotonic_ns()
-        thread = threading.Thread(target=body, name="zl4-recovery", daemon=True)
+        # Not a daemon: the supervisor's own cleanup must run even when the
+        # runner fails around it, and settle_recovery() always joins it.
+        thread = threading.Thread(target=body, name="zl4-recovery", daemon=False)
         recovery["thread"] = thread
         thread.start()
+
+    def settle_recovery():
+        """Join the supervisor if it ran and own whatever it handed back."""
+        thread = recovery["thread"]
+        if thread is None or recovery.get("settled"):
+            return
+        thread.join(timeout=recovery["deadlines"].recovery_s + 10)
+        recovery["settled"] = not thread.is_alive()
+        result = recovery["result"]
+        if result is not None and result.replacement is not None:
+            name = proxy_spec["actor_id"] + REPLACEMENT_SUFFIX
+            if name not in owned.children:
+                owned.adopt(name, result.replacement)
 
     def started():
         nonlocal joins, reference, context, observer
@@ -629,11 +749,19 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         if operation in RECOVERY_OPERATIONS:
             prepare_recovery()
         proxy.release()
-        # Real byte-verified readiness, then the contract's fixed settle period.
+        # Real byte-verified readiness: the row's declared number of warmup
+        # exchanges (at least one, which is the readiness check), then the
+        # contract's fixed settle period.
+        required_warmups = validation["row_specs"][validation["row_ordinal"]]["shape"]["byte_verified_warmup_exchanges"]
         readiness_begin = time.monotonic_ns()
-        verified_echo("127.0.0.1", plan["port"], warmup, readiness_begin + 5_000_000_000)
+        performed = 0
+        for _ in range(max(1, required_warmups)):
+            verified_echo("127.0.0.1", plan["port"], warmup, time.monotonic_ns() + 5_000_000_000)
+            performed += 1
         capture.durable_json(output / "warmup.json", {"begin_ns": readiness_begin, "end_ns": time.monotonic_ns(),
-                                                    "bytes": len(warmup)})
+                                                    "bytes": len(warmup), "exchanges": performed,
+                                                    "required": required_warmups})
+        warmup_verified["value"] = performed >= required_warmups
         time.sleep(plan["settle_s"])
         assignments, arming_actors, observed = [], [], {}
         for actor in plan["actors"]:
@@ -665,8 +793,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                                                         attempt_store.affinity_text(os.sched_getaffinity(0)),
                                                         list(sys.argv), None))
         arming = attempt_store.arming(session.attempt, list(observed.values()), attempt_store.host_record(),
-                                      arming_actors, proxy_identity["config"], True, plan["settle_s"],
-                                      attempt_store.clock_anchor)
+                                      arming_actors, proxy_identity["config"], warmup_verified["value"],
+                                      plan["settle_s"], attempt_store.clock_anchor)
         capture.durable_json(output / "arming-observed.json", arming)
         session.armed(arming)
         begin = time.monotonic_ns() + int(plan["lead_s"] * 1e9)
@@ -686,51 +814,18 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 and now >= joins["begin_ns"] + int(plan["swap_at_s"] * 1e9)):
             start_recovery()
 
-    def join_recovery(captured):
-        thread = recovery["thread"]
-        if thread is None:
+    def join_recovery():
+        if recovery["thread"] is None:
             raise Blocker("zl4.issue77.harness.collector_not_armed",
-                          "capture ended before the declared swap; recovery never armed", collector="perf")
-        thread.join(timeout=recovery["deadlines"].recovery_s + 10)
-        if thread.is_alive():
+                          "capture ended before the declared swap; recovery never armed",
+                          collector="a6.live_capture")
+        settle_recovery()
+        if not recovery.get("settled"):
             raise Blocker("zl4.issue77.harness.wide_stall", "recovery supervisor did not return")
         result = recovery["result"]
         state["recovery"] = {"swap_ns": recovery["swap_ns"], "error": recovery["error"],
                              "report": None if result is None else result.report}
-        if result is not None and result.replacement is not None:
-            owned.adopt(proxy_spec["actor_id"] + "-replacement", result.replacement)
         return result is not None and bool(result.report.get("recovery_observed"))
-
-    def collect_requests(gaps):
-        requests, rr_evidence = [], {}
-        for actor in plan["actors"]:
-            if actor["role"] != "generator" or actor.get("mode") != "rr":
-                continue
-            name = actor["actor_id"]
-            text = (output / (name + ".stdout")).read_text(encoding="utf-8", errors="replace")
-            block = attempt_store.rr_evidence_block(text)
-            if block is None:
-                gaps.append({"reason": "rr-evidence-export-missing", "actor_id": name})
-                continue
-            evidence_name = name + ".rr-evidence"
-            with (output / evidence_name).open("x", encoding="utf-8") as stream:
-                stream.write(block)
-                stream.flush()
-                os.fsync(stream.fileno())
-            rr_evidence[evidence_name] = name
-            backend = next(b for b in plan["actors"] if b["actor_id"] == actor["backend_id"])
-            try:
-                rows = rr_requests(block, joins, actor["wire_id"], backend["wire_id"], evidence_name)
-            except ValueError as exc:
-                gaps.append({"reason": "rr-source-rejected", "actor_id": name, "error": str(exc)})
-                continue
-            inside = [r for r in rows if joins["begin_ns"] <= r["begin_ns"] < r["end_ns"] <= joins["end_ns"]]
-            if len(inside) != len(rows):
-                gaps.append({"reason": "rr-requests-outside-measurement-window", "actor_id": name,
-                             "count": len(rows) - len(inside)})
-            requests.extend(inside)
-        capture.sync_directory(output)
-        return requests, rr_evidence
 
     def collect_and_classify(rr_evidence):
         imported = {}
@@ -786,44 +881,29 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             session.stopped(detail="capture returned complete=%s" % bool(captured.get("complete")))
             recovered = True
             if operation in RECOVERY_OPERATIONS:
-                recovered = join_recovery(captured)
+                recovered = join_recovery()
             state["released"] = released
             state["join_plan"] = joins
+            # An RR export is written at generator exit. Give every RR generator
+            # the trace tail to finish on its own; one still running when its
+            # stdout is read is a recorded gap, and killing it later destroys
+            # its only A8 source, which the store then classifies as absent.
+            late = []
+            deadline = time.monotonic() + plan["tail_s"]
+            for actor in plan["actors"]:
+                if actor["role"] == "generator" and actor.get("mode") == "rr":
+                    try:
+                        owned.children[actor["actor_id"]].wait(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        late.append(actor["actor_id"])
             # Consume only the files produced by this capture.  In particular, do
             # not turn a missing stream into an empty (and therefore clean) stream.
-            lifetimes = Lifetimes(load_rows(output / "observations.jsonl"),
-                                  load_rows(output / "events.jsonl"))
-            decoded_health = []
-            for actor in plan["actors"]:
-                if actor["role"] == "proxy":
-                    continue
-                path = output / (actor["actor_id"] + ".health")
-                if not path.exists():
-                    raise ValueError("missing actor health producer: " + actor["actor_id"])
-                assignment = next((x for x in joins["assignments"]
-                                    if x["actor_id"].startswith(actor["actor_id"] + ":")), None)
-                if assignment is None:
-                    raise ValueError("missing actor lifetime assignment")
-                decoded_health.extend(clip(decode_actor(read_health(path), assignment,
-                                                         plan["epoch"], lifetimes),
-                                           joins["begin_ns"], joins["end_ns"]))
-            proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
-            if not proxy_path.exists():
-                raise ValueError("missing proxy live producer")
-            # The live proxy wire is consumed by its strict reader; it is also the
-            # A6 source passed to joins. No actor-wire decoder may parse it.
-            live_result = read_live(proxy_path, output / "live-journal.bin")
-            live = [live_result]
-            runner_gaps = []
-            requests, rr_evidence = collect_requests(runner_gaps)
-            joined = emit_joins(output, captured, joins, health=decoded_health,
-                                requests=requests, live_journal=live,
-                                creator_observation=observer.capture)
-            # Runner-side gaps are retained beside the join gaps so the raw set
-            # carries them; the summary file itself is not raw evidence.
-            capture.durable_json(output / "runner-gaps.json", runner_gaps)
+            decoded, joined, runner_gaps, runner_notes, rr_evidence = join_capture(
+                output, plan, joins, report, observer.capture, late_generators=late)
+            state["decode"] = {k: decoded.get(k) for k in ("decode_complete", "loss_free_observed", "event_count", "parse_errors")}
             state["joins"] = joined
             state["runner_gaps"] = runner_gaps
+            state["runner_notes"] = runner_notes
             blockers = joined["gaps"] + runner_gaps
             state["cleanup_errors"] = owned.close()
             state["software_acquisition_complete"] = (bool(captured.get("complete")) and released and not blockers
@@ -832,22 +912,39 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             state["error"] = type(exc).__name__ + ": " + str(exc)
             if session is not None and session.terminal is None:
                 code = exc.code if isinstance(exc, Blocker) else "zl4.issue77.harness.preflight_failed"
-                detail = dict(exc.detail) if isinstance(exc, Blocker) else {"field": type(exc).__name__}
+                phase = "post-capture" if "capture" in state else "pre-capture"
+                detail = dict(exc.detail) if isinstance(exc, Blocker) else {"field": type(exc).__name__, "path": phase}
                 state["a7"]["abort"] = {"code": code, "detail": detail}
                 session.abort(code, state["error"][:2000], **detail)
         if session is not None:
+            settle_recovery()
             if state.get("cleanup_errors") is None:
                 state["cleanup_errors"] = owned.close()
                 if state["cleanup_errors"]:
                     state["software_acquisition_complete"] = False
             if session.terminal is None:
-                collect_and_classify(rr_evidence)
+                try:
+                    collect_and_classify(rr_evidence)
+                except Exception as exc:
+                    # A failed freeze must still end the attempt causally, or the
+                    # row is stranded non-terminal and cannot be repaired.
+                    state["error"] = state.get("error") or (type(exc).__name__ + ": " + str(exc))
+                    state["a7"]["collect_error"] = type(exc).__name__ + ": " + str(exc)
+                    if session.terminal is None:
+                        state["a7"]["abort"] = {"code": "zl4.issue77.harness.preflight_failed",
+                                                "detail": {"field": type(exc).__name__, "path": "collect"}}
+                        session.abort("zl4.issue77.harness.preflight_failed", state["a7"]["collect_error"][:2000],
+                                      field=type(exc).__name__, path="collect")
             classify()
     except (StoreError, Exception) as exc:
         state.setdefault("error", type(exc).__name__ + ": " + str(exc))
         state["a7"]["error"] = type(exc).__name__ + ": " + str(exc)
         state["software_acquisition_complete"] = False
     finally:
+        try:
+            settle_recovery()
+        except Exception as exc:  # never lose the summary over a late supervisor
+            state["a7"]["recovery_settle_error"] = type(exc).__name__ + ": " + str(exc)
         if state.get("cleanup_errors") is None:
             state["cleanup_errors"] = owned.close()
         if state["cleanup_errors"]:

@@ -444,7 +444,10 @@ def parse_event(line):
     return row
 
 
-def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None, rr_sources=(), reference_context=None, creator_observation=None):
+def decode_events(out, report, run=subprocess.run):
+    """Decode perf.data into events.jsonl/setup-attempts.jsonl and the transport
+    verdict (decode.json). This is the step every join needs first; `decode`
+    adds the CLI's file-based join inputs on top of it."""
     result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
               "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
               "loss_free_observed": False}
@@ -506,6 +509,11 @@ def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), h
     result["loss_free_observed"] = (result["decode_complete"] and result["raw_dump_samples_observed"]
                                     and not result["loss_diagnostics"] and result["event_count"] > 0)
     durable_json(out / "decode.json", result)
+    return result
+
+
+def decode(out, report, run=subprocess.run, join_plan=None, snapshot_paths=(), health_paths=(), request_paths=(), host_reference=None, authenticate=None, rr_sources=(), reference_context=None, creator_observation=None):
+    result = decode_events(out, report, run)
     from joins import emit_joins, load_rows
     snapshots = [row for path in snapshot_paths for row in load_rows(path)]
     health = [row for path in health_paths for row in load_rows(path)]

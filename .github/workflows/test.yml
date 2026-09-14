@@ -82,6 +82,25 @@ jobs:
             exit 1
           fi
 
+      # The A7 store and its CLI bridge have Linux-only lifecycle fixtures that
+      # skip elsewhere; here a skip is a failure, so absent coverage cannot
+      # read as green inside the aggregate summary.
+      - name: Required Linux A7 store and CLI fixtures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          for source in bench/validation_store.zig bench/validation_cli.zig; do
+            log="$RUNNER_TEMP/correctness/$(basename "$source" .zig).log"
+            zig test "$source" -O${{ matrix.optimize }} 2>&1 | tee "$log" || status=1
+            if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+              echo "::error::Required A7 coverage failed, skipped, or absent for $source"
+              status=1
+            fi
+          done
+          exit "$status"
+
       # The Python bridge tests round-trip typed artifacts through the real
       # Zig store CLI when it is present; without it that test is a skip, so
       # the CLI is built first and the skip is refused here.
@@ -95,8 +114,8 @@ jobs:
           test -x "$ZL4_VALIDATION_CLI"
           log="$RUNNER_TEMP/correctness/python-collect.log"
           python3 -B -m unittest discover -s bench/collect -p 'test_*.py' -v 2>&1 | tee "$log"
-          if grep -q 'real_store_cli.*skipped' "$log"; then
-            echo '::error::A7 store CLI round trip was skipped'
+          if grep -q 'real_store_cli.*skipped' "$log" || ! grep -Eq 'test_real_store_cli_round_trip.* \.\.\. ok$' "$log"; then
+            echo '::error::A7 store CLI round trip was skipped or did not run'
             exit 1
           fi
 
