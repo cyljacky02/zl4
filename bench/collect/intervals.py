@@ -3,7 +3,7 @@ import re
 from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
-BRACKETED, UNCOVERED, CONTRADICTED = "bracketed", "uncovered", "contradicted"
+BRACKETED, UNCOVERED, CONTRADICTED, AMBIGUOUS = "bracketed", "uncovered", "contradicted", "ambiguous"
 
 DERIVED_ONLY = ("sched:sched_switch", "sched:sched_wakeup", "sched:sched_wakeup_new",
                 "sched:sched_process_fork", "sched:sched_process_exit",
@@ -156,9 +156,12 @@ class Lifetimes:
         Returns `status, identity, source refs, denials`. `UNCOVERED` means
         no observation pair brackets the interval: nothing was looked at, and
         whether that is a defect is the caller's coverage domain to decide
-        (ADR-0026). `CONTRADICTED` means either that no identity survived
-        undenied inside its own bracket, or that more than one survived. Only
-        `BRACKETED` may admit a claim.
+        (ADR-0026). `CONTRADICTED` means no identity survived undenied inside
+        its own bracket. `AMBIGUOUS` means more than one did, which is not a
+        denial at all and must not be reported as one -- it is a separate
+        status precisely so a caller cannot tell them apart by whether the
+        denial list happens to be empty, which an unrelated third identity's
+        denial would make wrong. Only `BRACKETED` may admit a claim.
 
         `denials` carries every finding recorded against any identity
         claiming the TID, each tagged with the identity whose bracket it
@@ -197,9 +200,8 @@ class Lifetimes:
         # denial that exists.
         if len(candidates) == 1:
             return BRACKETED, candidates[0][0], candidates[0][1], denials
-        # More than one clean bracket is `CONTRADICTED` with nothing denied:
-        # the TID is ambiguous, not disowned. The empty `denials` is what
-        # tells a caller to report it that way instead of inventing a denial.
+        # More than one clean bracket is `AMBIGUOUS`: the TID is contested,
+        # not disowned, and nothing external denied anything.
         #
         # No observation `capture.observe` can write reaches this. A window
         # runs from its left row's `after` to its right row's `before`, and
@@ -212,7 +214,7 @@ class Lifetimes:
         # fail-closed answer -- falling through would silently admit
         # `candidates[0]`, the one outcome nothing else here allows.
         if candidates:
-            return CONTRADICTED, None, [], denials
+            return AMBIGUOUS, None, [], denials
         return (CONTRADICTED if denials else UNCOVERED), None, [], denials
 
     def resolve(self, tid, begin, end):

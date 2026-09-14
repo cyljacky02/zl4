@@ -428,9 +428,13 @@ class LifetimeClassificationTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(self.lifetimes(obs, events).classify(11, 10, 20)[0], "contradicted")
 
-    def test_two_identities_answering_to_one_tid_is_contradicted(self):
+    def test_two_identities_answering_to_one_tid_is_not_admitted(self):
+        # Each brackets the other, so each denies the other and nothing
+        # survives: that is a denial, not the ambiguity status, which needs
+        # two *clean* brackets and no observation set can produce it.
         both = self.obs + [observation(0, 1, ticks=2), observation(99, 100, ticks=2)]
         self.assertEqual(self.lifetimes(both).classify(11, 10, 20)[0], "contradicted")
+        self.assertEqual(self.lifetimes(both).resolve(11, 10, 20), (None, []))
 
     def test_one_denied_identity_beside_one_clean_one_still_admits_the_clean_one(self):
         # Pins the original `resolve` behaviour the wrapper must preserve: a

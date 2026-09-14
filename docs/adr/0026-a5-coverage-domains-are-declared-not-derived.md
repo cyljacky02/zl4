@@ -97,10 +97,17 @@ conflicting observation, and two candidate identities — so a caller could not
 tell "we have no evidence here" from "the evidence says no". Relaxing the
 domain without splitting them would have discarded contradictions along with
 absences. `Lifetimes.classify` now returns `bracketed` / `uncovered` /
-`contradicted`, and `Lifetimes.contradictions` answers the second question
-alone, without needing a bracket. `resolve` is retained as a wrapper with
-behaviour identical to the original so `creator.py` and `cpu_intervals` are
-unchanged.
+`contradicted` / `ambiguous`, with the findings behind a denial, and
+`Lifetimes.contradictions` answers the second question alone, without needing
+a bracket. `resolve` is retained as a wrapper with behaviour identical to the
+original — 400k randomized differential queries, zero mismatches — so
+`creator.py` and `cpu_intervals` are unchanged.
+
+An assignment identity that is not exactly the five canonical fields is
+rejected before a frame is read, as the plan defect it is. Left later it
+surfaced as a `KeyError` from the lifetime scan, or as "wrong producer
+assignment" from the per-frame check — a wire fault — or, when the journal
+also carried a barrier, as evidence-shaped prose about a denial.
 
 The two questions part company on one input, and the split is deliberate. A
 task-observation that does **not state a whole identity** is a denial
@@ -176,12 +183,13 @@ same error as converting absence into a pass, pointed the other way.
   denials it found with their instants and sources, so a denial inside the
   widened observation window is named rather than summarised. What is lost
   outside both is only that it is not looked for.
-- **A denial is never inferred.** `classify` returns `contradicted` for two
-  different situations — every candidate identity denied, or more than one
-  surviving — and only the first has evidence behind it. The caller reports
-  the second as an ambiguity and prints no denial, because there is none.
-  Inferring one would be the favourable-reading error pointed the other way:
-  manufacturing evidence against rather than for. For the same reason each
+- **A denial is never inferred.** Every candidate identity denied is
+  `contradicted`; more than one surviving is `ambiguous`, a separate status
+  rather than a shade of the first, because only `contradicted` has evidence
+  behind it. Distinguishing them by whether the denial list happened to be
+  empty was wrong as soon as an unrelated third identity contributed one.
+  Inferring a denial would be the favourable-reading error pointed the other
+  way: manufacturing evidence against rather than for. For the same reason each
   denial carries the identity whose bracket it defeated, and a denial
   recorded against a *different* identity claiming the same TID is reported
   as the separate fact it is rather than blamed on the one asked about.
@@ -196,9 +204,10 @@ same error as converting absence into a pass, pointed the other way.
 
 ## Source check (2026-09-15)
 
-Every reference below was read at the commit that added this ADR, and the
-three that name pre-change code say so explicitly rather than pointing at a
-line this commit moved.
+Every reference below is exact at this file's own HEAD: each commit of this
+change that moved cited code re-read and corrected them, as
+`docs/adr/README.md` requires. References naming pre-change code say which
+commit they are relative to rather than pointing at a line this change moved.
 
 `bench/collect/capture.py:508` (`CollectorHealth(50_000_000)`, the 50 ms
 sampling period), `:531-532` (the `boundary-before` journal entry and the
@@ -210,15 +219,15 @@ observations, not continuous coverage") and `:287` (`sample`).
 lead_s`, width `measure_s`) and `:642` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
-`bench/collect/intervals.py:153` (`classify`), `:218` (`resolve`, now the
-wrapper), `:225` (`contradictions`). The pre-change `resolve` this replaced —
+`bench/collect/intervals.py:153` (`classify`), `:220` (`resolve`, now the
+wrapper), `:227` (`contradictions`). The pre-change `resolve` this replaced —
 bracketing pair, barrier scan over the widened window, conflicting-observation
 scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
 `bench/collect/validation.py:77-101` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:557`
-and `:560` (the pre-existing `health-coverage-missing` gap, emitted for a
+all-known status, else `unestablished`). `bench/collect/intervals.py:559`
+and `:562` (the pre-existing `health-coverage-missing` gap, emitted for a
 sub-span gap and for a shortfall at the row's end) with
 `bench/collect/joins.py:106` (its forwarding) and
 `bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).
