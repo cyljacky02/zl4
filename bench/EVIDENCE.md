@@ -1127,7 +1127,10 @@ denial, and `Lifetimes.contradictions` answers for spans never bracketed.
 `resolve` is a wrapper whose behaviour is unchanged, so the CPU and creator
 joins read exactly what they read before; a randomized differential test in
 the suite compares it against a transcription of the pre-change
-implementation, so a future drift fails rather than passing silently.
+implementation, so a future drift fails rather than passing silently. The
+test asserts a floor on how often each outcome is reached: its first
+generator bracketed under 1% of trials, comparing two functions that both
+answered "uncovered", and two real behaviour changes passed it.
 One input separates the two: an observation that does **not** state a whole
 identity is a denial inside a bracket, where it defeats the bracket's own
 assertion that nothing changed, and is only absent evidence over a bare span,

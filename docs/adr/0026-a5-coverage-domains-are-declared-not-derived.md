@@ -102,7 +102,10 @@ absences. `Lifetimes.classify` now returns `bracketed` / `uncovered` /
 a bracket. `resolve` is retained as a wrapper with behaviour identical to the
 original, pinned by a randomized differential test in the suite that compares
 it against a transcription of the pre-change implementation, so `creator.py`
-and `cpu_intervals` are unchanged.
+and `cpu_intervals` are unchanged. That test asserts a floor on how often each
+outcome is reached, because its first generator bracketed under 1% of trials
+and so compared two functions both answering "uncovered" -- passing while
+pinning nothing.
 
 An assignment identity that is not exactly the five canonical fields is
 rejected before a frame is read, as the plan defect it is. Left later it
