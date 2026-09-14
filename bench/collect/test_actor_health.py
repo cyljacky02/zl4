@@ -228,6 +228,30 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
                          lifetimes(brackets=((0, 1), (30, 31))), CoverageDomain(40, 60))
 
+    def test_a_denial_is_reported_as_a_denial_even_when_the_row_is_unwatched(self):
+        # Absence and denial are both fatal, but only one is a statement
+        # about this producer. Asking the whole-row bracket first would
+        # report a barrier sitting inside an unwatched row as "uncovered"
+        # and lose the instant and source that name it.
+        barrier = [event(30, "pid=43", name="sched:sched_process_exit")]
+        with self.assertRaisesRegex(ValueError, r"contradicted.*lifetime-barrier at 30"):
+            decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+                         Lifetimes([], barrier), CoverageDomain(20, 30))
+        # With the row bracketed the denial still wins, and still carries
+        # where it was found rather than a bare status word.
+        with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 30 \(script.stdout:30\)"):
+            decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+                         lifetimes(brackets=((15, 16), (34, 35)), events=barrier),
+                         CoverageDomain(20, 30))
+
+    def test_a_proxy_header_naming_another_task_is_rejected_without_health_rows(self):
+        header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "pid": 7, "tid": 8}
+        with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
+            decode_proxy(wire([header], PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0,
+                         lifetimes(), DOMAIN)
+
     def test_an_empty_journal_still_owes_the_whole_row_lifetime(self):
         # A journal with no frames must not skip A5's row obligation by
         # having nothing to check: the whole-row bracket is demanded off the

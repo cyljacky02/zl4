@@ -239,20 +239,28 @@ def _source(reference):
     return "%s:%s" % (reference.get("file"), reference.get("line"))
 
 
-def _admit(observations, assignment, lifetimes, pid, tid, flags, domain):
+def _admit(observations, assignment, lifetimes, producer, flags, domain):
     """The shared tail of both decoders, in the order the three rules run.
 
-    The whole-row lifetime is demanded first and unconditionally, off the
+    Retraction goes first. A denial and an absence are both fatal, but only
+    one of them is a statement about this producer, and whichever runs first
+    is the one the abort reports -- so asking the whole-row bracket first
+    would report a barrier sitting inside an unwatched row as "uncovered"
+    and lose the instant and source that name it.
+
+    The whole-row lifetime is then demanded unconditionally, off the
     assignment rather than off anything the wire said, so a journal that
-    emitted nothing cannot skip A5's row obligation by having no frames to
-    check. Retraction runs next over whatever span the journal does occupy.
-    Only then is anything admitted.
+    emitted nothing cannot discharge A5's row obligation by having no frames
+    to check. `producer` is the last decoded frame, or the proxy header, and
+    is None exactly when there is nothing to admit.
     """
+    if observations:
+        _retract(assignment, lifetimes, observations[0]["at"], observations[-1]["at"])
     _bracket(assignment["identity"], lifetimes, domain.begin_ns, domain.end_ns)
     if not observations:
         return []
-    _retract(assignment, lifetimes, observations[0]["at"], observations[-1]["at"])
-    return _intervals(observations, assignment, lifetimes, pid, tid, flags, domain)
+    return _intervals(observations, assignment, lifetimes,
+                      producer["pid"], producer["tid"], flags, domain)
 
 
 def _intervals(observations, assignment, lifetimes, pid, tid, flags, domain):
@@ -336,9 +344,7 @@ def decode_actor(stream, assignment, epoch, lifetimes, domain):
                              "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
                              "ref": ref, "raw": row})
         previous = row
-    identity = assignment["identity"]
-    pid, tid = (previous["pid"], previous["tid"]) if previous else (identity.get("tgid"), identity.get("tid"))
-    return _admit(observations, assignment, lifetimes, pid, tid, flags, domain)
+    return _admit(observations, assignment, lifetimes, previous, flags, domain)
 
 
 def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
@@ -358,6 +364,10 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
             header.get("version") != 1 or header.get("clock") != "MONOTONIC" or
             run_id is None or header.get("run_id") != run_id or header.get("worker") != worker):
         raise ValueError("proxy producer binding")
+    # The header is the wire's only statement of who wrote it, so it is
+    # checked against the assignment here rather than once per health row: a
+    # wire carrying none would otherwise name any task it liked unchallenged.
+    _assigned(assignment, header["pid"], header["tid"])
     observations, previous = [], None
     phases = set("loop_entry wait_enter wait_return wait_error copy_error iteration_end loop_exit ring_unusable submit_error worker_stopped worker_init_failed".split())
     for row, ref in frames[1:]:
@@ -380,7 +390,6 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
                          any(progress[k] < previous["progress"][k] for k in PROGRESS) or
                          any(errors[k] < previous["counters"][k] for k in PROXY_ERRORS)):
             raise ValueError("proxy observation regression")
-        _assigned(assignment, header["pid"], header["tid"])
         observations.append({"at": row["monotonic_ns"], "errors": errors,
                              "progress": progress["cqes"], "unexpected_error": row["phase"] in
                              ("copy_error", "ring_unusable", "submit_error", "worker_init_failed") or
@@ -388,7 +397,7 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
                               ("SignalInterrupt", "CompletionQueueOvercommitted")),
                              "raw": row, "ref": ref})
         previous = row
-    return _admit(observations, assignment, lifetimes, header["pid"], header["tid"], flags, domain)
+    return _admit(observations, assignment, lifetimes, header, flags, domain)
 
 
 # `clip` is deliberately gone. It narrowed already-bound intervals after the

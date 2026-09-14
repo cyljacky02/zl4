@@ -434,14 +434,18 @@ class LifetimeClassificationTests(unittest.TestCase):
     def test_one_denied_identity_beside_one_clean_one_still_admits_the_clean_one(self):
         # Pins the original `resolve` behaviour the wrapper must preserve: a
         # denial recorded against an identity the TID does not resolve to is
-        # a statement about a different task. Each group's own bracket is
-        # what denies it, so the reuse row is placed inside the second
-        # group's window and outside the first's.
-        rows = [observation(0, 1), observation(99, 100),
-                observation(300, 301, ticks=2), observation(500, 501, ticks=2),
-                observation(400, 401, ticks=3)]
-        life = self.lifetimes(rows)
-        self.assertEqual(life.classify(11, 350, 450)[0], "contradicted")
+        # a statement about a different task. Both groups must genuinely
+        # bracket the interval or the branch is never entered, so the clean
+        # identity gets the *tighter* window (6..95) and the denied one the
+        # wider (1..99), with the breaker at 3 -- inside the wide window only.
+        clean = [observation(5, 6), observation(95, 96)]
+        other = [observation(0, 1, ticks=2), observation(99, 100, ticks=2)]
+        barrier = [event(3, "pid=11", name="sched:sched_process_exit")]
+        # The other identity really is denied over this same interval: on its
+        # own it brackets 1..99, which contains the barrier. So the branch
+        # under test is entered rather than the group being skipped.
+        self.assertEqual(self.lifetimes(other, barrier).classify(11, 10, 20)[0], "contradicted")
+        life = self.lifetimes(clean + other, barrier)
         status, identity, _ = life.classify(11, 10, 20)
         self.assertEqual((status, identity), ("bracketed", ID))
         self.assertEqual(life.resolve(11, 10, 20)[0], ID)

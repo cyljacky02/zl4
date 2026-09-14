@@ -1057,8 +1057,10 @@ decoders take an explicit `CoverageDomain`, which the runner constructs from
 arming. `decode_actor` and `decode_proxy` intersect each consecutive-
 observation pair with that domain **before** binding it to an external
 lifetime and admit only what survives; the post-hoc `clip` the runner used to
-apply is gone from that path, and `clip` itself now says it is not where the
-boundary lives. Contract §2 owes external attribution "for the whole row" and
+apply is deleted outright rather than left as an unused helper, since
+narrowing after binding cannot relax what the binding already demanded and
+keeping it invites the boundary back to the wrong place. Contract §2 owes
+external attribution "for the whole row" and
 §5 owes health "covering the request"; neither owes anything over the
 producer's own process lifetime, which is what the decoder had been demanding.
 
@@ -1115,10 +1117,27 @@ assertion that nothing changed, and is only absent evidence over a bare span,
 where there is no assertion to defeat. Without that split one failed procfs
 read anywhere in a capture would retract an unrelated row.
 
+Retraction is asked **before** the whole-row bracket. Both are fatal, but
+only one is a statement about this producer, and whichever runs first is the
+one the abort reports; asking the bracket first reported a barrier sitting
+inside an unwatched row as `uncovered` and lost the instant and source that
+named it. The raised message carries every finding's instant and source
+file/line, because the runner does not catch it and that message is the whole
+retained record of the denial reaching the A7 attempt.
+
 What this does not establish: no validation row, no A7 product decision, no
 measurement, and no positive health claim — actor intervals remain `unknown`
 absent a counter, so per-request component health stays `unestablished`
-however complete the coverage. Whole-row CPU attribution is a separate
+however complete the coverage. Nor does unblocking the decode unblock the
+row: `join_request` keys health on an assignment's exact identity and
+iterates every assignment the plan enrols — one per thread of every actor,
+plus the proxy and the collector — while `join_capture` decodes health only
+for non-proxy actors and only for the assignment matching
+`startswith(actor_id + ":")`, the actor's first TID. Every other assignment
+receives no health rows and contributes a full-row `health-coverage-missing`
+gap, so `blockers` cannot presently be empty on health grounds whatever a
+producer writes. That is a real remaining A5 gap, predating this change and
+neither widened nor closed by it. Whole-row CPU attribution is a separate
 obligation that `cpu_intervals` already carries over the same window and is
 untouched. The runner still selects an actor's assignment by
 `startswith(actor_id + ":")`, the actor's first TID rather than the one that
@@ -1225,7 +1244,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 315 tests with 14 Linux-only skips.
+Windows host the portable suite is 317 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
