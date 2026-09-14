@@ -5,7 +5,8 @@ file or verdict is involved.
 import copy
 import unittest
 
-from runner import validate, artifact_metadata, rr_generator_ids, actor_argv
+from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
+                    await_readiness)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -419,3 +420,43 @@ class ActorArgvOrdering(unittest.TestCase):
         for gate in (None, 9):
             built = actor_argv(["/b/bench", "rr", "127.0.0.1:8501"], "/o/h", gate)
             self.assertFalse(built[3].startswith("--"), built)
+
+
+class ReadinessRetry(unittest.TestCase):
+    """The readiness exchange retries a startup race; a warmup never does.
+
+    Observed on Ubuntu 6.8.0-134-generic: the collector's first exchange
+    reached the proxy before backend `bv1` was listening, the upstream connect
+    refused, and the client saw ConnectionResetError, aborting arming.
+    """
+
+    def test_succeeds_first_time(self):
+        self.assertEqual(await_readiness(lambda: None, 0, clock=lambda: 0), 1)
+
+    def test_retries_a_reset_then_succeeds(self):
+        calls = []
+
+        def exchange():
+            calls.append(1)
+            if len(calls) < 3:
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+        slept = []
+        self.assertEqual(
+            await_readiness(exchange, 10, clock=lambda: 0, sleep=slept.append), 3)
+        self.assertEqual(len(slept), 2)
+
+    def test_gives_up_at_the_deadline(self):
+        def exchange():
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        with self.assertRaises(TimeoutError) as caught:
+            await_readiness(exchange, 0, clock=lambda: 1, sleep=lambda _: None)
+        self.assertIn("never became ready", str(caught.exception))
+
+    def test_does_not_swallow_an_unrelated_error(self):
+        def exchange():
+            raise ValueError("echo payload mismatch")
+
+        with self.assertRaises(ValueError):
+            await_readiness(exchange, 10, clock=lambda: 0, sleep=lambda _: None)
