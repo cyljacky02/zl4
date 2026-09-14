@@ -474,7 +474,10 @@ def pin(pid, cpu, actor_id):
 
 
 class OwnedActors:
-    def __init__(self, output):
+    def __init__(self, output, epoch):
+        # The run epoch every actor journal is stamped with, so `decode_actor`
+        # can bind each journal to this declared run.
+        self.epoch = epoch
         self.output, self.children, self.streams, self.gates = Path(output), {}, [], {}
         self.argv = {}
         self.closed = False
@@ -502,7 +505,7 @@ class OwnedActors:
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
-                args = actor_argv(argv, health, read_fd, plan["epoch"])
+                args = actor_argv(argv, health, read_fd, self.epoch)
                 child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                          pass_fds=() if read_fd is None else (read_fd,))
                 if write_fd is not None:
@@ -717,7 +720,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
-    owned = OwnedActors(output)
+    owned = OwnedActors(output, plan["epoch"])
     actors = [os.getpid()]
     state = {"validation_row": False, "product_decision": "not-derived", "software_acquisition_complete": False,
              "operation": operation, "a7": {"attempt": None, "root": validation["root"], "classified": False}}
