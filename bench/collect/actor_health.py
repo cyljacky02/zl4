@@ -23,7 +23,7 @@ import re
 import stat
 import struct
 
-from intervals import BRACKETED, CONTRADICTED
+from intervals import BRACKETED
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -187,6 +187,20 @@ class CoverageDomain:
         return covered
 
 
+def _identity(assignment):
+    """The assigned task's identity, or a plan defect named as one.
+
+    Checked before any frame is read, because everything downstream indexes
+    these fields directly: a missing one would surface as a `KeyError` from
+    the lifetime scan, or as "wrong producer assignment" -- a wire fault --
+    from the per-frame check, and neither says what is actually wrong.
+    """
+    identity = assignment["identity"]
+    if not isinstance(identity, dict) or identity.keys() != IDENTITY_FIELDS:
+        raise ValueError("assignment identity must carry exactly the canonical fields")
+    return identity
+
+
 def _assigned(assignment, pid, tid):
     """Every frame must name the assigned task, inside the domain or not."""
     identity = assignment["identity"]
@@ -220,8 +234,6 @@ def _bracket(identity, lifetimes, begin, end):
     task nothing observed -- the favourable-reading error pointed the other
     way, and no more honest for pointing that way.
     """
-    if identity.keys() != IDENTITY_FIELDS:
-        raise ValueError("assignment identity must carry exactly the canonical fields")
     status, resolved, refs, denials = lifetimes.classify(identity["tid"], begin, end)
     if status == BRACKETED and resolved == identity:
         return refs
@@ -232,8 +244,6 @@ def _bracket(identity, lifetimes, begin, end):
         reason += "; denied here: " + own
     if other:
         reason += "; another identity claiming the TID was denied: " + other
-    if status == CONTRADICTED and not denials:
-        reason += "; more than one identity brackets it"
     raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, reason))
 
 
@@ -321,6 +331,7 @@ def decode_actor(stream, assignment, epoch, lifetimes, domain):
     lifetime and returned; see ADR-0026 for why the boundary sits here rather
     than in a `clip` applied afterwards.
     """
+    _identity(assignment)
     magic, flags, frames = stream.frames()
     if magic != ACTOR_MAGIC or not re.fullmatch(r"[0-9a-f]{32}", epoch):
         raise ValueError("actor wire/epoch required")
@@ -378,6 +389,7 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
 
     Same coverage domain rule as `decode_actor` (ADR-0026).
     """
+    _identity(assignment)
     magic, flags, frames = stream.frames()
     if magic != PROXY_MAGIC or not frames:
         raise ValueError("proxy wire required")

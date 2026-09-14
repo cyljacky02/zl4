@@ -249,19 +249,28 @@ class ActorHealthTests(unittest.TestCase):
                          lifetimes(brackets=((15, 16), (34, 35)), events=barrier),
                          CoverageDomain(20, 30))
 
-    def test_contradicted_with_nothing_denied_is_not_reported_as_a_denial(self):
-        # `classify` returns CONTRADICTED with an empty denial list only for
-        # an ambiguous TID, where nothing external denied anything. No
-        # observation set can currently produce it (see the note on the
-        # branch), so the message is pinned at the seam instead of through a
-        # fixture: inventing a denial here would be the favourable-reading
-        # error pointed the other way, and just as dishonest.
-        class Ambiguous:
-            def classify(self, tid, begin, end):
-                return "contradicted", None, [], []
+    def test_an_ambiguous_tid_is_not_reported_as_a_denial(self):
+        # A TID claimed by two clean brackets is `ambiguous`, not denied, and
+        # says so regardless of what an unrelated third identity's denial
+        # adds to the list. Gating that on an empty denial list, as this once
+        # did, made the two indistinguishable. No observation set can produce
+        # the status (see the note on the branch), so it is pinned at the
+        # seam; inventing a denial would be the favourable-reading error
+        # pointed the other way, and just as dishonest.
+        denial = [{"reason": "lifetime-barrier", "at_ns": 7, "identity": {"tid": 43},
+                   "source_refs": [{"file": "script.stdout", "line": 7}]}]
 
-        with self.assertRaisesRegex(ValueError, "more than one identity brackets it"):
-            actor_health._bracket(IDENTITY, Ambiguous(), 20, 25)
+        class Ambiguous:
+            def __init__(self, denials):
+                self.denials = denials
+
+            def classify(self, tid, begin, end):
+                return "ambiguous", None, [], self.denials
+
+        for denials in ([], denial):
+            with self.subTest(denials=len(denials)), \
+                    self.assertRaisesRegex(ValueError, r"\[20, 25\) is ambiguous"):
+                actor_health._bracket(IDENTITY, Ambiguous(denials), 20, 25)
 
     def test_a_denial_against_another_identity_is_not_blamed_on_this_one(self):
         # The assigned identity is never bracketed here; a different identity
@@ -292,10 +301,27 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          contested, CoverageDomain(20, 80))
 
-    def test_an_assignment_identity_with_stray_fields_is_a_plan_defect(self):
-        stray = {"actor_id": "victim", "identity": {**IDENTITY, "cgroup": "/"}}
+    def test_an_assignment_identity_that_is_not_the_canonical_five_is_a_plan_defect(self):
+        # Checked before a frame is read. A missing field used to reach the
+        # lifetime scan and surface as a KeyError, or the per-frame check and
+        # surface as "wrong producer assignment" -- a wire fault. A barrier in
+        # the journal span must not get to answer first either.
+        barrier = [event(30, "pid=43", name="sched:sched_process_exit")]
+        short = {k: v for k, v in IDENTITY.items() if k != "start_ticks"}
+        for name, identity in (("stray", {**IDENTITY, "cgroup": "/"}), ("missing", short)):
+            for label, life in (("clean", lifetimes()),
+                                ("denied", lifetimes(events=barrier))):
+                with self.subTest(identity=name, lifetimes=label), \
+                        self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
+                    decode_actor(wire([actor(), actor(2, 40, "finish")]),
+                                 {"actor_id": "victim", "identity": identity},
+                                 EPOCH, life, DOMAIN)
         with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
-            decode_actor(wire([actor()]), stray, EPOCH, lifetimes(), DOMAIN)
+            decode_proxy(wire([{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                                "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                                "pid": 42, "tid": 43}], PROXY_MAGIC),
+                         {"actor_id": "victim", "identity": short}, list(range(16)), 0,
+                         lifetimes(), DOMAIN)
 
     def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
         # The barrier sits outside the declared row but inside the bracket

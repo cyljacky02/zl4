@@ -1096,15 +1096,16 @@ reading favourably:
   with their instants and sources, so a denial inside the widened observation
   window is named rather than summarised. This is not a full-capture audit of
   the thread.
-- A denial is never inferred. `classify` returns `contradicted` both when
-  every candidate identity was denied and when more than one survived, and
-  only the first has evidence behind it; the second is reported as an
-  ambiguity with no denial printed, because there is none. Inferring one
-  would be the favourable-reading error pointed the other way. That branch is
-  unreachable for any observation the sampler can write — the argument, and
-  the `before <= after` assumption it rests on that nothing validates, are
-  recorded at it — and is kept because falling through would silently admit a
-  candidate.
+- A denial is never inferred. Every candidate identity denied is
+  `contradicted`; more than one surviving is `ambiguous`, a separate status
+  and not a shade of the first, because only `contradicted` has evidence
+  behind it. Telling them apart by whether the denial list happened to be
+  empty was wrong as soon as an unrelated third identity contributed one.
+  Inferring a denial would be the favourable-reading error pointed the other
+  way. The ambiguous branch is unreachable for any observation the sampler
+  can write — the argument, and the `before <= after` assumption it rests on
+  that nothing validates, are recorded at it — and is kept because falling
+  through would silently admit a candidate.
 - Absence and shortfall were **already** fail-closed and remain so through
   the same two gates: `join_request` emits a blocking `health-coverage-
   missing` gap for every uncovered sub-span of the row per assignment, which
@@ -1144,9 +1145,11 @@ asked about. Findings ride every exit from `classify`, the successful one
 included: a caller can be handed a `bracketed` answer naming an identity
 other than the one it asked about, and the findings against the identity it
 did ask about are then the only record that a denial happened at all. An
-assignment identity carrying anything but the five canonical fields is
-rejected as the plan defect it is, rather than failing the dict comparison
-and reading as "bracketed to another identity".
+assignment identity that is not exactly the five canonical fields is rejected
+before a frame is read, as the plan defect it is: left later it surfaced as a
+`KeyError` from the lifetime scan, as "wrong producer assignment" from the
+per-frame check — a wire fault — or, when the journal also carried a barrier,
+as evidence-shaped prose about a denial.
 
 Retraction is asked **before** the whole-row bracket. Both are fatal, but
 only one is a statement about this producer, and whichever runs first is the
