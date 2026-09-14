@@ -504,6 +504,12 @@ collection until callback exit or process death; there is no public operation
 that releases just the lease. This is ordinary Zig borrowed-lifetime safety,
 not protection from unsafe pointer casts or arbitrary same-UID tampering.
 
+`withNewRawWriter` is the exclusive-create (`O_EXCL`) variant of
+`withRawWriter` with identical lease, terminal-state and file-type checks;
+`raw-import` uses it so a name already present is refused under the lease
+rather than appended. A copy that fails midway leaves the name occupied, so the
+runner aborts the attempt causally instead of retrying into it.
+
 Each attempt creates `.raw-freeze.lock` before publishing its manifest. Linux
 `flock` locks its open file description across processes. The regular,
 single-link inode records its own and its attempt directory's device/inode
@@ -613,7 +619,8 @@ This is not A5/B6/A6 completion. It reads no namespace handles, capabilities,
 effective affinity, boot identity or actual ring-creator provenance. It does not
 observe scheduler intervals, component health, or live notification history.
 An independently authenticated host reference producer/verifier now exists in
-`bench/collect/host_reference.py`; surviving proxy publication remains absent.
+`bench/collect/host_reference.py`; surviving proxy publication is the
+`worker-<n>.live` journal (`src/evidence_live.zig`), consumed by the runner.
 This implementation is exercised only with injected reference fixtures, so full
 integration remains blocked on trusted host provisioning and source-matched
 Linux validation.
@@ -702,8 +709,10 @@ probe and archives it. `preflight` (also spelled `--preflight`) still exits 2
 because complete prerequisites are missing. `capture` exit 0 means transport
 checks completed only; `validation_ready` is always false. There is no usable
 exact-binary descriptor in this increment and no unused publisher is added.
-**Initial actor scheduling state and component progress remain missing, so
-whole-interval A5 coverage remains incomplete even after a clean capture.**
+**Initial actor scheduling state remains missing, so whole-interval A5
+coverage remains incomplete even after a clean capture; component progress is
+now produced by the `--health-journal` actor producer and decoded by the
+runner, not by this CLI path.**
 Scheduling plus liveness is not component health. io_uring kernel completion
 history is kernel-only: it is neither version-matched charged-page accounting,
 userspace slot/pin release, nor full A6 hard-stop pending-notification history.
@@ -718,7 +727,8 @@ zig build test-collect
 
 `zig build test` also runs this portable suite (host `python` on Windows,
 `python3` elsewhere). On Windows/Python 3.12.10/Zig 0.16.0, the injected suite
-and `zig build test-collect` each executed 35 tests, zero skips. These fixtures
+and `zig build test-collect` each executed 35 tests, zero skips (dated: the
+suite has since grown; the current count is in the integration section). These fixtures
 exercise parser failures, loss, timeout/interrupt/spawn cleanup, retained
 namespace handles, PID reuse, actor death, exclusive output, and positive and
 negative synthetic selftest inputs. Passing them does **not** prove live
@@ -825,7 +835,8 @@ is consumed by the runner through the strict live reader; this CLI path has
 no live input of its own. No A6 dummy publisher was added. There
 is no A7 admission, Task 4 readiness, host qualification or live Linux result.
 Portable Python discovery and existing `zig build test-collect` each executed
-89 tests with zero skips on this Windows host. These include injected join,
+89 tests with zero skips on this Windows host (dated; see the integration
+section for the current count). These include injected join,
 reuse/loss/ambiguity and source-gap fixtures only. The existing host-preflight
 build wiring was not changed here: the parent must ensure its separately
 one-run-authorized diagnostic cannot repeat on future correctness dispatches.
@@ -899,9 +910,15 @@ Two runner defects this integration corrected: the runner looked for
 `<actor>.live` where the proxy writes `worker-<n>.live`, and it never adapted
 the RR exports into request joins (the join plan lacked the `role`/`wire_id`
 fields the adapter requires), so `request-source-implementation_missing` was
-unconditional. Requests observed outside the declared measurement window are
-excluded from joins and counted in `runner-gaps.json`; the complete export is
-retained raw.
+unconditional. Requests that begin or complete outside the declared measurement window
+are excluded from the A5 request join and counted under `notes` in
+`runner-gaps.json` (not `gaps`: every closed-loop connection produces a
+straddling request, so blocking on them would be wrong); the complete export
+is retained raw and is what A8 judges, including its deadline violations. A
+future typed A5 verifier must decide how straddling requests are attributed;
+nothing here decides it. RR generators may run until the row's precommitted
+`harness_deadline_s` from measurement start; one still running then is a
+recorded gap.
 
 `test.yml` runs the store and CLI Linux fixtures as required steps that fail
 on any skip, then builds the CLI and runs the Python suite with
@@ -912,7 +929,8 @@ both a skip and its absence fail the job; exact-HEAD run identities belong in
 the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
-that the decode result, not the capture record, reaches the joins.
+that the decode result, not the capture record, reaches the joins. On this
+Windows host the portable suite is 247 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
@@ -942,8 +960,11 @@ process's view except the one the operation changes. Both are checked against
 the plan before anything starts and again against the observed effective view
 before the swap. The swap uses the silent-peer +15/+30 bound as a harness
 deadline for rollback; the contract states none and `RollbackParams` carries
-none, so that bound is **not row-precommitted** and a contract amendment (§4)
-is needed before a rollback row's timing can be judged. Pending references are retained as `unknown`; nothing infers
+none, so that bound is **not row-precommitted**, and the same inheritance
+means the old proxy receives the silent-peer **+15 s hard stop** if it has not
+drained, where §4 names only "the existing config-and-restart path". A
+contract amendment (§4) must decide both the rollback deadline and whether a
+hard stop is admissible in a rollback row before one can be judged. Pending references are retained as `unknown`; nothing infers
 release from process death, and neither operation claims immediate release of
 already pending pins. `recover_from_live` now requires the typed proof; the
 injected `supervise_recovery` seam keeps `test-seam-only` for lifecycle
@@ -1033,7 +1054,9 @@ per-row records above (sections 2 and 6), and issue #77 lists
 unprivileged `RLIMIT_MEMLOCK` behaviour among its required decision evidence,
 so every row whose meaning depends on refusal-path or memlock provenance stays
 unestablished until those runs happen. Recording an observation does not
-establish a row.
+establish a row. (The "A6 publication and conservative verifier" above are the
+producer and the runner-side live-journal reader/replay; there is no typed A7
+verifier for `a6.hardstop_history`, so no attempt can hold it `present`.)
 Neither current artifacts nor passing recorder tests can substitute for these
 measurements.
 

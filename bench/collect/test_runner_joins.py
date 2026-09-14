@@ -32,7 +32,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
     def decode_events(self, out, report):
         self.calls.append("decode")
         (out / "events.jsonl").write_text('{"event":"sched:sched_switch"}\n')
-        return {"decode_complete": True, "loss_free_observed": False, "event_count": 1, "parse_errors": 0}
+        self.decoded = {"decode_complete": True, "loss_free_observed": False, "event_count": 1, "parse_errors": 0}
+        return self.decoded
 
     def test_decode_precedes_every_join_and_its_result_is_what_emit_joins_receives(self):
         seen = {}
@@ -52,7 +53,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
                 mock.patch.object(runner, "read_health", return_value="stream"), \
                 mock.patch.object(runner, "decode_actor", return_value=["interval"]), \
                 mock.patch.object(runner, "clip", side_effect=lambda intervals, b, e: intervals), \
-                mock.patch.object(runner, "read_live", return_value={"kind": "live"}), \
+                mock.patch.object(runner, "read_live", return_value={"frames": []}), \
+                mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
                 mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
             decoded, joined, gaps, notes, rr_evidence = runner.join_capture(
                 self.out, self.plan, self.joins, {"perf": "/usr/bin/perf"}, {"attempts": []},
@@ -60,9 +62,11 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertEqual(self.calls[:2], ["decode", "lifetimes"])
         self.assertEqual(self.calls[-1], "emit")
         self.assertEqual(seen["events"][0]["event"], "sched:sched_switch")
-        self.assertIs(seen["decoded"], decoded)
+        self.assertIs(seen["decoded"], self.decoded)
+        self.assertIs(decoded, self.decoded)
         self.assertFalse(seen["decoded"]["loss_free_observed"])
-        self.assertEqual(seen["kwargs"]["live_journal"], [{"kind": "live"}])
+        self.assertEqual(seen["kwargs"]["live_journal"], [{"kind": "replayed"}])
+        self.assertIsNone(seen["kwargs"]["host_reference"])
         self.assertEqual(len(seen["kwargs"]["health"]), 5)
         self.assertEqual(rr_evidence, {})
         reasons = sorted(g["reason"] for g in gaps)
@@ -72,6 +76,29 @@ class JoinCaptureWiringTests(unittest.TestCase):
         persisted = json.loads((self.out / "runner-gaps.json").read_text())
         self.assertEqual(persisted["gaps"], gaps)
         self.assertEqual(joined["gaps"][0]["reason"], "health-coverage-missing")
+
+    def test_default_decode_is_the_capture_module_and_a_bad_live_wire_is_an_incomplete_row(self):
+        seen = {}
+
+        def emit_joins(out, decoded, plan, **kwargs):
+            seen["decoded"] = decoded
+            seen["live"] = kwargs["live_journal"]
+            seen["attestation"] = (kwargs["host_reference"], kwargs["authenticate"], kwargs["reference_context"])
+            return {"gaps": []}
+
+        with mock.patch.object(runner.capture, "decode_events", side_effect=self.decode_events) as default_decode, \
+                mock.patch.object(runner, "Lifetimes", return_value="lifetimes"), \
+                mock.patch.object(runner, "read_health", return_value="stream"), \
+                mock.patch.object(runner, "decode_actor", return_value=[]), \
+                mock.patch.object(runner, "read_live", side_effect=ValueError("torn live wire")), \
+                mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
+            decoded, joined, gaps, notes, rr_evidence = runner.join_capture(
+                self.out, self.plan, self.joins, {"perf": "perf"}, {}, host_reference={"reference": 1},
+                authenticate="verifier", reference_context={"ctx": 1})
+        default_decode.assert_called_once()
+        self.assertIs(seen["decoded"], self.decoded)
+        self.assertEqual(seen["live"], [{"kind": "live-journal-incomplete", "reason": "torn live wire"}])
+        self.assertEqual(seen["attestation"], ({"reference": 1}, "verifier", {"ctx": 1}))
 
     def test_missing_live_producer_is_an_error_not_an_empty_stream(self):
         (self.out / "worker-0.live").unlink()

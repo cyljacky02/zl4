@@ -21,6 +21,7 @@ a changed configuration; or the accepted four-slot artifact with the same
 configuration) and say nothing about production defaults or pending pins.
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -41,8 +42,8 @@ from recovery import recover_from_live, verified_echo, Deadlines
 from actor_health import read as read_health, decode_actor, clip
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
-from live_journal import read as read_live
-from host_reference import HmacSigner, _unique_object
+from live_journal import read as read_live, lifecycle as live_lifecycle
+from host_reference import HmacSigner, verify as verify_reference, _unique_object
 from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
@@ -186,7 +187,9 @@ def validate(plan):
     try:
         tag, generator_ids = rr_generator_ids(row_spec)
         placement = row_spec["placement"]
-        settle = row_spec["shape"]["settle_s"]
+        shape = row_spec["shape"]
+        settle, duration, harness_deadline, warmups = (shape["settle_s"], shape["duration_s"],
+                                                       shape["harness_deadline_s"], shape["byte_verified_warmup_exchanges"])
         required = row_spec["required_evidence"]
         contender = row_spec["contender"]
         zerocopy_min = row_spec["config"]["zerocopy_min"]
@@ -196,6 +199,15 @@ def validate(plan):
         raise ValueError("row placement must be the contract CPU assignment")
     if settle != plan["settle_s"]:
         raise ValueError("row settle_s disagrees with the plan")
+    # The measurement window is the row's precommitted duration, not a plan
+    # choice: a shorter or longer run is a different measurement and may not be
+    # published as an attempt of this row.
+    if type(duration) is not int or plan["measure_s"] != duration:
+        raise ValueError("measure_s must equal the row's precommitted duration_s")
+    if type(harness_deadline) is not int or plan["lead_s"] + plan["measure_s"] + plan["tail_s"] > harness_deadline:
+        raise ValueError("trace brackets plus measurement must fit the row's harness_deadline_s")
+    if type(warmups) is not int or warmups < 0:
+        raise ValueError("row byte_verified_warmup_exchanges must be an exact count")
     expected_tag = WORKLOAD_FOR_OPERATION.get(operation)
     if expected_tag is not None and tag != expected_tag:
         raise ValueError("operation %s requires a %s workload row" % (operation, expected_tag))
@@ -227,7 +239,8 @@ def validate(plan):
         name = actor.get("actor_id")
         if not isinstance(name, str) or not name or any(c not in SAFE for c in name) or name in names:
             raise ValueError("unique safe actor id required")
-        if name in RESERVED_ACTOR_IDS or any(name.startswith(p) for p in RESERVED_ACTOR_PREFIXES):
+        if (name in RESERVED_ACTOR_IDS or any(name.startswith(p) for p in RESERVED_ACTOR_PREFIXES)
+                or name.endswith(REPLACEMENT_SUFFIX)):
             raise ValueError("actor id collides with a runner artifact name: " + name)
         names.add(name)
         role = actor.get("role")
@@ -426,9 +439,21 @@ class OwnedActors:
         return child
 
     def adopt(self, name, child):
-        """Own a process another owned seam handed back (the replacement)."""
+        """Own a process another owned seam handed back (the replacement).
+
+        After close() the roster is final: a late arrival is stopped at once
+        rather than left listening on the service port.
+        """
         if name in self.children:
             raise ValueError("duplicate owned child: " + name)
+        if self.closed:
+            try:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)
+            finally:
+                self.late = getattr(self, "late", []) + [name]
+            return
         self.children[name] = child
 
     def release_generators(self):
@@ -534,7 +559,8 @@ def collect_requests(output, plan, joins, gaps, notes):
     return requests, rr_evidence
 
 
-def join_capture(output, plan, joins, report, observer_capture, *, late_generators=(), decode_events=None):
+def join_capture(output, plan, joins, report, observer_capture, *, late_generators=(), decode_events=None,
+                 host_reference=None, authenticate=None, reference_context=None):
     """Decode the perf capture first, then join every producer over it.
 
     `events.jsonl` and the transport verdict exist only after the decode step,
@@ -559,15 +585,21 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
     if not proxy_path.exists():
         raise ValueError("missing proxy live producer")
-    # The live proxy wire is consumed by its strict reader; it is also the
-    # A6 source passed to joins. No actor-wire decoder may parse it.
-    live = [read_live(proxy_path, output / "live-journal.bin")]
+    # The live proxy wire is consumed by its strict reader and replayed; it is
+    # also the A6 source passed to joins. No actor-wire decoder may parse it. A
+    # wire that does not read or replay is an explicit incomplete row, never
+    # an accepted empty history.
+    try:
+        live = [live_lifecycle(read_live(proxy_path, output / "live-journal.bin"))]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        live = [{"kind": "live-journal-incomplete", "reason": str(exc)}]
     runner_gaps, runner_notes = [], []
     for name in late_generators:
         runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
     requests, rr_evidence = collect_requests(output, plan, joins, runner_gaps, runner_notes)
     joined = emit_joins(output, decoded, joins, health=decoded_health, requests=requests, live_journal=live,
-                        creator_observation=observer_capture)
+                        creator_observation=observer_capture, host_reference=host_reference,
+                        authenticate=authenticate, reference_context=reference_context)
     # Runner-side gaps are retained beside the join gaps so the raw set
     # carries them; the summary file itself is not raw evidence.
     capture.durable_json(output / "runner-gaps.json", {"gaps": runner_gaps, "notes": runner_notes})
@@ -884,22 +916,26 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 recovered = join_recovery()
             state["released"] = released
             state["join_plan"] = joins
-            # An RR export is written at generator exit. Give every RR generator
-            # the trace tail to finish on its own; one still running when its
-            # stdout is read is a recorded gap, and killing it later destroys
-            # its only A8 source, which the store then classifies as absent.
+            # An RR export is written at generator exit. Every RR generator may
+            # run until the row's precommitted harness deadline, measured from
+            # the measurement start; one still running then is a recorded gap,
+            # and killing it later destroys its only A8 source, which the store
+            # then classifies as absent.
             late = []
-            deadline = time.monotonic() + plan["tail_s"]
+            row_shape = validation["row_specs"][validation["row_ordinal"]]["shape"]
+            deadline_ns = joins["begin_ns"] + int(row_shape["harness_deadline_s"] * 1e9)
             for actor in plan["actors"]:
                 if actor["role"] == "generator" and actor.get("mode") == "rr":
                     try:
-                        owned.children[actor["actor_id"]].wait(timeout=max(0.0, deadline - time.monotonic()))
+                        owned.children[actor["actor_id"]].wait(timeout=max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9))
                     except subprocess.TimeoutExpired:
                         late.append(actor["actor_id"])
             # Consume only the files produced by this capture.  In particular, do
             # not turn a missing stream into an empty (and therefore clean) stream.
             decoded, joined, runner_gaps, runner_notes, rr_evidence = join_capture(
-                output, plan, joins, report, observer.capture, late_generators=late)
+                output, plan, joins, report, observer.capture, late_generators=late,
+                host_reference=reference, reference_context=context,
+                authenticate=partial(verify_reference, verifier=verifier) if verifier is not None else None)
             state["decode"] = {k: decoded.get(k) for k in ("decode_complete", "loss_free_observed", "event_count", "parse_errors")}
             state["joins"] = joined
             state["runner_gaps"] = runner_gaps
@@ -927,7 +963,9 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                     collect_and_classify(rr_evidence)
                 except Exception as exc:
                     # A failed freeze must still end the attempt causally, or the
-                    # row is stranded non-terminal and cannot be repaired.
+                    # row is stranded non-terminal and cannot be repaired; and it
+                    # is never software completion.
+                    state["software_acquisition_complete"] = False
                     state["error"] = state.get("error") or (type(exc).__name__ + ": " + str(exc))
                     state["a7"]["collect_error"] = type(exc).__name__ + ": " + str(exc)
                     if session.terminal is None:

@@ -31,7 +31,7 @@ def row_spec(workload, slots=8, zerocopy_min=16384, required=None):
     return {"family": "safety", "comparison": "none", "comparison_set": 1, "role": "standalone",
             "shape": {"workload": workload, "backend_listeners": 2, "fresh_proxy": True, "fresh_arena": True,
                       "fresh_backends": True, "byte_verified_warmup_exchanges": 1, "warmup_s": 5, "settle_s": 5,
-                      "duration_s": 15, "harness_deadline_s": 60, "rotation": "none"},
+                      "duration_s": 10, "harness_deadline_s": 60, "rotation": "none"},
             "contender": contender, "threshold_semantics": "shape_declared",
             "config": {"workers": 1, "buffers": 8192, "buffer_size": 32768, "recv_high": 524288,
                        "zerocopy": bool(zerocopy_min), "zerocopy_min": zerocopy_min, "recv_bundle": False,
@@ -159,6 +159,15 @@ class RunnerContractTests(unittest.TestCase):
         plan["validation"]["row_specs"][0]["shape"]["settle_s"] = 4
         self.rejects(plan, "settle_s")
         plan = base()
+        plan["measure_s"] = 9
+        self.rejects(plan, "precommitted duration_s")
+        plan = base()
+        plan["validation"]["row_specs"][0]["shape"]["harness_deadline_s"] = 11
+        self.rejects(plan, "harness_deadline_s")
+        plan = base()
+        plan["validation"]["row_specs"][0]["shape"]["byte_verified_warmup_exchanges"] = "1"
+        self.rejects(plan, "warmup_exchanges")
+        plan = base()
         plan["validation"]["row_specs"][0]["contender"] = "zc4"
         self.rejects(plan, "contender layout")
         plan = base()
@@ -202,7 +211,7 @@ class RunnerContractTests(unittest.TestCase):
         self.rejects(plan, "config_source")
 
     def test_actor_ids_cannot_shadow_runner_artifacts(self):
-        for name in ("collector", "perf", "worker-0", "recovery", "process", "live-x"):
+        for name in ("collector", "perf", "worker-0", "recovery", "process", "live-x", "p-replacement"):
             plan = base()
             plan["actors"][4]["actor_id"] = name
             plan["actors"][2]["backend_id"] = plan["actors"][2]["listener"] = name
