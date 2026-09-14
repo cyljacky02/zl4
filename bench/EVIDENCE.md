@@ -803,20 +803,29 @@ names. Four separate findings, all corrected here:
    `trace_fields` and `intervals.payload` never fall back to the rendering for
    them, so a rendering this collector cannot derive is not parsed out of bytes
    the observed process chose. Yielding nothing is fail-closed only where a
-   missing field costs something: the switch chain reports `malformed-switch`,
-   but the lifetime barriers and the newborn scan read a missing field as "no
-   barrier", which is favourable — so `cpu_intervals` reports any other
-   underivable record of these events as `underivable-rendering`, and that
-   reason gates the row. That report is deliberately **not** gated on the
-   measurement window, because the consumers it protects are not: the barrier
-   scan spans the whole procfs bracket, which extends past both ends, and the
-   newborn scan has no lower bound. Version-specific fields are optional for
+   missing field costs something, and mostly it does not: the lifetime
+   barriers and the newborn scan read a missing field as "no barrier", and the
+   off-CPU transition map simply loses the transition. So `cpu_intervals`
+   reports **every** underivable record of these events as
+   `underivable-rendering`, and that reason gates the row. That report is
+   deliberately gated on **neither the window nor a CPU**, because no consumer
+   it protects is: the barrier scan spans the whole procfs bracket, which
+   extends past both ends of the window; the newborn scan has no lower bound;
+   and the transition map is built from switches on every CPU, so it drives
+   migration and `row-cpu-violation` from records the per-CPU
+   `malformed-switch` cannot speak for — that gap carries a CPU, so
+   `relevant_gap` drops it whenever the CPU is outside the row's assignment,
+   which is exactly where a suppressed migration would hide. Version-specific
+   fields are optional for
    the same reason: `group_dead=` exists only in recent exit formats and
    `success=` only in older wakeup ones — in both the declared and the plugin
    rendering — and requiring either would have made the record underivable,
    and so the barrier silently absent, on every other kernel. A priority is
    printed with `%d` and a SCHED_DEADLINE task's is -1, so every priority is
-   read as signed; a pid never is.
+   read as signed; a pid never is. The declared `target_cpu` is likewise read
+   as signed because its format string is `%d` — nothing here reads the value,
+   so refusing a record over an unverified sign would be a false `invalid` for
+   no gain; the plugin's own `CPU:%03llu` stays unsigned.
    Only the declared
    numeric fields and the scheduler state come through, the state comes last, a
    state containing `=` is refused, and each pattern is anchored at both ends
@@ -835,9 +844,10 @@ names. Four separate findings, all corrected here:
    `prev_pid=1` where the truth is 100, in a state the forging task chose.
    Every occurrence is therefore tried and **exactly one reading must
    survive**; a rendering that admits two is genuinely ambiguous and is
-   refused, so the switch chain reports it as malformed instead of believing
-   either. A comm that merely contains the separator without that shape still
-   reads correctly, because only one of its splits parses.
+   refused, so it is reported — `underivable-rendering` on any CPU, and
+   `malformed-switch` as well on a CPU the row covers — instead of being
+   believed either way. A comm that merely contains the separator without that
+   shape still reads correctly, because only one of its splits parses.
 
    One vector is **not** closed and is not introduced here: `perf script`
    output is line-oriented, and a filename is neither length-bounded nor
@@ -1130,7 +1140,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 279 tests with 14 Linux-only skips.
+Windows host the portable suite is 280 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

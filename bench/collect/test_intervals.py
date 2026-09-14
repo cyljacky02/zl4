@@ -315,6 +315,18 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
                          "invalid")
 
+    def test_an_underivable_switch_off_the_assignment_still_costs_the_row(self):
+        # The per-CPU `malformed-switch` carries a cpu, so `relevant_gap` drops
+        # it when that CPU is outside the row's assignment -- but the off-CPU
+        # transition map is built from switches on every CPU and drives
+        # migration and row-cpu-violation, so a suppressed switch there would
+        # hide exactly the violation the row exists to catch.
+        events = self.events + [event(15, "some future switch rendering", cpu=7, verbatim=True)]
+        rows, gaps = self.collect(events, boundaries=["0-7", "0-7"])
+        self.assertIn("underivable-rendering", [g["reason"] for g in gaps])
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")
+
     def test_a_derivable_exit_rendering_costs_nothing(self):
         events = self.events + [event(15, "pid=4242", name="sched:sched_process_exit")]
         rows, gaps = self.collect(events)
