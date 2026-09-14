@@ -94,7 +94,7 @@ class Lifetimes:
                 or row.get("procfs_ns") != identity["procfs_ns"]
                 or row.get("pid") != identity["tgid"])
 
-    def _disagreeing(self, tid, identity, lo, hi):
+    def _breaks_bracket(self, tid, identity, lo, hi):
         """Inside a bracket: anything not demonstrably this identity.
 
         An unreadable instant counts here. What the bracket asserts is that
@@ -104,7 +104,7 @@ class Lifetimes:
         return [r for r in self._observed(tid, lo, hi)
                 if not r.get("identity_consistent") or self._differs(r, identity)]
 
-    def _conflicting(self, tid, identity, lo, hi):
+    def _names_another_task(self, tid, identity, lo, hi):
         """Anywhere: a consistent read naming a different task.
 
         An unreadable instant is deliberately absent from this one. Outside a
@@ -120,11 +120,16 @@ class Lifetimes:
 
         `UNCOVERED` means no observation pair brackets the interval: nothing
         was looked at, and whether that is a defect is the caller's coverage
-        domain to decide (ADR-0026). `CONTRADICTED` means a bracket exists and
-        what sits inside it denies one continuous task, or two identities both
-        answer to the TID. Only `BRACKETED` may admit a claim. `resolve`
-        collapsed all four situations into one null answer, so a caller could
-        not relax a domain without also discarding the denials.
+        domain to decide (ADR-0026). `CONTRADICTED` means no identity survived
+        that was not denied inside its own bracket, or that more than one did.
+        Only `BRACKETED` may admit a claim. `resolve` collapsed all of these
+        into one null answer, so a caller could not relax a domain without
+        also discarding the denials.
+
+        One denied identity alongside exactly one clean one still admits the
+        clean one. That is the original behaviour and is kept deliberately:
+        a denial reported for an identity the TID is not resolving to is a
+        statement about a different task, and `resolve` must not change.
         """
         candidates, denied = [], False
         for identity, rows in self.groups.values():
@@ -136,7 +141,7 @@ class Lifetimes:
                 continue
             a, b = left[-1], right[0]
             lo, hi = a["after"]["monotonic_ns"], b["before"]["monotonic_ns"]
-            if self._barriers(tid, lo, hi) or self._disagreeing(tid, identity, lo, hi):
+            if self._barriers(tid, lo, hi) or self._breaks_bracket(tid, identity, lo, hi):
                 denied = True
                 continue
             candidates.append((identity, [ref(a), ref(b)]))
@@ -166,7 +171,7 @@ class Lifetimes:
                  for e in self._barriers(tid, begin, end)]
         found.extend({"reason": "conflicting-task-observation",
                       "at_ns": r["before"]["monotonic_ns"], "source_refs": [ref(r)]}
-                     for r in self._conflicting(tid, identity, begin, end))
+                     for r in self._names_another_task(tid, identity, begin, end))
         return found
 
 

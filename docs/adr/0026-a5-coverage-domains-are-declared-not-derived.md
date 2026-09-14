@@ -12,9 +12,12 @@ process lifetime.
 lifetime over the **producer journal's own span** — every frame from the
 actor's first `start` record to its last — because `decode_actor` bound each
 frame and each consecutive-observation interval before `clip` narrowed
-anything to the row. The real acquisition aborted on exactly that:
-`ValueError: producer lifetime not externally bracketed`. The cause is
-structural, not a tuning problem. `capture.record` takes its first procfs
+anything to the row. The real acquisition aborted on exactly that. The
+retained artifact is `acq-run-5/acq/acquisition/acquisition-result.json` in
+the evidence archive held outside any worktree, whose `error` reads
+`ValueError: producer lifetime not externally bracketed` and whose A7 attempt
+carries the same string as an abort reason. The cause is structural, not a
+tuning problem. `capture.record` takes its first procfs
 sample before `perf` spawns and then samples every 50 ms; an actor writes its
 first health frame within microseconds of `execve`. So the journal's first
 frame precedes the first task-observation of that thread, `Lifetimes.resolve`
@@ -36,8 +39,10 @@ Concretely, four rules:
 1. **Whole-row lifetime.** The producer thread's identity must be externally
    bracketed across the complete declared row — one `classify(tid, row_begin,
    row_end)` that must return `bracketed` with the assigned identity. This is
-   §2's "for the whole row" stated directly, and it is checked whether or not
-   the journal emitted anything inside the row.
+   §2's "for the whole row" stated directly. It is asked off the *assignment*,
+   before anything the wire said, and before the empty-journal early return,
+   so a producer that emitted no frames cannot discharge the row obligation
+   by having nothing to check.
 2. **Per-admitted-interval binding.** Each consecutive-observation pair is
    intersected with the row *before* binding; the surviving extent must itself
    be bracketed. Pairs with no extent inside the row are not admitted.
@@ -50,10 +55,16 @@ Concretely, four rules:
    consistently and names a different `start_ticks`, `boot_id`, procfs view or
    thread group. Any hit raises, wherever it sits. Out-of-row evidence cannot
    admit a claim; it can still destroy one.
-4. **Absence is never a pass.** An actor contributing zero admitted intervals
-   across the row is a blocking runner gap, not silence; partial coverage is a
-   retained note, and `validation.validate_requests` continues to fail each
-   request closed unless health covers it end to end.
+4. **Absence is never a pass** — and it was already not one. `join_request`
+   emits a blocking `health-coverage-missing` gap for every uncovered
+   sub-span of the row, per assignment; `emit_joins` forwards it and
+   `acquire` puts it in `blockers`. `validate_requests` separately fails each
+   request closed unless health covers it end to end. Narrowing the binding
+   domain does not touch either gate, so the runner adds no second blocker on
+   the same fact: it records which producer fell short and by how much, as
+   the notes `actor-health-absent-in-row` and
+   `actor-health-partial-row-coverage`, which is what neither existing gate
+   can say.
 
 ## Why the domain is declared rather than derived
 
@@ -125,21 +136,49 @@ is the same error as converting absence into a pass, pointed the other way.
   which is the actor's first TID and not necessarily the one that wrote the
   journal. It fails loudly rather than silently today, and is left for its own
   change; this one moves an evidence boundary and is kept to that.
+- **The proxy's own health does not go through this path.** `join_capture`
+  skips `role == "proxy"`, and `decode_proxy` has no production caller; the
+  proxy's evidence arrives as the A6 live journal instead. §5 names the proxy
+  alongside the generators and backends, so the coverage rules above cover
+  the actors this path decodes and not the object under test itself. That
+  predates this change and is not narrowed or widened by it.
+- **Nothing outside the journal's span is scanned.** Retraction runs from the
+  first frame to the last. A barrier or conflicting observation earlier or
+  later than every frame is neither read nor reported here — there is no
+  admitted claim out there for it to destroy, but nor is this a full-capture
+  audit of the thread.
 
 ## Source check (2026-09-15)
 
-Read at the commit that added this ADR. `bench/collect/capture.py:502-515`
-(`record` samples once before the `perf` spawn, then on a 50 ms
-`CollectorHealth` period, then once in `finally`); `:274-303` (`ProcSampler`
-polls, "not continuous coverage"). `bench/collect/runner.py:928-930` (the row
-window is `arming + lead_s`, width `measure_s`) and `:641-642` (requests are
-admitted only when `begin_ns <= r.begin_ns < r.end_ns <= end_ns`).
-`bench/collect/intervals.py:71-98` (`resolve` before this change: bracketing
-pair, barrier scan over the widened window, conflicting-observation scan,
-single-candidate rule). `bench/collect/validation.py:77-100` (`_cover`
-requires `covered == end - start` and all-known status, else
-`unestablished`). `docs/research/2026-09-05-zero-copy-validation-contract.md`
-§2 (exclusive assigned test CPUs; "traced for the whole row") and §5 ("CPU and
-health state covering the request");
+Every reference below was read at the commit that added this ADR, and the
+three that name pre-change code say so explicitly rather than pointing at a
+line this commit moved.
+
+`bench/collect/capture.py:508` (`CollectorHealth(50_000_000)`, the 50 ms
+sampling period), `:531-532` (the `boundary-before` journal entry and the
+`sample()` that precedes the `perf` spawn), `:554` (the in-loop `sample()`),
+`:572` (the `sample()` in `finally`); `:274-286` (`ProcSampler`, "Poll
+observations, not continuous coverage") and `:287` (`sample`).
+
+`bench/collect/runner.py:947-948` (the row window is `monotonic_ns() +
+lead_s`, width `measure_s`) and `:642` (requests are admitted only when
+`begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
+
+`bench/collect/intervals.py:118` (`classify`), `:154` (`resolve`, now the
+wrapper), `:161` (`contradictions`). The pre-change `resolve` this replaced —
+bracketing pair, barrier scan over the widened window, conflicting-observation
+scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
+`58fb8da`**, not at this commit.
+
+`bench/collect/validation.py:77-101` (`_cover`: `covered == end - start` and
+all-known status, else `unestablished`). `bench/collect/intervals.py:493`
+and `:496` (the pre-existing `health-coverage-missing` gap, emitted for a
+sub-span gap and for a shortfall at the row's end) with
+`bench/collect/joins.py:106` (its forwarding) and
+`bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).
+
+`docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive
+assigned test CPUs; "traced for the whole row") and §5 ("CPU and health state
+covering the request");
 `docs/research/2026-09-10-issue77-validation-contract-review.md` §A row A5 and
 its placement rule.

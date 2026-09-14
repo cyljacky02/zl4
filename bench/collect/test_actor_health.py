@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
-                          PROGRESS, SCENARIO, CoverageDomain, FrozenStream, clip,
-                          covered_ns, decode_actor, decode_proxy, read)
+                          PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
+                          decode_actor, decode_proxy, read)
 from intervals import Lifetimes, health_intervals
 from test_intervals import event
 
@@ -33,7 +33,8 @@ def observation(before, after, **updates):
             "pid": IDENTITY["tgid"], "tid": IDENTITY["tid"],
             "start_ticks": IDENTITY["start_ticks"],
             "before": {"monotonic_ns": before}, "after": {"monotonic_ns": after},
-            "source_ref": {"file": "observations.jsonl", "line": before + 1}, **updates}
+            "source_ref": {"file": "observations.jsonl", "line": before + 1},
+            "namespaces": {"user": {"device": 259, "inode": 8, "retained_handle": True}}, **updates}
 
 
 def lifetimes(brackets=((0, 1), (99, 100)), events=(), extra=()):
@@ -96,7 +97,11 @@ class ActorHealthTests(unittest.TestCase):
                             actor(4, 40, "progress", requests=1)])
         self.assertTrue(all(row["state"] == "unknown" for row in rows))
         self.assertEqual(rows[1]["raw_begin"]["kind"], "gate_wait")
-        self.assertEqual(clip(rows, 30, 40)[0]["raw_begin"]["kind"], "gate_release")
+        narrow = decode_actor(wire([actor(), actor(2, 20, "gate_wait", phase="measurement"),
+                                    actor(3, 30, "gate_release", phase="measurement"),
+                                    actor(4, 40, "progress", requests=1)]),
+                              ASSIGNMENT, EPOCH, lifetimes(), CoverageDomain(30, 40))
+        self.assertEqual(narrow[0]["raw_begin"]["kind"], "gate_release")
         with self.assertRaises(ValueError):
             self.decode([actor(), actor(2, 20, "gate_release")])
 
@@ -110,10 +115,13 @@ class ActorHealthTests(unittest.TestCase):
 
     def test_missing_brackets_never_extrapolated(self):
         self.assertEqual(self.decode([actor()]), [])
-        rows = self.decode([actor(), actor(2, 20, "wait_enter", phase="poll")])
-        self.assertEqual(clip(rows, 15, 90)[0]["end_ns"], 20)
-        self.assertEqual(clip(rows, 15, 90)[0]["raw_begin_ns"], 10)
-        self.assertEqual(clip(rows, 25, 90), [])
+        rows = [actor(), actor(2, 20, "wait_enter", phase="poll")]
+        narrowed = decode_actor(wire(rows), ASSIGNMENT, EPOCH, lifetimes(), CoverageDomain(15, 90))
+        self.assertEqual(narrowed[0]["end_ns"], 20)
+        self.assertEqual(narrowed[0]["raw_begin_ns"], 10)
+        # Past the journal's last frame there is nothing to extrapolate from.
+        self.assertEqual(decode_actor(wire(rows), ASSIGNMENT, EPOCH, lifetimes(),
+                                      CoverageDomain(25, 90)), [])
         with self.assertRaises(ValueError):
             self.decode([actor(kind="progress")])
 
@@ -220,12 +228,35 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
                          lifetimes(brackets=((0, 1), (30, 31))), CoverageDomain(40, 60))
 
-    def test_covered_ns_measures_the_domain_and_merges_overlap(self):
-        domain = CoverageDomain(0, 100)
-        self.assertEqual(covered_ns([], domain), 0)
-        self.assertEqual(covered_ns([{"begin_ns": 10, "end_ns": 40},
-                                     {"begin_ns": 30, "end_ns": 50}], domain), 40)
-        self.assertEqual(covered_ns([{"begin_ns": 0, "end_ns": 100}], domain), 100)
+    def test_an_empty_journal_still_owes_the_whole_row_lifetime(self):
+        # A journal with no frames must not skip A5's row obligation by
+        # having nothing to check: the whole-row bracket is demanded off the
+        # assignment, before anything the wire did or did not say.
+        empty = wire([])
+        self.assertEqual(decode_actor(empty, ASSIGNMENT, EPOCH, lifetimes(), DOMAIN), [])
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            decode_actor(empty, ASSIGNMENT, EPOCH, lifetimes(brackets=((0, 1),)), DOMAIN)
+        # Same for a proxy wire carrying a header and no health frames.
+        header = [{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                   "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                   "pid": 42, "tid": 43}]
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            decode_proxy(wire(header, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0,
+                         lifetimes(brackets=((0, 1),)), DOMAIN)
+
+    def test_covered_by_measures_the_domain_and_merges_overlap(self):
+        domain = CoverageDomain(10, 100)
+        self.assertEqual(domain.covered_by([]), 0)
+        self.assertEqual(domain.covered_by([{"begin_ns": 10, "end_ns": 100}]), 90)
+        # Overlapping, nested and unsorted rows each count their union once.
+        self.assertEqual(domain.covered_by([{"begin_ns": 40, "end_ns": 60},
+                                            {"begin_ns": 20, "end_ns": 50}]), 40)
+        self.assertEqual(domain.covered_by([{"begin_ns": 20, "end_ns": 80},
+                                            {"begin_ns": 30, "end_ns": 40}]), 60)
+        # Extents reaching past either bound count only their part inside.
+        self.assertEqual(domain.covered_by([{"begin_ns": 0, "end_ns": 20}]), 10)
+        self.assertEqual(domain.covered_by([{"begin_ns": 90, "end_ns": 400}]), 10)
+        self.assertEqual(domain.covered_by([{"begin_ns": 0, "end_ns": 400}]), 90)
 
     def test_coverage_domain_rejects_an_empty_or_inverted_window(self):
         for begin, end in ((0, 0), (10, 5), (-1, 5), (True, 5), (0, 5.0)):

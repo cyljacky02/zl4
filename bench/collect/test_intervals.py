@@ -431,6 +431,21 @@ class LifetimeClassificationTests(unittest.TestCase):
         both = self.obs + [observation(0, 1, ticks=2), observation(99, 100, ticks=2)]
         self.assertEqual(self.lifetimes(both).classify(11, 10, 20)[0], "contradicted")
 
+    def test_one_denied_identity_beside_one_clean_one_still_admits_the_clean_one(self):
+        # Pins the original `resolve` behaviour the wrapper must preserve: a
+        # denial recorded against an identity the TID does not resolve to is
+        # a statement about a different task. Each group's own bracket is
+        # what denies it, so the reuse row is placed inside the second
+        # group's window and outside the first's.
+        rows = [observation(0, 1), observation(99, 100),
+                observation(300, 301, ticks=2), observation(500, 501, ticks=2),
+                observation(400, 401, ticks=3)]
+        life = self.lifetimes(rows)
+        self.assertEqual(life.classify(11, 350, 450)[0], "contradicted")
+        status, identity, _ = life.classify(11, 10, 20)
+        self.assertEqual((status, identity), ("bracketed", ID))
+        self.assertEqual(life.resolve(11, 10, 20)[0], ID)
+
     def test_resolve_still_admits_only_a_bracket(self):
         self.assertEqual(self.lifetimes().resolve(11, 10, 20)[0], ID)
         for obs, events in (([observation(0, 1)], ()),

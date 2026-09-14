@@ -39,7 +39,7 @@ from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_b
                             check_rollback_compatibility, sha256 as startup_sha256,
                             ROLLBACK_OPERATIONS)
 from recovery import recover_from_live, verified_echo, Deadlines
-from actor_health import read as read_health, decode_actor, CoverageDomain, covered_ns
+from actor_health import read as read_health, decode_actor, CoverageDomain
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
 from live_journal import read as read_live, lifecycle as live_lifecycle
@@ -676,17 +676,20 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
             raise ValueError("missing actor lifetime assignment")
         admitted = decode_actor(read_health(path), assignment, plan["epoch"], lifetimes, domain)
         decoded_health.extend(admitted)
-        # An actor that stated nothing anywhere in the row can cover no
-        # request inside it, so its silence blocks rather than passing
-        # unremarked. A shortfall short of silence is left to the per-request
-        # cover, which fails each uncovered request closed on its own.
-        covered = covered_ns(admitted, domain)
-        if not covered:
-            runner_gaps.append({"reason": "actor-health-absent-in-row", "actor_id": actor["actor_id"],
-                                "begin_ns": domain.begin_ns, "end_ns": domain.end_ns})
-        elif covered != domain.end_ns - domain.begin_ns:
-            runner_notes.append({"note": "actor-health-partial-row-coverage", "actor_id": actor["actor_id"],
-                                 "covered_ns": covered, "row_ns": domain.end_ns - domain.begin_ns})
+        # Diagnostic, not the gate. Absent and partial in-row health are
+        # already fail-closed before this: `join_request` emits a blocking
+        # `health-coverage-missing` gap for every uncovered sub-span of the
+        # row per assignment, `emit_joins` forwards it, and `acquire` puts it
+        # in `blockers`. Per-request coverage is separately fail-closed in
+        # `validate_requests`. What those two cannot say is which producer
+        # fell short at decode time and by how much, so it is recorded here
+        # rather than duplicated as a second blocker on the same fact.
+        covered = domain.covered_by(admitted)
+        if covered != domain.end_ns - domain.begin_ns:
+            runner_notes.append({"note": "actor-health-absent-in-row" if not covered
+                                 else "actor-health-partial-row-coverage",
+                                 "actor_id": actor["actor_id"], "covered_ns": covered,
+                                 "row_ns": domain.end_ns - domain.begin_ns})
     proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
     if not proxy_path.exists():
         raise ValueError("missing proxy live producer")
