@@ -761,6 +761,71 @@ health/progress, source-matched probes, exact-binary live-state semantics,
 authenticated creator attestation and A7 integration. The partial joins below
 do not complete these prerequisites.
 
+#### What `perf script` prints is not what the tracepoint declares
+
+The first real capture on Linux (GitHub Actions `ubuntu-24.04`,
+6.17.0-1022-azure, perf 6.17 — runs `34860018882` and `34861002137`) showed
+that the decode read almost nothing, for reasons no injected fixture could
+reach, because every fixture supplied text already written in the declared
+names. Three separate findings, all corrected here:
+
+1. **Renamed renderings.** libtraceevent ships `plugin_sched_switch.so`, which
+   perf loads by default and which replaces the payload of `sched_switch`
+   (`prev:1 [120] R ==> next:2 [120]`) and `sched_wakeup`/`sched_wakeup_new`
+   (`woken:2 [120] CPU:001`); separately, `sched_process_fork`'s own print
+   format names the parent `pid=`, not the declared `parent_pid=`. The kernel
+   format files still declare `prev_pid`, `next_pid`, `target_cpu` and
+   `parent_pid`, so `environment()`'s format check passed while every
+   `name=value` read returned nothing: `cpu_intervals` produced a
+   `malformed-switch` gap for **every** switch and no CPU interval at all, and
+   the live selftest reported no migration, no wakeup and no newborn fork.
+   `capture.canonical_fields` now derives the declared names from these
+   renderings and `capture.trace_fields` / `intervals.field` read the derived
+   text; the verbatim rendering is always retained beside it, and a rendering
+   matching none of the known forms is left alone so the record stays
+   unreadable rather than guessed at. `--raw-trace` was measured as an
+   alternative and produced no output at all on this perf, so it is not used.
+2. **Unresolved identities.** perf prints `:-1  <pid>/-1` for a sample whose
+   thread it could not resolve. `EVENT` rejected the negative TID, so each
+   such record became a parse error — which both forced
+   `decode_complete: false` and silently removed a real switch from its CPU's
+   chain. `parse_event` now records an unresolved PID/TID as `null` with
+   `unresolved_identity`, keeps the intact CPU/timestamp/payload, and
+   `decode.json` counts them in `unresolved_identity_records`. `creator.py`
+   refuses to pair or attribute a setup record with no TID and reports
+   `unresolved-setup-record-identity` instead.
+3. **Self-inflicted stderr diagnostics.** `perf record` acknowledges this
+   collector's own `--control` arming with `Events enabled` / `Events
+   disabled`, and `perf script` reports once per event class that `trace` does
+   not apply to it. Both were counted as unknown loss diagnostics, so
+   `loss_free_observed` was unreachable on any real capture. The allowlist is
+   now per stream and anchored to exactly those two notices; unknown text on
+   either stream is still a blocker, and nothing that could describe lost or
+   corrupt data is allowlisted.
+
+The regression fixtures for all three are the real captured records, cited by
+run id in the tests. Replaying that capture's `script.stdout` through the
+corrected decode resolves every criterion the live selftest checks (0 parse
+errors, no unreadable renamed records, both fixture threads observed on both
+CPUs, both woken, the newborn fork attributed, one setup pair each). **That
+replay is an offline check against retained output, not a passing live
+selftest**; no positive live selftest has been run.
+
+#### No acquisition has run end to end
+
+`bench/collect/runner.py` has still never completed on Linux. The blocker is
+the host, not the software: the acquisition requires the contract's four
+exclusive CPUs `{0,1,2,3}` (`harness.insufficient_exclusive_cpus`), and the
+GitHub-hosted `ubuntu-24.04` runner this repository uses has **two** vCPUs
+(`nproc` 2, affinity list `0,1`). Everything else the runner needs was
+measured as present on that host: `perf` under `sudo` with all eight required
+tracepoints recording system-wide and both `perf script --ns` and `-D`
+decoding, `io_uring_disabled` 0, tracefs mounted, `yama/ptrace_scope` 1 (which
+permits ptrace of owned descendants), and a writable store root. The minimum
+host requirement is therefore a Linux machine with at least four exclusive
+CPUs and those same capabilities; none is available under current
+authorization.
+
 ### Conservative offline joins (PR85 follow-up; not full acceptance)
 
 `bench/collect/intervals.py`, `creator.py`, and `joins.py` now consume the actual
@@ -936,7 +1001,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 247 tests with 14 Linux-only skips.
+Windows host the portable suite is 258 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

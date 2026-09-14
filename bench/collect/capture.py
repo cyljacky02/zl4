@@ -42,17 +42,63 @@ PREREQUISITES = [
     "missing-usable-exact-binary-userspace-live-state-descriptor",
     "missing-independently-authenticated-host-initial-user-namespace-reference",
 ]
-EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>\d+)/(?P<tid>\d+)\s+"
+# perf prints `-1` for a PID/TID it could not resolve to a live task (the
+# task was gone by the time it read procfs), and then renders the comm as
+# `:-1`. The record itself is intact: its CPU, timestamp and trace payload are
+# what the scheduler joins actually read. Matching the negative form keeps that
+# evidence instead of turning a routine perf output shape into a decode
+# failure; `parse_event` refuses to invent an identity for it.
+EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
                    r"\[(?P<cpu>\d+)\]\s+(?P<sec>\d+)\.(?P<frac>\d{1,9}):\s+"
                    r"(?P<event>[\w]+:[\w]+):\s*(?P<fields>.*)$")
+# What `perf script` prints for a tracepoint is not its declared field names.
+# Two mechanisms rename them, and both hit events this collector reads:
+#   * libtraceevent's `plugin_sched_switch.so`, which perf loads by default,
+#     replaces the payload of the three events that carry every CPU
+#     attribution:  `prev:1 [120] R ==> next:2 [120]` for sched_switch and
+#     `woken:2 [120] CPU:001` for sched_wakeup / sched_wakeup_new;
+#   * a tracepoint's own print format may name a field differently from the
+#     format file, as sched_process_fork does: it declares `parent_pid` and
+#     prints `pid=`.
+# The kernel format files still declare prev_pid/next_pid/target_cpu/parent_pid,
+# so `environment()`'s format check passes while every `name=value` read
+# returns nothing. `canonical_fields` restores the declared names as explicitly
+# derived text and the verbatim rendering is always retained beside it. A
+# rendering matching none of these forms is left alone, so a record this
+# collector cannot read stays unreadable rather than being guessed at.
+SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\]$")
+SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
+SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
+                                r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
+SCHED_SWITCH_ARROW = " ==> "
+# The declared name whose presence proves a record was rendered with the
+# declared names already. A bare "=" cannot decide it: the sched_switch
+# plugin's own "==>" contains one, and the fork rendering has four.
+DECLARED_NAME = {"sched:sched_switch": "prev_pid=", "sched:sched_wakeup": "target_cpu=",
+                 "sched:sched_wakeup_new": "target_cpu=", "sched:sched_process_fork": "parent_pid="}
+RENAMED_RENDERING = tuple(DECLARED_NAME)
+
 # perf script -D record headers, not trace payloads/COMM task names.
 RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\b|"
                         r"(?:0x[0-9a-f]+|\d+)(?:\s+(?:0x[0-9a-f]+|\d+))*\s+.*?:\s*"
                         r"PERF_RECORD_(?P<header>SAMPLE|LOST|LOST_SAMPLES)\b)", re.I)
 # Stderr is diagnostic-only. Unknown nonempty diagnostics also fail closed;
-# only perf's normal, anchored progress summaries are allowlisted.
+# only perf's normal, anchored notices are allowlisted, per stream, and none
+# of them can describe lost or corrupt data.
 PERF_PROGRESS = re.compile(r"^\[ perf record: (?:Woken up \d+ times to write data|"
                            r"Captured and wrote .+) \]$")
+# `perf record` acknowledges this collector's own `--control` enable/disable
+# on stderr (`perf_control.PerfControl`). Treating the reply to a command we
+# sent as an unknown diagnostic made `loss_free_observed` unreachable on every
+# real capture.
+PERF_CONTROL = re.compile(r"^Events (?:enabled|disabled)$")
+# `perf script -F comm,pid,tid,cpu,time,event,trace` reports, once per event
+# class it knows, that `trace` does not apply to that class. It is emitted
+# before any record is read and says nothing about the captured data.
+PERF_FIELD_SCOPE = re.compile(r"^'[a-z,]+' not valid for [a-z -]+ events\. Ignoring\.$")
+STDERR_ALLOWED = {"record.stderr": (PERF_PROGRESS, PERF_CONTROL),
+                  "script.stderr": (PERF_FIELD_SCOPE,),
+                  "dump.stderr": (PERF_FIELD_SCOPE,)}
 
 
 class SignalScope:
@@ -434,14 +480,83 @@ def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=P
 
 
 def parse_event(line):
+    """One perf script record. An identity perf could not resolve stays null.
+
+    A negative PID/TID is perf's explicit "unknown task" marker, never a real
+    identity, so it becomes `None` and the row is flagged. Callers that
+    attribute a record to an actor must reject a null identity; callers that
+    read the trace payload (the scheduler joins read `prev_pid`/`next_pid`,
+    which are payload fields) keep working, because the payload is unaffected.
+    """
     match = EVENT.match(line)
     if not match:
         raise ValueError("unsupported perf script event line")
     row = match.groupdict()
-    for key in ("pid", "tid", "cpu"):
-        row[key] = int(row[key])
+    row["cpu"] = int(row["cpu"])
+    unresolved = False
+    for key in ("pid", "tid"):
+        value = int(row[key])
+        if value < 0:
+            row[key], unresolved = None, True
+        else:
+            row[key] = value
+    row["unresolved_identity"] = unresolved
     row["monotonic_ns"] = int(row.pop("sec")) * 1000000000 + int(row.pop("frac").ljust(9, "0"))
+    derived = canonical_fields(row["event"], row["fields"])
+    if derived is not None:
+        row["canonical_fields"] = derived
     return row
+
+
+def trace_fields(row):
+    """The `name=value` text to read a record's payload from.
+
+    The verbatim rendering unless a plugin rewrote it, in which case the
+    derived canonical text. Every payload read goes through here so no caller
+    silently reads a rendering that does not carry the declared names.
+    """
+    return row.get("canonical_fields") or row["fields"]
+
+
+def canonical_fields(event, fields):
+    """Declared `name=value` text for a record perf rendered under other names.
+
+    `None` when the record already carries the declared names, is not one of
+    the renamed events, or is rendered in a form this function does not
+    recognise. That last `None` is deliberate: the caller then reads text
+    without the declared names and reports the record as malformed, which is
+    what an unreadable record must be. Every value here is copied from the
+    rendering; none is inferred from another field or from the record's
+    absence.
+    """
+    if event not in RENAMED_RENDERING or DECLARED_NAME[event] in fields:
+        return None
+    if event == "sched:sched_switch":
+        # rpartition, not partition: the arrow separates the two tasks, and a
+        # comm is free-form text that may contain the arrow itself.
+        before, arrow, after = fields.rpartition(SCHED_SWITCH_ARROW)
+        if not arrow:
+            return None
+        head, _, state = before.rpartition(" ")
+        previous, following = SCHED_TASK.match(head), SCHED_TASK.match(after)
+        if previous is None or following is None or not state:
+            return None
+        return ("prev_comm=%s prev_pid=%s prev_prio=%s prev_state=%s "
+                "next_comm=%s next_pid=%s next_prio=%s"
+                % (previous["comm"], previous["pid"], previous["prio"], state,
+                   following["comm"], following["pid"], following["prio"]))
+    if event == "sched:sched_process_fork":
+        forked = SCHED_FORK_PRINTED.match(fields)
+        if forked is None:
+            return None
+        return ("parent_comm=%s parent_pid=%s child_comm=%s child_pid=%s"
+                % (forked["parent_comm"], forked["parent_pid"],
+                   forked["child_comm"], forked["child_pid"]))
+    woken = SCHED_WAKEUP_PLUGIN.match(fields)
+    if woken is None:
+        return None
+    return ("comm=%s pid=%s prio=%s target_cpu=%d"
+            % (woken["comm"], woken["pid"], woken["prio"], int(woken["target_cpu"])))
 
 
 def decode_events(out, report, run=subprocess.run):
@@ -450,7 +565,7 @@ def decode_events(out, report, run=subprocess.run):
     adds the CLI's file-based join inputs on top of it."""
     result = {"decode_complete": False, "loss_diagnostics": [], "events": {},
               "parse_errors": 0, "event_count": 0, "raw_dump_samples_observed": False,
-              "loss_free_observed": False}
+              "loss_free_observed": False, "unresolved_identity_records": 0}
     for name, options in (("script", ["--ns", "-F", "comm,pid,tid,cpu,time,event,trace"]),
                           ("dump", ["-D"])):
         with (out / (name + ".stdout")).open("xb") as stdout, (out / (name + ".stderr")).open("xb") as stderr:
@@ -480,7 +595,9 @@ def decode_events(out, report, run=subprocess.run):
                         result["raw_dump_samples_observed"] = True
                     diagnostic = kind and kind.upper() in ("LOST", "LOST_SAMPLES")
                 else:
-                    diagnostic = line.strip() and not PERF_PROGRESS.fullmatch(line.strip())
+                    text = line.strip()
+                    allowed = STDERR_ALLOWED.get(filename, ())
+                    diagnostic = text and not any(rule.fullmatch(text) for rule in allowed)
                 if diagnostic:
                     result["loss_diagnostics"].append({"file": filename, "line": number, "text": line.rstrip()})
     counts = collections.Counter()
@@ -499,6 +616,7 @@ def decode_events(out, report, run=subprocess.run):
                 row["source_line"] = number
                 events.put(row)
                 counts[row["event"]] += 1
+                result["unresolved_identity_records"] += bool(row["unresolved_identity"])
                 if row["event"].startswith("raw_syscalls:"):
                     # Unpaired raw TID records, including errors/retries. An exit,
                     # task death or fd result never clears a pending notification.
@@ -652,7 +770,7 @@ def verify_selftest(out, pid, code, captured, decoded):
         with (out / "events.jsonl").open() as stream:
             for line in stream:
                 row = json.loads(line)
-                name, fields = row["event"], row["fields"]
+                name, fields = row["event"], trace_fields(row)
                 if row["pid"] == pid and row["tid"] in tids:
                     seen[row["tid"]][name] += 1
                     if name in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit"):

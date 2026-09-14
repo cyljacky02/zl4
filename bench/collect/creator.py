@@ -25,6 +25,13 @@ def pair_setups(events, lifetimes):
         if event["event"] not in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit"):
             continue
         at, tid = event["monotonic_ns"], event["tid"]
+        if tid is None:
+            # perf could not resolve the task that made this setup call. It is
+            # a real attempt with no identity: it can neither be paired (every
+            # unresolved record would share one pending key and invent a
+            # duplicate entry) nor attributed, so it is reported as a gap.
+            gaps.append(gap("unresolved-setup-record-identity", at, at + 1, source_refs=[ref(event)]))
+            continue
         identity, _ = lifetimes.resolve(tid, at, at)
         pending_key = repr(sorted(identity.items())) if identity else ("unresolved", tid)
         try:
