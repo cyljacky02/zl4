@@ -74,6 +74,8 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
                           "separate_backend_listeners": True}}
     required = None
     if operation == "silent-peer":
+        # victim_window_s is the row's own victim window; nothing here or in
+        # the store reconciles it with duration_s, so it is kept equal to it.
         workload = {"silent_peer": {"victims": 10, "hardstop_s": 15, "replacement_s": 30, "victim_window_s": 10,
                                     "background": victims}}
     elif operation.startswith("rollback"):
@@ -213,8 +215,20 @@ class RunnerContractTests(unittest.TestCase):
         plan["actors"][2]["argv"][2] = "127.0.0.1:9"
         self.rejects(plan, "on the plan port")
         plan = base()
-        plan["actors"][2]["argv"][3] = "eight"
-        self.rejects(plan, "must be integers")
+        plan["actors"][2]["argv"][2] = "127.0.0.1:21002"
+        self.rejects(plan, "on the plan port")
+        plan = base()
+        plan["actors"][2]["argv"][2] = "1002"
+        validate(plan)
+        for bad in ("eight", " 8", "-8", "+8", "08", "８"):
+            plan = base()
+            plan["actors"][2]["argv"][3] = bad
+            with self.subTest(bad):
+                self.rejects(plan, "canonical decimal")
+        plan = base()
+        plan["actors"][2]["argv"][3] = "0"
+        plan["actors"][3]["argv"][3] = "16"
+        self.rejects(plan, "at least one connection")
         plan = base()
         plan["actors"][1]["payload_run_id"] = PAYLOAD["v1"]
         self.rejects(plan, "only RR generators")
@@ -323,6 +337,34 @@ class RunnerContractTests(unittest.TestCase):
             b for b in plan["validation"]["run"]["cohort"]["accepted_binaries"] if b["role"] != "proxy4"]
         self.rejects(plan, "accepted four-slot artifact hash")
 
+    def test_owned_actors_stop_a_late_adoption_and_report_it_once(self):
+        from runner import OwnedActors
+
+        class Stub:
+            def __init__(self):
+                self.returncode, self.killed = None, False
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed, self.returncode = True, -9
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            owned = OwnedActors(folder)
+            self.assertEqual(owned.close(), [])
+            self.assertEqual(owned.close(), [])
+            child = Stub()
+            owned.adopt("p-replacement", child)
+            self.assertTrue(child.killed)
+            self.assertNotIn("p-replacement", owned.children)
+            self.assertEqual([e["actor"] for e in owned.late], ["p-replacement"])
+            self.assertEqual(owned.close(), [])
+
     def test_artifact_metadata_claims_only_the_producer_export_under_a8(self):
         plan = base()
         rr = {"v1.rr-evidence": "v1"}
@@ -338,6 +380,7 @@ class RunnerContractTests(unittest.TestCase):
         self.assertEqual(artifact_metadata("recovery/replacement.stderr", plan, rr),
                          ("p-replacement", ["p", "p-replacement"], "none", "evidence", []))
         self.assertEqual(artifact_metadata("perf.data", plan, rr), ("collector", ["collector"], "none", "evidence", []))
+        self.assertEqual(artifact_metadata("live-journal.jsonl", plan, rr), ("collector", ["p"], "monotonic", "evidence", []))
         for relative in ("events.jsonl", "observations.jsonl", "cpu-intervals.jsonl", "v2.stdout"):
             with self.subTest(relative):
                 self.assertEqual(artifact_metadata(relative, plan, rr)[4], [])

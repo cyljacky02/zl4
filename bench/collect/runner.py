@@ -284,15 +284,22 @@ def validate(plan):
             # bench rr <[host:]port> <conns> <size> <secs> [options]: the
             # generator's own run length, payload size and connection count
             # are part of the measurement and must be the row's.
-            if len(argv) < 6 or argv[1] != "rr" or not argv[2].endswith(str(plan["port"])):
+            # bench splits the target on its last ':' and parses the rest as the
+            # port; the same reading is required here, not a suffix match.
+            if len(argv) < 6 or argv[1] != "rr" or argv[2].rsplit(":", 1)[-1] != str(plan["port"]):
                 raise ValueError("RR argv must be `rr <[host:]port> <conns> <size> <secs> ...` on the plan port: " + name)
-            try:
-                conns, size, secs = (int(argv[3]), int(argv[4]), int(argv[5]))
-            except ValueError as exc:
-                raise ValueError("RR positional arguments must be integers: " + name) from exc
+            # bench's positional parser falls back to defaults on anything it
+            # cannot parse, so only canonical decimals are accepted here.
+            if any(not (x.isascii() and x.isdigit() and str(int(x)) == x) for x in argv[3:6]):
+                raise ValueError("RR positional arguments must be canonical decimal integers: " + name)
+            conns, size, secs = (int(argv[3]), int(argv[4]), int(argv[5]))
+            if conns < 1:
+                raise ValueError("RR generator must open at least one connection: " + name)
+            if rr_params is None:
+                raise ValueError("row has no RR workload for its RR generators: " + name)
             if secs != duration:
                 raise ValueError("RR run length must equal the row's precommitted duration_s: " + name)
-            if rr_params is None or size != rr_params["size_bytes"]:
+            if size != rr_params["size_bytes"]:
                 raise ValueError("RR payload size must equal the row's size_bytes: " + name)
             rr_connections += conns
             payload_run_id = _hex(actor.get("payload_run_id"), 32, "payload_run_id")
@@ -495,7 +502,7 @@ class OwnedActors:
 
     def close(self):
         if self.closed:
-            return list(self.late)
+            return []
         self.closed = True
         errors = []
         for fd in self.gates.values():
@@ -540,6 +547,8 @@ def artifact_metadata(relative, plan, rr_evidence):
         return rr_evidence[text], [rr_evidence[text]], "monotonic", "evidence", ["a8.payload_verification"]
     if text in ("effective-config.json", "creator-gate.jsonl") or first.startswith("worker-"):
         return proxy["actor_id"], [proxy["actor_id"]], monotonic, "evidence", []
+    if first.startswith("live-journal."):
+        return "collector", [proxy["actor_id"]], monotonic, "evidence", []
     if stem in actor_ids and "/" not in text:
         return stem, [stem], monotonic, "evidence", []
     # Files the replacement proxy wrote (its evidence directory, its captured
@@ -1018,8 +1027,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             state["a7"]["recovery_settle_error"] = type(exc).__name__ + ": " + str(exc)
         if state.get("cleanup_errors") is None:
             state["cleanup_errors"] = owned.close()
-        elif owned.late:
-            state["cleanup_errors"] = list(state["cleanup_errors"]) + owned.late
+        # `late` is folded exactly once, here: close() never returns it.
+        state["cleanup_errors"] = list(state["cleanup_errors"]) + owned.late
         if state["cleanup_errors"]:
             state["software_acquisition_complete"] = False
             state.setdefault("error", "cleanup failed")
