@@ -1,4 +1,5 @@
 import copy
+import re
 import unittest
 
 import capture
@@ -16,21 +17,54 @@ def observation(before, after, ticks=1):
             "namespaces": {"user": {"device": 259, "inode": 8, "retained_handle": True}}}
 
 
+def rendering(name, shorthand):
+    """Expand a fixture's shorthand payload into what `perf script` prints.
+
+    Fixtures used to carry text perf never emits (`prev_pid=0 next_pid=11`),
+    which is precisely how a decode that could read nothing on a real host
+    passed every test. Each shorthand is expanded into the tracepoint's real
+    declared rendering, free-form leading field and all; anything already in a
+    real rendering, or belonging to an event with no expansion, is passed
+    through untouched.
+    """
+    if capture.canonical_fields(name, shorthand) is not None:
+        return shorthand  # already a rendering perf prints
+
+    def value(key, default=None):
+        found = re.search(r"\b" + key + r"=(-?\d+)\b", shorthand)
+        return found[1] if found else default
+
+    state = re.search(r"\bprev_state=(\S+)", shorthand)
+    if name == "sched:sched_switch" and (value("prev_pid") or value("next_pid")) is not None:
+        return ("prev_comm=previous prev_pid=%s prev_prio=120 prev_state=%s ==> "
+                "next_comm=following next_pid=%s next_prio=120"
+                % (value("prev_pid", "0"), state[1] if state else "R", value("next_pid", "0")))
+    if name in ("sched:sched_wakeup", "sched:sched_wakeup_new") and "comm=" not in shorthand:
+        return "comm=woken pid=%s prio=120 target_cpu=%s" % (value("pid", "0"), value("target_cpu", "0"))
+    if name == "sched:sched_process_fork" and "comm=" not in shorthand:
+        return ("comm=parent pid=%s child_comm=child child_pid=%s"
+                % (value("parent_pid", "0"), value("child_pid", "0")))
+    if name == "sched:sched_process_exit" and "comm=" not in shorthand:
+        return "comm=exiting pid=%s prio=120 group_dead=false" % value("pid", "0")
+    if name == "sched:sched_process_exec" and "filename=" not in shorthand:
+        return ("filename=/fixture pid=%s old_pid=%s"
+                % (value("pid", "0"), value("old_pid", value("pid", "0"))))
+    return shorthand
+
+
 def event(at, fields, cpu=0, name="sched:sched_switch", line=None):
-    return {"monotonic_ns": at, "fields": fields, "cpu": cpu, "pid": 10, "tid": 11,
-            "event": name, "source_line": at if line is None else line}
+    """One event exactly as `capture.parse_event` would hand it to a join."""
+    text = rendering(name, fields)
+    row = {"monotonic_ns": at, "fields": text, "cpu": cpu, "pid": 10, "tid": 11,
+           "event": name, "source_line": at if line is None else line}
+    derived = capture.canonical_fields(name, text)
+    return row if derived is None else {**row, "canonical_fields": derived}
 
 
 class IntervalsTests(unittest.TestCase):
     def setUp(self):
         self.obs = [observation(0, 1), observation(99, 100)]
         self.events = [event(10, "prev_pid=0 next_pid=11"), event(20, "prev_pid=11 next_pid=0")]
-
-    def rendered(self, at, fields, **kwargs):
-        """One event exactly as `capture.parse_event` would hand it to a join."""
-        row = event(at, fields, **kwargs)
-        derived = capture.canonical_fields(row["event"], fields)
-        return row if derived is None else {**row, "canonical_fields": derived}
 
     def collect(self, events=None, obs=None, **kwargs):
         events = self.events if events is None else events
@@ -77,7 +111,8 @@ class IntervalsTests(unittest.TestCase):
     def test_same_cpu_equal_timestamp_order(self):
         rows, gaps = self.collect([event(10, "prev_pid=0 next_pid=11"), event(10, "prev_pid=11 next_pid=0"),
                                    event(12, "prev_pid=0 next_pid=11"), self.events[1]])
-        self.assertEqual([r["state"] for r in rows], ["non-running", "running"])
+        # A real rendering always carries a state; the fixture's is R.
+        self.assertEqual([r["state"] for r in rows], ["runnable", "running"])
         self.assertEqual(rows[1]["begin_ns"], 12)
 
     def test_all_cpus_outside_assignment_migration(self):
@@ -96,7 +131,7 @@ class IntervalsTests(unittest.TestCase):
         self.assertIn("cpu-hotplug-or-boundaries-missing", [g["reason"] for g in gaps])
 
     def test_state_discontinuity(self):
-        self.events[1]["fields"] = "prev_pid=12 next_pid=0"
+        self.events[1] = event(20, "prev_pid=12 next_pid=0")
         self.assertIn("switch-state-discontinuity", [g["reason"] for g in self.collect()[1]])
 
     def statement(self):
@@ -236,16 +271,17 @@ class IntervalsTests(unittest.TestCase):
         # the canonical derivation every switch was a malformed-switch gap and
         # no CPU interval existed. The renderings here come from a real decode
         # (Actions run 34860018882).
-        events = [self.rendered(10, "swapper/0:0 [120] R ==> zl4:11 [120]"),
-                  self.rendered(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
+        events = [event(10, "swapper/0:0 [120] R ==> zl4:11 [120]"),
+                  event(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
         rows, gaps = self.collect(events)
         self.assertNotIn("malformed-switch", [g["reason"] for g in gaps])
         self.assertEqual([(r["begin_ns"], r["end_ns"], r["actor_id"]) for r in rows],
                          [(10, 20, "proxy")])
 
-    def test_switch_whose_rendering_carries_no_declared_name_stays_malformed(self):
-        events = [event(10, "swapper/0:0 [120] R ==> zl4:11 [120]"),
-                  event(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
+    def test_switch_whose_rendering_is_not_one_we_derive_stays_malformed(self):
+        # Neither the plugin nor the declared shape: the payload is whatever
+        # the rendering happens to contain, so the joins are given nothing.
+        events = [event(10, "some future rendering 11"), event(20, "some future rendering 0")]
         rows, gaps = self.collect(events)
         self.assertIn("malformed-switch", [g["reason"] for g in gaps])
         self.assertEqual(rows, [])

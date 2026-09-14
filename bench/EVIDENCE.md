@@ -794,14 +794,23 @@ names. Four separate findings, all corrected here:
    its own: deciding whether a record already carries the declared names by
    looking for `prev_pid=` in its text let the same comm suppress the
    derivation and then be read from the verbatim rendering instead, so nothing
-   is decided by substring. Only the declared numeric fields and the scheduler
-   state are derived, the state comes last, a state containing `=` is refused,
-   each pattern is anchored at both ends with a greedy free-form group so that
-   once the text it must cover is fixed the numbers captured are that text's
-   own trailing ones, and the free-form fields stay in the retained verbatim
-   rendering, which no reader parses for fields. `sched_process_exit` and
-   `sched_process_exec` are derived for the same reason although they already
-   carry their declared names: each leads with a free-form field.
+   is decided by substring. Nor is it enough to leave a rendering that already
+   carries the declared names to be read as it stands: `prev_comm=` precedes
+   `prev_pid=`, so without the plugin loaded — the ordinary case on most hosts
+   — `prev_comm=prev_pid=7 x prev_pid=100 …` read as pid 7 where the truth is
+   100. **Both renderings of each event are therefore derived**, and for the
+   six events a join reads the payload is the derived text **or nothing**:
+   `trace_fields` and `intervals.payload` never fall back to the rendering for
+   them, so a rendering this collector cannot derive costs the row instead of
+   being parsed out of bytes the observed process chose. Only the declared
+   numeric fields and the scheduler state come through, the state comes last, a
+   state containing `=` is refused, and each pattern is anchored at both ends
+   with a greedy free-form group so that once the text it must cover is fixed
+   the numbers captured are that text's own trailing ones. Where a pattern has
+   two free-form groups that is sound only because a comm is bounded by
+   `TASK_COMM_LEN`: the shortest injection that could shift the fork split is
+   18 bytes and does not fit. A filename is not bounded, which is why the exec
+   pattern keeps its only free-form group first.
 
    `sched_switch` is the one rendering whose extent is **not** fixed, because a
    comm may contain the separator. Choosing the first or the last `" ==> "`
@@ -1106,7 +1115,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 274 tests with 14 Linux-only skips.
+Windows host the portable suite is 275 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

@@ -3,16 +3,25 @@ import re
 from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
+DERIVED_ONLY = ("sched:sched_switch", "sched:sched_wakeup", "sched:sched_wakeup_new",
+                "sched:sched_process_fork", "sched:sched_process_exit",
+                "sched:sched_process_exec")
+
+
 def payload(event):
     """The `name=value` text to read a record's payload from.
 
-    The canonical text `capture.parse_event` derives when perf rendered the
-    record under other names, and the verbatim rendering otherwise. This is
-    `capture.trace_fields`' rule, applied on the offline side; a record whose
-    rendering carried no declared names arrives with no canonical text and so
-    yields nothing here, which every caller reports as a gap.
+    `capture.trace_fields`' rule, applied on the offline side. For the events
+    read here the payload is the derived text or nothing: their renderings
+    lead with a comm or filename the observed process chose, so reading the
+    rendering directly would let that field shadow the declared one after it.
+    A record `capture.parse_event` could not derive therefore yields nothing,
+    and every caller reports it as a gap.
     """
-    return event.get("canonical_fields") or event["fields"]
+    derived = event.get("canonical_fields")
+    if derived:
+        return derived
+    return "" if event.get("event") in DERIVED_ONLY else event["fields"]
 
 
 def field(event, name):
