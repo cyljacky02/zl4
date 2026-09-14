@@ -167,14 +167,18 @@ needs its own decision — at which point additive changes become observable to
 a reader who cannot be updated in lockstep, and the version has to carry the
 signal instead.
 
-*(Amended 2026-09-14, Step 2B.)* The same rule is applied to a second
+*(Amended 2026-09-14, Step 2B.)* This rule is extended to a second
 evidence-only schema, `zl4-effective-config` version 1
 (`src/main.zig` `writeEvidenceConfig`), which gained `slots` and
-`evidence_events` additively. Its in-repo consumers are
-`bench/collect/startup_config.py` and the acquisition runner, changed in the
-same commit; the consumer requires the new fields (fail-closed, stricter than
-"optional"), which is acceptable only because it is versioned with the
-producer. The expiry condition above applies to this schema too.
+`evidence_events` without a bump. It is an extension, not the same case: the
+in-repo consumers (`bench/collect/startup_config.py` and the acquisition
+runner, changed in the same commit) *require* the new fields and fail closed
+without them, so the change is additive for the producer but not optional for
+the reader. What keeps that safe is the run cohort: every accepted binary must
+carry the cohort's `source_commit` (`bench/validation_manifest.zig`,
+`appendCohortChecks`), so a proxy built before the fields existed cannot be
+part of a valid run alongside a reader that needs them. The expiry condition
+above applies to this schema too.
 
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
