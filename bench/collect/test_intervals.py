@@ -250,6 +250,39 @@ class IntervalsTests(unittest.TestCase):
         self.assertIn("malformed-switch", [g["reason"] for g in gaps])
         self.assertEqual(rows, [])
 
+    def test_unresolved_identity_inside_a_planned_process_invalidates(self):
+        # The record is inside the proxy's own process but names no thread, so
+        # whether it belongs to a declared thread cannot be decided. Before the
+        # record was retained at all it was a parse error and so a hard invalid;
+        # reporting it without that consequence would be the widening the
+        # precedence rule forbids, so the request status must still be invalid.
+        events = self.events + [{**event(15, "prev_pid=0 next_pid=99"), "pid": 10,
+                                 "tid": None, "unresolved_identity": True}]
+        rows, gaps = self.collect(events)
+        self.assertIn("unresolved-record-identity", [g["reason"] for g in gaps])
+        self.assertNotIn("unplanned-actor-thread", [g["reason"] for g in gaps])
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")
+
+    def test_unresolved_identity_outside_a_planned_process_is_not_reported(self):
+        events = self.events + [{**event(15, "prev_pid=0 next_pid=99"), "pid": 4242,
+                                 "tid": None, "unresolved_identity": True}]
+        rows, gaps = self.collect(events)
+        self.assertNotIn("unresolved-record-identity", [g["reason"] for g in gaps])
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")  # the row's own unrelated gaps, not this record
+
+    def test_a_record_with_no_process_at_all_invalidates(self):
+        # Neither thread nor process resolved: the record cannot be placed
+        # inside or outside a planned actor, so matching nothing must not read
+        # as belonging to nothing.
+        events = self.events + [{**event(15, "prev_pid=0 next_pid=99"), "pid": None,
+                                 "tid": None, "unresolved_identity": True}]
+        rows, gaps = self.collect(events)
+        self.assertIn("unresolved-record-identity", [g["reason"] for g in gaps])
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+                         "invalid")
+
     def test_unresolved_emitter_identity_still_attributes_the_payload(self):
         # perf could not resolve the emitting thread (":-1  2463/-1"), so the
         # record carries a null TID. Its CPU and payload are intact and the

@@ -978,7 +978,13 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 output, plan, joins, report, observer.capture, late_generators=late,
                 host_reference=reference, reference_context=context,
                 authenticate=partial(verify_reference, verifier=verifier) if verifier is not None else None)
-            state["decode"] = {k: decoded.get(k) for k in ("decode_complete", "loss_free_observed", "event_count", "parse_errors")}
+            # `unresolved_identity_records` travels with the rest: a record
+            # perf could not attribute is a property of this attempt, not a
+            # detail of the decode step, and the joins report the ones that
+            # cost coverage as their own gaps.
+            state["decode"] = {k: decoded.get(k) for k in
+                               ("decode_complete", "loss_free_observed", "event_count",
+                                "parse_errors", "unresolved_identity_records")}
             state["joins"] = joined
             state["runner_gaps"] = runner_gaps
             state["runner_notes"] = runner_notes

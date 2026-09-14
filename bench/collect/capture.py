@@ -71,12 +71,12 @@ SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] 
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
 SCHED_SWITCH_ARROW = " ==> "
-# The declared name whose presence proves a record was rendered with the
-# declared names already. A bare "=" cannot decide it: the sched_switch
-# plugin's own "==>" contains one, and the fork rendering has four.
-DECLARED_NAME = {"sched:sched_switch": "prev_pid=", "sched:sched_wakeup": "target_cpu=",
-                 "sched:sched_wakeup_new": "target_cpu=", "sched:sched_process_fork": "parent_pid="}
-RENAMED_RENDERING = tuple(DECLARED_NAME)
+# Per renamed event, one declared field name whose presence proves the record
+# was rendered with the declared names already. A bare "=" cannot decide it:
+# the sched_switch plugin's own "==>" contains one and the fork rendering has
+# four.
+DECLARED_NAME = {"sched:sched_switch": "prev_pid", "sched:sched_wakeup": "target_cpu",
+                 "sched:sched_wakeup_new": "target_cpu", "sched:sched_process_fork": "parent_pid"}
 
 # perf script -D record headers, not trace payloads/COMM task names.
 RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\b|"
@@ -85,7 +85,7 @@ RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\
 # Stderr is diagnostic-only. Unknown nonempty diagnostics also fail closed;
 # only perf's normal, anchored notices are allowlisted, per stream, and none
 # of them can describe lost or corrupt data.
-PERF_PROGRESS = re.compile(r"^\[ perf record: Woken up \d+ times to write data \]$")
+PERF_WOKEN = re.compile(r"^\[ perf record: Woken up \d+ times to write data \]$")
 # perf's own statement that it captured and wrote its output. It is the
 # positive evidence `perf_finished` requires before accepting a signal exit.
 PERF_WROTE = re.compile(r"^\[ perf record: Captured and wrote .+ \]$")
@@ -98,9 +98,12 @@ PERF_CONTROL = re.compile(r"^Events (?:enabled|disabled)$")
 # class it knows, that `trace` does not apply to that class. It is emitted
 # before any record is read and says nothing about the captured data.
 PERF_FIELD_SCOPE = re.compile(r"^'[a-z,]+' not valid for [a-z -]+ events\. Ignoring\.$")
-STDERR_ALLOWED = {"record.stderr": (PERF_PROGRESS, PERF_WROTE, PERF_CONTROL),
+# Per stream, and no wider than that stream's evidence: the raw dump is run
+# without `-F`, so the field-scope notice cannot legitimately arise there and
+# any text on `dump.stderr` remains a blocker.
+STDERR_ALLOWED = {"record.stderr": (PERF_WOKEN, PERF_WROTE, PERF_CONTROL),
                   "script.stderr": (PERF_FIELD_SCOPE,),
-                  "dump.stderr": (PERF_FIELD_SCOPE,)}
+                  "dump.stderr": ()}
 
 
 class SignalScope:
@@ -312,16 +315,30 @@ def perf_finished(exit_record, out):
     and that the collector stopped with its own SIGINT is reaped as "killed by
     SIGINT" and never as exit 0 (observed on perf 6.17: 18159 samples written,
     `[ perf record: Captured and wrote ... ]` printed, status -SIGINT).
-    Accepting that status therefore also requires perf's own completion line,
-    which is more evidence than an exit code alone. A forced kill, an external
-    interrupt, an unreaped child, any other signal, or a nonzero exit is still
-    not a complete capture.
+    Accepting that status therefore requires two further things: that the
+    signal is the one this collector delivered (`sent_signal`, so an
+    escalation to SIGKILL or any other signal is refused), and perf's own
+    completion line. That is more evidence than an exit code alone, not less.
+
+    What it cannot do is attribute the status to the signal. `sent_signal`
+    records that this collector called `send_signal`, not that perf died of
+    it: a SIGINT delivered by something else at the same moment is
+    indistinguishable, and `send_signal` on a child that has exited but not
+    yet been reaped signals the zombie and succeeds, so a perf already killed
+    from outside in that window is recorded the same way. `interrupted`
+    covers neither — it reports only that *this collector's* wait was
+    interrupted. What the accepted status does establish is that the
+    collector asked perf to stop, did not force it, and that perf itself
+    reported writing its output. A forced kill, an unreaped child, any other
+    signal, or a nonzero exit remains incomplete.
     """
     if exit_record["forced_kill"] or exit_record["interrupted"] or not exit_record["reaped"]:
         return False
     if exit_record["returncode"] == 0:
         return True
-    return exit_record["returncode"] == -signal.SIGINT and perf_wrote_output(out)
+    sent = exit_record.get("sent_signal")
+    return (sent == signal.SIGINT and exit_record["returncode"] == -sent
+            and perf_wrote_output(out))
 
 
 def stop_owned(process, timeout=10):
@@ -333,6 +350,13 @@ def stop_owned(process, timeout=10):
     interrupted = False
     code = None
     escalated = False
+    # The signal this collector delivered with `send_signal`, or None when it
+    # delivered none because the child had already exited. An escalation is
+    # not recorded here: `kill()` is not a signal number on every platform,
+    # and `forced_kill` already says the stop was forced. `perf_finished`
+    # accepts a signal exit only for this signal and only when the stop was
+    # not forced. It cannot distinguish our SIGINT from someone else's.
+    sent = None
     with SignalScope(deferred=True) as scope:
         for force in (False, True):
             if process.poll() is None:
@@ -342,6 +366,7 @@ def stop_owned(process, timeout=10):
                         process.kill()
                     else:
                         process.send_signal(signal.SIGINT)
+                        sent = signal.SIGINT
                 except ProcessLookupError:
                     pass  # exited between poll and signal; still reap it
             deadline = time.monotonic() + timeout
@@ -358,7 +383,7 @@ def stop_owned(process, timeout=10):
             if code is not None:
                 break
     return {"returncode": code, "forced_kill": escalated, "reaped": code is not None,
-            "interrupted": interrupted or bool(scope.received)}
+            "interrupted": interrupted or bool(scope.received), "sent_signal": sent}
 
 
 def environment(out, run=subprocess.run, which=shutil.which, system=platform.system,
@@ -542,9 +567,10 @@ def parse_event(line):
 def trace_fields(row):
     """The `name=value` text to read a record's payload from.
 
-    The verbatim rendering unless a plugin rewrote it, in which case the
-    derived canonical text. Every payload read goes through here so no caller
-    silently reads a rendering that does not carry the declared names.
+    The verbatim rendering unless perf renamed it, in which case the derived
+    canonical text. `intervals.payload` applies the same rule for the offline
+    joins; `creator` reads `raw_syscalls` text directly, which no plugin or
+    print format rewrites.
     """
     return row.get("canonical_fields") or row["fields"]
 
@@ -559,8 +585,18 @@ def canonical_fields(event, fields):
     what an unreadable record must be. Every value here is copied from the
     rendering; none is inferred from another field or from the record's
     absence.
+
+    **No comm is carried over.** A comm is free-form text chosen by the
+    process, and readers take the first `name=` match, so a task named
+    `next_pid=9` in a derived `next_comm=next_pid=9 ... next_pid=7` would be
+    read as the switch's target. Only the declared numeric fields and the
+    scheduler state are derived; the comms stay in the verbatim rendering,
+    which is always retained beside this text, and no reader takes a comm
+    from a payload. `prev_state` comes last for the same reason, and a state
+    containing `=` is refused rather than emitted.
     """
-    if event not in RENAMED_RENDERING or DECLARED_NAME[event] in fields:
+    declared = DECLARED_NAME.get(event)
+    if declared is None or declared + "=" in fields:
         return None
     if event == "sched:sched_switch":
         # rpartition, not partition: the arrow separates the two tasks, and a
@@ -570,24 +606,23 @@ def canonical_fields(event, fields):
             return None
         head, _, state = before.rpartition(" ")
         previous, following = SCHED_TASK.match(head), SCHED_TASK.match(after)
-        if previous is None or following is None or not state:
+        if previous is None or following is None or not state or "=" in state:
             return None
-        return ("prev_comm=%s prev_pid=%s prev_prio=%s prev_state=%s "
-                "next_comm=%s next_pid=%s next_prio=%s"
-                % (previous["comm"], previous["pid"], previous["prio"], state,
-                   following["comm"], following["pid"], following["prio"]))
+        return ("prev_pid=%s prev_prio=%s next_pid=%s next_prio=%s prev_state=%s"
+                % (previous["pid"], previous["prio"],
+                   following["pid"], following["prio"], state))
     if event == "sched:sched_process_fork":
         forked = SCHED_FORK_PRINTED.match(fields)
         if forked is None:
             return None
-        return ("parent_comm=%s parent_pid=%s child_comm=%s child_pid=%s"
-                % (forked["parent_comm"], forked["parent_pid"],
-                   forked["child_comm"], forked["child_pid"]))
-    woken = SCHED_WAKEUP_PLUGIN.match(fields)
-    if woken is None:
-        return None
-    return ("comm=%s pid=%s prio=%s target_cpu=%d"
-            % (woken["comm"], woken["pid"], woken["prio"], int(woken["target_cpu"])))
+        return "parent_pid=%s child_pid=%s" % (forked["parent_pid"], forked["child_pid"])
+    if event in ("sched:sched_wakeup", "sched:sched_wakeup_new"):
+        woken = SCHED_WAKEUP_PLUGIN.match(fields)
+        if woken is None:
+            return None
+        return ("pid=%s prio=%s target_cpu=%d"
+                % (woken["pid"], woken["prio"], int(woken["target_cpu"])))
+    return None  # a declared name without a handler: unreadable, never guessed
 
 
 def decode_events(out, report, run=subprocess.run):

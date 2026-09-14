@@ -111,14 +111,16 @@ class CaptureTests(unittest.TestCase):
         return result
 
     def run_decode(self, text=None, dump="PERF_RECORD_SAMPLE\n", stderr="", code=0,
-                   record_stderr=""):
+                   record_stderr="", dump_stderr=""):
+        # The two `perf script` runs have separate stderr, and separate
+        # allowlists: the raw dump is run without `-F`, so it has none.
         (self.out / "record.stderr").write_text(record_stderr)
         def run(argv, stdout, stderr, timeout):
             is_dump = "-D" in argv
             stdout.write((dump if is_dump else (event() if text is None else text)).encode())
-            stderr.write(self.decode_stderr.encode())
+            stderr.write((self.decode_dump_stderr if is_dump else self.decode_stderr).encode())
             return subprocess.CompletedProcess(argv, code)
-        self.decode_stderr = stderr
+        self.decode_stderr, self.decode_dump_stderr = stderr, dump_stderr
         return capture.decode(self.out, self.report, run=run)
 
     def test_exact_nanoseconds_and_raw_fields(self):
@@ -300,18 +302,53 @@ class CaptureTests(unittest.TestCase):
                 for key, value in expected.items():
                     self.assertEqual(intervals.field(row, key), value)
 
+    def test_a_comm_cannot_impersonate_a_declared_field(self):
+        # A comm is text the observed process chooses and readers take the
+        # first `name=` match, so carrying comms into the derived text would
+        # let a task named `next_pid=9` be read as the switch's target. No
+        # comm is derived; the rendering keeps them verbatim.
+        for name, fields, key, value in (
+                ("sched:sched_switch", "next_pid=9:3 [120] R ==> real:7 [120]", "next_pid", 7),
+                ("sched:sched_switch", "prev_state=D:3 [120] R ==> real:7 [120]", "prev_pid", 3),
+                ("sched:sched_wakeup", "pid=7:2609 [120] CPU:000", "pid", 2609),
+                ("sched:sched_process_fork",
+                 "comm=child_pid=5 pid=2613 child_comm=x child_pid=99", "child_pid", 99)):
+            with self.subTest(fields=fields):
+                row = capture.parse_event(event(name=name, fields=fields))
+                self.assertEqual(intervals.field(row, key), value)
+                self.assertNotIn("comm=", row["canonical_fields"])
+                self.assertEqual(row["fields"], fields)
+
+    def test_a_scheduler_state_carrying_an_assignment_is_refused(self):
+        row = capture.parse_event(event(fields="a:3 [120] prev_state=D ==> real:7 [120]"))
+        self.assertIsNone(row.get("canonical_fields"))
+        self.assertIsNone(intervals.field(row, "next_pid"))
+
     def test_comm_containing_the_switch_arrow_splits_on_the_separator(self):
         row = capture.parse_event(event(fields="a ==> b:7 [120] R ==> next:9 [120]"))
         self.assertEqual(intervals.field(row, "prev_pid"), 7)
         self.assertEqual(intervals.field(row, "next_pid"), 9)
 
-    def test_declared_rendering_is_left_exactly_as_perf_printed_it(self):
-        for name, fields in (("sched:sched_switch", "prev_pid=4 prev_state=R next_pid=5"),
-                             ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3"),
-                             ("sched:sched_process_fork", "parent_pid=4 child_pid=5")):
+    def test_declared_rendering_is_read_exactly_as_perf_printed_it(self):
+        for name, fields, declared, value in (
+                ("sched:sched_switch", "prev_pid=4 prev_state=R next_pid=5", "next_pid", 5),
+                ("sched:sched_wakeup", "comm=x pid=4 prio=120 target_cpu=3", "target_cpu", 3),
+                ("sched:sched_process_fork", "parent_pid=4 child_pid=5", "parent_pid", 4)):
             with self.subTest(name=name):
                 row = capture.parse_event(event(name=name, fields=fields))
-                self.assertNotIn("canonical_fields", row)
+                self.assertEqual(capture.trace_fields(row), fields)
+                self.assertEqual(intervals.field(row, declared), value)
+
+    def test_the_offline_join_reads_the_same_text_as_the_collector(self):
+        # `capture.trace_fields` and `intervals.payload` are the same rule in
+        # two modules that deliberately do not import each other.
+        for name, fields in (("sched:sched_switch", "perf:2615 [120] R ==> migration/0:18 [0]"),
+                             ("sched:sched_switch", "prev_pid=4 prev_state=R next_pid=5"),
+                             ("sched:sched_wakeup", "python3:2609 [120] CPU:000"),
+                             ("sched:sched_process_exit", "comm=x pid=4 prio=120")):
+            with self.subTest(fields=fields):
+                row = capture.parse_event(event(name=name, fields=fields))
+                self.assertEqual(capture.trace_fields(row), intervals.payload(row))
 
     def test_unrecognised_rendering_stays_unreadable(self):
         for fields in ("prev:1 [120] R ==> next", "woken:2 [120] CPU:x", "1 ==> 2"):
@@ -356,13 +393,36 @@ class CaptureTests(unittest.TestCase):
                     result = self.run_record(FakePerf(code=code), notices=self.WROTE)
                     self.assertFalse(result["complete"])
 
+    def test_a_signal_this_collector_did_not_send_is_not_a_clean_stop(self):
+        # The child had already exited, or was escalated to SIGKILL: in either
+        # case the SIGINT status did not come from this collector's own stop.
+        for sent in (None, 9):
+            with self.subTest(sent=sent):
+                (self.out / "record.stderr").write_text(self.WROTE)
+                self.assertFalse(capture.perf_finished(
+                    {"returncode": -signal.SIGINT, "forced_kill": False, "reaped": True,
+                     "interrupted": False, "sent_signal": sent}, self.out))
+
+    def test_stop_owned_reports_only_a_signal_it_delivered(self):
+        self.assertEqual(capture.stop_owned(FakePerf())["sent_signal"], signal.SIGINT)
+        # A child that had already exited was sent nothing.
+        self.assertIsNone(capture.stop_owned(FakePerf(alive=False))["sent_signal"])
+        # An escalated stop did deliver SIGINT first, so it reports it; what
+        # makes that stop unclean is `forced_kill`, which `perf_finished`
+        # refuses on its own.
+        escalated = capture.stop_owned(FakePerf(timeout=True), timeout=0)
+        self.assertTrue(escalated["forced_kill"])
+        self.assertFalse(capture.perf_finished(
+            {**escalated, "returncode": -signal.SIGINT, "reaped": True, "interrupted": False},
+            self.out))
+
     def test_forced_kill_or_interrupt_is_never_complete(self):
-        for record in ({"returncode": -signal.SIGINT, "forced_kill": True,
-                        "reaped": True, "interrupted": False},
-                       {"returncode": -signal.SIGINT, "forced_kill": False,
-                        "reaped": True, "interrupted": True},
-                       {"returncode": -signal.SIGINT, "forced_kill": False,
-                        "reaped": False, "interrupted": False}):
+        for record in ({"returncode": -signal.SIGINT, "forced_kill": True, "reaped": True,
+                        "interrupted": False, "sent_signal": signal.SIGINT},
+                       {"returncode": -signal.SIGINT, "forced_kill": False, "reaped": True,
+                        "interrupted": True, "sent_signal": signal.SIGINT},
+                       {"returncode": -signal.SIGINT, "forced_kill": False, "reaped": False,
+                        "interrupted": False, "sent_signal": signal.SIGINT}):
             with self.subTest(record=record):
                 (self.out / "record.stderr").write_text(self.WROTE)
                 self.assertFalse(capture.perf_finished(record, self.out))
@@ -377,19 +437,21 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(result["loss_free_observed"])
 
     def test_allowlists_do_not_cross_streams_or_admit_unknown_text(self):
-        # Only the first case is allowlisted: the control acknowledgement
-        # belongs to record.stderr, the field notice to the script streams,
-        # and text matching neither is still a blocker on either stream.
-        for record, other, positive in (
-                ("Events enabled\n", "", True),
-                ("", "Events enabled\n", False),
-                ("'trace' not valid for hardware events. Ignoring.\n", "", False),
-                ("", "perf: something new happened\n", False)):
-            with self.subTest(record=record, other=other):
+        # Only the first two cases are allowlisted: the control acknowledgement
+        # belongs to record.stderr and the field notice to script.stderr. The
+        # raw dump is run without `-F` so it has no allowlist at all, and text
+        # matching nothing is a blocker on every stream.
+        notice = "'trace' not valid for hardware events. Ignoring.\n"
+        for kwargs, positive in ((dict(record_stderr="Events enabled\n"), True),
+                                 (dict(stderr=notice), True),
+                                 (dict(stderr="Events enabled\n"), False),
+                                 (dict(record_stderr=notice), False),
+                                 (dict(dump_stderr=notice), False),
+                                 (dict(stderr="perf: something new happened\n"), False)):
+            with self.subTest(**kwargs):
                 with tempfile.TemporaryDirectory() as fresh:
                     self.out = Path(fresh)
-                    result = self.run_decode(record_stderr=record, stderr=other)
-                    self.assertEqual(result["loss_free_observed"], positive)
+                    self.assertEqual(self.run_decode(**kwargs)["loss_free_observed"], positive)
 
     def test_empty_raw_dump_not_positive(self):
         self.assertFalse(self.run_decode(dump="")["loss_free_observed"])

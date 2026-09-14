@@ -46,6 +46,24 @@ class CreatorTests(unittest.TestCase):
         self.assertEqual(pairs[0]["identity"], ID)
         self.assertEqual(pairs[0]["sequence"], 1)
 
+    def test_setup_record_without_a_thread_is_never_paired(self):
+        # perf could not resolve the task that made this call. Such records
+        # would otherwise share one pending key and invent a duplicate entry,
+        # so none is paired and each absence is reported instead.
+        self.events = [{**e, "tid": None, "unresolved_identity": True} for e in self.events]
+        pairs, gaps = self.pairs()
+        self.assertEqual(pairs, [])
+        self.assertEqual([g["reason"] for g in gaps],
+                         ["unresolved-setup-record-identity"] * 2)
+
+    def test_two_unresolved_setups_are_not_paired_with_each_other(self):
+        entry = {**self.events[0], "tid": None, "unresolved_identity": True}
+        self.events = [entry, {**entry, "monotonic_ns": 12},
+                       {**self.events[1], "tid": None, "unresolved_identity": True}]
+        pairs, gaps = self.pairs()
+        self.assertEqual(pairs, [])
+        self.assertNotIn("duplicate-setup-entry", [g["reason"] for g in gaps])
+
     def test_missing_failure_errno(self):
         with self.assertRaises(ValueError):
             snapshot_result({"value": None, "errno": None})

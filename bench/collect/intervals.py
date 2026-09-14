@@ -3,16 +3,21 @@ import re
 from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
-def field(event, name):
-    """One declared payload value, or None when the record does not carry it.
+def payload(event):
+    """The `name=value` text to read a record's payload from.
 
-    Reads the canonical text `capture.parse_event` derives for a record a
-    libtraceevent plugin rewrote, and the verbatim rendering otherwise. A
-    record whose rendering carried no declared names arrives here without
-    canonical text and yields None, which every caller reports as a gap.
+    The canonical text `capture.parse_event` derives when perf rendered the
+    record under other names, and the verbatim rendering otherwise. This is
+    `capture.trace_fields`' rule, applied on the offline side; a record whose
+    rendering carried no declared names arrives with no canonical text and so
+    yields nothing here, which every caller reports as a gap.
     """
-    match = re.search(r"\b" + name + r"=(-?\d+)\b",
-                      event.get("canonical_fields") or event["fields"])
+    return event.get("canonical_fields") or event["fields"]
+
+
+def field(event, name):
+    """One declared payload value, or None when the record does not carry it."""
+    match = re.search(r"\b" + name + r"=(-?\d+)\b", payload(event))
     return int(match[1]) if match else None
 
 
@@ -199,8 +204,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                    and g["begin_ns"] < hi and g["end_ns"] > lo for g in gaps):
                 continue
             assignment = next((a for a in assignments if a["identity"] == identity), None)
-            match = re.search(r"\bprev_state=([^\s]+)",
-                              out.get("canonical_fields") or out["fields"])
+            match = re.search(r"\bprev_state=([^\s]+)", payload(out))
             prev_state = match[1] if match else None
             state = ("runnable" if prev_state in ("R", "R+", "0") else
                      "sleeping" if prev_state in ("S", "D", "I", "1", "2", "1026") else "non-running")
@@ -245,11 +249,26 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
         if begin <= event["monotonic_ns"] < end:
+            if event.get("unresolved_identity") and event.get("pid") is None:
+                # Neither thread nor process resolved: the record cannot even
+                # be placed inside or outside a planned actor, so it is
+                # reported for the whole window rather than passed over
+                # because it happens to match nothing.
+                gaps.append(gap("unresolved-record-identity", begin, end, source_refs=[ref(event)]))
             for actor in assignments:
-                if (event.get("pid") == actor["identity"]["tgid"]
-                        and event.get("tid") not in (None, 0)
-                        and not any(a["identity"]["tgid"] == event["pid"]
-                                    and a["identity"]["tid"] == event["tid"] for a in assignments)):
+                if event.get("pid") != actor["identity"]["tgid"]:
+                    continue
+                if event.get("tid") in (None, 0):
+                    # A record inside a planned actor's process whose thread
+                    # perf could not resolve. Whether it belongs to a declared
+                    # thread is exactly what cannot be decided, so the absence
+                    # is reported rather than passed over.
+                    if event.get("unresolved_identity"):
+                        gaps.append(gap("unresolved-record-identity", begin, end,
+                                        actor_id=actor["actor_id"], source_refs=[ref(event)]))
+                    continue
+                if not any(a["identity"]["tgid"] == event["pid"]
+                           and a["identity"]["tid"] == event["tid"] for a in assignments):
                     gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
                                     observed_tid=event["tid"], source_refs=[ref(event)]))
         if event["event"] == "sched:sched_process_fork" and event["monotonic_ns"] < end:
@@ -408,7 +427,7 @@ def join_request(request, actors, cpu, health, gaps):
         "switch-state-discontinuity", "unresolved-lifetime", "initial-cpu-state-missing",
         "final-switch-out-missing", "newborn-coverage-unresolved", "ambiguous-cross-cpu-order",
         "actor-scheduling-state-uncovered", "cpu-coverage-missing", "ambiguous-switch-stream",
-        "unplanned-actor-thread", "row-cpu-violation",
+        "unplanned-actor-thread", "unresolved-record-identity", "row-cpu-violation",
     }
     result["status"] = ("invalid" if any(g["reason"] in cpu_gap_reasons for g in result["gaps"])
                         else validation.status.value)

@@ -752,8 +752,9 @@ thread, fork/exec/wakeup/exit, exactly one setup entry/exit per thread, and no
 observed transport loss or parse failure. A delay after spawning perf is **not**
 an arming handshake; missing events reject the test. It requires two usable
 CPUs. Missing perf rights or tracepoints is a nonzero failure, never a skip/pass.
-No positive live selftest has been run locally (Windows host). A positive
-selftest would establish this narrow capture fixture only, not A5 health,
+No positive live selftest has been run locally (Windows host); one has now
+been run on a hosted Linux runner — see the findings below. A positive
+selftest establishes this narrow capture fixture only, not A5 health,
 B6 authentication, kernel notification accounting, full A6, Task 4, or any
 product/default decision. Production acceptance additionally needs a reviewed
 arming/coverage protocol, complete scheduling-state coverage, continuous
@@ -767,7 +768,7 @@ The first real capture on Linux (GitHub Actions `ubuntu-24.04`,
 6.17.0-1022-azure, perf 6.17 — runs `34860018882` and `34861002137`) showed
 that the decode read almost nothing, for reasons no injected fixture could
 reach, because every fixture supplied text already written in the declared
-names. Three separate findings, all corrected here:
+names. Four separate findings, all corrected here:
 
 1. **Renamed renderings.** libtraceevent ships `plugin_sched_switch.so`, which
    perf loads by default and which replaces the payload of `sched_switch`
@@ -785,23 +786,42 @@ names. Three separate findings, all corrected here:
    matching none of the known forms is left alone so the record stays
    unreadable rather than guessed at. `--raw-trace` was measured as an
    alternative and produced no output at all on this perf, so it is not used.
+   The derived text carries **no comm**. A comm is free-form text the observed
+   process chooses and readers take the first `name=` match, so a task named
+   `next_pid=9` would otherwise be read as a switch's target — an actively
+   wrong attribution, not a fail-closed one. Only the declared numeric fields
+   and the scheduler state are derived, the state comes last, a state
+   containing `=` is refused, and every comm stays in the retained verbatim
+   rendering, which no reader parses for fields.
 2. **Unresolved identities.** perf prints `:-1  <pid>/-1` for a sample whose
    thread it could not resolve. `EVENT` rejected the negative TID, so each
    such record became a parse error — which both forced
    `decode_complete: false` and silently removed a real switch from its CPU's
    chain. `parse_event` now records an unresolved PID/TID as `null` with
    `unresolved_identity`, keeps the intact CPU/timestamp/payload, and
-   `decode.json` counts them in `unresolved_identity_records`. `creator.py`
-   refuses to pair or attribute a setup record with no TID and reports
-   `unresolved-setup-record-identity` instead.
+   `decode.json` counts them in `unresolved_identity_records`, which the
+   runner carries into the attempt's own state. Retaining such a record is not
+   the same as attributing it: `creator.py` refuses to pair or attribute a
+   setup record with no TID and reports `unresolved-setup-record-identity`,
+   and `cpu_intervals` reports `unresolved-record-identity` for a record
+   inside a planned actor's process whose thread cannot be named — the one
+   place the missing identity actually costs coverage, because whether that
+   thread was declared is exactly what cannot be decided. That reason is in
+   `cpu_gap_reasons`, so a request overlapping such a record is `invalid`,
+   as it was when the record was a parse error: the consequence is narrowed
+   to where the loss is real, not removed. The scheduler joins read
+   `prev_pid`/`next_pid` from the payload, so they lose nothing.
 3. **Self-inflicted stderr diagnostics.** `perf record` acknowledges this
    collector's own `--control` arming with `Events enabled` / `Events
    disabled`, and `perf script` reports once per event class that `trace` does
    not apply to it. Both were counted as unknown loss diagnostics, so
    `loss_free_observed` was unreachable on any real capture. The allowlist is
-   now per stream and anchored to exactly those two notices; unknown text on
-   either stream is still a blocker, and nothing that could describe lost or
-   corrupt data is allowlisted.
+   now per stream, anchored, and no wider than each stream's evidence: the
+   control acknowledgement only on `record.stderr`, the field notice only on
+   `script.stderr`, and nothing at all on `dump.stderr`, which is produced by
+   a `-D` run with no `-F` and so cannot legitimately carry that notice.
+   Unknown text on any stream is still a blocker, and nothing that could
+   describe lost or corrupt data is allowlisted.
 4. **An exit status perf does not produce.** `record()` required
    `perf_exit.returncode == 0`, but `perf record` restores the default handler
    and re-raises the terminating signal once it has finished writing, so the
@@ -809,9 +829,19 @@ names. Three separate findings, all corrected here:
    wrote every sample (`18159 samples`, `[ perf record: Captured and wrote
    ... ]`, decode loss-free) was therefore reported `complete: false`, which no
    host could ever satisfy. `perf_finished` now accepts exactly that status,
-   and only alongside perf's own completion line — more evidence than an exit
-   code alone, not less. A forced kill, an external interrupt, an unreaped
-   child, any other signal or a nonzero exit remains incomplete.
+   and only alongside two further facts: that the signal is the one
+   `stop_owned` recorded delivering, and perf's own completion line — more
+   evidence than an exit code alone, not less. A forced kill, an escalation to
+   SIGKILL, an unreaped child, any other signal or a nonzero exit remains
+   incomplete. What it cannot do is **attribute the status to the signal**.
+   `sent_signal` records that the collector called `send_signal`, not that
+   perf died of it: a SIGINT delivered by something else at the same moment is
+   indistinguishable, and `send_signal` on a child that has exited but not yet
+   been reaped signals the zombie and succeeds, so a perf already killed from
+   outside in that window is recorded the same way. `interrupted` covers
+   neither — it reports only that the collector's own wait was interrupted.
+   What an accepted status does establish is that the collector asked perf to
+   stop, did not force it, and that perf itself reported writing its output.
 
 The regression fixtures for all four are the real captured records and
 statuses, cited by run id in the tests. Replaying the first capture's
@@ -820,7 +850,17 @@ selftest checks, and the second live run confirmed it on the host: the same
 fixture now decodes with 0 parse errors, `decode_complete` and
 `loss_free_observed` true, no loss diagnostics, and the three unresolved
 records retained and counted (run `34863065008`). Finding 4 was what that run
-then left, and is fixed here; **no positive live selftest has been run yet**.
+then left.
+
+**The live perf selftest has now passed on that host** (run `34863867922`:
+`correctness_selftest_passed: true`, no reasons), which is the first positive
+live capture-correctness result this collector has produced. It establishes
+that narrow fixture only — actual captured fixture events, both CPUs for each
+thread, fork/exec/wakeup/exit, exactly one `io_uring_setup` entry/exit per
+thread, no observed transport loss or parse failure. It is not A5 health, B6
+authentication, kernel notification accounting, full A6, a validation row,
+Task 4, or any product or default decision, and the list of production
+prerequisites above is unchanged by it.
 
 #### No acquisition has run end to end
 
@@ -1020,7 +1060,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 262 tests with 14 Linux-only skips.
+Windows host the portable suite is 272 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
