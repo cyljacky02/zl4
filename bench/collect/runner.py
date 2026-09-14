@@ -414,6 +414,32 @@ def thread_ids(pid):
     return sorted(int(task.name) for task in (Path("/proc") / str(pid) / "task").iterdir())
 
 
+def await_readiness(exchange, deadline_ns, clock=time.monotonic_ns, sleep=time.sleep):
+    """Retry a readiness exchange until it succeeds, or re-raise at the deadline.
+
+    Backends are plain processes with no readiness handshake, so the proxy can
+    accept the collector's first connection before its own upstream is
+    listening: the upstream connect refuses and the client sees a reset. That
+    is a harness startup race, not a product observation, so it is retried and
+    the attempt count is recorded rather than being allowed to abort arming.
+
+    Only the readiness exchange retries. A declared warmup exchange still has
+    to succeed first time, because that one is contract-meaningful. Pure apart
+    from the injected clock and sleep, so the policy is unit-testable.
+    """
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            exchange()
+            return attempts
+        except (ConnectionError, TimeoutError) as exc:
+            if clock() >= deadline_ns:
+                raise TimeoutError("actors never became ready after %d attempts: %s"
+                                   % (attempts, exc)) from exc
+            sleep(0.05)
+
+
 def actor_argv(argv, health, gate_fd):
     """Build a non-proxy actor's argv in the grammar `bench` actually parses.
 
@@ -842,13 +868,18 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         # contract's fixed settle period.
         required_warmups = validation["row_specs"][validation["row_ordinal"]]["shape"]["byte_verified_warmup_exchanges"]
         readiness_begin = time.monotonic_ns()
+        readiness_attempts = await_readiness(
+            lambda: verified_echo("127.0.0.1", plan["port"], warmup,
+                                  time.monotonic_ns() + 5_000_000_000),
+            readiness_begin + 30_000_000_000)
         performed = 0
         for _ in range(max(1, required_warmups)):
             verified_echo("127.0.0.1", plan["port"], warmup, time.monotonic_ns() + 5_000_000_000)
             performed += 1
         capture.durable_json(output / "warmup.json", {"begin_ns": readiness_begin, "end_ns": time.monotonic_ns(),
                                                     "bytes": len(warmup), "exchanges": performed,
-                                                    "required": required_warmups})
+                                                    "required": required_warmups,
+                                                    "readiness_attempts": readiness_attempts})
         warmup_verified["value"] = performed >= required_warmups
         time.sleep(plan["settle_s"])
         assignments, arming_actors, observed = [], [], {}
