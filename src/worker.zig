@@ -2135,8 +2135,10 @@ test "real TCP opcode fixtures inspect submit and drain the same SQE through fin
         const exhausted = shape == .exhausted_context;
         // Tear down the ring before the arena/context on any assertion error.
         defer {
-            w.ring.deinit();
-            ring_closed = true;
+            if (!ring_closed) {
+                w.ring.deinit();
+                ring_closed = true;
+            }
         }
         if (exhausted) _ = w.sendctx.alloc().?;
         const copying = shape == .copy_single or shape == .copy_multi;
