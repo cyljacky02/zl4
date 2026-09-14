@@ -341,9 +341,26 @@ class CaptureTests(unittest.TestCase):
         self.assertIsNone(intervals.field(row, "next_pid"))
 
     def test_comm_containing_the_switch_arrow_splits_on_the_separator(self):
+        # Only one occurrence yields a reading here: the other leaves a left
+        # half with no `comm:pid [prio] state` shape at all.
         row = capture.parse_event(event(fields="a ==> b:7 [120] R ==> next:9 [120]"))
         self.assertEqual(intervals.field(row, "prev_pid"), 7)
         self.assertEqual(intervals.field(row, "next_pid"), 9)
+
+    def test_a_switch_with_two_possible_readings_is_refused(self):
+        # A comm shaped like a whole task half makes the separator ambiguous,
+        # and both readings are structurally valid. Reading either way would
+        # let a task name itself to record a different thread switching out,
+        # in a different state; the record is genuinely unreadable and is
+        # refused, so the switch chain reports it rather than believing it.
+        for fields in ("victim:100 [120] R ==> a:1 [2] R ==> b:4242 [120]",
+                       "victim:100 [120] R ==> q:5 [9] W ==> z:2 [120]"):
+            with self.subTest(fields=fields):
+                self.assertLessEqual(len("a:1 [2] R ==> b"), 15)  # fits TASK_COMM_LEN
+                row = capture.parse_event(event(fields=fields))
+                self.assertIsNone(row.get("canonical_fields"))
+                self.assertIsNone(intervals.field(row, "prev_pid"))
+                self.assertIsNone(intervals.field(row, "next_pid"))
 
     def test_declared_rendering_is_read_exactly_as_perf_printed_it(self):
         for name, fields, declared, value in (

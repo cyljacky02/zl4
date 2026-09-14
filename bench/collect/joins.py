@@ -53,7 +53,15 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
     snapshots = load_rows(out / "creator-source.jsonl")
     requests = load_rows(out / "request-source.jsonl")
     lifetimes = Lifetimes(observations, events)
-    pairs, gaps = pair_setups(events, lifetimes)
+    # The window is settled before the setup pairing so a setup record that
+    # cannot be attributed spans the row it belongs to rather than a
+    # nanosecond that intersects no request.
+    if plan is not None:
+        validate_plan(plan)
+        begin, end = plan["begin_ns"], plan["end_ns"]
+    else:
+        begin, end = None, None
+    pairs, gaps = pair_setups(events, lifetimes, window=(begin, end))
     creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes,
                                             reference=host_reference, authenticate=authenticate,
                                             reference_context=reference_context,
@@ -65,10 +73,7 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
     intervals = []
     if plan is None:
         gaps.append(gap("measurement-and-assignments-not-predeclared", None, None))
-        begin, end = None, None
     else:
-        validate_plan(plan)
-        begin, end = plan["begin_ns"], plan["end_ns"]
         boundary_rows = [r for r in observations if r.get("kind") in ("boundary-before", "boundary-after")]
         bounds = [r["value"]["observations"]["online_cpus"].get("text") for r in boundary_rows]
         captured = json.loads((out / "capture.json").read_text()) if (out / "capture.json").exists() else {}

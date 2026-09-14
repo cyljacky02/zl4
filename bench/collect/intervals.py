@@ -427,7 +427,8 @@ def join_request(request, actors, cpu, health, gaps):
         "switch-state-discontinuity", "unresolved-lifetime", "initial-cpu-state-missing",
         "final-switch-out-missing", "newborn-coverage-unresolved", "ambiguous-cross-cpu-order",
         "actor-scheduling-state-uncovered", "cpu-coverage-missing", "ambiguous-switch-stream",
-        "unplanned-actor-thread", "unresolved-record-identity", "row-cpu-violation",
+        "unplanned-actor-thread", "unresolved-record-identity",
+        "unresolved-setup-record-identity", "row-cpu-violation",
     }
     result["status"] = ("invalid" if any(g["reason"] in cpu_gap_reasons for g in result["gaps"])
                         else validation.status.value)

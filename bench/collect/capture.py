@@ -69,14 +69,22 @@ EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
 # rendering matching none of these forms is left alone, so a record this
 # collector cannot read stays unreadable rather than being guessed at.
 #
-# Every pattern is anchored at both ends and its free-form group is greedy, so
-# the numeric fields it captures are the rendering's own trailing ones and not
-# an earlier occurrence inside a comm. Recognition is structural for the same
-# reason: a comm is bytes the observed process chooses, so "does this text
-# contain `prev_pid=`" cannot decide whether the record was rendered with the
-# declared names, and deciding that way let such a comm suppress the
-# derivation and then be read as the field it names.
+# Each pattern is anchored at both ends with a greedy free-form group, so once
+# the text it must cover is fixed the numbers it captures are that text's own
+# trailing ones and not an earlier occurrence inside a comm. Recognition is
+# structural for the same reason: a comm is bytes the observed process
+# chooses, so "does this text contain `prev_pid=`" cannot decide whether the
+# record was rendered with the declared names, and deciding that way let such
+# a comm suppress the derivation and then be read as the field it names.
+#
+# `sched_switch` is the one rendering whose extent is not fixed: a comm may
+# contain the separator, so which `" ==> "` divides the two tasks is a choice.
+# It is resolved by trying every one and requiring exactly one to parse; a
+# comm that makes two readings possible (`victim:100 [120] R ==> a:1 [2] R
+# ==> b:4242 [120]`, next comm `a:1 [2] R ==> b`) leaves the record genuinely
+# ambiguous and it is refused rather than read either way.
 SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\]$")
+SCHED_SWITCH_OUT = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] (?P<state>\S+)$")
 SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
@@ -606,18 +614,23 @@ def canonical_fields(event, fields):
     and a state containing `=` is refused rather than emitted.
     """
     if event == "sched:sched_switch":
-        # rpartition, not partition: the arrow separates the two tasks, and a
-        # comm is free-form text that may contain the arrow itself.
-        before, arrow, after = fields.rpartition(SCHED_SWITCH_ARROW)
-        if not arrow:
+        # A comm may contain the separator, so which occurrence divides the
+        # two tasks is not decidable by position: taking the first or the last
+        # both let a comm shaped like a whole task half forge the other half.
+        # Every occurrence is tried and exactly one reading must survive.
+        readings = []
+        at = fields.find(SCHED_SWITCH_ARROW)
+        while at != -1:
+            out = SCHED_SWITCH_OUT.match(fields[:at])
+            into = SCHED_TASK.match(fields[at + len(SCHED_SWITCH_ARROW):])
+            if out is not None and into is not None and "=" not in out["state"]:
+                readings.append((out, into))
+            at = fields.find(SCHED_SWITCH_ARROW, at + 1)
+        if len(readings) != 1:
             return None
-        head, _, state = before.rpartition(" ")
-        previous, following = SCHED_TASK.match(head), SCHED_TASK.match(after)
-        if previous is None or following is None or not state or "=" in state:
-            return None
+        out, into = readings[0]
         return ("prev_pid=%s prev_prio=%s next_pid=%s next_prio=%s prev_state=%s"
-                % (previous["pid"], previous["prio"],
-                   following["pid"], following["prio"], state))
+                % (out["pid"], out["prio"], into["pid"], into["prio"], out["state"]))
     if event == "sched:sched_process_fork":
         forked = SCHED_FORK_PRINTED.match(fields)
         if forked is None:
