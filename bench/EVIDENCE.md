@@ -836,11 +836,10 @@ establish a validation row or a product verdict. The acquisition runner retains
 raw artifacts and reports software completion only after producer decoding and
 joins complete without blockers.
 
-The kernel charged-page adapter is present as a strict source and event
-reconciliation consumer. It reports `unestablished` when the version-matched
-probe, attach-site record, account/release stream, or source identity is absent.
-No probe has been armed in this checkout, so charged-page evidence remains
-unestablished.
+Kernel charge tooling lives under `bench/kernel/`. Its source matching,
+notification ledger and qualification checks must be used together; counting
+anonymous account/release events is not charge evidence. No probe has been
+armed by this integration work.
 
 ## Remaining Work
 
