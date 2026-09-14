@@ -82,10 +82,23 @@ jobs:
             exit 1
           fi
 
-      - name: Python collector and runner integration tests
+      # The Python bridge tests round-trip typed artifacts through the real
+      # Zig store CLI when it is present; without it that test is a skip, so
+      # the CLI is built first and the skip is refused here.
+      - name: Python collector and runner integration tests (with the A7 store CLI)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          python3 -B -m unittest discover -s bench/collect -p 'test_*.py'
+          set -o pipefail
+          zig build validation-cli -Drelease=${{ matrix.release }} --prefix "$RUNNER_TEMP/validation-cli"
+          export ZL4_VALIDATION_CLI="$RUNNER_TEMP/validation-cli/bin/zl4-validation"
+          test -x "$ZL4_VALIDATION_CLI"
+          log="$RUNNER_TEMP/correctness/python-collect.log"
+          python3 -B -m unittest discover -s bench/collect -p 'test_*.py' -v 2>&1 | tee "$log"
+          if grep -q 'real_store_cli.*skipped' "$log"; then
+            echo '::error::A7 store CLI round trip was skipped'
+            exit 1
+          fi
 
       - name: Retain correctness logs
         if: always()
