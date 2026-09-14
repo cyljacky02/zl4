@@ -162,11 +162,20 @@ is the same error as converting absence into a pass, pointed the other way.
   first timestamped frame to the last, and a proxy wire carrying no health
   frame has no span at all. A barrier or conflicting observation outside it
   is not reported by that scan — there is no admitted claim out there for it
-  to destroy, and this is not a full-capture audit of the thread. The
-  whole-row bracket covers the declared row either way and reports its own
-  denials with their instants and sources, so no denial is reduced to a bare
-  status word; what is lost outside both is only that it is not looked
-  for.
+  to destroy, and this is not a full-capture audit of the thread. What
+  defeats the *bracket* is reported by `classify`, which hands back the
+  denials it found with their instants and sources, so a denial inside the
+  widened observation window is named rather than summarised. What is lost
+  outside both is only that it is not looked for.
+- **A denial is never inferred.** `classify` returns `contradicted` for two
+  different situations — every candidate identity denied, or more than one
+  surviving — and only the first has evidence behind it. The caller reports
+  the second as an ambiguity and prints no denial, because there is none.
+  Inferring one would be the favourable-reading error pointed the other way:
+  manufacturing evidence against rather than for. The ambiguous branch is
+  believed unreachable with the current bracket selection, and the argument
+  is recorded at the branch; it is kept because falling through would
+  silently admit a candidate.
 
 ## Source check (2026-09-15)
 
@@ -184,15 +193,15 @@ observations, not continuous coverage") and `:287` (`sample`).
 lead_s`, width `measure_s`) and `:642` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
-`bench/collect/intervals.py:118` (`classify`), `:154` (`resolve`, now the
-wrapper), `:161` (`contradictions`). The pre-change `resolve` this replaced —
+`bench/collect/intervals.py:135` (`classify`), `:186` (`resolve`, now the
+wrapper), `:193` (`contradictions`). The pre-change `resolve` this replaced —
 bracketing pair, barrier scan over the widened window, conflicting-observation
 scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
 `bench/collect/validation.py:77-101` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:493`
-and `:496` (the pre-existing `health-coverage-missing` gap, emitted for a
+all-known status, else `unestablished`). `bench/collect/intervals.py:525`
+and `:528` (the pre-existing `health-coverage-missing` gap, emitted for a
 sub-span gap and for a shortfall at the row's end) with
 `bench/collect/joins.py:106` (its forwarding) and
 `bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).

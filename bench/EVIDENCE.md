@@ -1091,10 +1091,19 @@ reading favourably:
   hit raises wherever it sits, carrying each finding's instant and source
   file/line into the abort reason. Out-of-row evidence cannot admit a claim;
   it can still destroy one. Nothing outside that span is scanned, and a proxy
-  wire with no health frame has no span at all: the whole-row bracket then
-  catches the denial and reports its own instants and sources, so no denial
-  is reduced to a bare status word. This is not a full-capture audit of the
-  thread.
+  wire with no health frame has no span at all: what defeats the *bracket* is
+  reported separately, because `classify` hands back the denials it found
+  with their instants and sources, so a denial inside the widened observation
+  window is named rather than summarised. This is not a full-capture audit of
+  the thread.
+- A denial is never inferred. `classify` returns `contradicted` both when
+  every candidate identity was denied and when more than one survived, and
+  only the first has evidence behind it; the second is reported as an
+  ambiguity with no denial printed, because there is none. Inferring one
+  would be the favourable-reading error pointed the other way. That branch is
+  believed unreachable with the current bracket selection — the argument is
+  recorded at it — and is kept because falling through would silently admit a
+  candidate.
 - Absence and shortfall were **already** fail-closed and remain so through
   the same two gates: `join_request` emits a blocking `health-coverage-
   missing` gap for every uncovered sub-span of the row per assignment, which
@@ -1247,7 +1256,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 318 tests with 14 Linux-only skips.
+Windows host the portable suite is 320 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

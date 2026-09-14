@@ -115,23 +115,43 @@ class Lifetimes:
         return [r for r in self._observed(tid, lo, hi)
                 if r.get("identity_consistent") and self._differs(r, identity)]
 
+    def _denial_rows(self, tid, identity, lo, hi):
+        """Everything defeating this identity's bracket, as reportable findings.
+
+        An unreadable instant is named apart from a read that succeeded and
+        pointed elsewhere: both defeat the bracket, but only the second is
+        positive evidence of another task, and a caller reporting the cause
+        must not call one the other.
+        """
+        found = [{"reason": "lifetime-barrier", "event": event["event"],
+                  "at_ns": event["monotonic_ns"], "source_refs": [ref(event)]}
+                 for event in self._barriers(tid, lo, hi)]
+        found.extend({"reason": "conflicting-task-observation" if row.get("identity_consistent")
+                      else "unreadable-task-observation",
+                      "at_ns": row["before"]["monotonic_ns"], "source_refs": [ref(row)]}
+                     for row in self._breaks_bracket(tid, identity, lo, hi))
+        return found
+
     def classify(self, tid, begin, end):
         """Separate absent external evidence from evidence that says no.
 
-        `UNCOVERED` means no observation pair brackets the interval: nothing
-        was looked at, and whether that is a defect is the caller's coverage
-        domain to decide (ADR-0026). `CONTRADICTED` means no identity survived
-        that was not denied inside its own bracket, or that more than one did.
-        Only `BRACKETED` may admit a claim. `resolve` collapsed all of these
-        into one null answer, so a caller could not relax a domain without
-        also discarding the denials.
+        Returns `status, identity, source refs, denials`. `UNCOVERED` means
+        no observation pair brackets the interval: nothing was looked at, and
+        whether that is a defect is the caller's coverage domain to decide
+        (ADR-0026). `CONTRADICTED` means either that no identity survived
+        undenied inside its own bracket -- `denials` then names what defeated
+        each, with instants and sources -- or that more than one survived, in
+        which case `denials` is empty because nothing denied anything. Only
+        `BRACKETED` may admit a claim. `resolve` collapsed all of these into
+        one null answer, so a caller could not relax a domain without also
+        discarding the denials, nor report a cause without guessing at it.
 
         One denied identity alongside exactly one clean one still admits the
         clean one. That is the original behaviour and is kept deliberately:
         a denial reported for an identity the TID is not resolving to is a
         statement about a different task, and `resolve` must not change.
         """
-        candidates, denied = [], False
+        candidates, denials = [], []
         for identity, rows in self.groups.values():
             if identity["tid"] != tid:
                 continue
@@ -141,19 +161,31 @@ class Lifetimes:
                 continue
             a, b = left[-1], right[0]
             lo, hi = a["after"]["monotonic_ns"], b["before"]["monotonic_ns"]
-            if self._barriers(tid, lo, hi) or self._breaks_bracket(tid, identity, lo, hi):
-                denied = True
+            denied = self._denial_rows(tid, identity, lo, hi)
+            if denied:
+                denials.extend(denied)
                 continue
             candidates.append((identity, [ref(a), ref(b)]))
         if len(candidates) == 1:
-            return BRACKETED, candidates[0][0], candidates[0][1]
+            return BRACKETED, candidates[0][0], candidates[0][1], []
+        # More than one clean bracket is `CONTRADICTED` with nothing denied:
+        # the TID is ambiguous, not disowned. The empty `denials` is what
+        # tells a caller to report it that way instead of inventing a denial.
+        #
+        # No observation set can currently reach this. A window runs from its
+        # left row's `after` to its right row's `before`, and both windows
+        # must contain [begin, end], so the one whose left row is earlier
+        # contains the other's left row -- which then disagrees with it and
+        # denies it. Kept because it is the fail-closed answer if bracket
+        # selection ever changes: falling through would silently admit
+        # `candidates[0]`, which is the one outcome nothing else here allows.
         if candidates:
-            return CONTRADICTED, None, []
-        return (CONTRADICTED if denied else UNCOVERED), None, []
+            return CONTRADICTED, None, [], []
+        return (CONTRADICTED if denials else UNCOVERED), None, [], denials
 
     def resolve(self, tid, begin, end):
         identity, refs = None, []
-        status, resolved, sources = self.classify(tid, begin, end)
+        status, resolved, sources, _ = self.classify(tid, begin, end)
         if status == BRACKETED:
             identity, refs = resolved, sources
         return identity, refs
