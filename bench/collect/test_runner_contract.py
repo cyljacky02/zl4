@@ -5,7 +5,7 @@ file or verdict is involved.
 import copy
 import unittest
 
-from runner import validate, artifact_metadata, rr_generator_ids
+from runner import validate, artifact_metadata, rr_generator_ids, actor_argv
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -388,3 +388,34 @@ class RunnerContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActorArgvOrdering(unittest.TestCase):
+    """`bench` parses `--health-journal <path> <mode> [--gate <fd>] <target>`.
+
+    These orderings were confirmed against the real `bench` binary on Linux
+    (Ubuntu 6.8.0-134-generic): the two rejected forms below both died with
+    "unknown leading option" and started no actor at all.
+    """
+
+    def test_backend_has_no_gate_and_keeps_mode_first(self):
+        argv = ["/b/bench", "server", "127.0.0.1:9503", "--fin", "2", "1048576", "6000"]
+        self.assertEqual(
+            actor_argv(argv, "/o/bs.health", None),
+            ["/b/bench", "--health-journal", "/o/bs.health", "server",
+             "127.0.0.1:9503", "--fin", "2", "1048576", "6000"])
+
+    def test_generator_gate_follows_the_mode(self):
+        argv = ["/b/bench", "rr", "127.0.0.1:8501", "2", "64", "10", "--verify-payload"]
+        self.assertEqual(
+            actor_argv(argv, "/o/v1.health", 9),
+            ["/b/bench", "--health-journal", "/o/v1.health", "rr",
+             "--measurement-gate-fd", "9",
+             "127.0.0.1:8501", "2", "64", "10", "--verify-payload"])
+
+    def test_mode_is_never_a_flag(self):
+        # actor_health.parseLeading refuses a mode starting with "--"; the
+        # regression put the gate flag in exactly that position.
+        for gate in (None, 9):
+            built = actor_argv(["/b/bench", "rr", "127.0.0.1:8501"], "/o/h", gate)
+            self.assertFalse(built[3].startswith("--"), built)

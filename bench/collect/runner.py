@@ -414,6 +414,22 @@ def thread_ids(pid):
     return sorted(int(task.name) for task in (Path("/proc") / str(pid) / "task").iterdir())
 
 
+def actor_argv(argv, health, gate_fd):
+    """Build a non-proxy actor's argv in the grammar `bench` actually parses.
+
+    That grammar is `--health-journal <path> <mode> [--measurement-gate-fd
+    <fd>] <[host:]port> ...`: the gate follows the mode, because
+    `actor_health.parseLeading` reads the mode at index 2 and rejects one that
+    starts with `--`. Emitting the gate before the mode made every generator
+    offer the flag where the mode belongs, so no actor with a journal could
+    start. Kept pure so the ordering is unit-testable off Linux.
+    """
+    args = [argv[0], "--health-journal", health, argv[1]]
+    if gate_fd is not None:
+        args += ["--measurement-gate-fd", str(gate_fd)]
+    return args + list(argv[2:])
+
+
 def pin(pid, cpu, actor_id):
     """Pin every thread of an owned actor; a refusal is the affinity abort cause."""
     try:
@@ -449,13 +465,11 @@ class OwnedActors:
                                            stdout_fd=stdout.fileno(), stderr_fd=stderr.fileno())
         else:
             health = str(self.output / (name + ".health"))
-            args = [argv[0], "--health-journal", health]
             read_fd = write_fd = None
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
-                    args += ["--measurement-gate-fd", str(read_fd)]
-                args += argv[1:]
+                args = actor_argv(argv, health, read_fd)
                 child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                          pass_fds=() if read_fd is None else (read_fd,))
                 if write_fd is not None:
