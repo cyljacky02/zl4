@@ -4,6 +4,10 @@ FrozenStream is the exported fixture seam: exact committed wire bytes, parsed
 again at the decoder boundary. Source hashes bind those bytes, not authenticity.
 The caller must archive them and bind epoch plus externally bracketed lifetime.
 
+That bracket is owed over the declared `CoverageDomain`, not over the
+producer's own lifetime: outside the domain the journal is still decoded,
+checked and able to retract, but owes no external observation (ADR-0026).
+
 Neither current actor nor proxy wire declares an operation deadline or observes
 continuous responsiveness. Therefore clean intervals are UNKNOWN, never healthy.
 Wait/retry/backpressure and scenario counters remain diagnostic, not faults or
@@ -18,6 +22,8 @@ import platform
 import re
 import stat
 import struct
+
+from intervals import BRACKETED
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -136,28 +142,92 @@ def _counters(value, keys):
     return {key: _integer(n) for key, n in value.items()}
 
 
-def _binding(assignment, lifetimes, pid, tid, begin, end):
+@dataclass(frozen=True)
+class CoverageDomain:
+    """The declared interval over which external evidence is owed (ADR-0026).
+
+    A5 owes external scheduler/CPU/lifetime attribution over the complete
+    canonical row and component health over every request contributing to the
+    row verdict. The runner admits a request as a sample only when it lies
+    wholly inside the row window, so the row contains every admissible
+    request and is the single declared domain for both.
+
+    It comes from the plan at arming and is never derived from what a
+    producer emitted. A domain computed from the requests actually observed
+    would be empty on a run that produced none, would owe no coverage, and
+    would let missing evidence read as "nothing contradicted us". Outside the
+    domain a journal is still decoded, integrity-checked and retained, and
+    can still retract; it simply owes no external bracket.
+    """
+    begin_ns: int
+    end_ns: int
+
+    def __post_init__(self):
+        if (type(self.begin_ns) is not int or type(self.end_ns) is not int
+                or not 0 <= self.begin_ns < self.end_ns):
+            raise ValueError("coverage domain bounds")
+
+    def admit(self, begin, end):
+        """The part of [begin, end] inside the domain, or None when there is none."""
+        low, high = max(begin, self.begin_ns), min(end, self.end_ns)
+        return (low, high) if low < high else None
+
+
+def covered_ns(intervals, domain):
+    """Nanoseconds of the domain covered by these already-admitted intervals."""
+    cursor, covered = domain.begin_ns, 0
+    for row in sorted(intervals, key=lambda row: row["begin_ns"]):
+        low, high = max(row["begin_ns"], cursor), min(row["end_ns"], domain.end_ns)
+        if high > low:
+            covered += high - low
+            cursor = high
+    return covered
+
+
+def _assigned(assignment, pid, tid):
+    """Every frame must name the assigned task, inside the domain or not."""
     identity = assignment["identity"]
     if identity.get("tgid") != pid or identity.get("tid") != tid:
         raise ValueError("wrong producer assignment")
-    resolved, refs = lifetimes.resolve(tid, begin, end)
-    if resolved != identity:
-        raise ValueError("producer lifetime not externally bracketed")
+    return identity
+
+
+def _binding(assignment, lifetimes, pid, tid, begin, end):
+    identity = _assigned(assignment, pid, tid)
+    status, resolved, refs = lifetimes.classify(tid, begin, end)
+    if status != BRACKETED or resolved != identity:
+        raise ValueError("producer lifetime not externally bracketed in the declared domain: "
+                         + (status if resolved in (None, identity) else "other-identity"))
     return refs
 
 
-def _intervals(observations, assignment, lifetimes, pid, tid, flags):
+def _retract(lifetimes, assignment, tid, begin, end):
+    """Evidence outside the domain cannot admit a claim; it can still destroy one.
+
+    Scanned over the journal's own span, whose ends are its first and last
+    frame. The actor's fork and exec precede its first frame and its exit
+    follows its last, so a barrier inside that span says the journal is not
+    one continuous task. Bounds are inclusive: a barrier landing on a frame's
+    own timestamp retracts, which can cost a run and cannot invent one.
+    """
+    found = lifetimes.contradictions(tid, assignment["identity"], begin, end)
+    if found:
+        raise ValueError("producer lifetime contradicted over the journal span: " + found[0]["reason"])
+
+
+def _intervals(observations, assignment, lifetimes, pid, tid, flags, domain):
     result = []
     for left, right in zip(observations, observations[1:]):
         begin, end = left["at"], right["at"]
-        refs = _binding(assignment, lifetimes, pid, tid, begin, end)
-        if end == begin:
+        admitted = domain.admit(begin, end)
+        if admitted is None:
             continue
+        refs = _binding(assignment, lifetimes, pid, tid, *admitted)
         # An increment somewhere in the bracket does not identify its onset.
         # Report observed error bracket, not an attributed proxy stall.
         bad = any(right["errors"].values()) or right["unexpected_error"] or left["unexpected_error"]
         result.append({"actor_id": assignment["actor_id"], "identity": assignment["identity"],
-                       "begin_ns": begin, "end_ns": end,
+                       "begin_ns": admitted[0], "end_ns": admitted[1],
                        "state": "unhealthy" if bad else "unknown",
                        "reason": "unexpected-error-observed" if bad else "continuous-health-not-observed",
                        "progress_begin": left["progress"], "progress_end": right["progress"],
@@ -168,8 +238,15 @@ def _intervals(observations, assignment, lifetimes, pid, tid, flags):
     return result
 
 
-def decode_actor(stream, assignment, epoch, lifetimes):
-    """Return raw intervals from immutable actor wire and exact identity mapping."""
+def decode_actor(stream, assignment, epoch, lifetimes, domain):
+    """Admit intervals inside `domain` from immutable actor wire and exact identity.
+
+    Every frame is decoded and structurally checked over the whole journal,
+    and the whole journal's span is scanned for external contradiction. Only
+    the extents falling inside the declared domain are bound to an external
+    lifetime and returned; see ADR-0026 for why the boundary sits here rather
+    than in a `clip` applied afterwards.
+    """
     magic, flags, frames = stream.frames()
     if magic != ACTOR_MAGIC or not re.fullmatch(r"[0-9a-f]{32}", epoch):
         raise ValueError("actor wire/epoch required")
@@ -194,6 +271,7 @@ def decode_actor(stream, assignment, epoch, lifetimes):
                 raise ValueError("invalid lifetime boundary")
             if any(row[k] < previous[k] for k in ("sent", "received", "requests")) or any(errors[k] < previous["errors"][k] for k in ERRORS):
                 raise ValueError("counter regression")
+        _assigned(assignment, row["pid"], row["tid"])
         if row["kind"] not in ("start", "finish", "state", "progress", "error", "operation", "retry", "wait_enter", "wait_leave", "gate_wait", "gate_release"):
             raise ValueError("unknown actor event")
         if row["kind"] == "retry" and row["result"] not in (-4, -11, -115):
@@ -214,18 +292,25 @@ def decode_actor(stream, assignment, epoch, lifetimes):
             if wait != row["phase"]:
                 raise ValueError("unpaired wait")
             wait = None
-        _binding(assignment, lifetimes, row["pid"], row["tid"], row["at"], row["at"])
         observations.append({"at": row["at"], "errors": errors, "progress": row["requests"],
                              "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
                              "ref": ref, "raw": row})
         previous = row
     if not observations:
         return []
-    return _intervals(observations, assignment, lifetimes, previous["pid"], previous["tid"], flags)
+    tid = previous["tid"]
+    _retract(lifetimes, assignment, tid, observations[0]["at"], observations[-1]["at"])
+    # A5's whole-row lifetime obligation, asked once and independently of
+    # whether the journal wrote anything inside the row.
+    _binding(assignment, lifetimes, previous["pid"], tid, domain.begin_ns, domain.end_ns)
+    return _intervals(observations, assignment, lifetimes, previous["pid"], tid, flags, domain)
 
 
-def decode_proxy(stream, assignment, run_id, worker, lifetimes):
-    """Join owner-thread Health frames; scenario counters never become faults."""
+def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
+    """Join owner-thread Health frames; scenario counters never become faults.
+
+    Same coverage domain rule as `decode_actor` (ADR-0026).
+    """
     magic, flags, frames = stream.frames()
     if magic != PROXY_MAGIC or not frames:
         raise ValueError("proxy wire required")
@@ -260,7 +345,7 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes):
                          any(progress[k] < previous["progress"][k] for k in PROGRESS) or
                          any(errors[k] < previous["counters"][k] for k in PROXY_ERRORS)):
             raise ValueError("proxy observation regression")
-        _binding(assignment, lifetimes, header["pid"], header["tid"], row["monotonic_ns"], row["monotonic_ns"])
+        _assigned(assignment, header["pid"], header["tid"])
         observations.append({"at": row["monotonic_ns"], "errors": errors,
                              "progress": progress["cqes"], "unexpected_error": row["phase"] in
                              ("copy_error", "ring_unusable", "submit_error", "worker_init_failed") or
@@ -268,11 +353,22 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes):
                               ("SignalInterrupt", "CompletionQueueOvercommitted")),
                              "raw": row, "ref": ref})
         previous = row
-    return _intervals(observations, assignment, lifetimes, header["pid"], header["tid"], flags)
+    if not observations:
+        return []
+    _retract(lifetimes, assignment, header["tid"], observations[0]["at"], observations[-1]["at"])
+    _binding(assignment, lifetimes, header["pid"], header["tid"], domain.begin_ns, domain.end_ns)
+    return _intervals(observations, assignment, lifetimes, header["pid"], header["tid"], flags, domain)
 
 
 def clip(intervals, begin_ns, end_ns):
-    """Clip only already decoded/bracketed intervals; retain original brackets."""
+    """Narrow already decoded and bracketed intervals; retain original brackets.
+
+    This is not where the evidence boundary lives. `decode_actor` takes a
+    `CoverageDomain` and admits nothing outside it, because a narrowing
+    applied after binding cannot relax what the binding already demanded
+    (ADR-0026). Use this only to view admitted intervals through a window
+    narrower than the domain they were admitted under.
+    """
     if type(begin_ns) is not int or type(end_ns) is not int or not 0 <= begin_ns < end_ns:
         raise ValueError("measurement bounds")
     return [{**row, "begin_ns": max(begin_ns, row["begin_ns"]),

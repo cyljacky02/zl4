@@ -3,6 +3,8 @@ import re
 from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
+BRACKETED, UNCOVERED, CONTRADICTED = "bracketed", "uncovered", "contradicted"
+
 DERIVED_ONLY = ("sched:sched_switch", "sched:sched_wakeup", "sched:sched_wakeup_new",
                 "sched:sched_process_fork", "sched:sched_process_exit",
                 "sched:sched_process_exec")
@@ -51,6 +53,11 @@ class Lifetimes:
 
     A fork/exit/exec inside a bracket retracts it. Reuse, absent procfs-view
     identity and observation races remain unresolved rather than guessed.
+
+    Sampling is polled, so an unbracketed span is the ordinary case outside a
+    declared row, not a defect by itself. `classify` and `contradictions`
+    keep that apart from a denial; `resolve` answers only the admitting
+    question and is what the CPU and creator joins still read.
     """
     def __init__(self, observations, events):
         self.observations = observations
@@ -68,8 +75,58 @@ class Lifetimes:
         for identity, rows in self.groups.values():
             rows.sort(key=lambda row: row["before"]["monotonic_ns"])
 
-    def resolve(self, tid, begin, end):
-        candidates = []
+    def _barriers(self, tid, lo, hi):
+        """fork/exit/exec records naming this TID in [lo, hi], bounds included."""
+        return [e for e in self.events if lo <= e["monotonic_ns"] <= hi and (
+            (e["event"] == "sched:sched_process_fork" and field(e, "child_pid") == tid) or
+            (e["event"] in ("sched:sched_process_exit", "sched:sched_process_exec") and
+             (field(e, "pid") == tid or field(e, "old_pid") == tid)))]
+
+    def _observed(self, tid, lo, hi):
+        return [r for r in self.observations
+                if r.get("kind") == "task-observation" and r.get("tid") == tid
+                and r["before"]["monotonic_ns"] <= hi and r["after"]["monotonic_ns"] >= lo]
+
+    def _differs(self, row, identity):
+        """A different start tick, boot, procfs view or thread group: one question."""
+        return (row.get("start_ticks") != identity["start_ticks"]
+                or row.get("boot_id") != identity["boot_id"]
+                or row.get("procfs_ns") != identity["procfs_ns"]
+                or row.get("pid") != identity["tgid"])
+
+    def _disagreeing(self, tid, identity, lo, hi):
+        """Inside a bracket: anything not demonstrably this identity.
+
+        An unreadable instant counts here. What the bracket asserts is that
+        nothing changed between its ends, and an observation that could not
+        be read consistently cannot rule a change out.
+        """
+        return [r for r in self._observed(tid, lo, hi)
+                if not r.get("identity_consistent") or self._differs(r, identity)]
+
+    def _conflicting(self, tid, identity, lo, hi):
+        """Anywhere: a consistent read naming a different task.
+
+        An unreadable instant is deliberately absent from this one. Outside a
+        bracket there is no assertion for it to undermine, so treating it as
+        a denial would let one failed procfs read anywhere in a capture
+        retract a row it says nothing about.
+        """
+        return [r for r in self._observed(tid, lo, hi)
+                if r.get("identity_consistent") and self._differs(r, identity)]
+
+    def classify(self, tid, begin, end):
+        """Separate absent external evidence from evidence that says no.
+
+        `UNCOVERED` means no observation pair brackets the interval: nothing
+        was looked at, and whether that is a defect is the caller's coverage
+        domain to decide (ADR-0026). `CONTRADICTED` means a bracket exists and
+        what sits inside it denies one continuous task, or two identities both
+        answer to the TID. Only `BRACKETED` may admit a claim. `resolve`
+        collapsed all four situations into one null answer, so a caller could
+        not relax a domain without also discarding the denials.
+        """
+        candidates, denied = [], False
         for identity, rows in self.groups.values():
             if identity["tid"] != tid:
                 continue
@@ -79,21 +136,38 @@ class Lifetimes:
                 continue
             a, b = left[-1], right[0]
             lo, hi = a["after"]["monotonic_ns"], b["before"]["monotonic_ns"]
-            barriers = [e for e in self.events if lo <= e["monotonic_ns"] <= hi and (
-                (e["event"] == "sched:sched_process_fork" and field(e, "child_pid") == tid) or
-                (e["event"] in ("sched:sched_process_exit", "sched:sched_process_exec") and
-                 (field(e, "pid") == tid or field(e, "old_pid") == tid)))]
-            conflicting = [r for r in self.observations if r.get("kind") == "task-observation"
-                           and r.get("tid") == tid and r["before"]["monotonic_ns"] <= hi
-                           and r["after"]["monotonic_ns"] >= lo
-                           and (not r.get("identity_consistent") or r.get("start_ticks") != identity["start_ticks"]
-                                or r.get("boot_id") != identity["boot_id"] or r.get("procfs_ns") != identity["procfs_ns"])]
-            if not barriers and not conflicting and all(
-                    r.get("pid") == identity["tgid"] for r in self.observations
-                    if r.get("kind") == "task-observation" and r.get("tid") == tid
-                    and r["before"]["monotonic_ns"] <= hi and r["after"]["monotonic_ns"] >= lo):
-                candidates.append((identity, [ref(a), ref(b)]))
-        return candidates[0] if len(candidates) == 1 else (None, [])
+            if self._barriers(tid, lo, hi) or self._disagreeing(tid, identity, lo, hi):
+                denied = True
+                continue
+            candidates.append((identity, [ref(a), ref(b)]))
+        if len(candidates) == 1:
+            return BRACKETED, candidates[0][0], candidates[0][1]
+        if candidates:
+            return CONTRADICTED, None, []
+        return (CONTRADICTED if denied else UNCOVERED), None, []
+
+    def resolve(self, tid, begin, end):
+        identity, refs = None, []
+        status, resolved, sources = self.classify(tid, begin, end)
+        if status == BRACKETED:
+            identity, refs = resolved, sources
+        return identity, refs
+
+    def contradictions(self, tid, identity, begin, end):
+        """External evidence denying one continuous task across [begin, end].
+
+        This needs no bracket, so it answers for spans the collector never
+        bracketed. That is what lets evidence outside a declared coverage
+        domain retract a claim without being able to admit one. Absence
+        returns nothing: not having watched a thread is not a denial.
+        """
+        found = [{"reason": "lifetime-barrier", "event": e["event"],
+                  "at_ns": e["monotonic_ns"], "source_refs": [ref(e)]}
+                 for e in self._barriers(tid, begin, end)]
+        found.extend({"reason": "conflicting-task-observation",
+                      "at_ns": r["before"]["monotonic_ns"], "source_refs": [ref(r)]}
+                     for r in self._conflicting(tid, identity, begin, end))
+        return found
 
 
 def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True, boundaries=None):

@@ -29,6 +29,10 @@ class JoinCaptureWiringTests(unittest.TestCase):
                                        "role": a["role"], "wire_id": a.get("wire_id")} for a in self.plan["actors"]]}
         self.calls = []
 
+    def admitted(self, begin, end):
+        """One health interval already narrowed to the declared row."""
+        return {"actor_id": "a", "begin_ns": begin, "end_ns": end, "state": "unknown"}
+
     def decode_events(self, out, report):
         self.calls.append("decode")
         (out / "events.jsonl").write_text('{"event":"sched:sched_switch"}\n')
@@ -51,8 +55,7 @@ class JoinCaptureWiringTests(unittest.TestCase):
 
         with mock.patch.object(runner, "Lifetimes", side_effect=lifetimes), \
                 mock.patch.object(runner, "read_health", return_value="stream"), \
-                mock.patch.object(runner, "decode_actor", return_value=["interval"]), \
-                mock.patch.object(runner, "clip", side_effect=lambda intervals, b, e: intervals), \
+                mock.patch.object(runner, "decode_actor", return_value=[self.admitted(100, 200)]), \
                 mock.patch.object(runner, "read_live", return_value={"frames": []}), \
                 mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
                 mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
@@ -101,6 +104,40 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertEqual(seen["live"], [{"kind": "live-journal-incomplete", "reason": "torn live wire"}])
         self.assertIn("torn live wire", (self.out / "live-journal.jsonl").read_text())
         self.assertEqual(seen["attestation"], ({"reference": 1}, "verifier", {"ctx": 1}))
+
+    def join(self, intervals):
+        """Run the join with every actor's decode returning `intervals`."""
+        with mock.patch.object(runner, "Lifetimes", return_value="lifetimes"), \
+                mock.patch.object(runner, "read_health", return_value="stream"), \
+                mock.patch.object(runner, "decode_actor", return_value=intervals) as decode, \
+                mock.patch.object(runner, "read_live", return_value={"frames": []}), \
+                mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
+                mock.patch.object(runner, "emit_joins", return_value={"gaps": []}):
+            _, _, gaps, notes, _ = runner.join_capture(
+                self.out, self.plan, self.joins, {}, {}, decode_events=self.decode_events)
+        return decode, gaps, notes
+
+    def test_the_declared_row_is_what_decode_is_given_not_a_later_clip(self):
+        decode, _, _ = self.join([self.admitted(100, 200)])
+        domain = decode.call_args.args[-1]
+        self.assertEqual((domain.begin_ns, domain.end_ns), (self.joins["begin_ns"], self.joins["end_ns"]))
+        self.assertFalse(hasattr(runner, "clip"))
+
+    def test_an_actor_silent_across_the_whole_row_blocks(self):
+        # Narrowing the binding domain must not let an actor that stated
+        # nothing inside the row pass as "nothing contradicted us".
+        _, gaps, notes = self.join([])
+        silent = [g for g in gaps if g["reason"] == "actor-health-absent-in-row"]
+        self.assertEqual(len(silent), 5)
+        self.assertEqual((silent[0]["begin_ns"], silent[0]["end_ns"]), (100, 200))
+        self.assertEqual(notes, [])
+
+    def test_partial_row_coverage_is_recorded_and_left_to_the_per_request_cover(self):
+        _, gaps, notes = self.join([self.admitted(100, 150)])
+        self.assertEqual([g["reason"] for g in gaps], ["rr-evidence-export-missing"] * 2)
+        partial = [n for n in notes if n["note"] == "actor-health-partial-row-coverage"]
+        self.assertEqual(len(partial), 5)
+        self.assertEqual((partial[0]["covered_ns"], partial[0]["row_ns"]), (50, 100))
 
     def test_missing_live_producer_is_an_error_not_an_empty_stream(self):
         (self.out / "worker-0.live").unlink()
