@@ -2135,11 +2135,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
     for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
     if (leading_count == 3) {
-        if (args.next()) |gate_flag| {
-            if (!std.mem.eql(u8, gate_flag, "--measurement-gate-fd")) die("unknown leading option", .{});
-            leading[3] = gate_flag;
-            leading[4] = args.next() orelse die("missing measurement gate fd", .{});
-            leading_count = 5;
+        // Peek rather than consume. `health.parseLeading` treats the gate as
+        // optional, but consuming this token unconditionally and rejecting
+        // anything that was not the flag made it mandatory: every actor
+        // launched with a journal and no gate -- that is, every backend --
+        // died on its own `[host:]port` with "unknown leading option".
+        var peek = args;
+        if (peek.next()) |gate_flag| {
+            if (std.mem.eql(u8, gate_flag, "--measurement-gate-fd")) {
+                args = peek;
+                leading[3] = gate_flag;
+                leading[4] = args.next() orelse die("missing measurement gate fd", .{});
+                leading_count = 5;
+            }
         }
     }
     const leading_options = health.parseLeading(leading[0..leading_count]) catch die("invalid health journal arguments", .{});
