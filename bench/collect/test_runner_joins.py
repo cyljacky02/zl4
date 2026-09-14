@@ -75,6 +75,7 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertEqual(notes, [])
         persisted = json.loads((self.out / "runner-gaps.json").read_text())
         self.assertEqual(persisted["gaps"], gaps)
+        self.assertEqual(json.loads((self.out / "live-journal.jsonl").read_text()), {"kind": "replayed"})
         self.assertEqual(joined["gaps"][0]["reason"], "health-coverage-missing")
 
     def test_default_decode_is_the_capture_module_and_a_bad_live_wire_is_an_incomplete_row(self):
@@ -98,6 +99,7 @@ class JoinCaptureWiringTests(unittest.TestCase):
         default_decode.assert_called_once()
         self.assertIs(seen["decoded"], self.decoded)
         self.assertEqual(seen["live"], [{"kind": "live-journal-incomplete", "reason": "torn live wire"}])
+        self.assertIn("torn live wire", (self.out / "live-journal.jsonl").read_text())
         self.assertEqual(seen["attestation"], ({"reference": 1}, "verifier", {"ctx": 1}))
 
     def test_missing_live_producer_is_an_error_not_an_empty_stream(self):

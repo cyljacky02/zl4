@@ -888,7 +888,13 @@ every retained runner output as raw and lets the classifier decide. Only a
 generator's own armed version-3 RR export (sliced verbatim from its stdout into
 `<actor>.rr-evidence`) claims a key, A8; every other artifact is retained
 without a key because offering it under a reserved key would be an analyzer
-defect. Missing A1–A6, A2 probe or B6 proof therefore classify as the store's
+defect. The plan is bound to the row before anything starts: the measurement
+window equals the row's `duration_s`, trace brackets and, for recovery rows,
+the swap plus its recovery window fit `harness_deadline_s`, and each RR
+generator's own `rr <port> <conns> <size> <secs>` arguments must give the
+row's duration and payload size on the plan port with connections summing to
+the row's; a generator run of another length is a different measurement and
+is refused, not published. Missing A1–A6, A2 probe or B6 proof therefore classify as the store's
 own `harness.*_not_armed`, `arming.probe_unavailable` or
 `provenance.*_unavailable` reasons, and a harness failure before `collected`
 aborts the attempt with a causal code (`harness.preflight_failed`,

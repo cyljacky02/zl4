@@ -119,19 +119,25 @@ def _flag_value(argv, flag):
     return argv[index + 1]
 
 
-def rr_generator_ids(row_spec):
-    """The row's precommitted RR generator actor keys, whichever workload reuses RR."""
+def rr_parameters(row_spec):
+    """The row's RR parameters, whichever workload reuses RR; None if none does."""
     workload = row_spec["shape"]["workload"]
     (tag, params), = workload.items()
-    rr = None
     if tag == "rr":
-        rr = params
-    elif tag == "mixed":
-        rr = params["victims"]
-    elif tag == "exhaustion":
-        rr = params["mixed"]["victims"]
-    elif tag in ("rst", "timeout", "silent_peer", "rollback"):
-        rr = params["background"]
+        return params
+    if tag == "mixed":
+        return params["victims"]
+    if tag == "exhaustion":
+        return params["mixed"]["victims"]
+    if tag in ("rst", "timeout", "silent_peer", "rollback"):
+        return params["background"]
+    return None
+
+
+def rr_generator_ids(row_spec):
+    """The row's precommitted RR generator actor keys, whichever workload reuses RR."""
+    (tag, _), = row_spec["shape"]["workload"].items()
+    rr = rr_parameters(row_spec)
     return tag, (list(rr["generator_actor_ids"]) if rr else [])
 
 
@@ -186,6 +192,7 @@ def validate(plan):
     row_spec = specs[ordinal]
     try:
         tag, generator_ids = rr_generator_ids(row_spec)
+        rr_params = rr_parameters(row_spec)
         placement = row_spec["placement"]
         shape = row_spec["shape"]
         settle, duration, harness_deadline, warmups = (shape["settle_s"], shape["duration_s"],
@@ -214,6 +221,7 @@ def validate(plan):
     if expected_tag is None and tag in WORKLOAD_FOR_OPERATION.values():
         raise ValueError("a %s row requires its recovery operation" % tag)
 
+    rr_connections = 0
     binaries = plan.get("binaries")
     if not isinstance(binaries, list) or not binaries:
         raise ValueError("declared binaries required")
@@ -273,6 +281,20 @@ def validate(plan):
             for flag in ("--request-evidence", "--verify-payload"):
                 if flag not in argv:
                     raise ValueError("RR requires actual v3 payload evidence")
+            # bench rr <[host:]port> <conns> <size> <secs> [options]: the
+            # generator's own run length, payload size and connection count
+            # are part of the measurement and must be the row's.
+            if len(argv) < 6 or argv[1] != "rr" or not argv[2].endswith(str(plan["port"])):
+                raise ValueError("RR argv must be `rr <[host:]port> <conns> <size> <secs> ...` on the plan port: " + name)
+            try:
+                conns, size, secs = (int(argv[3]), int(argv[4]), int(argv[5]))
+            except ValueError as exc:
+                raise ValueError("RR positional arguments must be integers: " + name) from exc
+            if secs != duration:
+                raise ValueError("RR run length must equal the row's precommitted duration_s: " + name)
+            if rr_params is None or size != rr_params["size_bytes"]:
+                raise ValueError("RR payload size must equal the row's size_bytes: " + name)
+            rr_connections += conns
             payload_run_id = _hex(actor.get("payload_run_id"), 32, "payload_run_id")
             if _flag_value(argv, "--payload-run-id") != payload_run_id:
                 raise ValueError("argv payload-run-id disagrees with the assigned identity: " + name)
@@ -305,6 +327,8 @@ def validate(plan):
     rr_actor_ids = sorted(a["actor_id"] for a in generators if a.get("mode") == "rr")
     if sorted(generator_ids) != rr_actor_ids:
         raise ValueError("row RR generator keys must be exactly the plan's RR generators")
+    if rr_params is not None and rr_connections != rr_params["connections"]:
+        raise ValueError("RR generators' connections must sum to the row's connections")
     if contender not in ("off4", "off8", "zc4", "zc8") or int(contender[-1]) != proxy["slots"]:
         raise ValueError("row contender layout disagrees with the proxy binary")
 
@@ -334,6 +358,11 @@ def validate(plan):
                                Path(replacement["config_source"]), "sha256:" + replacement["config_sha256"],
                                Path("unused"), replacement["expected_config"], bytes(16))
         workload = row_spec["shape"]["workload"][tag]
+        # The recovery window (hard stop + replacement) is observed after the
+        # swap and must fit the row's harness deadline like everything else.
+        recovery_bound = Deadlines().recovery_s if operation in ROLLBACK_OPERATIONS else workload.get("replacement_s", 0)
+        if type(recovery_bound) not in (int, float) or swap + recovery_bound > harness_deadline:
+            raise ValueError("swap_at_s plus the recovery window must fit the row's harness_deadline_s")
         if operation in ROLLBACK_OPERATIONS:
             if workload.get("swap_at_s") != swap:
                 raise ValueError("swap_at_s must equal the row's precommitted swap time")
@@ -393,6 +422,7 @@ class OwnedActors:
         self.output, self.children, self.streams, self.gates = Path(output), {}, [], {}
         self.argv = {}
         self.closed = False
+        self.late = []
 
     def logs(self, actor):
         streams = [(self.output / (actor + "." + suffix)).open("xb") for suffix in ("stdout", "stderr")]
@@ -452,7 +482,7 @@ class OwnedActors:
                     child.kill()
                 child.wait(timeout=2)
             finally:
-                self.late = getattr(self, "late", []) + [name]
+                self.late.append({"actor": name, "error": "adopted after close; stopped"})
             return
         self.children[name] = child
 
@@ -465,7 +495,7 @@ class OwnedActors:
 
     def close(self):
         if self.closed:
-            return []
+            return list(self.late)
         self.closed = True
         errors = []
         for fd in self.gates.values():
@@ -593,6 +623,9 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
         live = [live_lifecycle(read_live(proxy_path, output / "live-journal.bin"))]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         live = [{"kind": "live-journal-incomplete", "reason": str(exc)}]
+    with capture.JournalContext(output / "live-journal.jsonl") as journal:
+        for row in live:
+            journal.put(row)
     runner_gaps, runner_notes = [], []
     for name in late_generators:
         runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
@@ -985,6 +1018,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             state["a7"]["recovery_settle_error"] = type(exc).__name__ + ": " + str(exc)
         if state.get("cleanup_errors") is None:
             state["cleanup_errors"] = owned.close()
+        elif owned.late:
+            state["cleanup_errors"] = list(state["cleanup_errors"]) + owned.late
         if state["cleanup_errors"]:
             state["software_acquisition_complete"] = False
             state.setdefault("error", "cleanup failed")

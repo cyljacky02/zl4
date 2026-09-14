@@ -65,16 +65,16 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
                 value.update(sha256=BACKEND, binary="backend", argv=["/opt/backend"])
         if mode == "rr":
             value.update(payload_run_id=PAYLOAD[name],
-                         argv=["/opt/bench", "rr", "--request-evidence", "--verify-payload", "--payload-run-id",
-                               PAYLOAD[name], "--generator-id", str(wire_id), "--backend-id",
-                               str({"b1": 10, "b2": 11}[backend_id])])
+                         argv=["/opt/bench", "rr", "127.0.0.1:1002", "8", "64", "10", "--request-evidence",
+                               "--verify-payload", "--payload-run-id", PAYLOAD[name], "--generator-id",
+                               str(wire_id), "--backend-id", str({"b1": 10, "b2": 11}[backend_id])])
         return value
     victims, fin = copy.deepcopy(VICTIMS), copy.deepcopy(FIN)
     workload = {"mixed": {"slow_readers": fin, "victims": victims, "start_victims_after_all_readers_paused": True,
                           "separate_backend_listeners": True}}
     required = None
     if operation == "silent-peer":
-        workload = {"silent_peer": {"victims": 10, "hardstop_s": 15, "replacement_s": 30, "victim_window_s": 15,
+        workload = {"silent_peer": {"victims": 10, "hardstop_s": 15, "replacement_s": 30, "victim_window_s": 10,
                                     "background": victims}}
     elif operation.startswith("rollback"):
         workload = {"rollback": {"swap_at_s": 5, "byte_verify": True, "background": victims}}
@@ -189,17 +189,32 @@ class RunnerContractTests(unittest.TestCase):
         plan["actors"][2]["sha256"] = "f" * 64
         self.rejects(plan, "declared binary")
         plan = base()
-        plan["actors"][2]["argv"][5] = PAYLOAD["v2"]
+        plan["actors"][2]["argv"][9] = PAYLOAD["v2"]
         self.rejects(plan, "payload-run-id disagrees")
         plan = base()
-        plan["actors"][2]["argv"][7] = "9"
+        plan["actors"][2]["argv"][11] = "9"
         self.rejects(plan, "generator-id disagrees")
         plan = base()
-        plan["actors"][2]["argv"][9] = "11"
+        plan["actors"][2]["argv"][13] = "11"
         self.rejects(plan, "backend-id disagrees")
         plan = base()
-        del plan["actors"][2]["argv"][2]
+        del plan["actors"][2]["argv"][6]
         self.rejects(plan, "v3 payload evidence")
+        plan = base()
+        plan["actors"][2]["argv"][5] = "30"
+        self.rejects(plan, "run length must equal")
+        plan = base()
+        plan["actors"][2]["argv"][4] = "128"
+        self.rejects(plan, "payload size must equal")
+        plan = base()
+        plan["actors"][2]["argv"][3] = "7"
+        self.rejects(plan, "connections must sum")
+        plan = base()
+        plan["actors"][2]["argv"][2] = "127.0.0.1:9"
+        self.rejects(plan, "on the plan port")
+        plan = base()
+        plan["actors"][2]["argv"][3] = "eight"
+        self.rejects(plan, "must be integers")
         plan = base()
         plan["actors"][1]["payload_run_id"] = PAYLOAD["v1"]
         self.rejects(plan, "only RR generators")
@@ -227,7 +242,7 @@ class RunnerContractTests(unittest.TestCase):
         self.rejects(plan, "at least two victim")
         plan = base()
         plan["actors"][3]["backend_id"] = "b1"
-        plan["actors"][3]["argv"][9] = "10"
+        plan["actors"][3]["argv"][13] = "10"
         self.rejects(plan, "victim backends must be independent")
         plan = base()
         plan["requires_b6"] = True
@@ -243,6 +258,12 @@ class RunnerContractTests(unittest.TestCase):
         plan = base("silent-peer")
         plan["swap_at_s"] = 11
         self.rejects(plan, "swap_at_s")
+        plan = base("silent-peer")
+        plan["validation"]["row_specs"][0]["shape"]["harness_deadline_s"] = 30
+        self.rejects(plan, "recovery window must fit")
+        plan = base("rollback-off")
+        plan["validation"]["row_specs"][0]["shape"]["harness_deadline_s"] = 34
+        self.rejects(plan, "recovery window must fit")
         plan = base("silent-peer")
         del plan["replacement"]["argv"]
         self.rejects(plan, "replacement proof declaration")
