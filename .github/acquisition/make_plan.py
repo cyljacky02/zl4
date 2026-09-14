@@ -78,8 +78,11 @@ def build(args):
     toolchain = {"zig_version": args.zig_version, "zig_binary_sha256": sha256(args.zig),
                  "target": "x86_64-linux-gnu", "optimize": "ReleaseFast",
                  "evidence_events": EVIDENCE_EVENTS,
-                 "base_build_options": ["-Drelease=true",
-                                        "-Devidence-events=%d" % EVIDENCE_EVENTS]}
+                 # `verifyRun` requires these strictly ascending, so the
+                 # fingerprint of one cohort cannot depend on the order an
+                 # operator happened to type the options in.
+                 "base_build_options": sorted(["-Drelease=true",
+                                               "-Devidence-events=%d" % EVIDENCE_EVENTS])}
     proxy, bench, cli = sha256(args.proxy4), sha256(args.bench), sha256(args.cli)
     proxy8 = sha256(args.proxy8)
     if proxy == proxy8:
