@@ -117,7 +117,7 @@ SCHED_SWITCH_DECLARED = re.compile(
 SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>-?\d+)\]"
                                  r"(?: success=-?\d+)? CPU:(?P<target_cpu>\d+)$")
 SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>-?\d+)"
-                                   r"(?: success=-?\d+)? target_cpu=(?P<target_cpu>\d+)$")
+                                   r"(?: success=-?\d+)? target_cpu=(?P<target_cpu>-?\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
 SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>-?\d+)"

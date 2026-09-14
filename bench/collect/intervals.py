@@ -17,11 +17,12 @@ def payload(event):
     rendering directly would let that field shadow the declared one after it.
     A record `capture.parse_event` could not derive therefore yields nothing.
     That is only fail-closed where a missing field costs something: in the
-    switch chain it does, but the lifetime barriers and the newborn scan read
-    a missing field as "no barrier", which is favourable, so `cpu_intervals`
-    reports such a record as `underivable-rendering` rather than letting its
-    absence mean nothing -- wherever it sits, since those scans read wider
-    than the measurement window.
+    switch chain's per-CPU report it does, but the lifetime barriers, the
+    newborn scan and the off-CPU transition map read a missing field as
+    "nothing happened", which is favourable, so `cpu_intervals` reports any
+    such record as `underivable-rendering` rather than letting its absence
+    mean nothing -- wherever and on whatever CPU it sits, since those
+    consumers are bounded by neither.
     """
     derived = event.get("canonical_fields")
     if derived:
@@ -262,16 +263,18 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                 gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
-        # Deliberately not gated on the measurement window. A rendering this
-        # collector cannot derive is reported wherever it sits, because the
-        # consumers it protects read wider than the window: the lifetime
-        # barrier scan spans the whole procfs bracket, which extends past both
-        # ends, and the newborn scan has no lower bound at all. Suppressing the
-        # payload is fail-closed only where a missing field costs something,
-        # and in those scans a missing field reads as "no barrier", which is
-        # favourable. `sched_switch` is excluded: its own loop reports it.
-        if (event["event"] in DERIVED_ONLY and event["event"] != "sched:sched_switch"
-                and not payload(event)):
+        # Gated on neither the measurement window nor a CPU, because no
+        # consumer this protects is. The lifetime barrier scan spans the whole
+        # procfs bracket, which extends past both ends of the window; the
+        # newborn scan has no lower bound; and the off-CPU transition map is
+        # built from switches on every CPU, so it drives migration and
+        # `row-cpu-violation` from records the per-CPU `malformed-switch`
+        # cannot speak for -- `relevant_gap` drops that one whenever its CPU is
+        # outside the row's assignment, which is exactly where a suppressed
+        # migration would hide. Suppressing a payload is fail-closed only where
+        # a missing field costs something, and in each of these scans a missing
+        # field reads as "nothing happened", which is favourable.
+        if event["event"] in DERIVED_ONLY and not payload(event):
             gaps.append(gap("underivable-rendering", begin, end,
                             event=event["event"], at_ns=event["monotonic_ns"],
                             source_refs=[ref(event)]))
