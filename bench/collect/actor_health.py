@@ -191,35 +191,32 @@ def _assigned(assignment, pid, tid):
     return identity
 
 
-def _denials(lifetimes, identity, begin, end):
-    """Each denial over [begin, end] as `reason at instant (file:line)`.
+def _findings(rows):
+    """Denials as `reason at instant (file:line)`, provenance and not a verdict.
 
-    Provenance, not just a verdict: nothing catches these errors, so the
-    raised message is the whole retained record of a denial reaching the A7
-    attempt. Empty when the evidence denies the claim from outside this
-    interval -- a barrier inside the widened observation window, say -- which
-    the caller must report as such rather than as nothing found.
+    Nothing catches these errors, so the raised message is the whole retained
+    record of a denial reaching the A7 attempt.
     """
-    return "; ".join("%s at %d (%s)" % (found["reason"], found["at_ns"],
-                                        _source(found["source_refs"][0]))
-                     for found in lifetimes.contradictions(identity["tid"], identity, begin, end))
+    return "; ".join("%s at %d (%s)" % (row["reason"], row["at_ns"], _source(row["source_refs"][0]))
+                     for row in rows)
 
 
 def _bracket(identity, lifetimes, begin, end):
     """The external observations admitting this identity over [begin, end].
 
-    `uncovered` and `contradicted` are both fatal here and are named apart,
-    because which one it was decides whether the collector failed to watch
-    or the evidence denied the claim.
+    The three fatal answers are named apart, because which one it was decides
+    whether the collector failed to watch, the evidence disowned the claim,
+    or the TID answered to more than one identity. `classify` supplies the
+    denials; this must never infer them, and in particular an ambiguity
+    denied nothing and may not be reported as if evidence had spoken.
     """
-    status, resolved, refs = lifetimes.classify(identity["tid"], begin, end)
+    status, resolved, refs, denials = lifetimes.classify(identity["tid"], begin, end)
     if status == BRACKETED and resolved == identity:
         return refs
     if status == BRACKETED:
         status = "bracketed to another identity"
     elif status == CONTRADICTED:
-        status += ": " + (_denials(lifetimes, identity, begin, end)
-                          or "denied from outside this interval")
+        status += ": " + (_findings(denials) or "more than one identity brackets it")
     raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, status))
 
 
@@ -240,9 +237,10 @@ def _retract(assignment, lifetimes, begin, end):
     landing on a frame's own timestamp retracts, which can cost a run and
     cannot invent one. Evidence outside the span is not scanned here.
     """
-    found = _denials(lifetimes, assignment["identity"], begin, end)
+    identity = assignment["identity"]
+    found = lifetimes.contradictions(identity["tid"], identity, begin, end)
     if found:
-        raise ValueError("producer lifetime contradicted over the journal span: " + found)
+        raise ValueError("producer lifetime contradicted over the journal span: " + _findings(found))
 
 
 def _source(reference):

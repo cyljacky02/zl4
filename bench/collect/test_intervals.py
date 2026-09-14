@@ -401,10 +401,11 @@ class LifetimeClassificationTests(unittest.TestCase):
         return Lifetimes(self.obs if obs is None else obs, list(events))
 
     def test_bracketed_carries_the_identity_and_both_source_rows(self):
-        status, identity, refs = self.lifetimes().classify(11, 10, 20)
+        status, identity, refs, denials = self.lifetimes().classify(11, 10, 20)
         self.assertEqual(status, "bracketed")
         self.assertEqual(identity, ID)
         self.assertEqual([r["line"] for r in refs], [1, 100])
+        self.assertEqual(denials, [])
 
     def test_no_bracketing_pair_is_uncovered_not_contradicted(self):
         for obs in ([observation(0, 1)], [observation(99, 100)], []):
@@ -446,7 +447,7 @@ class LifetimeClassificationTests(unittest.TestCase):
         # under test is entered rather than the group being skipped.
         self.assertEqual(self.lifetimes(other, barrier).classify(11, 10, 20)[0], "contradicted")
         life = self.lifetimes(clean + other, barrier)
-        status, identity, _ = life.classify(11, 10, 20)
+        status, identity, _, _ = life.classify(11, 10, 20)
         self.assertEqual((status, identity), ("bracketed", ID))
         self.assertEqual(life.resolve(11, 10, 20)[0], ID)
 

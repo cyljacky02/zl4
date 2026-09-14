@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 
+import actor_health
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
                           PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
                           decode_actor, decode_proxy, read)
@@ -197,9 +198,10 @@ class ActorHealthTests(unittest.TestCase):
                          CoverageDomain(20, 25))
         # Inside the bracket the row is admitted through, the same
         # unreadable instant does undermine what the bracket asserts -- and
-        # it is an absence, so the bracket reports the denial came from
-        # outside the interval rather than inventing an instant for it.
-        with self.assertRaisesRegex(ValueError, "contradicted: denied from outside this interval"):
+        # is reported as unreadable, at its own instant, not as a read that
+        # named another task.
+        with self.assertRaisesRegex(
+                ValueError, r"contradicted: unreadable-task-observation at 30 \(observations.jsonl:31\)"):
             decode_actor(journal, ASSIGNMENT, EPOCH,
                          lifetimes(brackets=brackets,
                                    extra=(observation(30, 31, identity_consistent=False),)),
@@ -245,6 +247,31 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
                          lifetimes(brackets=((15, 16), (34, 35)), events=barrier),
                          CoverageDomain(20, 30))
+
+    def test_contradicted_with_nothing_denied_is_not_reported_as_a_denial(self):
+        # `classify` returns CONTRADICTED with an empty denial list only for
+        # an ambiguous TID, where nothing external denied anything. No
+        # observation set can currently produce it (see the note on the
+        # branch), so the message is pinned at the seam instead of through a
+        # fixture: inventing a denial here would be the favourable-reading
+        # error pointed the other way, and just as dishonest.
+        class Ambiguous:
+            def classify(self, tid, begin, end):
+                return "contradicted", None, [], []
+
+        with self.assertRaisesRegex(ValueError, "more than one identity brackets it"):
+            actor_health._bracket(IDENTITY, Ambiguous(), 20, 25)
+
+    def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
+        # The barrier sits outside the declared row but inside the bracket
+        # the row would have been admitted through, so `classify` denies and
+        # `_retract` never sees it. The bracket must still say what and when.
+        brackets = ((15, 16), (34, 35))
+        with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 17 \(script.stdout:17\)"):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         lifetimes(brackets=brackets,
+                                   events=[event(17, "pid=43", name="sched:sched_process_exit")]),
+                         CoverageDomain(20, 25))
 
     def test_a_proxy_wire_with_no_health_rows_still_names_its_denial(self):
         # The retract scan spans the frames the decoder timestamps, and a
