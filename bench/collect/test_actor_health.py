@@ -6,24 +6,38 @@ import tempfile
 import unittest
 
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
-                          PROGRESS, SCENARIO, FrozenStream, clip, decode_actor,
-                          decode_proxy, read)
-from intervals import health_intervals
+                          PROGRESS, SCENARIO, CoverageDomain, FrozenStream, clip,
+                          covered_ns, decode_actor, decode_proxy, read)
+from intervals import Lifetimes, health_intervals
+from test_intervals import event
 
 EPOCH = "ab" * 16
 IDENTITY = {"boot_id": "boot", "procfs_ns": {"device": 1, "inode": 2},
             "tgid": 42, "tid": 43, "start_ticks": 99}
 ASSIGNMENT = {"actor_id": "victim", "identity": IDENTITY}
+# The shared journal fixtures run from 10 and the default brackets from 0, so
+# the cases that are not about the boundary use a domain wide enough not to
+# clip them. The domain cases below narrow it deliberately.
+DOMAIN = CoverageDomain(5, 95)
 
 
-class Lifetimes:
-    def __init__(self, begin=0, end=100):
-        self.begin, self.end = begin, end
+def observation(before, after, **updates):
+    """One `ProcSampler` row in the shape `Lifetimes` actually groups on.
 
-    def resolve(self, tid, begin, end):
-        if tid == 43 and self.begin <= begin <= end <= self.end:
-            return IDENTITY, [{"file": "proc.jsonl", "line": 1}]
-        return None, []
+    The real `Lifetimes` is used throughout rather than a stub: a stub that
+    answers `resolve` cannot also answer `classify` and `contradictions`
+    honestly, and what these cases turn on is which of the three is asked.
+    """
+    return {"kind": "task-observation", "identity_consistent": True,
+            "boot_id": IDENTITY["boot_id"], "procfs_ns": IDENTITY["procfs_ns"],
+            "pid": IDENTITY["tgid"], "tid": IDENTITY["tid"],
+            "start_ticks": IDENTITY["start_ticks"],
+            "before": {"monotonic_ns": before}, "after": {"monotonic_ns": after},
+            "source_ref": {"file": "observations.jsonl", "line": before + 1}, **updates}
+
+
+def lifetimes(brackets=((0, 1), (99, 100)), events=(), extra=()):
+    return Lifetimes([observation(b, a) for b, a in brackets] + list(extra), list(events))
 
 
 def actor(sequence=1, at=10, kind="start", **updates):
@@ -57,7 +71,7 @@ def proxy(sequence=1, at=10, phase="loop_entry", **updates):
 
 class ActorHealthTests(unittest.TestCase):
     def decode(self, rows, **kwargs):
-        return decode_actor(wire(rows, **kwargs), ASSIGNMENT, EPOCH, Lifetimes())
+        return decode_actor(wire(rows, **kwargs), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
 
     def test_clean_progress_is_not_continuous_health(self):
         rows = self.decode([actor(), actor(2, 20, "progress", requests=1), actor(3, 30, "finish", requests=1)])
@@ -114,13 +128,109 @@ class ActorHealthTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.decode([actor(), {**actor(2, 20, "state"), **change}])
 
-    def test_exact_lifetime_required_before_clipping(self):
-        with self.assertRaises(ValueError):
-            decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH, Lifetimes(11, 19))
+    def test_the_declared_domain_needs_a_bracket_and_the_journal_span_does_not(self):
+        # The acquisition's actual abort: an actor writes its first frame
+        # microseconds after execve, long before the 50 ms procfs poll first
+        # saw the thread, so its journal runs outside every bracket. Frames at
+        # 10 and 40 against brackets covering only 16..34 used to kill the run.
+        late = lifetimes(brackets=((15, 16), (34, 35)))
+        journal = wire([actor(), actor(2, 40, "finish")])
+        rows = decode_actor(journal, ASSIGNMENT, EPOCH, late, CoverageDomain(20, 30))
+        self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(20, 30)])
+        # The journal's own bracket is retained beside the admitted extent.
+        self.assertEqual((rows[0]["raw_begin_ns"], rows[0]["raw_end_ns"]), (10, 40))
+        # Widening the domain over the same evidence is fail-closed, not a
+        # weaker claim: what is unbracketed inside the domain still raises.
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            decode_actor(journal, ASSIGNMENT, EPOCH, late, CoverageDomain(10, 40))
+
+    def test_assignment_identity_is_checked_outside_the_domain_too(self):
         wrong = copy.deepcopy(ASSIGNMENT)
         wrong["identity"]["start_ticks"] += 1
         with self.assertRaises(ValueError):
-            decode_actor(wire([actor()]), wrong, EPOCH, Lifetimes())
+            decode_actor(wire([actor()]), wrong, EPOCH, lifetimes(), DOMAIN)
+        # A frame naming a task the assignment does not describe is rejected
+        # wherever it sits, with no external observation consulted at all.
+        with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
+            decode_actor(wire([actor(pid=7, tid=8)]), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
+
+    def test_contradiction_outside_the_domain_still_retracts(self):
+        # Outside the row a journal owes no bracket, but external evidence
+        # that denies one continuous task there still destroys the claim.
+        denials = [
+            ("exit", (), [event(30, "pid=43", name="sched:sched_process_exit")]),
+            ("exec", (), [event(30, "pid=43", name="sched:sched_process_exec")]),
+            ("fork", (), [event(30, "parent_pid=42 child_pid=43", name="sched:sched_process_fork")]),
+            ("tid-reuse", (observation(30, 31, start_ticks=1000),), []),
+            ("thread-group-changed", (observation(30, 31, pid=999),), []),
+        ]
+        for kind, extra, events in denials:
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "contradicted"):
+                decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+                             lifetimes(brackets=((15, 16), (34, 35)), events=events, extra=extra),
+                             CoverageDomain(20, 25))
+
+    def test_a_read_that_failed_far_from_the_row_is_absence_not_denial(self):
+        # A procfs read the collector could not make consistent says nothing
+        # about a row it does not bracket. Treating it as a denial would let
+        # one failed read anywhere in a long capture retract an unrelated row.
+        journal = wire([actor(), actor(2, 400, "finish")])
+        brackets = ((15, 16), (34, 35))
+        rows = decode_actor(journal, ASSIGNMENT, EPOCH,
+                            lifetimes(brackets=brackets,
+                                      extra=(observation(200, 201, identity_consistent=False),)),
+                            CoverageDomain(20, 25))
+        self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(20, 25)])
+        # A read that succeeded and named a different task at the same
+        # instant is a denial, and still retracts from out there.
+        with self.assertRaisesRegex(ValueError, "contradicted"):
+            decode_actor(journal, ASSIGNMENT, EPOCH,
+                         lifetimes(brackets=brackets, extra=(observation(200, 201, start_ticks=1000),)),
+                         CoverageDomain(20, 25))
+        # Inside the bracket the row is admitted through, the same
+        # unreadable instant does undermine what the bracket asserts.
+        with self.assertRaises(ValueError):
+            decode_actor(journal, ASSIGNMENT, EPOCH,
+                         lifetimes(brackets=brackets,
+                                   extra=(observation(30, 31, identity_consistent=False),)),
+                         CoverageDomain(20, 25))
+
+    def test_unwatched_time_outside_the_domain_is_not_a_denial(self):
+        # The counterpart to the case above: nothing at all was observed over
+        # most of this journal, and absence must not read as contradiction.
+        rows = decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+                            lifetimes(brackets=((15, 16), (34, 35))), CoverageDomain(20, 25))
+        self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(20, 25)])
+
+    def test_pairs_with_no_extent_inside_the_domain_are_not_admitted(self):
+        rows = decode_actor(wire([actor(), actor(2, 20, "progress"), actor(3, 40, "finish")]),
+                            ASSIGNMENT, EPOCH, lifetimes(brackets=((15, 16), (34, 35))),
+                            CoverageDomain(16, 20))
+        self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(16, 20)])
+        self.assertEqual(rows[0]["raw_end_ns"], 20)
+
+    def test_a_journal_entirely_outside_the_domain_admits_nothing_and_claims_nothing(self):
+        # Clipping first must not turn absent in-row coverage into a pass: the
+        # empty result is what the runner turns into a blocking gap, and the
+        # whole-row lifetime is still demanded before anything is admitted.
+        rows = decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
+                            lifetimes(brackets=((0, 1), (99, 100))), CoverageDomain(40, 60))
+        self.assertEqual(rows, [])
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
+                         lifetimes(brackets=((0, 1), (30, 31))), CoverageDomain(40, 60))
+
+    def test_covered_ns_measures_the_domain_and_merges_overlap(self):
+        domain = CoverageDomain(0, 100)
+        self.assertEqual(covered_ns([], domain), 0)
+        self.assertEqual(covered_ns([{"begin_ns": 10, "end_ns": 40},
+                                     {"begin_ns": 30, "end_ns": 50}], domain), 40)
+        self.assertEqual(covered_ns([{"begin_ns": 0, "end_ns": 100}], domain), 100)
+
+    def test_coverage_domain_rejects_an_empty_or_inverted_window(self):
+        for begin, end in ((0, 0), (10, 5), (-1, 5), (True, 5), (0, 5.0)):
+            with self.subTest(begin=begin, end=end), self.assertRaises(ValueError):
+                CoverageDomain(begin, end)
 
     def test_reject_generic_statement_and_duplicate_json(self):
         for payload in (b'{"kind":"start","kind":"finish"}', b'{"healthy":true}', b'{"n":NaN}'):
@@ -141,7 +251,7 @@ class ActorHealthTests(unittest.TestCase):
                 out.write(stream.data + b"uncommitted malformed suffix")
             frozen = read(path, live=False)
             self.assertEqual(frozen.data, stream.data)
-            rows = decode_actor(frozen, ASSIGNMENT, EPOCH, Lifetimes())
+            rows = decode_actor(frozen, ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
             self.assertEqual(rows[0]["producer_flags"], 2)
             self.assertEqual(rows[0]["state"], "unknown")
             with self.assertRaises(ValueError):
@@ -167,17 +277,17 @@ class ActorHealthTests(unittest.TestCase):
         scenario = dict.fromkeys(SCENARIO, 1)
         rows = [header, proxy(), proxy(2, 20, "wait_enter", scenario_counters=scenario),
                 proxy(3, 30, "wait_error", error_name="SignalInterrupt", scenario_counters=scenario)]
-        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, Lifetimes())
+        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
         self.assertTrue(all(r["state"] == "unknown" for r in health_intervals(decoded)))
         self.assertEqual(decoded[0]["raw_end"]["scenario_counters"], scenario)
         errors = dict.fromkeys(PROXY_ERRORS, 0)
         errors["sq_full"] = 1
         rows.append(proxy(4, 40, counters=errors))
-        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, Lifetimes())
+        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
         self.assertEqual(decoded[-1]["state"], "unhealthy")
         rows[-1]["sequence"] = 8
         with self.assertRaises(ValueError):
-            decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, Lifetimes())
+            decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
 
 
 if __name__ == "__main__":

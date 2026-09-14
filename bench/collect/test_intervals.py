@@ -387,5 +387,86 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(result["gaps"], [])
 
 
+class LifetimeClassificationTests(unittest.TestCase):
+    """`resolve` answered "no" to four different questions; `classify` does not.
+
+    An unbracketed span is the ordinary state of a polled sampler outside a
+    declared row, and a caller relaxing its coverage domain must not thereby
+    discard the denials along with the absences (ADR-0026).
+    """
+    def setUp(self):
+        self.obs = [observation(0, 1), observation(99, 100)]
+
+    def lifetimes(self, obs=None, events=()):
+        return Lifetimes(self.obs if obs is None else obs, list(events))
+
+    def test_bracketed_carries_the_identity_and_both_source_rows(self):
+        status, identity, refs = self.lifetimes().classify(11, 10, 20)
+        self.assertEqual(status, "bracketed")
+        self.assertEqual(identity, ID)
+        self.assertEqual([r["line"] for r in refs], [1, 100])
+
+    def test_no_bracketing_pair_is_uncovered_not_contradicted(self):
+        for obs in ([observation(0, 1)], [observation(99, 100)], []):
+            with self.subTest(observations=len(obs)):
+                self.assertEqual(self.lifetimes(obs).classify(11, 10, 20)[0], "uncovered")
+        # Another thread having been watched says nothing about this one.
+        watched_elsewhere = [{**observation(0, 1), "tid": 12}, {**observation(99, 100), "tid": 12}]
+        self.assertEqual(self.lifetimes(watched_elsewhere).classify(11, 10, 20)[0], "uncovered")
+
+    def test_a_barrier_or_a_disagreeing_observation_is_contradicted(self):
+        cases = {
+            "exit": (None, [event(15, "pid=11", name="sched:sched_process_exit")]),
+            "exec": (None, [event(15, "pid=11", name="sched:sched_process_exec")]),
+            "fork": (None, [event(15, "parent_pid=10 child_pid=11", name="sched:sched_process_fork")]),
+            "reuse": (self.obs + [observation(50, 51, ticks=2)], ()),
+            "inconsistent": (self.obs + [{**observation(50, 51), "identity_consistent": False}], ()),
+            "thread-group": (self.obs + [{**observation(50, 51), "pid": 999}], ()),
+        }
+        for name, (obs, events) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.lifetimes(obs, events).classify(11, 10, 20)[0], "contradicted")
+
+    def test_two_identities_answering_to_one_tid_is_contradicted(self):
+        both = self.obs + [observation(0, 1, ticks=2), observation(99, 100, ticks=2)]
+        self.assertEqual(self.lifetimes(both).classify(11, 10, 20)[0], "contradicted")
+
+    def test_resolve_still_admits_only_a_bracket(self):
+        self.assertEqual(self.lifetimes().resolve(11, 10, 20)[0], ID)
+        for obs, events in (([observation(0, 1)], ()),
+                            (None, [event(15, "pid=11", name="sched:sched_process_exit")])):
+            self.assertEqual(self.lifetimes(obs, events).resolve(11, 10, 20), (None, []))
+
+    def test_contradictions_answer_without_a_bracket(self):
+        # The span a journal outside the declared row occupies: never
+        # bracketed, so `classify` is uncovered, yet a denial sitting there
+        # must still be reportable.
+        events = [event(500, "pid=11", name="sched:sched_process_exit")]
+        unwatched = Lifetimes([], events)
+        self.assertEqual(unwatched.classify(11, 400, 600)[0], "uncovered")
+        found = unwatched.contradictions(11, ID, 400, 600)
+        self.assertEqual([f["reason"] for f in found], ["lifetime-barrier"])
+        self.assertEqual(found[0]["at_ns"], 500)
+        self.assertEqual(found[0]["source_refs"][0]["line"], 500)
+        # Absence alone reports nothing, and another thread's barrier is not
+        # this thread's denial.
+        self.assertEqual(Lifetimes([], []).contradictions(11, ID, 400, 600), [])
+        other = [event(500, "pid=12", name="sched:sched_process_exit")]
+        self.assertEqual(Lifetimes([], other).contradictions(11, ID, 400, 600), [])
+
+    def test_contradictions_report_a_disagreeing_observation_outside_any_bracket(self):
+        found = Lifetimes([observation(500, 501, ticks=7)], []).contradictions(11, ID, 400, 600)
+        self.assertEqual([f["reason"] for f in found], ["conflicting-task-observation"])
+        self.assertEqual(found[0]["at_ns"], 500)
+
+    def test_an_unreadable_instant_denies_a_bracket_but_not_a_span(self):
+        # The two questions differ: a bracket asserts nothing changed between
+        # its ends, which an unreadable instant inside it cannot rule out; a
+        # bare span asserts nothing, so the same row is only absent evidence.
+        unreadable = {**observation(50, 51), "identity_consistent": False}
+        self.assertEqual(self.lifetimes(self.obs + [unreadable]).classify(11, 10, 20)[0], "contradicted")
+        self.assertEqual(Lifetimes([unreadable], []).contradictions(11, ID, 40, 60), [])
+
+
 if __name__ == "__main__":
     unittest.main()

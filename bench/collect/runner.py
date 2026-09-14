@@ -39,7 +39,7 @@ from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_b
                             check_rollback_compatibility, sha256 as startup_sha256,
                             ROLLBACK_OPERATIONS)
 from recovery import recover_from_live, verified_echo, Deadlines
-from actor_health import read as read_health, decode_actor, clip
+from actor_health import read as read_health, decode_actor, CoverageDomain, covered_ns
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
 from live_journal import read as read_live, lifecycle as live_lifecycle
@@ -659,6 +659,11 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     """
     decoded = (decode_events or capture.decode_events)(output, report)
     lifetimes = Lifetimes(load_rows(output / "observations.jsonl"), load_rows(output / "events.jsonl"))
+    runner_gaps, runner_notes = [], []
+    # External evidence is owed over the declared row, not over each
+    # producer's own lifetime; the window is fixed by the plan at arming and
+    # never narrowed to what a producer happened to emit (ADR-0026).
+    domain = CoverageDomain(joins["begin_ns"], joins["end_ns"])
     decoded_health = []
     for actor in plan["actors"]:
         if actor["role"] == "proxy":
@@ -669,8 +674,19 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
         assignment = next((x for x in joins["assignments"] if x["actor_id"].startswith(actor["actor_id"] + ":")), None)
         if assignment is None:
             raise ValueError("missing actor lifetime assignment")
-        decoded_health.extend(clip(decode_actor(read_health(path), assignment, plan["epoch"], lifetimes),
-                                   joins["begin_ns"], joins["end_ns"]))
+        admitted = decode_actor(read_health(path), assignment, plan["epoch"], lifetimes, domain)
+        decoded_health.extend(admitted)
+        # An actor that stated nothing anywhere in the row can cover no
+        # request inside it, so its silence blocks rather than passing
+        # unremarked. A shortfall short of silence is left to the per-request
+        # cover, which fails each uncovered request closed on its own.
+        covered = covered_ns(admitted, domain)
+        if not covered:
+            runner_gaps.append({"reason": "actor-health-absent-in-row", "actor_id": actor["actor_id"],
+                                "begin_ns": domain.begin_ns, "end_ns": domain.end_ns})
+        elif covered != domain.end_ns - domain.begin_ns:
+            runner_notes.append({"note": "actor-health-partial-row-coverage", "actor_id": actor["actor_id"],
+                                 "covered_ns": covered, "row_ns": domain.end_ns - domain.begin_ns})
     proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
     if not proxy_path.exists():
         raise ValueError("missing proxy live producer")
@@ -685,7 +701,6 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     with capture.JournalContext(output / "live-journal.jsonl") as journal:
         for row in live:
             journal.put(row)
-    runner_gaps, runner_notes = [], []
     for name in late_generators:
         runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
     requests, rr_evidence = collect_requests(output, plan, joins, runner_gaps, runner_notes)

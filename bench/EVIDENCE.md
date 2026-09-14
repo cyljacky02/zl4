@@ -1049,6 +1049,69 @@ reuse/loss/ambiguity and source-gap fixtures only. The existing host-preflight
 build wiring was not changed here: the parent must ensure its separately
 one-run-authorized diagnostic cannot repeat on future correctness dispatches.
 
+### A5 coverage domains: the declared row, not the producer's lifetime
+
+ADR-0026 is the decision; this records what is instrumented. The health
+decoders take an explicit `CoverageDomain`, which the runner constructs from
+`joins["begin_ns"]`/`joins["end_ns"]` — the row window the plan fixes at
+arming. `decode_actor` and `decode_proxy` intersect each consecutive-
+observation pair with that domain **before** binding it to an external
+lifetime and admit only what survives; the post-hoc `clip` the runner used to
+apply is gone from that path, and `clip` itself now says it is not where the
+boundary lives. Contract §2 owes external attribution "for the whole row" and
+§5 owes health "covering the request"; neither owes anything over the
+producer's own process lifetime, which is what the decoder had been demanding.
+
+This unblocks a real abort. Every acquisition so far died at
+`ValueError: producer lifetime not externally bracketed`, raised over the
+journal's own span: `capture.record` samples procfs once before the `perf`
+spawn and then every 50 ms, while an actor writes its first health frame
+within microseconds of `execve`, so the first frame always precedes the first
+observation of that thread. That the relaxed domain carries the pipeline past
+health attribution is **predicted from the sampling cadence, not observed** —
+no run has reached measurement.
+
+Four rules hold the boundary, and each exists to stop clipping earlier from
+reading favourably:
+
+- The producer thread's identity must be externally bracketed across the
+  **complete declared row**, asked once, whether or not the journal emitted
+  anything inside it.
+- Each admitted extent is separately bound after intersection. Pairs with no
+  extent inside the domain are not admitted at all.
+- The journal's **full span** is scanned for contradiction, and a hit raises
+  wherever it sits. Out-of-row evidence cannot admit a claim; it can still
+  destroy one.
+- An actor contributing **zero** admitted intervals across the row is a
+  blocking runner gap, `actor-health-absent-in-row`; a shortfall short of
+  silence is the retained note `actor-health-partial-row-coverage` and is
+  left to `validate_requests`, which still fails each uncovered request
+  closed. The domain is declared by the plan and never derived from what a
+  producer emitted, so an empty journal cannot shrink what is owed.
+
+`Lifetimes.resolve` returned one null answer to four different questions — no
+bracketing pair, a fork/exec/exit barrier, a conflicting observation, and two
+candidate identities — so the domain could not be relaxed without discarding
+denials along with absences. `Lifetimes.classify` now returns
+`bracketed`/`uncovered`/`contradicted` and `Lifetimes.contradictions` answers
+for spans that were never bracketed. `resolve` is a wrapper whose behaviour is
+unchanged, so the CPU and creator joins read exactly what they read before.
+One input separates the two: an observation that could **not** be read
+consistently is a denial inside a bracket, where it defeats the bracket's own
+assertion that nothing changed, and is only absent evidence over a bare span,
+where there is no assertion to defeat. Without that split one failed procfs
+read anywhere in a capture would retract an unrelated row.
+
+What this does not establish: no validation row, no A7 product decision, no
+measurement, and no positive health claim — actor intervals remain `unknown`
+absent a counter, so per-request component health stays `unestablished`
+however complete the coverage. Whole-row CPU attribution is a separate
+obligation that `cpu_intervals` already carries over the same window and is
+untouched. The runner still selects an actor's assignment by
+`startswith(actor_id + ":")`, the actor's first TID rather than the one that
+wrote the journal; it fails loudly rather than silently and is left to its
+own change.
+
 ## Current Step 2B integration status
 
 The A5 producer, typed actor-health decoder, scheduler roster checks, A6 live
@@ -1144,7 +1207,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 281 tests with 14 Linux-only skips.
+Windows host the portable suite is 311 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
