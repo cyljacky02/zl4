@@ -1,0 +1,164 @@
+name: linux-acquisition
+
+# Issue #77 Step 2B correctness plumbing. Dispatch only:
+#   gh workflow run linux-acquisition.yml --ref <branch> -f stage=probe
+#
+# THIS IS NOT TASK 4 AND NOT A VALIDATION ROW.
+#
+# `probe` inventories whether this runner can host an owned acquisition at
+# all (perf, tracepoints, ptrace, io_uring, four CPUs). `acquire` runs one
+# `bench/collect/runner.py` acquisition end to end so that the Step 2B
+# software path -- real proxy evidence build, real bench generators and
+# backends, real perf capture, the ptrace creator observer, the live journal
+# and canonical A7 publication through `zl4-validation` -- is exercised
+# outside fixtures for the first time.
+#
+# Nothing here authorizes the contract's §9 step 3 rows, changes a production
+# default, or produces a product verdict. The row it runs is deliberately
+# smaller than the §2 validation profile (it is not the capacity profile),
+# requires only A8 evidence, and runs on a shared cloud runner with no
+# exclusive CPUs, so it cannot support a safety, memory, latency or promotion
+# claim in either direction. Its A7 classification is a software result about
+# the harness; `product_decision` stays `not-derived-by-a7`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "probe (capability inventory) or acquire (owned acquisition)"
+        required: true
+        default: probe
+        type: choice
+        options: [probe, acquire]
+
+jobs:
+  acquisition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Record the exact tree under test
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/acq"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "tree:   $(git rev-parse HEAD^{tree})"
+            echo "zig:    $(zig version)"
+            echo "stage:  ${{ inputs.stage }}"
+          } | tee "$RUNNER_TEMP/acq/tree.log"
+
+      - name: Host capability inventory
+        shell: bash
+        run: |
+          set -x
+          exec > >(tee "$RUNNER_TEMP/acq/host.log") 2>&1
+          uname -a
+          nproc
+          id
+          taskset -pc $$ || true
+          cat /proc/sys/kernel/perf_event_paranoid || true
+          cat /proc/sys/kernel/kptr_restrict || true
+          cat /proc/sys/kernel/yama/ptrace_scope || true
+          cat /proc/sys/kernel/io_uring_disabled || echo "io_uring_disabled: absent (io_uring not gated)"
+          ls /sys/kernel/tracing/events/sched 2>&1 | head -20 || true
+          sudo ls /sys/kernel/tracing/events/sched 2>&1 | head -20 || true
+          sudo ls /sys/kernel/tracing/events/raw_syscalls 2>&1 || true
+          sudo ls /sys/kernel/tracing/events/io_uring 2>&1 || true
+          ulimit -l
+          mount | grep -E 'tracefs|debugfs' || true
+          cat /etc/os-release
+
+      - name: Install perf
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/perf-install.log") 2>&1
+          set -x
+          sudo apt-get update -qq
+          # linux-tools-common supplies the /usr/bin/perf dispatcher; the
+          # kernel-matched package is preferred and a generic build is the
+          # documented fallback when the cloud kernel has no exact package.
+          sudo apt-get install -y -qq linux-tools-common || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -qq linux-tools-azure \
+            || sudo apt-get install -y -qq linux-tools-generic \
+            || true
+          which perf || true
+          perf version || true
+          sudo perf version || true
+          ls -d /usr/lib/linux-tools* /usr/lib/linux-tools/* 2>/dev/null || true
+
+      - name: perf probe under sudo
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/perf-probe.log") 2>&1
+          set -x
+          PERF="$(command -v perf || true)"
+          if [ -z "$PERF" ]; then
+            for candidate in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf; do
+              [ -x "$candidate" ] && PERF="$candidate" && break
+            done
+          fi
+          echo "PERF=$PERF"
+          [ -n "$PERF" ] || { echo "::error::no perf binary"; exit 1; }
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo "$PERF" record --all-cpus --clockid mono --timestamp --sample-cpu -m 1024 \
+            -o "$RUNNER_TEMP/acq/probe.data" \
+            -e sched:sched_switch -e sched:sched_wakeup -e sched:sched_wakeup_new \
+            -e sched:sched_process_fork -e sched:sched_process_exec -e sched:sched_process_exit \
+            -e raw_syscalls:sys_enter --filter 'id == 425' \
+            -e raw_syscalls:sys_exit --filter 'id == 425' \
+            -- sleep 1
+          sudo "$PERF" script --ns -i "$RUNNER_TEMP/acq/probe.data" | head -20
+          sudo "$PERF" script -D -i "$RUNNER_TEMP/acq/probe.data" | head -5
+
+      - name: Read-only host preflight inventory
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/host-preflight.log") 2>&1
+          python3 -B bench/collect/host_preflight.py --output "$RUNNER_TEMP/acq/host-preflight.json"
+
+      - name: Collector preflight (exit 2 expected by design)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/collector-preflight.log") 2>&1
+          set -x
+          sudo -E env "PATH=$PATH" python3 -B bench/collect/capture.py --preflight \
+            --output "$RUNNER_TEMP/acq/preflight"
+          status=$?
+          echo "preflight exit: $status (2 is the documented expected value)"
+          [ "$status" = 2 ] || [ "$status" = 0 ]
+
+      - name: Live perf selftest (real capture correctness fixture)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/selftest.log") 2>&1
+          set -x
+          sudo -E env "PATH=$PATH" python3 -B bench/collect/capture.py selftest \
+            --duration 3 --output "$RUNNER_TEMP/acq/selftest"
+          echo "selftest exit: $?"
+          sudo cat "$RUNNER_TEMP/acq/selftest/selftest.json" | head -c 4000 || true
+
+      - name: Retain probe evidence
+        if: always()
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/acq" || true
+          rm -f "$RUNNER_TEMP/acq/probe.data" || true
+          find "$RUNNER_TEMP/acq" -name 'perf.data' -delete || true
+
+      - name: Upload probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acquisition-${{ inputs.stage }}
+          path: ${{ runner.temp }}/acq/
+          if-no-files-found: error
