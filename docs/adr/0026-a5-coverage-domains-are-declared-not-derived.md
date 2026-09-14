@@ -100,8 +100,9 @@ absences. `Lifetimes.classify` now returns `bracketed` / `uncovered` /
 `contradicted` / `ambiguous`, with the findings behind a denial, and
 `Lifetimes.contradictions` answers the second question alone, without needing
 a bracket. `resolve` is retained as a wrapper with behaviour identical to the
-original — 400k randomized differential queries, zero mismatches — so
-`creator.py` and `cpu_intervals` are unchanged.
+original, pinned by a randomized differential test in the suite that compares
+it against a transcription of the pre-change implementation, so `creator.py`
+and `cpu_intervals` are unchanged.
 
 An assignment identity that is not exactly the five canonical fields is
 rejected before a frame is read, as the plan defect it is. Left later it
@@ -204,7 +205,10 @@ same error as converting absence into a pass, pointed the other way.
   it, a TID-level denial belongs to another identity and says only that this
   one was never watched, so it reads `uncovered` rather than `contradicted`;
   and a finding recorded against it is its denial however the TID as a whole
-  came out.
+  came out, so it is read before the TID status rather than after. `ambiguous`
+  is the one answer that stays the TID's and says so, because nothing in the
+  result distinguishes an identity that bracketed cleanly among several from
+  one that never bracketed at all.
   The ambiguous branch is unreachable for any observation the sampler can write —
   the argument, and the `before <= after` assumption it rests on that nothing
   validates, are recorded at the branch — and is kept because falling through

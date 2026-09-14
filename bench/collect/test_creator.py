@@ -259,10 +259,13 @@ class CreatorTests(unittest.TestCase):
                     "assignments": [{"actor_id": "proxy", "identity": identity, "cpus": [0]}]}
 
         validate_plan(plan(dict(canonical)))
+        # The first two are the key-set rule this test is named for; the last
+        # two reach the adjacent value and type clauses, which share the
+        # message, and are here so the whole predicate stays covered.
         for name, identity in (
-                ("extra", {**canonical, "cgroup": "/"}),
-                ("missing", {k: v for k, v in canonical.items() if k != "start_ticks"}),
-                ("none", {**canonical, "boot_id": None}),
+                ("extra-field", {**canonical, "cgroup": "/"}),
+                ("missing-field", {k: v for k, v in canonical.items() if k != "start_ticks"}),
+                ("null-value", {**canonical, "boot_id": None}),
                 ("not-a-dict", "boot")):
             with self.subTest(identity=name), \
                     self.assertRaisesRegex(ValueError, "assignment actor/lifetime incomplete"):
