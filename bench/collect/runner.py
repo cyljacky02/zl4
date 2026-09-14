@@ -19,6 +19,7 @@ import time
 
 import capture
 import creator_observer
+from startup_config import ReplacementSpec, sha256 as startup_sha256
 from recovery import recover_from_live
 from actor_health import read as read_health, decode_actor, clip
 from intervals import Lifetimes
@@ -110,9 +111,36 @@ def validate(plan):
         raise ValueError("unsupported operation")
     if plan.get("requires_b6") and not plan.get("host_reference_authenticated"):
         raise ValueError("authenticated host reference required for B6 acquisition")
-    if operation == "silent-peer" and not plan.get("host_reference_authenticated"):
-        raise ValueError("authenticated host reference required for live recovery")
+    if operation == "silent-peer":
+        if not plan.get("host_reference_authenticated"):
+            raise ValueError("authenticated host reference required for live recovery")
+        required = ("replacement_executable", "replacement_executable_sha256", "replacement_config_source",
+                    "replacement_config_sha256", "replacement_evidence_dir",
+                    "expected_replacement_config", "expected_run_id")
+        if any(key not in plan for key in required):
+            raise ValueError("silent-peer replacement proof is incomplete")
+        replacement_spec(plan)
     return plan
+
+
+def replacement_spec(plan):
+    """Validate and construct the replacement proof before any actor starts."""
+    try:
+        run_id = bytes.fromhex(plan["expected_run_id"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expected replacement run ID must be 16-byte hex") from exc
+    if len(run_id) != 16:
+        raise ValueError("expected replacement run ID must be 16-byte hex")
+    config_source = Path(plan["replacement_config_source"])
+    expected_hash = plan["replacement_config_sha256"]
+    if not isinstance(expected_hash, str) or not expected_hash.startswith("sha256:"):
+        raise ValueError("replacement config hash must be sha256:<hex>")
+    if startup_sha256(config_source) != expected_hash:
+        raise ValueError("config source hash mismatch")
+    return ReplacementSpec(Path(plan["replacement_executable"]),
+                           plan["replacement_executable_sha256"], config_source,
+                           expected_hash, Path(plan["replacement_evidence_dir"]),
+                           plan["expected_replacement_config"], run_id)
 
 
 def task_identity(pid, tid):
@@ -212,6 +240,7 @@ class OwnedActors:
 
 def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=None):
     validate(plan)
+    replacement = replacement_spec(plan) if plan.get("operation") == "silent-peer" else None
     if sys.platform != "linux":
         raise OSError("owned acquisition requires Linux")
     output = Path(output).resolve()
@@ -297,7 +326,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 expected_run_id=bytes.fromhex(plan["run_id"]), expected_worker=0,
                 output=output / "recovery", replacement_argv=proxy_spec["argv"],
                 config_identity=proxy_spec["config_identity"], port=plan["port"],
-                payload=bytes.fromhex(plan["warmup_hex"]))
+                payload=bytes.fromhex(plan["warmup_hex"]), replacement_spec=replacement)
             state["recovery"] = recovery_result.report
             if not recovery_result.report.get("recovery_observed"):
                 raise ValueError("silent-peer recovery did not complete")

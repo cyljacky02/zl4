@@ -26,6 +26,10 @@ import subprocess
 import sys
 import time
 from typing import Callable
+try:
+    from .startup_config import ReplacementSpec, verify_startup
+except ImportError:
+    from startup_config import ReplacementSpec, verify_startup
 
 try:
     from .capture import Journal, durable_json, sync_directory
@@ -162,6 +166,7 @@ def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
                       expected_run_id: bytes, expected_worker: int,
                       output: Path, replacement_argv: list[str],
                       config_identity: str, port: int, payload: bytes,
+                      replacement_spec: ReplacementSpec | None = None,
                       host: str = "127.0.0.1",
                       deadlines: Deadlines = Deadlines()) -> RecoveryResult:
     """Real owned-process recovery entry; no injected snapshot producer.
@@ -201,7 +206,7 @@ def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
         return supervise_recovery(old, sample, output=output,
                                   replacement_argv=replacement_argv,
                                   config_identity=config_identity, port=port,
-                                  payload=payload, host=host, deadlines=deadlines)
+                                  replacement_spec=replacement_spec, payload=payload, host=host, deadlines=deadlines)
     finally:
         if reader is not None:
             reader.close()
@@ -211,6 +216,7 @@ def supervise_recovery(old: subprocess.Popen | Session,
                        read_live: Callable[[], LiveSnapshot | None], *,
                        output: Path, replacement_argv: list[str],
                        config_identity: str, port: int, payload: bytes,
+                       replacement_spec: ReplacementSpec | None = None,
                        host: str = "127.0.0.1", deadlines: Deadlines = Deadlines(),
                        clock: Callable[[], int] = time.monotonic_ns,
                        wait: Callable[[float], None] = time.sleep) -> RecoveryResult:
@@ -395,6 +401,15 @@ def supervise_recovery(old: subprocess.Popen | Session,
         replacement = subprocess.Popen(replacement_argv, stdin=subprocess.DEVNULL,
                                        stdout=streams[0], stderr=streams[1], shell=False)
         emit("replacement-spawned", pid=replacement.pid, before_ns=spawn_begin)
+        if replacement_spec is not None:
+            report["startup_proof"] = verify_startup(replacement_spec, replacement.pid)
+            report["config_verified"] = True
+        else:
+            # The injected supervisor seam is deliberately retained for
+            # deterministic lifecycle tests. Production recovery enters through
+            # recover_from_live, which always supplies a typed proof.
+            report["startup_proof"] = {"status": "test-seam-only"}
+            report["config_verified"] = False
         while True:
             if clock() >= end:
                 raise RecoveryIncomplete("replacement LISTEN deadline exceeded")
