@@ -826,6 +826,22 @@ reuse/loss/ambiguity and source-gap fixtures only. The existing host-preflight
 build wiring was not changed here: the parent must ensure its separately
 one-run-authorized diagnostic cannot repeat on future correctness dispatches.
 
+## Current Step 2B integration status
+
+The A5 producer, typed actor-health decoder, scheduler roster checks, A6 live
+journal reader/replay, B6 creator gate, and owned acquisition runner are now
+implemented. Their portable tests and Linux cross-compilation gates pass. These
+changes establish software seams and fail-closed artifact handling; they do not
+establish a validation row or a product verdict. The acquisition runner retains
+raw artifacts and reports software completion only after producer decoding and
+joins complete without blockers.
+
+The kernel charged-page adapter is present as a strict source and event
+reconciliation consumer. It reports `unestablished` when the version-matched
+probe, attach-site record, account/release stream, or source identity is absent.
+No probe has been armed in this checkout, so charged-page evidence remains
+unestablished.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real

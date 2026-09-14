@@ -1,0 +1,280 @@
+"""Typed owner-thread observations, not caller-supplied health assertions.
+
+FrozenStream is the exported fixture seam: exact committed wire bytes, parsed
+again at the decoder boundary. Source hashes bind those bytes, not authenticity.
+The caller must archive them and bind epoch plus externally bracketed lifetime.
+
+Neither current actor nor proxy wire declares an operation deadline or observes
+continuous responsiveness. Therefore clean intervals are UNKNOWN, never healthy.
+Wait/retry/backpressure and scenario counters remain diagnostic, not faults or
+stall attribution. Positive cumulative unexpected errors are unhealthy; their
+onset inside a sampling bracket is unknown. No extrapolation past either bracket.
+"""
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import platform
+import re
+import stat
+import struct
+
+HEADER = 64
+MAX_BYTES = 256 << 20
+ACTOR_MAGIC = b"ZL4HLTH1"
+PROXY_MAGIC = b"ZL4LIVE1"
+ERRORS = frozenset("read write connect socket accept epoll poll listen bind shutdown close option zero_write truncated corruption workload fatal".split())
+PROXY_ERRORS = frozenset("io_errors stale_gen stale_free bundle_desync sq_full cq_overflow".split())
+SCENARIO = frozenset("timeouts peer_resets buf_exhausted zc_enomem".split())
+PROGRESS = frozenset("loop_iterations enters cqes bytes_up bytes_down conns_accepted conns_closed".split())
+
+
+def _integer(value, signed=False):
+    if type(value) is not int or not (-(1 << 63) if signed else 0) <= value < (1 << (63 if signed else 64)):
+        raise ValueError("invalid exact wire integer")
+    return value
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _json(payload):
+    def reject(value):
+        raise ValueError("noninteger/nonfinite JSON number")
+    result = json.loads(payload.decode("utf-8"), object_pairs_hook=_object,
+                        parse_float=reject, parse_constant=reject)
+    if type(result) is not dict:
+        raise ValueError("wire frame is not an object")
+    return result
+
+
+@dataclass(frozen=True)
+class FrozenStream:
+    data: bytes
+    source: str
+
+    def frames(self):
+        if type(self.data) is not bytes or len(self.data) < HEADER or len(self.data) > MAX_BYTES:
+            raise ValueError("bounded immutable wire required")
+        magic = self.data[:8]
+        version, size, end, flags = struct.unpack_from("<QQQQ", self.data, 8)
+        if (magic not in (ACTOR_MAGIC, PROXY_MAGIC) or version != 1 or
+                not HEADER <= end <= size <= MAX_BYTES or end != len(self.data) or end % 8 or
+                any(self.data[40:64])):
+            raise ValueError("wire header/bounds")
+        cursor, result = HEADER, []
+        digest = hashlib.sha256(self.data).hexdigest()
+        while cursor < end:
+            if end - cursor < 16:
+                raise ValueError("torn committed frame")
+            length, commit = struct.unpack_from("<QQ", self.data, cursor)
+            stop = cursor + ((16 + length + 7) & ~7)
+            if not 0 < length <= 16384 or length != commit or stop > end:
+                raise ValueError("invalid committed frame")
+            if any(self.data[cursor + 16 + length:stop]):
+                raise ValueError("nonzero frame padding")
+            result.append((_json(self.data[cursor + 16:cursor + 16 + length]),
+                           {"file": self.source, "offset": cursor, "end": stop,
+                            "sha256": digest}))
+            cursor = stop
+        return magic, flags, result
+
+
+def read(path, max_bytes=MAX_BYTES, *, live=True):
+    """Freeze one prefix; flags re-read after copying, suffix never parsed.
+
+    live_journal.read currently supports only ZL4LIVE1 and mutable decoded
+    dictionaries, so cannot serve this actor-wire immutable boundary.
+    """
+    if live and (platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64")):
+        raise ValueError("live journal requires Linux x86_64; use live=False only for frozen input")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("journal must be regular single-link file")
+        def at(offset, size):
+            os.lseek(fd, offset, os.SEEK_SET)
+            parts = bytearray()
+            while len(parts) < size:
+                chunk = os.read(fd, min(size - len(parts), 1 << 20))
+                if not chunk:
+                    raise ValueError("short committed prefix")
+                parts.extend(chunk)
+            return bytes(parts)
+        header = at(0, HEADER)
+        version, size, end, flags = struct.unpack_from("<QQQQ", header, 8)
+        if (header[:8] not in (ACTOR_MAGIC, PROXY_MAGIC) or version != 1 or
+                not HEADER <= end <= size <= min(max_bytes, MAX_BYTES) or
+                end % 8 or before.st_size < end or any(header[40:])):
+            raise ValueError("wire header/bounds")
+        body = at(HEADER, end - HEADER)
+        after = at(0, HEADER)
+        if after[:24] != header[:24] or after[40:] != header[40:]:
+            raise ValueError("journal identity changed")
+        new_end, new_flags = struct.unpack_from("<QQ", after, 24)
+        if not end <= new_end <= size or new_end % 8 or new_flags & flags != flags:
+            raise ValueError("publication regressed")
+        frozen = bytearray(header)
+        struct.pack_into("<Q", frozen, 32, flags | new_flags)
+        stream = FrozenStream(bytes(frozen) + body, os.fspath(path))
+        stream.frames()
+        return stream
+    finally:
+        os.close(fd)
+
+
+def _counters(value, keys):
+    if type(value) is not dict or value.keys() != keys:
+        raise ValueError("missing/unknown counters")
+    return {key: _integer(n) for key, n in value.items()}
+
+
+def _binding(assignment, lifetimes, pid, tid, begin, end):
+    identity = assignment["identity"]
+    if identity.get("tgid") != pid or identity.get("tid") != tid:
+        raise ValueError("wrong producer assignment")
+    resolved, refs = lifetimes.resolve(tid, begin, end)
+    if resolved != identity:
+        raise ValueError("producer lifetime not externally bracketed")
+    return refs
+
+
+def _intervals(observations, assignment, lifetimes, pid, tid, flags):
+    result = []
+    for left, right in zip(observations, observations[1:]):
+        begin, end = left["at"], right["at"]
+        refs = _binding(assignment, lifetimes, pid, tid, begin, end)
+        if end == begin:
+            continue
+        # An increment somewhere in the bracket does not identify its onset.
+        # Report observed error bracket, not an attributed proxy stall.
+        bad = any(right["errors"].values()) or right["unexpected_error"] or left["unexpected_error"]
+        result.append({"actor_id": assignment["actor_id"], "identity": assignment["identity"],
+                       "begin_ns": begin, "end_ns": end,
+                       "state": "unhealthy" if bad else "unknown",
+                       "reason": "unexpected-error-observed" if bad else "continuous-health-not-observed",
+                       "progress_begin": left["progress"], "progress_end": right["progress"],
+                       "deadline_ns": None, "counters": dict(right["errors"]),
+                       "producer_flags": flags, "source_refs": [left["ref"], right["ref"], *refs],
+                       "raw_begin": left["raw"], "raw_end": right["raw"],
+                       "raw_begin_ns": begin, "raw_end_ns": end})
+    return result
+
+
+def decode_actor(stream, assignment, epoch, lifetimes):
+    """Return raw intervals from immutable actor wire and exact identity mapping."""
+    magic, flags, frames = stream.frames()
+    if magic != ACTOR_MAGIC or not re.fullmatch(r"[0-9a-f]{32}", epoch):
+        raise ValueError("actor wire/epoch required")
+    required = set("schema version epoch role mode pid tid sequence at started kind phase fd result errors sent received requests pending".split())
+    observations, previous, wait, gate = [], None, None, False
+    for index, (row, ref) in enumerate(frames, 1):
+        if row.keys() != required or row["schema"] != "zl4-actor-health" or type(row["version"]) is not int or row["version"] != 1:
+            raise ValueError("actor schema")
+        for key in ("pid", "tid", "sequence", "at", "started", "sent", "received", "requests", "pending"):
+            _integer(row[key])
+        _integer(row["fd"], True); _integer(row["result"], True)
+        if (row["epoch"] != epoch or row["sequence"] != index or row["role"] not in ("generator", "backend") or
+                not isinstance(row["mode"], str) or not row["mode"] or not isinstance(row["phase"], str)):
+            raise ValueError("actor identity/sequence")
+        errors = _counters(row["errors"], ERRORS)
+        if index == 1 and (row["kind"] != "start" or row["started"] > row["at"]):
+            raise ValueError("start bracket missing")
+        if previous:
+            if any(row[k] != previous[k] for k in ("pid", "tid", "epoch", "started", "role", "mode")) or row["at"] < previous["at"]:
+                raise ValueError("producer changed/clock regressed")
+            if previous["kind"] == "finish" or row["kind"] == "start":
+                raise ValueError("invalid lifetime boundary")
+            if any(row[k] < previous[k] for k in ("sent", "received", "requests")) or any(errors[k] < previous["errors"][k] for k in ERRORS):
+                raise ValueError("counter regression")
+        if row["kind"] not in ("start", "finish", "state", "progress", "error", "operation", "retry", "wait_enter", "wait_leave", "gate_wait", "gate_release"):
+            raise ValueError("unknown actor event")
+        if row["kind"] == "retry" and row["result"] not in (-4, -11, -115):
+            raise ValueError("unexpected retry result")
+        if row["kind"] == "gate_wait":
+            if gate:
+                raise ValueError("duplicate measurement gate wait")
+            gate = True
+        elif row["kind"] == "gate_release":
+            if not gate:
+                raise ValueError("measurement gate release without wait")
+            gate = False
+        if row["kind"] == "wait_enter":
+            if wait is not None:
+                raise ValueError("nested wait")
+            wait = row["phase"]
+        elif row["kind"] == "wait_leave":
+            if wait != row["phase"]:
+                raise ValueError("unpaired wait")
+            wait = None
+        _binding(assignment, lifetimes, row["pid"], row["tid"], row["at"], row["at"])
+        observations.append({"at": row["at"], "errors": errors, "progress": row["requests"],
+                             "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
+                             "ref": ref, "raw": row})
+        previous = row
+    if not observations:
+        return []
+    return _intervals(observations, assignment, lifetimes, previous["pid"], previous["tid"], flags)
+
+
+def decode_proxy(stream, assignment, run_id, worker, lifetimes):
+    """Join owner-thread Health frames; scenario counters never become faults."""
+    magic, flags, frames = stream.frames()
+    if magic != PROXY_MAGIC or not frames:
+        raise ValueError("proxy wire required")
+    header = frames[0][0]
+    if (type(run_id) is not list or len(run_id) != 16 or
+            any(type(n) is not int or not 0 <= n <= 255 for n in run_id)):
+        raise ValueError("proxy run epoch required")
+    _integer(header.get("pid")); _integer(header.get("tid"))
+    if (header.get("kind") != "header" or header.get("schema") != "zl4-live-evidence" or
+            header.get("version") != 1 or header.get("clock") != "MONOTONIC" or
+            run_id is None or header.get("run_id") != run_id or header.get("worker") != worker):
+        raise ValueError("proxy producer binding")
+    observations, previous = [], None
+    phases = set("loop_entry wait_enter wait_return wait_error copy_error iteration_end loop_exit ring_unusable submit_error worker_stopped worker_init_failed".split())
+    for row, ref in frames[1:]:
+        if row.get("kind") not in ("event", "snapshot", "summary", "health"):
+            raise ValueError("unknown proxy frame")
+        if row["kind"] != "health":
+            continue
+        if row.keys() != set("kind worker sequence monotonic_ns record_sequence phase error_name counters scenario_counters progress".split()):
+            raise ValueError("proxy health schema")
+        for key in ("worker", "sequence", "monotonic_ns", "record_sequence"):
+            _integer(row[key])
+        if row["worker"] != worker or row["sequence"] != len(observations) + 1 or row["phase"] not in phases:
+            raise ValueError("proxy health identity/sequence")
+        errors = _counters(row["counters"], PROXY_ERRORS)
+        _counters(row["scenario_counters"], SCENARIO)
+        progress = _counters(row["progress"], PROGRESS)
+        if row["error_name"] is not None and not isinstance(row["error_name"], str):
+            raise ValueError("proxy error name")
+        if previous and (row["monotonic_ns"] < previous["monotonic_ns"] or row["record_sequence"] < previous["record_sequence"] or
+                         any(progress[k] < previous["progress"][k] for k in PROGRESS) or
+                         any(errors[k] < previous["counters"][k] for k in PROXY_ERRORS)):
+            raise ValueError("proxy observation regression")
+        _binding(assignment, lifetimes, header["pid"], header["tid"], row["monotonic_ns"], row["monotonic_ns"])
+        observations.append({"at": row["monotonic_ns"], "errors": errors,
+                             "progress": progress["cqes"], "unexpected_error": row["phase"] in
+                             ("copy_error", "ring_unusable", "submit_error", "worker_init_failed") or
+                             (row["phase"] == "wait_error" and row["error_name"] not in
+                              ("SignalInterrupt", "CompletionQueueOvercommitted")),
+                             "raw": row, "ref": ref})
+        previous = row
+    return _intervals(observations, assignment, lifetimes, header["pid"], header["tid"], flags)
+
+
+def clip(intervals, begin_ns, end_ns):
+    """Clip only already decoded/bracketed intervals; retain original brackets."""
+    if type(begin_ns) is not int or type(end_ns) is not int or not 0 <= begin_ns < end_ns:
+        raise ValueError("measurement bounds")
+    return [{**row, "begin_ns": max(begin_ns, row["begin_ns"]),
+             "end_ns": min(end_ns, row["end_ns"])} for row in intervals
+            if row["begin_ns"] < end_ns and row["end_ns"] > begin_ns]

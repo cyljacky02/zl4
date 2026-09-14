@@ -236,6 +236,56 @@ class RecoveryTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux owned signals and procfs")
 class LinuxRecoveryTests(unittest.TestCase):
+    def test_real_reader_owned_recovery_archives_final_unresolved_prefix(self):
+        # Real owned child and exported-wire seam; wire payload is synthetic,
+        # explicitly not evidence of an armed kernel notification.
+        from test_live_journal import header, event, wire
+        from live_journal import read
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ready = root / "ready"
+            old = subprocess.Popen([sys.executable, "-c",
+                "import signal,time,pathlib,sys; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                "pathlib.Path(sys.argv[1]).touch(); time.sleep(60)", str(ready)])
+            replacement = None
+            try:
+                limit = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < limit:
+                    time.sleep(.01)
+                self.assertTrue(ready.exists())
+                identity = dict(connection=42, generation=7, direction=0, slot=0,
+                                user_data=123, zc_pending=0, zc_failed=0, zc_pin=0)
+                live = root / "worker.live"
+                live.write_bytes(wire([header(old.pid),
+                    event(1, "send_selected", opcode="send_zc", **identity),
+                    event(2, "send_completed", result=32768, cqe_flags=2, **identity)]))
+                with socket.socket() as reserve:
+                    reserve.bind(("127.0.0.1", 0)); port = reserve.getsockname()[1]
+                program = ("import socket,sys\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                    "s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen()\nwhile True:\n c,a=s.accept()\n"
+                    " with c:\n  while True:\n   b=c.recv(4096)\n   if not b: break\n   c.sendall(b)\n")
+                result = recovery.recover_from_live(old, live_path=live,
+                    expected_run_id=bytes(range(16)), expected_worker=0,
+                    output=root / "attempt", replacement_argv=[sys.executable, "-c", program, str(port)],
+                    config_identity="synthetic-wire-correctness-only", port=port, payload=b"verified",
+                    deadlines=recovery.Deadlines(.2, 5, .01, 1))
+                replacement = result.replacement
+                self.assertTrue(result.report["recovery_observed"], result.report)
+                state = result.report["interrupted_connections"][0]
+                self.assertEqual(state["slots"][0]["state"], "owed")
+                witnesses = sorted((root / "attempt/live-checkpoints").glob("*.json"))
+                final = json.loads(witnesses[-1].read_text())
+                self.assertTrue(final["owned_exit_observed"])
+                self.assertFalse(final["summary_observed"])
+                self.assertEqual(final["returncode"], -signal.SIGKILL)
+                archive = witnesses[-1].with_suffix(".bin")
+                self.assertEqual(read(archive)["end"], final["committed_end"])
+            finally:
+                for child in (old, replacement):
+                    if child is not None:
+                        if child.poll() is None: child.kill()
+                        child.wait(timeout=2)
+
     def test_owned_ignoring_child_killed_then_real_echo_replacement(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

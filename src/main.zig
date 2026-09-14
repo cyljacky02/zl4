@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, &cfg, evidence_dir) catch |e| {
+    run(gpa, &cfg, evidence_dir, init.environ) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -245,12 +245,17 @@ const WorkerThread = struct {
     thread: std.Thread = undefined,
 };
 
-fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
+fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, environ: std.process.Environ) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)
         @import("evidence_linux.zig").publishStartup(evidence_dir.?)
     else {};
+    var gate = if (comptime wrk.evidence_enabled)
+        try @import("evidence_gate.zig").Gate.init(environ, evidence_dir.?, run_id, cfg.workers)
+    else {};
+    defer if (comptime wrk.evidence_enabled) gate.deinit();
+    errdefer if (comptime wrk.evidence_enabled) gate.abort("StartupFailed");
     if (comptime !wrk.evidence_enabled) sys.raiseMemlockLimit();
     // Two fds per connection plus the rings, listeners and probes. This must
     // run before the first thread is spawned: after that, every doubling of
@@ -301,6 +306,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         .stats = stats,
         .evidence_dir = evidence_dir,
         .run_id = run_id,
+        .creator_gate = if (comptime wrk.evidence_enabled) &gate else {},
     };
 
     // --- signals ------------------------------------------------------------
@@ -317,8 +323,10 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
 
     // --- workers ------------------------------------------------------------
     summarise(cfg);
-    if (wrk.evidence_enabled)
+    if (wrk.evidence_enabled) {
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
+        try writeEvidenceConfig(evidence_dir.?, cfg, run_id);
+    }
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
@@ -370,6 +378,18 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         started += 1;
     }
     if (started == 0) return error.NoWorkers;
+    // Evidence startup errors must unpark and join every owned thread before
+    // stack-backed Shared/gate disappears. Failed init already unwinds its ring.
+    var workers_joined = if (comptime wrk.evidence_enabled) false else {};
+    errdefer if (wrk.evidence_enabled and !workers_joined) {
+        gate.abort("StartupFailed");
+        g_stop.store(true, .release);
+        for (g_wake[0..g_wake_n]) |fd| sys.eventFdPost(fd);
+        for (threads[0..started]) |*t| {
+            t.thread.join();
+            if (t.worker.ready.load(.acquire) == 1) t.worker.deinit() else t.worker.closePrepared();
+        }
+    };
 
     // Wait for every worker to finish binding its ring before declaring the
     // proxy up, so a startup failure is reported as one instead of as traffic
@@ -389,11 +409,14 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         sys.sleepMs(1);
     }
     if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
-        g_stop.store(true, .release);
-        for (g_wake[0..g_wake_n]) |fd| sys.eventFdPost(fd);
-        for (threads[0..started]) |*t| t.thread.join();
+        if (comptime !wrk.evidence_enabled) {
+            g_stop.store(true, .release);
+            for (g_wake[0..g_wake_n]) |fd| sys.eventFdPost(fd);
+            for (threads[0..started]) |*t| t.thread.join();
+        }
         return error.NoWorkers;
     }
+    if (comptime wrk.evidence_enabled) try gate.release();
     sys.info("{d}/{d} workers running", .{ live, started });
 
     // Only meaningful when the workers are actually on cores 0..live-1;
@@ -492,6 +515,8 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
     if (health_thread) |h| h.join();
     if (stats_thread) |s| s.join();
     for (threads[0..started]) |*t| t.worker.deinit();
+    // No error cleanup may join/deinit these threads twice.
+    if (comptime wrk.evidence_enabled) workers_joined = true;
 
     metrics.logFinalCounters(&registry);
     if (wrk.evidence_enabled) {
@@ -499,6 +524,28 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
             if (t.worker.trace.failed) return error.EvidenceIncomplete;
         }
     }
+}
+
+fn writeEvidenceConfig(directory: []const u8, cfg: *const config.Config, run_id: ?@import("evidence.zig").RunId) !void {
+    var path: [4096]u8 = undefined;
+    const name = try std.fmt.bufPrintZ(&path, "{s}/effective-config.json", .{directory});
+    const rc = linux.openat(linux.AT.FDCWD, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return error.EvidenceConfigOpen;
+    const fd: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(fd);
+    var buf: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try std.json.Stringify.value(.{ .schema = "zl4-effective-config", .version = 1, .run_id = run_id, .workers = cfg.workers, .buffers = cfg.buffers, .buffer_size = cfg.buffer_size, .sq_entries = cfg.sq_entries, .recv_bundle = cfg.recv_bundle, .drain_timeout_ms = cfg.drain_timeout_ms, .listeners = cfg.listeners }, .{}, &writer);
+    try writer.writeByte('\n');
+    const bytes = writer.buffered();
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = linux.write(fd, bytes.ptr + off, bytes.len - off);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n == 0) return error.EvidenceConfigWrite;
+        off += n;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.EvidenceConfigSync;
 }
 
 fn workerMain(w: *wrk.Worker) void {
@@ -511,6 +558,14 @@ fn workerMain(w: *wrk.Worker) void {
     };
     _ = w.recordEvidence(.{ .kind = .worker_ready });
     w.ready.store(1, .release);
+    if (comptime wrk.evidence_enabled) {
+        if (w.shared.creator_gate) |gate| {
+            if (!gate.awaitRelease()) {
+                w.recordTerminal(.worker_stopped);
+                return;
+            }
+        }
+    }
     w.run();
     w.recordTerminal(.worker_stopped);
 }

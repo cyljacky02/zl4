@@ -1,8 +1,8 @@
 """Startup-only Linux x86-64 owned-child ptrace observation (not attestation).
 
 launch() never attaches to an existing PID. Use from a single-threaded launcher.
-The exec'd program MUST honor ZL4_CREATOR_MEASUREMENT_GATE_FD: after startup,
-read one byte before starting measurement. Observer detaches before release().
+The exec'd program MUST honor ZL4_CREATOR_MEASUREMENT_GATE_FD: after all
+workers finish startup, main writes R then reads G before releasing workers. Observer detaches before release().
 This gate is a harness protocol, not a claim that arbitrary programs obey it.
 All startup intervention is retained; no capable/security-hook result is read.
 GET_SYSCALL_INFO needs Linux >= 5.3. Compat/x32, fork/vfork, signals during setup,
@@ -10,6 +10,9 @@ missing attempts, unsupported procfs, and timeout fail closed and kill the owned
 child. Namespace FDs remain owned by the returned session until close().
 """
 import ctypes
+import json
+import select
+import socket
 import os
 from pathlib import Path
 import platform
@@ -102,30 +105,100 @@ class Session:
     close() kills an unfinished child; callers may waitpid/reap it themselves.
     Do not use from a launcher with another child-reaping thread/handler.
     """
-    def __init__(self, pid, gate, fds, capture):
+    def __init__(self, pid, gate, fds, capture, evidence_dir=None):
         self.pid, self.gate, self.fds, self.capture = pid, gate, fds, capture
+        self.returncode = None
+        self.evidence_dir = evidence_dir
+
+    def poll(self):
+        if self.returncode is None:
+            got, status = os.waitpid(self.pid, os.WNOHANG)
+            if got:
+                self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        import subprocess
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(["owned-proxy", str(self.pid)], timeout)
+            time.sleep(.001)
+        return self.returncode
+
+    def send_signal(self, sig):
+        if self.poll() is None:
+            os.kill(self.pid, sig)
+
+    def kill(self):
+        self.send_signal(signal.SIGKILL)
+
+    def terminate(self):
+        self.send_signal(signal.SIGTERM)
+
+    @property
+    def gate_observation(self):
+        """Raw retained ack/binding/release observations, not application readiness."""
+        return self.capture["gate"]
+
+    def wait_gate_ready(self):
+        """launch already waits synchronously for actual all-worker gate ack."""
+        if not self.capture["complete"] or not self.capture["gate"]["acknowledged"]:
+            raise ValueError("creator gate was not observed ready")
+        return self.capture["gate"]
+
+    def wait_gate_released(self, timeout=5):
+        """Observe actual proxy release publication; sent-byte alone is not it."""
+        if self.evidence_dir is None or not self.capture["gate"].get("proxy_bound"):
+            raise ValueError("proxy gate journal not bound")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            text = (Path(self.evidence_dir) / "creator-gate.jsonl").read_text()
+            if text.endswith("\n"):
+                rows = [json.loads(line) for line in text.splitlines()]
+                if any(r["phase"] == "error" for r in rows):
+                    self.capture["gate"]["terminal_rows"] = rows
+                    raise ValueError("proxy gate reported failure")
+                if len(rows) == 3 and rows[-1]["phase"] == "released":
+                    row = rows[-1]
+                    first = self.capture["gate"]["startup_rows"][0]
+                    if (rows[:2] != self.capture["gate"]["startup_rows"] or
+                            any(row[k] != first[k] for k in ("schema", "version", "run_id", "pid", "tid", "workers", "gate_fd")) or
+                            row["sequence"] != 3 or row["error_name"] is not None or
+                            type(row["monotonic_ns"]) is not int or
+                            row["monotonic_ns"] < self.capture["gate"]["release"]["before_ns"]):
+                        raise ValueError("proxy release identity/clock mismatch")
+                    self.capture["gate"]["released"] = row
+                    return row
+            if self.poll() is not None:
+                raise ValueError("proxy exited before observed release")
+            time.sleep(.001)
+        raise TimeoutError("proxy release publication timeout")
 
     def release(self):
         if not self.capture["complete"] or self.gate is None:
             raise ValueError("measurement gate unavailable")
-        os.write(self.gate, b"G")
-        os.close(self.gate)
-        self.gate = None
+        before = time.monotonic_ns()
+        try:
+            if os.write(self.gate, b"G") != 1:
+                raise OSError("short measurement release")
+            self.capture["gate"]["release"] = {"before_ns": before, "after_ns": time.monotonic_ns(), "status": "sent"}
+            return self.capture["gate"]["release"]
+        except OSError as exc:
+            self.capture["gate"]["error"] = str(exc)
+            raise
+        finally:
+            os.close(self.gate)
+            self.gate = None
 
     def close(self):
         if self.gate is not None:
             os.close(self.gate)
             self.gate = None
         try:
-            got, _ = os.waitpid(self.pid, os.WNOHANG)
-            if got == 0:
-                os.kill(self.pid, signal.SIGKILL)
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline:
-                    got, _ = os.waitpid(self.pid, os.WNOHANG | WALL)
-                    if got:
-                        break
-                    time.sleep(.001)
+            if self.poll() is None:
+                self.kill()
+                self.wait(timeout=2)
         except (ChildProcessError, ProcessLookupError):
             pass
         for fd in self.fds:
@@ -139,15 +212,19 @@ class Session:
         self.close()
 
 
-def launch(argv, *, expected_setups, timeout_s=10):
+def launch(argv, *, expected_setups, timeout_s=10, evidence_dir=None, stdout_fd=None, stderr_fd=None):
     """Launch an owned startup fixture; return detached Session or ObserverError.
 
-    expected_setups must predeclare ALL startup attempts, including retries.
-    This is not a readiness check. Caller must validate the target's gate and
-    startup protocol, archive capture, then release only before measurement.
+    expected_setups predeclares ALL startup attempts, including retries. We
+    trace until main acknowledges its all-worker barrier, NOT the last setup.
+    evidence_dir binds the real proxy's process.json and creator-gate.jsonl;
+    without it this is only a protocol fixture, never proxy startup evidence.
+    Archive capture before release and again afterward; release is not an
+    application readiness check. Runner must perform actual verified readiness.
     """
     capture = {"schema": SCHEMA, "version": 1, "complete": False,
-               "attempts": [], "interventions": [], "error": None}
+               "attempts": [], "interventions": [], "error": None,
+               "gate": {"acknowledged": False, "proxy_bound": False, "error": None}}
     fds, tracked, pending, sequences = [], set(), {}, {}
     session = None
     def record(kind, tid, **extra):
@@ -160,11 +237,17 @@ def launch(argv, *, expected_setups, timeout_s=10):
             raise ValueError("Linux x86-64 required")
         if threading.active_count() != 1:
             raise ValueError("fork launcher must be single-threaded")
+        for redirect in (stdout_fd, stderr_fd):
+            if redirect is not None:
+                if type(redirect) is not int or redirect < 0:
+                    raise ValueError("redirect must be an open file descriptor")
+                os.fstat(redirect)
         if not argv or type(expected_setups) is not int or not 1 <= expected_setups <= 64:
             raise ValueError("predeclare 1..64 startup setup attempts")
         if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 120:
             raise ValueError("timeout must be in (0,120] seconds")
-        read_fd, write_fd = os.pipe()
+        child_socket, parent_socket = socket.socketpair()
+        read_fd, write_fd = child_socket.detach(), parent_socket.detach()
         os.set_inheritable(read_fd, True)
         env = dict(os.environ, ZL4_CREATOR_MEASUREMENT_GATE_FD=str(read_fd))
         try:
@@ -176,17 +259,22 @@ def launch(argv, *, expected_setups, timeout_s=10):
         if pid == 0:
             try:
                 os.close(write_fd)
+                if stdout_fd is not None:
+                    os.dup2(stdout_fd, 1)
+                if stderr_fd is not None:
+                    os.dup2(stderr_fd, 2)
                 _ptrace(TRACEME, 0)
                 os.kill(os.getpid(), signal.SIGSTOP)
                 os.execvpe(argv[0], argv, env)
             except BaseException:
                 os._exit(125)
         os.close(read_fd)
-        session = Session(pid, write_fd, fds, capture)
+        session = Session(pid, write_fd, fds, capture, evidence_dir)
         tracked.add(pid)
         capture["owned_pid"] = pid
         deadline = time.monotonic() + timeout_s
         initialized, stopping, parked = set(), False, set()
+        acknowledging = False
         while tracked - parked:
             if time.monotonic() >= deadline:
                 raise TimeoutError("bounded startup ptrace wait expired")
@@ -222,7 +310,19 @@ def launch(argv, *, expected_setups, timeout_s=10):
                         raise ValueError("unsupported ptrace event")
                 elif sig == (SIGTRAP | 0x80):
                     op, value, args = _syscall(tid)
-                    if op == 1 and value == 425:
+                    if op == 1 and value == 1 and args[0] == read_fd:
+                        if tid != pid or args[2] != 1 or pending or len(capture["attempts"]) != expected_setups:
+                            raise ValueError("gate acknowledgement before declared creator setups")
+                        acknowledging = True
+                        record("gate-acknowledge-entry", tid, fd=read_fd)
+                    elif op == 2 and acknowledging and tid == pid:
+                        if value != 1:
+                            raise ValueError("gate acknowledgement write failed")
+                        acknowledging = False
+                        stopping = True
+                        record("detach-barrier-request", pid, gate_fd=read_fd)
+                        os.kill(pid, signal.SIGSTOP)
+                    elif op == 1 and value == 425:
                         if tid in pending or stopping:
                             raise ValueError("duplicate or undeclared setup entry")
                         entry = record("setup-entry-stop", tid, syscall=425, arguments=args)
@@ -240,10 +340,6 @@ def launch(argv, *, expected_setups, timeout_s=10):
                             raise ValueError("more setup attempts than declared")
                 elif sig != signal.SIGSTOP or not stopping:
                     raise ValueError("unexpected signal delivery; setup continuity not established")
-                if len(capture["attempts"]) == expected_setups and not pending and not stopping:
-                    stopping = True
-                    record("detach-barrier-request", pid)
-                    os.kill(pid, signal.SIGSTOP)
                 if stopping:
                     # Park at owned ptrace stops, never run target instructions
                     # between the final setup stop and the detach barrier.
@@ -262,9 +358,17 @@ def launch(argv, *, expected_setups, timeout_s=10):
             record("detach", tid)
         os.kill(pid, signal.SIGCONT)
         record("detach-complete", pid)
+        # The observed write completed while traced. Read the actual protocol
+        # byte after detach; a syscall count or SIGCONT is never readiness.
+        ready, _, _ = select.select([write_fd], [], [], max(0, deadline - time.monotonic()))
+        if not ready or os.read(write_fd, 1) != b"R":
+            raise ValueError("missing creator gate acknowledgement")
+        capture["gate"].update(acknowledged=True, observed_ns=time.monotonic_ns(), fd=read_fd)
+        if evidence_dir is not None:
+            capture["gate"].update(bind_proxy_gate(evidence_dir, pid, read_fd, capture["attempts"], capture["interventions"]))
         capture["complete"] = True
         return session
-    except (OSError, ValueError, TimeoutError) as exc:
+    except (OSError, ValueError, TimeoutError, KeyError, TypeError, IndexError) as exc:
         capture["error"] = str(exc)
         if session is not None:
             # EXITKILL is a backstop, not the ordinary cleanup protocol.
@@ -275,6 +379,75 @@ def launch(argv, *, expected_setups, timeout_s=10):
                     pass
             session.close()
         raise ObserverError(str(exc), capture) from exc
+
+
+def bind_proxy_gate(directory, pid, fd, attempts, interventions=None):
+    """Bind the ack to actual durable proxy startup and live worker exports.
+
+    Returned raw rows must be archived with capture. This is startup identity
+    correlation only, never initial-user-namespace or capability attestation.
+    """
+    from live_journal import read
+    directory = Path(directory)
+    process = json.loads((directory / "process.json").read_text())
+    text = (directory / "creator-gate.jsonl").read_text()
+    if not text.endswith("\n"):
+        raise ValueError("torn proxy gate journal")
+    rows = [json.loads(line) for line in text.splitlines()]
+    if len(rows) != 2 or [r["phase"] for r in rows] != ["armed", "workers_ready"]:
+        raise ValueError("proxy must still be parked at startup gate")
+    run_id = process["run_id"]
+    if (run_id is None or process.get("schema") != "zl4-process-provenance" or
+            process.get("main_tid", {}).get("value") != pid):
+        raise ValueError("missing proxy run identity")
+    for i, row in enumerate(rows):
+        if (row["schema"] != "zl4-creator-gate" or row["version"] != 1 or
+                row["sequence"] != i + 1 or row["pid"] != pid or row["tid"] != pid or
+                row["gate_fd"] != fd or row["run_id"] != run_id or row["error_name"] is not None or
+                type(row["monotonic_ns"]) is not int or
+                (i and row["monotonic_ns"] < rows[i-1]["monotonic_ns"])):
+            raise ValueError("proxy gate identity/clock mismatch")
+    workers = rows[-1]["workers"]
+    if type(workers) is not int or not 1 <= workers <= 1024 or rows[0]["workers"] != workers:
+        raise ValueError("proxy worker count invalid")
+    exports, observed = [], []
+    for worker in range(workers):
+        export = read(directory / f"worker-{worker}.live")
+        frames = export["frames"]
+        header = frames[0]
+        if (not export["loss_free"] or header["kind"] != "header" or
+                header["pid"] != pid or header["worker"] != worker or header["run_id"] != run_id):
+            raise ValueError("proxy worker identity mismatch")
+        events = [f["record"] for f in frames if f["kind"] == "event"]
+        if not events or events[-1]["event"]["kind"] != "worker_ready":
+            raise ValueError("worker not parked after actual startup")
+        if any(f["kind"] == "health" for f in frames):
+            raise ValueError("worker ran before measurement release")
+        setup_events = [r for r in events if r["event"]["kind"] == "ring_setup_attempt"]
+        if len(events) != len(setup_events) + 1:
+            raise ValueError("unexpected pre-measurement worker events")
+        snapshots = {f["snapshot"]["id"]: f["snapshot"] for f in frames if f["kind"] == "snapshot"}
+        for sequence, event in enumerate(setup_events, 1):
+            snapshot = snapshots[event["event"]["snapshot_id"]]
+            if snapshot["tid"]["value"] != header["tid"]:
+                raise ValueError("creator snapshot TID mismatch")
+            matches = [a for a in attempts if a["identity"]["tid"] == header["tid"] and a["sequence"] == sequence]
+            if len(matches) != 1:
+                raise ValueError("creator attempt missing or duplicate")
+            if interventions is not None:
+                attempt = matches[0]
+                entry, exit_row = interventions[attempt["entry"]-1], interventions[attempt["exit"]-1]
+                raw = snapshot["setup"]["raw"]
+                result = -raw["errno"] if raw["errno"] is not None else raw["value"]
+                if (result != exit_row["result_raw"] or
+                        not raw["begin_ns"] <= entry["monotonic_ns"] <= exit_row["monotonic_ns"] <= raw["end_ns"]):
+                    raise ValueError("creator raw setup result/interval mismatch")
+            observed.append((header["tid"], sequence))
+        exports.append(export)
+    expected = [(a["identity"]["tid"], a["sequence"]) for a in attempts]
+    if sorted(observed) != sorted(expected):
+        raise ValueError("proxy setup exports disagree with observer attempts")
+    return {"proxy_bound": True, "process": process, "startup_rows": rows, "worker_exports": exports}
 
 
 def matched_observation(capture, pair, raw_begin, raw_end):

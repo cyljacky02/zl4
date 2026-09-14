@@ -48,6 +48,31 @@ class FakePerf:
         self.killed = True
 
 
+class FakeControl:
+    instances = []
+
+    def __init__(self):
+        self.commands = []
+        self.closed = False
+        self.instances.append(self)
+
+    def arguments(self):
+        return ["--delay=-1", "--control=fd:fixture"]
+
+    def spawn_options(self):
+        return {}
+
+    def spawned(self):
+        pass
+
+    def exchange(self, command, process):
+        self.commands.append(command)
+        return {"command": command, "begin_ns": 1, "acknowledged_ns": 2, "reply": "ack"}
+
+    def close(self):
+        self.closed = True
+
+
 class NullSampler:
     instances = []
 
@@ -79,7 +104,7 @@ class CaptureTests(unittest.TestCase):
         with mock.patch.object(capture, "boundary", return_value={"fixture": True}):
             result = capture.record(self.out, self.report, [11], 0.001,
                                     popen=popen or spawn, sampler_type=NullSampler,
-                                    on_started=on_started)
+                                    on_started=on_started, control_type=FakeControl)
         self.assertTrue(NullSampler.instances[-1].closed)
         return result
 
@@ -169,6 +194,17 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(rows[-1]["pending_state"], "unchanged-unknown")
         self.assertEqual(result["whole_interval_coverage"], "incomplete")
         self.assertEqual(result["full_a6"], "prerequisite-blocked")
+
+    def test_measurement_callback_follows_perf_arming_acknowledgement(self):
+        observed = []
+        result = self.run_record(on_started=lambda: observed.extend(FakeControl.instances[-1].commands))
+        self.assertEqual(observed, ["enable"])
+        self.assertEqual(FakeControl.instances[-1].commands, ["enable", "disable"])
+        self.assertTrue(FakeControl.instances[-1].closed)
+        self.assertEqual(result["perf_arming"]["reply"], "ack")
+        rows = [json.loads(line) for line in (self.out / "collector-health-source.jsonl").read_text().splitlines()]
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertTrue(all(row["end_ns"] >= row["begin_ns"] for row in rows))
 
     def test_perf_early_exit_is_not_complete(self):
         result = self.run_record(FakePerf(alive=False))

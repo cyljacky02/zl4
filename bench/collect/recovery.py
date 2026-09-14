@@ -29,8 +29,10 @@ from typing import Callable
 
 try:
     from .capture import Journal, durable_json, sync_directory
+    from .creator_observer import Session
 except ImportError:
     from capture import Journal, durable_json, sync_directory
+    from creator_observer import Session
 
 
 @dataclass(frozen=True)
@@ -39,12 +41,13 @@ class ConnectionState:
     connection: int
     generation: int
     direction: str
-    zc_pending: int
-    zc_failed: int
-    zc_pin: int
+    zc_pending: int | None
+    zc_failed: int | None
+    zc_pin: int | None
     state: str
     sequence: int
     source_ref: str
+    slots: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class LiveSnapshot:
     connections: tuple[ConnectionState, ...]
     complete: bool = True
     errors: tuple[str, ...] = ()
+    final: bool = False
+    committed_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -153,14 +158,65 @@ def verified_echo(host: str, port: int, payload: bytes, deadline_ns: int,
             offset += len(data)
 
 
-def supervise_recovery(old: subprocess.Popen,
+def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
+                      expected_run_id: bytes, expected_worker: int,
+                      output: Path, replacement_argv: list[str],
+                      config_identity: str, port: int, payload: bytes,
+                      host: str = "127.0.0.1",
+                      deadlines: Deadlines = Deadlines()) -> RecoveryResult:
+    """Real owned-process recovery entry; no injected snapshot producer.
+
+    Reads and durably archives the actual worker live journal. The PID comes
+    only from the transferred Popen. Run ID is the 16-byte process sidecar ID,
+    not an argv label. Final drain is after the owned child's poll observes
+    exit; absence of a producer summary does not invalidate that witness.
+    Startup configuration/artifact compatibility is still NOT established by
+    config_identity/argv: callers must not use this observation as rollback
+    proof. Replacement stdout/stderr are captured by the supervisor.
+    """
+    try:
+        from .live_journal import LiveReader
+    except ImportError:
+        from live_journal import LiveReader
+    if type(expected_run_id) is not bytes or len(expected_run_id) != 16:
+        raise ValueError("expected_run_id must be 16 bytes")
+    reader = None
+
+    def sample():
+        nonlocal reader
+        if reader is None:
+            directory = Path(output) / "live-checkpoints"
+            directory.mkdir(mode=0o700)
+            sync_directory(Path(output))
+            reader = LiveReader(old, live_path, run_id=expected_run_id,
+                                worker=expected_worker, archive_directory=directory)
+        snapshot = reader.poll()
+        if old.returncode is not None and not snapshot.final:
+            # An exit race after the reader's first poll requires one more
+            # read to freeze the actual post-exit committed end.
+            snapshot = reader.poll()
+        return snapshot
+
+    try:
+        return supervise_recovery(old, sample, output=output,
+                                  replacement_argv=replacement_argv,
+                                  config_identity=config_identity, port=port,
+                                  payload=payload, host=host, deadlines=deadlines)
+    finally:
+        if reader is not None:
+            reader.close()
+
+
+def supervise_recovery(old: subprocess.Popen | Session,
                        read_live: Callable[[], LiveSnapshot | None], *,
                        output: Path, replacement_argv: list[str],
                        config_identity: str, port: int, payload: bytes,
                        host: str = "127.0.0.1", deadlines: Deadlines = Deadlines(),
                        clock: Callable[[], int] = time.monotonic_ns,
                        wait: Callable[[float], None] = time.sleep) -> RecoveryResult:
-    """Observe +15/+30 recovery, journalling each action durably before proceeding.
+    """Injectable correctness seam; production callers use recover_from_live.
+
+    Observe +15/+30 recovery, journalling each action durably before proceeding.
 
     output must not exist. Deadlines are frozen in the first journal record;
     their origin is the clock read immediately before the SIGTERM API call.
@@ -173,8 +229,8 @@ def supervise_recovery(old: subprocess.Popen,
     not kernel exit. LISTEN observation bounds are not a bind syscall time.
     Any late observation, capture error or absent arming forbids establishment.
     """
-    if not isinstance(old, subprocess.Popen):
-        raise TypeError("old must be an exclusively owned subprocess.Popen")
+    if not isinstance(old, (subprocess.Popen, Session)):
+        raise TypeError("old must be an exclusively owned Popen or creator_observer.Session")
     if not replacement_argv or not all(isinstance(x, str) and x for x in replacement_argv):
         raise ValueError("replacement argv required")
     if not isinstance(config_identity, str) or not config_identity:
@@ -299,7 +355,9 @@ def supervise_recovery(old: subprocess.Popen,
         sample("arming")
         if last_snapshot is None:
             raise RecoveryIncomplete("missing live capture at arming")
-        if not any(s.zc_pending or s.zc_pin for s in states.values()):
+        if not any(s.zc_pending or s.zc_pin or
+                   any(slot["state"] in ("owed", "completion-observed-release-unobserved")
+                       for slot in s.slots) for s in states.values()):
             report["unarmed"] = True
             raise RecoveryIncomplete("no pending notification or partial pin at arming")
         last_alive = clock()

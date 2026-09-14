@@ -217,23 +217,21 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
     actor_tids = {a["identity"]["tid"]: a["actor_id"] for a in assignments}
     for actor in assignments:
         actor_tids.setdefault(actor["identity"]["tgid"], actor["actor_id"])
-    for identity, observations in lifetimes.groups.values():
-        if (not any(a["identity"] == identity for a in assignments)
-                and lifetimes.resolve(identity["tid"], begin, end)[0] == identity):
-            for actor in assignments:
-                if all(identity[k] == actor["identity"][k] for k in ("boot_id", "procfs_ns", "tgid")):
-                    gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
-                                    observed_tid=identity["tid"], source_refs=[ref(r) for r in observations]))
+    # Inventory includes the capture's lead/tail proc brackets: an unresolved
+    # helper must not disappear merely because it has no full-row lifetime.
+    # Each observed task of a declared process must match the *entire* identity,
+    # not only its numeric TID/start tick. Raced/missing identity is not a match.
     for row in lifetimes.observations:
         if row.get("kind") != "task-observation":
             continue
+        observed = {"boot_id": row.get("boot_id"), "procfs_ns": row.get("procfs_ns"),
+                    "tgid": row.get("pid"), "tid": row.get("tid"),
+                    "start_ticks": row.get("start_ticks")}
         for actor in assignments:
             identity = actor["identity"]
-            if (row.get("pid") == identity["tgid"] and row.get("boot_id") == identity["boot_id"]
-                    and row.get("procfs_ns") == identity["procfs_ns"]
-                    and row["before"]["monotonic_ns"] < end and row["after"]["monotonic_ns"] > begin
-                    and not any(a["identity"]["tid"] == row.get("tid")
-                                and a["identity"]["start_ticks"] == row.get("start_ticks") for a in assignments)):
+            if (row.get("pid") == identity["tgid"]
+                    and (not row.get("identity_consistent")
+                         or not any(a["identity"] == observed for a in assignments))):
                 gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):

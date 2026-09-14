@@ -1,10 +1,14 @@
 //! Opt-in finite strict echo backend; ordinary bench server is untouched.
 const std = @import("std");
-const l = std.os.linux;
+const health = @import("actor_health.zig");
+const l = health.sys;
 const transport = @import("fin_linux.zig");
 const fin = @import("fin.zig");
 pub fn run(address: std.posix.sockaddr.in, options: fin.Options, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
     try options.validate();
+    errdefer health.failure("workload");
+    health.event("state", "strict_fin_backend");
+    health.pending(options.connections);
     const started = try transport.now();
     const deadline = try std.math.add(u64, started, options.deadline_ms * 1_000_000);
     const backends = try allocator.alloc(transport.Backend, options.connections);
@@ -28,6 +32,88 @@ pub fn run(address: std.posix.sockaddr.in, options: fin.Options, allocator: std.
     try writer.flush();
     if (failure != null) return error.FinBackendFailed;
 }
+/// Aggregate public-pump observations: internal retries are deliberately not
+/// invented. A pump with no progress is not an error or a health verdict.
+fn observePump(fd: i32, sent: usize, received: usize, eof: ?u64, shutdown: ?u64) void {
+    if (health.active) |j| {
+        j.add(&j.sent, sent);
+        j.add(&j.received, received);
+        j.emit("progress", "fin_pump", fd, 0);
+        if (eof != null) j.emit("state", "fin_eof_observed", fd, 0);
+        if (shutdown != null) j.emit("state", "fin_shutdown_observed", fd, 0);
+    }
+}
+fn wait() !void {
+    var p: [0]l.pollfd = .{};
+    const rc = l.poll(&p, 0, 1);
+    if (l.errno(rc) != .SUCCESS and l.errno(rc) != .INTR) return error.Poll;
+}
+
+/// Instrumented command runner around the existing public FIN state/transport
+/// seams. The disabled command still uses transport.run without this adapter.
+pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    try o.validate();
+    if (address.port == 0) return error.InvalidPort;
+    errdefer health.failure("workload");
+    health.event("state", "strict_fin_client");
+    health.pending(o.connections);
+    const started = try transport.now();
+    const deadline = try std.math.add(u64, started, o.deadline_ms * 1_000_000);
+    const states = try allocator.alloc(fin.State, o.connections);
+    defer allocator.free(states);
+    @memset(states, .{});
+    const clients = try allocator.alloc(transport.Client, o.connections);
+    defer allocator.free(clients);
+    @memset(clients, .{});
+    defer for (clients) |c| { if (c.fd >= 0) _ = l.close(c.fd); };
+    var failure: ?[]const u8 = null;
+    clientPump(address, o, clients, states, deadline) catch |err| {
+        failure = @errorName(err);
+        for (states) |*s| if (!s.complete() and s.failure == null) { s.failure = "AbortedWithoutTerminalObservation"; };
+    };
+    try fin.serialize(writer, o, states, started, try transport.now(), failure);
+    if (failure != null) return error.FinFailed;
+}
+fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transport.Client, states: []fin.State, deadline: u64) !void {
+    var sa = address;
+    for (clients) |*c| {
+        if (try transport.now() >= deadline) return error.Deadline;
+        const fd = l.socket(l.AF.INET, l.SOCK.STREAM | l.SOCK.NONBLOCK | l.SOCK.CLOEXEC, 0);
+        if (l.errno(fd) != .SUCCESS) return error.Socket;
+        c.fd = @intCast(fd);
+        const rc = l.connect(c.fd, @ptrCast(&sa), @sizeOf(@TypeOf(sa)));
+        switch (l.errno(rc)) {
+            .SUCCESS => {},
+            .INPROGRESS, .INTR, .AGAIN => c.connecting = true,
+            else => return error.Connect,
+        }
+    }
+    while (true) {
+        var completed: usize = 0;
+        for (clients, states, 0..) |*c, *s, id| {
+            if (!s.complete()) {
+                const sent = s.sent;
+                const received = s.received;
+                defer observePump(c.fd, s.sent - sent, s.received - received, s.eof_ns, s.shutdown_ns);
+                c.pump(s, o, id, deadline) catch |err| { s.failure = @errorName(err); return err; };
+            }
+            if (s.complete()) {
+                if (c.fd >= 0) {
+                    const fd = c.fd;
+                    c.fd = -1;
+                    if (l.errno(l.close(fd)) != .SUCCESS) { s.failure = "Close"; return error.Close; }
+                    s.close_ns = try transport.now();
+                    fin.observedDeadline(s.close_ns.?, deadline) catch |err| { s.failure = @errorName(err); return err; };
+                }
+                completed += 1;
+            }
+        }
+        health.snapshot(0, completed, clients.len - completed);
+        if (completed == clients.len) return fin.observedDeadline(try transport.now(), deadline);
+        try wait();
+    }
+}
+
 fn pump(address: std.posix.sockaddr.in, backends: []transport.Backend, accepted: *usize, deadline: u64) !void {
     const fd = try transport.socket();
     defer _ = l.close(fd);
@@ -49,10 +135,16 @@ fn pump(address: std.posix.sockaddr.in, backends: []transport.Backend, accepted:
         }
         var completed: usize = 0;
         for (backends[0..accepted.*]) |*b| {
-            if (b.shutdown_ns == null) try b.pump(deadline);
+            if (b.shutdown_ns == null) {
+                const sent = b.sent;
+                const received = b.received;
+                defer observePump(b.fd, b.sent - sent, b.received - received, b.eof_ns, b.shutdown_ns);
+                try b.pump(deadline);
+            }
             if (b.shutdown_ns != null) completed += 1;
         }
+        health.snapshot(0, completed, backends.len - completed);
         if (completed == backends.len) return fin.observedDeadline(try transport.now(), deadline);
-        try transport.wait();
+        try wait();
     }
 }

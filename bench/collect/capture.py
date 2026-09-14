@@ -8,7 +8,7 @@ required for live collection. See bench/EVIDENCE.md for the deliberate gaps.
 import argparse
 import collections
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 import json
 import math
 import os
@@ -20,6 +20,8 @@ import signal
 import subprocess
 import sys
 import time
+from perf_control import PerfControl
+from collector_health import CollectorHealth
 
 REQUIRED = {
     "sched:sched_switch": {"prev_pid", "prev_state", "next_pid"},
@@ -178,6 +180,7 @@ class ProcSampler:
         self.handles = {}
 
     def sample(self):
+        count = 0
         for pid in self.actors:
             task = self.root / str(pid) / "task"
             try:
@@ -189,6 +192,8 @@ class ProcSampler:
                 continue
             for tid in tids:
                 self.observe(pid, tid, task / str(tid))
+                count += 1
+        return count
 
     def observe(self, pid, tid, path):
         row = {"kind": "task-observation", "pid": pid, "tid": tid,
@@ -339,52 +344,88 @@ def record_command(report, out):
 
 @scoped_signals
 def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=ProcSampler,
-           on_started=None):
+           on_started=None, control_type=PerfControl, on_sample=None):
     journal = Journal(out / "observations.jsonl")
     sampler = sampler_type(actors, journal)
     process = None
+    control = None
+    health = CollectorHealth(50_000_000)
+    scheduled = time.monotonic_ns()
+
+    def sample():
+        nonlocal scheduled
+        begin = time.monotonic_ns()
+        error, count = None, 0
+        try:
+            count = sampler.sample() or 0
+            if on_sample is not None:
+                on_sample()
+        except BaseException as exc:
+            error = type(exc).__name__ + ": " + str(exc)
+            raise
+        finally:
+            health.sample(scheduled, begin, time.monotonic_ns(), count, error)
+            scheduled += health.period_ns
+
     result = {"complete": False, "duration_requested_s": duration, "actors": actors,
               "initial_scheduling_state": "missing", "component_progress": "missing",
               "whole_interval_coverage": "incomplete", "full_a6": "prerequisite-blocked",
               "host_namespace_authentication": "missing-trusted-reference"}
     try:
         journal.put({"kind": "boundary-before", "value": boundary()})
-        sampler.sample()
-        command = record_command(report, out)
+        sample()
+        control = control_type()
+        command = record_command(report, out) + control.arguments()
         durable_json(out / "command.json", {"argv": command, "before_spawn": clocks()})
         with (out / "record.stdout").open("xb") as stdout, (out / "record.stderr").open("xb") as stderr:
             try:
                 with SignalScope(deferred=True) as spawning:
-                    process = popen(command, stdout=stdout, stderr=stderr)
+                    process = popen(command, stdout=stdout, stderr=stderr, **control.spawn_options())
+                    control.spawned()
                 if spawning.received:
                     raise KeyboardInterrupt("signal during perf spawn")
                 journal.put({"kind": "perf-spawned-not-armed", "pid": process.pid, "clocks": clocks()})
-                deadline = time.monotonic() + duration
+                result["perf_arming"] = control.exchange("enable", process)
+                journal.put({"kind": "perf-armed", **result["perf_arming"]})
+                scheduled = time.monotonic_ns()
                 if on_started is not None:
                     on_started()
+                deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
                         raise RuntimeError("perf exited before capture deadline")
-                    sampler.sample()
-                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+                    if time.monotonic_ns() >= scheduled:
+                        sample()
+                    time.sleep(min(max(0, (scheduled - time.monotonic_ns()) / 1e9),
+                                   max(0, deadline - time.monotonic())))
+                result["perf_disarming"] = control.exchange("disable", process)
+                journal.put({"kind": "perf-disarmed", **result["perf_disarming"]})
             finally:
                 if process is not None:
                     result["perf_exit"] = stop_owned(process)
                 for stream in (stdout, stderr):
                     stream.flush()
                     os.fsync(stream.fileno())
-        result["complete"] = result["perf_exit"] == {
+        result["complete"] = "perf_disarming" in result and result["perf_exit"] == {
             "returncode": 0, "forced_kill": False, "reaped": True, "interrupted": False}
     except (OSError, RuntimeError, KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
         result["error"] = type(exc).__name__ + ": " + str(exc)
     finally:
         try:
-            sampler.sample()
+            scheduled = time.monotonic_ns()
+            sample()
             journal.put({"kind": "boundary-after", "value": boundary(),
                          "pending_state": "unchanged-unknown"})
         finally:
             sampler.close()
             journal.close()
+            if control is not None:
+                control.close()
+            with JournalContext(out / "collector-health-source.jsonl") as health_output:
+                for row in health.rows:
+                    health_output.put(row)
+            result["collector_health"] = {"dropped": health.dropped, "failures": health.failures,
+                                          "period_ns": health.period_ns}
         if (out / "perf.data").exists():
             with (out / "perf.data").open("r+b") as stream:
                 os.fsync(stream.fileno())
@@ -709,7 +750,6 @@ def main(argv=None):
         parser.error("--creator-observation is capture-only")
     if args.live_journal and args.mode != "capture":
         parser.error("--live-journal is capture-only")
-        parser.error("--creator-observation is capture-only")
     if (args.creator_snapshot or args.health_statements or args.request_source or args.rr_source) and args.mode != "capture":
         parser.error("join sources are capture-only")
     join_plan = None
@@ -752,12 +792,13 @@ def main(argv=None):
         try:
             artifact = json.loads(args.host_reference.read_text(encoding="utf-8"))
             signer = HmacSigner(args.host_reference_key.read_bytes())
-            host_reference = verify(artifact, signer,
-                                    expected_binding=reference_context["expected_binding"],
-                                    now_ns=reference_context["now_ns"])
-            if host_reference is None:
+            authenticate = partial(verify, verifier=signer)
+            if authenticate(artifact, **reference_context) is None:
                 parser.error("host reference authentication or binding failed")
-            authenticate = lambda value, **context: host_reference
+            # Keep the signed input; the creator join independently verifies the
+            # artifact and supplied context, never a cached positive reference.
+            host_reference = artifact
+            durable_json(args.output / "host-reference.json", artifact)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             parser.error("invalid host reference: " + str(exc))
     decoded = decode(args.output, report, join_plan=join_plan,

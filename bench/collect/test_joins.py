@@ -180,6 +180,13 @@ class JoinsTests(unittest.TestCase):
             self.emit(requests=[{**self.request, "end_ns": 21}])
         self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["end_ns"], 21)
 
+    def test_request_cannot_omit_declared_helper(self):
+        self.plan["assignments"] = [ASSIGN, {"actor_id": "helper", "identity": {**ID, "tid": 12}, "cpus": [0]}]
+        self.seed_cpu()
+        with self.assertRaisesRegex(ValueError, "complete.*roster"):
+            self.emit(requests=[self.request])
+        self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["actor_ids"], ["proxy"])
+
     def test_unknown_request_actor_rejected(self):
         with self.assertRaises(ValueError):
             self.emit(requests=[{**self.request, "actor_ids": ["host"]}])
