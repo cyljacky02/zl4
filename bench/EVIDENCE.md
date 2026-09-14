@@ -1292,7 +1292,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 327 tests with 14 Linux-only skips.
+Windows host the portable suite is 329 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

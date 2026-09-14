@@ -518,6 +518,23 @@ class LifetimeClassificationTests(unittest.TestCase):
         self.assertEqual([r["line"] for r in refs], [1, 100])
         self.assertEqual(denials, [])
 
+    def test_rows_that_state_no_identity_form_no_group_and_deny_nothing(self):
+        # `__init__` refuses to build an identity out of a row that was not
+        # read consistently or is missing a field. If such rows grouped, the
+        # only identity claiming the TID would be one nothing observed, and
+        # every query would come back `contradicted` citing denials that no
+        # evidence supports -- inferring a denial, which the whole split
+        # exists to prevent.
+        for name, rows in (
+                ("inconsistent", [{**observation(0, 1), "identity_consistent": False},
+                                  {**observation(99, 100), "identity_consistent": False}]),
+                ("no-boot", [{**observation(0, 1), "boot_id": None},
+                             {**observation(99, 100), "boot_id": None}]),
+                ("no-view", [{**observation(0, 1), "procfs_ns": None},
+                             {**observation(99, 100), "procfs_ns": None}])):
+            with self.subTest(rows=name):
+                self.assertEqual(self.lifetimes(rows).classify(11, 10, 20)[0], "uncovered")
+
     def test_no_bracketing_pair_is_uncovered_not_contradicted(self):
         for obs in ([observation(0, 1)], [observation(99, 100)], []):
             with self.subTest(observations=len(obs)):
@@ -601,8 +618,10 @@ class LifetimeClassificationTests(unittest.TestCase):
         # nothing about which task it saw, so it must not retract a span --
         # otherwise one failed `/proc/1/ns/pid` read anywhere in a capture
         # kills a row it has nothing to say about.
-        blind = {**observation(500, 501), "boot_id": None, "procfs_ns": None}
-        self.assertEqual(Lifetimes([blind], []).contradictions(11, ID, 400, 600), [])
+        for missing in ("boot_id", "procfs_ns", "start_ticks", "pid"):
+            blind = {**observation(500, 501), missing: None}
+            with self.subTest(missing=missing):
+                self.assertEqual(Lifetimes([blind], []).contradictions(11, ID, 400, 600), [])
         # Inside a bracket the same row still denies: an incomplete read
         # cannot rule out the change the bracket asserts did not happen.
         status, _, _, denials = self.lifetimes(self.obs + [{**observation(50, 51),

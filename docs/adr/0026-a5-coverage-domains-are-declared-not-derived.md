@@ -181,6 +181,12 @@ same error as converting absence into a pass, pointed the other way.
   alongside the generators and backends, so the coverage rules above cover
   the actors this path decodes and not the object under test itself. That
   predates this change and is not narrowed or widened by it.
+- **Cost is per admitted extent, and lower than before.** `classify` walks
+  the observations and events on each call, so binding is O(pairs x rows).
+  That shape is unchanged: the pre-change decoder called the same scan once
+  per frame *and* once per pair, where this calls it once per pair that
+  survives the domain, plus once for the row. Strictly fewer calls on every
+  input; no measurement has been taken on a journal of real size.
 - **Nothing outside the scanned span is scanned.** Retraction runs from the
   first timestamped frame to the last, and a proxy wire carrying no health
   frame has no span at all. A barrier or conflicting observation outside it
