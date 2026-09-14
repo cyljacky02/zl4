@@ -167,8 +167,8 @@ class Lifetimes:
         claiming the TID, each tagged with the identity whose bracket it
         defeated, on every exit -- including the successful one, where the
         caller may have asked about an identity other than the one admitted.
-        It is empty only when nothing denied anything, which is what an
-        ambiguity looks like. `resolve` collapsed all of this into one null
+        It is empty whenever nothing denied anything, which says nothing on
+        its own about which status was returned. `resolve` collapsed all of this into one null
         answer, so a caller could not relax a domain without also discarding
         the denials, nor report a cause without guessing at it.
 

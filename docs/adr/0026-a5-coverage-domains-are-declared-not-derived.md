@@ -108,6 +108,9 @@ rejected before a frame is read, as the plan defect it is. Left later it
 surfaced as a `KeyError` from the lifetime scan, or as "wrong producer
 assignment" from the per-frame check — a wire fault — or, when the journal
 also carried a barrier, as evidence-shaped prose about a denial.
+`joins.validate_plan` now demands the same exact key set rather than merely
+that the five are present, so a plan defect fails at arming instead of after
+a whole capture has run.
 
 The two questions part company on one input, and the split is deliberate. A
 task-observation that does **not state a whole identity** is a denial
@@ -196,8 +199,11 @@ same error as converting absence into a pass, pointed the other way.
   Findings ride every exit from `classify`, the successful one included: a
   caller can be handed a `bracketed` answer naming an identity other than the
   one it asked about, and the findings against the identity it *did* ask
-  about are then the only record that a denial happened at all. The
-  ambiguous branch is unreachable for any observation the sampler can write —
+  about are then the only record that a denial happened at all. The headline
+  status reported is that identity's own, too: with nothing recorded against
+  it, a TID-level denial belongs to another identity and says only that this
+  one was never watched, so it reads `uncovered` rather than `contradicted`.
+  The ambiguous branch is unreachable for any observation the sampler can write —
   the argument, and the `before <= after` assumption it rests on that nothing
   validates, are recorded at the branch — and is kept because falling through
   would silently admit a candidate.
@@ -229,7 +235,7 @@ scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 all-known status, else `unestablished`). `bench/collect/intervals.py:559`
 and `:562` (the pre-existing `health-coverage-missing` gap, emitted for a
 sub-span gap and for a shortfall at the row's end) with
-`bench/collect/joins.py:106` (its forwarding) and
+`bench/collect/joins.py:112` (its forwarding) and
 `bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive

@@ -23,7 +23,7 @@ import re
 import stat
 import struct
 
-from intervals import BRACKETED
+from intervals import BRACKETED, CONTRADICTED, UNCOVERED
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -239,7 +239,13 @@ def _bracket(identity, lifetimes, begin, end):
         return refs
     own = _findings(row for row in denials if row.get("identity") == identity)
     other = _findings(row for row in denials if row.get("identity") != identity)
-    reason = "bracketed to another identity" if status == BRACKETED else status
+    # `classify` answers about the TID; this answers about one identity. With
+    # nothing recorded against this one, a TID-level denial belongs to some
+    # other identity and says only that this one was never watched -- calling
+    # it denied would attribute evidence that names a different task.
+    reason = ("bracketed to another identity" if status == BRACKETED
+              else UNCOVERED if status == CONTRADICTED and not own
+              else status)
     if own:
         reason += "; denied here: " + own
     if other:

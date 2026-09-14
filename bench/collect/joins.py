@@ -13,7 +13,13 @@ def validate_plan(plan):
     seen, actor_ids = set(), set()
     for actor in assignments:
         identity = actor.get("identity", {})
-        if not actor.get("actor_id") or any(identity.get(k) is None for k in ("boot_id", "procfs_ns", "tgid", "tid", "start_ticks")):
+        # Exactly the canonical fields, not merely all of them: an identity
+        # carrying a sixth compares unequal to anything `Lifetimes` builds,
+        # and the health decoders reject it. Catching it here fails the plan
+        # at arming rather than after a whole capture has run.
+        if (not actor.get("actor_id") or not isinstance(identity, dict)
+                or identity.keys() != {"boot_id", "procfs_ns", "tgid", "tid", "start_ticks"}
+                or any(value is None for value in identity.values())):
             raise ValueError("assignment actor/lifetime incomplete")
         if not actor.get("cpus") or any(type(c) is not int or c < 0 for c in actor["cpus"]):
             raise ValueError("explicit assigned CPUs required")
