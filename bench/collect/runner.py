@@ -89,10 +89,29 @@ def validate(plan):
         if role == "generator" and actor.get("mode") == "rr":
             if not all(flag in argv for flag in ("--request-evidence", "--verify-payload", "--payload-run-id", "--generator-id", "--backend-id")):
                 raise ValueError("RR requires actual v3 payload evidence")
-    if sum(a["role"] == "proxy" for a in actors) != 1 or not any(a["role"] == "backend" for a in actors) or not any(a["role"] == "generator" for a in actors):
-        raise ValueError("one proxy, backend and generator roster required")
-    if plan.get("operation", "capture") not in ("capture", "silent-peer", "rollback-off", "rollback-four"):
+    if sum(a["role"] == "proxy" for a in actors) != 1:
+        raise ValueError("exactly one proxy worker required")
+    generators = [a for a in actors if a["role"] == "generator"]
+    backends = [a for a in actors if a["role"] == "backend"]
+    if len(generators) < 3 or len(backends) < 2:
+        raise ValueError("one slow-reader and at least two victim generators/backends required")
+    if sum(a.get("mode") == "slow-reader" for a in generators) != 1 or sum(a.get("mode") == "victim" for a in generators) < 2:
+        raise ValueError("contract generator roles incomplete")
+    if len({a.get("backend_id") for a in generators if a.get("mode") == "victim"}) < 2:
+        raise ValueError("victim backends must be independent")
+    if len({a.get("listener") for a in backends}) < 2:
+        raise ValueError("slow-reader and victim listeners must be distinct")
+    if not all(isinstance(a.get("backend_id"), str) and isinstance(a.get("listener"), str) for a in generators + backends):
+        raise ValueError("complete backend/listener assignment required")
+    operation = plan.get("operation", "capture")
+    if operation in ("rollback-off", "rollback-four"):
+        raise ValueError("software-unimplemented: rollback operation is not accepted")
+    if operation not in ("capture", "silent-peer"):
         raise ValueError("unsupported operation")
+    if plan.get("requires_b6") and not plan.get("host_reference_authenticated"):
+        raise ValueError("authenticated host reference required for B6 acquisition")
+    if operation == "silent-peer" and not plan.get("host_reference_authenticated"):
+        raise ValueError("authenticated host reference required for live recovery")
     return plan
 
 
@@ -324,6 +343,9 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         state["error"] = type(exc).__name__ + ": " + str(exc)
     finally:
         state["cleanup_errors"] = owned.close()
+        if state["cleanup_errors"]:
+            state["software_acquisition_complete"] = False
+            state["error"] = "cleanup failed"
         os.sched_setaffinity(0, original_affinity)
         capture.durable_json(output / "acquisition-result.json", state)
     return state
