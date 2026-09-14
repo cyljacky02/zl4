@@ -264,7 +264,8 @@ class ActorHealthTests(unittest.TestCase):
                   observation(100, 20, start_ticks=777), observation(30, 0, start_ticks=777)]
         contested = Lifetimes(forged, [])
         self.assertEqual(contested.classify(43, 20, 30)[0], "ambiguous")
-        with self.assertRaisesRegex(ValueError, r"\[20, 30\) is ambiguous$"):
+        with self.assertRaisesRegex(
+                ValueError, r"is not resolvable: the TID is claimed by more than one identity$"):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          contested, CoverageDomain(20, 30))
         # An unrelated identity's denial neither changes the status nor is
@@ -273,7 +274,8 @@ class ActorHealthTests(unittest.TestCase):
                                     observation(99, 100, start_ticks=5),
                                     observation(50, 51, start_ticks=6)], [])
         self.assertEqual(noisy.classify(43, 20, 30)[0], "ambiguous")
-        with self.assertRaisesRegex(ValueError, r"is ambiguous; another identity claiming "
+        with self.assertRaisesRegex(ValueError, r"is not resolvable: the TID is claimed by more "
+                                                r"than one identity; another identity claiming "
                                                 r"the TID was denied: "):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          noisy, CoverageDomain(20, 30))
@@ -319,7 +321,7 @@ class ActorHealthTests(unittest.TestCase):
                                observation(18, 19, start_ticks=777),
                                observation(81, 82, start_ticks=777)], [])
         with self.assertRaisesRegex(
-                ValueError, r"bracketed to another identity; denied here: "
+                ValueError, r"is contradicted; denied here: "
                             r"conflicting-task-observation at 18 \(observations.jsonl:19\)"):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          contested, CoverageDomain(20, 80))

@@ -23,7 +23,7 @@ import re
 import stat
 import struct
 
-from intervals import BRACKETED, CONTRADICTED, UNCOVERED
+from intervals import AMBIGUOUS, BRACKETED, CONTRADICTED, UNCOVERED
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -240,15 +240,21 @@ def _bracket(identity, lifetimes, begin, end):
     own = _findings(row for row in denials if row.get("identity") == identity)
     other = _findings(row for row in denials if row.get("identity") != identity)
     # `classify` answers about the TID; this answers about one identity, so
-    # the headline is this identity's own status. A finding recorded against
-    # it is a denial of it however the TID as a whole came out; with none,
-    # a TID-level denial belongs to another identity and says only that this
-    # one was never watched. Either substitution the other way attributes
-    # evidence to a task it does not name.
-    reason = ("bracketed to another identity" if status == BRACKETED
-              else CONTRADICTED if own
-              else UNCOVERED if status == CONTRADICTED
-              else status)
+    # the headline is this identity's own status wherever the two can differ.
+    # A finding recorded against it is its denial however the TID as a whole
+    # came out, so `own` is read before the TID's status, not after it.
+    #
+    # With no finding against it and a TID-level denial, no identity became a
+    # candidate, so one that had a bracket would have contributed a denial:
+    # this one had none, and was never watched. `ambiguous` is the one answer
+    # that stays the TID's, because a caller cannot tell from here whether
+    # this identity was among the several that bracketed cleanly or had no
+    # bracket at all -- so it is reported as the TID-level fact it is rather
+    # than guessed at in either direction.
+    reason = (CONTRADICTED if own
+              else "bracketed to another identity" if status == BRACKETED
+              else "not resolvable: the TID is claimed by more than one identity"
+              if status == AMBIGUOUS else UNCOVERED)
     if own:
         reason += "; denied here: " + own
     if other:

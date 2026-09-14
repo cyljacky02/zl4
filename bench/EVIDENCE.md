@@ -1123,8 +1123,11 @@ bracketing pair, a fork/exec/exit barrier, a conflicting observation, and two
 candidate identities — so the domain could not be relaxed without discarding
 denials along with absences. `Lifetimes.classify` now returns
 `bracketed`/`uncovered`/`contradicted`/`ambiguous`, with the findings behind a
-denial, and `Lifetimes.contradictions` answers for spans never bracketed. `resolve` is a wrapper whose behaviour is
-unchanged, so the CPU and creator joins read exactly what they read before.
+denial, and `Lifetimes.contradictions` answers for spans never bracketed.
+`resolve` is a wrapper whose behaviour is unchanged, so the CPU and creator
+joins read exactly what they read before; a randomized differential test in
+the suite compares it against a transcription of the pre-change
+implementation, so a future drift fails rather than passing silently.
 One input separates the two: an observation that does **not** state a whole
 identity is a denial inside a bracket, where it defeats the bracket's own
 assertion that nothing changed, and is only absent evidence over a bare span,
@@ -1149,7 +1152,10 @@ headline status reported is that identity's own: with nothing recorded
 against it, a TID-level denial belongs to another identity and says only that
 this one was never watched, so it reads `uncovered`, not `contradicted`;
 and a finding recorded against it is its denial however the TID as a whole
-came out. An
+came out, so it is read before the TID status rather than after. `ambiguous`
+is the one answer that stays the TID's and says so, because nothing in the
+result distinguishes an identity that bracketed cleanly among several from
+one that never bracketed at all. An
 assignment identity that is not exactly the five canonical fields is rejected
 before a frame is read, as the plan defect it is: left later it surfaced as a
 `KeyError` from the lifetime scan, as "wrong producer assignment" from the
@@ -1283,7 +1289,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 326 tests with 14 Linux-only skips.
+Windows host the portable suite is 327 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

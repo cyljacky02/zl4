@@ -1,9 +1,10 @@
 import copy
+import random
 import re
 import unittest
 
 import capture
-from intervals import Lifetimes, cpu_intervals, health_intervals, join_request
+from intervals import Lifetimes, cpu_intervals, field, health_intervals, join_request, ref
 
 ID = {"boot_id": "boot", "procfs_ns": {"device": 4, "inode": 5}, "tgid": 10, "tid": 11, "start_ticks": 1}
 ASSIGN = {"actor_id": "proxy", "identity": ID, "cpus": [0]}
@@ -385,6 +386,91 @@ class IntervalsTests(unittest.TestCase):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],
                               [{"begin_ns": 20, "end_ns": 30, "reason": "later"}])
         self.assertEqual(result["gaps"], [])
+
+
+def original_resolve(life, tid, begin, end):
+    """`Lifetimes.resolve` exactly as it stood at 58fb8da, transcribed.
+
+    `creator.py` and `cpu_intervals` were not changed when `resolve` became a
+    wrapper over `classify`, so they depend on it answering identically. This
+    is the copy the differential test below compares against; it is not used
+    by anything else and must not be edited to match a change in the real one.
+    """
+    candidates = []
+    for identity, rows in life.groups.values():
+        if identity["tid"] != tid:
+            continue
+        left = [r for r in rows if r["after"]["monotonic_ns"] <= begin]
+        right = [r for r in rows if r["before"]["monotonic_ns"] >= end]
+        if not left or not right:
+            continue
+        a, b = left[-1], right[0]
+        lo, hi = a["after"]["monotonic_ns"], b["before"]["monotonic_ns"]
+        barriers = [e for e in life.events if lo <= e["monotonic_ns"] <= hi and (
+            (e["event"] == "sched:sched_process_fork" and field(e, "child_pid") == tid) or
+            (e["event"] in ("sched:sched_process_exit", "sched:sched_process_exec") and
+             (field(e, "pid") == tid or field(e, "old_pid") == tid)))]
+        conflicting = [r for r in life.observations if r.get("kind") == "task-observation"
+                       and r.get("tid") == tid and r["before"]["monotonic_ns"] <= hi
+                       and r["after"]["monotonic_ns"] >= lo
+                       and (not r.get("identity_consistent") or r.get("start_ticks") != identity["start_ticks"]
+                            or r.get("boot_id") != identity["boot_id"] or r.get("procfs_ns") != identity["procfs_ns"])]
+        if not barriers and not conflicting and all(
+                r.get("pid") == identity["tgid"] for r in life.observations
+                if r.get("kind") == "task-observation" and r.get("tid") == tid
+                and r["before"]["monotonic_ns"] <= hi and r["after"]["monotonic_ns"] >= lo):
+            candidates.append((identity, [ref(a), ref(b)]))
+    return candidates[0] if len(candidates) == 1 else (None, [])
+
+
+class ResolveIsUnchangedTests(unittest.TestCase):
+    """`resolve` became a wrapper over `classify`; its answers may not move.
+
+    `creator.py` and `cpu_intervals` read it and were not updated, so a drift
+    here is a silent change to what those joins admit. Randomized rather than
+    enumerated because the interesting inputs are combinations -- absent and
+    None identity fields, inconsistent reads, inverted before/after, one TID
+    claimed by several identities, and every barrier kind at once.
+    """
+    def test_resolve_matches_the_pre_change_implementation(self):
+        rng = random.Random(20260915)
+        views = [{"device": 4, "inode": 5}, {"device": 4, "inode": 6}, None]
+        for _ in range(3000):
+            observations = []
+            # Weighted so brackets actually form: rows cluster on one TID,
+            # near the ends of the window, and mostly carry a whole identity.
+            # An unweighted generator produces almost no bracketed interval
+            # and so compares two functions that both answer "uncovered".
+            for _ in range(rng.randint(0, 6)):
+                before = rng.choice([rng.randint(0, 6), rng.randint(34, 40), rng.randint(0, 40)])
+                after = before + rng.randint(-2, 4)
+                observations.append({
+                    "kind": rng.choice(["task-observation"] * 9 + ["boundary-before"]),
+                    "identity_consistent": rng.random() < 0.85,
+                    "boot_id": rng.choice(["boot"] * 4 + ["other", None]),
+                    "procfs_ns": rng.choice(views[:1] * 4 + views[1:]),
+                    "pid": rng.choice([10] * 4 + [11, None]),
+                    "tid": rng.choice([11] * 5 + [12]),
+                    "start_ticks": rng.choice([1] * 4 + [2, None]),
+                    "before": {"monotonic_ns": before}, "after": {"monotonic_ns": after},
+                    "source_ref": {"file": "observations.jsonl", "line": before}})
+            events = []
+            for _ in range(rng.randint(0, 3)):
+                at, pid = rng.randint(0, 40), rng.choice([11, 12])
+                name = rng.choice(["sched:sched_process_exit", "sched:sched_process_fork",
+                                   "sched:sched_process_exec", "sched:sched_switch"])
+                payload = {"sched:sched_process_exit": "pid=%d" % pid,
+                           "sched:sched_process_fork": "parent_pid=10 child_pid=%d" % pid,
+                           "sched:sched_process_exec": "pid=%d" % pid,
+                           "sched:sched_switch": "prev_pid=%d next_pid=0" % pid}[name]
+                events.append(event(at, payload, name=name))
+            life = Lifetimes(observations, events)
+            for tid in (11, 12):
+                begin = rng.randint(0, 40)
+                end = begin + rng.randint(-3, 10)
+                self.assertEqual(life.resolve(tid, begin, end),
+                                 original_resolve(life, tid, begin, end),
+                                 (tid, begin, end, observations, events))
 
 
 class LifetimeClassificationTests(unittest.TestCase):
