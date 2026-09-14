@@ -479,6 +479,33 @@ class LifetimeClassificationTests(unittest.TestCase):
         self.assertEqual([f["reason"] for f in found], ["conflicting-task-observation"])
         self.assertEqual(found[0]["at_ns"], 500)
 
+    def test_a_failed_view_read_names_no_task_and_retracts_nothing(self):
+        # `capture.observe` sets `identity_consistent` from the stat
+        # double-read alone and leaves `boot_id`/`procfs_ns` unset when the
+        # procfs view read raised. Such a row is consistent and still says
+        # nothing about which task it saw, so it must not retract a span --
+        # otherwise one failed `/proc/1/ns/pid` read anywhere in a capture
+        # kills a row it has nothing to say about.
+        blind = {**observation(500, 501), "boot_id": None, "procfs_ns": None}
+        self.assertEqual(Lifetimes([blind], []).contradictions(11, ID, 400, 600), [])
+        # Inside a bracket the same row still denies: an incomplete read
+        # cannot rule out the change the bracket asserts did not happen.
+        status, _, _, denials = self.lifetimes(self.obs + [{**observation(50, 51),
+                                                            "procfs_ns": None}]).classify(11, 10, 20)
+        self.assertEqual(status, "contradicted")
+        self.assertEqual([d["reason"] for d in denials], ["unreadable-task-observation"])
+
+    def test_a_denial_names_the_identity_whose_bracket_it_defeated(self):
+        # A TID can be claimed by more than one identity, and a denial
+        # against one is not evidence against another. Here the asked-for
+        # identity is never bracketed at all; only the other one is denied.
+        other = [observation(0, 1, ticks=2), observation(99, 100, ticks=2)]
+        life = Lifetimes(other + [observation(50, 51)], [])
+        status, _, _, denials = life.classify(11, 20, 80)
+        self.assertEqual(status, "contradicted")
+        self.assertTrue(denials)
+        self.assertTrue(all(d["identity"]["start_ticks"] == 2 for d in denials))
+
     def test_an_unreadable_instant_denies_a_bracket_but_not_a_span(self):
         # The two questions differ: a bracket asserts nothing changed between
         # its ends, which an unreadable instant inside it cannot rule out; a

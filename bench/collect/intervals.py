@@ -94,18 +94,30 @@ class Lifetimes:
                 or row.get("procfs_ns") != identity["procfs_ns"]
                 or row.get("pid") != identity["tgid"])
 
+    def _states_identity(self, row):
+        """A read that both succeeded and carries every field a comparison needs.
+
+        `capture.observe` sets `identity_consistent` from the stat double-read
+        alone, and leaves `boot_id`/`procfs_ns` unset when the procfs view
+        read raised, so a row can be "consistent" and still not say which
+        task it saw. `__init__` already refuses to build an identity out of
+        one; it cannot name another task either.
+        """
+        return bool(row.get("identity_consistent")) and all(
+            row.get(key) is not None for key in ("boot_id", "procfs_ns", "pid", "start_ticks"))
+
     def _breaks_bracket(self, tid, identity, lo, hi):
         """Inside a bracket: anything not demonstrably this identity.
 
         An unreadable instant counts here. What the bracket asserts is that
         nothing changed between its ends, and an observation that could not
-        be read consistently cannot rule a change out.
+        be read completely cannot rule a change out.
         """
         return [r for r in self._observed(tid, lo, hi)
-                if not r.get("identity_consistent") or self._differs(r, identity)]
+                if not self._states_identity(r) or self._differs(r, identity)]
 
     def _names_another_task(self, tid, identity, lo, hi):
-        """Anywhere: a consistent read naming a different task.
+        """Anywhere: a complete read that saw a different task.
 
         An unreadable instant is deliberately absent from this one. Outside a
         bracket there is no assertion for it to undermine, so treating it as
@@ -113,7 +125,7 @@ class Lifetimes:
         retract a row it says nothing about.
         """
         return [r for r in self._observed(tid, lo, hi)
-                if r.get("identity_consistent") and self._differs(r, identity)]
+                if self._states_identity(r) and self._differs(r, identity)]
 
     def _denial_rows(self, tid, identity, lo, hi):
         """Everything defeating this identity's bracket, as reportable findings.
@@ -122,12 +134,18 @@ class Lifetimes:
         pointed elsewhere: both defeat the bracket, but only the second is
         positive evidence of another task, and a caller reporting the cause
         must not call one the other.
+
+        Each finding carries the `identity` whose bracket it defeated. A TID
+        can be claimed by more than one identity, and a denial against one of
+        them is not evidence against another; a caller asking about a
+        particular identity must be able to tell which of its findings are
+        about the task it asked about.
         """
-        found = [{"reason": "lifetime-barrier", "event": event["event"],
+        found = [{"reason": "lifetime-barrier", "event": event["event"], "identity": identity,
                   "at_ns": event["monotonic_ns"], "source_refs": [ref(event)]}
                  for event in self._barriers(tid, lo, hi)]
-        found.extend({"reason": "conflicting-task-observation" if row.get("identity_consistent")
-                      else "unreadable-task-observation",
+        found.extend({"reason": "conflicting-task-observation" if self._states_identity(row)
+                      else "unreadable-task-observation", "identity": identity,
                       "at_ns": row["before"]["monotonic_ns"], "source_refs": [ref(row)]}
                      for row in self._breaks_bracket(tid, identity, lo, hi))
         return found
@@ -172,13 +190,16 @@ class Lifetimes:
         # the TID is ambiguous, not disowned. The empty `denials` is what
         # tells a caller to report it that way instead of inventing a denial.
         #
-        # No observation set can currently reach this. A window runs from its
-        # left row's `after` to its right row's `before`, and both windows
-        # must contain [begin, end], so the one whose left row is earlier
-        # contains the other's left row -- which then disagrees with it and
-        # denies it. Kept because it is the fail-closed answer if bracket
-        # selection ever changes: falling through would silently admit
-        # `candidates[0]`, which is the one outcome nothing else here allows.
+        # No observation `capture.observe` can write reaches this. A window
+        # runs from its left row's `after` to its right row's `before`, and
+        # both windows must contain [begin, end], so the one whose left row
+        # is earlier contains the other's left row -- which then disagrees
+        # with it and denies it. That argument needs `before <= after` within
+        # a row, which the sampler gives by writing `before` first on a
+        # monotonic clock but nothing here validates: a forged row with the
+        # two swapped reaches this branch. Kept regardless, because it is the
+        # fail-closed answer -- falling through would silently admit
+        # `candidates[0]`, the one outcome nothing else here allows.
         if candidates:
             return CONTRADICTED, None, [], []
         return (CONTRADICTED if denials else UNCOVERED), None, [], denials

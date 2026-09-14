@@ -204,11 +204,17 @@ def _findings(rows):
 def _bracket(identity, lifetimes, begin, end):
     """The external observations admitting this identity over [begin, end].
 
-    The three fatal answers are named apart, because which one it was decides
+    The fatal answers are named apart, because which one it was decides
     whether the collector failed to watch, the evidence disowned the claim,
     or the TID answered to more than one identity. `classify` supplies the
     denials; this must never infer them, and in particular an ambiguity
     denied nothing and may not be reported as if evidence had spoken.
+
+    A denial recorded against a *different* identity claiming the same TID is
+    not evidence against this one, and is reported as the separate fact it
+    is. Blaming this identity for it would be inventing evidence against a
+    task nothing observed -- the favourable-reading error pointed the other
+    way, and no more honest for pointing that way.
     """
     status, resolved, refs, denials = lifetimes.classify(identity["tid"], begin, end)
     if status == BRACKETED and resolved == identity:
@@ -216,7 +222,11 @@ def _bracket(identity, lifetimes, begin, end):
     if status == BRACKETED:
         status = "bracketed to another identity"
     elif status == CONTRADICTED:
-        status += ": " + (_findings(denials) or "more than one identity brackets it")
+        own = _findings(row for row in denials if row.get("identity") == identity)
+        others = _findings(row for row in denials if row.get("identity") != identity)
+        status += ": " + (own or (
+            "this identity is not bracketed here, and another identity claiming the TID "
+            "was denied: " + others if others else "more than one identity brackets it"))
     raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, status))
 
 

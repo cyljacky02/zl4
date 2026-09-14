@@ -262,6 +262,20 @@ class ActorHealthTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "more than one identity brackets it"):
             actor_health._bracket(IDENTITY, Ambiguous(), 20, 25)
 
+    def test_a_denial_against_another_identity_is_not_blamed_on_this_one(self):
+        # The assigned identity is never bracketed here; a different identity
+        # claiming the same TID is the one that was denied. Reporting that as
+        # this producer's denial would invent evidence against a task nothing
+        # observed.
+        contested = Lifetimes([observation(0, 1, start_ticks=777),
+                               observation(99, 100, start_ticks=777),
+                               observation(50, 51)], [])
+        with self.assertRaisesRegex(
+                ValueError, "this identity is not bracketed here, and another identity "
+                            "claiming the TID was denied"):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         contested, CoverageDomain(20, 80))
+
     def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
         # The barrier sits outside the declared row but inside the bracket
         # the row would have been admitted through, so `classify` denies and
