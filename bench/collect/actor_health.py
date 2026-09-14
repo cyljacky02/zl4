@@ -239,12 +239,15 @@ def _bracket(identity, lifetimes, begin, end):
         return refs
     own = _findings(row for row in denials if row.get("identity") == identity)
     other = _findings(row for row in denials if row.get("identity") != identity)
-    # `classify` answers about the TID; this answers about one identity. With
-    # nothing recorded against this one, a TID-level denial belongs to some
-    # other identity and says only that this one was never watched -- calling
-    # it denied would attribute evidence that names a different task.
+    # `classify` answers about the TID; this answers about one identity, so
+    # the headline is this identity's own status. A finding recorded against
+    # it is a denial of it however the TID as a whole came out; with none,
+    # a TID-level denial belongs to another identity and says only that this
+    # one was never watched. Either substitution the other way attributes
+    # evidence to a task it does not name.
     reason = ("bracketed to another identity" if status == BRACKETED
-              else UNCOVERED if status == CONTRADICTED and not own
+              else CONTRADICTED if own
+              else UNCOVERED if status == CONTRADICTED
               else status)
     if own:
         reason += "; denied here: " + own

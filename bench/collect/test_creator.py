@@ -243,8 +243,30 @@ class CreatorTests(unittest.TestCase):
         self.assertEqual(self.pairs()[0], [])
 
     def test_plan_requires_explicit_identity(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "explicit lifetime assignments required"):
             validate_plan({"begin_ns": 1, "end_ns": 2, "assignments": []})
+
+    def test_plan_identity_must_be_exactly_the_canonical_fields(self):
+        # The health decoders compare an assignment identity with one
+        # `Lifetimes` built, so a sixth field makes every comparison unequal
+        # and reads as another task. Catching it here fails the plan at
+        # arming; caught later it aborts after a whole capture has run.
+        canonical = {"boot_id": "boot", "procfs_ns": {"device": 4, "inode": 5},
+                     "tgid": 10, "tid": 11, "start_ticks": 1}
+
+        def plan(identity):
+            return {"begin_ns": 1, "end_ns": 2,
+                    "assignments": [{"actor_id": "proxy", "identity": identity, "cpus": [0]}]}
+
+        validate_plan(plan(dict(canonical)))
+        for name, identity in (
+                ("extra", {**canonical, "cgroup": "/"}),
+                ("missing", {k: v for k, v in canonical.items() if k != "start_ticks"}),
+                ("none", {**canonical, "boot_id": None}),
+                ("not-a-dict", "boot")):
+            with self.subTest(identity=name), \
+                    self.assertRaisesRegex(ValueError, "assignment actor/lifetime incomplete"):
+                validate_plan(plan(identity))
 
 
 if __name__ == "__main__":

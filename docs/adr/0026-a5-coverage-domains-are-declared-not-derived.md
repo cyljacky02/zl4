@@ -202,7 +202,9 @@ same error as converting absence into a pass, pointed the other way.
   about are then the only record that a denial happened at all. The headline
   status reported is that identity's own, too: with nothing recorded against
   it, a TID-level denial belongs to another identity and says only that this
-  one was never watched, so it reads `uncovered` rather than `contradicted`.
+  one was never watched, so it reads `uncovered` rather than `contradicted`;
+  and a finding recorded against it is its denial however the TID as a whole
+  came out.
   The ambiguous branch is unreachable for any observation the sampler can write —
   the argument, and the `before <= after` assumption it rests on that nothing
   validates, are recorded at the branch — and is kept because falling through

@@ -277,6 +277,22 @@ class ActorHealthTests(unittest.TestCase):
                                                 r"the TID was denied: "):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          noisy, CoverageDomain(20, 30))
+        # But a denial recorded against *this* identity is this identity's
+        # answer, whatever the TID as a whole came out as. The headline
+        # describes the producer asked about, not the TID. Here the two clean
+        # candidates are both other identities, and this one has an ordinary
+        # bracket with a denier inside it.
+        denied = Lifetimes([observation(100, 20, start_ticks=777),
+                            observation(30, 0, start_ticks=777),
+                            observation(100, 20, start_ticks=888),
+                            observation(30, 0, start_ticks=888),
+                            observation(0, 1), observation(99, 100),
+                            observation(50, 51, start_ticks=6)], [])
+        self.assertEqual(denied.classify(43, 20, 30)[0], "ambiguous")
+        with self.assertRaisesRegex(ValueError, r"is contradicted; denied here: "
+                                                r"conflicting-task-observation at 50"):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         denied, CoverageDomain(20, 30))
 
     def test_a_denial_against_another_identity_is_not_blamed_on_this_one(self):
         # The assigned identity is never bracketed here; a different identity
