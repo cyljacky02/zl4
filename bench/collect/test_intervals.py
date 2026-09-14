@@ -213,6 +213,14 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
         self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
 
+    def test_unresolved_peer_in_bracket_inventory_is_not_dropped(self):
+        events = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
+        # The helper is present at both inventory brackets but reuses its TID.
+        # Failure to resolve it is a defect, not permission to omit the helper.
+        peers = [{**observation(0, 1), "tid": 12}, {**observation(99, 100, 2), "tid": 12}]
+        rows, gaps = self.collect(events, self.obs + peers)
+        self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
+
     def test_gap_only_intersecting_request(self):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],
                               [{"begin_ns": 20, "end_ns": 30, "reason": "later"}])

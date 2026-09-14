@@ -78,7 +78,7 @@ class LinuxOwnedFixtureTests(unittest.TestCase):
             self.skipTest("fork unavailable")
         code = ("import os,ctypes; fd=int(os.environ['ZL4_CREATOR_MEASUREMENT_GATE_FD']); "
                 "ctypes.CDLL(None,use_errno=True).syscall(425,0,0,0,0,0,0); "
-                "os.read(fd,1)")
+                "os.write(fd,b'R'); os.read(fd,1)")
         try:
             session = launch([sys.executable, "-c", code], expected_setups=1, timeout_s=5)
         except (ObserverError, PermissionError) as exc:
@@ -89,10 +89,162 @@ class LinuxOwnedFixtureTests(unittest.TestCase):
             self.assertEqual(attempt["identity"]["tid"], attempt["identity"]["tgid"])
             self.assertTrue(attempt["identity"]["start_ticks"] > 0)
             self.assertTrue(any(row["kind"] == "namespace-read" for row in session.capture["interventions"]))
-            self.assertEqual(session.capture["attempts"][0]["exit"], 5)
+            self.assertTrue(session.capture["gate"]["acknowledged"])
+            self.assertFalse(session.capture["gate"]["proxy_bound"])
             session.release()
         finally:
             session.close()
+
+
+class RealProxyGateTests(unittest.TestCase):
+    """Opt-in correctness on the actual evidence binary, never a Task 4 row.
+
+    Set ZL4_CREATOR_PROXY to a Linux evidence binary built from this checkout.
+    An explicitly supplied binary MUST execute: permissions/io_uring failures
+    are failures, not skips. The runner should make this class required.
+    """
+    def setUp(self):
+        import os
+        self.binary = os.environ.get("ZL4_CREATOR_PROXY")
+        if not self.binary:
+            self.skipTest("set ZL4_CREATOR_PROXY to execute real proxy startup")
+        self.assertEqual(__import__("sys").platform, "linux")
+
+    def command(self, root, workers=2):
+        config = root / "proxy.conf"
+        config.write_text(f"workers {workers}\naffinity off\nbuffers 64\nbuffer_size 4k\nmax_conns 64\nlisten tcp 127.0.0.1:0 {{\n server 127.0.0.1:9\n}}\n")
+        return [self.binary, "-c", str(config), "--evidence-dir", str(root)]
+
+    def test_real_workers_park_until_observer_detached_and_release(self):
+        import json, os, tempfile, time
+        from pathlib import Path
+        from creator_observer import launch
+        from live_journal import read
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with launch(self.command(root), expected_setups=2, evidence_dir=root) as session:
+                self.assertTrue(session.capture["gate"]["proxy_bound"])
+                self.assertEqual(len(session.capture["gate"]["worker_exports"]), 2)
+                time.sleep(.05)
+                for worker in range(2):
+                    frames = read(root / f"worker-{worker}.live")["frames"]
+                    self.assertFalse(any(f["kind"] == "health" for f in frames))
+                self.assertTrue(session.wait_gate_ready()["proxy_bound"])
+                self.assertIsNone(session.poll())
+                self.assertEqual(session.release()["status"], "sent")
+                self.assertEqual(session.wait_gate_released()["phase"], "released")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    frames = read(root / "worker-0.live")["frames"]
+                    if any(f["kind"] == "health" for f in frames):
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("real worker did not enter run after release")
+                rows = [json.loads(line) for line in (root / "creator-gate.jsonl").read_text().splitlines()]
+                self.assertEqual([r["phase"] for r in rows], ["armed", "workers_ready", "released"])
+                detach = session.capture["interventions"][-1]["monotonic_ns"]
+                self.assertGreaterEqual(rows[-1]["monotonic_ns"], detach)
+                session.send_signal(signal.SIGTERM)
+                self.assertEqual(session.wait(timeout=5), 0)
+
+    def test_real_proxy_eof_bad_byte_and_timeout_fail_closed(self):
+        import json, os, socket, subprocess, tempfile
+        from pathlib import Path
+        for action in ("eof", "bad-byte", "timeout"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                child, parent = socket.socketpair()
+                try:
+                    env = dict(os.environ, ZL4_CREATOR_MEASUREMENT_GATE_FD=str(child.fileno()))
+                    process = subprocess.Popen(self.command(root, 1), env=env, pass_fds=(child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    child.close()
+                    parent.settimeout(5)
+                    self.assertEqual(parent.recv(1), b"R")
+                    if action == "eof":
+                        parent.close()
+                    elif action == "bad-byte":
+                        parent.sendall(b"X")
+                    try:
+                        _, stderr = process.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        process.kill(); process.communicate()
+                        self.fail("gate failure leaked/hung worker threads")
+                    self.assertNotEqual(process.returncode, 0, stderr.decode())
+                    rows = [json.loads(line) for line in (root / "creator-gate.jsonl").read_text().splitlines()]
+                    self.assertIn("error", [r["phase"] for r in rows])
+                    self.assertNotIn("released", [r["phase"] for r in rows])
+                    from live_journal import read
+                    self.assertFalse(any(f["kind"] == "health" and f["phase"] == "loop_entry"
+                                         for f in read(root / "worker-0.live")["frames"]))
+                finally:
+                    child.close(); parent.close()
+
+    def test_failed_worker_init_unparks_siblings_without_ack(self):
+        import os, socket, subprocess, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "worker-1.jsonl").write_text("exclusive artifact collision")
+            child, parent = socket.socketpair()
+            try:
+                env = dict(os.environ, ZL4_CREATOR_MEASUREMENT_GATE_FD=str(child.fileno()))
+                process = subprocess.Popen(self.command(root), env=env, pass_fds=(child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                child.close()
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.communicate()
+                    self.fail("failed init left sibling parked")
+                self.assertNotEqual(process.returncode, 0, stderr.decode())
+                parent.settimeout(1)
+                self.assertEqual(parent.recv(1), b"")
+                self.assertNotIn('"phase":"released"', (root / "creator-gate.jsonl").read_text())
+            finally:
+                child.close(); parent.close()
+
+    def test_absent_gate_preserves_worker_run(self):
+        import os, subprocess, tempfile, time
+        from pathlib import Path
+        from live_journal import read
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+            env.pop("ZL4_CREATOR_MEASUREMENT_GATE_FD", None)
+            process = subprocess.Popen(self.command(root, 1), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        self.fail("ungated real proxy failed startup: " + process.communicate()[1].decode())
+                    try:
+                        frames = read(root / "worker-0.live")["frames"]
+                        if any(f["kind"] == "health" and f["phase"] == "loop_entry" for f in frames):
+                            break
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(.01)
+                else:
+                    self.fail("ungated worker never entered run")
+                self.assertFalse((root / "creator-gate.jsonl").exists())
+            finally:
+                process.terminate()
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.communicate()
+                    self.fail("ungated shutdown hung")
+
+    def test_setup_count_does_not_detach_before_proxy_gate(self):
+        import tempfile
+        from pathlib import Path
+        from creator_observer import launch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ObserverError) as caught:
+                launch(self.command(root), expected_setups=1, evidence_dir=root)
+            self.assertFalse(caught.exception.capture["complete"])
+            self.assertFalse(any(r["kind"] == "detach-complete" for r in caught.exception.capture["interventions"]))
 
 
 if __name__ == "__main__":

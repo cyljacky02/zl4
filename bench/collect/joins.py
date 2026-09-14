@@ -102,8 +102,12 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
             if (not isinstance(actor_ids, list) or not actor_ids or len(set(actor_ids)) != len(actor_ids)
                     or any(actor_id not in [a["actor_id"] for a in assignments] for actor_id in actor_ids)):
                 raise ValueError("request requires declared actor_ids")
-            actors = [a for a in assignments if a["actor_id"] in actor_ids]
-            request_joins.append(join_request(request, actors, intervals, normalized_health, gaps))
+            # The plan is the row's complete thread roster. Request input may
+            # not narrow it and thereby hide a helper's missing CPU/health or
+            # another generator's migration. No role/group inference from names.
+            if set(actor_ids) != {a["actor_id"] for a in assignments}:
+                raise ValueError("request requires the complete declared actor roster")
+            request_joins.append(join_request(request, assignments, intervals, normalized_health, gaps))
     for filename, rows in (("cpu-intervals.jsonl", intervals), ("health-intervals.jsonl", normalized_health),
                            ("creator-joins.jsonl", creators), ("gaps.jsonl", gaps),
                            ("request-joins.jsonl", request_joins)):

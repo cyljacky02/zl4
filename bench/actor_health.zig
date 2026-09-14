@@ -23,22 +23,35 @@ const l = std.os.linux;
 pub const header_size = 64;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
+
+pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, mode: []const u8, consumed: usize };
+/// Only a leading option is consumed; all positional/trailing legacy syntax stays owned by its mode.
+pub fn parseLeading(args: []const []const u8) !Leading {
+    if (args.len == 0) return error.HealthArguments;
+    if (!std.mem.eql(u8, args[0], "--health-journal")) return .{ .mode = args[0], .consumed = 1 };
+    if (args.len < 3 or args[1].len == 0 or args[2].len == 0 or std.mem.startsWith(u8, args[2], "--")) return error.HealthArguments;
+    if (args.len >= 5 and std.mem.eql(u8, args[3], "--measurement-gate-fd")) {
+        return .{ .path = args[1], .gate_fd = std.fmt.parseInt(i32, args[4], 10) catch return error.HealthArguments, .mode = args[2], .consumed = 5 };
+    }
+    return .{ .path = args[1], .mode = args[2], .consumed = 3 };
+}
 pub const Counters = struct { read: u64 = 0, write: u64 = 0, connect: u64 = 0, socket: u64 = 0, accept: u64 = 0, epoll: u64 = 0, poll: u64 = 0, listen: u64 = 0, bind: u64 = 0, shutdown: u64 = 0, close: u64 = 0, option: u64 = 0, zero_write: u64 = 0, truncated: u64 = 0, corruption: u64 = 0, workload: u64 = 0, fatal: u64 = 0 };
 pub const Journal = struct {
     mem: []align(4096) u8 = &.{}, fd: i32 = -1, end: usize = 64,
-    epoch: [32]u8 = @splat('0'), role: []const u8 = "unknown", pid: i32 = 0, tid: i32 = 0,
+    epoch: [32]u8 = @splat('0'), role: []const u8 = "unknown", mode: []const u8 = "unknown", pid: i32 = 0, tid: i32 = 0,
     sequence: u64 = 0, started: u64 = 0, errors: Counters = .{},
     sent: u64 = 0, received: u64 = 0, requests: u64 = 0, pending: u64 = 0,
-    pub fn open(path: []const u8, role: []const u8) !Journal {
+    pub fn open(path: []const u8, mode: []const u8) !Journal {
         var name: [4096]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&name, "{s}", .{path});
         const rc = l.openat(l.AT.FDCWD, z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0o600);
         if (l.errno(rc) != .SUCCESS) return error.HealthOpen;
         const fd: i32 = @intCast(rc);
         errdefer _ = l.close(fd);
-        if (l.errno(l.flock(fd, l.LOCK.EX | l.LOCK.NB)) != .SUCCESS) return error.HealthLocked;
-        var st: l.Stat = undefined;
-        if (l.errno(l.fstat(fd, &st)) != .SUCCESS or st.size != 0 or st.nlink != 1 or (st.mode & l.S.IFMT) != l.S.IFREG) return error.HealthNotEmptyRegular;
+        if (l.errno(l.flock(fd, 2 | 4 // LOCK_EX | LOCK_NB
+        )) != .SUCCESS) return error.HealthLocked;
+        var st: l.Statx = undefined;
+        if (l.errno(l.statx(fd, "", l.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true, .NLINK = true, .SIZE = true }, &st)) != .SUCCESS or st.size != 0 or st.nlink != 1 or (st.mode & l.S.IFMT) != l.S.IFREG) return error.HealthNotEmptyRegular;
         if (l.errno(l.fallocate(fd, 0, 0, capacity)) != .SUCCESS) return error.HealthAllocate;
         const mem = try std.posix.mmap(null, capacity, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer std.posix.munmap(mem);
@@ -46,7 +59,7 @@ pub const Journal = struct {
         @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, 1); put(mem, 16, capacity); put(mem, 24, 64);
         var random: [16]u8 = undefined;
         if (l.getrandom(&random, random.len, 0) != random.len) return error.HealthEpoch;
-        var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = role, .pid = l.getpid(), .tid = l.gettid() };
+        var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = if (std.mem.eql(u8, mode, "server")) "backend" else "generator", .mode = mode, .pid = l.getpid(), .tid = l.gettid() };
         self.epoch = std.fmt.bytesToHex(random, .lower);
         self.started = self.clock(); self.emit("start", "setup", -1, 0);
         if (l.errno(l.fsync(fd)) != .SUCCESS) return error.HealthSync;
@@ -60,6 +73,10 @@ pub const Journal = struct {
         var ts: l.timespec = undefined;
         if (l.errno(l.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) { self.flag(2); return 0; }
         return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
+    pub fn add(self: *Journal, counter: *u64, amount: u64) void {
+        const sum = @addWithOverflow(counter.*, amount);
+        if (sum[1] != 0) { counter.* = std.math.maxInt(u64); self.flag(1); } else counter.* = sum[0];
     }
     pub fn flag(self: *Journal, bits: u64) void { store(self.mem, 32, get(self.mem, 32) | bits); }
     pub fn append(self: *Journal, value: anytype) void {
@@ -75,8 +92,9 @@ pub const Journal = struct {
     }
     pub fn emit(self: *Journal, kind: []const u8, phase: []const u8, fd: i32, result: i64) void {
         if (@import("builtin").os.tag != .linux) return;
-        self.sequence += 1;
-        self.append(.{ .schema = "zl4-actor-health", .version = 1, .epoch = self.epoch[0..], .role = self.role, .pid = self.pid, .tid = self.tid, .sequence = self.sequence, .at = self.clock(), .started = self.started, .kind = kind, .phase = phase, .fd = fd, .result = result, .errors = self.errors, .sent = self.sent, .received = self.received, .requests = self.requests, .pending = self.pending });
+        if (get(self.mem, 32) & 1 != 0) return;
+        self.add(&self.sequence, 1);
+        self.append(.{ .schema = "zl4-actor-health", .version = 1, .epoch = self.epoch[0..], .role = self.role, .mode = self.mode, .pid = self.pid, .tid = self.tid, .sequence = self.sequence, .at = self.clock(), .started = self.started, .kind = kind, .phase = phase, .fd = fd, .result = result, .errors = self.errors, .sent = self.sent, .received = self.received, .requests = self.requests, .pending = self.pending });
     }
 };
 pub fn get(m: []const u8, at: usize) u64 { return std.mem.readInt(u64, m[at..][0..8], .little); }
@@ -94,16 +112,41 @@ pub fn nextFrame(m: []const u8, cursor: *usize, end: usize) !?[]const u8 {
     return bytes;
 }
 pub fn event(kind: []const u8, phase: []const u8) void { if (active) |j| j.emit(kind, phase, -1, 0); }
-pub fn failure(comptime name: []const u8) void { if (active) |j| { @field(j.errors, name) += 1; j.emit("error", name, -1, 0); } }
+pub fn waitGate(fd: i32, timeout_ms: i32) !void {
+    if (active == null) return error.HealthGateRequiresJournal;
+    event("gate_wait", "measurement");
+    var p = [_]l.pollfd{.{ .fd = fd, .events = l.POLL.IN, .revents = 0 }};
+    const rc = l.poll(&p, 1, timeout_ms);
+    const e = l.errno(rc);
+    if (e != .SUCCESS and e != .INTR) { failure("workload"); return error.MeasurementGate;
+    }
+    if (rc == 0) { failure("workload"); return error.MeasurementGateTimeout; }
+    if ((p[0].revents & (l.POLL.HUP | l.POLL.ERR | l.POLL.NVAL)) != 0) { failure("workload"); return error.MeasurementGateEof; }
+    var b: [1]u8 = undefined;
+    const n = l.read(fd, &b, 1);
+    if (l.errno(n) != .SUCCESS or n == 0) { failure("workload"); return error.MeasurementGateEof; }
+    event("gate_release", "measurement");
+}
+pub fn failure(comptime name: []const u8) void { if (active) |j| { j.add(&@field(j.errors, name), 1); j.emit("error", name, -1, 0); } }
+/// Loop-owned cumulative outcomes; pending is mode-defined unfinished work,
+/// not kernel operations or proof of a stalled/unhealthy component.
+pub fn snapshot(errors: u64, requests: u64, unfinished: u64) void {
+    if (active) |j| {
+        j.errors.workload = @max(j.errors.workload, errors);
+        j.requests = @max(j.requests, requests);
+        j.pending = unfinished;
+        j.emit("state", "workload", -1, 0);
+    }
+}
 pub fn pending(n: u64) void { if (active) |j| { j.pending = n; j.emit("state", "pending", -1, 0); } }
-pub fn completed() void { if (active) |j| { j.requests += 1; j.emit("progress", "request", -1, 0); } }
+pub fn completed() void { if (active) |j| { j.add(&j.requests, 1); j.emit("progress", "request", -1, 0); } }
 fn outcome(comptime name: []const u8, fd: i32, rc: usize) usize {
     if (active) |j| {
         const e = l.errno(rc);
-        if (e != .SUCCESS and e != .INTR and e != .AGAIN and e != .INPROGRESS) @field(j.errors, name) += 1;
+        if (e != .SUCCESS and e != .INTR and e != .AGAIN and e != .INPROGRESS) j.add(&@field(j.errors, name), 1);
         if (e == .SUCCESS) {
-            if (comptime std.mem.eql(u8, name, "write")) { j.sent += rc; if (rc == 0) j.errors.zero_write += 1; }
-            if (comptime std.mem.eql(u8, name, "read")) j.received += rc;
+            if (comptime std.mem.eql(u8, name, "write")) { j.add(&j.sent, rc); if (rc == 0) j.add(&j.errors.zero_write, 1); }
+            if (comptime std.mem.eql(u8, name, "read")) j.add(&j.received, rc);
         }
         j.emit(if (e == .AGAIN or e == .INPROGRESS or e == .INTR) "retry" else "operation", name, fd, @bitCast(rc));
     }
@@ -124,6 +167,69 @@ pub fn socket(domain: u32, typ: u32, protocol: u32) usize { return outcome("sock
 pub fn accept4(fd: i32, sa: ?*std.posix.sockaddr, len: ?*l.socklen_t, flags: u32) usize { return outcome("accept", fd, l.accept4(fd, sa, len, flags)); }
 pub fn shutdown(fd: i32, how: i32) usize { return outcome("shutdown", fd, l.shutdown(fd, how)); }
 pub fn close(fd: i32) usize { return outcome("close", fd, l.close(fd)); }
+
+pub fn setsockopt(fd: i32, level: i32, opt: u32, value: [*]const u8, len: l.socklen_t) usize { return outcome("option", fd, l.setsockopt(fd, level, opt, value, len)); }
+pub fn getsockopt(fd: i32, level: i32, opt: u32, value: [*]u8, len: *l.socklen_t) usize {
+    const rc = l.getsockopt(fd, level, opt, value, len);
+    if (active) |j| {
+        if (l.errno(rc) == .SUCCESS and level == l.SOL.SOCKET and opt == l.SO.ERROR and len.* == 4) {
+            const e = std.mem.bytesToValue(i32, value[0..4]);
+            if (e != 0) { j.add(&j.errors.connect, 1); j.emit("error", "connect_so_error", fd, e); }
+        }
+    }
+    return outcome("option", fd, rc);
+}
+pub fn epollPwait2(ep: i32, events: [*]l.epoll_event, max: u32, ts: *const l.timespec) usize {
+    event("wait_enter", "epoll_pwait2");
+    const rc = l.syscall6(.epoll_pwait2, @as(usize, @bitCast(@as(isize, ep))), @intFromPtr(events), max, @intFromPtr(ts), 0, 0);
+    event("wait_leave", "epoll_pwait2");
+    return outcome("epoll", ep, rc);
+}
+
+// Explicit syscall facade: bench's actual operation sites use these wrappers.
+// Non-network output/provenance must use std.os.linux directly. No allocation,
+// clock or publication occurs with active=null (one predictable pointer check).
+const Health = @This();
+pub const sys = struct {
+    pub const read = Health.read;
+    pub const write = Health.write;
+    pub const sendto = Health.sendto;
+    pub const connect = Health.connect;
+    pub const listen = Health.listen;
+    pub const bind = Health.bind;
+    pub const epoll_ctl = Health.epoll_ctl;
+    pub const epoll_create1 = Health.epoll_create1;
+    pub const epoll_wait = Health.epoll_wait;
+    pub const poll = Health.poll;
+    pub const nanosleep = Health.nanosleep;
+    pub const socket = Health.socket;
+    pub const accept4 = Health.accept4;
+    pub const shutdown = Health.shutdown;
+    pub const close = Health.close;
+    pub const setsockopt = Health.setsockopt;
+    pub const getsockopt = Health.getsockopt;
+    pub const AF = l.AF;
+    pub const SOCK = l.SOCK;
+    pub const IPPROTO = l.IPPROTO;
+    pub const TCP = l.TCP;
+    pub const SOL = l.SOL;
+    pub const SO = l.SO;
+    pub const POLL = l.POLL;
+    pub const EPOLL = l.EPOLL;
+    pub const AT = l.AT;
+    pub const E = l.E;
+    pub const timespec = l.timespec;
+    pub const pollfd = l.pollfd;
+    pub const epoll_event = l.epoll_event;
+    pub const socklen_t = l.socklen_t;
+    pub const errno = l.errno;
+    pub const clock_gettime = l.clock_gettime;
+    pub const getcpu = l.getcpu;
+    pub const getpid = l.getpid;
+    pub const exit = l.exit;
+    pub const openat = l.openat;
+    pub const socketpair = l.socketpair;
+};
 
 test "portable checked wire immutable prefix and sticky exhaustion" {
     var m: [4096]u8 align(4096) = @splat(0);

@@ -2,7 +2,7 @@
 //! notification truth: payloads are the actual retained userspace Record values.
 //! Normal builds never instantiate this owner. No per-frame syscall/allocation.
 //!
-//! Wire v1 (little endian, 64-bit Linux only), worker-N.live:
+//! Wire v1 (little endian; external live reader supports Linux x86_64 only), worker-N.live:
 //! 64-byte header: [0:8] ASCII ZL4LIVE1; u64 at 8 = version (1), 16 = total
 //! file bytes, 24 = committed end offset (initially 64), 32 = sticky flags;
 //! bytes 40..64 reserved zero. Flags: 1 capacity/encoding failure, 2 recorder
@@ -14,7 +14,12 @@
 //! Readers acquire-load end, validate bounds and every frame's length/commit,
 //! parse only that prefix, and ignore the suffix. A nonzero length beyond end
 //! is an incomplete terminal publication, NOT a release. Missing summary means
-//! incomplete history even if suffix is zero. A live copy must freeze its chosen
+//! no normal-finish proof. An external owner may instead witness the final end
+//! after its Popen poll observes exit; this never establishes pending release.
+//! The Python reader uses ordered pread on coherent Linux x86_64 MAP_SHARED
+//! page-cache pages, relying on aligned stores and x86 store ordering; this is
+//! explicitly not a portable acquire-load implementation.
+//! A live copy must freeze its chosen
 //! end/flags, copy only that prefix, and recheck sticky flags after copying.
 //!
 //! First JSON frame is {kind:"header",schema:"zl4-live-evidence",version:1,

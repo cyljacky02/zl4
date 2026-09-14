@@ -125,6 +125,7 @@ pub const Shared = struct {
     stats: []metrics.Stats,
     evidence_dir: ?[]const u8 = null,
     run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
+    creator_gate: if (evidence_enabled) ?*@import("evidence_gate.zig").Gate else void = if (evidence_enabled) null else {},
 };
 
 // ---------------------------------------------------------------------------

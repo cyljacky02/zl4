@@ -38,7 +38,8 @@
 //! NIC produces a plausible number and no error.
 
 const std = @import("std");
-const linux = std.os.linux;
+const health = @import("actor_health.zig");
+const linux = health.sys;
 const posix = std.posix;
 const requestEvidence = @import("request_evidence.zig");
 const requestPayload = requestEvidence.payload;
@@ -57,7 +58,9 @@ var buf: [IOBUF]u8 = undefined;
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
     var b: [512]u8 = undefined;
     const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch "error\n";
-    _ = linux.write(2, s.ptr, s.len);
+    health.failure("fatal");
+    health.event("finish", "fatal");
+    _ = std.os.linux.write(2, s.ptr, s.len);
     linux.exit(1);
 }
 
@@ -65,7 +68,7 @@ const OutputSink = struct {
     fd: i32,
 
     pub fn write(self: OutputSink, bytes: []const u8) !usize {
-        const rc = linux.write(self.fd, bytes.ptr, bytes.len);
+        const rc = std.os.linux.write(self.fd, bytes.ptr, bytes.len);
         return switch (linux.errno(rc)) {
             .SUCCESS => rc,
             .INTR => error.Interrupted,
@@ -685,7 +688,13 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
     var errors: u64 = setup_errors;
     const t0 = nowNs();
 
+    defer health.snapshot(errors, completed, 0);
     while (true) {
+        defer if (health.active != null) {
+            var unfinished: u64 = 0;
+            for (conns) |c| { if (c.fd >= 0) unfinished += 1; }
+            health.snapshot(errors, completed, unfinished);
+        };
         const at = nowNs();
         if (!request_trace.shouldContinue(at)) break;
         var wait_ms: i32 = 200;
@@ -1024,9 +1033,9 @@ const BurstConn = struct {
 fn selfCpuNs() u64 {
     const fd = linux.openat(linux.AT.FDCWD, "/proc/self/schedstat", .{ .ACCMODE = .RDONLY }, 0);
     if (linux.errno(fd) != .SUCCESS) return 0;
-    defer _ = linux.close(@intCast(fd));
+    defer _ = std.os.linux.close(@intCast(fd));
     var b: [128]u8 = undefined;
-    const n = linux.read(@intCast(fd), &b, b.len);
+    const n = std.os.linux.read(@intCast(fd), &b, b.len);
     if (linux.errno(n) != .SUCCESS) return 0;
     var it = std.mem.tokenizeScalar(u8, b[0..n], ' ');
     const first = it.next() orelse return 0;
@@ -1036,7 +1045,7 @@ fn selfCpuNs() u64 {
 /// epoll_wait with a nanosecond timeout (kernel 5.11+): a 100 µs stagger
 /// cannot be paced by epoll_wait's millisecond one.
 fn epollPwait2(ep: i32, events: [*]linux.epoll_event, ts: *const linux.timespec) usize {
-    return linux.syscall6(.epoll_pwait2, @as(usize, @bitCast(@as(isize, ep))), @intFromPtr(events), MAX_EVENTS, @intFromPtr(ts), 0, 0);
+    return health.epollPwait2(ep, events, MAX_EVENTS, ts);
 }
 
 fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u64, gpa: std.mem.Allocator) !void {
@@ -1062,7 +1071,9 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
     var last_done: u64 = 0;
     var last_connect: u64 = t0;
 
+    defer health.snapshot(errors, done, nconns - done - errors);
     while (done + errors < nconns) {
+        defer health.snapshot(errors, done, nconns - done - errors);
         var now = nowNs();
         if (now >= deadline) break;
         // Issue every connect that is due. At stagger 0 that is all of them
@@ -1235,7 +1246,9 @@ fn runBulk(port: u16, nconns: usize, total: usize, gpa: std.mem.Allocator) !void
     const t0 = nowNs();
     var errors: u64 = 0;
 
+    defer health.snapshot(errors, done -| errors, nconns - done);
     while (done < nconns) {
+        defer health.snapshot(errors, done -| errors, nconns - done);
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 1000);
         if (linux.errno(n) != .SUCCESS) continue;
         if (n == 0 and nowNs() - t0 > 120_000_000_000) break;
@@ -1313,7 +1326,9 @@ fn runChurn(port: u16, parallel: usize, secs: u64, gpa: std.mem.Allocator) !void
     var errors: u64 = 0;
     const t0 = nowNs();
 
+    defer health.snapshot(errors, completed, parallel);
     while (nowNs() < deadline) {
+        defer health.snapshot(errors, completed, parallel);
         const n = linux.epoll_wait(ep, &events, MAX_EVENTS, 200);
         if (linux.errno(n) != .SUCCESS) continue;
         for (events[0..n]) |ev| {
@@ -1371,6 +1386,7 @@ fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
         const e = linux.errno(rc);
         if (e != .SUCCESS and e != .INPROGRESS and e != .AGAIN) break;
         opened += 1;
+        health.pending(opened);
         if (opened % 500 == 0) {
             var ts = linux.timespec{ .sec = 0, .nsec = 20_000_000 };
             var rem: linux.timespec = undefined;
@@ -1381,6 +1397,7 @@ fn runIdle(port: u16, nconns: usize, gpa: std.mem.Allocator) !void {
     var ts = linux.timespec{ .sec = 3, .nsec = 0 };
     var rem: linux.timespec = undefined;
     _ = linux.nanosleep(&ts, &rem);
+    health.event("state", "idle_hold_connects_unverified");
     out("idle: {d} connections held", .{opened});
     // Hold until killed.
     while (true) {
@@ -1501,6 +1518,7 @@ fn classifyBad(conns: []SlowConn, total: usize, victim: usize) void {
 
 fn failConn(c: *SlowConn, errors: *u64, done: *usize) void {
     errors.* += 1;
+    health.failure("workload");
     _ = linux.close(c.fd);
     c.fd = -1;
     done.* += 1;
@@ -1516,6 +1534,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
     if (end == .fin) {
         var storage: [4096]u8 = undefined;
         var writer = std.Io.Writer{ .buffer = &storage, .vtable = &.{ .drain = outputDrain } };
+        if (health.active != null) return @import("fin_backend.zig").runClient(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer);
         return finLinux.run(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer);
     }
     const PRE: usize = 128 << 10;
@@ -1542,7 +1561,9 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
     // and is expected to be killed by its driver well before this.
     const deadline = t0 + 300 * 1_000_000_000;
 
+    defer health.snapshot(errors, done -| errors, nconns - done);
     while (done < nconns) {
+        defer health.snapshot(errors, done -| errors, nconns - done);
         const now = nowNs();
         if (now > deadline) {
             errors += nconns - done;
@@ -1590,10 +1611,12 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                     _ = linux.close(c.fd);
                     c.fd = -1;
                     done += 1;
+                    health.event("state", "intentional_reset");
                 },
                 .hold => {
                     c.held = true;
                     held += 1;
+                    health.event("state", "intentional_hold");
                     // Deleted, not masked to 0: EPOLLERR/EPOLLHUP are
                     // delivered regardless of the mask, so once the proxy
                     // reaps the connection a masked fd would busy-spin the
@@ -1641,6 +1664,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                         if (b != pat(idx, c.got + j)) {
                             c.corrupt += 1;
                             if (c.first_bad == std.math.maxInt(u64)) {
+                                health.failure("corruption");
                                 c.first_bad = c.got + j;
                                 const take = @min(@as(usize, 32), r - j);
                                 @memcpy(c.bad_actual[0..take], buf[j..][0..take]);
@@ -1651,6 +1675,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                     c.got += r;
                     if (c.stall_until == 0 and c.got >= PRE) {
                         c.stall_until = nowNs() + stall_ms * 1_000_000;
+                        health.event("state", "intentional_read_pause");
                         break;
                     }
                 }
@@ -2096,6 +2121,8 @@ test "slow completion clusters use a transitive 100ms gap" {
     try std.testing.expectEqual(@as(usize, 3), clusterEnd(&samples, 0));
 }
 
+test { _ = @import("health_producer_test.zig"); }
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -2103,7 +2130,34 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    const mode = args.next() orelse die("usage: bench <server|rr|bulk|churn|idle|burst|slowread|zcslots> <[host:]port> ...", .{});
+    var leading: [5][]const u8 = undefined;
+    leading[0] = args.next() orelse die("usage: bench [--health-journal <path>] <mode> <[host:]port> ...", .{});
+    var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
+    for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
+    if (leading_count == 3) {
+        if (args.next()) |gate_flag| {
+            if (!std.mem.eql(u8, gate_flag, "--measurement-gate-fd")) die("unknown leading option", .{});
+            leading[3] = gate_flag;
+            leading[4] = args.next() orelse die("missing measurement gate fd", .{});
+            leading_count = 5;
+        }
+    }
+    const leading_options = health.parseLeading(leading[0..leading_count]) catch die("invalid health journal arguments", .{});
+    const mode = leading_options.mode;
+    var journal: health.Journal = .{};
+    if (leading_options.path) |path| {
+        journal = health.Journal.open(path, mode) catch |err| die("health journal: {s}", .{@errorName(err)});
+        health.active = &journal;
+    }
+    if (leading_options.gate_fd) |gate_fd| {
+        health.waitGate(gate_fd, 60_000) catch |err| die("measurement gate: {s}", .{@errorName(err)});
+        _ = std.os.linux.close(gate_fd);
+    }
+    defer {
+        health.event("finish", "return");
+        health.active = null;
+        journal.closeJournal();
+    }
 
     const target = parseTarget(args.next() orelse die("missing [host:]port", .{}));
     g_addr = target.addr;
