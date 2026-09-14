@@ -21,6 +21,7 @@ A7_CONFIG_FIELDS = ("workers", "buffers", "buffer_size", "recv_high", "zerocopy"
                     "recv_bundle", "drain_timeout_ms", "idle_timeout_s", "sq_entries", "so_sndbuf",
                     "so_rcvbuf")
 ROLLBACK_OPERATIONS = ("rollback-off", "rollback-four")
+ROLLBACK_EXPECTED_FIELDS = ("slots",) + A7_CONFIG_FIELDS
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,8 @@ def verify_startup(spec: ReplacementSpec, pid: int) -> dict:
         raise ValueError("replacement process provenance schema mismatch")
     if proc.get("run_id") is None:
         raise ValueError("replacement run identity unavailable")
+    if proc.get("run_id_errno") is not None or proc.get("run_id_error") is not None:
+        raise ValueError("replacement run identity contradictory")
     rid = run_id_bytes(proc["run_id"])
     if rid == spec.old_run_id:
         raise ValueError("replacement reports the replaced process's run identity")
@@ -165,6 +168,9 @@ def check_rollback_compatibility(operation: str, *, old_view: dict, old_executab
         if not isinstance(hashed, str) or not hashed.startswith("sha256:"):
             raise ValueError("old artifact hashes must be sha256:<hex>")
     expected = spec.expected_config
+    missing = [key for key in ROLLBACK_EXPECTED_FIELDS if key not in expected]
+    if missing:
+        raise ValueError("rollback expected config must declare every effective field: " + ",".join(missing))
     if expected["slots"] not in (4, 8):
         raise ValueError("expected replacement slot layout is not a contender layout")
     checks = {"operation": operation, "old_slots": old_view["slots"], "expected_slots": expected["slots"],
@@ -195,5 +201,12 @@ def check_rollback_compatibility(operation: str, *, old_view: dict, old_executab
             raise ValueError("rollback-four must keep the configuration source")
         if expected["zerocopy_min"] != old_view["zerocopy_min"]:
             raise ValueError("rollback-four must keep the zero-copy threshold")
+    # A rollback changes exactly one thing. Every other effective field must
+    # be declared equal to the replaced process's view, so a "rollback-off"
+    # cannot also move idle_timeout, recv_high or buffers.
+    allowed_to_differ = {"zerocopy", "zerocopy_min"} if operation == "rollback-off" else {"slots"}
+    for key in ROLLBACK_EXPECTED_FIELDS:
+        if key not in allowed_to_differ and expected[key] != old_view[key]:
+            raise ValueError("rollback must keep %s unchanged" % key)
     checks["pending_release"] = "not-claimed"
     return checks

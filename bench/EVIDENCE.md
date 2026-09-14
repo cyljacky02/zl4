@@ -801,8 +801,11 @@ liveness and synthetic heartbeat have no healthy conversion. Optional capture
 `--health-statements <JSONL>` and `--creator-snapshot <worker JSONL>` inputs are
 archived as `health-source.jsonl` and `creator-source.jsonl` before joining.
 These input interfaces do not produce or authenticate their own source data.
-Actual proxy/generator/backend health sources remain **implementation_missing**;
-there is no claim a forged statement or collector heartbeat validates them.
+Actual proxy/generator/backend health sources are now produced by the
+`--health-journal` actor producer and decoded by the runner (see "Current
+Step 2B integration status"); this CLI path itself still accepts only
+file-based statements, and there is no claim a forged statement or collector
+heartbeat validates anything.
 
 Creator pairing uses native setup entry/exit, resolved lifetime and per-lifetime
 sequence. Existing worker snapshot ID/event links, creator TID, raw syscall
@@ -817,8 +820,9 @@ Only an injected trusted adapter can authenticate; the CLI supplies none.
 Declarations, hashes and `/proc/1` do not authenticate anything. No capability
 bypass Boolean or kernel security-hook result is derived.
 
-The real proxy live-publication adapter also remains **implementation_missing**
-under the current external-only scope. No A6 dummy publisher was added. There
+The real proxy live publication (`src/evidence_live.zig`, `worker-<n>.live`)
+is consumed by the runner through the strict live reader; this CLI path has
+no live input of its own. No A6 dummy publisher was added. There
 is no A7 admission, Task 4 readiness, host qualification or live Linux result.
 Portable Python discovery and existing `zig build test-collect` each executed
 89 tests with zero skips on this Windows host. These include injected join,
@@ -865,8 +869,10 @@ binary's build fingerprint; the runner replaces each declared hash with the hash
 of the running image, records the proxy's observed run identity from its own
 `process.json`, derives the effective configuration from the proxy's
 `effective-config.json` (which now also records the compiled `slots` and
-`evidence_events`, additive within schema version 1 under ADR-0025's single
-in-repo consumer rule), publishes `declared`/`armed`/`started`/`stopped`, freezes
+`evidence_events`, additive within schema version 1; ADR-0025's single
+in-repo consumer rule was written for `zl4-evidence` and is applied to this
+second evidence-only schema by the same reasoning, with `startup_config.py`
+and the runner as its only consumers), publishes `declared`/`armed`/`started`/`stopped`, freezes
 every retained runner output as raw and lets the classifier decide. Only a
 generator's own armed version-3 RR export (sliced verbatim from its stdout into
 `<actor>.rr-evidence`) claims a key, A8; every other artifact is retained
@@ -881,9 +887,13 @@ aborts the attempt with a causal code (`harness.preflight_failed`,
 A recovery row must require `a6.hardstop_history` for the proxy (§4); since no
 typed A6 verifier exists, every such attempt classifies `invalid` in this
 slice, and the runner's separate recovery report is an observation, not a
-verdict. Files written by the replacement or the recovery supervisor are
-attributed to the collector as producer because arming predates the
-replacement; the replacement's identity is in its startup proof.
+verdict. Files the replacement proxy wrote (its evidence directory, its captured
+streams) name `<proxy>-replacement` as producer; arming predates the swap, so
+the store records that producer as unknown to the roster
+(`provenance.actor_identity_mismatch`, invalid). That reason is truthful, and
+how post-swap actors should be represented in arming is an open A7 decision
+that must be settled before any Task 4 recovery row. Files the recovery
+supervisor wrote are the collector's.
 
 Two runner defects this integration corrected: the runner looked for
 `<actor>.live` where the proxy writes `worker-<n>.live`, and it never adapted
@@ -893,11 +903,16 @@ unconditional. Requests observed outside the declared measurement window are
 excluded from joins and counted in `runner-gaps.json`; the complete export is
 retained raw.
 
-`test.yml` builds the CLI and runs the Python suite with `ZL4_VALIDATION_CLI`
-set, so the cross-language round trip (Python-built typed values through the
-Zig store, classifying `pass` for a clean fixture and `invalid` for a
-reserved-key artifact) executes on Linux and a skip fails the job. Locally on
-Windows the CLI cross-compiles and its Linux fixtures skip.
+`test.yml` runs the store and CLI Linux fixtures as required steps that fail
+on any skip, then builds the CLI and runs the Python suite with
+`ZL4_VALIDATION_CLI` set, so the cross-language round trip (Python-built typed
+values through the Zig store, classifying `pass` for a clean fixture and
+`invalid` for a reserved-key artifact) is configured to execute on Linux and
+both a skip and its absence fail the job; exact-HEAD run identities belong in
+the PR record, not here. Locally on Windows the CLI cross-compiles and its
+Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
+perf decode before any join; a portable wiring fixture pins that order and
+that the decode result, not the capture record, reaches the joins.
 
 ### Validation-runner rollback operations
 
@@ -921,10 +936,14 @@ production policy: `rollback-off` keeps the executable and compiled layout and
 disables future zero-copy through a changed configuration
 (`zerocopy_min 0`); `rollback-four` keeps the configuration and returns an
 eight-slot process to the cohort's accepted four-slot artifact with the same
-threshold. Both are checked against the plan before anything starts and again
-against the observed effective view before the swap. The swap uses the
-silent-peer +15/+30 bound as a harness deadline for rollback; the contract
-states none. Pending references are retained as `unknown`; nothing infers
+threshold. A rollback changes exactly one thing: the declared expected
+configuration must cover every effective field and equal the replaced
+process's view except the one the operation changes. Both are checked against
+the plan before anything starts and again against the observed effective view
+before the swap. The swap uses the silent-peer +15/+30 bound as a harness
+deadline for rollback; the contract states none and `RollbackParams` carries
+none, so that bound is **not row-precommitted** and a contract amendment (§4)
+is needed before a rollback row's timing can be judged. Pending references are retained as `unknown`; nothing infers
 release from process death, and neither operation claims immediate release of
 already pending pins. `recover_from_live` now requires the typed proof; the
 injected `supervise_recovery` seam keeps `test-seam-only` for lifecycle
@@ -972,7 +991,9 @@ selection/notification snapshots, TCP state snapshots, deterministic opcode
 forcing, pause/receive attribution beyond
 these transition snapshots, complete
 mode-wide generator/deadline records, strict FIN/EOF fixtures,
-manifest/milestone capture, and verdict classification remain unimplemented.
+and complete per-row lifecycle reconciliation remain unimplemented;
+manifest/milestone capture and per-attempt verdict classification now run
+through the A7 store (above), with only A8 verifiable in production.
 The `rr` request trace covers generator-side request attribution; A5's
 portable collector join now defines the external proxy/backend/generator/
 collector CPU and health semantics. Runtime collection for other generator

@@ -34,10 +34,17 @@ def effective(slots=8, zerocopy_min=16384, idle_ms=60000, listeners=None, **over
     return cfg
 
 
+def full_expected(slots=8, zerocopy_min=0, **extra):
+    """Every effective field a rollback must declare, from the old view."""
+    view = dict(a7_config(effective_view(effective(slots=8, zerocopy_min=16384))), slots=slots,
+                zerocopy_min=zerocopy_min, zerocopy=zerocopy_min != 0)
+    view.update(extra)
+    return view
+
+
 def spec(executable=NEW, config=CONF_B, slots=8, zerocopy_min=0, old_run_id=bytes(RID), **extra):
     return ReplacementSpec(Path("/nonexistent/zl4"), executable, Path("/nonexistent/conf"), config,
-                           Path("/nonexistent/evidence"), {"slots": slots, "zerocopy_min": zerocopy_min, **extra},
-                           old_run_id)
+                           Path("/nonexistent/evidence"), full_expected(slots, zerocopy_min, **extra), old_run_id)
 
 
 class EffectiveViewTests(unittest.TestCase):
@@ -138,6 +145,23 @@ class RollbackCompatibilityTests(unittest.TestCase):
                                          spec=spec(executable=FOUR, config=CONF_A, slots=4, zerocopy_min=16384),
                                          four_slot_sha256=FOUR)
 
+    def test_rollback_changes_exactly_one_thing(self):
+        with self.assertRaisesRegex(ValueError, "declare every effective field"):
+            check_rollback_compatibility("rollback-off", old_view=self.old(), old_executable_sha256=OLD,
+                                         old_config_sha256=CONF_A,
+                                         spec=ReplacementSpec(Path("x"), OLD, Path("c"), CONF_B, Path("e"),
+                                                              {"slots": 8, "zerocopy_min": 0}, bytes(RID)),
+                                         four_slot_sha256=FOUR)
+        with self.assertRaisesRegex(ValueError, "keep idle_timeout_s unchanged"):
+            check_rollback_compatibility("rollback-off", old_view=self.old(), old_executable_sha256=OLD,
+                                         old_config_sha256=CONF_A, spec=spec(executable=OLD, config=CONF_B, slots=8, idle_timeout_s=30),
+                                         four_slot_sha256=FOUR)
+        with self.assertRaisesRegex(ValueError, "keep recv_high unchanged"):
+            check_rollback_compatibility("rollback-four", old_view=self.old(), old_executable_sha256=OLD,
+                                         old_config_sha256=CONF_A,
+                                         spec=spec(executable=FOUR, config=CONF_A, slots=4, zerocopy_min=16384, recv_high=1),
+                                         four_slot_sha256=FOUR)
+
     def test_unknown_operation_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unsupported rollback operation"):
             check_rollback_compatibility("silent-peer", old_view=self.old(), old_executable_sha256=OLD,
@@ -189,6 +213,10 @@ class LinuxStartupProofTests(unittest.TestCase):
                 (other / "process.json").write_text(json.dumps({"schema": "zl4-process-provenance", "version": 1, "run_id": None, "run_id_errno": 38}))
                 (other / "effective-config.json").write_text((evidence / "effective-config.json").read_text())
                 with self.assertRaisesRegex(ValueError, "run identity unavailable"):
+                    verify_startup(ReplacementSpec(exe, sha256(exe), config, sha256(config), other,
+                                                   {"slots": 4, "zerocopy_min": 0}, bytes(range(16))), child.pid)
+                (other / "process.json").write_text(json.dumps({"schema": "zl4-process-provenance", "version": 1, "run_id": list(range(16, 32)), "run_id_errno": 38}))
+                with self.assertRaisesRegex(ValueError, "run identity contradictory"):
                     verify_startup(ReplacementSpec(exe, sha256(exe), config, sha256(config), other,
                                                    {"slots": 4, "zerocopy_min": 0}, bytes(range(16))), child.pid)
             finally:

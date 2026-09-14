@@ -105,14 +105,15 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
                        actor("b1", "backend", None, 10), actor("b2", "backend", None, 11)]}
     if operation != "capture":
         plan.update(host_reference_authenticated=True, swap_at_s=5)
+        config = plan["validation"]["row_specs"][0]["config"]
         if operation == "rollback-off":
             plan["replacement"] = {"executable": "/opt/zl4", "executable_sha256": PROXY8, "config_source": "/etc/zl4-off.conf",
                                    "config_sha256": CONF_OFF, "argv": ["/opt/zl4", "-c", "/etc/zl4-off.conf"],
-                                   "expected_config": {"slots": 8, "zerocopy_min": 0}}
+                                   "expected_config": dict(config, slots=8, zerocopy=False, zerocopy_min=0)}
         else:
             plan["replacement"] = {"executable": "/opt/zl4-four", "executable_sha256": PROXY4, "config_source": "/etc/zl4.conf",
                                    "config_sha256": CONF, "argv": ["/opt/zl4-four", "-c", "/etc/zl4.conf"],
-                                   "expected_config": {"slots": 4, "zerocopy_min": 16384}}
+                                   "expected_config": dict(config, slots=4)}
     return plan
 
 
@@ -200,6 +201,17 @@ class RunnerContractTests(unittest.TestCase):
         plan["actors"][0]["config_source"] = "/etc/other.conf"
         self.rejects(plan, "config_source")
 
+    def test_actor_ids_cannot_shadow_runner_artifacts(self):
+        for name in ("collector", "perf", "worker-0", "recovery", "process", "live-x"):
+            plan = base()
+            plan["actors"][4]["actor_id"] = name
+            plan["actors"][2]["backend_id"] = plan["actors"][2]["listener"] = name
+            with self.subTest(name):
+                self.rejects(plan, "collides with a runner artifact")
+        plan = base()
+        plan["settle_s"] = 5.0
+        self.rejects(plan, "contract 5s settle")
+
     def test_roster_rules_are_retained(self):
         plan = base()
         plan["actors"] = plan["actors"][:3]
@@ -256,6 +268,12 @@ class RunnerContractTests(unittest.TestCase):
         plan = base("rollback-off")
         plan["swap_at_s"] = 4
         self.rejects(plan, "precommitted swap time")
+        plan = base("rollback-off")
+        plan["replacement"]["expected_config"]["idle_timeout_s"] = 30
+        self.rejects(plan, "keep idle_timeout_s unchanged")
+        plan = base("rollback-off")
+        del plan["replacement"]["expected_config"]["recv_high"]
+        self.rejects(plan, "declare every effective field")
 
     def test_rollback_four_returns_from_eight_to_the_accepted_four_slot_artifact_unchanged_config(self):
         plan = base("rollback-four")
@@ -285,6 +303,10 @@ class RunnerContractTests(unittest.TestCase):
         self.assertEqual(artifact_metadata("v1.stdout", plan, rr), ("v1", ["v1"], "none", "evidence", []))
         self.assertEqual(artifact_metadata("b2.health", plan, rr), ("b2", ["b2"], "monotonic", "evidence", []))
         self.assertEqual(artifact_metadata("recovery/recovery.jsonl", plan, rr), ("collector", ["p"], "monotonic", "evidence", []))
+        self.assertEqual(artifact_metadata("replacement-evidence/process.json", plan, rr),
+                         ("p-replacement", ["p", "p-replacement"], "none", "evidence", []))
+        self.assertEqual(artifact_metadata("recovery/replacement.stderr", plan, rr),
+                         ("p-replacement", ["p", "p-replacement"], "none", "evidence", []))
         self.assertEqual(artifact_metadata("perf.data", plan, rr), ("collector", ["collector"], "none", "evidence", []))
         for relative in ("events.jsonl", "observations.jsonl", "cpu-intervals.jsonl", "v2.stdout"):
             with self.subTest(relative):
