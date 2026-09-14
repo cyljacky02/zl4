@@ -441,6 +441,14 @@ class CaptureTests(unittest.TestCase):
                 for key, value in expected.items():
                     self.assertEqual(intervals.field(row, key), value)
 
+    def test_both_modules_agree_on_which_events_are_derived_only(self):
+        # The two modules deliberately do not import each other, so the tuple
+        # is duplicated. Drift would be silent and would re-open the whole
+        # class: an event in one copy but not the other gets no derived text
+        # from the join side and no `underivable-rendering` either, so its
+        # comm is read as the field it names, gap-free.
+        self.assertEqual(capture.DERIVED_ONLY, intervals.DERIVED_ONLY)
+
     def test_the_offline_join_reads_the_same_text_as_the_collector(self):
         # `capture.trace_fields` and `intervals.payload` are the same rule in
         # two modules that deliberately do not import each other.

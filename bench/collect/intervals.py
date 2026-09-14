@@ -16,13 +16,15 @@ def payload(event):
     lead with a comm or filename the observed process chose, so reading the
     rendering directly would let that field shadow the declared one after it.
     A record `capture.parse_event` could not derive therefore yields nothing.
-    That is only fail-closed where a missing field costs something: in the
-    switch chain's per-CPU report it does, but the lifetime barriers, the
-    newborn scan and the off-CPU transition map read a missing field as
-    "nothing happened", which is favourable, so `cpu_intervals` reports any
-    such record as `underivable-rendering` rather than letting its absence
-    mean nothing -- wherever and on whatever CPU it sits, since those
-    consumers are bounded by neither.
+    That is only fail-closed where a missing field costs something, and only
+    the switch chain's per-CPU report qualifies. Five consumers read a missing
+    field as "nothing happened", which is favourable: the lifetime barrier
+    scan, the newborn scan, the off-CPU transition map that drives migration,
+    the fork-descendant `actor_tids` propagation that raises
+    `unplanned-actor-thread`, and the wakeup scan. So `cpu_intervals` reports
+    any such record as `underivable-rendering` rather than letting its absence
+    mean nothing -- wherever and on whatever CPU it sits, since none of those
+    five is bounded by either.
     """
     derived = event.get("canonical_fields")
     if derived:
@@ -263,17 +265,19 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                 gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
-        # Gated on neither the measurement window nor a CPU, because no
-        # consumer this protects is. The lifetime barrier scan spans the whole
-        # procfs bracket, which extends past both ends of the window; the
-        # newborn scan has no lower bound; and the off-CPU transition map is
-        # built from switches on every CPU, so it drives migration and
-        # `row-cpu-violation` from records the per-CPU `malformed-switch`
-        # cannot speak for -- `relevant_gap` drops that one whenever its CPU is
-        # outside the row's assignment, which is exactly where a suppressed
-        # migration would hide. Suppressing a payload is fail-closed only where
-        # a missing field costs something, and in each of these scans a missing
-        # field reads as "nothing happened", which is favourable.
+        # Gated on neither the measurement window nor a CPU, because none of
+        # the five consumers this protects is. The lifetime barrier scan spans
+        # the whole procfs bracket, which extends past both ends of the window;
+        # the newborn scan and the fork-descendant `actor_tids` propagation
+        # have no lower bound; the wakeup scan follows switch pairs that
+        # straddle `begin`; and the off-CPU transition map is built from
+        # switches on every CPU, so it drives migration and `row-cpu-violation`
+        # from records the per-CPU `malformed-switch` cannot speak for --
+        # `relevant_gap` drops that one whenever its CPU is outside the row's
+        # assignment, which is exactly where a suppressed migration would hide.
+        # Suppressing a payload is fail-closed only where a missing field costs
+        # something, and in each of these a missing field reads as "nothing
+        # happened", which is favourable.
         if event["event"] in DERIVED_ONLY and not payload(event):
             gaps.append(gap("underivable-rendering", begin, end,
                             event=event["event"], at_ns=event["monotonic_ns"],
