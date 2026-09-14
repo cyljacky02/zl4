@@ -172,16 +172,15 @@ class CoverageDomain:
         low, high = max(begin, self.begin_ns), min(end, self.end_ns)
         return (low, high) if low < high else None
 
-
-def covered_ns(intervals, domain):
-    """Nanoseconds of the domain covered by these already-admitted intervals."""
-    cursor, covered = domain.begin_ns, 0
-    for row in sorted(intervals, key=lambda row: row["begin_ns"]):
-        low, high = max(row["begin_ns"], cursor), min(row["end_ns"], domain.end_ns)
-        if high > low:
-            covered += high - low
-            cursor = high
-    return covered
+    def covered_by(self, intervals):
+        """Nanoseconds of this domain the intervals cover, merging overlap."""
+        cursor, covered = self.begin_ns, 0
+        for row in sorted(intervals, key=lambda row: row["begin_ns"]):
+            low, high = max(row["begin_ns"], cursor), min(row["end_ns"], self.end_ns)
+            if high > low:
+                covered += high - low
+                cursor = high
+        return covered
 
 
 def _assigned(assignment, pid, tid):
@@ -192,27 +191,68 @@ def _assigned(assignment, pid, tid):
     return identity
 
 
+def _bracket(identity, lifetimes, begin, end):
+    """The external observations admitting this identity over [begin, end].
+
+    `uncovered` and `contradicted` are both fatal here and are named apart,
+    because which one it was decides whether the collector failed to watch
+    or the evidence denied the claim.
+    """
+    status, resolved, refs = lifetimes.classify(identity["tid"], begin, end)
+    if status == BRACKETED and resolved == identity:
+        return refs
+    raise ValueError("producer lifetime over [%d, %d) is %s"
+                     % (begin, end, "bracketed to another identity"
+                        if status == BRACKETED else status))
+
+
 def _binding(assignment, lifetimes, pid, tid, begin, end):
-    identity = _assigned(assignment, pid, tid)
-    status, resolved, refs = lifetimes.classify(tid, begin, end)
-    if status != BRACKETED or resolved != identity:
-        raise ValueError("producer lifetime not externally bracketed in the declared domain: "
-                         + (status if resolved in (None, identity) else "other-identity"))
-    return refs
+    return _bracket(_assigned(assignment, pid, tid), lifetimes, begin, end)
 
 
-def _retract(lifetimes, assignment, tid, begin, end):
-    """Evidence outside the domain cannot admit a claim; it can still destroy one.
+def _retract(assignment, lifetimes, begin, end):
+    """Evidence that cannot admit a claim can still destroy one.
 
     Scanned over the journal's own span, whose ends are its first and last
-    frame. The actor's fork and exec precede its first frame and its exit
-    follows its last, so a barrier inside that span says the journal is not
-    one continuous task. Bounds are inclusive: a barrier landing on a frame's
-    own timestamp retracts, which can cost a run and cannot invent one.
+    frame, so it reaches well outside the declared domain. The actor's fork
+    and exec precede its first frame and its exit follows its last, so a
+    barrier inside that span says the journal is not one continuous task.
+    Bounds are inclusive: a barrier landing on a frame's own timestamp
+    retracts, which can cost a run and cannot invent one. Evidence outside
+    the journal's span is not scanned -- there is no claim out there to
+    destroy.
     """
-    found = lifetimes.contradictions(tid, assignment["identity"], begin, end)
+    identity = assignment["identity"]
+    found = lifetimes.contradictions(identity["tid"], identity, begin, end)
     if found:
-        raise ValueError("producer lifetime contradicted over the journal span: " + found[0]["reason"])
+        # The raised message is the whole retained record of the denial: the
+        # runner does not catch this, so the abort reason is what reaches the
+        # A7 attempt. Carry every finding's instant and source, not just a
+        # reason string.
+        raise ValueError("producer lifetime contradicted over the journal span: "
+                         + "; ".join("%s at %d (%s)" % (f["reason"], f["at_ns"],
+                                                        _source(f["source_refs"][0]))
+                                     for f in found))
+
+
+def _source(reference):
+    return "%s:%s" % (reference.get("file"), reference.get("line"))
+
+
+def _admit(observations, assignment, lifetimes, pid, tid, flags, domain):
+    """The shared tail of both decoders, in the order the three rules run.
+
+    The whole-row lifetime is demanded first and unconditionally, off the
+    assignment rather than off anything the wire said, so a journal that
+    emitted nothing cannot skip A5's row obligation by having no frames to
+    check. Retraction runs next over whatever span the journal does occupy.
+    Only then is anything admitted.
+    """
+    _bracket(assignment["identity"], lifetimes, domain.begin_ns, domain.end_ns)
+    if not observations:
+        return []
+    _retract(assignment, lifetimes, observations[0]["at"], observations[-1]["at"])
+    return _intervals(observations, assignment, lifetimes, pid, tid, flags, domain)
 
 
 def _intervals(observations, assignment, lifetimes, pid, tid, flags, domain):
@@ -296,14 +336,9 @@ def decode_actor(stream, assignment, epoch, lifetimes, domain):
                              "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
                              "ref": ref, "raw": row})
         previous = row
-    if not observations:
-        return []
-    tid = previous["tid"]
-    _retract(lifetimes, assignment, tid, observations[0]["at"], observations[-1]["at"])
-    # A5's whole-row lifetime obligation, asked once and independently of
-    # whether the journal wrote anything inside the row.
-    _binding(assignment, lifetimes, previous["pid"], tid, domain.begin_ns, domain.end_ns)
-    return _intervals(observations, assignment, lifetimes, previous["pid"], tid, flags, domain)
+    identity = assignment["identity"]
+    pid, tid = (previous["pid"], previous["tid"]) if previous else (identity.get("tgid"), identity.get("tid"))
+    return _admit(observations, assignment, lifetimes, pid, tid, flags, domain)
 
 
 def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
@@ -353,24 +388,10 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
                               ("SignalInterrupt", "CompletionQueueOvercommitted")),
                              "raw": row, "ref": ref})
         previous = row
-    if not observations:
-        return []
-    _retract(lifetimes, assignment, header["tid"], observations[0]["at"], observations[-1]["at"])
-    _binding(assignment, lifetimes, header["pid"], header["tid"], domain.begin_ns, domain.end_ns)
-    return _intervals(observations, assignment, lifetimes, header["pid"], header["tid"], flags, domain)
+    return _admit(observations, assignment, lifetimes, header["pid"], header["tid"], flags, domain)
 
 
-def clip(intervals, begin_ns, end_ns):
-    """Narrow already decoded and bracketed intervals; retain original brackets.
-
-    This is not where the evidence boundary lives. `decode_actor` takes a
-    `CoverageDomain` and admits nothing outside it, because a narrowing
-    applied after binding cannot relax what the binding already demanded
-    (ADR-0026). Use this only to view admitted intervals through a window
-    narrower than the domain they were admitted under.
-    """
-    if type(begin_ns) is not int or type(end_ns) is not int or not 0 <= begin_ns < end_ns:
-        raise ValueError("measurement bounds")
-    return [{**row, "begin_ns": max(begin_ns, row["begin_ns"]),
-             "end_ns": min(end_ns, row["end_ns"])} for row in intervals
-            if row["begin_ns"] < end_ns and row["end_ns"] > begin_ns]
+# `clip` is deliberately gone. It narrowed already-bound intervals after the
+# fact, which cannot relax what the binding already demanded, and leaving it
+# as an unused helper invites the boundary back to the wrong place. The
+# boundary is `CoverageDomain`, applied before binding (ADR-0026).

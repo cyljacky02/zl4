@@ -1062,32 +1062,45 @@ boundary lives. Contract §2 owes external attribution "for the whole row" and
 §5 owes health "covering the request"; neither owes anything over the
 producer's own process lifetime, which is what the decoder had been demanding.
 
-This unblocks a real abort. Every acquisition so far died at
-`ValueError: producer lifetime not externally bracketed`, raised over the
-journal's own span: `capture.record` samples procfs once before the `perf`
-spawn and then every 50 ms, while an actor writes its first health frame
-within microseconds of `execve`, so the first frame always precedes the first
-observation of that thread. That the relaxed domain carries the pipeline past
-health attribution is **predicted from the sampling cadence, not observed** —
-no run has reached measurement.
+This unblocks a real abort, and the abort is a retained artifact rather than
+a recollection: `acq-run-5/acq/acquisition/acquisition-result.json` in the
+acquisition evidence archive (kept outside any worktree) has
+`error: "ValueError: producer lifetime not externally bracketed"`, and that
+run's A7 attempt carries the same string among its abort reasons. It was
+raised over the journal's own span: `capture.record` samples procfs once
+before the `perf` spawn and then every 50 ms, while an actor writes its first
+health frame within microseconds of `execve`, so the first frame always
+precedes the first observation of that thread. That the relaxed domain
+carries the pipeline past health attribution is **predicted from the sampling
+cadence, not observed** — no run has reached measurement.
 
 Four rules hold the boundary, and each exists to stop clipping earlier from
 reading favourably:
 
 - The producer thread's identity must be externally bracketed across the
-  **complete declared row**, asked once, whether or not the journal emitted
-  anything inside it.
+  **complete declared row**. It is asked off the assignment, before anything
+  the wire said and before the empty-journal early return, so a producer that
+  emitted no frames cannot discharge the obligation by having nothing to
+  check.
 - Each admitted extent is separately bound after intersection. Pairs with no
   extent inside the domain are not admitted at all.
 - The journal's **full span** is scanned for contradiction, and a hit raises
-  wherever it sits. Out-of-row evidence cannot admit a claim; it can still
-  destroy one.
-- An actor contributing **zero** admitted intervals across the row is a
-  blocking runner gap, `actor-health-absent-in-row`; a shortfall short of
-  silence is the retained note `actor-health-partial-row-coverage` and is
-  left to `validate_requests`, which still fails each uncovered request
-  closed. The domain is declared by the plan and never derived from what a
-  producer emitted, so an empty journal cannot shrink what is owed.
+  wherever it sits, carrying each finding's instant and source file/line into
+  the abort reason. Out-of-row evidence cannot admit a claim; it can still
+  destroy one. Nothing earlier or later than every frame is scanned: there is
+  no admitted claim out there to destroy, and this is not a full-capture
+  audit of the thread.
+- Absence and shortfall were **already** fail-closed and remain so through
+  the same two gates: `join_request` emits a blocking `health-coverage-
+  missing` gap for every uncovered sub-span of the row per assignment, which
+  `emit_joins` forwards and `acquire` puts in `blockers`, and
+  `validate_requests` fails each request closed unless health covers it end
+  to end. Narrowing the binding domain touches neither. The runner therefore
+  adds no second blocker on the same fact; it records which producer fell
+  short and by how much, as the notes `actor-health-absent-in-row` and
+  `actor-health-partial-row-coverage`. The domain is declared by the plan and
+  never derived from what a producer emitted, so an empty journal cannot
+  shrink what is owed.
 
 `Lifetimes.resolve` returned one null answer to four different questions — no
 bracketing pair, a fork/exec/exit barrier, a conflicting observation, and two
@@ -1110,7 +1123,12 @@ obligation that `cpu_intervals` already carries over the same window and is
 untouched. The runner still selects an actor's assignment by
 `startswith(actor_id + ":")`, the actor's first TID rather than the one that
 wrote the journal; it fails loudly rather than silently and is left to its
-own change.
+own change. And the proxy — the object under test, named alongside the
+generators and backends in §5 — is not decoded through this path at all:
+`join_capture` skips `role == "proxy"` and `decode_proxy` has no production
+caller, the proxy's evidence arriving as the A6 live journal instead. The
+coverage rules above therefore bind the actors this path decodes, not the
+proxy. That predates this change and is neither widened nor narrowed by it.
 
 ## Current Step 2B integration status
 
@@ -1207,7 +1225,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 311 tests with 14 Linux-only skips.
+Windows host the portable suite is 315 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
