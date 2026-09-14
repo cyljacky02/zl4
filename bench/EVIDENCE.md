@@ -1086,12 +1086,15 @@ reading favourably:
   check.
 - Each admitted extent is separately bound after intersection. Pairs with no
   extent inside the domain are not admitted at all.
-- The journal's **full span** is scanned for contradiction, and a hit raises
-  wherever it sits, carrying each finding's instant and source file/line into
-  the abort reason. Out-of-row evidence cannot admit a claim; it can still
-  destroy one. Nothing earlier or later than every frame is scanned: there is
-  no admitted claim out there to destroy, and this is not a full-capture
-  audit of the thread.
+- The span of the frames the decoder timestamps — first to last actor frame,
+  or first to last proxy *health* frame — is scanned for contradiction, and a
+  hit raises wherever it sits, carrying each finding's instant and source
+  file/line into the abort reason. Out-of-row evidence cannot admit a claim;
+  it can still destroy one. Nothing outside that span is scanned, and a proxy
+  wire with no health frame has no span at all: the whole-row bracket then
+  catches the denial and reports its own instants and sources, so no denial
+  is reduced to a bare status word. This is not a full-capture audit of the
+  thread.
 - Absence and shortfall were **already** fail-closed and remain so through
   the same two gates: `join_request` emits a blocking `health-coverage-
   missing` gap for every uncovered sub-span of the row per assignment, which
@@ -1131,7 +1134,7 @@ absent a counter, so per-request component health stays `unestablished`
 however complete the coverage. Nor does unblocking the decode unblock the
 row: `join_request` keys health on an assignment's exact identity and
 iterates every assignment the plan enrols — one per thread of every actor,
-plus the proxy and the collector — while `join_capture` decodes health only
+the proxy included, plus the collector — while `join_capture` decodes health only
 for non-proxy actors and only for the assignment matching
 `startswith(actor_id + ":")`, the actor's first TID. Every other assignment
 receives no health rows and contributes a full-row `health-coverage-missing`
@@ -1244,7 +1247,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 317 tests with 14 Linux-only skips.
+Windows host the portable suite is 318 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

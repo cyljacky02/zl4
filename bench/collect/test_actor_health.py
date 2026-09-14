@@ -155,7 +155,7 @@ class ActorHealthTests(unittest.TestCase):
     def test_assignment_identity_is_checked_outside_the_domain_too(self):
         wrong = copy.deepcopy(ASSIGNMENT)
         wrong["identity"]["start_ticks"] += 1
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "bracketed to another identity"):
             decode_actor(wire([actor()]), wrong, EPOCH, lifetimes(), DOMAIN)
         # A frame naming a task the assignment does not describe is rejected
         # wherever it sits, with no external observation consulted at all.
@@ -196,8 +196,10 @@ class ActorHealthTests(unittest.TestCase):
                          lifetimes(brackets=brackets, extra=(observation(200, 201, start_ticks=1000),)),
                          CoverageDomain(20, 25))
         # Inside the bracket the row is admitted through, the same
-        # unreadable instant does undermine what the bracket asserts.
-        with self.assertRaises(ValueError):
+        # unreadable instant does undermine what the bracket asserts -- and
+        # it is an absence, so the bracket reports the denial came from
+        # outside the interval rather than inventing an instant for it.
+        with self.assertRaisesRegex(ValueError, "contradicted: denied from outside this interval"):
             decode_actor(journal, ASSIGNMENT, EPOCH,
                          lifetimes(brackets=brackets,
                                    extra=(observation(30, 31, identity_consistent=False),)),
@@ -243,6 +245,19 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
                          lifetimes(brackets=((15, 16), (34, 35)), events=barrier),
                          CoverageDomain(20, 30))
+
+    def test_a_proxy_wire_with_no_health_rows_still_names_its_denial(self):
+        # The retract scan spans the frames the decoder timestamps, and a
+        # proxy wire carrying no health frame has none. The whole-row bracket
+        # is what catches it, so the bracket must report the denial's instant
+        # and source itself rather than a bare status word.
+        header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "pid": 42, "tid": 43}
+        barrier = [event(50, "pid=43", name="sched:sched_process_exit")]
+        with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 50 \(script.stdout:50\)"):
+            decode_proxy(wire([header, {"kind": "event"}], PROXY_MAGIC), ASSIGNMENT,
+                         list(range(16)), 0, lifetimes(events=barrier), DOMAIN)
 
     def test_a_proxy_header_naming_another_task_is_rejected_without_health_rows(self):
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
