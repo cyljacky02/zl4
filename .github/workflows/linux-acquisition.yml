@@ -195,6 +195,10 @@ jobs:
           exec > >(tee "$RUNNER_TEMP/acq/plan.log") 2>&1
           set -x
           cp .github/acquisition/zl4.conf "$RUNNER_TEMP/zl4.conf"
+          # The A7 store root is operator-supplied: validation_cli.openRoot
+          # opens it `must_exist` and never creates it, so `create-run` against
+          # an absent root fails NotFound before any attempt is declared.
+          install -d -m 0700 "$RUNNER_TEMP/store"
           python3 -B .github/acquisition/make_plan.py \
             --proxy "$RUNNER_TEMP/proxy/bin/zl4" \
             --bench "$RUNNER_TEMP/bench" \
