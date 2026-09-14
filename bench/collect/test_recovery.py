@@ -12,8 +12,36 @@ from unittest.mock import patch
 
 try:
     from . import recovery
+    from .startup_config import ReplacementSpec
 except ImportError:
     import recovery
+    from startup_config import ReplacementSpec
+
+
+# A replacement fixture that writes the startup artifacts a real proxy writes
+# (a fresh random run identity, the effective config with the compiled layout)
+# before it listens, so the typed startup proof can be exercised against an
+# owned Python child. The bytes are synthetic; nothing here is proxy evidence.
+STARTUP_ECHO = (
+    "import json,os,socket,sys\n"
+    "port,evidence,slots=int(sys.argv[1]),sys.argv[2],int(sys.argv[3])\n"
+    "rid=list(os.urandom(16))\n"
+    "open(os.path.join(evidence,'process.json'),'x').write(json.dumps({'schema':'zl4-process-provenance','version':1,'run_id':rid}))\n"
+    "cfg={'schema':'zl4-effective-config','version':1,'run_id':rid,'slots':slots,'evidence_events':256,'workers':1,'buffers':8192,'buffer_size':32768,'sq_entries':1024,'recv_bundle':False,'drain_timeout_ms':60000,"
+    "'listeners':[{'proto':'tcp','idle_timeout_ms':60000,'recv_high':524288,'zerocopy_min':0,'rcvbuf':0,'sndbuf':65536}]}\n"
+    "open(os.path.join(evidence,'effective-config.json'),'x').write(json.dumps(cfg))\n"
+    "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    "s.bind(('127.0.0.1',port)); s.listen()\n"
+    "while True:\n c,a=s.accept()\n with c:\n  while True:\n   b=c.recv(4096)\n   if not b: break\n   c.sendall(b)\n")
+
+
+def startup_spec(root, evidence, expected, old_run_id):
+    config = root / "replacement.conf"
+    if not config.exists():
+        config.write_text("synthetic replacement configuration\n")
+    exe = Path(sys.executable).resolve()
+    return ReplacementSpec(exe, recovery.startup_sha256(exe), config, recovery.startup_sha256(config),
+                           evidence, expected, old_run_id)
 
 
 class Clock:
@@ -97,9 +125,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(signals[1]["attempted_ns"] - signals[0]["attempted_ns"], 15000000000)
         self.assertIsNone(signals[0]["delivery_ns"])
         milestones = result.report["milestones"]
-        self.assertEqual(set(milestones), {"old_exit", "replacement_bind", "readiness", "verified_exchange"})
+        self.assertEqual(set(milestones), {"old_exit", "replacement_bind", "startup_proof", "readiness", "verified_exchange"})
         self.assertLessEqual(milestones["old_exit"]["observed_ns"],
                              milestones["replacement_bind"]["bind_lower_bound_ns"])
+        self.assertLessEqual(milestones["replacement_bind"]["observed_ns"], milestones["startup_proof"]["begin_ns"])
+        self.assertLessEqual(milestones["startup_proof"]["observed_ns"], milestones["readiness"]["begin_ns"])
+        self.assertFalse(milestones["startup_proof"]["typed"])
+        self.assertFalse(result.report["config_verified"])
+        self.assertEqual(result.report["operation"], "silent-peer")
+        plan_row = next(r for r in self.rows() if r["kind"] == "plan")
+        self.assertEqual(plan_row["startup_proof"], "test-seam-only")
         state = result.report["interrupted_connections"][0]
         self.assertEqual((state["connection"], state["generation"], state["zc_pending"], state["zc_pin"]),
                          (42, 7, 8, 4))
@@ -233,6 +268,56 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recovery.Deadlines(**options)
 
+    def test_rollback_operations_share_the_owned_restart_path_and_are_labelled(self):
+        precheck = {"operation": "rollback-off", "old_slots": 8, "expected_slots": 8}
+        result = self.run_supervisor(operation="rollback-off", precheck=precheck)
+        self.assertTrue(result.report["recovery_observed"])
+        self.assertEqual(result.report["operation"], "rollback-off")
+        self.assertEqual(result.report["precheck"], precheck)
+        self.assertEqual(result.report["pending_release"], "not-inferred-from-process-exit")
+        plan_row = next(r for r in self.rows() if r["kind"] == "plan")
+        self.assertEqual((plan_row["operation"], plan_row["precheck"]), ("rollback-off", precheck))
+        with self.assertRaises(ValueError):
+            recovery.supervise_recovery(self.old, self.reader, output=self.out / "other",
+                                       replacement_argv=["x"], config_identity="x", port=12345,
+                                       payload=b"x", operation="rollback-sideways")
+
+    def test_untyped_spec_is_refused_before_anything_runs(self):
+        with self.assertRaises(TypeError):
+            recovery.supervise_recovery(self.old, self.reader, output=self.out, replacement_argv=["x"],
+                                       config_identity="x", port=12345, payload=b"x",
+                                       replacement_spec={"executable": "x"})
+        self.assertEqual(self.old.signals, [])
+
+    def test_failed_startup_proof_cleans_the_replacement_and_never_credits_an_exchange(self):
+        spec = ReplacementSpec(Path("/nonexistent/zl4"), "sha256:" + "0" * 64, Path("/nonexistent/conf"),
+                               "sha256:" + "1" * 64, Path("/nonexistent/evidence"), {"slots": 4, "zerocopy_min": 0},
+                               bytes(16))
+        with patch.object(recovery, "verify_startup", side_effect=ValueError("replacement executable hash mismatch")):
+            result = self.run_supervisor(replacement_spec=spec)
+        self.assertFalse(result.report["recovery_observed"])
+        self.assertEqual(result.report["status"], "invalid")
+        self.assertFalse(result.report["config_verified"])
+        self.assertIn("hash mismatch", str(result.report["errors"]))
+        self.assertIn("replacement_bind", result.report["milestones"])
+        self.assertNotIn("readiness", result.report["milestones"])
+        self.assertEqual(result.report["cleanup"]["replacement"]["returncode"], -9)
+        self.assertIsNone(result.replacement)
+
+    def test_production_entry_requires_a_typed_proof_naming_the_old_run(self):
+        with self.assertRaisesRegex(ValueError, "typed replacement proof"):
+            recovery.recover_from_live(self.old, live_path=self.out / "w.live", expected_run_id=bytes(16),
+                                       expected_worker=0, output=self.out, replacement_argv=["x"],
+                                       config_identity="x", port=12345, payload=b"x")
+        spec = ReplacementSpec(Path("x"), "sha256:" + "0" * 64, Path("c"), "sha256:" + "1" * 64, Path("e"),
+                               {"slots": 4, "zerocopy_min": 0}, bytes(range(16)))
+        with self.assertRaisesRegex(ValueError, "replaced process"):
+            recovery.recover_from_live(self.old, live_path=self.out / "w.live", expected_run_id=bytes(16),
+                                       expected_worker=0, output=self.out, replacement_argv=["x"],
+                                       config_identity="x", port=12345, payload=b"x", replacement_spec=spec)
+        self.assertEqual(self.old.signals, [])
+        self.assertFalse(self.out.exists())
+
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux owned signals and procfs")
 class LinuxRecoveryTests(unittest.TestCase):
@@ -261,16 +346,20 @@ class LinuxRecoveryTests(unittest.TestCase):
                     event(2, "send_completed", result=32768, cqe_flags=2, **identity)]))
                 with socket.socket() as reserve:
                     reserve.bind(("127.0.0.1", 0)); port = reserve.getsockname()[1]
-                program = ("import socket,sys\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
-                    "s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen()\nwhile True:\n c,a=s.accept()\n"
-                    " with c:\n  while True:\n   b=c.recv(4096)\n   if not b: break\n   c.sendall(b)\n")
+                evidence = root / "replacement-evidence"
+                evidence.mkdir()
+                spec = startup_spec(root, evidence, {"slots": 4, "zerocopy_min": 0}, bytes(range(16)))
                 result = recovery.recover_from_live(old, live_path=live,
                     expected_run_id=bytes(range(16)), expected_worker=0,
-                    output=root / "attempt", replacement_argv=[sys.executable, "-c", program, str(port)],
+                    output=root / "attempt", replacement_argv=[sys.executable, "-c", STARTUP_ECHO, str(port), str(evidence), "4"],
                     config_identity="synthetic-wire-correctness-only", port=port, payload=b"verified",
-                    deadlines=recovery.Deadlines(.2, 5, .01, 1))
+                    replacement_spec=spec, deadlines=recovery.Deadlines(.2, 5, .01, 1))
                 replacement = result.replacement
                 self.assertTrue(result.report["recovery_observed"], result.report)
+                self.assertTrue(result.report["config_verified"])
+                self.assertTrue(result.report["milestones"]["startup_proof"]["typed"])
+                self.assertEqual(result.report["startup_proof"]["effective_view"]["slots"], 4)
+                self.assertNotEqual(result.report["startup_proof"]["run_id"], bytes(range(16)).hex())
                 state = result.report["interrupted_connections"][0]
                 self.assertEqual(state["slots"][0]["state"], "owed")
                 witnesses = sorted((root / "attempt/live-checkpoints").glob("*.json"))
@@ -328,6 +417,42 @@ class LinuxRecoveryTests(unittest.TestCase):
                 self.assertTrue(recovery.listen_inodes(replacement.pid, port))
                 self.assertFalse(recovery.listen_inodes(os_pid(), port))
                 self.assertEqual(result.report["milestones"]["verified_exchange"]["verified_bytes"], 768)
+            finally:
+                for child in (old, replacement):
+                    if child is not None:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=2)
+
+    def test_typed_startup_proof_rejects_a_replacement_with_the_wrong_layout(self):
+        # Real restart and listener, then the proof: the replacement reports an
+        # eight-slot layout where four was declared, so no exchange is credited
+        # and the replacement is cleaned up.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            replacement = None
+            try:
+                with socket.socket() as reserve:
+                    reserve.bind(("127.0.0.1", 0))
+                    port = reserve.getsockname()[1]
+                evidence = root / "replacement-evidence"
+                evidence.mkdir()
+                spec = startup_spec(root, evidence, {"slots": 4, "zerocopy_min": 0}, bytes(16))
+                result = recovery.supervise_recovery(
+                    old, lambda: snapshot(), output=root / "attempt",
+                    replacement_argv=[sys.executable, "-c", STARTUP_ECHO, str(port), str(evidence), "8"],
+                    config_identity="synthetic", port=port, payload=b"verified", replacement_spec=spec,
+                    deadlines=recovery.Deadlines(0.2, 5, 0.01, 1), operation="rollback-four")
+                replacement = result.replacement
+                self.assertIsNone(replacement)
+                self.assertFalse(result.report["recovery_observed"])
+                self.assertEqual(result.report["status"], "invalid")
+                self.assertIn("effective config mismatch: slots", str(result.report["errors"]))
+                self.assertIn("replacement_bind", result.report["milestones"])
+                self.assertNotIn("readiness", result.report["milestones"])
+                self.assertFalse(recovery.listen_inodes(os_pid(), port))
+                self.assertEqual(result.report["cleanup"]["replacement"]["returncode"], -9)
             finally:
                 for child in (old, replacement):
                     if child is not None:

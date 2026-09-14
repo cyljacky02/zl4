@@ -27,9 +27,9 @@ import sys
 import time
 from typing import Callable
 try:
-    from .startup_config import ReplacementSpec, verify_startup
+    from .startup_config import ReplacementSpec, verify_startup, sha256 as startup_sha256
 except ImportError:
-    from startup_config import ReplacementSpec, verify_startup
+    from startup_config import ReplacementSpec, verify_startup, sha256 as startup_sha256
 
 try:
     from .capture import Journal, durable_json, sync_directory
@@ -168,16 +168,20 @@ def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
                       config_identity: str, port: int, payload: bytes,
                       replacement_spec: ReplacementSpec | None = None,
                       host: str = "127.0.0.1",
-                      deadlines: Deadlines = Deadlines()) -> RecoveryResult:
+                      deadlines: Deadlines = Deadlines(),
+                      operation: str = "silent-peer",
+                      precheck: dict | None = None) -> RecoveryResult:
     """Real owned-process recovery entry; no injected snapshot producer.
 
     Reads and durably archives the actual worker live journal. The PID comes
-    only from the transferred Popen. Run ID is the 16-byte process sidecar ID,
-    not an argv label. Final drain is after the owned child's poll observes
-    exit; absence of a producer summary does not invalidate that witness.
-    Startup configuration/artifact compatibility is still NOT established by
-    config_identity/argv: callers must not use this observation as rollback
-    proof. Replacement stdout/stderr are captured by the supervisor.
+    only from the transferred Popen. Run ID is the 16-byte process sidecar ID
+    observed from the old proxy's own `process.json`, not an argv label. Final
+    drain is after the owned child's poll observes exit; absence of a producer
+    summary does not invalidate that witness. A typed `ReplacementSpec` is
+    mandatory here: the replacement's executable, config source, effective
+    config and run identity are proved after its listener is observed, or the
+    recovery is invalid. Replacement stdout/stderr are captured by the
+    supervisor.
     """
     try:
         from .live_journal import LiveReader
@@ -185,6 +189,10 @@ def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
         from live_journal import LiveReader
     if type(expected_run_id) is not bytes or len(expected_run_id) != 16:
         raise ValueError("expected_run_id must be 16 bytes")
+    if not isinstance(replacement_spec, ReplacementSpec):
+        raise ValueError("production recovery requires a typed replacement proof")
+    if replacement_spec.old_run_id != expected_run_id:
+        raise ValueError("replacement proof must name the replaced process's run identity")
     reader = None
 
     def sample():
@@ -206,10 +214,14 @@ def recover_from_live(old: subprocess.Popen | Session, *, live_path: Path,
         return supervise_recovery(old, sample, output=output,
                                   replacement_argv=replacement_argv,
                                   config_identity=config_identity, port=port,
-                                  replacement_spec=replacement_spec, payload=payload, host=host, deadlines=deadlines)
+                                  replacement_spec=replacement_spec, payload=payload, host=host,
+                                  deadlines=deadlines, operation=operation, precheck=precheck)
     finally:
         if reader is not None:
             reader.close()
+
+
+OPERATIONS = ("silent-peer", "rollback-off", "rollback-four")
 
 
 def supervise_recovery(old: subprocess.Popen | Session,
@@ -219,16 +231,24 @@ def supervise_recovery(old: subprocess.Popen | Session,
                        replacement_spec: ReplacementSpec | None = None,
                        host: str = "127.0.0.1", deadlines: Deadlines = Deadlines(),
                        clock: Callable[[], int] = time.monotonic_ns,
-                       wait: Callable[[float], None] = time.sleep) -> RecoveryResult:
+                       wait: Callable[[float], None] = time.sleep,
+                       operation: str = "silent-peer",
+                       precheck: dict | None = None) -> RecoveryResult:
     """Injectable correctness seam; production callers use recover_from_live.
 
     Observe +15/+30 recovery, journalling each action durably before proceeding.
+    The same owned restart path serves the silent-peer row and both validation
+    rollback operations; `operation` labels the journal and `precheck` records
+    the caller's compatibility verdict, neither changes the observation rules.
 
     output must not exist. Deadlines are frozen in the first journal record;
     their origin is the clock read immediately before the SIGTERM API call.
     clock/wait and shortened Deadlines are correctness-test seams only, and
     are labelled as such. No launcher/listener/exchange injection in this API.
-    Replacement argv/config identity are declarations, NOT startup/config proof.
+    Replacement argv/config identity are declarations, NOT startup/config proof;
+    the proof is `verify_startup` against the typed spec, run once the
+    replacement's owned listener is observed (its startup artifacts exist by
+    then) and before any exchange is credited.
 
     Signal times bound the Popen send call; success is NOT proven OS acceptance
     (Popen can suppress an exit race), nor observed handler delivery. Exit times bound poll observation,
@@ -245,6 +265,10 @@ def supervise_recovery(old: subprocess.Popen | Session,
         raise ValueError("payload must contain 1..1048576 bytes")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid service port")
+    if operation not in OPERATIONS:
+        raise ValueError("unsupported recovery operation")
+    if replacement_spec is not None and not isinstance(replacement_spec, ReplacementSpec):
+        raise TypeError("replacement_spec must be a typed ReplacementSpec")
     socket.inet_pton(socket.AF_INET, host)
     output = Path(output)
     output.mkdir(mode=0o700, exist_ok=False)
@@ -252,6 +276,7 @@ def supervise_recovery(old: subprocess.Popen | Session,
     journal = Journal(output / "recovery.jsonl")
     report = {"status": "unestablished", "recovery_observed": False,
               "validation_row": False, "product_decision": "not-derived",
+              "operation": operation, "precheck": precheck,
               "errors": [], "milestones": {}, "interrupted_connections": [],
               "pending_release": "not-inferred-from-process-exit",
               "config_identity": config_identity, "config_verified": False,
@@ -355,7 +380,8 @@ def supervise_recovery(old: subprocess.Popen | Session,
              config_identity=config_identity, host=host, port=port,
              payload_hex=payload.hex(), payload_sha256=hashlib.sha256(payload).hexdigest(),
              deadlines=asdict(deadlines), origin="immediately-before-SIGTERM-call",
-             test_timing=report["test_timing"])
+             test_timing=report["test_timing"], operation=operation, precheck=precheck,
+             startup_proof="typed" if replacement_spec is not None else "test-seam-only")
         if old.poll() is not None:
             raise RecoveryIncomplete("old process already exited before arming")
         sample("arming")
@@ -401,15 +427,6 @@ def supervise_recovery(old: subprocess.Popen | Session,
         replacement = subprocess.Popen(replacement_argv, stdin=subprocess.DEVNULL,
                                        stdout=streams[0], stderr=streams[1], shell=False)
         emit("replacement-spawned", pid=replacement.pid, before_ns=spawn_begin)
-        if replacement_spec is not None:
-            report["startup_proof"] = verify_startup(replacement_spec, replacement.pid)
-            report["config_verified"] = True
-        else:
-            # The injected supervisor seam is deliberately retained for
-            # deterministic lifecycle tests. Production recovery enters through
-            # recover_from_live, which always supplies a typed proof.
-            report["startup_proof"] = {"status": "test-seam-only"}
-            report["config_verified"] = False
         while True:
             if clock() >= end:
                 raise RecoveryIncomplete("replacement LISTEN deadline exceeded")
@@ -428,6 +445,26 @@ def supervise_recovery(old: subprocess.Popen | Session,
                     "timestamp_kind": "owned-LISTEN-observed-not-bind-syscall"}
                 break
             sleep_until(end)
+        # The startup artifacts are written before the replacement's workers
+        # bind, so an observed listener means they exist; prove the running
+        # image, config source, effective config and fresh run identity before
+        # a single byte is credited to it.
+        proof_begin = clock()
+        if replacement_spec is not None:
+            proof = verify_startup(replacement_spec, replacement.pid)
+            report["config_verified"] = True
+        else:
+            # The injected supervisor seam is deliberately retained for
+            # deterministic lifecycle tests. Production recovery enters through
+            # recover_from_live, which always supplies a typed proof.
+            proof = {"status": "test-seam-only"}
+            report["config_verified"] = False
+        report["startup_proof"] = proof
+        report["milestones"]["startup_proof"] = {"begin_ns": proof_begin, "observed_ns": clock(),
+                                                 "typed": replacement_spec is not None}
+        emit("startup-proof", **report["milestones"]["startup_proof"], proof=proof)
+        if clock() > end:
+            raise RecoveryIncomplete("startup proof observed after recovery deadline")
         for kind in ("readiness", "verified_exchange"):
             before = clock()
             verified_echo(host, port, payload, end, clock)

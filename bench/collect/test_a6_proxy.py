@@ -19,6 +19,7 @@ import time
 
 from live_journal import LiveReader
 from recovery import Deadlines, listen_inodes, recover_from_live
+from startup_config import ReplacementSpec
 
 ECHO = """import socket,sys,threading
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -114,13 +115,21 @@ def run(proxy, replacement, output):
                 raise RuntimeError("real pending-notification scenario UNARMED; not a pass")
             time.sleep(.005)
         reader.close(); reader = None
+        # Typed startup proof: the replacement must be the declared four-slot
+        # artifact running the declared "off" configuration with a fresh run
+        # identity. This fixture changes binary and threshold together, so it
+        # is a recovery correctness check, not a rollback-off/four row.
+        replacement_config_sha = hashlib.sha256((root / "replacement.conf").read_bytes()).hexdigest()
+        spec = ReplacementSpec(replacement, "sha256:" + artifacts["replacement"]["sha256"],
+                               root / "replacement.conf", "sha256:" + replacement_config_sha,
+                               root / "replacement-evidence", {"slots": 4, "zerocopy_min": 0}, run_id)
         result = recover_from_live(old, live_path=root / "old-evidence/worker-0.live",
             expected_run_id=run_id, expected_worker=0, output=root / "recovery",
             replacement_argv=[str(replacement), "-c", str(root / "replacement.conf"),
                               "--evidence-dir", str(root / "replacement-evidence")],
-            config_identity=hashlib.sha256((root / "replacement.conf").read_bytes()).hexdigest(),
+            config_identity="sha256:" + replacement_config_sha,
             port=service_port, payload=bytes(range(256)) * 3,
-            deadlines=Deadlines(.5, 10, .01, 2))
+            replacement_spec=spec, deadlines=Deadlines(.5, 10, .01, 2))
         if result.replacement is not None:
             children.append(result.replacement)
         if not result.report["recovery_observed"]:
@@ -135,7 +144,9 @@ def run(proxy, replacement, output):
             raise RuntimeError("replacement four-slot/off startup proof absent or contradictory")
         (root / "fixture-result.json").write_text(json.dumps(dict(
             correctness_observed=True, validation_row=False, artifacts=artifacts,
-            config_compatibility="not-fully-established", interrupted_upload_integrity="not-claimed",
+            startup_proof=result.report["startup_proof"],
+            config_compatibility="typed-startup-proof-only; not a rollback-off/four row",
+            interrupted_upload_integrity="not-claimed",
             pending_release="not-inferred-from-exit", test_timing=True), indent=2))
         return result
     finally:

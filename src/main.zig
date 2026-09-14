@@ -535,7 +535,12 @@ fn writeEvidenceConfig(directory: []const u8, cfg: *const config.Config, run_id:
     defer sys.closeFd(fd);
     var buf: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    try std.json.Stringify.value(.{ .schema = "zl4-effective-config", .version = 1, .run_id = run_id, .workers = cfg.workers, .buffers = cfg.buffers, .buffer_size = cfg.buffer_size, .sq_entries = cfg.sq_entries, .recv_bundle = cfg.recv_bundle, .drain_timeout_ms = cfg.drain_timeout_ms, .listeners = cfg.listeners }, .{}, &writer);
+    // Additive within schema version 1 under ADR-0025's single in-repo
+    // consumer rule: `slots` is the compiled notification-slot layout and
+    // `evidence_events` the evidence capacity, so a startup proof can compare
+    // the running artifact against its declared layout without inferring it
+    // from a log line.
+    try std.json.Stringify.value(.{ .schema = "zl4-effective-config", .version = 1, .run_id = run_id, .slots = tcp.ZC_SLOTS, .evidence_events = wrk.evidence_capacity, .workers = cfg.workers, .buffers = cfg.buffers, .buffer_size = cfg.buffer_size, .sq_entries = cfg.sq_entries, .recv_bundle = cfg.recv_bundle, .drain_timeout_ms = cfg.drain_timeout_ms, .listeners = cfg.listeners }, .{}, &writer);
     try writer.writeByte('\n');
     const bytes = writer.buffered();
     var off: usize = 0;
