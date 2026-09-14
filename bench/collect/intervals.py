@@ -20,7 +20,8 @@ def payload(event):
     switch chain it does, but the lifetime barriers and the newborn scan read
     a missing field as "no barrier", which is favourable, so `cpu_intervals`
     reports such a record as `underivable-rendering` rather than letting its
-    absence mean nothing.
+    absence mean nothing -- wherever it sits, since those scans read wider
+    than the measurement window.
     """
     derived = event.get("canonical_fields")
     if derived:
@@ -261,17 +262,20 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                 gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
+        # Deliberately not gated on the measurement window. A rendering this
+        # collector cannot derive is reported wherever it sits, because the
+        # consumers it protects read wider than the window: the lifetime
+        # barrier scan spans the whole procfs bracket, which extends past both
+        # ends, and the newborn scan has no lower bound at all. Suppressing the
+        # payload is fail-closed only where a missing field costs something,
+        # and in those scans a missing field reads as "no barrier", which is
+        # favourable. `sched_switch` is excluded: its own loop reports it.
+        if (event["event"] in DERIVED_ONLY and event["event"] != "sched:sched_switch"
+                and not payload(event)):
+            gaps.append(gap("underivable-rendering", begin, end,
+                            event=event["event"], at_ns=event["monotonic_ns"],
+                            source_refs=[ref(event)]))
         if begin <= event["monotonic_ns"] < end:
-            if event["event"] in DERIVED_ONLY and not payload(event):
-                # A rendering this collector cannot derive. Suppressing the
-                # payload is only fail-closed where a missing field costs
-                # something: for the lifetime barriers and the newborn scan a
-                # missing field reads as "no barrier", which is favourable, so
-                # the record is reported rather than left to mean nothing.
-                # `sched_switch` is excluded: its own loop already reports it.
-                if event["event"] != "sched:sched_switch":
-                    gaps.append(gap("underivable-rendering", begin, end,
-                                    event=event["event"], source_refs=[ref(event)]))
             if event.get("unresolved_identity") and event.get("pid") is None:
                 # Neither thread nor process resolved: the record cannot even
                 # be placed inside or outside a planned actor, so it is

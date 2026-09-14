@@ -101,21 +101,26 @@ EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
 # that could shift `SCHED_FORK_PRINTED`'s split is `" pid=1 child_comm="`, 18
 # bytes, so it does not fit. A filename is not bounded, which is why
 # `SCHED_EXEC_PRINTED` keeps its only free-form group first.
-SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\]$")
-SCHED_SWITCH_OUT = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] (?P<state>\S+)$")
+# A priority is printed with `%d` and a SCHED_DEADLINE task's is -1, so every
+# priority here is signed. A pid never is.
+SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>-?\d+)\]$")
+SCHED_SWITCH_OUT = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>-?\d+)\] (?P<state>\S+)$")
 SCHED_SWITCH_DECLARED = re.compile(
-    r"^prev_comm=(?P<prev_comm>.*) prev_pid=(?P<prev_pid>\d+) prev_prio=(?P<prev_prio>\d+) "
+    r"^prev_comm=(?P<prev_comm>.*) prev_pid=(?P<prev_pid>\d+) prev_prio=(?P<prev_prio>-?\d+) "
     r"prev_state=(?P<prev_state>\S+) ==> next_comm=(?P<next_comm>.*) "
-    r"next_pid=(?P<next_pid>\d+) next_prio=(?P<next_prio>\d+)$")
-SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
-# `success=` was dropped from the wakeup format, `group_dead=` was added to the
-# exit format: both are version-specific and optional here, because requiring
-# one would make the record underivable on every other kernel.
-SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+)"
-                                   r"(?: success=\d+)? target_cpu=(?P<target_cpu>\d+)$")
+    r"next_pid=(?P<next_pid>\d+) next_prio=(?P<next_prio>-?\d+)$")
+# `success=` was dropped from the wakeup format and `group_dead=` added to the
+# exit format, so both are optional: requiring one would make the record
+# underivable on every other kernel. The sched plugin prints `success=` too,
+# when the running kernel's format still declares it, so the optional group
+# belongs to both wakeup shapes and not only the declared one.
+SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>-?\d+)\]"
+                                 r"(?: success=-?\d+)? CPU:(?P<target_cpu>\d+)$")
+SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>-?\d+)"
+                                   r"(?: success=-?\d+)? target_cpu=(?P<target_cpu>\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
-SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+)"
+SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>-?\d+)"
                                 r"(?: group_dead=(?P<group_dead>\w+))?$")
 SCHED_EXEC_PRINTED = re.compile(r"^filename=(?P<filename>.*) pid=(?P<pid>\d+) "
                                 r"old_pid=(?P<old_pid>\d+)$")
