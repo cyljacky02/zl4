@@ -174,11 +174,13 @@ evidence-only schema, `zl4-effective-config` version 1
 in-repo consumers (`bench/collect/startup_config.py` and the acquisition
 runner, changed in the same commit) *require* the new fields and fail closed
 without them, so the change is additive for the producer but not optional for
-the reader. What keeps that safe is the run cohort: every accepted binary must
-carry the cohort's `source_commit` (`bench/validation_manifest.zig`,
-`appendCohortChecks`), so a proxy built before the fields existed cannot be
-part of a valid run alongside a reader that needs them. The expiry condition
-above applies to this schema too.
+the reader. What keeps that safe is the run cohort: every armed binary must carry the
+cohort's `source_commit` and match an accepted binary
+(`bench/validation_manifest.zig`, `appendCohortChecks`), so a proxy built
+before the fields existed cannot be part of a valid attempt. The Python
+reader itself is not a cohort binary; the argument assumes the runner runs
+from the cohort's checkout, which nothing fingerprints yet. The expiry
+condition above applies to this schema too.
 
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
