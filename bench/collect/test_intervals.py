@@ -264,13 +264,19 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
                          "invalid")
 
-    def test_unresolved_identity_outside_a_planned_process_is_not_reported(self):
-        events = self.events + [{**event(15, "prev_pid=0 next_pid=99"), "pid": 4242,
-                                 "tid": None, "unresolved_identity": True}]
-        rows, gaps = self.collect(events)
-        self.assertNotIn("unresolved-record-identity", [g["reason"] for g in gaps])
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
-                         "invalid")  # the row's own unrelated gaps, not this record
+    def test_unresolved_identity_outside_a_planned_process_does_not_invalidate(self):
+        # A deliberate narrowing, and the only one: the joins read this
+        # record's payload, not its emitter identity, so a record in no
+        # planned actor's process is retained and counted rather than
+        # invalidating the row. Asserted against an otherwise gap-free row so
+        # the absence of a consequence is the thing being tested.
+        events = [event(5, "prev_pid=0 next_pid=11"), event(25, "prev_pid=11 next_pid=0"),
+                  {**event(15, "pid=4242", name="sched:sched_process_exit"),
+                   "pid": 4242, "tid": None, "unresolved_identity": True}]
+        rows, gaps = cpu_intervals(events, Lifetimes(self.obs, events), [ASSIGN], 10, 20,
+                                   boundaries=["0", "0"])
+        self.assertEqual(gaps, [])
+        self.assertEqual((rows[0]["begin_ns"], rows[0]["end_ns"]), (10, 20))
 
     def test_a_record_with_no_process_at_all_invalidates(self):
         # Neither thread nor process resolved: the record cannot be placed

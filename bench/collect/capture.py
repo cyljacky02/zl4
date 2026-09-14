@@ -60,23 +60,31 @@ EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
 #   * a tracepoint's own print format may name a field differently from the
 #     format file, as sched_process_fork does: it declares `parent_pid` and
 #     prints `pid=`.
+#   * a rendering may simply lead with a free-form field, as sched_process_exit
+#     (`comm=`) and sched_process_exec (`filename=`) do.
 # The kernel format files still declare prev_pid/next_pid/target_cpu/parent_pid,
 # so `environment()`'s format check passes while every `name=value` read
 # returns nothing. `canonical_fields` restores the declared names as explicitly
 # derived text and the verbatim rendering is always retained beside it. A
 # rendering matching none of these forms is left alone, so a record this
 # collector cannot read stays unreadable rather than being guessed at.
+#
+# Every pattern is anchored at both ends and its free-form group is greedy, so
+# the numeric fields it captures are the rendering's own trailing ones and not
+# an earlier occurrence inside a comm. Recognition is structural for the same
+# reason: a comm is bytes the observed process chooses, so "does this text
+# contain `prev_pid=`" cannot decide whether the record was rendered with the
+# declared names, and deciding that way let such a comm suppress the
+# derivation and then be read as the field it names.
 SCHED_TASK = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\]$")
 SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
+SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+) "
+                                r"group_dead=(?P<group_dead>\w+)$")
+SCHED_EXEC_PRINTED = re.compile(r"^filename=(?P<filename>.*) pid=(?P<pid>\d+) "
+                                r"old_pid=(?P<old_pid>\d+)$")
 SCHED_SWITCH_ARROW = " ==> "
-# Per renamed event, one declared field name whose presence proves the record
-# was rendered with the declared names already. A bare "=" cannot decide it:
-# the sched_switch plugin's own "==>" contains one and the fork rendering has
-# four.
-DECLARED_NAME = {"sched:sched_switch": "prev_pid", "sched:sched_wakeup": "target_cpu",
-                 "sched:sched_wakeup_new": "target_cpu", "sched:sched_process_fork": "parent_pid"}
 
 # perf script -D record headers, not trace payloads/COMM task names.
 RAW_RECORD = re.compile(r"^\s*(?:PERF_RECORD_(?P<bare>SAMPLE|LOST|LOST_SAMPLES)\b|"
@@ -578,26 +586,25 @@ def trace_fields(row):
 def canonical_fields(event, fields):
     """Declared `name=value` text for a record perf rendered under other names.
 
-    `None` when the record already carries the declared names, is not one of
-    the renamed events, or is rendered in a form this function does not
-    recognise. That last `None` is deliberate: the caller then reads text
-    without the declared names and reports the record as malformed, which is
-    what an unreadable record must be. Every value here is copied from the
-    rendering; none is inferred from another field or from the record's
-    absence.
+    `None` when the record is not one of the renamed events or is rendered in
+    a form this function does not recognise. That `None` is deliberate: the
+    caller then reads the verbatim text and, finding no declared name, reports
+    the record as malformed, which is what an unreadable record must be. Every
+    value here is copied from the rendering; none is inferred from another
+    field or from the record's absence.
 
-    **No comm is carried over.** A comm is free-form text chosen by the
-    process, and readers take the first `name=` match, so a task named
-    `next_pid=9` in a derived `next_comm=next_pid=9 ... next_pid=7` would be
-    read as the switch's target. Only the declared numeric fields and the
-    scheduler state are derived; the comms stay in the verbatim rendering,
-    which is always retained beside this text, and no reader takes a comm
-    from a payload. `prev_state` comes last for the same reason, and a state
-    containing `=` is refused rather than emitted.
+    **No free-form field is carried over, and recognition is structural.** A
+    comm or filename is bytes the observed process chooses, and readers take
+    the first `name=` match. Carrying one over would let a task named
+    `next_pid=9` be read as a switch's target; deciding whether a record was
+    already rendered with the declared names by looking for `prev_pid=` in it
+    would let the same comm suppress the derivation and be read exactly the
+    same way. So the rendering is recognised by shape alone, and only the
+    declared numeric fields and the scheduler state are derived. The free-form
+    fields stay in the verbatim rendering, which is always retained beside
+    this text and which no reader parses for fields. `prev_state` comes last,
+    and a state containing `=` is refused rather than emitted.
     """
-    declared = DECLARED_NAME.get(event)
-    if declared is None or declared + "=" in fields:
-        return None
     if event == "sched:sched_switch":
         # rpartition, not partition: the arrow separates the two tasks, and a
         # comm is free-form text that may contain the arrow itself.
@@ -622,7 +629,19 @@ def canonical_fields(event, fields):
             return None
         return ("pid=%s prio=%s target_cpu=%d"
                 % (woken["pid"], woken["prio"], int(woken["target_cpu"])))
-    return None  # a declared name without a handler: unreadable, never guessed
+    # exit and exec are already rendered with their declared names, but each
+    # leads with a free-form field, so the same shadowing applies to them.
+    if event == "sched:sched_process_exit":
+        exited = SCHED_EXIT_PRINTED.match(fields)
+        if exited is None:
+            return None
+        return "pid=%s prio=%s group_dead=%s" % (exited["pid"], exited["prio"], exited["group_dead"])
+    if event == "sched:sched_process_exec":
+        execed = SCHED_EXEC_PRINTED.match(fields)
+        if execed is None:
+            return None
+        return "pid=%s old_pid=%s" % (execed["pid"], execed["old_pid"])
+    return None  # an unrecognised rendering: unreadable, never guessed
 
 
 def decode_events(out, report, run=subprocess.run):

@@ -302,22 +302,38 @@ class CaptureTests(unittest.TestCase):
                 for key, value in expected.items():
                     self.assertEqual(intervals.field(row, key), value)
 
-    def test_a_comm_cannot_impersonate_a_declared_field(self):
-        # A comm is text the observed process chooses and readers take the
-        # first `name=` match, so carrying comms into the derived text would
-        # let a task named `next_pid=9` be read as the switch's target. No
-        # comm is derived; the rendering keeps them verbatim.
-        for name, fields, key, value in (
-                ("sched:sched_switch", "next_pid=9:3 [120] R ==> real:7 [120]", "next_pid", 7),
-                ("sched:sched_switch", "prev_state=D:3 [120] R ==> real:7 [120]", "prev_pid", 3),
-                ("sched:sched_wakeup", "pid=7:2609 [120] CPU:000", "pid", 2609),
+    def test_a_free_form_field_cannot_impersonate_a_declared_one(self):
+        # A comm or filename is bytes the observed process chooses and readers
+        # take the first `name=` match. Carrying one into the derived text
+        # would let a task named `next_pid=9` be read as a switch's target;
+        # so would deciding by substring whether a record already carries the
+        # declared names, because that comm suppresses the derivation and is
+        # then read from the verbatim rendering instead.
+        for name, fields, expected in (
+                ("sched:sched_switch", "next_pid=9:3 [120] R ==> real:7 [120]",
+                 {"prev_pid": 3, "next_pid": 7}),
+                ("sched:sched_switch", "prev_pid=9:3 [120] R ==> next_pid=8:7 [120]",
+                 {"prev_pid": 3, "next_pid": 7}),
+                ("sched:sched_switch", "prev_state=D:3 [120] R ==> real:7 [120]",
+                 {"prev_pid": 3, "next_pid": 7}),
+                ("sched:sched_wakeup", "pid=7:2609 [120] CPU:000",
+                 {"pid": 2609, "target_cpu": 0}),
+                ("sched:sched_wakeup", "target_cpu=9:2609 [120] CPU:000",
+                 {"pid": 2609, "target_cpu": 0}),
                 ("sched:sched_process_fork",
-                 "comm=child_pid=5 pid=2613 child_comm=x child_pid=99", "child_pid", 99)):
+                 "comm=parent_pid=1 pid=2613 child_comm=child_pid=5 child_pid=99",
+                 {"parent_pid": 2613, "child_pid": 99}),
+                ("sched:sched_process_exit", "comm=pid=7 pid=2467 prio=120 group_dead=false",
+                 {"pid": 2467}),
+                ("sched:sched_process_exec", "filename=/x/old_pid=9 pid=2613 old_pid=2613",
+                 {"pid": 2613, "old_pid": 2613})):
             with self.subTest(fields=fields):
                 row = capture.parse_event(event(name=name, fields=fields))
-                self.assertEqual(intervals.field(row, key), value)
-                self.assertNotIn("comm=", row["canonical_fields"])
-                self.assertEqual(row["fields"], fields)
+                for key, value in expected.items():
+                    self.assertEqual(intervals.field(row, key), value)
+                for free_form in ("comm=", "filename="):
+                    self.assertNotIn(free_form, row["canonical_fields"])
+                self.assertEqual(row["fields"], fields)  # retained verbatim
 
     def test_a_scheduler_state_carrying_an_assignment_is_refused(self):
         row = capture.parse_event(event(fields="a:3 [120] prev_state=D ==> real:7 [120]"))

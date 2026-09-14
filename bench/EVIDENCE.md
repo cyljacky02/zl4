@@ -786,13 +786,22 @@ names. Four separate findings, all corrected here:
    matching none of the known forms is left alone so the record stays
    unreadable rather than guessed at. `--raw-trace` was measured as an
    alternative and produced no output at all on this perf, so it is not used.
-   The derived text carries **no comm**. A comm is free-form text the observed
+   The derived text carries **no free-form field**, and the rendering is
+   recognised **structurally**. A comm or filename is bytes the observed
    process chooses and readers take the first `name=` match, so a task named
    `next_pid=9` would otherwise be read as a switch's target — an actively
-   wrong attribution, not a fail-closed one. Only the declared numeric fields
-   and the scheduler state are derived, the state comes last, a state
-   containing `=` is refused, and every comm stays in the retained verbatim
-   rendering, which no reader parses for fields.
+   wrong attribution, not a fail-closed one. Carrying no comm is not enough on
+   its own: deciding whether a record already carries the declared names by
+   looking for `prev_pid=` in its text let the same comm suppress the
+   derivation and then be read from the verbatim rendering instead, so nothing
+   is decided by substring. Only the declared numeric fields and the scheduler
+   state are derived, the state comes last, a state containing `=` is refused,
+   every pattern is anchored at both ends with a greedy free-form group so the
+   numbers captured are the rendering's own trailing ones, and the free-form
+   fields stay in the retained verbatim rendering, which no reader parses for
+   fields. `sched_process_exit` and `sched_process_exec` are derived for the
+   same reason although they already carry their declared names: each leads
+   with a free-form field.
 2. **Unresolved identities.** perf prints `:-1  <pid>/-1` for a sample whose
    thread it could not resolve. `EVENT` rejected the negative TID, so each
    such record became a parse error — which both forced
@@ -808,9 +817,21 @@ names. Four separate findings, all corrected here:
    place the missing identity actually costs coverage, because whether that
    thread was declared is exactly what cannot be decided. That reason is in
    `cpu_gap_reasons`, so a request overlapping such a record is `invalid`,
-   as it was when the record was a parse error: the consequence is narrowed
-   to where the loss is real, not removed. The scheduler joins read
-   `prev_pid`/`next_pid` from the payload, so they lose nothing.
+   as it was when the record was a parse error, and so is one whose process
+   could not be resolved either — a record that cannot be placed inside or
+   outside a planned actor must not read as belonging to nothing.
+
+   One case is **deliberately narrowed**, and this is the record of it: a
+   record whose thread is unresolved but whose process resolved to no planned
+   actor no longer invalidates the row. Its payload is what the joins read and
+   its emitter identity is not an input to any attribution, so nothing about
+   the row's actors is unknown because of it; the old `invalid` was a side
+   effect of the decoder choking, not a considered rule. The residual risk is
+   that the process id comes from a record perf only partially resolved, so a
+   wrong one could hide a record that was in fact inside a planned actor. The
+   count is therefore surfaced in `decode.json` and carried into the attempt
+   state rather than discarded. On the two live captures here it was 2 and 3
+   records, all from unrelated host processes.
 3. **Self-inflicted stderr diagnostics.** `perf record` acknowledges this
    collector's own `--control` arming with `Events enabled` / `Events
    disabled`, and `perf script` reports once per event class that `trace` does
