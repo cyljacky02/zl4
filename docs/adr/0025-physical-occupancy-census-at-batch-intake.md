@@ -167,6 +167,15 @@ needs its own decision — at which point additive changes become observable to
 a reader who cannot be updated in lockstep, and the version has to carry the
 signal instead.
 
+*(Amended 2026-09-14, Step 2B.)* The same rule is applied to a second
+evidence-only schema, `zl4-effective-config` version 1
+(`src/main.zig` `writeEvidenceConfig`), which gained `slots` and
+`evidence_events` additively. Its in-repo consumers are
+`bench/collect/startup_config.py` and the acquisition runner, changed in the
+same commit; the consumer requires the new fields (fail-closed, stricter than
+"optional"), which is acceptable only because it is versioned with the
+producer. The expiry condition above applies to this schema too.
+
 `OccupancySummary` is not in that artifact — it is computed offline — but it
 **is** serialized in the analyzer's stdout JSON via `Analysis.occupancy`
 (`bench/evidence.zig:96`), into a fixed 8 KiB buffer that fails to exit code
