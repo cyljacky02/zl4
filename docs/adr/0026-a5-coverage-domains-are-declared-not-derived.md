@@ -54,10 +54,10 @@ Concretely, four rules:
    In addition the span of the frames the decoder timestamps -- first to
    last actor frame, or first to last proxy *health* frame -- is scanned for
    external contradiction: a `sched_process_fork`/`exit`/`exec` barrier for that thread
-   inside its own journal, or a task-observation of that thread that was read
-   consistently and names a different `start_ticks`, `boot_id`, procfs view or
-   thread group. Any hit raises, wherever it sits. Out-of-row evidence cannot
-   admit a claim; it can still destroy one.
+   inside its own journal, or a task-observation of that thread that states a
+   whole identity and names a different `start_ticks`, `boot_id`, procfs view
+   or thread group. Any hit raises, wherever it sits. Out-of-row evidence
+   cannot admit a claim; it can still destroy one.
 4. **Absence is never a pass** — and it was already not one. `join_request`
    emits a blocking `health-coverage-missing` gap for every uncovered
    sub-span of the row, per assignment; `emit_joins` forwards it and
@@ -109,10 +109,19 @@ nothing changed between its ends, and an unreadable instant inside it cannot
 rule a change out — so `_breaks_bracket`, which `classify` uses, keeps the
 original treatment. A span asserts nothing, so there is nothing for the
 unreadable instant to undermine; `_names_another_task`, which
-`contradictions` uses, requires a consistent read naming a different task. Without that split the
-full-span scan would let a single failed procfs read anywhere in a capture
-retract a row it says nothing about — absence converted into a denial, which
-is the same error as converting absence into a pass, pointed the other way.
+`contradictions` uses, requires a read that both succeeded **and** carries
+every field the comparison needs. Those are not the same test:
+`capture.observe` sets `identity_consistent` from the stat double-read alone
+and leaves `boot_id`/`procfs_ns` unset when the procfs view read raised, so a
+row can be consistent and still say nothing about which task it saw. Reading
+only the consistency flag let exactly that row retract, which is what this
+split exists to prevent — one failed `/proc/1/ns/pid` read anywhere in a
+capture killing a row it has nothing to say about. `Lifetimes.__init__`
+already refuses to build an identity from such a row; it cannot name another
+task either.
+
+Without the split the scan would convert absence into a denial, which is the
+same error as converting absence into a pass, pointed the other way.
 
 ## What this does not establish
 
@@ -172,10 +181,14 @@ is the same error as converting absence into a pass, pointed the other way.
   surviving — and only the first has evidence behind it. The caller reports
   the second as an ambiguity and prints no denial, because there is none.
   Inferring one would be the favourable-reading error pointed the other way:
-  manufacturing evidence against rather than for. The ambiguous branch is
-  believed unreachable with the current bracket selection, and the argument
-  is recorded at the branch; it is kept because falling through would
-  silently admit a candidate.
+  manufacturing evidence against rather than for. For the same reason each
+  denial carries the identity whose bracket it defeated, and a denial
+  recorded against a *different* identity claiming the same TID is reported
+  as the separate fact it is rather than blamed on the one asked about. The
+  ambiguous branch is unreachable for any observation the sampler can write —
+  the argument, and the `before <= after` assumption it rests on that nothing
+  validates, are recorded at the branch — and is kept because falling through
+  would silently admit a candidate.
 
 ## Source check (2026-09-15)
 
@@ -193,15 +206,15 @@ observations, not continuous coverage") and `:287` (`sample`).
 lead_s`, width `measure_s`) and `:642` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
-`bench/collect/intervals.py:135` (`classify`), `:186` (`resolve`, now the
-wrapper), `:193` (`contradictions`). The pre-change `resolve` this replaced —
+`bench/collect/intervals.py:153` (`classify`), `:207` (`resolve`, now the
+wrapper), `:214` (`contradictions`). The pre-change `resolve` this replaced —
 bracketing pair, barrier scan over the widened window, conflicting-observation
 scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
 `bench/collect/validation.py:77-101` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:525`
-and `:528` (the pre-existing `health-coverage-missing` gap, emitted for a
+all-known status, else `unestablished`). `bench/collect/intervals.py:546`
+and `:549` (the pre-existing `health-coverage-missing` gap, emitted for a
 sub-span gap and for a shortfall at the row's end) with
 `bench/collect/joins.py:106` (its forwarding) and
 `bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).

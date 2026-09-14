@@ -1101,7 +1101,8 @@ reading favourably:
   only the first has evidence behind it; the second is reported as an
   ambiguity with no denial printed, because there is none. Inferring one
   would be the favourable-reading error pointed the other way. That branch is
-  believed unreachable with the current bracket selection — the argument is
+  unreachable for any observation the sampler can write — the argument, and
+  the `before <= after` assumption it rests on that nothing validates, are
   recorded at it — and is kept because falling through would silently admit a
   candidate.
 - Absence and shortfall were **already** fail-closed and remain so through
@@ -1123,11 +1124,23 @@ denials along with absences. `Lifetimes.classify` now returns
 `bracketed`/`uncovered`/`contradicted` and `Lifetimes.contradictions` answers
 for spans that were never bracketed. `resolve` is a wrapper whose behaviour is
 unchanged, so the CPU and creator joins read exactly what they read before.
-One input separates the two: an observation that could **not** be read
-consistently is a denial inside a bracket, where it defeats the bracket's own
+One input separates the two: an observation that does **not** state a whole
+identity is a denial inside a bracket, where it defeats the bracket's own
 assertion that nothing changed, and is only absent evidence over a bare span,
-where there is no assertion to defeat. Without that split one failed procfs
-read anywhere in a capture would retract an unrelated row.
+where there is no assertion to defeat. "States a whole identity" is stricter
+than the `identity_consistent` flag, and the difference is load-bearing:
+`capture.observe` sets that flag from the stat double-read alone and leaves
+`boot_id`/`procfs_ns` unset when the procfs view read raised, so a consistent
+row can still say nothing about which task it saw. Reading only the flag let
+one failed `/proc/1/ns/pid` read anywhere in a capture retract an unrelated
+row — the very outcome the split exists to prevent. `Lifetimes.__init__`
+already refuses to build an identity out of such a row.
+
+Each denial also carries the identity whose bracket it defeated. A TID can be
+claimed by more than one identity, and a denial against one of them is not
+evidence against another, so a denial recorded against a different identity
+is reported as that separate fact instead of being blamed on the producer
+asked about.
 
 Retraction is asked **before** the whole-row bracket. Both are fatal, but
 only one is a statement about this producer, and whichever runs first is the
@@ -1256,7 +1269,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 320 tests with 14 Linux-only skips.
+Windows host the portable suite is 323 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
