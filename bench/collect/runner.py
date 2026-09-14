@@ -440,7 +440,7 @@ def await_readiness(exchange, deadline_ns, clock=time.monotonic_ns, sleep=time.s
             sleep(0.05)
 
 
-def actor_argv(argv, health, gate_fd):
+def actor_argv(argv, health, gate_fd, epoch=None):
     """Build a non-proxy actor's argv in the grammar `bench` actually parses.
 
     That grammar is `--health-journal <path> <mode> [--measurement-gate-fd
@@ -449,10 +449,17 @@ def actor_argv(argv, health, gate_fd):
     starts with `--`. Emitting the gate before the mode made every generator
     offer the flag where the mode belongs, so no actor with a journal could
     start. Kept pure so the ordering is unit-testable off Linux.
+
+    The run epoch is passed explicitly rather than left to the actor. Every
+    journal was previously stamped with a per-process `getrandom` epoch while
+    `decode_actor` binds each journal to the declared run's epoch, so no
+    journal could ever satisfy that binding.
     """
     args = [argv[0], "--health-journal", health, argv[1]]
     if gate_fd is not None:
         args += ["--measurement-gate-fd", str(gate_fd)]
+    if epoch is not None:
+        args += ["--health-epoch", epoch]
     return args + list(argv[2:])
 
 
@@ -495,7 +502,7 @@ class OwnedActors:
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
-                args = actor_argv(argv, health, read_fd)
+                args = actor_argv(argv, health, read_fd, plan["epoch"])
                 child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                          pass_fds=() if read_fd is None else (read_fd,))
                 if write_fd is not None:

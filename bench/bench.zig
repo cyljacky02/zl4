@@ -2130,31 +2130,33 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    var leading: [5][]const u8 = undefined;
+    var leading: [7][]const u8 = undefined;
     leading[0] = args.next() orelse die("usage: bench [--health-journal <path>] <mode> <[host:]port> ...", .{});
     var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
     for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
     if (leading_count == 3) {
-        // Peek rather than consume. `health.parseLeading` treats the gate as
-        // optional, but consuming this token unconditionally and rejecting
-        // anything that was not the flag made it mandatory: every actor
-        // launched with a journal and no gate -- that is, every backend --
-        // died on its own `[host:]port` with "unknown leading option".
-        var peek = args;
-        if (peek.next()) |gate_flag| {
-            if (std.mem.eql(u8, gate_flag, "--measurement-gate-fd")) {
-                args = peek;
-                leading[3] = gate_flag;
-                leading[4] = args.next() orelse die("missing measurement gate fd", .{});
-                leading_count = 5;
-            }
+        // Peek rather than consume. `health.parseLeading` treats these pairs as
+        // optional, but consuming the token after the mode unconditionally and
+        // rejecting anything that was not the gate flag made the gate
+        // mandatory: every actor launched with a journal and no gate -- that
+        // is, every backend -- died on its own `[host:]port` with "unknown
+        // leading option".
+        while (leading_count + 2 <= leading.len) {
+            var peek = args;
+            const flag = peek.next() orelse break;
+            if (!std.mem.eql(u8, flag, "--measurement-gate-fd") and
+                !std.mem.eql(u8, flag, "--health-epoch")) break;
+            args = peek;
+            leading[leading_count] = flag;
+            leading[leading_count + 1] = args.next() orelse die("missing value for {s}", .{flag});
+            leading_count += 2;
         }
     }
     const leading_options = health.parseLeading(leading[0..leading_count]) catch die("invalid health journal arguments", .{});
     const mode = leading_options.mode;
     var journal: health.Journal = .{};
     if (leading_options.path) |path| {
-        journal = health.Journal.open(path, mode) catch |err| die("health journal: {s}", .{@errorName(err)});
+        journal = health.Journal.open(path, mode, leading_options.epoch) catch |err| die("health journal: {s}", .{@errorName(err)});
         health.active = &journal;
     }
     if (leading_options.gate_fd) |gate_fd| {

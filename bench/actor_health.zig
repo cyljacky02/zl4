@@ -24,16 +24,31 @@ pub const header_size = 64;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
 
-pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, mode: []const u8, consumed: usize };
+pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, epoch: ?[]const u8 = null, mode: []const u8, consumed: usize };
 /// Only a leading option is consumed; all positional/trailing legacy syntax stays owned by its mode.
 pub fn parseLeading(args: []const []const u8) !Leading {
     if (args.len == 0) return error.HealthArguments;
     if (!std.mem.eql(u8, args[0], "--health-journal")) return .{ .mode = args[0], .consumed = 1 };
     if (args.len < 3 or args[1].len == 0 or args[2].len == 0 or std.mem.startsWith(u8, args[2], "--")) return error.HealthArguments;
-    if (args.len >= 5 and std.mem.eql(u8, args[3], "--measurement-gate-fd")) {
-        return .{ .path = args[1], .gate_fd = std.fmt.parseInt(i32, args[4], 10) catch return error.HealthArguments, .mode = args[2], .consumed = 5 };
+    // Optional leading pairs follow the mode, in any order, each consuming two
+    // arguments. The run epoch is supplied by the collector rather than being
+    // self-generated: `decode_actor` binds every journal to the declared run's
+    // epoch, and a self-generated one can never satisfy that binding.
+    var result: Leading = .{ .path = args[1], .mode = args[2], .consumed = 3 };
+    while (args.len >= result.consumed + 2) {
+        const flag = args[result.consumed];
+        const value = args[result.consumed + 1];
+        if (std.mem.eql(u8, flag, "--measurement-gate-fd")) {
+            if (result.gate_fd != null) return error.HealthArguments;
+            result.gate_fd = std.fmt.parseInt(i32, value, 10) catch return error.HealthArguments;
+        } else if (std.mem.eql(u8, flag, "--health-epoch")) {
+            if (result.epoch != null or value.len != 32) return error.HealthArguments;
+            for (value) |c| if (!std.ascii.isHex(c) or std.ascii.isUpper(c)) return error.HealthArguments;
+            result.epoch = value;
+        } else break;
+        result.consumed += 2;
     }
-    return .{ .path = args[1], .mode = args[2], .consumed = 3 };
+    return result;
 }
 pub const Counters = struct { read: u64 = 0, write: u64 = 0, connect: u64 = 0, socket: u64 = 0, accept: u64 = 0, epoll: u64 = 0, poll: u64 = 0, listen: u64 = 0, bind: u64 = 0, shutdown: u64 = 0, close: u64 = 0, option: u64 = 0, zero_write: u64 = 0, truncated: u64 = 0, corruption: u64 = 0, workload: u64 = 0, fatal: u64 = 0 };
 pub const Journal = struct {
@@ -41,7 +56,7 @@ pub const Journal = struct {
     epoch: [32]u8 = @splat('0'), role: []const u8 = "unknown", mode: []const u8 = "unknown", pid: i32 = 0, tid: i32 = 0,
     sequence: u64 = 0, started: u64 = 0, errors: Counters = .{},
     sent: u64 = 0, received: u64 = 0, requests: u64 = 0, pending: u64 = 0,
-    pub fn open(path: []const u8, mode: []const u8) !Journal {
+    pub fn open(path: []const u8, mode: []const u8, epoch: ?[]const u8) !Journal {
         var name: [4096]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&name, "{s}", .{path});
         const rc = l.openat(l.AT.FDCWD, z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0o600);
@@ -58,9 +73,11 @@ pub const Journal = struct {
         @memset(mem, 0);
         @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, 1); put(mem, 16, capacity); put(mem, 24, 64);
         var random: [16]u8 = undefined;
-        if (l.getrandom(&random, random.len, 0) != random.len) return error.HealthEpoch;
+        if (epoch == null and l.getrandom(&random, random.len, 0) != random.len) return error.HealthEpoch;
         var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = if (std.mem.eql(u8, mode, "server")) "backend" else "generator", .mode = mode, .pid = l.getpid(), .tid = l.gettid() };
-        self.epoch = std.fmt.bytesToHex(random, .lower);
+        // A collector-supplied epoch binds this journal to the declared run;
+        // the random fallback keeps standalone `bench` runs self-identifying.
+        if (epoch) |given| @memcpy(self.epoch[0..], given) else self.epoch = std.fmt.bytesToHex(random, .lower);
         self.started = self.clock(); self.emit("start", "setup", -1, 0);
         if (l.errno(l.fsync(fd)) != .SUCCESS) return error.HealthSync;
         return self;
