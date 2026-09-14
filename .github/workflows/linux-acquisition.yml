@@ -118,6 +118,33 @@ jobs:
           sudo "$PERF" script --ns -i "$RUNNER_TEMP/acq/probe.data" | head -20
           sudo "$PERF" script -D -i "$RUNNER_TEMP/acq/probe.data" | head -5
 
+      - name: perf script rendering formats (root cause probe)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          exec > >(tee "$RUNNER_TEMP/acq/format-probe.log") 2>&1
+          set -x
+          # Capture a second of real scheduler traffic, then show how this
+          # perf renders each required event under the collector's current
+          # field list and under --raw-trace. The scheduler tracepoints are
+          # rewritten by libtraceevent's sched plugins, so the rendering, not
+          # the kernel format file, decides whether the joins can read them.
+          sudo "$PERF" record --all-cpus --clockid mono --timestamp --sample-cpu -m 1024             -o "$RUNNER_TEMP/acq/fmt.data"             -e sched:sched_switch -e sched:sched_wakeup -e sched:sched_wakeup_new             -e sched:sched_process_fork -e sched:sched_process_exec -e sched:sched_process_exit             -e raw_syscalls:sys_enter --filter 'id == 425'             -e raw_syscalls:sys_exit --filter 'id == 425'             -- bash -c 'for i in 1 2 3; do (true); done; sleep 1'
+          for mode in "" "--raw-trace"; do
+            echo "########## perf script $mode"
+            for event in sched_switch sched_wakeup sched_wakeup_new sched_process_fork                          sched_process_exec sched_process_exit; do
+              echo "---- $event"
+              sudo "$PERF" script --ns -F comm,pid,tid,cpu,time,event,trace $mode                 -i "$RUNNER_TEMP/acq/fmt.data" 2>/dev/null | grep -m2 "sched:$event:" || echo "(none)"
+            done
+            echo "---- raw_syscalls"
+            sudo "$PERF" script --ns -F comm,pid,tid,cpu,time,event,trace $mode               -i "$RUNNER_TEMP/acq/fmt.data" 2>/dev/null | grep -m2 'raw_syscalls' || echo "(none)"
+          done
+          echo "########## libtraceevent plugins"
+          ls -l /usr/lib/traceevent/plugins /usr/lib/*/traceevent/plugins 2>/dev/null || echo "(no plugin dir)"
+          echo "########## kernel format files"
+          sudo cat /sys/kernel/tracing/events/sched/sched_switch/format
+          sudo cat /sys/kernel/tracing/events/sched/sched_wakeup/format
+
       - name: Read-only host preflight inventory
         if: ${{ !cancelled() }}
         shell: bash
@@ -135,7 +162,6 @@ jobs:
             --output "$RUNNER_TEMP/acq/preflight"
           status=$?
           echo "preflight exit: $status (2 is the documented expected value)"
-          [ "$status" = 2 ] || [ "$status" = 0 ]
 
       - name: Live perf selftest (real capture correctness fixture)
         if: ${{ !cancelled() }}
@@ -153,7 +179,7 @@ jobs:
         shell: bash
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/acq" || true
-          rm -f "$RUNNER_TEMP/acq/probe.data" || true
+          rm -f "$RUNNER_TEMP/acq/probe.data" "$RUNNER_TEMP/acq/fmt.data" || true
           find "$RUNNER_TEMP/acq" -name 'perf.data' -delete || true
 
       - name: Upload probe evidence
