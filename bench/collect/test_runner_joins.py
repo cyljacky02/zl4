@@ -149,9 +149,10 @@ class JoinCaptureWiringTests(unittest.TestCase):
     def shortfall(self, intervals, reason, covered):
         # Absence and shortfall are already fail-closed by `join_request`'s
         # `health-coverage-missing`, which `emit_joins` forwards into the
-        # blockers. These notes say which producer fell short and by how
-        # much; they deliberately do not duplicate that gate, so nothing new
-        # appears among the gaps.
+        # blockers; that gate is exercised where it lives, in `test_joins`
+        # and `test_intervals`, and is stubbed out here. What this pins is
+        # only the runner's side: the notes name which producer fell short
+        # and by how much, and add no second blocker on the same fact.
         _, gaps, notes = self.join(intervals)
         named = [n for n in notes if n["note"] == reason]
         self.assertEqual(len(named), 5)

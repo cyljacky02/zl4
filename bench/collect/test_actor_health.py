@@ -201,7 +201,8 @@ class ActorHealthTests(unittest.TestCase):
         # is reported as unreadable, at its own instant, not as a read that
         # named another task.
         with self.assertRaisesRegex(
-                ValueError, r"contradicted: unreadable-task-observation at 30 \(observations.jsonl:31\)"):
+                ValueError, r"contradicted; denied here: unreadable-task-observation at 30 "
+                            r"\(observations.jsonl:31\)"):
             decode_actor(journal, ASSIGNMENT, EPOCH,
                          lifetimes(brackets=brackets,
                                    extra=(observation(30, 31, identity_consistent=False),)),
@@ -271,10 +272,30 @@ class ActorHealthTests(unittest.TestCase):
                                observation(99, 100, start_ticks=777),
                                observation(50, 51)], [])
         with self.assertRaisesRegex(
-                ValueError, "this identity is not bracketed here, and another identity "
-                            "claiming the TID was denied"):
+                ValueError, r"is contradicted; another identity claiming the TID was denied: "
+                            r"conflicting-task-observation at 50 \(observations.jsonl:51\)$"):
             decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
                          contested, CoverageDomain(20, 80))
+
+    def test_this_identitys_denials_survive_another_identity_bracketing_cleanly(self):
+        # The assigned identity is bracketed 1..99 and denied twice inside
+        # that window; a second identity brackets 19..81 cleanly, so the
+        # admitted answer names the other one. The findings against the
+        # assigned identity are the only record that a denial happened, and
+        # must not be dropped on the way out.
+        contested = Lifetimes([observation(0, 1), observation(99, 100),
+                               observation(18, 19, start_ticks=777),
+                               observation(81, 82, start_ticks=777)], [])
+        with self.assertRaisesRegex(
+                ValueError, r"bracketed to another identity; denied here: "
+                            r"conflicting-task-observation at 18 \(observations.jsonl:19\)"):
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+                         contested, CoverageDomain(20, 80))
+
+    def test_an_assignment_identity_with_stray_fields_is_a_plan_defect(self):
+        stray = {"actor_id": "victim", "identity": {**IDENTITY, "cgroup": "/"}}
+        with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
+            decode_actor(wire([actor()]), stray, EPOCH, lifetimes(), DOMAIN)
 
     def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
         # The barrier sits outside the declared row but inside the bracket

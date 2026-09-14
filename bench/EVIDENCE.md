@@ -1140,7 +1140,13 @@ Each denial also carries the identity whose bracket it defeated. A TID can be
 claimed by more than one identity, and a denial against one of them is not
 evidence against another, so a denial recorded against a different identity
 is reported as that separate fact instead of being blamed on the producer
-asked about.
+asked about. Findings ride every exit from `classify`, the successful one
+included: a caller can be handed a `bracketed` answer naming an identity
+other than the one it asked about, and the findings against the identity it
+did ask about are then the only record that a denial happened at all. An
+assignment identity carrying anything but the five canonical fields is
+rejected as the plan defect it is, rather than failing the dict comparison
+and reading as "bracketed to another identity".
 
 Retraction is asked **before** the whole-row bracket. Both are fatal, but
 only one is a statement about this producer, and whichever runs first is the
@@ -1269,7 +1275,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 323 tests with 14 Linux-only skips.
+Windows host the portable suite is 325 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

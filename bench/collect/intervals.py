@@ -157,12 +157,17 @@ class Lifetimes:
         no observation pair brackets the interval: nothing was looked at, and
         whether that is a defect is the caller's coverage domain to decide
         (ADR-0026). `CONTRADICTED` means either that no identity survived
-        undenied inside its own bracket -- `denials` then names what defeated
-        each, with instants and sources -- or that more than one survived, in
-        which case `denials` is empty because nothing denied anything. Only
-        `BRACKETED` may admit a claim. `resolve` collapsed all of these into
-        one null answer, so a caller could not relax a domain without also
-        discarding the denials, nor report a cause without guessing at it.
+        undenied inside its own bracket, or that more than one survived. Only
+        `BRACKETED` may admit a claim.
+
+        `denials` carries every finding recorded against any identity
+        claiming the TID, each tagged with the identity whose bracket it
+        defeated, on every exit -- including the successful one, where the
+        caller may have asked about an identity other than the one admitted.
+        It is empty only when nothing denied anything, which is what an
+        ambiguity looks like. `resolve` collapsed all of this into one null
+        answer, so a caller could not relax a domain without also discarding
+        the denials, nor report a cause without guessing at it.
 
         One denied identity alongside exactly one clean one still admits the
         clean one. That is the original behaviour and is kept deliberately:
@@ -184,8 +189,14 @@ class Lifetimes:
                 denials.extend(denied)
                 continue
             candidates.append((identity, [ref(a), ref(b)]))
+        # `denials` rides every exit, not just the all-denied one. A caller
+        # asking about one identity may be looking at a `BRACKETED` answer
+        # naming a different one, or at an ambiguity, and in both cases the
+        # findings recorded against the identity it asked about are the
+        # evidence it needs; dropping them here loses the only record of a
+        # denial that exists.
         if len(candidates) == 1:
-            return BRACKETED, candidates[0][0], candidates[0][1], []
+            return BRACKETED, candidates[0][0], candidates[0][1], denials
         # More than one clean bracket is `CONTRADICTED` with nothing denied:
         # the TID is ambiguous, not disowned. The empty `denials` is what
         # tells a caller to report it that way instead of inventing a denial.
@@ -201,7 +212,7 @@ class Lifetimes:
         # fail-closed answer -- falling through would silently admit
         # `candidates[0]`, the one outcome nothing else here allows.
         if candidates:
-            return CONTRADICTED, None, [], []
+            return CONTRADICTED, None, [], denials
         return (CONTRADICTED if denials else UNCOVERED), None, [], denials
 
     def resolve(self, tid, begin, end):

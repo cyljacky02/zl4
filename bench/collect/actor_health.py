@@ -33,6 +33,10 @@ ERRORS = frozenset("read write connect socket accept epoll poll listen bind shut
 PROXY_ERRORS = frozenset("io_errors stale_gen stale_free bundle_desync sq_full cq_overflow".split())
 SCENARIO = frozenset("timeouts peer_resets buf_exhausted zc_enomem".split())
 PROGRESS = frozenset("loop_iterations enters cqes bytes_up bytes_down conns_accepted conns_closed".split())
+# What `intervals.Lifetimes` builds an identity out of. An assignment
+# carrying anything else cannot be compared with one, and the mismatch would
+# read as "bracketed to another identity" rather than as the plan defect it is.
+IDENTITY_FIELDS = frozenset("boot_id procfs_ns tgid tid start_ticks".split())
 
 
 def _integer(value, signed=False):
@@ -216,18 +220,21 @@ def _bracket(identity, lifetimes, begin, end):
     task nothing observed -- the favourable-reading error pointed the other
     way, and no more honest for pointing that way.
     """
+    if identity.keys() != IDENTITY_FIELDS:
+        raise ValueError("assignment identity must carry exactly the canonical fields")
     status, resolved, refs, denials = lifetimes.classify(identity["tid"], begin, end)
     if status == BRACKETED and resolved == identity:
         return refs
-    if status == BRACKETED:
-        status = "bracketed to another identity"
-    elif status == CONTRADICTED:
-        own = _findings(row for row in denials if row.get("identity") == identity)
-        others = _findings(row for row in denials if row.get("identity") != identity)
-        status += ": " + (own or (
-            "this identity is not bracketed here, and another identity claiming the TID "
-            "was denied: " + others if others else "more than one identity brackets it"))
-    raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, status))
+    own = _findings(row for row in denials if row.get("identity") == identity)
+    other = _findings(row for row in denials if row.get("identity") != identity)
+    reason = "bracketed to another identity" if status == BRACKETED else status
+    if own:
+        reason += "; denied here: " + own
+    if other:
+        reason += "; another identity claiming the TID was denied: " + other
+    if status == CONTRADICTED and not denials:
+        reason += "; more than one identity brackets it"
+    raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, reason))
 
 
 def _binding(assignment, lifetimes, pid, tid, begin, end):
