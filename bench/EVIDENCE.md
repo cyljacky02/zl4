@@ -833,8 +833,108 @@ journal reader/replay, B6 creator gate, and owned acquisition runner are now
 implemented. Their portable tests and Linux cross-compilation gates pass. These
 changes establish software seams and fail-closed artifact handling; they do not
 establish a validation row or a product verdict. The acquisition runner retains
-raw artifacts and reports software completion only after producer decoding and
-joins complete without blockers.
+raw artifacts and reports software completion only after producer decoding,
+joins, recovery (where the operation has one) and canonical A7 classification
+complete; the flag says the software pipeline ran end to end, never that the
+row passed.
+
+### Canonical A7 publication through the store CLI
+
+`bench/validation_cli.zig` (`zig build validation-cli` → `zl4-validation`) is
+the only path from the runner into the A7 store. Each subcommand parses its
+input strictly into the canonical typed value (`Run`, `Manifest`, `Arming`,
+`Milestone`, `[]RowSpec`) and hands it to `validation_store.zig`; unknown
+fields, missing fields, foreign identities and non-causal abort codes are
+refused before anything is written. `declare-rows` computes every row digest
+and identity, `collect-raw` reports the provisional raw hashes, `raw-import`
+copies one source file through the leased raw writer (a name already present
+is refused, never appended), and `classify` reads the frozen raw set back from
+disk, runs `classifyAttempt` with the production verifiers only and publishes
+the result chain link. There is no option that marks evidence present, picks a
+classification or skips a check. Its Linux fixtures (in `test-bench`) drive
+the whole lifecycle from fixture JSON, prove that a forged manifest field or a
+foreign run is refused, that a hand-written artifact offered under a reserved
+key classifies `evidence.no_typed_verifier` (invalid, never present), and that
+an aborted attempt classifies by its causal code with no raw set.
+
+`bench/collect/attempt_store.py` assembles the typed values with exactly the
+canonical field names and drives the fingerprinted CLI; `bench/collect/runner.py`
+is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 2)
+carries the run cohort and typed row specifications verbatim, and declares each
+binary's build fingerprint; the runner replaces each declared hash with the hash
+of the running image, records the proxy's observed run identity from its own
+`process.json`, derives the effective configuration from the proxy's
+`effective-config.json` (which now also records the compiled `slots` and
+`evidence_events`, additive within schema version 1 under ADR-0025's single
+in-repo consumer rule), publishes `declared`/`armed`/`started`/`stopped`, freezes
+every retained runner output as raw and lets the classifier decide. Only a
+generator's own armed version-3 RR export (sliced verbatim from its stdout into
+`<actor>.rr-evidence`) claims a key, A8; every other artifact is retained
+without a key because offering it under a reserved key would be an analyzer
+defect. Missing A1–A6, A2 probe or B6 proof therefore classify as the store's
+own `harness.*_not_armed`, `arming.probe_unavailable` or
+`provenance.*_unavailable` reasons, and a harness failure before `collected`
+aborts the attempt with a causal code (`harness.preflight_failed`,
+`harness.collector_not_armed`, `harness.affinity_failed`,
+`harness.insufficient_exclusive_cpus`, `harness.required_config_wrong`,
+`harness.wide_stall`, `provenance.missing_field`), which the store classifies.
+A recovery row must require `a6.hardstop_history` for the proxy (§4); since no
+typed A6 verifier exists, every such attempt classifies `invalid` in this
+slice, and the runner's separate recovery report is an observation, not a
+verdict. Files written by the replacement or the recovery supervisor are
+attributed to the collector as producer because arming predates the
+replacement; the replacement's identity is in its startup proof.
+
+Two runner defects this integration corrected: the runner looked for
+`<actor>.live` where the proxy writes `worker-<n>.live`, and it never adapted
+the RR exports into request joins (the join plan lacked the `role`/`wire_id`
+fields the adapter requires), so `request-source-implementation_missing` was
+unconditional. Requests observed outside the declared measurement window are
+excluded from joins and counted in `runner-gaps.json`; the complete export is
+retained raw.
+
+`test.yml` builds the CLI and runs the Python suite with `ZL4_VALIDATION_CLI`
+set, so the cross-language round trip (Python-built typed values through the
+Zig store, classifying `pass` for a clean fixture and `invalid` for a
+reserved-key artifact) executes on Linux and a skip fails the job. Locally on
+Windows the CLI cross-compiles and its Linux fixtures skip.
+
+### Validation-runner rollback operations
+
+`rollback-off` and `rollback-four` are accepted plan operations that share the
+owned recovery supervisor with `silent-peer`: SIGTERM at the declared swap time
+while the live journal shows a pending notification or partial pin, hard stop
+at the deadline, an owned replacement whose listener is observed, then a typed
+startup proof and two byte-verified exchanges. The proof (`startup_config.py`)
+hashes the running image through procfs, hashes the config source, reads the
+replacement's own `process.json` and `effective-config.json`, requires a run
+identity that is present, agrees between the two artifacts and differs from the
+replaced process (a run identity is generated by the process and can only be
+observed, never predeclared), and compares the flattened effective view
+(`slots`, `zerocopy_min`, `idle_timeout_s`, …) against the declared
+expectation. It runs after the listener is observed, because the startup
+artifacts exist by then, and before any exchange is credited; a failed proof
+cleans up the replacement and the recovery is `invalid`.
+
+The rollback rules are validation-runner acceptance for the row, not
+production policy: `rollback-off` keeps the executable and compiled layout and
+disables future zero-copy through a changed configuration
+(`zerocopy_min 0`); `rollback-four` keeps the configuration and returns an
+eight-slot process to the cohort's accepted four-slot artifact with the same
+threshold. Both are checked against the plan before anything starts and again
+against the observed effective view before the swap. The swap uses the
+silent-peer +15/+30 bound as a harness deadline for rollback; the contract
+states none. Pending references are retained as `unknown`; nothing infers
+release from process death, and neither operation claims immediate release of
+already pending pins. `recover_from_live` now requires the typed proof; the
+injected `supervise_recovery` seam keeps `test-seam-only` for lifecycle
+fixtures. The Python fixtures cover the compatibility matrix (wrong binary,
+layout, configuration, threshold, missing four-slot artifact), a real owned
+restart with the typed proof against a synthetic replacement that writes
+startup artifacts, a replacement reporting the wrong layout (cleaned up, no
+exchange credited), and the labelled rollback path. No proxy has been
+rolled back on Linux by this work; the A6 fixture script accepts the typed
+proof but has not executed here.
 
 Kernel charge tooling lives under `bench/kernel/`. Its source matching,
 notification ledger and qualification checks must be used together; counting

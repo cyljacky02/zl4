@@ -1,41 +1,294 @@
+"""Acquisition plan acceptance: pure `validate` rules, including the rollback
+operations, the row/plan reconciliation and the canonical A7 block. No child,
+file or verdict is involved.
+"""
+import copy
 import unittest
-from runner import validate
+
+from runner import validate, artifact_metadata, rr_generator_ids
+
+COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
+TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
+             "optimize": "ReleaseFast", "evidence_events": 65536, "base_build_options": ["-Devidence-events=65536"]}
+PROXY8, PROXY4, BENCH, BACKEND, CLI = "8" * 64, "4" * 64, "b" * 64, "e" * 64, "c" * 64
+CONF, CONF_OFF = "1" * 64, "2" * 64
+PAYLOAD = {"v1": "deadbeef000102030405060708090a0b", "v2": "deadbeef000102030405060708090a0c"}
+VICTIMS = {"size_bytes": 64, "connections": 16, "generators": 2, "generator_actor_ids": ["v1", "v2"],
+           "closed_loop": True, "think_time_us": 0, "reconnect": "as_needed",
+           "rotate_connections_for_first_samples": True, "min_first_exchanges": 100,
+           "min_steady_exchanges": 10000, "per_request_deadline_ms": 100}
+FIN = {"request_bytes": 8388608, "initial_read_bytes": 131072, "pause_ms": 6000, "shutdown_write_required": True,
+       "require_eof": True, "backend_half_close": True, "slow_readers": 10, "slow_reader_generators": 1}
 
 
-def base():
-    def actor(i, role, mode=None):
-        value = {"actor_id": i, "role": role, "mode": mode,
-                 "cpu": {"proxy": 0, "backend": 1, "generator": 2}[role],
-                 "argv": ["x"], "sha256": "0" * 64}
+def binary(role, kind, sha, path, slots=None):
+    return {"role": role, "kind": kind, "sha256": sha, "path": path, "source_commit": COMMIT, "dirty": False,
+            "toolchain": TOOLCHAIN, "experimental_zc_slots": slots}
+
+
+def row_spec(workload, slots=8, zerocopy_min=16384, required=None):
+    contender = ("zc" if zerocopy_min else "off") + str(slots)
+    return {"family": "safety", "comparison": "none", "comparison_set": 1, "role": "standalone",
+            "shape": {"workload": workload, "backend_listeners": 2, "fresh_proxy": True, "fresh_arena": True,
+                      "fresh_backends": True, "byte_verified_warmup_exchanges": 1, "warmup_s": 5, "settle_s": 5,
+                      "duration_s": 15, "harness_deadline_s": 60, "rotation": "none"},
+            "contender": contender, "threshold_semantics": "shape_declared",
+            "config": {"workers": 1, "buffers": 8192, "buffer_size": 32768, "recv_high": 524288,
+                       "zerocopy": bool(zerocopy_min), "zerocopy_min": zerocopy_min, "recv_bundle": False,
+                       "drain_timeout_ms": 10000, "idle_timeout_s": 60, "sq_entries": 4096, "so_sndbuf": None,
+                       "so_rcvbuf": None},
+            "placement": {"proxy_cpu": 0, "backend_cpu": 1, "generator_cpu": 2, "collector_cpu": 3},
+            "memlock": {"case": "none", "soft_bytes": None, "hard_bytes": None, "expect_positive_refusal": False,
+                        "opcode": "none"},
+            "kernel_cell": "v6.17",
+            "schedule": {"round_index": 0, "round_count": 1, "round_order": [contender],
+                         "lead_allocation": [{"contender": contender, "rounds_led": 1}], "position_in_round": 0,
+                         "bracket_baseline": None},
+            "required_evidence": required if required is not None else [
+                {"key": "a8.payload_verification", "subject_actor_id": "v1", "producer_actor_id": "v1"},
+                {"key": "a8.payload_verification", "subject_actor_id": "v2", "producer_actor_id": "v2"}],
+            "required_tools": []}
+
+
+def base(operation="capture", slots=8, zerocopy_min=16384):
+    def actor(name, role, mode=None, wire_id=None, backend_id=None):
+        value = {"actor_id": name, "role": role, "mode": mode,
+                 "cpu": {"proxy": 0, "backend": 1, "generator": 2}[role], "argv": ["/opt/bench", "rr"],
+                 "sha256": BENCH, "binary": "bench"}
         if role == "proxy":
-            value.update(expected_setups=1, slots=4, config_identity="cfg")
+            value.update(expected_setups=1, slots=slots, sha256=PROXY8 if slots == 8 else PROXY4,
+                         binary="proxy8" if slots == 8 else "proxy4", argv=["/opt/zl4", "-c", "/etc/zl4.conf"],
+                         config_source="/etc/zl4.conf", config_sha256=CONF)
         else:
-            value.update(backend_id=i, listener=i)
+            value.update(wire_id=wire_id, backend_id=backend_id or name, listener=backend_id or name)
+            if role == "backend":
+                value.update(sha256=BACKEND, binary="backend", argv=["/opt/backend"])
+        if mode == "rr":
+            value.update(payload_run_id=PAYLOAD[name],
+                         argv=["/opt/bench", "rr", "--request-evidence", "--verify-payload", "--payload-run-id",
+                               PAYLOAD[name], "--generator-id", str(wire_id), "--backend-id",
+                               str({"b1": 10, "b2": 11}[backend_id])])
         return value
-    return {"schema": "zl4-acquisition-plan", "version": 1, "run_id": "r",
-            "attempt_id": "a", "epoch": "0" * 32, "measure_s": 1,
-            "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
+    victims, fin = copy.deepcopy(VICTIMS), copy.deepcopy(FIN)
+    workload = {"mixed": {"slow_readers": fin, "victims": victims, "start_victims_after_all_readers_paused": True,
+                          "separate_backend_listeners": True}}
+    required = None
+    if operation == "silent-peer":
+        workload = {"silent_peer": {"victims": 10, "hardstop_s": 15, "replacement_s": 30, "victim_window_s": 15,
+                                    "background": victims}}
+    elif operation.startswith("rollback"):
+        workload = {"rollback": {"swap_at_s": 5, "byte_verify": True, "background": victims}}
+    if operation != "capture":
+        required = row_spec(workload)["required_evidence"] + [
+            {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
+    plan = {"schema": "zl4-acquisition-plan", "version": 2, "operation": operation, "epoch": "0" * 32,
+            "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
-            "actors": [actor("p", "proxy"), actor("s", "generator", "slow-reader"),
-                       actor("v1", "generator", "victim"), actor("v2", "generator", "victim"),
-                       actor("b1", "backend"), actor("b2", "backend")]}
+            "validation": {"cli": "/opt/zl4-validation", "cli_sha256": CLI, "root": "/var/zl4-store",
+                           "analyzer_source_commit": COMMIT,
+                           "run": {"run_id": "0123456789abcdef0123456789abcdef",
+                                   "cohort": {"source_commit": COMMIT, "dirty": False, "toolchain": TOOLCHAIN,
+                                              "accepted_binaries": [
+                                                  {"role": "proxy8", "kind": "proxy", "sha256": PROXY8, "experimental_zc_slots": 8},
+                                                  {"role": "proxy4", "kind": "proxy", "sha256": PROXY4, "experimental_zc_slots": 4},
+                                                  {"role": "bench", "kind": "bench", "sha256": BENCH, "experimental_zc_slots": None},
+                                                  {"role": "backend", "kind": "backend", "sha256": BACKEND, "experimental_zc_slots": None},
+                                                  {"role": "validation-cli", "kind": "collector", "sha256": CLI, "experimental_zc_slots": None}]},
+                                   "kernel_cells": [{"key": "v6.17", "declared_upstream_tag": "v6.17", "expected_sendmsg_zc_charged": True}]},
+                           "row_specs": [row_spec(workload, slots, zerocopy_min, required)], "row_ordinal": 0,
+                           "attempt_no": 1, "supersession": None},
+            "binaries": [binary("proxy8", "proxy", PROXY8, "/opt/zl4", 8), binary("proxy4", "proxy", PROXY4, "/opt/zl4-four", 4),
+                         binary("bench", "bench", BENCH, "/opt/bench"), binary("backend", "backend", BACKEND, "/opt/backend"),
+                         binary("validation-cli", "collector", CLI, "/opt/zl4-validation")],
+            "actors": [actor("p", "proxy"), actor("s", "generator", "slow-reader", 1, "b1"),
+                       actor("v1", "generator", "rr", 2, "b1"), actor("v2", "generator", "rr", 3, "b2"),
+                       actor("b1", "backend", None, 10), actor("b2", "backend", None, 11)]}
+    if operation != "capture":
+        plan.update(host_reference_authenticated=True, swap_at_s=5)
+        if operation == "rollback-off":
+            plan["replacement"] = {"executable": "/opt/zl4", "executable_sha256": PROXY8, "config_source": "/etc/zl4-off.conf",
+                                   "config_sha256": CONF_OFF, "argv": ["/opt/zl4", "-c", "/etc/zl4-off.conf"],
+                                   "expected_config": {"slots": 8, "zerocopy_min": 0}}
+        else:
+            plan["replacement"] = {"executable": "/opt/zl4-four", "executable_sha256": PROXY4, "config_source": "/etc/zl4.conf",
+                                   "config_sha256": CONF, "argv": ["/opt/zl4-four", "-c", "/etc/zl4.conf"],
+                                   "expected_config": {"slots": 4, "zerocopy_min": 16384}}
+    return plan
 
 
 class RunnerContractTests(unittest.TestCase):
-    def test_rollback_is_software_unimplemented(self):
-        plan = base(); plan["operation"] = "rollback-off"
-        with self.assertRaisesRegex(ValueError, "software-unimplemented"):
+    def rejects(self, plan, message):
+        with self.assertRaisesRegex(ValueError, message):
             validate(plan)
 
-    def test_b6_requires_authenticated_reference(self):
-        plan = base(); plan["requires_b6"] = True
-        with self.assertRaisesRegex(ValueError, "authenticated host reference"):
-            validate(plan)
+    def test_capture_and_all_recovery_operations_are_accepted_when_consistent(self):
+        for operation in ("capture", "silent-peer", "rollback-off", "rollback-four"):
+            with self.subTest(operation):
+                plan = base(operation)
+                self.assertIs(validate(plan), plan)
 
-    def test_roster_requires_two_victims(self):
-        plan = base(); plan["actors"] = plan["actors"][:3]
-        with self.assertRaises(ValueError):
-            validate(plan)
+    def test_old_plan_version_and_missing_validation_block_are_refused(self):
+        plan = base()
+        plan["version"] = 1
+        self.rejects(plan, "unsupported acquisition plan")
+        plan = base()
+        del plan["validation"]
+        self.rejects(plan, "validation block")
+        plan = base()
+        plan["validation"]["run"]["run_id"] = "r"
+        self.rejects(plan, "run_id")
+        plan = base()
+        plan["validation"]["row_ordinal"] = 1
+        self.rejects(plan, "row ordinal")
+        plan = base()
+        plan["validation"]["attempt_no"] = 2
+        self.rejects(plan, "supersession")
+        plan = base()
+        plan["validation"]["cli_sha256"] = "0" * 64
+        self.rejects(plan, "validation CLI must be one declared")
+
+    def test_row_and_plan_must_agree_on_generators_layout_placement_and_settle(self):
+        plan = base()
+        plan["validation"]["row_specs"][0]["shape"]["workload"]["mixed"]["victims"]["generator_actor_ids"] = ["v1", "v3"]
+        self.rejects(plan, "RR generator keys")
+        plan = base()
+        plan["validation"]["row_specs"][0]["placement"]["collector_cpu"] = 2
+        self.rejects(plan, "placement")
+        plan = base()
+        plan["validation"]["row_specs"][0]["shape"]["settle_s"] = 4
+        self.rejects(plan, "settle_s")
+        plan = base()
+        plan["validation"]["row_specs"][0]["contender"] = "zc4"
+        self.rejects(plan, "contender layout")
+        plan = base()
+        plan["validation"]["row_specs"][0]["shape"]["workload"] = {"rollback": {"swap_at_s": 5, "byte_verify": True, "background": copy.deepcopy(VICTIMS)}}
+        self.rejects(plan, "requires its recovery operation")
+        plan = base("rollback-off")
+        plan["validation"]["row_specs"][0]["shape"]["workload"] = {"mixed": base()["validation"]["row_specs"][0]["shape"]["workload"]["mixed"]}
+        self.rejects(plan, "requires a rollback workload")
+        self.assertEqual(rr_generator_ids(base("silent-peer")["validation"]["row_specs"][0]), ("silent_peer", ["v1", "v2"]))
+
+    def test_actor_declarations_bind_binaries_identities_and_argv(self):
+        plan = base()
+        plan["actors"][0]["argv"] += ["--evidence-dir", "/tmp/x"]
+        self.rejects(plan, "runner supplies --evidence-dir")
+        plan = base()
+        plan["actors"][0]["slots"] = 4
+        self.rejects(plan, "compiled layout")
+        plan = base()
+        plan["actors"][2]["sha256"] = "f" * 64
+        self.rejects(plan, "declared binary")
+        plan = base()
+        plan["actors"][2]["argv"][5] = PAYLOAD["v2"]
+        self.rejects(plan, "payload-run-id disagrees")
+        plan = base()
+        plan["actors"][2]["argv"][7] = "9"
+        self.rejects(plan, "generator-id disagrees")
+        plan = base()
+        plan["actors"][2]["argv"][9] = "11"
+        self.rejects(plan, "backend-id disagrees")
+        plan = base()
+        del plan["actors"][2]["argv"][2]
+        self.rejects(plan, "v3 payload evidence")
+        plan = base()
+        plan["actors"][1]["payload_run_id"] = PAYLOAD["v1"]
+        self.rejects(plan, "only RR generators")
+        plan = base()
+        plan["actors"][4]["wire_id"] = None
+        self.rejects(plan, "wire identity")
+        plan = base()
+        plan["actors"][0]["config_source"] = "/etc/other.conf"
+        self.rejects(plan, "config_source")
+
+    def test_roster_rules_are_retained(self):
+        plan = base()
+        plan["actors"] = plan["actors"][:3]
+        self.rejects(plan, "at least two victim")
+        plan = base()
+        plan["actors"][3]["backend_id"] = "b1"
+        plan["actors"][3]["argv"][9] = "10"
+        self.rejects(plan, "victim backends must be independent")
+        plan = base()
+        plan["requires_b6"] = True
+        self.rejects(plan, "authenticated host reference")
+
+    def test_recovery_operations_need_a6_reference_swap_time_and_a_replacement_proof(self):
+        plan = base("silent-peer")
+        plan["host_reference_authenticated"] = False
+        self.rejects(plan, "authenticated host reference required for live recovery")
+        plan = base("silent-peer")
+        plan["validation"]["row_specs"][0]["required_evidence"] = plan["validation"]["row_specs"][0]["required_evidence"][:2]
+        self.rejects(plan, "a6.hardstop_history")
+        plan = base("silent-peer")
+        plan["swap_at_s"] = 11
+        self.rejects(plan, "swap_at_s")
+        plan = base("silent-peer")
+        del plan["replacement"]["argv"]
+        self.rejects(plan, "replacement proof declaration")
+        plan = base("silent-peer")
+        plan["replacement"]["argv"] = ["/opt/zl4", "-c", "/etc/zl4.conf", "--evidence-dir", "/x"]
+        self.rejects(plan, "without --evidence-dir")
+        plan = base("silent-peer")
+        plan["replacement"]["expected_config"] = {"slots": 8}
+        self.rejects(plan, "slots and zerocopy_min")
+        plan = base("silent-peer")
+        del plan["validation"]["row_specs"][0]["shape"]["workload"]["silent_peer"]["hardstop_s"]
+        self.rejects(plan, "hard-stop/replacement deadlines")
+        plan = base()
+        plan["replacement"] = base("silent-peer")["replacement"]
+        self.rejects(plan, "belong to recovery operations only")
+
+    def test_rollback_off_is_the_same_binary_with_a_changed_configuration_that_disables_zero_copy(self):
+        plan = base("rollback-off")
+        plan["replacement"]["executable_sha256"] = PROXY4
+        self.rejects(plan, "same executable")
+        plan = base("rollback-off")
+        plan["replacement"]["config_sha256"] = CONF
+        self.rejects(plan, "changed configuration")
+        plan = base("rollback-off")
+        plan["replacement"]["expected_config"]["slots"] = 4
+        self.rejects(plan, "compiled slot layout")
+        plan = base("rollback-off")
+        plan["replacement"]["expected_config"]["zerocopy_min"] = 16384
+        self.rejects(plan, "disable future zero-copy")
+        plan = base("rollback-off", zerocopy_min=0)
+        self.rejects(plan, "zero-copy to have been enabled")
+        plan = base("rollback-off")
+        plan["swap_at_s"] = 4
+        self.rejects(plan, "precommitted swap time")
+
+    def test_rollback_four_returns_from_eight_to_the_accepted_four_slot_artifact_unchanged_config(self):
+        plan = base("rollback-four")
+        plan["replacement"]["executable_sha256"] = "f" * 64
+        self.rejects(plan, "accepted four-slot artifact")
+        plan = base("rollback-four")
+        plan["replacement"]["config_sha256"] = CONF_OFF
+        self.rejects(plan, "keep the configuration")
+        plan = base("rollback-four")
+        plan["replacement"]["expected_config"]["zerocopy_min"] = 0
+        self.rejects(plan, "keep the zero-copy threshold")
+        plan = base("rollback-four", slots=4)
+        plan["replacement"]["expected_config"]["slots"] = 4
+        self.rejects(plan, "eight-slot process")
+        plan = base("rollback-four")
+        plan["validation"]["run"]["cohort"]["accepted_binaries"] = [
+            b for b in plan["validation"]["run"]["cohort"]["accepted_binaries"] if b["role"] != "proxy4"]
+        self.rejects(plan, "accepted four-slot artifact hash")
+
+    def test_artifact_metadata_claims_only_the_producer_export_under_a8(self):
+        plan = base()
+        rr = {"v1.rr-evidence": "v1"}
+        self.assertEqual(artifact_metadata("v1.rr-evidence", plan, rr),
+                         ("v1", ["v1"], "monotonic", "evidence", ["a8.payload_verification"]))
+        self.assertEqual(artifact_metadata("process.json", plan, rr), ("p", ["p"], "none", "proxy_process_provenance", []))
+        self.assertEqual(artifact_metadata("worker-0.live", plan, rr), ("p", ["p"], "monotonic", "evidence", []))
+        self.assertEqual(artifact_metadata("v1.stdout", plan, rr), ("v1", ["v1"], "none", "evidence", []))
+        self.assertEqual(artifact_metadata("b2.health", plan, rr), ("b2", ["b2"], "monotonic", "evidence", []))
+        self.assertEqual(artifact_metadata("recovery/recovery.jsonl", plan, rr), ("collector", ["p"], "monotonic", "evidence", []))
+        self.assertEqual(artifact_metadata("perf.data", plan, rr), ("collector", ["collector"], "none", "evidence", []))
+        for relative in ("events.jsonl", "observations.jsonl", "cpu-intervals.jsonl", "v2.stdout"):
+            with self.subTest(relative):
+                self.assertEqual(artifact_metadata(relative, plan, rr)[4], [])
 
 
 if __name__ == "__main__":
