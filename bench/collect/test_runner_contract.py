@@ -356,7 +356,7 @@ class RunnerContractTests(unittest.TestCase):
 
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
-            owned = OwnedActors(folder)
+            owned = OwnedActors(folder, "f782986501c58dc65e6f93500f4bf78e")
             self.assertEqual(owned.close(), [])
             self.assertEqual(owned.close(), [])
             child = Stub()
@@ -487,3 +487,24 @@ class HealthEpochBinding(unittest.TestCase):
         built = actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None, self.EPOCH)
         self.assertEqual(built[-1], "127.0.0.1:9501")
         self.assertFalse(built[3].startswith("--"))
+
+
+class OwnedActorsCarriesEpoch(unittest.TestCase):
+    """The launch path reads the epoch from the collector, not a free name.
+
+    `launch` spawns real children, so it is not unit-testable here; this covers
+    the seam it uses. A first attempt referenced `plan["epoch"]` inside
+    `OwnedActors.launch`, where `plan` is not in scope, and the acquisition
+    aborted `NameError: name 'plan' is not defined` -- past py_compile and the
+    whole portable suite.
+    """
+
+    def test_epoch_is_held_on_the_instance(self):
+        import tempfile
+        from runner import OwnedActors
+        with tempfile.TemporaryDirectory() as tmp:
+            owned = OwnedActors(tmp, "f782986501c58dc65e6f93500f4bf78e")
+            self.assertEqual(owned.epoch, "f782986501c58dc65e6f93500f4bf78e")
+            self.assertEqual(
+                actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None, owned.epoch)[4:6],
+                ["--health-epoch", "f782986501c58dc65e6f93500f4bf78e"])
