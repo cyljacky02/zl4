@@ -21,15 +21,13 @@ name: linux-acquisition
 # claim in either direction. Its A7 classification is a software result about
 # the harness; `product_decision` stays `not-derived-by-a7`.
 
+# Trigger: this workflow file does not exist on the default branch, so the
+# workflow_dispatch API cannot resolve it. The stage is therefore committed in
+# `.github/acq-stage` and a push to this harness branch runs it. The branch
+# pattern is exact: no other ref can start a run.
 on:
-  workflow_dispatch:
-    inputs:
-      stage:
-        description: "probe (capability inventory) or acquire (owned acquisition)"
-        required: true
-        default: probe
-        type: choice
-        options: [probe, acquire]
+  push:
+    branches: [issue77/step2b-linux-acquisition]
 
 jobs:
   acquisition:
@@ -50,8 +48,11 @@ jobs:
             echo "commit: $(git rev-parse HEAD)"
             echo "tree:   $(git rev-parse HEAD^{tree})"
             echo "zig:    $(zig version)"
-            echo "stage:  ${{ inputs.stage }}"
+            echo "stage:  $(cat .github/acq-stage)"
           } | tee "$RUNNER_TEMP/acq/tree.log"
+          stage="$(cat .github/acq-stage)"
+          case "$stage" in probe|acquire) ;; *) echo "::error::bad stage"; exit 1;; esac
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
 
       - name: Host capability inventory
         shell: bash
@@ -159,6 +160,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: acquisition-${{ inputs.stage }}
+          name: acquisition-${{ env.STAGE }}-${{ github.run_id }}
           path: ${{ runner.temp }}/acq/
           if-no-files-found: error
