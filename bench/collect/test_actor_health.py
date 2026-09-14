@@ -113,6 +113,18 @@ class ActorHealthTests(unittest.TestCase):
         self.assertEqual(rows[0]["reason"], "unexpected-error-observed")
         self.assertEqual(rows[0]["counters"]["corruption"], 1)
 
+    def test_an_error_at_either_end_of_a_bracket_makes_it_unhealthy(self):
+        # The onset is unknown inside the bracket, so a bracket that *opens*
+        # on an error is as unhealthy as one that closes on it. Reading only
+        # the closing frame would report the first as `unknown`, which is the
+        # favourable direction.
+        rows = self.decode([actor(), actor(2, 20, "error"),
+                            actor(3, 30, "state"), actor(4, 40, "finish")])
+        self.assertEqual([r["state"] for r in rows], ["unhealthy", "unhealthy", "unknown"])
+        opening = self.decode([actor(), actor(2, 20, "operation", result=-5),
+                               actor(3, 30, "finish")])
+        self.assertEqual([r["state"] for r in opening], ["unhealthy", "unhealthy"])
+
     def test_missing_brackets_never_extrapolated(self):
         self.assertEqual(self.decode([actor()]), [])
         rows = [actor(), actor(2, 20, "wait_enter", phase="poll")]
@@ -159,8 +171,16 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(wire([actor()]), wrong, EPOCH, lifetimes(), DOMAIN)
         # A frame naming a task the assignment does not describe is rejected
         # wherever it sits, with no external observation consulted at all.
-        with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
-            decode_actor(wire([actor(pid=7, tid=8)]), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
+        # Both halves of the identity are checked: since the per-frame
+        # lifetime binding was dropped, this is the only thing standing
+        # between a sibling thread's journal and the assigned thread's
+        # health, and a thread group alone does not distinguish them.
+        for name, frame in (("both", actor(pid=7, tid=8)),
+                            ("thread-group", actor(pid=7)),
+                            ("sibling-thread", actor(tid=99))):
+            with self.subTest(names=name), \
+                    self.assertRaisesRegex(ValueError, "wrong producer assignment"):
+                decode_actor(wire([frame]), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
 
     def test_contradiction_outside_the_domain_still_retracts(self):
         # Outside the row a journal owes no bracket, but external evidence
@@ -347,6 +367,12 @@ class ActorHealthTests(unittest.TestCase):
                                 "pid": 42, "tid": 43}], PROXY_MAGIC),
                          {"actor_id": "victim", "identity": short}, list(range(16)), 0,
                          lifetimes(), DOMAIN)
+        # Before any frame is read, so a torn wire does not get to answer
+        # first: the plan defect is the operative fault either way.
+        torn = FrozenStream(ACTOR_MAGIC + struct.pack("<QQQQ", 1, 96, 96, 0) + bytes(24) + bytes(32),
+                            "torn.bin")
+        with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
+            decode_actor(torn, {"actor_id": "victim", "identity": short}, EPOCH, lifetimes(), DOMAIN)
 
     def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
         # The barrier sits outside the declared row but inside the bracket
