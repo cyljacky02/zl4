@@ -796,12 +796,34 @@ names. Four separate findings, all corrected here:
    derivation and then be read from the verbatim rendering instead, so nothing
    is decided by substring. Only the declared numeric fields and the scheduler
    state are derived, the state comes last, a state containing `=` is refused,
-   every pattern is anchored at both ends with a greedy free-form group so the
-   numbers captured are the rendering's own trailing ones, and the free-form
-   fields stay in the retained verbatim rendering, which no reader parses for
-   fields. `sched_process_exit` and `sched_process_exec` are derived for the
-   same reason although they already carry their declared names: each leads
-   with a free-form field.
+   each pattern is anchored at both ends with a greedy free-form group so that
+   once the text it must cover is fixed the numbers captured are that text's
+   own trailing ones, and the free-form fields stay in the retained verbatim
+   rendering, which no reader parses for fields. `sched_process_exit` and
+   `sched_process_exec` are derived for the same reason although they already
+   carry their declared names: each leads with a free-form field.
+
+   `sched_switch` is the one rendering whose extent is **not** fixed, because a
+   comm may contain the separator. Choosing the first or the last `" ==> "`
+   both let a comm shaped like a whole task half forge the other half: with a
+   next comm of `a:1 [2] R ==> b` (15 bytes, within `TASK_COMM_LEN`), the
+   rendering `victim:100 [120] R ==> a:1 [2] R ==> b:4242 [120]` read as
+   `prev_pid=1` where the truth is 100, in a state the forging task chose.
+   Every occurrence is therefore tried and **exactly one reading must
+   survive**; a rendering that admits two is genuinely ambiguous and is
+   refused, so the switch chain reports it as malformed instead of believing
+   either. A comm that merely contains the separator without that shape still
+   reads correctly, because only one of its splits parses.
+
+   One vector is **not** closed and is not introduced here: `perf script`
+   output is line-oriented, and a filename is neither length-bounded nor
+   newline-free, so an `execve` of a path containing a newline and a
+   well-formed record prefix injects a second line that parses cleanly. The
+   decode reads lines; nothing cross-checks the line count against
+   `perf script -D`'s sample count. It needs control of a path on the
+   measurement host, which §2 already requires to carry no competing workload,
+   and closing it properly needs a measured record-count reconciliation rather
+   than an invented one.
 2. **Unresolved identities.** perf prints `:-1  <pid>/-1` for a sample whose
    thread it could not resolve. `EVENT` rejected the negative TID, so each
    such record became a parse error — which both forced
@@ -811,7 +833,10 @@ names. Four separate findings, all corrected here:
    `decode.json` counts them in `unresolved_identity_records`, which the
    runner carries into the attempt's own state. Retaining such a record is not
    the same as attributing it: `creator.py` refuses to pair or attribute a
-   setup record with no TID and reports `unresolved-setup-record-identity`,
+   setup record with no TID and reports `unresolved-setup-record-identity`
+   over the declared window, because what is unknown is which thread created a
+   ring during the row rather than what happened at one instant, and that
+   reason gates the row like any other lost attribution;
    and `cpu_intervals` reports `unresolved-record-identity` for a record
    inside a planned actor's process whose thread cannot be named — the one
    place the missing identity actually costs coverage, because whether that
@@ -821,7 +846,7 @@ names. Four separate findings, all corrected here:
    could not be resolved either — a record that cannot be placed inside or
    outside a planned actor must not read as belonging to nothing.
 
-   One case is **deliberately narrowed**, and this is the record of it: a
+   Exactly one case is **deliberately narrowed**, and this is the record of it: a
    record whose thread is unresolved but whose process resolved to no planned
    actor no longer invalidates the row. Its payload is what the joins read and
    its emitter identity is not an input to any attribution, so nothing about
@@ -1081,7 +1106,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 272 tests with 14 Linux-only skips.
+Windows host the portable suite is 274 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 

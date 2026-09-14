@@ -9,7 +9,7 @@ from host_reference import reference_matches, validate_binding
 from creator_observer import matched_observation
 
 
-def pair_setups(events, lifetimes):
+def pair_setups(events, lifetimes, window=(None, None)):
     from capture import _raw_setup, normalize_syscall
     pending, sequences, pairs, gaps = {}, {}, [], []
     poisoned, unresolved = set(), []
@@ -29,8 +29,15 @@ def pair_setups(events, lifetimes):
             # perf could not resolve the task that made this setup call. It is
             # a real attempt with no identity: it can neither be paired (every
             # unresolved record would share one pending key and invent a
-            # duplicate entry) nor attributed, so it is reported as a gap.
-            gaps.append(gap("unresolved-setup-record-identity", at, at + 1, source_refs=[ref(event)]))
+            # duplicate entry) nor attributed. It spans the declared window
+            # rather than its own nanosecond, because what is unknown is which
+            # thread created a ring during the row, not what happened at one
+            # instant; the reason gates the row like any other lost
+            # attribution.
+            lo, hi = window
+            gaps.append(gap("unresolved-setup-record-identity",
+                            at if lo is None else lo, at + 1 if hi is None else hi,
+                            source_refs=[ref(event)]))
             continue
         identity, _ = lifetimes.resolve(tid, at, at)
         pending_key = repr(sorted(identity.items())) if identity else ("unresolved", tid)

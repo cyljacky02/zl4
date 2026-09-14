@@ -56,6 +56,18 @@ class CreatorTests(unittest.TestCase):
         self.assertEqual([g["reason"] for g in gaps],
                          ["unresolved-setup-record-identity"] * 2)
 
+    def test_unattributable_setup_spans_and_invalidates_the_row(self):
+        # What is unknown is which thread created a ring during the row, not
+        # what happened in one nanosecond, so the gap spans the declared
+        # window and gates the row as the parse error it replaced did.
+        from intervals import join_request
+        self.events = [{**self.events[0], "tid": None, "unresolved_identity": True}]
+        pairs, gaps = pair_setups(self.events, Lifetimes(self.obs, self.events), window=(5, 30))
+        self.assertEqual([(g["reason"], g["begin_ns"], g["end_ns"]) for g in gaps],
+                         [("unresolved-setup-record-identity", 5, 30)])
+        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [], [], gaps)["status"],
+                         "invalid")
+
     def test_two_unresolved_setups_are_not_paired_with_each_other(self):
         entry = {**self.events[0], "tid": None, "unresolved_identity": True}
         self.events = [entry, {**entry, "monotonic_ns": 12},
