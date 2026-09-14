@@ -66,8 +66,12 @@ EVENT = re.compile(r"^\s*(?P<comm>.*?)\s+(?P<pid>-?\d+)/(?P<tid>-?\d+)\s+"
 # so `environment()`'s format check passes while every `name=value` read
 # returns nothing. `canonical_fields` restores the declared names as explicitly
 # derived text and the verbatim rendering is always retained beside it. A
-# rendering matching none of these forms is left alone, so a record this
-# collector cannot read stays unreadable rather than being guessed at.
+# rendering matching none of these forms yields no payload at all, so a record
+# this collector cannot read stays unreadable rather than being guessed at.
+# Version-specific fields (`group_dead=`, `success=`) are optional in these
+# patterns: requiring one would make the record underivable on every other
+# kernel, and for the lifetime barriers a missing field reads as "no barrier",
+# so that failure would be favourable rather than closed.
 #
 # Each pattern is anchored at both ends with a greedy free-form group, so once
 # the text it must cover is fixed the numbers it captures are that text's own
@@ -104,12 +108,15 @@ SCHED_SWITCH_DECLARED = re.compile(
     r"prev_state=(?P<prev_state>\S+) ==> next_comm=(?P<next_comm>.*) "
     r"next_pid=(?P<next_pid>\d+) next_prio=(?P<next_prio>\d+)$")
 SCHED_WAKEUP_PLUGIN = re.compile(r"^(?P<comm>.*):(?P<pid>\d+) \[(?P<prio>\d+)\] CPU:(?P<target_cpu>\d+)$")
-SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+) "
-                                   r"target_cpu=(?P<target_cpu>\d+)$")
+# `success=` was dropped from the wakeup format, `group_dead=` was added to the
+# exit format: both are version-specific and optional here, because requiring
+# one would make the record underivable on every other kernel.
+SCHED_WAKEUP_DECLARED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+)"
+                                   r"(?: success=\d+)? target_cpu=(?P<target_cpu>\d+)$")
 SCHED_FORK_PRINTED = re.compile(r"^comm=(?P<parent_comm>.*) pid=(?P<parent_pid>\d+) "
                                 r"child_comm=(?P<child_comm>.*) child_pid=(?P<child_pid>\d+)$")
-SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+) "
-                                r"group_dead=(?P<group_dead>\w+)$")
+SCHED_EXIT_PRINTED = re.compile(r"^comm=(?P<comm>.*) pid=(?P<pid>\d+) prio=(?P<prio>\d+)"
+                                r"(?: group_dead=(?P<group_dead>\w+))?$")
 SCHED_EXEC_PRINTED = re.compile(r"^filename=(?P<filename>.*) pid=(?P<pid>\d+) "
                                 r"old_pid=(?P<old_pid>\d+)$")
 SCHED_SWITCH_ARROW = " ==> "
@@ -684,7 +691,8 @@ def canonical_fields(event, fields):
         exited = SCHED_EXIT_PRINTED.match(fields)
         if exited is None:
             return None
-        return "pid=%s prio=%s group_dead=%s" % (exited["pid"], exited["prio"], exited["group_dead"])
+        derived = "pid=%s prio=%s" % (exited["pid"], exited["prio"])
+        return derived if exited["group_dead"] is None else derived + " group_dead=%s" % exited["group_dead"]
     if event == "sched:sched_process_exec":
         execed = SCHED_EXEC_PRINTED.match(fields)
         if execed is None:

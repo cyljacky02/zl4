@@ -783,8 +783,8 @@ names. Four separate findings, all corrected here:
    `capture.canonical_fields` now derives the declared names from these
    renderings and `capture.trace_fields` / `intervals.field` read the derived
    text; the verbatim rendering is always retained beside it, and a rendering
-   matching none of the known forms is left alone so the record stays
-   unreadable rather than guessed at. `--raw-trace` was measured as an
+   matching none of the known forms yields no payload at all, so the record
+   stays unreadable rather than guessed at. `--raw-trace` was measured as an
    alternative and produced no output at all on this perf, so it is not used.
    The derived text carries **no free-form field**, and the rendering is
    recognised **structurally**. A comm or filename is bytes the observed
@@ -801,8 +801,17 @@ names. Four separate findings, all corrected here:
    100. **Both renderings of each event are therefore derived**, and for the
    six events a join reads the payload is the derived text **or nothing**:
    `trace_fields` and `intervals.payload` never fall back to the rendering for
-   them, so a rendering this collector cannot derive costs the row instead of
-   being parsed out of bytes the observed process chose. Only the declared
+   them, so a rendering this collector cannot derive is not parsed out of bytes
+   the observed process chose. Yielding nothing is fail-closed only where a
+   missing field costs something: the switch chain reports `malformed-switch`,
+   but the lifetime barriers and the newborn scan read a missing field as "no
+   barrier", which is favourable — so `cpu_intervals` reports any other
+   underivable record of these events as `underivable-rendering`, and that
+   reason gates the row. Version-specific fields are optional for the same
+   reason: `group_dead=` exists only in recent exit formats and `success=`
+   only in old wakeup ones, and requiring either would have made the record
+   underivable, and so the barrier silently absent, on every other kernel.
+   Only the declared
    numeric fields and the scheduler state come through, the state comes last, a
    state containing `=` is refused, and each pattern is anchored at both ends
    with a greedy free-form group so that once the text it must cover is fixed
@@ -1115,7 +1124,7 @@ the PR record, not here. Locally on Windows the CLI cross-compiles and its
 Linux fixtures skip. The runner's post-capture step (`join_capture`) runs the
 perf decode before any join; a portable wiring fixture pins that order and
 that the decode result, not the capture record, reaches the joins. On this
-Windows host the portable suite is 275 tests with 14 Linux-only skips.
+Windows host the portable suite is 278 tests with 14 Linux-only skips.
 
 ### Validation-runner rollback operations
 
