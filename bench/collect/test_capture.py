@@ -97,10 +97,11 @@ class CaptureTests(unittest.TestCase):
         self.report = {"perf": "/fixture/perf", "setup_syscall": 425,
                        "events": {name: {"usable": True} for name in capture.REQUIRED}}
 
-    def run_record(self, perf=None, on_started=None, popen=None):
+    def run_record(self, perf=None, on_started=None, popen=None, notices=""):
         perf = perf or FakePerf()
         def spawn(argv, stdout, stderr):
             (self.out / "perf.data").write_bytes(b"synthetic perf")
+            stderr.write(notices.encode())
             return perf
         with mock.patch.object(capture, "boundary", return_value={"fixture": True}):
             result = capture.record(self.out, self.report, [11], 0.001,
@@ -332,6 +333,39 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result["parse_errors"], 0)
         self.assertEqual(result["unresolved_identity_records"], 1)
         self.assertTrue(result["loss_free_observed"])
+
+    # `perf record` re-raises the terminating signal once it has finished
+    # writing, so the normal stop path is reaped as "killed by SIGINT" even
+    # for a capture that wrote every sample. Observed on perf 6.17 (Actions
+    # run 34863065008): 18159 samples written, completion line printed,
+    # status -2, and the capture nevertheless reported incomplete.
+    WROTE = "[ perf record: Captured and wrote 2.3 MB perf.data (18159 samples) ]\n"
+
+    def test_signal_exit_with_perfs_completion_line_is_a_complete_capture(self):
+        self.assertTrue(self.run_record(FakePerf(code=-signal.SIGINT),
+                                        notices=self.WROTE)["complete"])
+
+    def test_signal_exit_without_the_completion_line_is_not_complete(self):
+        self.assertFalse(self.run_record(FakePerf(code=-signal.SIGINT))["complete"])
+
+    def test_other_exits_are_still_incomplete(self):
+        for code in (-9, -15, 1, 255):  # SIGKILL/SIGTERM by number: portable here
+            with self.subTest(code=code):
+                with tempfile.TemporaryDirectory() as fresh:
+                    self.out = Path(fresh)
+                    result = self.run_record(FakePerf(code=code), notices=self.WROTE)
+                    self.assertFalse(result["complete"])
+
+    def test_forced_kill_or_interrupt_is_never_complete(self):
+        for record in ({"returncode": -signal.SIGINT, "forced_kill": True,
+                        "reaped": True, "interrupted": False},
+                       {"returncode": -signal.SIGINT, "forced_kill": False,
+                        "reaped": True, "interrupted": True},
+                       {"returncode": -signal.SIGINT, "forced_kill": False,
+                        "reaped": False, "interrupted": False}):
+            with self.subTest(record=record):
+                (self.out / "record.stderr").write_text(self.WROTE)
+                self.assertFalse(capture.perf_finished(record, self.out))
 
     def test_perf_control_acknowledgements_are_not_loss_diagnostics(self):
         result = self.run_decode(
