@@ -98,6 +98,25 @@ pub fn build(b: *std.Build) void {
     }) });
     if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
     test_compile_step.dependOn(&validation_store_tests.step);
+    // Issue 77 A7 bridge: the typed CLI the acquisition runner drives. Its
+    // lifecycle fixtures are Linux-only like the store's; `zig build
+    // validation-cli` installs `zl4-validation` for the runner and CI.
+    const validation_cli_module = b.createModule(.{
+        .root_source_file = b.path("bench/validation_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const validation_cli = b.addExecutable(.{ .name = "zl4-validation", .root_module = validation_cli_module });
+    const validation_cli_step = b.step("validation-cli", "Build the Issue 77 A7 store CLI (Linux runtime)");
+    validation_cli_step.dependOn(&b.addInstallArtifact(validation_cli, .{}).step);
+    const validation_cli_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/validation_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(validation_cli_tests).step);
+    test_compile_step.dependOn(&validation_cli_tests.step);
+    test_compile_step.dependOn(&validation_cli.step);
     const evidence_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/evidence.zig"),
         .target = b.graph.host,
