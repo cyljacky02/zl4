@@ -35,6 +35,8 @@ def pair_setups(events, lifetimes):
         identity, _ = lifetimes.resolve(tid, at, at)
         pending_key = repr(sorted(identity.items())) if identity else ("unresolved", tid)
         try:
+            # Verbatim, not canonical: no plugin or print format
+            # rewrites the raw_syscalls rendering.
             raw = _raw_setup(event["fields"], event["event"])
         except ValueError:
             raw = None
