@@ -23,7 +23,7 @@ import re
 import stat
 import struct
 
-from intervals import BRACKETED
+from intervals import BRACKETED, CONTRADICTED
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -191,6 +191,20 @@ def _assigned(assignment, pid, tid):
     return identity
 
 
+def _denials(lifetimes, identity, begin, end):
+    """Each denial over [begin, end] as `reason at instant (file:line)`.
+
+    Provenance, not just a verdict: nothing catches these errors, so the
+    raised message is the whole retained record of a denial reaching the A7
+    attempt. Empty when the evidence denies the claim from outside this
+    interval -- a barrier inside the widened observation window, say -- which
+    the caller must report as such rather than as nothing found.
+    """
+    return "; ".join("%s at %d (%s)" % (found["reason"], found["at_ns"],
+                                        _source(found["source_refs"][0]))
+                     for found in lifetimes.contradictions(identity["tid"], identity, begin, end))
+
+
 def _bracket(identity, lifetimes, begin, end):
     """The external observations admitting this identity over [begin, end].
 
@@ -201,9 +215,12 @@ def _bracket(identity, lifetimes, begin, end):
     status, resolved, refs = lifetimes.classify(identity["tid"], begin, end)
     if status == BRACKETED and resolved == identity:
         return refs
-    raise ValueError("producer lifetime over [%d, %d) is %s"
-                     % (begin, end, "bracketed to another identity"
-                        if status == BRACKETED else status))
+    if status == BRACKETED:
+        status = "bracketed to another identity"
+    elif status == CONTRADICTED:
+        status += ": " + (_denials(lifetimes, identity, begin, end)
+                          or "denied from outside this interval")
+    raise ValueError("producer lifetime over [%d, %d) is %s" % (begin, end, status))
 
 
 def _binding(assignment, lifetimes, pid, tid, begin, end):
@@ -213,26 +230,19 @@ def _binding(assignment, lifetimes, pid, tid, begin, end):
 def _retract(assignment, lifetimes, begin, end):
     """Evidence that cannot admit a claim can still destroy one.
 
-    Scanned over the journal's own span, whose ends are its first and last
-    frame, so it reaches well outside the declared domain. The actor's fork
-    and exec precede its first frame and its exit follows its last, so a
-    barrier inside that span says the journal is not one continuous task.
-    Bounds are inclusive: a barrier landing on a frame's own timestamp
-    retracts, which can cost a run and cannot invent one. Evidence outside
-    the journal's span is not scanned -- there is no claim out there to
-    destroy.
+    Scanned over the span of the frames the decoder timestamps -- first to
+    last actor frame, or first to last proxy *health* frame -- so it reaches
+    well outside the declared domain, and a proxy wire carrying no health
+    frame has no span here and is left to the whole-row bracket, which
+    reports its own denials. The actor's fork and exec precede its first
+    frame and its exit follows its last, so a barrier inside that span says
+    the journal is not one continuous task. Bounds are inclusive: a barrier
+    landing on a frame's own timestamp retracts, which can cost a run and
+    cannot invent one. Evidence outside the span is not scanned here.
     """
-    identity = assignment["identity"]
-    found = lifetimes.contradictions(identity["tid"], identity, begin, end)
+    found = _denials(lifetimes, assignment["identity"], begin, end)
     if found:
-        # The raised message is the whole retained record of the denial: the
-        # runner does not catch this, so the abort reason is what reaches the
-        # A7 attempt. Carry every finding's instant and source, not just a
-        # reason string.
-        raise ValueError("producer lifetime contradicted over the journal span: "
-                         + "; ".join("%s at %d (%s)" % (f["reason"], f["at_ns"],
-                                                        _source(f["source_refs"][0]))
-                                     for f in found))
+        raise ValueError("producer lifetime contradicted over the journal span: " + found)
 
 
 def _source(reference):
@@ -251,8 +261,9 @@ def _admit(observations, assignment, lifetimes, producer, flags, domain):
     The whole-row lifetime is then demanded unconditionally, off the
     assignment rather than off anything the wire said, so a journal that
     emitted nothing cannot discharge A5's row obligation by having no frames
-    to check. `producer` is the last decoded frame, or the proxy header, and
-    is None exactly when there is nothing to admit.
+    to check. `producer` is the last decoded frame, or the proxy header; the
+    invariant relied on is one-way -- non-empty `observations` always come
+    with a non-None `producer` whose identity every frame already matched.
     """
     if observations:
         _retract(assignment, lifetimes, observations[0]["at"], observations[-1]["at"])

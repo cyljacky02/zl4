@@ -39,18 +39,21 @@ Concretely, four rules:
 1. **Whole-row lifetime.** The producer thread's identity must be externally
    bracketed across the complete declared row — one `classify(tid, row_begin,
    row_end)` that must return `bracketed` with the assigned identity. This is
-   §2's "for the whole row" stated directly. It is asked off the *assignment*,
-   before anything the wire said, and before the empty-journal early return,
-   so a producer that emitted no frames cannot discharge the row obligation
-   by having nothing to check.
+   §2's "for the whole row" stated directly. It is asked off the *assignment*
+   rather than off anything the wire declared, and before the empty-journal
+   early return, so a producer that emitted no frames cannot discharge the
+   row obligation by having nothing to check. It runs after retraction: both
+   are fatal, but only a denial is a statement about this producer, and
+   whichever runs first is the one the abort reports.
 2. **Per-admitted-interval binding.** Each consecutive-observation pair is
    intersected with the row *before* binding; the surviving extent must itself
    be bracketed. Pairs with no extent inside the row are not admitted.
 3. **Retraction is not domain-scoped.** Every frame is decoded and every
    structural check — schema, sequence, epoch, identity constancy, counter
    monotonicity, lifetime boundaries — runs over the whole journal, as before.
-   In addition the journal's **full span** is scanned for external
-   contradiction: a `sched_process_fork`/`exit`/`exec` barrier for that thread
+   In addition the span of the frames the decoder timestamps -- first to
+   last actor frame, or first to last proxy *health* frame -- is scanned for
+   external contradiction: a `sched_process_fork`/`exit`/`exec` barrier for that thread
    inside its own journal, or a task-observation of that thread that was read
    consistently and names a different `start_ticks`, `boot_id`, procfs view or
    thread group. Any hit raises, wherever it sits. Out-of-row evidence cannot
@@ -119,8 +122,9 @@ is the same error as converting absence into a pass, pointed the other way.
 - **Unblocking the decode does not unblock the row, and the gate downstream
   is currently tripped unconditionally.** `join_request` keys health rows on
   an assignment's exact identity and iterates *every* assignment in the plan.
-  The plan enrols one assignment per thread of every actor, plus the proxy
-  and the collector, while `join_capture` decodes health only for non-proxy
+  The plan enrols one assignment per thread of every actor, the proxy
+  included, plus the collector, while `join_capture` decodes health only for
+  non-proxy
   actors and only for the assignment matching `startswith(actor_id + ":")` —
   the actor's first TID. Every other assignment therefore receives no health
   rows at all and contributes a full-row `health-coverage-missing` gap, so
@@ -154,11 +158,15 @@ is the same error as converting absence into a pass, pointed the other way.
   alongside the generators and backends, so the coverage rules above cover
   the actors this path decodes and not the object under test itself. That
   predates this change and is not narrowed or widened by it.
-- **Nothing outside the journal's span is scanned.** Retraction runs from the
-  first frame to the last. A barrier or conflicting observation earlier or
-  later than every frame is neither read nor reported here — there is no
-  admitted claim out there for it to destroy, but nor is this a full-capture
-  audit of the thread.
+- **Nothing outside the scanned span is scanned.** Retraction runs from the
+  first timestamped frame to the last, and a proxy wire carrying no health
+  frame has no span at all. A barrier or conflicting observation outside it
+  is not reported by that scan — there is no admitted claim out there for it
+  to destroy, and this is not a full-capture audit of the thread. The
+  whole-row bracket covers the declared row either way and reports its own
+  denials with their instants and sources, so no denial is reduced to a bare
+  status word; what is lost outside both is only that it is not looked
+  for.
 
 ## Source check (2026-09-15)
 
