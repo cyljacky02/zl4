@@ -90,18 +90,16 @@ wire. It was rejected for the proxy and the actors and kept for the collector:
   better, and it is the same discipline the run epoch already follows: the
   collector supplies it and the producer is checked against it, rather than
   the producer self-generating it.
-- **The collector already had the shape**, so it keeps it: `CollectorHealth`
-  takes a sampling period before collection and stamps `deadline_ns =
-  scheduled_ns + period_ns` on every sample. The plan's value for the
-  collector is checked equal to the period every sample recorded. That check
-  is **not** an independent verification and must not be read as one: the
-  runner passes the plan's value into `capture.record`, so in the production
-  path the two agree by construction. What it does catch is a
-  `collector-health-source.jsonl` that some other run wrote, and a future
-  divergence between the plumbing and the plan. The collector is configured by
-  the plan like everything else; it is simply the one producer that stamps the
-  bound it was given onto each observation, where the other two are judged
-  against a bound they never saw.
+- **The collector is judged the same way, against its own sampling period.** A
+  sampling period and a responsiveness deadline are different numbers, and an
+  earlier draft of this change conflated them: it required the plan's deadline
+  to *equal* the period and then fed the plan's value to the sampler, so the
+  check verified a number it had just supplied. The sampler keeps its own
+  period; the plan declares the bound; the decoder requires the period to be
+  **at least as tight as** the bound, which is a real statement about the
+  sampler that ran, since one scheduled less often than the bound could never
+  meet it. The bound itself is then measured directly, on the interval between
+  two completions, exactly as on the other two wires.
 
 This is validation policy — a harness acceptance criterion for judging whether
 a component was itself stalled during a cluster — and not a product default, a
@@ -129,14 +127,24 @@ the contract's 5 s settle — 13.6 s on run-5 — during which no sample is take
 at all. The row then begins 1 s later, inside the catch-up.
 
 `scheduled` is now re-anchored to `max(scheduled + period_ns, end of the
-sample just taken)`, so the declared cadence is "at most one period between the
-end of one sample and the end of the next" — which is the interval the health
-intervals are built from anyway. A stall is reported once, by the one sample
-whose deadline it actually blew, instead of being smeared over the hundreds
-that follow it. A sampler that is simply too slow still misses every deadline,
-because re-anchoring moves the next deadline, not the current one. The
-13.6 s hole itself is *not* papered over: it remains one late sample and one
-`unknown` interval, and that interval ends before the row begins.
+sample just taken)`. A stall is then reported once, by the one sample whose
+slot it actually blew, instead of being smeared over the hundreds that follow
+it, and a sampler that is simply too slow still misses every slot, because
+re-anchoring moves the next one and never the current one. The 13.6 s hole is
+*not* papered over: it remains one late sample and one `unknown` interval,
+ending before the row begins.
+
+Meeting a slot is not the same as meeting the bound, and an earlier draft of
+this ADR claimed the re-anchor made it so. It does not. A sample that finishes
+early leaves its successor a slot ending two periods after the first one
+completed, so slot-compliance alone admits a gap of nearly twice the declared
+bound — on run-5's own punctual stretch, completion-to-completion gaps reach
+72.5 ms against a 50 ms period, because each sample takes 10 to 34 ms. The
+interval between two completions is therefore measured directly against the
+declared bound, in addition to each sample meeting its slot. That is also why
+a collector bound cannot be its period: the honest figure is a period plus the
+worst sample, and the plan declares 100 ms against a 50 ms period on the
+strength of that 72.5 ms maximum.
 
 ## The proxy's health comes from the A6 archive, not a second read of the wire
 
@@ -186,10 +194,13 @@ this "for its own change"; this is it.
   the interval straddling `begin_ns` exceeds any sane deadline and is `unknown`.
   It covers the row — so it raises no gap — and no admissible request overlaps
   it, because no request can start before the generator is released.
-- **The collector's own threads are still rostered as one.** The runner enrols
-  every thread of every actor but only its own main thread, so a recovery
-  supervisor thread is outside the thread roster. Pre-existing, untouched here,
-  and orthogonal to the component split.
+- **The collector's threads are rostered as they stand at arming.** The runner
+  enrolled only its own main thread, which left a thread owing §2's whole-row
+  CPU evidence outside the roster that demands it; it now enrols every thread
+  it has when the row is armed, as it does for every other actor. A thread
+  created *after* arming — the recovery supervisor is the only one — is still
+  outside the roster, and is caught as `unplanned-actor-thread` because the
+  collector's process is traced. That is a report, not coverage.
 - **The collector's lifetime is not externally bracketed.** Every other
   producer's identity must be bracketed across the whole row by observations
   the sampler wrote (ADR-0026 rule 1). The collector cannot be held to that,
@@ -227,9 +238,9 @@ rosters), `:52` (`CpuObservation.thread_id`), `:64`
 (`HealthInterval.component_id`), `:92-116` (`_cover`, keyed on component id
 and kind), `:145-155` (CPU completeness per declared thread) and `:26-30` (the
 `Component` enum, which the join now keys on rather than bypassing).
-`bench/collect/intervals.py:565` (`join_request(request, threads, components,
-...)`), `:584-596` (the shared `cover` helper), `:604-609` (CPU per thread),
-`:610-616` (health per component), `:539-562` (`relevant_gap` over both
+`bench/collect/intervals.py:568` (`join_request(request, threads, components,
+...)`), `:587-599` (the shared `cover` helper), `:607-612` (CPU per thread),
+`:613-619` (health per component), `:539-565` (`relevant_gap` over both
 populations).
 
 The declaration: `bench/collect/joins.py:18-19` (`HEALTH_PRODUCERS`, the one
@@ -240,10 +251,11 @@ is, `:82-84`), `:162-174` (a health row must name a declared component and one
 of its threads) and `:186-192` (a request may narrow neither roster).
 `bench/collect/rr_source.py:74-75` (the producer emits both complete rosters).
 `bench/collect/runner.py:64` (`COMPONENT_KINDS`, read off the producer table
-so the two cannot drift), `:165-176` (every kind must precommit a deadline
-under one second and shorter than the row), `:1002-1022` (the thread and
-component rosters built at arming), `:1039-1047` (the collector's) and
-`:1056-1059` (both written to `join-plan.json` before the row opens).
+so the two cannot drift) with `:68-71` (`HEALTH_SOURCES`, beside it for the
+same reason), `:172-183` (every kind must precommit a deadline under one
+second and shorter than the row), `:1017-1038` (the thread and component
+rosters built at arming), `:1061-1071` (the collector's, every thread it has)
+and `:1080-1083` (both written to `join-plan.json` before the row opens).
 
 The positive claim: `bench/collect/actor_health.py:195-229`
 (`ProducerBinding` -- the declared component, its precommitted bound, and the
@@ -252,20 +264,23 @@ raw interval, and the healthy/unknown/unhealthy choice),
 `bench/collect/intervals.py:496-535` (`health_intervals`: a healthy statement
 must name its component, carry the raw publication pair its admitted extent
 lies inside, and have that raw end at or before the deadline it cites).
-`bench/collect/collector_health.py:61-109` (`intervals`: every row must state
-the cadence the plan declared) and `:44-58` (`next_schedule`), with
-`bench/collect/capture.py:504` (the declared period, a parameter the runner
-supplies from the plan) and `:524-531` (the re-anchor). `on_started()` is
+`bench/collect/collector_health.py:64-129` (`intervals`: the sampler's period
+must be at least as tight as the declared bound), `:108` (a sampling error is
+an observed error) and `:112` (the bound measured on the interval between two
+completions rather than on the scheduled slot), with `:47-61`
+(`next_schedule`), `bench/collect/capture.py:504` (the sampler's own period,
+its configuration and not the plan's bound) and `:524-531` (the re-anchor). `on_started()` is
 called at `:555`, after the schedule is armed and before the polling loop at
 `:557`, which is why no sample is taken across it.
 
 The producer-to-component mapping:
 `bench/collect/actor_health.py:393-413` (`producer_task`, the task the wire
-declares), `bench/collect/runner.py:672-695` (`component_binding`: it must be
-a declared thread of *this* component), `:698-725` (dispatch over the declared
-producer; an unknown one raises at `:725`), `:719` (the proxy read as a frozen
-file from `live-journal.bin`, the archive the A6 read at `:754` wrote) and
-`:763-778` (an absent declared source is a note, left to the coverage gap).
+declares), `bench/collect/runner.py:679-702` (`component_binding`: it must be
+a declared thread of *this* component), `:705-732` (dispatch over the declared
+producer; an unknown one raises at `:732`), `:726` (the proxy read as a frozen
+file from `live-journal.bin`, the archive the A6 read at `:761` wrote),
+`:771-777` (the row must declare every kind §5 names) and `:778-793` (an
+absent declared source is a note, left to the coverage gap).
 `bench/collect/actor_health.py:441` (the actor wire's own role must be the
 component's kind) and `:482-491` (only the proxy component may be stated by
 the live wire).

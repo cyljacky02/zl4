@@ -1222,15 +1222,21 @@ Three producers, one of them new twice over:
   freeze, two consumers, and the health rows cite the archive A6 cites. The
   object under test is unmodified: the bound it is judged against is the
   plan's, not a promise added to its wire.
-- **The collector** replays `collector-health-source.jsonl`. Its deadline is
-  the plan's, like every other component's, and the check that it equals the
-  `period_ns` every sample recorded is a consistency check rather than an
-  independent verification: the runner passes that same value into
-  `capture.record`, so in the production path the two agree by construction.
-  What the check catches is a source file some other run wrote, or a future
-  divergence between the plumbing and the plan. The collector is also the one
-  component whose lifetime is not externally bracketed, because the sampler
-  that would supply the bracket is the thing being judged.
+- **The collector** replays `collector-health-source.jsonl`. Its sampling
+  period is its own configuration and its deadline is the plan's; the decoder
+  requires the period to be at least as tight as the bound, which is a real
+  check on the sampler that ran rather than a restatement of a value the plan
+  handed it. The bound is then measured on the interval between two sample
+  completions, because meeting a scheduled slot is not the same as meeting the
+  bound: a sample that finishes early leaves its successor a slot ending two
+  periods after the first one completed. On run-5's punctual stretch those
+  completion-to-completion gaps reach 72.5 ms against a 50 ms period, which is
+  why a collector bound cannot be its period. A sampling error makes the
+  interval `unhealthy`, as an observed error does on the actor wire; a dropped
+  sample or a lost perf transport is missing evidence and reads `unknown`. The
+  collector is also the one component whose lifetime is not externally
+  bracketed, because the sampler that would supply the bracket is the thing
+  being judged.
 
 The producer's assignment is selected by the identity the wire declares and
 required to be a declared thread of *that* component. On run-5 the proxy's
@@ -1248,10 +1254,14 @@ samples is a median 10.0 ms against a declared 50 ms period. The cause is
 before entering its polling loop, and that callback runs the proxy creation,
 the byte-verified warmup and the 5 s settle — 13.6 s on that run — so no
 sample is taken across it and the schedule then stays stale, reporting one
-interruption as hundreds of late samples. The schedule is now re-anchored to the end of the sample just taken.
-A sampler genuinely slower than its period still misses every deadline; the
-13.6 s hole itself still reads as one late sample and one `unknown` interval,
-and that interval ends before the row begins.
+interruption as hundreds of late samples. The schedule is now re-anchored to
+the end of the sample just taken. A sampler genuinely slower than its period
+still misses every slot; the 13.6 s hole itself still reads as one late sample
+and one `unknown` interval, and that interval ends before the row begins. The
+re-anchor does not by itself make the cadence claim true, and an earlier draft
+of this section said it did: slot-compliance admits a completion-to-completion
+gap of nearly two periods, so that gap is measured against the declared bound
+separately.
 
 Established in the suite, not on a host: `bench/collect/test_component_row.py`
 drives one canonical row — eight components and nine threads, proxy and

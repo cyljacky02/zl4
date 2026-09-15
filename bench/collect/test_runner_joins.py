@@ -245,6 +245,17 @@ class JoinCaptureWiringTests(unittest.TestCase):
                 runner.join_capture(self.out, self.plan, self.joins, {}, {}, decode_events=self.decode_events)
         emit.assert_not_called()
 
+    def test_a_row_missing_any_component_kind_is_refused(self):
+        """Section 5 names four kinds and the row owes health for all of them,
+        so a `joins` that did not come from the arming roster cannot quietly
+        drop one and report no gap for it."""
+        for kind in ("proxy", "generator", "backend", "collector"):
+            self.joins["components"] = [c for c in self.joins["components"]
+                                        if c["component"] != kind]
+            with self.subTest(kind=kind),                     self.assertRaisesRegex(ValueError, "must declare every component kind"):
+                self.run_join([])
+            self.setUp()
+
     def test_an_undeclared_producer_is_a_plan_fault(self):
         self.joins["components"][0]["health"]["producer"] = "guesswork"
         with self.assertRaisesRegex(ValueError, "unknown health producer"):
