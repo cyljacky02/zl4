@@ -196,8 +196,8 @@ bounded poll observations until collector-owned EOF.
 
 The proxy producer: `src/main.zig:75-81` accepts the evidence-only cadence;
 `parseHealthPeriod` at `:264-272` validates it and `:334` passes it into Shared.
-`src/worker.zig:127` is evidence-only storage and `:322` configures Trace.
-`src/evidence_linux.zig:315-364` is the publication path, including observed
+`src/worker.zig:136` is evidence-only storage and `:331` configures Trace.
+`src/evidence_linux.zig:362-406` is the publication path, including observed
 clock faults, suppression, notable frames and the version-2 echo.
 `src/evidence_live.zig:60-61` states the health payload and frame ceilings;
 `:103-139` uses the actual bounded scratch buffer. Other event/snapshot

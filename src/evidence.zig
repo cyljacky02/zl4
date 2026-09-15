@@ -297,25 +297,23 @@ pub const Recorder = struct {
         return sequence;
     }
 
-    /// The submission sequence is an opaque correlation token, not a
-    /// connection reference. Repeated cancels of one target get distinct tokens.
-    pub fn cancelCompleted(self: *Recorder, monotonic_ns: ?u64, submission: u64, result: i32, flags: u32) ?u64 {
+    /// Correlation is owned outside retained trace storage. A missing match
+    /// retains the observed result but invalidates evidence, never dereferences
+    /// a connection or interprets an opaque cancel token as a record offset.
+    pub fn cancelCompleted(self: *Recorder, monotonic_ns: ?u64, correlation: ?@import("evidence_cancel.zig").Correlation, result: i32, flags: u32) ?u64 {
         if (!self.enabled) return null;
         var event = Event{
             .kind = .cancel_completed,
-            .cause_sequence = submission,
+            .cause_sequence = if (correlation) |c| c.submission_sequence else null,
             .result = result,
             .cqe_flags = flags,
         };
-        if (submission > 0 and submission <= self.used) {
-            const request = self.storage[@intCast(submission - 1)].event;
-            if (request.kind == .cancel_submitted) {
-                event.connection = request.connection;
-                event.generation = request.generation;
-                event.direction = request.direction;
-                event.slot = request.slot;
-                event.target_user_data = request.target_user_data;
-            }
+        if (correlation) |c| {
+            event.connection = c.target.connection;
+            event.generation = c.target.generation;
+            event.direction = c.target.direction;
+            event.slot = c.target.slot;
+            event.target_user_data = c.target.target_user_data;
         }
         if (event.target_user_data == null) self.uncorrelated_cancels += 1;
         return self.record(monotonic_ns, event);
@@ -960,8 +958,18 @@ test "cancel completions correlate repeated targets by submission sequence" {
     var recorder = Recorder.init(2, &storage);
     const first = recorder.record(100, .{ .kind = .cancel_submitted, .target_user_data = 0xfedcba9876543210 }).?;
     const second = recorder.record(101, .{ .kind = .cancel_submitted, .target_user_data = 0xfedcba9876543210 }).?;
-    _ = recorder.cancelCompleted(102, second, -114, 0);
-    _ = recorder.cancelCompleted(103, first, -2, 0);
+    const cancels = @import("evidence_cancel.zig");
+    var entries: [2]cancels.Entry = undefined;
+    var ledger = try cancels.Ledger.init(&entries);
+    const target = cancels.Target{ .target_user_data = 0xfedcba9876543210 };
+    const first_token = try ledger.reserve(first, target);
+    const second_token = try ledger.reserve(second, target);
+    // Deliberately poison the retained submission values. This tests ownership
+    // independence, not permission to recycle a live trace or export this wire.
+    storage[0].event = .{ .kind = .worker_ready };
+    storage[1].event = .{ .kind = .worker_ready };
+    _ = recorder.cancelCompleted(102, try ledger.complete(second_token), -114, 0);
+    _ = recorder.cancelCompleted(103, try ledger.complete(first_token), -2, 0);
     const records = recorder.records();
     try std.testing.expectEqual(@as(?u64, 2), records[2].event.cause_sequence);
     try std.testing.expectEqual(@as(?u64, 1), records[3].event.cause_sequence);
@@ -974,10 +982,10 @@ test "cancel completions correlate repeated targets by submission sequence" {
 test "uncorrelated cancellations retain their raw result and invalidate evidence" {
     var storage: [4]Record = undefined;
     var recorder = Recorder.init(0, &storage);
-    const wrong_kind = recorder.record(1, .{ .kind = .completion }).?;
-    _ = recorder.cancelCompleted(2, wrong_kind, -2, 0);
-    _ = recorder.cancelCompleted(3, 0, -114, 0);
-    _ = recorder.cancelCompleted(4, 100, 0, 0);
+    _ = recorder.record(1, .{ .kind = .completion });
+    _ = recorder.cancelCompleted(2, null, -2, 0);
+    _ = recorder.cancelCompleted(3, null, -114, 0);
+    _ = recorder.cancelCompleted(4, null, 0, 0);
     try std.testing.expectEqual(@as(u64, 3), recorder.summary().uncorrelated_cancels);
     try std.testing.expectEqual(@as(usize, 4), recorder.records().len);
     try std.testing.expectEqual(@as(?u64, null), recorder.records()[1].event.target_user_data);
