@@ -51,10 +51,11 @@ test "leading health option preserves mode and leaves legacy arguments untouched
 test "a cadence bounds publication without eliding what a snapshot cannot recover" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var memory: [1 << 20]u8 align(4096) = @splat(0);
+    // An hour of cadence and no sleeping, so no runner stall can turn an
+    // elided frame into a published one and make this flake. Every elidable
+    // frame after `start` must be suppressed and every unelidable one kept.
     var journal = health.Journal{ .mem = &memory, .role = "generator", .mode = "rr",
-                                  .period_ns = 1_000_000_000 };
-    // One second of cadence and no sleeping: every elidable frame after the
-    // first must be suppressed, and every unelidable one must survive.
+                                  .period_ns = 3_600_000_000_000 };
     journal.emit("start", "setup", -1, 0);
     for (0..500) |_| {
         journal.emit("wait_enter", "epoll", -1, 0);
@@ -67,34 +68,31 @@ test "a cadence bounds publication without eliding what a snapshot cannot recove
     journal.emit("error", "workload", -1, 0);
     journal.emit("finish", "return", -1, 0);
 
+    // `start` opens the cadence; the 2500 elidable frames that follow all
+    // fall inside one period and none of them is published. What survives is
+    // exactly the set a later cumulative snapshot could not have recovered.
+    // Each frame is compared inside the loop: the parsed value owns its
+    // strings and they do not outlive its arena.
+    const expected = [_][]const u8{ "start", "operation", "error", "finish" };
     var cursor: usize = 64;
     const end = health.get(&memory, 24);
-    var kinds: [8][]const u8 = undefined;
     var count: usize = 0;
-    var sequence: i64 = 0;
     var last_suppressed: i64 = -1;
     while (try health.nextFrame(&memory, &cursor, end)) |bytes| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
         defer parsed.deinit();
         const row = parsed.value.object;
         try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
-        try std.testing.expectEqual(@as(i64, 1_000_000_000), row.get("period_ns").?.integer);
-        sequence += 1;
-        try std.testing.expectEqual(sequence, row.get("sequence").?.integer);
+        try std.testing.expectEqual(@as(i64, 3_600_000_000_000), row.get("period_ns").?.integer);
+        try std.testing.expect(count < expected.len);
+        try std.testing.expectEqual(@as(i64, @intCast(count + 1)), row.get("sequence").?.integer);
+        try std.testing.expectEqualStrings(expected[count], row.get("kind").?.string);
         const suppressed = row.get("suppressed").?.integer;
         try std.testing.expect(suppressed >= last_suppressed);
         last_suppressed = suppressed;
-        if (count < kinds.len) kinds[count] = row.get("kind").?.string;
         count += 1;
     }
-    // `start` opens the cadence; the 2500 elidable frames that follow all
-    // fall inside one period and none of them is published. What survives is
-    // exactly the set a later cumulative snapshot could not have recovered.
     try std.testing.expectEqual(@as(usize, 4), count);
-    try std.testing.expectEqualStrings("start", kinds[0]);
-    try std.testing.expectEqualStrings("operation", kinds[1]);
-    try std.testing.expectEqualStrings("error", kinds[2]);
-    try std.testing.expectEqualStrings("finish", kinds[3]);
     try std.testing.expectEqual(@as(u64, 2500), journal.suppressed);
 }
 
@@ -102,28 +100,35 @@ test "an elided wait still states itself on the next published frame" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var memory: [1 << 20]u8 align(4096) = @splat(0);
     var journal = health.Journal{ .mem = &memory, .role = "generator", .mode = "rr",
-                                  .period_ns = 1_000_000_000 };
+                                  .period_ns = 3_600_000_000_000 };
     journal.emit("start", "setup", -1, 0);
     journal.emit("wait_enter", "epoll", -1, 0); // elided: inside the cadence
     journal.emit("error", "workload", -1, 0);   // unelidable, and inside the wait
     var cursor: usize = 64;
     const end = health.get(&memory, 24);
-    var waiting: ?[]const u8 = null;
-    var last: ?[]const u8 = null;
+    var count: usize = 0;
+    var saw_wait_state_on_the_error = false;
     while (try health.nextFrame(&memory, &cursor, end)) |bytes| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
         defer parsed.deinit();
         const row = parsed.value.object;
-        last = row.get("kind").?.string;
-        waiting = switch (row.get("waiting").?) {
+        const kind = row.get("kind").?.string;
+        const waiting: ?[]const u8 = switch (row.get("waiting").?) {
             .string => |s| s,
             else => null,
         };
-        if (std.mem.eql(u8, last.?, "error")) {
+        if (count == 0) {
+            try std.testing.expectEqualStrings("start", kind);
+            try std.testing.expect(waiting == null);
+        } else {
+            try std.testing.expectEqualStrings("error", kind);
             try std.testing.expectEqualStrings("epoll", waiting.?);
+            saw_wait_state_on_the_error = true;
         }
+        count += 1;
     }
-    try std.testing.expectEqualStrings("error", last.?);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expect(saw_wait_state_on_the_error);
 }
 
 test "a release byte buffered behind a closed write end still releases the gate" {
