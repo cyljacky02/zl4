@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from actor_health import ACTOR_MAGIC, PROXY_MAGIC, FrozenStream
-from live_journal import read
+from live_journal import read, lifecycle
 from test_live_journal import header, health, event, wire
 
 
@@ -16,27 +16,74 @@ class WireGuardTests(unittest.TestCase):
         # No following transition can expose the omission in a hard-stop
         # prefix. The transition itself must be refused before replay skips it.
         identity = dict(connection=42, generation=7, direction=1, slot=5,
-                        user_data=1234, result=0, cqe_flags=8)
+                        user_data=1234, zc_pending=0, zc_failed=0, zc_pin=0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "worker.live"
-            for kind, opcode in (("notification_completed", None), ("notification_released", None),
-                                 ("send_selected", "send_zc"), ("send_selected", "sendmsg_zc")):
-                value = dict(identity)
-                if opcode is not None:
-                    value["opcode"] = opcode
-                path.write_bytes(wire([header(), event(1, kind, **value)]))
-                self.assertTrue(read(path)["loss_free"])
-                for field in ("connection", "generation", "direction", "slot", "user_data"):
-                    for absent in (False, True):
-                        broken = dict(value)
-                        if absent:
-                            del broken[field]
-                        else:
-                            broken[field] = None
-                        with self.subTest(kind=kind, opcode=opcode, field=field, absent=absent):
-                            path.write_bytes(wire([header(), event(1, kind, **broken)]))
-                            with self.assertRaisesRegex(ValueError, "slot transition missing identity"):
-                                read(path)
+            for opcode in ("send_zc", "sendmsg_zc"):
+                selected = event(1, "send_selected", opcode=opcode, **identity)
+                completed = event(2, "send_completed", result=64, cqe_flags=2, **identity)
+                notified = event(3, "notification_completed", result=0, cqe_flags=8, **identity)
+                released = event(4, "notification_released", result=0, cqe_flags=8, **identity)
+                cases = [([selected], "selected"), ([selected, completed], "owed"),
+                         ([selected, event(2, "send_completed", result=-12, cqe_flags=0, **identity)],
+                          "no-notification"),
+                         ([selected, completed, notified], "completion-observed-release-unobserved"),
+                         ([selected, completed, notified, released], "released")]
+                for prefix, expected in cases:
+                    path.write_bytes(wire([header(), *prefix]))
+                    history = lifecycle(read(path))
+                    self.assertTrue(history["complete"])
+                    self.assertEqual(history["connections"][0]["slots"][0]["state"], expected)
+                    last = prefix[-1]
+                    required = ("connection", "generation", "direction", "slot", "user_data")
+                    if last["record"]["event"]["kind"] == "send_completed":
+                        required += ("result", "cqe_flags")
+                    for field in required:
+                        for absent in (False, True):
+                            broken = dict(last["record"]["event"])
+                            if absent:
+                                del broken[field]
+                            else:
+                                broken[field] = None
+                            bad = {**last, "record": {**last["record"], "event": broken}}
+                            with self.subTest(state=expected, opcode=opcode, field=field, absent=absent):
+                                path.write_bytes(wire([header(), *prefix[:-1], bad]))
+                                with self.assertRaisesRegex(ValueError, "transition missing"):
+                                    lifecycle(read(path))
+
+    def test_more_byte_completion_requires_slot_even_without_prior_selection(self):
+        # Structural read checks F_MORE independently of the replay's selected
+        # operation lookup; neither guard may mask the other's deletion.
+        identity = dict(connection=42, generation=7, direction=1, user_data=1234,
+                        result=64, cqe_flags=2)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.live"
+            path.write_bytes(wire([header(), event(1, "send_completed", slot=5, **identity)]))
+            self.assertTrue(read(path)["loss_free"])
+            path.write_bytes(wire([header(), event(1, "send_completed", **identity)]))
+            with self.assertRaisesRegex(ValueError, "slot transition missing identity"):
+                read(path)
+
+    def test_copying_completion_without_slot_remains_replayable(self):
+        identity = dict(connection=42, generation=7, direction=1, user_data=1234)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.live"
+            path.write_bytes(wire([header(),
+                event(1, "send_selected", opcode="send", **identity),
+                event(2, "send_completed", result=64, cqe_flags=0, **identity)]))
+            history = lifecycle(read(path))
+            self.assertTrue(history["complete"])
+            self.assertEqual(history["connections"][0]["slots"], [])
+
+    def test_stale_notification_diagnostic_cannot_establish_history(self):
+        # tcp.dispatch's stale branch retains raw generation/direction but no
+        # user_data. It is a diagnostic, never a valid correlated lifecycle.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.live"
+            path.write_bytes(wire([header(), event(1, "notification_completed",
+                connection=42, generation=7, direction=1, slot=5, result=0, cqe_flags=8)]))
+            with self.assertRaisesRegex(ValueError, "slot transition missing identity"):
+                lifecycle(read(path))
 
     def test_health_clock_regression_is_rejected_without_a_later_event(self):
         # Event clocks are valid; only the health frame moves backwards.
