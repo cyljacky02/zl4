@@ -49,16 +49,47 @@ class CollectorHealthTests(unittest.TestCase):
         h.sample(5, 5, 10, 1)
         self.assertEqual(intervals(h.rows, 1, binding(), True, DOMAIN)[0]["state"], "unknown")
 
-    def test_the_declared_deadline_must_be_the_period_the_sampler_recorded(self):
-        """A consistency check, not an independent verification: the runner
-        configures the sampler from this same value, so in production the two
-        agree by construction. What it catches is a source file some other run
-        wrote, judged against a cadence its sampler never kept."""
+    def test_the_sampler_must_be_scheduled_at_least_as_tightly_as_the_bound(self):
+        """A period and a deadline are different numbers. The sampler's period
+        is its own configuration; the deadline is the declared bound on the
+        interval between publications. A sampler scheduled less often than the
+        bound could never meet it, so its rows are refused rather than read."""
         h = CollectorHealth(10)
         h.sample(0, 0, 5, 1)
         h.sample(5, 5, 10, 1)
+        self.assertEqual(replay(h, deadline=10)[0]["state"], "healthy")
+        self.assertEqual(replay(h, deadline=20)[0]["state"], "healthy")
         with self.assertRaisesRegex(ValueError, "not the declared cadence"):
-            replay(h, deadline=11)
+            replay(h, deadline=9)
+
+    def test_a_gap_wider_than_the_bound_is_not_healthy_however_the_slots_fell(self):
+        """Each sample can meet its own scheduled slot while the interval
+        between two completions approaches twice the bound: a sample that
+        finishes early leaves its successor a slot ending two periods after
+        the first one completed. The bound is about the interval between
+        publications, so that interval is what is measured."""
+        h = CollectorHealth(10)
+        h.sample(0, 0, 1, 1)     # finishes 9 ns early, inside its slot
+        h.sample(10, 10, 19, 1)  # also inside its slot; 18 ns after the first
+        self.assertTrue(all(row["end_ns"] <= row["deadline_ns"] for row in h.rows))
+        row, = replay(h)
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["deadline_ns"], 1 + 10)
+
+    def test_a_sampling_error_is_observed_and_makes_the_interval_unhealthy(self):
+        h = CollectorHealth(10)
+        h.sample(0, 0, 5, 1)
+        h.sample(5, 5, 10, 1, error="OSError: /proc vanished")
+        row, = replay(h)
+        self.assertEqual(row["state"], "unhealthy")
+        self.assertEqual(row["reason"], "sampling-error-observed")
+        self.assertEqual(row["counters"]["errors"], 1)
+
+    def test_a_sample_that_observed_no_task_establishes_nothing(self):
+        h = CollectorHealth(10)
+        h.sample(0, 0, 5, 0)
+        h.sample(5, 5, 10, 1)
+        self.assertEqual(replay(h)[0]["state"], "unknown")
 
     def test_a_row_that_is_not_a_sample_is_a_fault_not_a_skip(self):
         h = CollectorHealth(10)

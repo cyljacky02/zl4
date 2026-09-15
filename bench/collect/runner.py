@@ -62,6 +62,13 @@ CONTRACT_CPUS = {"proxy": 0, "backend": 1, "generator": 2}
 # criterion for itself (ADR-0027). The kinds are read off the producer table
 # rather than restated, so the two cannot drift apart.
 COMPONENT_KINDS = tuple(HEALTH_PRODUCERS)
+# Where each kind's producer writes, given the component's actor id. Beside
+# the producer table so the pair cannot drift, and so the arming roster states
+# neither literal twice.
+HEALTH_SOURCES = {"proxy": lambda _actor: "live-journal.bin",
+                  "generator": lambda actor: actor + ".health",
+                  "backend": lambda actor: actor + ".health",
+                  "collector": lambda _actor: "collector-health-source.jsonl"}
 CONTRACT_PLACEMENT = {"proxy_cpu": 0, "backend_cpu": 1, "generator_cpu": 2, "collector_cpu": 3}
 RUNNER_SUMMARY = "acquisition-result.json"
 A7_INPUTS = "a7-inputs"
@@ -759,6 +766,14 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
             journal.put(row)
     captured = json.loads((output / "capture.json").read_text(encoding="utf-8"))
     transport_ok = bool(decoded["loss_free_observed"]) and bool(captured.get("complete"))
+    # Section 5 names four kinds and the row owes health for all of them. The
+    # arming roster always builds all four, so this guards a `joins` that did
+    # not come from it; `joins.validate_plan` deliberately does not, because it
+    # also serves partial fixture joins that are not contract rows.
+    declared = {component["component"] for component in joins["components"]}
+    if declared != set(COMPONENT_KINDS):
+        raise ValueError("the row must declare every component kind: missing "
+                         + ", ".join(sorted(set(COMPONENT_KINDS) - declared)))
     decoded_health = []
     for component in joins["components"]:
         source = output / component["health"]["source"]
@@ -1010,15 +1025,16 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                                     "identity": task_identity(pid, tid),
                                     "cpus": [actor["cpu"]], "role": actor["role"], "wire_id": actor.get("wire_id")})
             # One component per actor, owning every thread the actor has. The
-            # proxy's health is its A6 live wire archive; every other actor
+            # producer is the one its kind may name, taken from the table the
+            # plan is validated against rather than restated here; the proxy's
+            # health is its A6 live wire archive and every other actor
             # publishes its own journal (ADR-0027).
             components.append({
                 "component_id": actor["actor_id"], "component": actor["role"],
                 "actor_id": actor["actor_id"],
                 "threads": [actor["actor_id"] + ":" + str(tid) for tid in tids],
-                "health": {"producer": "proxy-live-journal" if actor["role"] == "proxy" else "actor-journal",
-                           "source": "live-journal.bin" if actor["role"] == "proxy"
-                                     else actor["actor_id"] + ".health",
+                "health": {"producer": HEALTH_PRODUCERS[actor["role"]],
+                           "source": HEALTH_SOURCES[actor["role"]](actor["actor_id"]),
                            "deadline_ns": deadlines[actor["role"]]}})
             if actor["role"] == "proxy":
                 identity = attempt_store.identity(actor["actor_id"], "proxy", "proxy_process_run_id", "observed",
@@ -1036,14 +1052,22 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         cli_binary = next(b for b in plan["binaries"] if b["path"] == validation["cli"])
         observed.setdefault(cli_binary["role"], attempt_store.observed_binary(cli_binary, session.cli.sha256))
         self_tids = thread_ids(os.getpid())
-        assignments.append({"thread_id": "collector:" + str(os.getpid()), "actor_id": "collector",
-                            "component_id": "collector",
-                            "identity": task_identity(os.getpid(), os.getpid()), "cpus": [3],
-                            "role": "collector", "wire_id": None})
+        # Every thread the collector has, as for every other actor. Enrolling
+        # only the main one left a thread that owes section 2's whole-row CPU
+        # evidence outside the roster that demands it. A thread created after
+        # arming -- the recovery supervisor is the only one -- is still caught,
+        # as `unplanned-actor-thread`, because the collector's own process is
+        # traced.
+        for tid in self_tids:
+            assignments.append({"thread_id": "collector:" + str(tid), "actor_id": "collector",
+                                "component_id": "collector",
+                                "identity": task_identity(os.getpid(), tid), "cpus": [3],
+                                "role": "collector", "wire_id": None})
         components.append({"component_id": "collector", "component": "collector",
-                           "actor_id": "collector", "threads": ["collector:" + str(os.getpid())],
-                           "health": {"producer": "collector-sampler",
-                                      "source": "collector-health-source.jsonl",
+                           "actor_id": "collector",
+                           "threads": ["collector:" + str(tid) for tid in self_tids],
+                           "health": {"producer": HEALTH_PRODUCERS["collector"],
+                                      "source": HEALTH_SOURCES["collector"]("collector"),
                                       "deadline_ns": deadlines["collector"]}})
         arming_actors.append(attempt_store.actor_record("collector", "collector", os.getpid(), self_tids,
                                                         attempt_store.affinity_text(os.sched_getaffinity(0)),
@@ -1124,9 +1148,12 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             if report["environment_errors"]:
                 state["environment_errors"] = report["environment_errors"]
                 raise Blocker("zl4.issue77.harness.collector_not_armed", "collector environment errors", collector="perf")
+            # The sampler keeps its own period. Handing it the plan's
+            # responsiveness bound instead would make the decoder's check on
+            # that bound circular -- it would be verifying a value it had just
+            # supplied (ADR-0027).
             captured = capture.record(output, report, actors, plan["lead_s"] + plan["measure_s"] + plan["tail_s"],
-                                      on_started=started, on_sample=sampling,
-                                      collector_period_ns=plan["health_deadlines"]["collector"])
+                                      on_started=started, on_sample=sampling)
             state["capture"] = captured
             if joins is None:
                 # record() retains startup failures raised inside on_started as

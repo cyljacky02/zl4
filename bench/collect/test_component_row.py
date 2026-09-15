@@ -56,7 +56,7 @@ TASKS = [
 # in the stretch where the sampler had caught up with its own schedule.
 BEGIN, END = 2555100000000, 2555600000000
 DEADLINES = {"proxy": 500_000_000, "generator": 100_000_000,
-             "backend": 100_000_000, "collector": 50_000_000}
+             "backend": 100_000_000, "collector": 100_000_000}
 
 PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
                 "run_id": [12, 14, 90, 103, 18, 210, 130, 145, 32, 50, 61, 147, 22, 22, 93, 68],

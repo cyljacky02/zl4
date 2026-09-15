@@ -119,6 +119,31 @@ def test_a_cpu_row_misnaming_its_component_covers_nothing():
     assert validate_requests([request()], wrong, healthy())[0].status is Status.INVALID
 
 
+def test_a_cpu_row_misnaming_its_component_is_neither_coverage_nor_violation():
+    """A row that disagrees with the roster says nothing about the thread the
+    roster declares. It is not that thread's coverage, and it is not its
+    violation either: blaming a thread for a row about something else would be
+    inventing evidence against it, the favourable-reading error pointed the
+    other way. Uncovered is already `invalid`, so nothing is lost by refusing
+    to guess."""
+    foreign = CpuObservation(Component.BACKEND, "proxy:1", 0, 10, 0, 1, migration=True)
+    row = validate_requests([request()], [foreign] + assigned()[1:], healthy())[0]
+    assert row.status is Status.INVALID
+    assert row.cpu_violations == ()
+
+
+def test_an_unestablished_component_reports_no_valid_counters():
+    """Counters ride an interval whose status is not a statement, so they are
+    not evidence either. Reporting them as valid would let a caller reading
+    `counter_valid` alone believe something was established."""
+    rows = [HealthInterval(Component.PROXY, "proxy", 0, 10, Status.UNESTABLISHED,
+                           counter_valid=True)] + healthy()[1:]
+    component = validate_requests([request()], assigned(), rows)[0].components["proxy"]
+    assert component.status is Status.UNESTABLISHED
+    assert component.counter_valid is False
+    assert component.covered_ns == 10
+
+
 def test_a_health_row_misnaming_its_component_covers_nothing():
     rows = [HealthInterval(Component.BACKEND, "proxy", 0, 10, Status.HEALTHY)] + healthy()[1:]
     row = validate_requests([request()], assigned(), rows)[0]

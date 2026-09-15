@@ -549,7 +549,10 @@ def relevant_gap(item, actors, cpu, components=()):
     if item.get("thread_id") is not None:
         return any(a["thread_id"] == item["thread_id"] for a in actors)
     if item.get("component_id") is not None:
-        return any(c["component_id"] == item["component_id"] for c in components)
+        # With no component roster to check against, the question cannot be
+        # decided, and an undecidable scope is kept rather than discarded: a
+        # default that drops evidence is the wrong direction to fail in.
+        return not components or any(c["component_id"] == item["component_id"] for c in components)
     if item.get("actor_id") is not None:
         return (any(a.get("actor_id") == item["actor_id"] for a in actors)
                 or any(c.get("actor_id") == item["actor_id"] for c in components))

@@ -241,6 +241,28 @@ class JoinsTests(unittest.TestCase):
             with self.subTest(kind=kind, producer=producer):
                 validate_plan({**self.plan, "components": [component]})
 
+    def test_every_declared_thread_must_be_claimed_by_the_component_it_names(self):
+        """The cross-check that makes the mapping total.
+
+        Without it a thread could name a component that does not claim it, or
+        no component at all, and the kind the validation core matches CPU rows
+        on would be `None` on both sides -- agreeing by accident rather than
+        by declaration."""
+        from joins import validate_plan
+        stray = {**ASSIGN, "thread_id": "proxy:12", "identity": {**ID, "tid": 12}}
+        for label, plan in (
+                ("unclaimed", {**self.plan, "assignments": [ASSIGN, stray]}),
+                ("named by a component that does not claim it",
+                 {**self.plan, "assignments": [{**ASSIGN, "component_id": "other"}],
+                  "components": [COMPONENT, {**COMPONENT, "component_id": "other",
+                                             "actor_id": "other", "threads": []}]}),
+                ("claimed by two components",
+                 {**self.plan, "components": [COMPONENT, {**COMPONENT, "component_id": "second",
+                                                          "actor_id": "second"}]})):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                validate_plan(plan)
+        validate_plan(self.plan)
+
     def test_a_health_row_naming_an_undeclared_component_or_thread_is_rejected(self):
         for label, row in (("component", {"component_id": "host"}),
                            ("kind", {"component": "backend"}),
