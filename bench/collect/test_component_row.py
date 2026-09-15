@@ -41,7 +41,8 @@ import capture
 import collector_health
 import runner
 from unittest import mock
-from actor_health import ACTOR_MAGIC, PROXY_MAGIC, ERRORS, CoverageDomain, FrozenStream, ProducerBinding
+from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, CoverageDomain, FrozenStream,
+                          JOURNAL_BYTES, ProducerBinding)
 from capture import JournalContext
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
@@ -240,7 +241,7 @@ def wire(rows, magic=ACTOR_MAGIC):
         frame = struct.pack("<QQ", len(payload), len(payload)) + payload
         body.extend(frame + bytes((-len(frame)) % 8))
     end = 64 + len(body)
-    return FrozenStream(magic + struct.pack("<QQQQ", 1, end + 4096, end, 0) + bytes(24) + body,
+    return FrozenStream(magic + struct.pack("<QQQQ", 1, JOURNAL_BYTES, end, 0) + bytes(24) + body,
                         "frozen.bin")
 
 

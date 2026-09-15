@@ -7,7 +7,7 @@ import unittest
 
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
                           PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
-                          ProducerBinding, decode_actor, decode_proxy,
+                          JOURNAL_BYTES, ProducerBinding, decode_actor, decode_proxy,
                           producer_task, read)
 from intervals import Lifetimes, health_intervals
 from test_intervals import event
@@ -83,7 +83,9 @@ def wire(rows, magic=ACTOR_MAGIC, flags=0):
         frame = struct.pack("<QQ", len(payload), len(payload)) + payload
         body.extend(frame + bytes((-len(frame)) % 8))
     end = 64 + len(body)
-    return FrozenStream(magic + struct.pack("<QQQQ", 1, end + 4096, end, flags) + bytes(24) + body,
+    # The producer states its whole preallocation, and the decoder checks it
+    # against the capacity model, so the fixture may not invent a smaller one.
+    return FrozenStream(magic + struct.pack("<QQQQ", 1, JOURNAL_BYTES, end, flags) + bytes(24) + body,
                         "frozen-health.bin")
 
 
@@ -205,6 +207,29 @@ class ActorHealthTests(unittest.TestCase):
             decode_proxy(wire([header], PROXY_MAGIC), cadenced, list(range(16)), 0,
                          lifetimes(), DOMAIN)
         self.assertIsNone(PROXY_BINDING.period_ns)
+
+    def test_the_capacity_model_is_checked_against_the_producer(self):
+        """Both numbers the model is arithmetic over are read off the wire.
+
+        `runner.validate` refuses a cadence whose frames would not fit a share
+        of the journal, and derived from the constants alone that check
+        verifies the arithmetic against itself. The header states the
+        preallocation the producer actually made, and every frame states its
+        own extent, so a constant that drifted from the producer is caught by
+        the first real journal rather than by nobody.
+        """
+        from actor_health import JOURNAL_BYTES, FRAME_BYTES
+        smaller = wire([actor(), actor(2, 20, "finish")])
+        shrunk = FrozenStream(smaller.data[:16] + struct.pack("<Q", JOURNAL_BYTES // 2)
+                              + smaller.data[24:], smaller.source)
+        with self.assertRaisesRegex(ValueError, "disagrees with the capacity model"):
+            decode_actor(shrunk, BINDING, EPOCH, lifetimes(), DOMAIN)
+        # A frame past the ceiling the model assumes. `mode` is free text on
+        # the wire, so it is what a producer could actually grow.
+        wide = "x" * FRAME_BYTES
+        fat = wire([actor(mode=wide), actor(2, 20, "finish", mode=wide)])
+        with self.assertRaisesRegex(ValueError, "exceeds the capacity model's ceiling"):
+            decode_actor(fat, BINDING, EPOCH, lifetimes(), DOMAIN)
 
     def test_a_binding_states_a_cadence_and_an_actor_wire_requires_one(self):
         """The cadence is half of what makes the journal's weight bounded.

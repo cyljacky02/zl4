@@ -12,8 +12,14 @@
 //! self-publishes on return, because its own emission point is already past
 //! the cadence; a wait shorter than the period cannot breach a deadline that
 //! is at least the period.
-//! Wire: ZL4HLTH1 header (64 bytes), LE u64 version@8=2, capacity@16,
+//! Wire: ZL4HLTH1 header (64 bytes), LE u64 version@8=1, capacity@16,
 //! committed end@24, sticky flags@32 (1 overflow/encoding, 2 clock failure).
+//! The header version is the FRAMING version and the cadence did not change
+//! it: length/commit/JSON/pad is what it was. What changed is the JSON payload
+//! schema, which each frame states in its own `version` field (now 2). Bumping
+//! the header instead made every real journal unreadable -- `FrozenStream`
+//! requires 1 -- while the suite stayed green, because the Python fixture
+//! writes its own header rather than taking one from this producer.
 //! Frames: LE u64 length, LE u64 commit=length, JSON bytes, zero pad to 8.
 //! Payload then release commit then release end; committed frames NEVER mutate.
 //! External readers use os.pread(header), then pread the chosen prefix, validate
@@ -34,6 +40,10 @@
 const std = @import("std");
 const l = std.os.linux;
 pub const header_size = 64;
+/// The framing version in the 64-byte header. `bench/collect/actor_health.py`
+/// (`FrozenStream.frames`) accepts exactly this value; a change here without a
+/// change there makes every journal unreadable at freeze.
+pub const wire_version = 1;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
 
@@ -92,7 +102,7 @@ pub const Journal = struct {
         const mem = try std.posix.mmap(null, capacity, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer std.posix.munmap(mem);
         @memset(mem, 0);
-        @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, 2); put(mem, 16, capacity); put(mem, 24, 64);
+        @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, wire_version); put(mem, 16, capacity); put(mem, 24, 64);
         var random: [16]u8 = undefined;
         if (epoch == null and l.getrandom(&random, random.len, 0) != random.len) return error.HealthEpoch;
         var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = if (std.mem.eql(u8, mode, "server")) "backend" else "generator", .mode = mode, .pid = l.getpid(), .tid = l.gettid(), .period_ns = period_ns };
@@ -298,6 +308,17 @@ pub const sys = struct {
     pub const openat = l.openat;
     pub const socketpair = l.socketpair;
 };
+
+test "the framing version the reader accepts is the one the header states" {
+    // The external reader (`FrozenStream.frames`) refuses any other value, so
+    // a producer that writes one makes every real journal unreadable at
+    // freeze. The cadence changed the JSON payload schema, which each frame
+    // carries itself; it did not change the framing.
+    try std.testing.expectEqual(@as(u64, 1), @as(u64, wire_version));
+    var m: [4096]u8 align(4096) = @splat(0);
+    put(&m, 8, wire_version);
+    try std.testing.expectEqual(@as(u64, 1), get(&m, 8));
+}
 
 test "the cadence may never elide a boundary, an error or a gate transition" {
     // Publication density is bounded by the period; what a later cumulative

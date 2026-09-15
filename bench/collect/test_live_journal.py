@@ -135,7 +135,7 @@ class LiveJournalTests(unittest.TestCase):
                      ([header(), dict(health(1, 0), worker=1)], "health identity/sequence"),
                      ([header(), event(1, "worker_ready"), event(2, "worker_stopped"),
                        health(1, 2, at=3), health(2, 1, at=4)],
-                      "health record attempt regression")]
+                      "health record attempt behind the recorded count")]
             for index, (frames, expected) in enumerate(cases):
                 p = Path(d) / ("worker-%d.live" % index)
                 p.write_bytes(wire(frames))

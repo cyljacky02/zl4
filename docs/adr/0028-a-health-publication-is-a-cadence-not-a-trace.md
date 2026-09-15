@@ -156,35 +156,39 @@ it: a wire that recorded a fault and then overflowed reports the fault.
 
 Every reference is exact at this file's own HEAD.
 
-The producer: `bench/actor_health.zig:40` (`Leading` carries it) with
-`:61-67` (`parseLeading`, the cadence as a collector-supplied leading pair,
-refusing zero), `:136-141` (`notable`, the frames the cadence may never elide,
+The producer: `bench/actor_health.zig:50` (`Leading` carries it) with
+`:71-77` (`parseLeading`, the cadence as a collector-supplied leading pair,
+refusing zero), `:146-151` (`notable`, the frames the cadence may never elide,
 with the retry case called out because retries were 17% of run 7's frames),
-`:142-160` (`emit`: the wait state updated whether or not this frame is
-published, the cadence decision at `:150-156`, and the version-2 frame at
-`:159`), `:79` (the journal's cadence state) and `:2-14` (the wire
-documentation). `bench/bench.zig:2133` (the leading array's width), `:2147-2149`
-(the peek allowlist) and `:2160` (the cadence reaching `open`).
+`:152-170` (`emit`: the wait state updated whether or not this frame is
+published at `:158-160`, the cadence decision at `:161-166`, and the version-2
+payload at `:169`), `:89` (the journal's cadence state) and `:2-14` (the wire
+documentation). The framing version is unchanged and is pinned at `:43-46`
+and by its own test. `bench/bench.zig:2133` (the leading array's width),
+`:2147-2149` (the peek allowlist) and `:2160` (the cadence reaching `open`).
 
-The decoder: `bench/collect/actor_health.py:195-244` (`ProducerBinding`: the
-cadence, why the echo is not circular, and the one producer that declares
-none), `:471-472` (an actor wire is inadmissible without one), `:476-479` (the
-version-2 requirement and why version 1 is refused), `:488-491` (the echo and
-the wait state's type), `:500` (the elision counter may not regress) and
-`:515-524` (a frame announcing a wait transition must agree with itself, and
-why pairing is gone). `:405-428` carries the punctuality choice and the
-sticky-flag denial.
+The decoder: `bench/collect/actor_health.py:222-271` (`ProducerBinding`: the
+cadence, why the echo is not circular, and the producers that declare none),
+`:498-499` (an actor wire is inadmissible without one), `:511-514` (the
+version-2 payload requirement and why version 1 is refused), `:524-526` (the
+echo and the wait state's type), `:535` (the elision counter may not regress)
+and `:553-562` (a frame announcing a wait transition must agree with itself,
+and why pairing is gone). `:432-455` carries the punctuality choice and the
+sticky-flag denial, and `:506-508` / `:527-529` check the capacity model's two
+constants against the wire itself.
 
-The declaration: `bench/collect/runner.py:70` (`CADENCED_KINDS`, the producers
-that are handed one) and `:144-165` (the journal capacity, the frame ceiling,
-the cadence share and `cadence_budget`), `:225-244` (the plan gate: every
-cadenced kind, no looser than its deadline, and why two kinds are absent),
-`:306-320` (the capacity model over the harness deadline plus settle),
-`:581-606` (`actor_argv`, the cadence beside the epoch), `:1178-1186` (the
-component roster carrying it) and `:1213-1219` (the collector's, carrying
-`None`). `bench/collect/joins.py:84-99` (the same gate at the join plan,
-beside the row window), and `bench/collect/actor_health.py:547-549` (the proxy
-wire refusing a cadence it cannot echo).
+The declaration: `bench/collect/joins.py:20-29` (`CADENCED_KINDS` and its
+complement, stated once beside the producer table) and
+`bench/collect/actor_health.py:35-57` (the journal capacity, the frame
+ceiling, the cadence share and `cadence_budget`),
+`bench/collect/runner.py:196-208` (the plan gate: every cadenced kind, no
+looser than its deadline), `:270-284` (the capacity model over the harness
+deadline plus settle), `:545-570` (`actor_argv`, the cadence beside the
+epoch), `:1142-1149` (the component roster carrying it) and `:1177-1183` (the
+collector's, carrying `None`). `bench/collect/joins.py:94-107` (the same gate
+at the join plan, beside the row window), and
+`bench/collect/actor_health.py:585-587` (the proxy wire refusing a cadence it
+cannot echo).
 
 The tests: `bench/collect/test_runner_contract.py` (the plan gate, the
 capacity arithmetic derived rather than asserted, and the argv position),

@@ -40,10 +40,11 @@ from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_b
                             ROLLBACK_OPERATIONS)
 from recovery import recover_from_live, verified_echo, Deadlines
 from actor_health import (read as read_health, decode_actor, decode_proxy, producer_task,
-                          CoverageDomain, ProducerBinding)
+                          cadence_budget, CoverageDomain, ProducerBinding,
+                          CADENCE_SHARE, JOURNAL_BYTES)
 import collector_health
 from intervals import Lifetimes
-from joins import HEALTH_PRODUCERS, emit_joins, load_rows
+from joins import CADENCED_KINDS, HEALTH_PRODUCERS, emit_joins, load_rows
 from live_journal import read as read_live, lifecycle as live_lifecycle
 from host_reference import HmacSigner, verify as verify_reference, _unique_object
 from reference_session import prepare, request_attestation
@@ -62,12 +63,6 @@ CONTRACT_CPUS = {"proxy": 0, "backend": 1, "generator": 2}
 # criterion for itself (ADR-0027). The kinds are read off the producer table
 # rather than restated, so the two cannot drift apart.
 COMPONENT_KINDS = tuple(HEALTH_PRODUCERS)
-# The kinds whose producer is handed a publication cadence and echoes it on
-# every frame (ADR-0028). The collector is absent because its sampler keeps its
-# own period and is judged against it on its own rows; the proxy is absent
-# because its live wire is not cadenced yet, and a cadence declared for a wire
-# that cannot echo one is a number nothing checks.
-CADENCED_KINDS = ("generator", "backend")
 # Where each kind's producer writes, given the component's actor id. Beside
 # the producer table so the pair cannot drift, and so the arming roster states
 # neither literal twice.
@@ -141,30 +136,6 @@ def _flag_value(argv, flag):
     return argv[index + 1]
 
 
-# The actor journal's preallocation (`capacity` in `bench/actor_health.zig`)
-# and the largest frame its writer can emit: `append` serialises into a
-# 2048-byte scratch buffer and flags rather than growing it, so 2048 plus the
-# 16-byte length/commit pair, rounded to the 8-byte frame alignment, is a hard
-# ceiling and not an estimate. Both are stated here because the capacity model
-# below is arithmetic over them; `test_the_cadence_must_fit_the_journal`
-# carries the numbers the check is derived from.
-HEALTH_JOURNAL_BYTES = 256 << 20
-HEALTH_FRAME_BYTES = 2064
-# A producer's cadence frames may occupy at most this share of its journal.
-# The rest is the budget for the frames the cadence may never elide -- the
-# lifetime boundaries, observed errors and gate transitions -- whose count is
-# a property of the run and cannot be precommitted. Exhausting it remains
-# fail-closed: the wire sets its sticky overflow bit, stops publishing, and
-# `actor_health._intervals` refuses a positive claim from a flagged producer.
-HEALTH_CADENCE_SHARE = 2
-
-
-def cadence_budget(period_ns, span_ns):
-    """Frames a producer at this cadence publishes over `span_ns`, and its cost."""
-    frames = -(-span_ns // period_ns) + 1
-    return frames, frames * HEALTH_FRAME_BYTES
-
-
 def rr_parameters(row_spec):
     """The row's RR parameters, whichever workload reuses RR; None if none does."""
     workload = row_spec["shape"]["workload"]
@@ -225,16 +196,9 @@ def validate(plan):
     # The publication cadence the collector hands each producer it configures.
     # It is declared per kind and before the run for the same reason the bound
     # is, and it is what makes the wire's weight a harness property rather than
-    # a workload one (ADR-0028). Two kinds are absent, for different reasons,
-    # and both absences are checked rather than assumed:
-    #   * the collector's sampler keeps its own period (`capture.record`) and
-    #     is judged against it on its own rows, so a plan declaring one would
-    #     be the circularity ADR-0027 rejected;
-    #   * the proxy's live wire is not cadenced yet. It publishes per loop
-    #     phase and filled its journal +3.085 s into run 7's row. A cadence
-    #     declared for a wire that cannot echo one is a number no decoder
-    #     checks, which is the favourable reading this criterion exists to
-    #     prevent, so `decode_proxy` refuses a binding that carries one.
+    # a workload one (ADR-0028). Which kinds are handed one, and why the other
+    # two are not, is `joins.CADENCED_KINDS`; `decode_proxy` separately refuses
+    # a binding that carries a cadence the proxy wire cannot echo.
     periods = plan.get("health_periods")
     wire_kinds = set(CADENCED_KINDS)
     if (not isinstance(periods, dict) or set(periods) != wire_kinds
@@ -314,7 +278,7 @@ def validate(plan):
     span_ns = int((harness_deadline + settle) * 1e9)
     for kind in wire_kinds:
         frames, cost = cadence_budget(periods[kind], span_ns)
-        if cost * HEALTH_CADENCE_SHARE > HEALTH_JOURNAL_BYTES:
+        if cost * CADENCE_SHARE > JOURNAL_BYTES:
             raise ValueError("%s cadence would publish %d frames over %d s, past the journal's"
                              " cadence share: declare a longer publication period"
                              % (kind, frames, span_ns // 10**9))

@@ -32,6 +32,29 @@ from validation import Component
 HEADER = 64
 MAX_BYTES = 256 << 20
 ACTOR_MAGIC = b"ZL4HLTH1"
+# The actor journal's preallocation (`capacity` in `bench/actor_health.zig`)
+# and the largest frame its writer can emit: `append` serialises into a
+# 2048-byte scratch buffer and flags rather than growing it, so 2048 plus the
+# 16-byte length/commit pair at the 8-byte frame alignment is a hard ceiling
+# and not an estimate. Both are checked against every actor wire decoded --
+# the header states the capacity and each frame its own extent -- so neither
+# can drift from the producer without a real journal saying so. The capacity
+# model in `runner.validate` is arithmetic over them.
+JOURNAL_BYTES = 256 << 20
+FRAME_BYTES = 2064
+# A producer's cadence frames may occupy at most this share of its journal.
+# The rest is the budget for the frames the cadence may never elide -- the
+# lifetime boundaries, observed errors and gate transitions -- whose count is
+# a property of the run and cannot be precommitted. Exhausting it remains
+# fail-closed: the wire sets its sticky overflow bit, stops publishing, and
+# `_intervals` refuses a positive claim from a flagged producer.
+CADENCE_SHARE = 2
+
+
+def cadence_budget(period_ns, span_ns):
+    """Frames a producer at this cadence publishes over `span_ns`, and its cost."""
+    frames = -(-span_ns // period_ns) + 1
+    return frames, frames * FRAME_BYTES
 PROXY_MAGIC = b"ZL4LIVE1"
 ERRORS = frozenset("read write connect socket accept epoll poll listen bind shutdown close option zero_write truncated corruption workload fatal".split())
 PROXY_ERRORS = frozenset("io_errors stale_gen stale_free bundle_desync sq_full cq_overflow".split())
@@ -72,6 +95,10 @@ def _json(payload):
 class FrozenStream:
     data: bytes
     source: str
+
+    def declared_capacity(self):
+        """The preallocation the producer states in its own header."""
+        return struct.unpack_from("<Q", self.data, 16)[0]
 
     def frames(self):
         if type(self.data) is not bytes or len(self.data) < HEADER or len(self.data) > MAX_BYTES:
@@ -470,6 +497,14 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
         raise ValueError("actor wire/epoch required")
     if binding.period_ns is None:
         raise ValueError("an actor wire is only admissible under a declared publication cadence")
+    # The capacity model the plan gate applies is arithmetic over two numbers
+    # that describe this producer, so they are checked against the producer
+    # rather than only against each other: the header states the preallocation
+    # and each frame states its own extent. A wire that disagrees means the
+    # model sized a journal that does not exist.
+    if stream.declared_capacity() != JOURNAL_BYTES:
+        raise ValueError("actor journal capacity %d disagrees with the capacity model's %d"
+                         % (stream.declared_capacity(), JOURNAL_BYTES))
     required = set("schema version epoch role mode pid tid sequence at started kind phase fd result errors sent received requests pending waiting suppressed period_ns".split())
     observations, previous, gate = [], None, False
     for index, (row, ref) in enumerate(frames, 1):
@@ -500,6 +535,9 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
             if any(row[k] < previous[k] for k in ("sent", "received", "requests", "suppressed")) or any(errors[k] < previous["errors"][k] for k in ERRORS):
                 raise ValueError("counter regression")
         _assigned(assignment, row["pid"], row["tid"])
+        if ref["end"] - ref["offset"] > FRAME_BYTES:
+            raise ValueError("actor frame of %d bytes exceeds the capacity model's ceiling of %d"
+                             % (ref["end"] - ref["offset"], FRAME_BYTES))
         if row["kind"] not in ("start", "finish", "state", "progress", "error", "operation", "retry", "wait_enter", "wait_leave", "gate_wait", "gate_release"):
             raise ValueError("unknown actor event")
         if row["kind"] == "retry" and row["result"] not in (-4, -11, -115):
