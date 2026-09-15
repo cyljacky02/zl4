@@ -130,6 +130,40 @@ recorder still retains all history and the live journal still mirrors JSON:
 this ownership change does not enable storage recycling, establish bounded
 whole-history transport, or enforce publication deadlines.
 
+### Portable codec prerequisite (not live transport)
+
+`src/evidence_codec.zig` and `bench/collect/evidence_codec.py` implement one
+lossless binary Record payload. It retains all Event fields, including exact
+cancellation SQE/target words and full submission sequences. Explicit presence
+bits distinguish null from zero and unknown limit observations from absent
+ones. A one-byte payload version and fixed enum/field mappings are checked;
+unknown bits, discriminants, truncation and trailing bytes are rejected. The
+codec preserves representable values rather than declaring their lifecycle
+meaning valid. In particular, a representable zero errno or slot 255 does not
+become admissible lifecycle evidence by surviving decoding.
+
+The payload is at least 18 bytes, 26 with a timestamp and no optional Event
+fields, and at most 119 bytes with every optional value at its widest. These
+are derived field-width bounds, not a measured compression ratio, and exclude
+framing, provenance snapshots, health, archive indexes and outstanding-owner
+storage. The encoder uses caller-owned output without allocation or I/O.
+
+Sixty-six shared literal goldens compare the actual Zig encoder with both
+Zig and Python decoders, covering every Kind, opcode, ownership value and
+optional-field bit independently, plus distinct field values and numeric
+extremes. The portable `test-evidence` build runs the producer checks from the
+checkout root and declares the golden file as a build input so a fixed-seed
+cached test cannot ignore changed goldens; Python discovery runs the paired
+reader checks. Swapped opcode,
+ownership, Kind and field-bit mappings are rejected by those fixtures. These
+are portable correctness checks, not Linux or offered-load evidence.
+
+**The live path still records and publishes JSON and retains its full Record
+array.** This codec is not yet a transport, archive, replay integration or
+capacity admission decision. It neither authorizes recycling records nor
+establishes whole-history survival, final-prefix durability, or independent
+publication-lifetime deadline enforcement. The offline gate remains NOT CLEAN.
+
 ## Ownership Semantics
 
 A buffer's category describes its post-event retention: `zc_held` if a whole
