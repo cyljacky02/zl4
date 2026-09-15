@@ -280,8 +280,8 @@ producer each kind may name) with `:69-84` (the check, including the deadline
 ceilings the acquisition plan's own gate cannot state, having no row window
 there), `:22-94` (`validate_plan`: both rosters, one health
 producer/source/deadline per component, every thread claimed by exactly one
-component and agreeing that it is, `:92-94`), `:172-184` (a health row must
-name a declared component and one of *its* threads) and `:196-202` (a request
+component and agreeing that it is, `:92-94`), `:184-196` (a health row must
+name a declared component and one of *its* threads) and `:208-214` (a request
 may narrow neither roster).
 `bench/collect/rr_source.py:84-85` (the producer emits both complete rosters).
 `bench/collect/runner.py:64` (`COMPONENT_KINDS`, read off the producer table

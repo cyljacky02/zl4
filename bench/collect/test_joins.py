@@ -177,6 +177,23 @@ class JoinsTests(unittest.TestCase):
         self.emit(requests=[self.request])
         self.assertEqual(load_rows(self.out / "request-joins.jsonl")[0]["status"], "invalid")
 
+    def test_a_replayed_but_lossy_live_history_still_blocks(self):
+        """A prefix replays; the row asked for the whole wire.
+
+        `live-journal-incomplete` was the only blocking live-journal row, so a
+        wire that filled its preallocation mid-row -- committed prefix intact,
+        `complete` false -- raised no gap at all.
+        """
+        reasons = [g["reason"] for g in self.emit(live_journal=[
+            {"kind": "live-journal-history", "complete": False,
+             "source_refs": [{"file": "live-journal.bin", "line": 1}]}])["gaps"]]
+        self.assertIn("live-journal-not-loss-free", reasons)
+
+    def test_a_loss_free_live_history_raises_no_live_journal_gap(self):
+        reasons = [g["reason"] for g in self.emit(live_journal=[
+            {"kind": "live-journal-history", "complete": True, "source_refs": []}])["gaps"]]
+        self.assertEqual([r for r in reasons if r.startswith("live-journal")], [])
+
     def test_missing_requests_explicit(self):
         result = self.emit()
         self.assertIn("request-source-implementation_missing", [g["reason"] for g in result["gaps"]])

@@ -178,6 +178,7 @@ def validate(frames):
         raise ValueError("header not committed")
     _header(frames[0])
     worker, sequence, health_sequence, last_ns = frames[0]["worker"], 0, 0, 0
+    last_attempted = 0
     snapshots, terminal = {}, False
     for frame in frames[1:]:
         if type(frame) is not dict or terminal:
@@ -209,8 +210,27 @@ def validate(frames):
             snapshots[s["id"]] = s
         elif kind == "health":
             fields(frame, "kind worker sequence monotonic_ns record_sequence phase error_name counters scenario_counters progress".split())
-            if integer(frame["worker"], 32) != worker or integer(frame["sequence"]) != health_sequence + 1 or integer(frame["record_sequence"]) != sequence:
+            if integer(frame["worker"], 32) != worker or integer(frame["sequence"]) != health_sequence + 1:
                 raise ValueError("health identity/sequence")
+            # `record_sequence` is the recorder's *attempted* count (the
+            # producer writes `recorder.attempted` into it); `sequence` counts
+            # the event frames actually on the wire. Requiring them equal
+            # stated a loss-free assertion in the voice of an identity check,
+            # so the first busy wire reported a dropped-record journal as
+            # "health identity/sequence" and no cause could be read off the
+            # row. The structural invariant is that the attempt counter never
+            # regresses and is never behind what was recorded; the gap between
+            # the two *is* the drop and is reported as one. It stays fatal: a
+            # hole in the event stream makes every causality check `lifecycle`
+            # runs over it (slot reuse, generation reuse, use after free)
+            # unsound, so a gapped wire is refused rather than replayed.
+            attempted = integer(frame["record_sequence"])
+            if attempted < sequence or attempted < last_attempted:
+                raise ValueError("health record attempt regression")
+            if attempted > sequence:
+                raise ValueError("recorder dropped %d of %d attempted records"
+                                 % (attempted - sequence, attempted))
+            last_attempted = attempted
             health_sequence += 1
             ns = integer(frame["monotonic_ns"])
             if ns < last_ns:
@@ -296,8 +316,20 @@ def _freeze(fd, maximum):
         frames.append(loads(data[cursor + 16:cursor + 16 + length]))
         offsets.append(cursor)
         cursor = next_cursor
-    validate(frames)
-    return data, frames, offsets, flags | flags2
+    sticky = flags | flags2
+    try:
+        validate(frames)
+    except ValueError as exc:
+        # The refusal is the whole retained record of why A6 got no history:
+        # the runner writes `str(exc)` into the incomplete row and nothing
+        # else survives. Run 7's row said "health identity/sequence" and no
+        # more, so the cause had to be dug out of a 128 MiB archive. The
+        # producer's own sticky flags (1 capacity/encoding, 2 recorder drop or
+        # clock fault, 4 export failure) and the committed extent say which
+        # limit was reached; they are appended here so the row carries them.
+        raise ValueError("%s (sticky flags %d, %d committed frames, end %d of %d bytes)"
+                         % (exc, sticky, len(frames), end, size)) from exc
+    return data, frames, offsets, sticky
 
 
 def _archive(path, data):

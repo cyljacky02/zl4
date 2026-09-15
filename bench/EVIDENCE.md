@@ -1372,13 +1372,9 @@ Two further facts each independently block an empty A5 blocker set:
   so three component kinds of four have an admissible producer and the proxy
   does not, even though `worker-0.live` is 134,234,176 bytes under a
   `ZL4LIVE1` header. The proxy wrote a wire; nothing could admit it.
-  **This is a regression against run 6**, whose proxy decoded to
-  `{"kind": "live-journal-history", "complete": true}` with 461,028 bytes of
-  connection history and a 2,527,136-byte `live-journal.bin` archive; run 7
-  produced no `live-journal.bin` at all. Both runs' `worker-0.live` files are
-  134,234,176 bytes, which is the fallocated capacity and says nothing about
-  content, so no cause is asserted here — only that the one run whose actors
-  carried real traffic is the one whose proxy health stopped being admissible.
+  Run 6's proxy decoded to `{"kind": "live-journal-history", "complete":
+  true}` with 461,028 bytes of connection history and a 2,527,136-byte
+  `live-journal.bin` archive; run 7 produced no `live-journal.bin` at all.
 - **The declared domain outlives the scenario.** The plan declares a 10 s
   coverage domain but commissions `slowread … 6000 fin` and a FIN backend that
   complete inside it: `bs` exits at +0.737 s and `slow` at +6.704 s, and the
@@ -1387,6 +1383,52 @@ Two further facts each independently block an empty A5 blocker set:
   plan declares, or a component that finishes its declared work must be
   modelled as ending its coverage rather than contradicting it — an
   ADR-0026/0027 question, not a harness constant.
+
+##### The proxy wire's cause, established offline
+
+Both runs' `worker-0.live` are 134,234,176 bytes because that is the
+preallocation (`header + 16 KiB + capacity * 2048` at `src/evidence_live.zig`,
+`capacity` 65,536 in both headers); the size says nothing about content and the
+cause is read off the frames, not the file length. Re-decoding both retained
+wires establishes it, and **it is not a code regression**: the two runs ran the
+same producer and differ only in offered load.
+
+| | run 6 | run 7 |
+|---|---|---|
+| committed end | 2,563,088 B | 134,233,880 B of 134,234,176 |
+| sticky flags | 0 | 3 (capacity/encoding **and** recorder) |
+| committed frames | 4,944 | 268,080 |
+| `event` / `health` frames | 2,606 / 2,336 | 65,536 / 202,542 |
+| health frames inside the row | 120 | 201,646 |
+| last committed frame | — | +3.085 s of a 10 s row |
+
+Run 7's recorder exhausted its 65,536-record ring **+1.112 s into the row**: at
+health frame 19,888 (`monotonic_ns` 884,240,142,790) the wire's
+`record_sequence` reads 65,554 against 65,536 event frames recorded, and by the
+last committed frame it reads 640,944 — **575,408 records dropped**. The
+journal file itself then filled, 296 bytes short of its preallocation, and the
+producer stopped publishing at +3.085 s. Run 6 never approached either limit:
+its proxy published 120 health frames inside its row against run 7's 201,646,
+a rate difference of three orders of magnitude at identical code.
+
+The reader compounded it. `record_sequence` is written from
+`recorder.attempted` (`src/evidence_linux.zig:314`) and counts *attempts*,
+while `validate` counted the `event` frames actually committed and required
+the two equal — a loss-free assertion stated in the voice of an identity
+check, so the row reported `health identity/sequence` and named the wrong
+object: the wire's identity and health sequence were both intact. A dropped
+record is now reported as one, and the refusal carries the producer's sticky
+flags and committed extent, so the row is self-diagnosing. It stays fatal: a
+hole in the event stream makes every causality check `lifecycle` runs over it
+unsound.
+
+Two things follow that no further host time can change. **Whole-row A6 history
+is unobtainable at this offered load by construction** — 640,944 records
+attempted in roughly three seconds extrapolates past two million for a 10 s
+row, and the ring is sized in the plan at 65,536 (`evidence_events`, declared
+in `acquisition-plan.json` and observed in `effective-config.json`). And the
+proxy's health publication has the same unbounded shape as the actor journals
+above: it is emitted per loop phase, not on a cadence.
 
 Whole-row CPU attribution remains unobtained: `capture.json` still reads
 `initial_scheduling_state: missing` and `whole_interval_coverage: incomplete`,

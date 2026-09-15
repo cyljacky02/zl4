@@ -158,6 +158,18 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
         for row in live_journal:
             if row.get("kind") == "live-journal-incomplete":
                 gaps.append(gap("live-journal-incomplete", begin, end, source_refs=row.get("source_refs", [])))
+            # A history that replayed is not thereby a whole one. `complete`
+            # is the producer's own sticky-flag verdict -- capacity or
+            # encoding failure, recorder drop, export failure -- and a wire
+            # that fills its preallocation mid-row simply stops appending,
+            # leaving a committed prefix that still validates and still
+            # replays. Only `live-journal-incomplete` was blocking, so that
+            # wire could reach an empty blocker set while covering part of the
+            # row. Loss is fail-closed here for the same reason it is on the
+            # perf transport: a prefix cannot establish what the row asked for.
+            elif row.get("kind") == "live-journal-history" and not row.get("complete"):
+                gaps.append(gap("live-journal-not-loss-free", begin, end,
+                                source_refs=row.get("source_refs", [])[:1]))
     normalized_health = health_intervals(health)
     request_joins = []
     if not requests:

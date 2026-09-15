@@ -279,7 +279,7 @@ all-known status, else `unestablished`). `bench/collect/intervals.py:596` and
 `:599` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
 a shortfall at the row's end, by the `cover` helper at `:588-600`) with
 `:614-620` (the call that asks it per **component** rather than per
-assignment, which is ADR-0027's change), `bench/collect/joins.py:187` (its
+assignment, which is ADR-0027's change), `bench/collect/joins.py:199` (its
 forwarding) and `bench/collect/runner.py:1231`
 (`blockers = joined["gaps"] + runner_gaps`).
 
