@@ -671,6 +671,16 @@ def collect_requests(output, plan, joins, gaps, notes):
         if len(inside) != len(rows):
             notes.append({"note": "rr-requests-outside-measurement-window", "actor_id": name,
                           "count": len(rows) - len(inside), "retained": evidence_name})
+        # Section 5: "any clipped or outstanding sample invalidates the row and
+        # blocks a pass". A request the producer marked either way is retained
+        # and joined like any other -- it is evidence -- but it blocks, because
+        # it is a sample whose latency is a lower bound or was never observed
+        # at all, and nothing downstream reads those flags.
+        blocked = [r for r in inside if r["clipped"] or r["outstanding"]]
+        if blocked:
+            gaps.append({"reason": "rr-request-clipped-or-outstanding", "actor_id": name,
+                         "count": len(blocked), "retained": evidence_name,
+                         "request_ids": [r["request_id"] for r in blocked[:16]]})
         requests.extend(inside)
     capture.sync_directory(output)
     return requests, rr_evidence
@@ -779,10 +789,23 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     if declared != set(COMPONENT_KINDS):
         raise ValueError("the row must declare every component kind: missing "
                          + ", ".join(sorted(set(COMPONENT_KINDS) - declared)))
+    # A6 archives the frozen wire before it replays it, so an archive can
+    # outlive a replay that failed. A5 must not admit bytes A6 rejected: the
+    # proxy component is left uncovered instead, which its whole-row coverage
+    # gap already blocks on, and the note says which producer and why.
+    rejected = {"p": True} if any(row.get("kind") == "live-journal-incomplete"
+                                 for row in live) else {}
     decoded_health = []
     for component in joins["components"]:
         source = output / component["health"]["source"]
-        if source.exists():
+        if rejected and component["health"]["producer"] == "proxy-live-journal":
+            admitted = []
+            runner_notes.append({"note": "component-health-producer-retracted",
+                                 "component_id": component["component_id"],
+                                 "actor_id": component["actor_id"],
+                                 "source": component["health"]["source"],
+                                 "reason": "live-journal-incomplete"})
+        elif source.exists():
             admitted = decode_component_health(output, component, joins, plan, lifetimes, domain,
                                                captured, transport_ok, proxy_run_id)
         else:

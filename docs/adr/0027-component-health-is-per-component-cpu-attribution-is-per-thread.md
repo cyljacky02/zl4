@@ -223,6 +223,16 @@ this "for its own change"; this is it.
   and `a5.component_health` has no typed verifier to consume them — but it
   means a completed software acquisition is not a statement that any request
   was validly measured.
+- **A request reaching outside the declared row is still only a note.** It is
+  retained, counted and not joined, because the row is what every component's
+  coverage was bound over and a generator's last exchange straddles the row
+  end on every run by construction. What *is* now fatal is a request the
+  producer marked `clipped` or `outstanding`: §5 says either invalidates the
+  row, the wire states both, and until this change nothing read them — an
+  outstanding request joined exactly as a completed one did. That is §5 sample
+  admission rather than component health; it was found reviewing this change
+  and closed here because leaving a known favourable reading open while
+  writing an ADR about favourable readings would be absurd.
 - **The re-anchor moves only toward punctual.** Correcting a stale schedule
   can turn a late sample into an on-time one and can never do the reverse, so
   it is a change in the favourable direction, made deliberately and on

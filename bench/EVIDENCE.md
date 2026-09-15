@@ -1282,6 +1282,18 @@ has no measurement behind it, and the proxy's has exactly one host's worth:
 run-5's wire, maximum inter-publication gap 263.6 ms and p99 250.1 ms against
 a 250 ms ring wait timeout. One host is not a bound.
 
+One §5 gate was found open while reviewing this change and is closed with it,
+though it is sample admission rather than component health. The `rr` producer
+states `clipped` and `outstanding` on every request row, and nothing read
+them: an outstanding request — one whose latency was never observed at all —
+joined exactly as a completed one did, and could carry a `healthy` component
+verdict. §5 says "any clipped or outstanding sample invalidates the row and
+blocks a pass", so either now raises a blocking
+`rr-request-clipped-or-outstanding` gap naming the generator and the request
+ids. A request merely reaching *outside* the declared row stays a retained,
+counted note: the row is what every component's coverage was bound over, and a
+generator's last exchange straddles the row end on every run by construction.
+
 ## Current Step 2B integration status
 
 The A5 producer, typed actor-health decoder, scheduler roster checks, A6 live

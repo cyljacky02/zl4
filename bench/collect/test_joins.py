@@ -257,9 +257,14 @@ class JoinsTests(unittest.TestCase):
                  {**self.plan, "assignments": [{**ASSIGN, "component_id": "other"}],
                   "components": [COMPONENT, {**COMPONENT, "component_id": "other",
                                              "actor_id": "other", "threads": []}]}),
+                # The thread names the *second* claimant, so the downstream
+                # "rosters disagree" check is satisfied and only the
+                # two-claimants rule can refuse this one.
                 ("claimed by two components",
-                 {**self.plan, "components": [COMPONENT, {**COMPONENT, "component_id": "second",
-                                                          "actor_id": "second"}]})):
+                 {**self.plan,
+                  "assignments": [{**ASSIGN, "component_id": "second"}],
+                  "components": [COMPONENT, {**COMPONENT, "component_id": "second",
+                                             "actor_id": "second"}]})):
             with self.subTest(label=label),                     self.assertRaisesRegex(
                         ValueError,
                         "claimed by two components|rosters disagree|must name declared actor threads"):

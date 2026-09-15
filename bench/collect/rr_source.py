@@ -69,6 +69,16 @@ def rr_requests(text, plan, generator_id, backend_id, source_name):
         begin, observed = integer(row, "start"), integer(row, "observed")
         if observed <= begin:
             raise ValueError("invalid RR observation interval")
+        # Section 5: "any clipped or outstanding sample invalidates the row and
+        # blocks a pass". The producer states both explicitly, so they are read
+        # as the declared flags they are rather than left in `raw` where
+        # nothing looks at them and an outstanding request joins exactly as a
+        # completed one does. `status` is carried too, but these are the
+        # contract's own words and are not inferred from it.
+        flags = {name: integer(row, name)
+                 for name in ("clipped", "outstanding", "deadline-violation")}
+        if any(value not in (0, 1) for value in flags.values()):
+            raise ValueError("RR clipped/outstanding/deadline flags must be 0 or 1")
         output.append({"request_id": f"{generator_id}:{request_id}",
                        "begin_ns": begin, "end_ns": observed,
                        "thread_ids": [a["thread_id"] for a in assignments],
@@ -76,7 +86,10 @@ def rr_requests(text, plan, generator_id, backend_id, source_name):
                        "generator_id": generator_id, "backend_id": backend_id,
                        "connection": integer(row, "conn"), "generation": integer(row, "generation"),
                        "sequence": integer(row, "sequence"), "first": integer(row, "first"),
-                       "outcome": row.get("status"), "raw": row,
+                       "outcome": row.get("status"),
+                       "clipped": bool(flags["clipped"]),
+                       "outstanding": bool(flags["outstanding"]),
+                       "deadline_violation": bool(flags["deadline-violation"]), "raw": row,
                        "source_ref": {"file": source_name, "line": line_number}})
     if len(output) != integer(header, "listed") or len(output) != integer(footer, "recorded"):
         raise ValueError("RR listed/recorded count mismatch")

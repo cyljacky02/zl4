@@ -13,7 +13,8 @@ class RequestProducerTests(unittest.TestCase):
         self.text = (
             "ordinary benchmark output\n"
             "rr-request-evidence version:3 verification-armed:1 generator:0 backend:0 dropped:0 listed:1\n"
-            "rr-request id:1 generator:0 backend:0 start:10 observed:20 conn:1 generation:2 sequence:3 first:1 status:error\n"
+            "rr-request id:1 generator:0 backend:0 start:10 observed:20 conn:1 generation:2 "
+            "sequence:3 first:1 status:error clipped:0 outstanding:0 deadline-violation:0\n"
             "rr-request-summary recorded:1 dropped:0 loss-free:1\n")
 
     def read(self, text=None):
@@ -46,6 +47,32 @@ class RequestProducerTests(unittest.TestCase):
                          ("backend:0", "backend:3"), ("observed:20", "observed:9"),
                          ("id:1", "id:1 id:2"), ("loss-free:1", "loss-free:0")):
             with self.subTest(old=old), self.assertRaises(ValueError):
+                self.read(self.text.replace(old, new))
+
+    def test_clipped_and_outstanding_are_read_as_declared_flags(self):
+        """Section 5 fails a row on either, and the producer states both
+        explicitly. Left in `raw` they were read by nothing, so an outstanding
+        request joined exactly as a completed one did."""
+        row, = self.read()
+        self.assertEqual((row["clipped"], row["outstanding"], row["deadline_violation"]),
+                         (False, False, False))
+        for name in ("clipped", "outstanding", "deadline-violation"):
+            field = name.replace("-", "_")
+            marked, = self.read(self.text.replace(name + ":0", name + ":1"))
+            with self.subTest(name=name):
+                self.assertTrue(marked[field])
+            with self.subTest(name=name, case="absent"), self.assertRaises(ValueError):
+                self.read(self.text.replace(" " + name + ":0", ""))
+            with self.subTest(name=name, case="not a flag"), self.assertRaises(ValueError):
+                self.read(self.text.replace(name + ":0", name + ":2"))
+
+    def test_a_row_naming_another_generator_or_backend_is_refused(self):
+        """The header identifies the export; each row identifies itself again.
+        Reading only the header would let a mixed or replayed file contribute
+        another pair's requests to this one's attribution."""
+        for old, new in (("id:1 generator:0 backend:0", "id:1 generator:1 backend:0"),
+                         ("id:1 generator:0 backend:0", "id:1 generator:0 backend:1")):
+            with self.subTest(new=new),                     self.assertRaisesRegex(ValueError, "foreign RR request"):
                 self.read(self.text.replace(old, new))
 
     def test_missing_footer_rejected(self):
