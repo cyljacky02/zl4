@@ -287,14 +287,14 @@ health row must name a declared component and one of *its* threads) and
 `bench/collect/rr_source.py:84-85` (the producer emits both complete rosters).
 `bench/collect/runner.py:64` (`COMPONENT_KINDS`, read off the producer table
 so the two cannot drift) with `:68-71` (`HEALTH_SOURCES`, beside it for the
-same reason), `:196-206` (every kind must precommit a deadline under one
-second and shorter than the row), `:207-220` (every wire producer kind must
+same reason), `:207-218` (every kind must precommit a deadline under one
+second and shorter than the row), `:219-231` (every wire producer kind must
 precommit a publication cadence at least as tight as its deadline, and why the
-collector is absent), `:281-295` (the capacity model: those cadence frames
+collector is absent), `:293-307` (the capacity model: those cadence frames
 must fit a declared share of the journal over the whole harness deadline),
 `:139-159` (the constants and the arithmetic that model is over),
-`:1104-1128` (the thread and component rosters built at arming), `:1155-1161`
-(the collector's, every thread it has) and `:1170-1173` (both written to
+`:1149-1173` (the thread and component rosters built at arming), `:1200-1206`
+(the collector's, every thread it has) and `:1215-1218` (both written to
 `join-plan.json` before the row opens).
 
 The positive claim: `bench/collect/actor_health.py:195-244`
@@ -310,19 +310,19 @@ lies inside, and have that raw end at or before the deadline it cites).
 must be at least as tight as the declared bound), `:108` (a sampling error is
 an observed error) and `:112` (the bound measured on the interval between two
 completions rather than on the scheduled slot), with `:47-61`
-(`next_schedule`), `bench/collect/capture.py:504` (the sampler's own period,
-its configuration and not the plan's bound) and `:524-531` (the re-anchor). `on_started()` is
-called at `:555`, after the schedule is armed and before the polling loop at
-`:557`, which is why no sample is taken across it.
+(`next_schedule`), `bench/collect/capture.py:522` (the sampler's own period,
+its configuration and not the plan's bound) and `:542-549` (the re-anchor).
+`on_started()` is called at `:573`, after the schedule is armed and before the
+polling loop at `:575`, which is why no sample is taken across it.
 
 The producer-to-component mapping:
 `bench/collect/actor_health.py:432-452` (`producer_task`, the task the wire
-declares), `bench/collect/runner.py:748-777` (`component_binding`: it must be
+declares), `bench/collect/runner.py:793-822` (`component_binding`: it must be
 a declared thread of *this* component, and a producer with no wire binds the
-thread group leader), `:780-807` (dispatch over the declared producer; an
-unknown one raises at `:807`), `:801` (the proxy read as a frozen file from
-`live-journal.bin`, the archive the A6 read at `:836` wrote), `:848-851` (the
-row must declare every kind §5 names) and `:859-895` (an absent declared
+thread group leader), `:825-852` (dispatch over the declared producer; an
+unknown one raises at `:852`), `:846` (the proxy read as a frozen file from
+`live-journal.bin`, the archive the A6 read at `:881` wrote), `:893-896` (the
+row must declare every kind §5 names) and `:904-946` (an absent declared
 source is a note or, when A6 rejected the wire, a retraction -- both left to
 the coverage gap).
 `bench/collect/actor_health.py:485` (the actor wire's own role must be the

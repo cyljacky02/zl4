@@ -169,9 +169,28 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn("--", argv)  # no launched target command
         self.assertEqual(argv.count("--filter"), 2)
 
-    def test_disabled_optional_event_not_armed(self):
-        self.report["events"]["io_uring:io_uring_complete"] = {"usable": False}
-        self.assertNotIn("io_uring:io_uring_complete", capture.record_command(self.report, self.out))
+    def test_only_events_a_join_consumes_are_recorded(self):
+        """Probed for provenance, recorded only if something reads them.
+
+        On run 7 the two io_uring tracepoints were 775,000 of 1,637,399
+        decoded events while `perf record` lost 11.50% of its samples, and no
+        join reads either one. The host's capability is still recorded in
+        `environment.json`; the ring is not spent on it.
+        """
+        for event in capture.OPTIONAL:
+            self.report["events"][event] = {"usable": True}
+        argv = capture.record_command(self.report, self.out)
+        for event in capture.OPTIONAL:
+            self.assertNotIn(event, argv)
+        for event in capture.REQUIRED:
+            self.assertIn(event, argv)
+        self.report["events"]["sched:sched_switch"] = {"usable": False}
+        self.assertNotIn("sched:sched_switch", capture.record_command(self.report, self.out))
+
+    def test_the_per_cpu_ring_depth_is_named_and_passed(self):
+        argv = capture.record_command(self.report, self.out)
+        self.assertEqual(argv[argv.index("-m") + 1], str(capture.MMAP_PAGES))
+        self.assertGreater(capture.MMAP_PAGES, 1024)
 
     def test_preflight_environment_separate_from_prerequisites(self):
         report = capture.environment(self.out, which=lambda _: None, system=lambda: "Windows", trace_roots=[])
