@@ -17,7 +17,7 @@ COMPONENT = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
              # Shorter than the fixtures' 10 ns row, which the plan gate
              # requires: a bound at or above the row is not a bound.
              "health": {"producer": "proxy-live-journal", "source": "live-journal.bin",
-                        "deadline_ns": 5, "period_ns": 1}}
+                        "deadline_ns": 5, "period_ns": None}}
 
 
 def observation(before, after, ticks=1):

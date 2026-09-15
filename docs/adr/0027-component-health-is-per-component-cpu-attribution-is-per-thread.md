@@ -278,24 +278,24 @@ populations).
 The declaration: `bench/collect/joins.py:18-19` (`HEALTH_PRODUCERS`, the one
 producer each kind may name) with `:76-83` (the check, including the deadline
 ceilings the acquisition plan's own gate cannot state, having no row window
-there) and `:84-98` (the publication cadence, and why the collector declares
-none), `:22-109` (`validate_plan`: both rosters, one health
+there) and `:84-99` (the publication cadence, and which producers declare
+none), `:22-110` (`validate_plan`: both rosters, one health
 producer/source/deadline/cadence per component, every thread claimed by
-exactly one component and agreeing that it is, `:107-109`), `:199-211` (a
+exactly one component and agreeing that it is, `:108-110`), `:200-212` (a
 health row must name a declared component and one of *its* threads) and
-`:223-229` (a request may narrow neither roster).
+`:224-230` (a request may narrow neither roster).
 `bench/collect/rr_source.py:84-85` (the producer emits both complete rosters).
 `bench/collect/runner.py:64` (`COMPONENT_KINDS`, read off the producer table
 so the two cannot drift) with `:68-71` (`HEALTH_SOURCES`, beside it for the
-same reason), `:207-218` (every kind must precommit a deadline under one
-second and shorter than the row), `:219-231` (every wire producer kind must
-precommit a publication cadence at least as tight as its deadline, and why the
-collector is absent), `:293-307` (the capacity model: those cadence frames
-must fit a declared share of the journal over the whole harness deadline),
-`:139-159` (the constants and the arithmetic that model is over),
-`:1149-1173` (the thread and component rosters built at arming), `:1200-1206`
-(the collector's, every thread it has) and `:1215-1218` (both written to
-`join-plan.json` before the row opens).
+same reason), `:70` (`CADENCED_KINDS`) and `:213-223` (every kind must
+precommit a deadline under one second and shorter than the row), `:225-244`
+(every cadenced kind must precommit a publication cadence at least as tight as
+its deadline, and why the collector and the proxy are absent), `:306-320` (the
+capacity model: those cadence frames must fit a declared share of the journal
+over the whole harness deadline), `:144-165` (the constants and the arithmetic
+that model is over), `:1162-1186` (the thread and component rosters built at
+arming), `:1213-1219` (the collector's, every thread it has) and `:1228-1231`
+(both written to `join-plan.json` before the row opens).
 
 The positive claim: `bench/collect/actor_health.py:195-244`
 (`ProducerBinding` -- the declared component, its precommitted bound, the

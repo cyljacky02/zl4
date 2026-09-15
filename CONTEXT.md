@@ -64,8 +64,9 @@ declared per component kind in the plan and handed to the producer, which
 echoes it on every frame. It is never looser than the responsiveness deadline.
 It bounds the wire's weight without bounding what the wire can say: frames the
 cadence may not elide -- lifetime boundaries, observed errors and gate
-transitions -- are published whenever they occur. The collector's sampler is
-the one producer with no declared cadence; it keeps its own period.
+transitions -- are published whenever they occur. Two producers state none and
+may not have one declared for them: the collector's sampler, which keeps its
+own period, and the proxy's live wire, which is not cadenced yet.
 _Avoid_: sampling rate, period (the collector's sampler has a period, which is
 its own configuration and not this), frequency
 

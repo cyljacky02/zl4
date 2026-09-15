@@ -34,7 +34,7 @@ def binding(assignment=None, component="generator", deadline=DEADLINE, period=PE
 
 
 BINDING = binding()
-PROXY_BINDING = binding(component="proxy")
+PROXY_BINDING = binding(component="proxy", period=None)
 # The shared journal fixtures run from 10 and the default brackets from 0, so
 # the cases that are not about the boundary use a domain wide enough not to
 # clip them. The domain cases below narrow it deliberately.
@@ -189,6 +189,22 @@ class ActorHealthTests(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.decode([actor(), {**actor(2, 20, "state"), **change}])
+
+    def test_the_proxy_wire_refuses_a_cadence_it_cannot_echo(self):
+        """An uncadenced wire may not carry a declared period.
+
+        The live wire publishes per loop phase and states no cadence, so a
+        period in the plan for it would read as enforcement and be checked
+        against nothing.
+        """
+        header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                  "run_id": list(range(16)), "worker": 0, "pid": 42, "tid": 43,
+                  "capacity": 16, "clock": "MONOTONIC"}
+        cadenced = binding(component="proxy", period=1)
+        with self.assertRaisesRegex(ValueError, "not cadenced"):
+            decode_proxy(wire([header], PROXY_MAGIC), cadenced, list(range(16)), 0,
+                         lifetimes(), DOMAIN)
+        self.assertIsNone(PROXY_BINDING.period_ns)
 
     def test_a_binding_states_a_cadence_and_an_actor_wire_requires_one(self):
         """The cadence is half of what makes the journal's weight bounded.

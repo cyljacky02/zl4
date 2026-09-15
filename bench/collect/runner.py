@@ -62,6 +62,12 @@ CONTRACT_CPUS = {"proxy": 0, "backend": 1, "generator": 2}
 # criterion for itself (ADR-0027). The kinds are read off the producer table
 # rather than restated, so the two cannot drift apart.
 COMPONENT_KINDS = tuple(HEALTH_PRODUCERS)
+# The kinds whose producer is handed a publication cadence and echoes it on
+# every frame (ADR-0028). The collector is absent because its sampler keeps its
+# own period and is judged against it on its own rows; the proxy is absent
+# because its live wire is not cadenced yet, and a cadence declared for a wire
+# that cannot echo one is a number nothing checks.
+CADENCED_KINDS = ("generator", "backend")
 # Where each kind's producer writes, given the component's actor id. Beside
 # the producer table so the pair cannot drift, and so the arming roster states
 # neither literal twice.
@@ -216,14 +222,21 @@ def validate(plan):
                    or v >= int(plan["measure_s"] * 1e9) for v in deadlines.values())):
         raise ValueError("every component kind must precommit a responsiveness deadline"
                          " under one second and shorter than the row")
-    # The publication cadence the collector hands each wire producer. It is
-    # declared per kind and before the run for the same reason the bound is,
-    # and it is what makes the wire's weight a harness property rather than a
-    # workload one. The collector is absent: its sampler keeps its own period
-    # (`capture.record`) and is judged against it on its own rows, so the plan
-    # declaring one would be the circularity ADR-0027 rejected.
+    # The publication cadence the collector hands each producer it configures.
+    # It is declared per kind and before the run for the same reason the bound
+    # is, and it is what makes the wire's weight a harness property rather than
+    # a workload one (ADR-0028). Two kinds are absent, for different reasons,
+    # and both absences are checked rather than assumed:
+    #   * the collector's sampler keeps its own period (`capture.record`) and
+    #     is judged against it on its own rows, so a plan declaring one would
+    #     be the circularity ADR-0027 rejected;
+    #   * the proxy's live wire is not cadenced yet. It publishes per loop
+    #     phase and filled its journal +3.085 s into run 7's row. A cadence
+    #     declared for a wire that cannot echo one is a number no decoder
+    #     checks, which is the favourable reading this criterion exists to
+    #     prevent, so `decode_proxy` refuses a binding that carries one.
     periods = plan.get("health_periods")
-    wire_kinds = set(COMPONENT_KINDS) - {"collector"}
+    wire_kinds = set(CADENCED_KINDS)
     if (not isinstance(periods, dict) or set(periods) != wire_kinds
             or any(type(periods[k]) is not int or not 0 < periods[k] <= deadlines[k]
                    for k in wire_kinds)):
@@ -1169,7 +1182,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 "health": {"producer": HEALTH_PRODUCERS[actor["role"]],
                            "source": HEALTH_SOURCES[actor["role"]](actor["actor_id"]),
                            "deadline_ns": deadlines[actor["role"]],
-                           "period_ns": periods[actor["role"]]}})
+                           "period_ns": periods.get(actor["role"])}})
             if actor["role"] == "proxy":
                 identity = attempt_store.identity(actor["actor_id"], "proxy", "proxy_process_run_id", "observed",
                                                   proxy_identity["run_id"].hex())

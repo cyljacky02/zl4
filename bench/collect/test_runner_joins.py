@@ -45,7 +45,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
                     "threads": [name + ":1"],
                     "health": {"producer": producer, "source": source,
                                "deadline_ns": deadlines[kind],
-                               "period_ns": None if kind == "collector" else deadlines[kind] // 2}}
+                               "period_ns": None if kind in ("collector", "proxy")
+                                            else deadlines[kind] // 2}}
 
         names = [(a["actor_id"], a["role"], a.get("wire_id")) for a in self.plan["actors"]]
         names += [("collector", "collector", None)]

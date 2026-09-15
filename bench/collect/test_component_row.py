@@ -70,7 +70,9 @@ DEADLINES = {"proxy": 300_000_000, "generator": 100_000_000,
              "backend": 100_000_000, "collector": 100_000_000}
 # The cadence each wire producer is handed, at least as tight as its bound.
 # The collector has none: its sampler keeps its own period (ADR-0027).
-PERIODS = {"proxy": 100_000_000, "generator": 20_000_000,
+# The proxy joins the collector in declaring none: its live wire publishes per
+# loop phase and states no cadence for a decoder to check one against.
+PERIODS = {"proxy": None, "generator": 20_000_000,
            "backend": 20_000_000, "collector": None}
 
 PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,

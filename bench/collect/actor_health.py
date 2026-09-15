@@ -539,6 +539,14 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
     """
     if binding.component != Component.PROXY.value:
         raise ValueError("the proxy live wire states the proxy component only")
+    # The live wire publishes per loop phase and states no cadence, so there is
+    # nothing here to check a declared one against. Refusing the binding keeps
+    # the plan from carrying a publication period for the proxy that reads as
+    # enforcement and is not; when the wire is cadenced this becomes the same
+    # echo check `decode_actor` makes (ADR-0028).
+    if binding.period_ns is not None:
+        raise ValueError("the proxy live wire is not cadenced; a declared publication period"
+                         " for it would be checked against nothing")
     assignment = binding.assignment
     magic, flags, frames = stream.frames()
     if magic != PROXY_MAGIC or not frames:
