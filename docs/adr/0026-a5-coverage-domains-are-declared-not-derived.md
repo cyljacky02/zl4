@@ -264,7 +264,7 @@ spawn), `:561` (the in-loop `sample()`), `:579` (the `sample()` in
 `finally`); `:274-285` (`ProcSampler`, "Poll observations, not continuous
 coverage") and `:287` (`sample`).
 
-`bench/collect/runner.py:1080-1081` (the row window is `monotonic_ns() +
+`bench/collect/runner.py:1108-1109` (the row window is `monotonic_ns() +
 lead_s`, width `measure_s`) and `:670` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
@@ -275,12 +275,12 @@ scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
 `bench/collect/validation.py:92-116` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:595` and
-`:598` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
-a shortfall at the row's end, by the `cover` helper at `:587-599`) with
-`:613-619` (the call that asks it per **component** rather than per
+all-known status, else `unestablished`). `bench/collect/intervals.py:596` and
+`:599` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
+a shortfall at the row's end, by the `cover` helper at `:588-600`) with
+`:614-620` (the call that asks it per **component** rather than per
 assignment, which is ADR-0027's change), `bench/collect/joins.py:187` (its
-forwarding) and `bench/collect/runner.py:1208`
+forwarding) and `bench/collect/runner.py:1231`
 (`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive
