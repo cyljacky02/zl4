@@ -12,6 +12,32 @@ from test_live_journal import header, health, event, wire
 
 
 class WireGuardTests(unittest.TestCase):
+    def test_slot_transition_cannot_disappear_when_identity_is_missing(self):
+        # No following transition can expose the omission in a hard-stop
+        # prefix. The transition itself must be refused before replay skips it.
+        identity = dict(connection=42, generation=7, direction=1, slot=5,
+                        user_data=1234, result=0, cqe_flags=8)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "worker.live"
+            for kind, opcode in (("notification_completed", None), ("notification_released", None),
+                                 ("send_selected", "send_zc"), ("send_selected", "sendmsg_zc")):
+                value = dict(identity)
+                if opcode is not None:
+                    value["opcode"] = opcode
+                path.write_bytes(wire([header(), event(1, kind, **value)]))
+                self.assertTrue(read(path)["loss_free"])
+                for field in ("connection", "generation", "direction", "slot", "user_data"):
+                    for absent in (False, True):
+                        broken = dict(value)
+                        if absent:
+                            del broken[field]
+                        else:
+                            broken[field] = None
+                        with self.subTest(kind=kind, opcode=opcode, field=field, absent=absent):
+                            path.write_bytes(wire([header(), event(1, kind, **broken)]))
+                            with self.assertRaisesRegex(ValueError, "slot transition missing identity"):
+                                read(path)
+
     def test_health_clock_regression_is_rejected_without_a_later_event(self):
         # Event clocks are valid; only the health frame moves backwards.
         good = [header(), event(1, "worker_ready"), health(1, 1, at=2)]

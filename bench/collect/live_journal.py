@@ -85,6 +85,14 @@ def _event(event):
     for name, bits in BITS.items():
         if event.get(name) is not None:
             integer(event[name], bits, name == "result")
+    # These transitions necessarily name a zero-copy slot. Reject omissions
+    # before lifecycle's generic no-connection/no-direction early returns:
+    # a hard-stop prefix may have no later event to expose a skipped transition.
+    slot_transition = event["kind"] in ("notification_completed", "notification_released") or (
+        event["kind"] == "send_selected" and event.get("opcode") in ("send_zc", "sendmsg_zc"))
+    if slot_transition and any(event.get(name) is None for name in
+                               ("connection", "generation", "direction", "slot", "user_data")):
+        raise ValueError("slot transition missing identity")
     if event.get("slot") is not None and event["slot"] >= 8:
         raise ValueError("slot outside supported layouts")
     if event.get("opcode") not in (None, "send", "sendmsg", "send_zc", "sendmsg_zc") or event.get("ownership") not in (None, "ring", "queued", "zc_held", "partial_prefix"):
