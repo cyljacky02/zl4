@@ -132,6 +132,27 @@ def test_a_cpu_row_misnaming_its_component_is_neither_coverage_nor_violation():
     assert row.cpu_violations == ()
 
 
+def test_overlapping_health_is_a_union_not_a_sum():
+    """Two overlapping intervals cover their union, not the sum of their
+    widths. Adding them would let overlap pay for a gap elsewhere and reach
+    full coverage over a window part of which nothing observed."""
+    rows = [HealthInterval(Component.PROXY, "proxy", 0, 6, Status.HEALTHY),
+            HealthInterval(Component.PROXY, "proxy", 4, 8, Status.HEALTHY)] + healthy()[1:]
+    component = validate_requests([request()], assigned(), rows)[0].components["proxy"]
+    assert component.covered_ns == 8
+    assert component.status is Status.UNESTABLISHED
+
+
+def test_a_migration_is_a_violation_even_on_the_assigned_cpu():
+    """The migration flag is the only disjunct that fires for a row observed
+    on the CPU it was assigned, which is exactly the case a thread pinned to
+    one CPU produces. Reading the CPU alone would pass it."""
+    moved = CpuObservation(Component.PROXY, "proxy:1", 0, 10, 0, 0, migration=True)
+    row = validate_requests([request()], [moved] + assigned()[1:], healthy())[0]
+    assert row.status is Status.INVALID
+    assert row.cpu_violations == (moved,)
+
+
 def test_an_unestablished_component_reports_no_valid_counters():
     """Counters ride an interval whose status is not a statement, so they are
     not evidence either. Reporting them as valid would let a caller reading
@@ -142,6 +163,18 @@ def test_an_unestablished_component_reports_no_valid_counters():
     assert component.status is Status.UNESTABLISHED
     assert component.counter_valid is False
     assert component.covered_ns == 10
+
+
+def test_a_statement_with_no_counters_is_not_counter_evidence():
+    """`all` over an empty mapping is vacuously true, so a component carrying
+    no counters would report valid evidence and reach healthy on having said
+    nothing. The join refuses the emptiness; this pins the validation core's
+    own half of it."""
+    rows = [HealthInterval(Component.PROXY, "proxy", 0, 10, Status.HEALTHY, counter_valid=False)]
+    rows += healthy()[1:]
+    component = validate_requests([request()], assigned(), rows)[0].components["proxy"]
+    assert component.status is Status.UNESTABLISHED
+    assert component.counter_valid is False
 
 
 def test_a_health_row_misnaming_its_component_covers_nothing():
