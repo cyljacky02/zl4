@@ -19,6 +19,7 @@ class JoinsTests(unittest.TestCase):
         self.health = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
                        "thread_id": "proxy:11", "identity": ID, "begin_ns": 12, "end_ns": 18,
                        "state": "healthy", "source_refs": [{"file": "fixture", "line": 1}],
+                       "raw_begin_ns": 10, "raw_end_ns": 20,
                        "progress_begin": 1, "progress_end": 2, "deadline_ns": 20, "counters": {}}
         self.request = {"request_id": "r1", "begin_ns": 10, "end_ns": 20,
                         "thread_ids": ["proxy:11"], "component_ids": ["proxy"]}
@@ -191,7 +192,8 @@ class JoinsTests(unittest.TestCase):
                                              "identity": {**ID, "tid": 12}, "cpus": [0]}]
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
-                                               "health": dict(COMPONENT["health"])}]
+                                               "health": {"producer": "actor-journal", "source": "helper.health",
+                                               "deadline_ns": 10}}]
         self.seed_cpu()
         # The peer thread owes CPU coverage and the peer component owes health;
         # a request may narrow neither roster.
@@ -204,7 +206,8 @@ class JoinsTests(unittest.TestCase):
                                              "identity": {**ID, "tid": 12}, "cpus": [0]}]
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
-                                               "health": dict(COMPONENT["health"])}]
+                                               "health": {"producer": "actor-journal", "source": "helper.health",
+                                               "deadline_ns": 10}}]
         self.seed_cpu()
         with self.assertRaisesRegex(ValueError, "complete.*roster"):
             self.emit(requests=[{**self.request, "thread_ids": ["proxy:11", "helper:12"]}])
@@ -214,6 +217,29 @@ class JoinsTests(unittest.TestCase):
             self.setUp()  # each emit writes journals with O_EXCL
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.emit(requests=[{**self.request, key: ["host"]}])
+
+    def test_a_component_may_only_name_its_own_kinds_health_producer(self):
+        """Two of the three decoders cannot tell they were handed the wrong
+        component, and the collector's sampler states no component at all, so
+        the producer is bound to the kind at the plan gate. Without it a plan
+        could name the collector's punctual samples as a generator's health."""
+        from joins import validate_plan
+        for kind, producer in (("generator", "collector-sampler"),
+                               ("generator", "proxy-live-journal"),
+                               ("proxy", "actor-journal"),
+                               ("collector", "actor-journal"),
+                               ("generator", "guesswork")):
+            component = {**COMPONENT, "component": kind,
+                         "health": {**COMPONENT["health"], "producer": producer}}
+            with self.subTest(kind=kind, producer=producer),                     self.assertRaisesRegex(ValueError, "kind's health producer"):
+                validate_plan({**self.plan, "components": [component]})
+        for kind, producer in (("generator", "actor-journal"), ("backend", "actor-journal"),
+                               ("proxy", "proxy-live-journal"),
+                               ("collector", "collector-sampler")):
+            component = {**COMPONENT, "component": kind,
+                         "health": {**COMPONENT["health"], "producer": producer}}
+            with self.subTest(kind=kind, producer=producer):
+                validate_plan({**self.plan, "components": [component]})
 
     def test_a_health_row_naming_an_undeclared_component_or_thread_is_rejected(self):
         for label, row in (("component", {"component_id": "host"}),
@@ -235,7 +261,8 @@ class JoinsTests(unittest.TestCase):
         self.plan["assignments"] = [ASSIGN, other]
         self.plan["components"] = [COMPONENT, {"component_id": "backend", "component": "backend",
                                                "actor_id": "backend", "threads": ["backend:12"],
-                                               "health": dict(COMPONENT["health"])}]
+                                               "health": {"producer": "actor-journal", "source": "helper.health",
+                                               "deadline_ns": 10}}]
         result = self.emit(health=[self.health])
         self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["component_id"] == "backend"
                             and (g["begin_ns"], g["end_ns"]) == (10, 20) for g in result["gaps"]))

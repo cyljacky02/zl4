@@ -4,11 +4,19 @@ from intervals import Lifetimes, cpu_intervals, health_intervals, join_request, 
 from creator import pair_setups, join_creators
 from validation import Component
 
-# The only producers a component may name as the authority on its health. The
-# runner dispatches on exactly this vocabulary, so a plan naming anything else
-# fails at arming rather than silently leaving a component uncovered
-# (ADR-0027).
-HEALTH_PRODUCERS = ("actor-journal", "proxy-live-journal", "collector-sampler")
+# The one producer each kind of component may name as the authority on its
+# health. The runner dispatches on exactly this vocabulary, so a plan naming
+# anything else fails at arming rather than silently leaving a component
+# uncovered (ADR-0027).
+#
+# The binding is by kind, not merely to the vocabulary, because two of the
+# three decoders cannot tell they were handed the wrong component: the actor
+# wire states its own role and `decode_proxy` refuses anything but the proxy,
+# but the collector's sampler states no component at all. Without this, a plan
+# could name the collector's punctual samples as a generator's health and the
+# generator would read `healthy` on evidence about a different task entirely.
+HEALTH_PRODUCERS = {"proxy": "proxy-live-journal", "generator": "actor-journal",
+                    "backend": "actor-journal", "collector": "collector-sampler"}
 
 
 def validate_plan(plan):
@@ -59,10 +67,10 @@ def validate_plan(plan):
         component_ids.add(name)
         health = component.get("health")
         if (not isinstance(health, dict) or set(health) != {"producer", "source", "deadline_ns"}
-                or health["producer"] not in HEALTH_PRODUCERS
+                or health["producer"] != HEALTH_PRODUCERS[component["component"]]
                 or not isinstance(health["source"], str) or not health["source"]
                 or type(health["deadline_ns"]) is not int or health["deadline_ns"] <= 0):
-            raise ValueError("component must declare one health producer, source and deadline")
+            raise ValueError("component must declare its kind's health producer, source and deadline")
         threads = component.get("threads")
         if (not isinstance(threads, list) or not threads or len(set(threads)) != len(threads)
                 or any(thread not in thread_ids for thread in threads)):

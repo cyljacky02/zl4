@@ -501,16 +501,20 @@ def health_intervals(statements):
     begin/end, deadline and counter observations. Heartbeats/liveness have no
     translation to healthy here.
 
-    A `healthy` statement must also end at or before the deadline it names.
-    That is the structural form of ADR-0027's rule: healthy means the producer
-    published again within a bound declared before the run, so an interval
-    running past its own deadline cannot be one however clean its counters.
+    A `healthy` statement must also carry the raw span of the two publications
+    it was derived from, and that **raw** end must fall at or before the
+    deadline it names. Testing the admitted extent instead would let an
+    interval whose producer went silent across the row boundary read as
+    punctual once clipping had cut it short -- earning a positive claim by
+    having said nothing, which is the favourable reading pointed the other way.
+    Both decoders already judge punctuality on the raw pair; this is the
+    adapter refusing a statement that does not.
     """
     kinds = {item.value for item in Component}
     result = []
     for raw in statements:
         required = ("component_id", "component", "actor_id", "thread_id", "identity",
-                    "begin_ns", "end_ns", "source_refs", "state",
+                    "begin_ns", "end_ns", "raw_begin_ns", "raw_end_ns", "source_refs", "state",
                     "progress_begin", "progress_end", "deadline_ns", "counters")
         if any(k not in raw for k in required) or not raw["source_refs"]:
             raise ValueError("health statement lacks source-backed interval fields")
@@ -518,12 +522,15 @@ def health_intervals(statements):
             raise ValueError("health statement names no declared component kind")
         if raw["state"] not in ("healthy", "unhealthy", "unknown") or raw["begin_ns"] >= raw["end_ns"]:
             raise ValueError("invalid health interval")
+        if (any(type(raw[k]) is not int for k in ("raw_begin_ns", "raw_end_ns"))
+                or raw["raw_begin_ns"] > raw["begin_ns"] or raw["raw_end_ns"] < raw["end_ns"]):
+            raise ValueError("admitted extent must lie inside the observed publication pair")
         if not isinstance(raw["identity"], dict) or any(raw["identity"].get(k) is None for k in
                 ("boot_id", "procfs_ns", "tgid", "tid", "start_ticks")):
             raise ValueError("health actor lifetime missing")
         if raw["state"] == "healthy" and (
                 any(type(raw[k]) is not int for k in ("progress_begin", "progress_end", "deadline_ns"))
-                or not isinstance(raw["counters"], dict) or raw["end_ns"] > raw["deadline_ns"]):
+                or not isinstance(raw["counters"], dict) or raw["raw_end_ns"] > raw["deadline_ns"]):
             raise ValueError("healthy statement requires observed progress/deadline/counters")
         result.append({**raw, "kind": "health-interval"})
     return result
@@ -588,8 +595,11 @@ def join_request(request, threads, components, cpu, health, gaps):
             result["gaps"].append(gap(reason, cursor, end, **scope))
         return selected
 
-    # The component roster is the single place a thread's component kind is
-    # stated; the thread roster names its component and does not repeat it.
+    # A thread-roster entry names its component and does not restate that
+    # component's kind, so the kind on every `CpuObservation` below is looked
+    # up here rather than read off the thread. `Request.threads` carries it
+    # because the validation core matches on it; it is derived, not declared
+    # twice.
     kinds = {c["component_id"]: c["component"] for c in components}
     for thread in threads:
         result["threads"].append({

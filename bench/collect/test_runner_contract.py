@@ -136,6 +136,38 @@ class RunnerContractTests(unittest.TestCase):
                 plan = base(operation)
                 self.assertIs(validate(plan), plan)
 
+    def test_every_component_kind_must_precommit_a_bounded_deadline(self):
+        """Precommitted is not "whatever the plan likes".
+
+        A bound at or above the row lets one pair of publications span the
+        whole thing and read `healthy`, which is the favourable reading the
+        criterion exists to prevent. The ceiling is section 5's own number:
+        it fails any request at or above one second.
+        """
+        plan = base()
+        self.assertIs(validate(plan), plan)
+        row_ns = int(plan["measure_s"] * 1e9)
+        for label, value in (("at the row", row_ns), ("past the row", row_ns * 2),
+                             ("at one second", 1_000_000_000 + 1), ("zero", 0),
+                             ("negative", -1), ("float", 1.0)):
+            broken = base()
+            broken["health_deadlines"]["generator"] = value
+            with self.subTest(label=label):
+                self.rejects(broken, "precommit a responsiveness deadline")
+        for label, change in (("missing kind", lambda d: d.pop("collector")),
+                              ("extra kind", lambda d: d.update(sampler=1)),
+                              ("not a mapping", None)):
+            broken = base()
+            if change is None:
+                broken["health_deadlines"] = 50_000_000
+            else:
+                change(broken["health_deadlines"])
+            with self.subTest(label=label):
+                self.rejects(broken, "precommit a responsiveness deadline")
+        broken = base()
+        del broken["health_deadlines"]
+        self.rejects(broken, "precommit a responsiveness deadline")
+
     def test_old_plan_version_and_missing_validation_block_are_refused(self):
         plan = base()
         plan["version"] = 1

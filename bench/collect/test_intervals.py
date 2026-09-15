@@ -14,7 +14,7 @@ ASSIGN = {"thread_id": "proxy:11", "actor_id": "proxy", "component_id": "proxy",
           "identity": ID, "cpus": [0]}
 COMPONENT = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
              "threads": ["proxy:11"],
-             "health": {"producer": "actor-journal", "source": "proxy.health",
+             "health": {"producer": "proxy-live-journal", "source": "live-journal.bin",
                         "deadline_ns": 10}}
 
 
@@ -153,12 +153,19 @@ class IntervalsTests(unittest.TestCase):
                "state": "healthy", "source_refs": [{"file": "fixture-only", "line": 1}],
                "progress_begin": 2, "progress_end": 3, "deadline_ns": 19,
                "counters": {"errors": 0}}
+        # A statement must carry the raw publication pair it came from; the
+        # fixture widens it with the admitted extent unless a case sets it.
+        row["raw_begin_ns"], row["raw_end_ns"] = row["begin_ns"], row["end_ns"]
         # A healthy statement must end at or before the deadline it names, so
         # a widened fixture widens both rather than silently becoming invalid.
         row.update(fields)
-        row.setdefault("deadline_ns", row["end_ns"] + 1)
-        if row["state"] == "healthy" and row["end_ns"] > row["deadline_ns"]:
-            row["deadline_ns"] = row["end_ns"]
+        row.setdefault("raw_begin_ns", min(row["begin_ns"], row["raw_begin_ns"]))
+        row.setdefault("raw_end_ns", max(row["end_ns"], row["raw_end_ns"]))
+        row["raw_begin_ns"] = min(row["raw_begin_ns"], row["begin_ns"])
+        row["raw_end_ns"] = max(row["raw_end_ns"], row["end_ns"])
+        row.setdefault("deadline_ns", row["raw_end_ns"] + 1)
+        if row["state"] == "healthy" and row["raw_end_ns"] > row["deadline_ns"]:
+            row["deadline_ns"] = row["raw_end_ns"]
         return row
 
     def test_no_alive_to_health(self):
@@ -166,6 +173,29 @@ class IntervalsTests(unittest.TestCase):
         statement["state"] = "alive"
         with self.assertRaises(ValueError):
             health_intervals([statement])
+
+    def test_a_clipped_healthy_statement_is_judged_on_its_raw_publication_pair(self):
+        """A producer that went silent across the row boundary must not earn a
+        positive claim by having its interval cut short at the edge. The raw
+        pair is what the deadline is tested against, and the admitted extent
+        must lie inside it."""
+        # Built directly: the helper keeps a healthy fixture self-consistent by
+        # widening its deadline, which is exactly what this case must not do.
+        late = {**self.statement(), "begin_ns": 12, "end_ns": 18,
+                "raw_begin_ns": 10, "raw_end_ns": 300, "deadline_ns": 20}
+        with self.assertRaisesRegex(ValueError, "healthy statement requires"):
+            health_intervals([late])
+        self.assertEqual(health_intervals([{**late, "state": "unknown"}])[0]["state"], "unknown")
+        # The extent must be inside the pair in both directions.
+        for label, fields in (("before", {"raw_begin_ns": 13}), ("after", {"raw_end_ns": 17})):
+            with self.subTest(label=label),                     self.assertRaisesRegex(ValueError, "inside the observed publication pair"):
+                health_intervals([{**self.statement(), **fields}])
+        for label, fields in (("missing", {}), ("float", {"raw_end_ns": 19.0})):
+            row = {**self.statement(), **fields}
+            if label == "missing":
+                del row["raw_end_ns"]
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                health_intervals([row])
 
     def test_no_sourceless_health(self):
         statement = self.statement()
