@@ -8,7 +8,7 @@ import unittest
 
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
                           PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
-                          JOURNAL_BYTES, ProducerBinding, decode_actor, decode_proxy,
+                          JOURNAL_BYTES, ProducerBinding, decode_actor, decode_proxy, proxy_journal_bytes,
                           producer_task, read)
 from intervals import Lifetimes, health_intervals
 from test_intervals import event
@@ -35,7 +35,7 @@ def binding(assignment=None, component="generator", deadline=DEADLINE, period=PE
 
 
 BINDING = binding()
-PROXY_BINDING = binding(component="proxy", period=None)
+PROXY_BINDING = binding(component="proxy")
 # The shared journal fixtures run from 10 and the default brackets from 0, so
 # the cases that are not about the boundary use a domain wide enough not to
 # clip them. The domain cases below narrow it deliberately.
@@ -86,12 +86,14 @@ def wire(rows, magic=ACTOR_MAGIC, flags=0):
     end = 64 + len(body)
     # The producer states its whole preallocation, and the decoder checks it
     # against the capacity model, so the fixture may not invent a smaller one.
-    return FrozenStream(magic + struct.pack("<QQQQ", 1, JOURNAL_BYTES, end, flags) + bytes(24) + body,
+    capacity = proxy_journal_bytes(rows[0].get("capacity", 16)) if magic == PROXY_MAGIC else JOURNAL_BYTES
+    return FrozenStream(magic + struct.pack("<QQQQ", 1, capacity, end, flags) + bytes(24) + body,
                         "frozen-health.bin")
 
 
 def proxy(sequence=1, at=10, phase="loop_entry", **updates):
-    return {"kind": "health", "worker": 0, "sequence": sequence,
+    return {"kind": "health", "version": 2, "period_ns": PERIOD, "suppressed": 0,
+            "waiting": phase == "wait_enter", "worker": 0, "sequence": sequence,
             "monotonic_ns": at, "record_sequence": sequence,
             "phase": phase, "error_name": None,
             "counters": dict.fromkeys(PROXY_ERRORS, 0),
@@ -193,21 +195,16 @@ class ActorHealthTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.decode([actor(), {**actor(2, 20, "state"), **change}])
 
-    def test_the_proxy_wire_refuses_a_cadence_it_cannot_echo(self):
-        """An uncadenced wire may not carry a declared period.
-
-        The live wire publishes per loop phase and states no cadence, so a
-        period in the plan for it would read as enforcement and be checked
-        against nothing.
-        """
+    def test_the_proxy_wire_requires_a_declared_cadence(self):
+        """The producer must echo a cadence the plan actually declared."""
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
                   "run_id": list(range(16)), "worker": 0, "pid": 42, "tid": 43,
                   "capacity": 16, "clock": "MONOTONIC"}
-        cadenced = binding(component="proxy", period=1)
-        with self.assertRaisesRegex(ValueError, "not cadenced"):
-            decode_proxy(wire([header], PROXY_MAGIC), cadenced, list(range(16)), 0,
+        uncadenced = binding(component="proxy", period=None)
+        with self.assertRaisesRegex(ValueError, "requires a declared publication cadence"):
+            decode_proxy(wire([header], PROXY_MAGIC), uncadenced, list(range(16)), 0,
                          lifetimes(), DOMAIN)
-        self.assertIsNone(PROXY_BINDING.period_ns)
+        self.assertEqual(PROXY_BINDING.period_ns, PERIOD)
 
     def _producer(self, relative):
         """The producer's source, or an explicit skip naming why it is absent.
@@ -546,7 +543,7 @@ class ActorHealthTests(unittest.TestCase):
                                  EPOCH, life, DOMAIN)
         with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
             decode_proxy(wire([{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                                "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                                "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                                 "pid": 42, "tid": 43}], PROXY_MAGIC),
                          binding({**ASSIGNMENT, "identity": short}, component="proxy"),
                          list(range(16)), 0, lifetimes(), DOMAIN)
@@ -575,7 +572,7 @@ class ActorHealthTests(unittest.TestCase):
         # is what catches it, so the bracket must report the denial's instant
         # and source itself rather than a bare status word.
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                   "pid": 42, "tid": 43}
         barrier = [event(50, "pid=43", name="sched:sched_process_exit")]
         with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 50 \(script.stdout:50\)"):
@@ -584,7 +581,7 @@ class ActorHealthTests(unittest.TestCase):
 
     def test_a_proxy_header_naming_another_task_is_rejected_without_health_rows(self):
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                   "pid": 7, "tid": 8}
         with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
             decode_proxy(wire([header], PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0,
@@ -600,7 +597,7 @@ class ActorHealthTests(unittest.TestCase):
             decode_actor(empty, BINDING, EPOCH, lifetimes(brackets=((0, 1),)), DOMAIN)
         # Same for a proxy wire carrying a header and no health frames.
         header = [{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                   "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                   "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                    "pid": 42, "tid": 43}]
         with self.assertRaisesRegex(ValueError, "uncovered"):
             decode_proxy(wire(header, PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0,
@@ -687,7 +684,7 @@ class ActorHealthTests(unittest.TestCase):
 
     def test_proxy_health_and_scenario_counters(self):
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                   "pid": 42, "tid": 43}
         scenario = dict.fromkeys(SCENARIO, 1)
         rows = [header, proxy(), proxy(2, 20, "wait_enter", scenario_counters=scenario),
@@ -764,7 +761,7 @@ class DeclaredDeadlineTests(unittest.TestCase):
 
     def test_only_the_proxy_component_may_be_stated_by_the_live_wire(self):
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                   "pid": 42, "tid": 43}
         with self.assertRaisesRegex(ValueError, "states the proxy component only"):
             decode_proxy(wire([header], PROXY_MAGIC), binding(component="backend"),
@@ -792,7 +789,7 @@ class DeclaredDeadlineTests(unittest.TestCase):
     def test_the_task_a_wire_declares_is_readable_before_it_is_believed(self):
         self.assertEqual(producer_task(wire([actor(pid=7, tid=8)])), (7, 8))
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
-                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "clock": "MONOTONIC", "capacity": 16, "run_id": list(range(16)), "worker": 0,
                   "pid": 42, "tid": 43}
         self.assertEqual(producer_task(wire([header], PROXY_MAGIC)), (42, 43))
         for label, rows in (("empty", []), ("no task", [{"kind": "event"}])):

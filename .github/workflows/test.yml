@@ -112,10 +112,24 @@ jobs:
           zig build validation-cli -Drelease=${{ matrix.release }} --prefix "$RUNNER_TEMP/validation-cli"
           export ZL4_VALIDATION_CLI="$RUNNER_TEMP/validation-cli/bin/zl4-validation"
           test -x "$ZL4_VALIDATION_CLI"
+          zig build-exe bench/bench.zig -O${{ matrix.optimize }} -femit-bin="$RUNNER_TEMP/bench"
+          export ZL4_BENCH_CLI="$RUNNER_TEMP/bench"
+          test -x "$ZL4_BENCH_CLI"
+          zig build -Drelease=${{ matrix.release }} -Devidence-events=65536 --prefix "$RUNNER_TEMP/health-proxy"
+          export ZL4_PROXY_CLI="$RUNNER_TEMP/health-proxy/bin/zl4"
+          test -x "$ZL4_PROXY_CLI"
           log="$RUNNER_TEMP/correctness/python-collect.log"
           python3 -B -m unittest discover -s bench/collect -p 'test_*.py' -v 2>&1 | tee "$log"
           if grep -q 'real_store_cli.*skipped' "$log" || ! grep -Eq 'test_real_store_cli_round_trip.* \.\.\. ok$' "$log"; then
             echo '::error::A7 store CLI round trip was skipped or did not run'
+            exit 1
+          fi
+          if ! grep -Eq 'test_real_fin_backend_cli_preserves_fin_and_holds_only_evidence.* \.\.\. ok$' "$log"; then
+            echo '::error::Real FIN backend/health CLI interoperability skipped or absent'
+            exit 1
+          fi
+          if ! grep -Eq 'test_real_proxy_cli_echoes_cadence_in_a_readable_live_wire.* \.\.\. ok$' "$log"; then
+            echo '::error::Real proxy cadence wire interoperability skipped or absent'
             exit 1
           fi
 

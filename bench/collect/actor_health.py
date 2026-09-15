@@ -28,6 +28,7 @@ import struct
 
 from intervals import AMBIGUOUS, BRACKETED, CONTRADICTED, UNCOVERED
 from validation import Component
+from live_journal import HEALTH_FIELDS, HEALTH_PAYLOAD_BYTES
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -56,6 +57,15 @@ def cadence_budget(period_ns, span_ns):
     frames = -(-span_ns // period_ns) + 1
     return frames, frames * FRAME_BYTES
 PROXY_MAGIC = b"ZL4LIVE1"
+
+
+def proxy_journal_bytes(capacity):
+    """The shared live journal's actual allocation, not the actor allocation."""
+    if type(capacity) is not int or not 0 < capacity < 1 << 24:
+        raise ValueError("proxy record capacity outside supported range")
+    return min(MAX_BYTES, HEADER + 16384 + capacity * 2048)
+
+
 ERRORS = frozenset("read write connect socket accept epoll poll listen bind shutdown close option zero_write truncated corruption workload fatal".split())
 PROXY_ERRORS = frozenset("io_errors stale_gen stale_free bundle_desync sq_full cq_overflow".split())
 SCENARIO = frozenset("timeouts peer_resets buf_exhausted zc_enomem".split())
@@ -577,14 +587,8 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
     """
     if binding.component != Component.PROXY.value:
         raise ValueError("the proxy live wire states the proxy component only")
-    # The live wire publishes per loop phase and states no cadence, so there is
-    # nothing here to check a declared one against. Refusing the binding keeps
-    # the plan from carrying a publication period for the proxy that reads as
-    # enforcement and is not; when the wire is cadenced this becomes the same
-    # echo check `decode_actor` makes (ADR-0028).
-    if binding.period_ns is not None:
-        raise ValueError("the proxy live wire is not cadenced; a declared publication period"
-                         " for it would be checked against nothing")
+    if binding.period_ns is None:
+        raise ValueError("the proxy health wire requires a declared publication cadence")
     assignment = binding.assignment
     magic, flags, frames = stream.frames()
     if magic != PROXY_MAGIC or not frames:
@@ -602,6 +606,8 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
     # checked against the assignment here rather than once per health row: a
     # wire carrying none would otherwise name any task it liked unchallenged.
     _assigned(assignment, header["pid"], header["tid"])
+    if stream.declared_capacity() != proxy_journal_bytes(header.get("capacity")):
+        raise ValueError("proxy journal disagrees with the capacity model")
     observations, previous = [], None
     phases = set("loop_entry wait_enter wait_return wait_error copy_error iteration_end loop_exit ring_unusable submit_error worker_stopped worker_init_failed".split())
     for row, ref in frames[1:]:
@@ -609,10 +615,20 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
             raise ValueError("unknown proxy frame")
         if row["kind"] != "health":
             continue
-        if row.keys() != set("kind worker sequence monotonic_ns record_sequence phase error_name counters scenario_counters progress".split()):
+        if row.keys() != HEALTH_FIELDS:
             raise ValueError("proxy health schema")
-        for key in ("worker", "sequence", "monotonic_ns", "record_sequence"):
+        for key in ("version", "worker", "sequence", "monotonic_ns", "record_sequence", "period_ns", "suppressed"):
             _integer(row[key])
+        if row["version"] != 2 or row["period_ns"] != binding.period_ns:
+            raise ValueError("proxy health payload version/cadence echo")
+        if type(row["waiting"]) is not bool:
+            raise ValueError("proxy health wait state must be a boolean")
+        if ((row["phase"] == "wait_enter" and not row["waiting"]) or
+                (row["phase"] in ("wait_return", "wait_error", "loop_exit", "worker_stopped", "worker_init_failed")
+                 and row["waiting"])):
+            raise ValueError("proxy health wait state disagrees with phase")
+        if ref["end"] - ref["offset"] > ((16 + HEALTH_PAYLOAD_BYTES + 7) & ~7):
+            raise ValueError("proxy health exceeds the producer frame ceiling")
         if row["worker"] != worker or row["sequence"] != len(observations) + 1 or row["phase"] not in phases:
             raise ValueError("proxy health identity/sequence")
         errors = _counters(row["counters"], PROXY_ERRORS)
@@ -621,6 +637,7 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
         if row["error_name"] is not None and not isinstance(row["error_name"], str):
             raise ValueError("proxy error name")
         if previous and (row["monotonic_ns"] < previous["monotonic_ns"] or row["record_sequence"] < previous["record_sequence"] or
+                         row["suppressed"] < previous["suppressed"] or
                          any(progress[k] < previous["progress"][k] for k in PROGRESS) or
                          any(errors[k] < previous["counters"][k] for k in PROXY_ERRORS)):
             raise ValueError("proxy observation regression")
@@ -628,7 +645,8 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
                              "progress": progress["cqes"], "unexpected_error": row["phase"] in
                              ("copy_error", "ring_unusable", "submit_error", "worker_init_failed") or
                              (row["phase"] == "wait_error" and row["error_name"] not in
-                              ("SignalInterrupt", "CompletionQueueOvercommitted")),
+                              ("SignalInterrupt", "CompletionQueueOvercommitted")) or
+                             (row["error_name"] is not None and row["phase"] != "wait_error"),
                              "raw": row, "ref": ref})
         previous = row
     return _admit(observations, binding, lifetimes, header, flags, domain)

@@ -1326,8 +1326,10 @@ and the reason no over-bound count in this table is a whole-row result: `bs`'s
 `0/2430` is 0.72 s of a 10 s row, not a clean row. Only `bv1` and `bv2` reach
 the row end at all.
 
-Four things follow, and none of them widens a bound: §9's rule is that a bound
-is not relaxed until the row passes.
+Four things follow, and none of them justifies a replacement bound. The
+offline-convergence mandate keeps the actor and collector bounds refuted and
+unestablished. Contract §9 states execution order, not the previously
+attributed rule that a row must pass before its bound can change.
 
 - **The actor bound is loose by five orders of magnitude and still violated.**
   The median actor interval is 1.6–6.0 µs against a 250 ms deadline, because
@@ -1412,7 +1414,7 @@ its proxy published 120 health frames inside its row against run 7's 201,646,
 a rate difference of three orders of magnitude at identical code.
 
 The reader compounded it. `record_sequence` is written from
-`recorder.attempted` (`src/evidence_linux.zig:314`) and counts *attempts*,
+`recorder.attempted` (`src/evidence_linux.zig:354`) and counts *attempts*,
 while `validate` counted the `event` frames actually committed and required
 the two equal — a loss-free assertion stated in the voice of an identity
 check, so the row reported `health identity/sequence` and named the wrong
@@ -1432,37 +1434,67 @@ above: it is emitted per loop phase, not on a cadence.
 
 ##### What the cadence changes, and what it does not
 
-The actor wire now publishes on a collector-supplied cadence rather than per
-socket operation (ADR-0028), and the plan gate refuses a period whose frames
-would not fit half the journal over the whole harness deadline -- about 1 ms
-on the row declared today. Reviewing that turned up the reason the capacity
-exhaustion was silent: `producer_flags` was copied into every health row and
-read by nothing, so `v1` and `v2` would both have read `healthy` over the
-prefix they published before their sticky overflow bit was set. A flagged
-producer is now `unknown`.
+Actor and proxy health now publish on collector-supplied cadences rather than
+per operation/loop phase (ADR-0028). Their health payloads are version 2;
+framing stays version 1, and the proxy's enclosing live header stays schema 1.
+Each frame echoes its period, suppression count and its own wait state. First
+publication, lifetime boundaries and observed errors are not elided. The proxy
+also retains clock faults and changes in unexpected-error counters even inside
+the cadence. No operation-trace event is removed by this change.
 
-None of this is a measurement. No acquisition has run under a cadence; that a
-real generator under real traffic covers a real row at 1 ms is the question a
-host run would answer, not one this session did. The proxy's health frames and
-the A6 event trace are both still per-operation, and the trace is the harder
-of the two: 640,944 records attempted in about three seconds against a 65,536
-ring is not a capacity problem that a larger ring solves.
+Both health producers serialize into a 2048-byte scratch buffer, with at most
+2064 bytes per framed publication. The proxy still shares its journal with A6,
+so the plan budgets cadence against its actual allocation rather than against
+the actor journal's 256 MiB. It checks the observed startup event capacity
+against the cohort, and the decoder checks the live header allocation against
+that capacity's allocation formula. The current estimated 65-second span fits
+an actor cadence of 1 ms and a proxy cadence of 2 ms within each allocation's
+half-journal reservation. **That span is not a proved publication lifetime**:
+startup/readiness/warmup and the proxy's publication during offline joins are
+not bounded by the current row-relative deadline. Adversarial review reproduced
+a plan accepting arbitrarily many warmups with the same capacity estimate.
+This remains a software/design blocker, not a favourable capacity decision.
 
-Two harness changes follow from the last two findings, and neither is a
-measurement.
+Sticky producer flags still retract positive health, and live-history loss
+still blocks the attempt. The six formerly unpinned guards now have dedicated
+negative fixtures: health-clock regression, truthful unclean summaries, unknown
+live flags, exact frozen extent, reserved bytes and frame-size ceiling. A
+separate source-reading check compares the proxy producer's actual emitted
+fields, bounded scratch and CLI/Shared/Trace wiring against its decoder.
+Linux correctness CI additionally builds the actual benchmark and evidence
+proxy and requires their wire interoperability tests to execute, not skip.
 
-The scenario now has to span the domain the plan declares, checked at the plan
-gate: a slow reader's `slowread <[host:]port> <conns> <bytes> <stall_ms>
-<mode>` must name its declared listener, agree with the row's declared reader
-parameters, and declare a stall strictly longer than the row. Run 7's
-`slowread ... 6000 fin` against a 10 s row is refused before anything starts,
-rather than aborting the attempt at `post-capture`. The FIN **backend** is not
-covered by it and is the open half: `bs` exited at +0.737 s because
-`fin_backend.pump` returns as soon as every connection has half-closed, which
-no argument changes. Either `bench` gains a commissioned lifetime for it or
-the contract needs an amendment saying what a backend that has finished its
-declared work owes for the rest of the row; the coverage gap stays blocking
-until one of those is decided.
+The slow reader's pause is **not** its evidence lifetime. The earlier gate
+requiring pause longer than row rejected the contract's six-second pause with
+a fifteen-second victim window. It is replaced by explicit collector-owned
+post-work holds for non-proxy actors. The FIN backend and FIN client perform
+their socket work, flush their existing output and clean up their sockets
+before entering a health-publishing wait. The collector releases those holds
+when capture returns, before waiting for RR exit or performing offline joins.
+Standalone benchmark commands without a hold retain their previous lifetime.
+No FIN, EOF or pause is delayed to manufacture process coverage. The plan also
+refuses FIN arguments the real parser rejects and a declared FIN lifecycle
+commissioned as RST/hold. This does not validate arbitrary backend argv or
+establish the contract's separate reader-paused/victim-start barrier.
+
+These are software changes, **not acquisition measurements**. Synthetic Trace
+stress spans a declared ten seconds with dense controlled calls and checks
+actual bounded publication/framing without adding lifecycle events. It tests
+health transport, not measured offered load, whole-row attribution or A6.
+Real actor/collector responsiveness bounds remain refuted and unestablished;
+no replacements are selected offline. The harness retains the raw-interval
+calibration path and its declarations remain exploratory, not qualified bounds.
+
+**A6 bounded history remains unresolved.** The 65,536-record recorder still
+retains all events in memory and mirrors them as JSON. Lossless compact encoding
+and incremental external archival are candidates, not an implemented decision.
+They must preserve every required transition and cancellation correlation;
+recycling the recorder as it stands breaks cancel-completion lookup, and its
+24-bit cancellation token cannot silently become an unlimited event sequence.
+Complete startup/row/hard-stop storage and drain budgets, stable source
+references and final-prefix witnessing remain owed. Increasing the ring or
+retaining only final masks is not a resolution. The proxy health cadence does
+not remove this deterministic evidence-capacity failure.
 
 The perf transport now records only the events a join consumes. The two
 io_uring tracepoints were 775,000 of run 7's 1,637,399 decoded events -- 47%
@@ -1509,7 +1541,7 @@ an aborted attempt classifies by its causal code with no raw set.
 
 `bench/collect/attempt_store.py` assembles the typed values with exactly the
 canonical field names and drives the fingerprinted CLI; `bench/collect/runner.py`
-is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 2)
+is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 5)
 carries the run cohort and typed row specifications verbatim, and declares each
 binary's build fingerprint; the runner replaces each declared hash with the hash
 of the running image, records the proxy's observed run identity from its own

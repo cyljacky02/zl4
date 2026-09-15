@@ -25,7 +25,8 @@ def health(sequence, record_sequence, phase="iteration_end", at=None, **fields):
     separate argument from the wire's recorded event count: run 7's proxy wire
     is precisely the case where the two part company.
     """
-    return dict(kind="health", worker=0, sequence=sequence,
+    return dict(kind="health", version=2, period_ns=1, suppressed=0,
+                waiting=phase == "wait_enter", worker=0, sequence=sequence,
                 monotonic_ns=sequence if at is None else at,
                 record_sequence=record_sequence, phase=phase, error_name=None,
                 counters=dict(io_errors=0, stale_gen=0, stale_free=0, bundle_desync=0,

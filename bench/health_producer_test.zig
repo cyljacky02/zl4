@@ -1,5 +1,6 @@
 const std = @import("std");
 const health = @import("actor_health.zig");
+test { _ = @import("health_hold_test.zig"); }
 
 test "actual socket operations export retry progress and error without output contamination" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;

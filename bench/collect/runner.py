@@ -41,7 +41,7 @@ from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_b
 from recovery import recover_from_live, verified_echo, Deadlines
 from actor_health import (read as read_health, decode_actor, decode_proxy, producer_task,
                           cadence_budget, CoverageDomain, ProducerBinding,
-                          CADENCE_SHARE, JOURNAL_BYTES)
+                          CADENCE_SHARE, JOURNAL_BYTES, proxy_journal_bytes)
 import collector_health
 from intervals import Lifetimes
 from joins import CADENCED_KINDS, HEALTH_PRODUCERS, emit_joins, load_rows
@@ -51,7 +51,7 @@ from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
-PLAN_VERSION = 4
+PLAN_VERSION = 5
 OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
@@ -197,8 +197,8 @@ def validate(plan):
     # It is declared per kind and before the run for the same reason the bound
     # is, and it is what makes the wire's weight a harness property rather than
     # a workload one (ADR-0028). Which kinds are handed one, and why the other
-    # two are not, is `joins.CADENCED_KINDS`; `decode_proxy` separately refuses
-    # a binding that carries a cadence the proxy wire cannot echo.
+    # collector is not, is `joins.CADENCED_KINDS`. Each configured producer
+    # must echo the cadence on its wire, including the proxy.
     periods = plan.get("health_periods")
     wire_kinds = set(CADENCED_KINDS)
     if (not isinstance(periods, dict) or set(periods) != wire_kinds
@@ -267,18 +267,24 @@ def validate(plan):
         raise ValueError("measure_s must equal the row's precommitted duration_s")
     if type(harness_deadline) is not int or plan["lead_s"] + plan["measure_s"] + plan["tail_s"] > harness_deadline:
         raise ValueError("trace brackets plus measurement must fit the row's harness_deadline_s")
-    # The capacity model. A producer publishes from launch to exit, which the
-    # harness bounds by the settle it waits out plus the row's own deadline,
-    # and at the declared cadence that span costs a computable number of
-    # frames. Requiring it to fit a share of the journal is what makes the
-    # storage bounded rather than merely large: run 7's generators published
-    # per socket operation at 78,907 and 85,818 frames a second and exhausted
-    # 256 MiB about six seconds into a ten-second row, which no capacity would
-    # have survived because nothing bounded the rate.
+    # Capacity reservation over an ESTIMATED span, not a proved lifetime.
+    # Startup/readiness/warmup precedes the row-relative harness deadline;
+    # proxy publication also continues during offline joining. Neither phase
+    # is bounded by this arithmetic (ADR-0028). Enforcing the complete span
+    # remains an offline gate blocker, and no accepted plan proves capacity.
+    # Within a genuinely bounded span cadence cost is computable; half the
+    # actual allocation is reserved here, leaving the rest for notable frames
+    # and, on the proxy's shared wire, lifecycle/provenance records.
     span_ns = int((harness_deadline + settle) * 1e9)
+    try:
+        record_capacity = cohort["toolchain"]["evidence_events"]
+        proxy_bytes = proxy_journal_bytes(record_capacity)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("cohort must declare the proxy's bounded evidence capacity") from exc
     for kind in wire_kinds:
         frames, cost = cadence_budget(periods[kind], span_ns)
-        if cost * CADENCE_SHARE > JOURNAL_BYTES:
+        journal_bytes = proxy_bytes if kind == "proxy" else JOURNAL_BYTES
+        if cost * CADENCE_SHARE > journal_bytes:
             raise ValueError("%s cadence would publish %d frames over %d s, past the journal's"
                              " cadence share: declare a longer publication period"
                              % (kind, frames, span_ns // 10**9))
@@ -328,6 +334,9 @@ def validate(plan):
         argv = actor.get("argv")
         if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
             raise ValueError("explicit argv required")
+        if any(flag in argv for flag in ("--health-journal", "--health-epoch", "--health-period-ns",
+                                        "--health-hold-fd", "--measurement-gate-fd")):
+            raise ValueError("the runner supplies health and measurement control arguments")
         binary = by_role.get(actor.get("binary"))
         if binary is None or binary["sha256"] != actor.get("sha256"):
             raise ValueError("actor must name its declared binary with a matching hash: " + name)
@@ -391,26 +400,30 @@ def validate(plan):
             if argv[6] not in ("fin", "rst", "hold"):
                 raise ValueError("slow-reader end mode must be fin, rst or hold: " + name)
             # A recovery row commissions the same reader without declaring
-            # reader parameters of its own, so the agreement is checked where
-            # there is something to agree with. The span rule below needs only
-            # the row's duration and therefore holds for every row.
+            # reader parameters of its own, so agreement is checked only where
+            # the row actually declares those parameters.
             if slow_params is not None and (conns != slow_params["slow_readers"]
                                             or size != slow_params["request_bytes"]
                                             or stall_ms != slow_params["pause_ms"]):
                 raise ValueError("slow-reader argv disagrees with the row's declared readers: " + name)
-            # The canonical row is the coverage domain, not whatever the
-            # scenario happened to span (ADR-0026). A reader commissioned to
-            # finish inside the row contradicts the domain rather than ending
-            # it, and run 7 found that out the expensive way: `slowread ...
-            # 6000 fin` exited at +6.704 s of a 10 s row and its own exit was
-            # the `lifetime-barrier` that denied the producer bracket and
-            # aborted the attempt at `post-capture`. The stall is the reader's
-            # lifetime, so the plan must declare one that outlasts the row it
-            # is owed coverage over. It is necessary, not sufficient: the
-            # whole-row bracket is still demanded of the wire afterwards.
-            if stall_ms <= duration * 1000:
-                raise ValueError("the slow reader's declared stall must outlast the row it covers:"
-                                 " %d ms against a %d s row (%s)" % (stall_ms, duration, name))
+            # Only FIN uses fin.Options; legacy recovery rst/hold stays separate.
+            if slow_params is not None:
+                if any(slow_params.get(k) is True for k in
+                       ("shutdown_write_required", "require_eof", "backend_half_close")) and argv[6] != "fin":
+                    raise ValueError("declared FIN lifecycle requires fin mode: " + name)
+                if "slow_reader_generators" in slow_params and slow_params["slow_reader_generators"] != 1:
+                    raise ValueError("FIN requires one slow-reader generator")
+            if argv[6] == "fin":
+                # Refuse an unknown usize width rather than assume the host's.
+                target = binary["toolchain"]["target"].split("-")
+                if target[0] not in ("x86_64", "aarch64") or "linux" not in target:
+                    raise ValueError("FIN options require a supported 64-bit Linux target")
+                # Mirror fin.Options' default deadline, initial read and product.
+                if not (1 <= conns <= 65536 and 128 * 1024 < size <= (1 << 64) - 1
+                        and conns * size <= (1 << 64) - 1 and 0 < stall_ms < 60000):
+                    raise ValueError("FIN options outside bench bounds: " + name)
+                if slow_params is not None and slow_params.get("initial_read_bytes") != 128 * 1024:
+                    raise ValueError("FIN initial_read_bytes must equal fixed 128 KiB")
     if sum(a["role"] == "proxy" for a in actors) != 1:
         raise ValueError("exactly one proxy worker required")
     proxy = next(a for a in actors if a["role"] == "proxy")
@@ -542,7 +555,7 @@ def await_readiness(exchange, deadline_ns, clock=time.monotonic_ns, sleep=time.s
             sleep(0.05)
 
 
-def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None):
+def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None, hold_fd=None):
     """Build a non-proxy actor's argv in the grammar `bench` actually parses.
 
     That grammar is `--health-journal <path> <mode> [--measurement-gate-fd
@@ -567,6 +580,8 @@ def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None):
         args += ["--health-epoch", epoch]
     if period_ns is not None:
         args += ["--health-period-ns", str(period_ns)]
+    if hold_fd is not None:
+        args += ["--health-hold-fd", str(hold_fd)]
     return args + list(argv[2:])
 
 
@@ -588,6 +603,7 @@ class OwnedActors:
         self.epoch = epoch
         self.periods = periods or {}
         self.output, self.children, self.streams, self.gates = Path(output), {}, [], {}
+        self.holds = {}
         self.argv = {}
         self.closed = False
         self.late = []
@@ -604,23 +620,31 @@ class OwnedActors:
             raise ValueError("executable fingerprint mismatch: " + name)
         stdout, stderr = self.logs(name)
         if role == "proxy":
-            argv += ["--evidence-dir", str(self.output)]
+            argv += ["--evidence-dir", str(self.output),
+                     "--health-period-ns", str(self.periods["proxy"])]
             child = creator_observer.launch(argv, expected_setups=actor["expected_setups"],
                                            evidence_dir=str(self.output),
                                            stdout_fd=stdout.fileno(), stderr_fd=stderr.fileno())
         else:
             health = str(self.output / (name + ".health"))
-            read_fd = write_fd = None
+            read_fd = write_fd = hold_read = hold_write = None
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
-                args = actor_argv(argv, health, read_fd, self.epoch, self.periods.get(role))
+                hold_read, hold_write = os.pipe()
+                args = actor_argv(argv, health, read_fd, self.epoch, self.periods.get(role), hold_read)
                 child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                         pass_fds=() if read_fd is None else (read_fd,))
+                                         pass_fds=tuple(fd for fd in (read_fd, hold_read) if fd is not None))
+                self.holds[name] = hold_write
+                hold_write = None
                 if write_fd is not None:
                     self.gates[name] = write_fd
                     write_fd = None
             finally:
+                if hold_read is not None:
+                    os.close(hold_read)
+                if hold_write is not None:
+                    os.close(hold_write)
                 if read_fd is not None:
                     os.close(read_fd)
                 if write_fd is not None:
@@ -659,11 +683,26 @@ class OwnedActors:
             os.close(fd)
             del self.gates[name]
 
+    def release_holds(self):
+        errors = []
+        for name, fd in list(self.holds.items()):
+            del self.holds[name]
+            try:
+                os.close(fd)
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
     def close(self):
         if self.closed:
             return []
         self.closed = True
         errors = []
+        try:
+            self.release_holds()
+        except OSError as exc:
+            errors.append({"hold": "close", "error": repr(exc)})
         for fd in self.gates.values():
             os.close(fd)
         self.gates.clear()
@@ -988,6 +1027,10 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
 
     def proxy_startup():
         cfg = json.loads((output / "effective-config.json").read_text())
+        declared_capacity = validation["run"]["cohort"]["toolchain"]["evidence_events"]
+        if type(cfg.get("evidence_events")) is not int or cfg["evidence_events"] != declared_capacity:
+            raise Blocker("zl4.issue77.harness.required_config_wrong", "evidence capacity disagrees with plan",
+                          field="evidence_events", expected=str(declared_capacity), actual=str(cfg.get("evidence_events")))
         try:
             view = effective_view(cfg)
         except ValueError as exc:
@@ -1264,8 +1307,11 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             # responsiveness bound instead would make the decoder's check on
             # that bound circular -- it would be verifying a value it had just
             # supplied (ADR-0027).
-            captured = capture.record(output, report, actors, plan["lead_s"] + plan["measure_s"] + plan["tail_s"],
-                                      on_started=started, on_sample=sampling)
+            try:
+                captured = capture.record(output, report, actors, plan["lead_s"] + plan["measure_s"] + plan["tail_s"],
+                                          on_started=started, on_sample=sampling)
+            finally:
+                owned.release_holds()
             state["capture"] = captured
             if joins is None:
                 # record() retains startup failures raised inside on_started as
