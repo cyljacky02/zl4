@@ -88,8 +88,12 @@ def _event(event):
     # These transitions necessarily name a zero-copy slot. Reject omissions
     # before lifecycle's generic no-connection/no-direction early returns:
     # a hard-stop prefix may have no later event to expose a skipped transition.
+    if event["kind"] == "send_completed" and any(event.get(name) is None for name in
+            ("connection", "generation", "direction", "user_data", "result", "cqe_flags")):
+        raise ValueError("byte-count transition missing identity/result")
     slot_transition = event["kind"] in ("notification_completed", "notification_released") or (
-        event["kind"] == "send_selected" and event.get("opcode") in ("send_zc", "sendmsg_zc"))
+        event["kind"] == "send_selected" and event.get("opcode") in ("send_zc", "sendmsg_zc")) or (
+        event["kind"] == "send_completed" and event["cqe_flags"] & 2)
     if slot_transition and any(event.get(name) is None for name in
                                ("connection", "generation", "direction", "slot", "user_data")):
         raise ValueError("slot transition missing identity")
@@ -445,8 +449,12 @@ def lifecycle(rows):
         state.update(state=e["kind"], sequence=r["sequence"], source_ref=ref)
         slot = e.get("slot")
         if slot is None:
-            if e["kind"] in ("notification_completed", "notification_released"):
-                raise ValueError("notification missing slot")
+            # Copying sends have no slot, but a no-F_MORE terminal CQE for a
+            # previously selected zero-copy operation still owes that identity.
+            if e["kind"] == "send_completed" and any(
+                    k[:4] == key and v["user_data"] == e["user_data"] and v["state"] == "selected"
+                    for k, v in slots.items()):
+                raise ValueError("byte-count transition missing zero-copy slot")
             continue
         skey = (*key, slot)
         current = slots.get(skey)
