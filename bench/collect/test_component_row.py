@@ -22,6 +22,7 @@ actor `.health` file, so there is nothing real to slice. They are built to the
 schema `bench/actor_health.zig` writes and their publication interval is a
 choice, not a measurement. ADR-0027 records that gap.
 """
+import inspect
 import json
 from pathlib import Path
 import struct
@@ -95,6 +96,12 @@ COLLECTOR_SAMPLES = [
 # actor journals all live here, so nothing the fixture does lands inside the
 # declared window except the evidence that covers it.
 BEFORE, AFTER = 2554000000000, 2556800000000
+# PR #85's `emit_joins` predates the A6 live-journal parameter. Where it
+# exists the row supplies it and its whole gap set is empty; where it does not
+# the join reports that adapter's own implementation marker, which is an A6
+# obligation and not an A5 blocker either way.
+LIVE = ({"live_journal": [{"kind": "replayed"}]}
+        if "live_journal" in inspect.signature(emit_joins).parameters else {})
 
 
 def identity(tgid, tid, ticks):
@@ -316,7 +323,7 @@ class Row:
         plan = {"begin_ns": BEGIN, "end_ns": END, "assignments": self.assignments,
                 "components": self.components}
         return emit_joins(out, {"loss_free_observed": True}, plan, health=self.health(),
-                          requests=list(requests), live_journal=[{"kind": "replayed"}])
+                          requests=list(requests), **LIVE)
 
 
 def request(begin=BEGIN + 100_000_000, end=BEGIN + 200_000_000):
@@ -342,6 +349,8 @@ class CanonicalRowTests(unittest.TestCase):
     def test_a_healthy_row_reaches_complete_component_health_with_no_a5_blocker(self):
         result = self.join()
         self.assertEqual(self.a5_gaps(result), [])
+        self.assertEqual(sorted({g["reason"] for g in result["gaps"]}),
+                         [] if LIVE else ["live-proxy-publication-adapter-implementation_missing"])
         row, = result["requests"]
         self.assertEqual(row["status"], "healthy")
         self.assertEqual(row["health"], "healthy")
@@ -421,7 +430,7 @@ class CanonicalRowTests(unittest.TestCase):
                 "components": row.components}
         with self.assertRaisesRegex(ValueError, "unknown component/actor lifetime"):
             emit_joins(self.out, {"loss_free_observed": True}, plan, health=health,
-                       requests=[request()], live_journal=[{"kind": "replayed"}])
+                       requests=[request()], **LIVE)
 
     def test_a_thread_with_no_scheduling_evidence_invalidates_the_row(self):
         # Drop the parked backend from its CPU's chain: it is still declared,
