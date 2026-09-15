@@ -2130,7 +2130,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    var leading: [7][]const u8 = undefined;
+    var leading: [9][]const u8 = undefined;
     leading[0] = args.next() orelse die("usage: bench [--health-journal <path>] <mode> <[host:]port> ...", .{});
     var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
     for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
@@ -2145,7 +2145,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             var peek = args;
             const flag = peek.next() orelse break;
             if (!std.mem.eql(u8, flag, "--measurement-gate-fd") and
-                !std.mem.eql(u8, flag, "--health-epoch")) break;
+                !std.mem.eql(u8, flag, "--health-epoch") and
+                !std.mem.eql(u8, flag, "--health-period-ns")) break;
             args = peek;
             leading[leading_count] = flag;
             leading[leading_count + 1] = args.next() orelse die("missing value for {s}", .{flag});
@@ -2156,7 +2157,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const mode = leading_options.mode;
     var journal: health.Journal = .{};
     if (leading_options.path) |path| {
-        journal = health.Journal.open(path, mode, leading_options.epoch) catch |err| die("health journal: {s}", .{@errorName(err)});
+        journal = health.Journal.open(path, mode, leading_options.epoch, leading_options.period_ns orelse 0) catch |err| die("health journal: {s}", .{@errorName(err)});
         health.active = &journal;
     }
     if (leading_options.gate_fd) |gate_fd| {

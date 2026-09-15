@@ -73,7 +73,7 @@ def validate_plan(plan):
         # the acquisition plan's own check happens before a row window exists.
         # The ceiling is the contract's own number: §5 fails any request at or
         # above one second, so a component silent for one is not responsive.
-        if (not isinstance(health, dict) or set(health) != {"producer", "source", "deadline_ns"}
+        if (not isinstance(health, dict) or set(health) != {"producer", "source", "deadline_ns", "period_ns"}
                 or health["producer"] != HEALTH_PRODUCERS[component["component"]]
                 or not isinstance(health["source"], str) or not health["source"]
                 or type(health["deadline_ns"]) is not int
@@ -81,6 +81,21 @@ def validate_plan(plan):
                 or health["deadline_ns"] >= plan["end_ns"] - plan["begin_ns"]):
             raise ValueError("component must declare its kind's health producer, source and a"
                              " deadline under one second and shorter than the row")
+        # The cadence the collector hands the producer. It is what keeps a
+        # wire's weight a property of the harness rather than of the offered
+        # load: run 7's actor journals published per socket operation and
+        # filled 256 MiB about six seconds into a ten-second row. A cadence
+        # looser than the bound could never meet it. The collector's sampler
+        # is the exception -- it keeps its own period and is judged against it
+        # on its own rows, because a sampler handed the number it is then
+        # judged by establishes nothing (ADR-0027).
+        period = health["period_ns"]
+        if component["component"] == "collector":
+            if period is not None:
+                raise ValueError("the collector's sampler keeps its own period; the plan declares its bound")
+        elif type(period) is not int or not 0 < period <= health["deadline_ns"]:
+            raise ValueError("a wire producer must be given a publication cadence at least as"
+                             " tight as its deadline: " + name)
         threads = component.get("threads")
         if (not isinstance(threads, list) or not threads or len(set(threads)) != len(threads)
                 or any(thread not in thread_ids for thread in threads)):

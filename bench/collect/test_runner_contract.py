@@ -84,7 +84,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     if operation != "capture":
         required = row_spec(workload)["required_evidence"] + [
             {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
-    plan = {"schema": "zl4-acquisition-plan", "version": 3, "operation": operation, "epoch": "0" * 32,
+    plan = {"schema": "zl4-acquisition-plan", "version": 4, "operation": operation, "epoch": "0" * 32,
             "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
             # Precommitted responsiveness deadlines, one per component kind
@@ -92,6 +92,10 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
             # sampling period, which is the sampler's own configuration.
             "health_deadlines": {"proxy": 500_000_000, "generator": 250_000_000,
                                  "backend": 250_000_000, "collector": 100_000_000},
+            # The cadence each wire producer is handed. The collector has
+            # none: its sampler keeps its own period (ADR-0027).
+            "health_periods": {"proxy": 100_000_000, "generator": 50_000_000,
+                               "backend": 50_000_000},
             "validation": {"cli": "/opt/zl4-validation", "cli_sha256": CLI, "root": "/var/zl4-store",
                            "analyzer_source_commit": COMMIT,
                            "run": {"run_id": "0123456789abcdef0123456789abcdef",
@@ -179,6 +183,75 @@ class RunnerContractTests(unittest.TestCase):
         broken = base()
         del broken["health_deadlines"]
         self.rejects(broken, "precommit a responsiveness deadline")
+
+    def test_every_wire_producer_must_precommit_a_publication_cadence(self):
+        """Publication density is a harness property, not a workload one.
+
+        Run 7's actor journals published per socket operation -- 78,907 and
+        85,818 frames a second -- and filled a 256 MiB journal about six
+        seconds into a ten-second row. What bounds the wire is the cadence the
+        collector hands the producer, so the plan has to state it, and a
+        cadence looser than the bound could never meet the bound.
+        """
+        plan = base()
+        self.assertIs(validate(plan), plan)
+        loose = plan["health_deadlines"]["generator"] + 1
+        for label, value in (("looser than its deadline", loose), ("zero", 0),
+                             ("negative", -1), ("float", 1.0), ("absent", None)):
+            broken = base()
+            broken["health_periods"]["generator"] = value
+            with self.subTest(label=label):
+                self.rejects(broken, "precommit a publication cadence")
+        for label, change in (("missing kind", lambda d: d.pop("backend")),
+                              ("not a mapping", None),
+                              # The collector's sampler keeps its own period
+                              # and is judged against it on its own rows, so a
+                              # plan declaring one is the circularity
+                              # ADR-0027 rejected, not an extra field.
+                              ("the collector's", lambda d: d.update(collector=1))):
+            broken = base()
+            if change is None:
+                broken["health_periods"] = 50_000_000
+            else:
+                change(broken["health_periods"])
+            with self.subTest(label=label):
+                self.rejects(broken, "precommit a publication cadence")
+        broken = base()
+        del broken["health_periods"]
+        self.rejects(broken, "precommit a publication cadence")
+
+    def test_the_cadence_must_fit_the_journal(self):
+        """Bounded storage is arithmetic over the cadence, not a bigger file.
+
+        A producer publishes from launch to exit; the harness bounds that span
+        by the settle it waits out plus the row's own `harness_deadline_s`. At
+        the declared period that span costs a computable number of frames, and
+        at most half the 256 MiB journal may go to them -- the rest is the
+        budget for the frames the cadence may never elide. Overflow past that
+        stays fail-closed: the wire sets its sticky bit, stops publishing, and
+        a flagged producer can no longer state a positive claim.
+        """
+        from runner import (HEALTH_JOURNAL_BYTES, HEALTH_FRAME_BYTES,
+                            HEALTH_CADENCE_SHARE, cadence_budget)
+        plan = base()
+        self.assertIs(validate(plan), plan)
+        row = plan["validation"]["row_specs"][plan["validation"]["row_ordinal"]]
+        span_ns = int((row["shape"]["harness_deadline_s"] + plan["settle_s"]) * 1e9)
+        # The floor the arithmetic implies, derived here rather than asserted
+        # as a constant, so a change to either number moves the test with it.
+        allowed = HEALTH_JOURNAL_BYTES // HEALTH_CADENCE_SHARE // HEALTH_FRAME_BYTES
+        floor = -(-span_ns // (allowed - 1))
+        self.assertEqual(cadence_budget(floor, span_ns)[1] * HEALTH_CADENCE_SHARE
+                         <= HEALTH_JOURNAL_BYTES, True)
+        ok = base()
+        ok["health_periods"]["generator"] = floor
+        self.assertIs(validate(ok), ok)
+        broken = base()
+        broken["health_periods"]["generator"] = floor - 1
+        self.rejects(broken, "past the journal's cadence share")
+        broken = base()
+        broken["health_periods"]["backend"] = 1
+        self.rejects(broken, "declare a longer publication period")
 
     def test_the_deadline_ceiling_is_the_row_when_the_row_is_under_a_second(self):
         """The one-second ceiling and the row-relative one are separate
@@ -471,6 +544,22 @@ class ActorArgvOrdering(unittest.TestCase):
             ["/b/bench", "--health-journal", "/o/v1.health", "rr",
              "--measurement-gate-fd", "9",
              "127.0.0.1:8501", "2", "64", "10", "--verify-payload"])
+
+    def test_the_cadence_is_a_leading_pair_after_the_mode(self):
+        """`bench` reads the mode at index 2 and every optional pair after it.
+
+        The cadence is handed to the producer the way the epoch is, so it sits
+        beside it, and `parseLeading` must still find the mode where it looks.
+        """
+        argv = ["/b/bench", "rr", "127.0.0.1:8501", "2", "64", "10"]
+        built = actor_argv(argv, "/o/v1.health", 9, "ab" * 16, 1_000_000)
+        self.assertEqual(built[:9], ["/b/bench", "--health-journal", "/o/v1.health", "rr",
+                                     "--measurement-gate-fd", "9",
+                                     "--health-epoch", "ab" * 16,
+                                     "--health-period-ns"])
+        self.assertEqual(built[9], "1000000")
+        self.assertEqual(built[10:], ["127.0.0.1:8501", "2", "64", "10"])
+        self.assertNotIn("--health-period-ns", actor_argv(argv, "/o/h", None))
 
     def test_mode_is_never_a_flag(self):
         # actor_health.parseLeading refuses a mode starting with "--"; the

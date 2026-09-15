@@ -194,7 +194,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 5}}]
+                                               "deadline_ns": 5, "period_ns": 1}}]
         self.seed_cpu()
         # The peer thread owes CPU coverage and the peer component owes health;
         # a request may narrow neither roster.
@@ -208,7 +208,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 5}}]
+                                               "deadline_ns": 5, "period_ns": 1}}]
         self.seed_cpu()
         with self.assertRaisesRegex(ValueError, "complete.*roster"):
             self.emit(requests=[{**self.request, "thread_ids": ["proxy:11", "helper:12"]}])
@@ -237,10 +237,37 @@ class JoinsTests(unittest.TestCase):
         for kind, producer in (("generator", "actor-journal"), ("backend", "actor-journal"),
                                ("proxy", "proxy-live-journal"),
                                ("collector", "collector-sampler")):
+            # Only the collector's sampler keeps its own period, so it is the
+            # one entry that declares none.
             component = {**COMPONENT, "component": kind,
-                         "health": {**COMPONENT["health"], "producer": producer}}
+                         "health": {**COMPONENT["health"], "producer": producer,
+                                    "period_ns": None if kind == "collector" else 1}}
             with self.subTest(kind=kind, producer=producer):
                 validate_plan({**self.plan, "components": [component]})
+
+    def test_a_wire_producer_needs_a_cadence_and_the_collector_may_not_have_one(self):
+        """The join plan gate, beside the row window, not only `runner.validate`.
+
+        A wire producer's cadence is what keeps its journal's weight a
+        property of the harness; the collector's sampler keeps its own period
+        and is judged against it on its own rows, so a plan that declared one
+        for it would be supplying the number it then checks.
+        """
+        from joins import validate_plan
+        for label, value in (("looser than its deadline", 6), ("zero", 0),
+                             ("negative", -1), ("float", 1.0), ("absent", None)):
+            component = {**COMPONENT, "health": {**COMPONENT["health"], "period_ns": value}}
+            with self.subTest(label=label),                    self.assertRaisesRegex(ValueError, "publication cadence"):
+                validate_plan({**self.plan, "components": [component]})
+        collector = {**COMPONENT, "component": "collector",
+                     "health": {**COMPONENT["health"], "producer": "collector-sampler",
+                                "period_ns": 1}}
+        with self.assertRaisesRegex(ValueError, "keeps its own period"):
+            validate_plan({**self.plan, "components": [collector]})
+        missing = {**COMPONENT, "health": {k: v for k, v in COMPONENT["health"].items()
+                                           if k != "period_ns"}}
+        with self.assertRaisesRegex(ValueError, "kind's health producer"):
+            validate_plan({**self.plan, "components": [missing]})
 
     def test_every_declared_thread_must_be_claimed_by_the_component_it_names(self):
         """The cross-check that makes the mapping total.
@@ -306,7 +333,7 @@ class JoinsTests(unittest.TestCase):
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal",
                                                           "source": "helper.health",
-                                                          "deadline_ns": 5}}]
+                                                          "deadline_ns": 5, "period_ns": 1}}]
         declared = dict(self.plan)
         for label, row in (("component", {"component_id": "host"}),
                            ("kind", {"component": "backend"}),
@@ -338,7 +365,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "backend", "component": "backend",
                                                "actor_id": "backend", "threads": ["backend:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 5}}]
+                                               "deadline_ns": 5, "period_ns": 1}}]
         result = self.emit(health=[self.health])
         self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["component_id"] == "backend"
                             and (g["begin_ns"], g["end_ns"]) == (10, 20) for g in result["gaps"]))
@@ -353,7 +380,7 @@ class JoinsTests(unittest.TestCase):
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal",
                                                           "source": "helper.health",
-                                                          "deadline_ns": 5}}]
+                                                          "deadline_ns": 5, "period_ns": 1}}]
         self.seed_cpu()
         result = self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20,
                                     "raw_begin_ns": 10, "raw_end_ns": 20}],

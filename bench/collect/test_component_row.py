@@ -68,6 +68,10 @@ BEGIN, END = 2555100000000, 2555600000000
 # spacing run-5's proxy wire actually shows.
 DEADLINES = {"proxy": 300_000_000, "generator": 100_000_000,
              "backend": 100_000_000, "collector": 100_000_000}
+# The cadence each wire producer is handed, at least as tight as its bound.
+# The collector has none: its sampler keeps its own period (ADR-0027).
+PERIODS = {"proxy": 100_000_000, "generator": 20_000_000,
+           "backend": 20_000_000, "collector": None}
 
 PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
                 "run_id": [12, 14, 90, 103, 18, 210, 130, 145, 32, 50, 61, 147, 22, 22, 93, 68],
@@ -138,7 +142,8 @@ def rosters():
                        "source": ("live-journal.bin" if kind == "proxy" else
                                   "collector-health-source.jsonl" if kind == "collector"
                                   else actor + ".health"),
-                       "deadline_ns": DEADLINES[kind]}})
+                       "deadline_ns": DEADLINES[kind],
+                       "period_ns": PERIODS[kind]}})
         entry["threads"].append(name)
     return assignments, list(components.values())
 
@@ -208,13 +213,14 @@ def actor_frames(tgid, tid, kind, fault=None, first=BEGIN - 80_000_000,
     rows = []
     for index in range(count):
         at = first + index * step
-        row = {"schema": "zl4-actor-health", "version": 1, "epoch": EPOCH, "role": kind,
+        row = {"schema": "zl4-actor-health", "version": 2, "epoch": EPOCH, "role": kind,
                "mode": "rr", "pid": tgid, "tid": tid, "sequence": index + 1, "at": at,
                "started": first, "kind": "start" if index == 0 else
                "finish" if index == count - 1 else "progress",
                "phase": "setup" if index == 0 else "workload", "fd": -1, "result": 0,
                "errors": dict.fromkeys(ERRORS, 0), "sent": index * 64, "received": index * 64,
-               "requests": index, "pending": 0}
+               "requests": index, "pending": 0, "waiting": None, "suppressed": 0,
+               "period_ns": PERIODS[kind]}
         if fault is not None and index >= fault[0]:
             # Cumulative counters never regress on this wire, so an observed
             # error is sticky: the frame that reports it and every frame after

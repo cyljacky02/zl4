@@ -22,12 +22,15 @@ ASSIGNMENT = {"thread_id": "victim:43", "actor_id": "victim", "component_id": "v
 # test -- clipping, brackets and counters, not punctuality. The cases that are
 # about the deadline set their own.
 DEADLINE = 5
+# The cadence the collector hands the producer, always at least as tight as
+# the bound. These fixtures are written in nanoseconds, so it is 1.
+PERIOD = 1
 
 
-def binding(assignment=None, component="generator", deadline=DEADLINE):
-    """One declared component and the bound it judges its producer by."""
+def binding(assignment=None, component="generator", deadline=DEADLINE, period=PERIOD):
+    """One declared component, the bound it judges its producer by, its cadence."""
     return ProducerBinding("victim", component, "victim", deadline,
-                           ASSIGNMENT if assignment is None else assignment)
+                           ASSIGNMENT if assignment is None else assignment, period)
 
 
 BINDING = binding()
@@ -59,12 +62,18 @@ def lifetimes(brackets=((0, 1), (99, 100)), events=(), extra=()):
 
 
 def actor(sequence=1, at=10, kind="start", **updates):
-    return {"schema": "zl4-actor-health", "version": 1, "epoch": EPOCH,
-            "role": "generator", "mode": "rr", "pid": 42, "tid": 43,
-            "sequence": sequence, "at": at, "started": 10, "kind": kind,
-            "phase": "setup", "fd": -1, "result": 0,
-            "errors": dict.fromkeys(ERRORS, 0), "sent": 0, "received": 0,
-            "requests": 0, "pending": 0, **updates}
+    row = {"schema": "zl4-actor-health", "version": 2, "epoch": EPOCH,
+           "role": "generator", "mode": "rr", "pid": 42, "tid": 43,
+           "sequence": sequence, "at": at, "started": 10, "kind": kind,
+           "phase": "setup", "fd": -1, "result": 0,
+           "errors": dict.fromkeys(ERRORS, 0), "sent": 0, "received": 0,
+           "requests": 0, "pending": 0, "waiting": None, "suppressed": 0,
+           "period_ns": PERIOD, **updates}
+    # The producer sets its wait state before deciding whether to publish, so
+    # a frame announcing an entry always states the wait it just entered.
+    if kind == "wait_enter" and "waiting" not in updates:
+        row["waiting"] = row["phase"]
+    return row
 
 
 def wire(rows, magic=ACTOR_MAGIC, flags=0):
@@ -169,10 +178,50 @@ class ActorHealthTests(unittest.TestCase):
                    {"role": "backend"}, {"at": 9}, {"started": 2},
                    {"kind": "healthy"}, {"errors": {}}, {"requests": 1.5},
                    {"kind": "retry", "result": -32},
-                   {"kind": "wait_leave", "phase": "poll"}]
+                   # The wire states its own wait, so what is malformed is a
+                   # frame that disagrees with itself -- not a leave whose
+                   # entry the cadence elided, which is the normal shape of a
+                   # bounded wire.
+                   {"kind": "wait_leave", "phase": "poll", "waiting": "poll"},
+                   {"kind": "wait_enter", "phase": "poll", "waiting": None},
+                   {"waiting": 5}, {"period_ns": PERIOD + 1}, {"period_ns": 0},
+                   {"suppressed": 1.5}, {"version": 1}]
         for change in changes:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.decode([actor(), {**actor(2, 20, "state"), **change}])
+
+    def test_a_binding_states_a_cadence_and_an_actor_wire_requires_one(self):
+        """The cadence is half of what makes the journal's weight bounded.
+
+        A binding that carried a cadence looser than the bound would describe
+        a producer that could never meet the bound, and a wire decoded under
+        no cadence at all is the unbounded per-operation journal again.
+        """
+        for label, period in (("looser than the bound", DEADLINE + 1), ("zero", 0),
+                              ("negative", -1), ("float", 1.0)):
+            with self.subTest(label=label),                    self.assertRaisesRegex(ValueError, "at least as tight as its deadline"):
+                binding(period=period)
+        uncadenced = ProducerBinding("victim", "generator", "victim", DEADLINE, ASSIGNMENT)
+        self.assertIsNone(uncadenced.period_ns)
+        with self.assertRaisesRegex(ValueError, "declared publication cadence"):
+            decode_actor(wire([actor()]), uncadenced, EPOCH, lifetimes(), DOMAIN)
+
+    def test_a_cadenced_wire_admits_a_leave_whose_entry_was_elided(self):
+        """The bounded wire's ordinary shape, which the paired reading refused.
+
+        Publication is capped by the declared period, so either half of an
+        enter/leave pair can be absent. Pairing them would have forced a
+        choice between refusing every bounded wire and inventing a wait that
+        was never observed.
+        """
+        rows = self.decode([actor(), actor(2, 20, "wait_leave", phase="epoll", suppressed=7),
+                            actor(3, 30, "finish", suppressed=7)])
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("unhealthy", [row["state"] for row in rows])
+
+    def test_the_elision_count_may_not_regress(self):
+        with self.assertRaisesRegex(ValueError, "counter regression"):
+            self.decode([actor(suppressed=4), actor(2, 20, "state", suppressed=3)])
 
     def test_the_declared_domain_needs_a_bracket_and_the_journal_span_does_not(self):
         # The acquisition's actual abort: an actor writes its first frame
@@ -492,6 +541,28 @@ class ActorHealthTests(unittest.TestCase):
             self.assertEqual(rows[0]["state"], "unknown")
             with self.assertRaises(ValueError):
                 read(path, max_bytes=64, live=False)
+
+    def test_a_producer_that_reports_its_own_publication_broke_is_never_healthy(self):
+        """Run 7's `v1` and `v2` filled a 256 MiB journal inside the row.
+
+        Both set sticky bit 1 -- publication stopped permanently -- and both
+        would have read `healthy` over the prefix they did publish: the flag
+        was carried into every row and constrained nothing.
+        """
+        punctual = [actor(), actor(2, 11, "finish")]
+        clean = decode_actor(wire(punctual), BINDING, EPOCH, lifetimes(), DOMAIN)
+        self.assertEqual([r["state"] for r in clean], ["healthy"])
+        for flags in (1, 2, 3):
+            rows = decode_actor(wire(punctual, flags=flags), BINDING, EPOCH, lifetimes(), DOMAIN)
+            with self.subTest(flags=flags):
+                self.assertEqual([r["state"] for r in rows], ["unknown"])
+                self.assertEqual([r["reason"] for r in rows], ["producer-publication-fault"])
+                self.assertEqual(rows[0]["producer_flags"], flags)
+
+    def test_an_observed_error_still_outranks_a_publication_fault(self):
+        rows = decode_actor(wire([actor(), actor(2, 11, "error")], flags=1),
+                            BINDING, EPOCH, lifetimes(), DOMAIN)
+        self.assertEqual([r["state"] for r in rows], ["unhealthy"])
 
     def test_bad_committed_frames_rejected(self):
         original = wire([actor()]).data
