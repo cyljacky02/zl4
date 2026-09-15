@@ -55,7 +55,9 @@ TASKS = [
 # Inside run-5's proxy health coverage and inside its collector coverage, and
 # in the stretch where the sampler had caught up with its own schedule.
 BEGIN, END = 2555100000000, 2555600000000
-DEADLINES = {"proxy": 500_000_000, "generator": 100_000_000,
+# Shorter than the row, as the plan gate requires, and above the 250 ms
+# spacing run-5's proxy wire actually shows.
+DEADLINES = {"proxy": 300_000_000, "generator": 100_000_000,
              "backend": 100_000_000, "collector": 100_000_000}
 
 PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
@@ -345,6 +347,28 @@ class CanonicalRowTests(unittest.TestCase):
     def a5_gaps(self, result):
         return sorted({g["reason"] for g in result["gaps"]
                        if g["reason"] in ("health-coverage-missing", "cpu-coverage-missing")})
+
+    def test_a_request_of_realistic_width_is_covered_too(self):
+        """The joined request above is 100 ms wide, five orders of magnitude
+        longer than a 64-byte RR exchange. A real one is shorter than every
+        declared bound, so it is covered by a single interval per component --
+        which is easier, not harder, and worth pinning so the healthy claim is
+        not resting on an unrealistically wide window."""
+        result = self.join(requests=(request(BEGIN + 250_000_000,
+                                             BEGIN + 250_000_050),))
+        joined, = result["requests"]
+        self.assertEqual(joined["status"], "healthy")
+        self.assertTrue(all(len(c["health"]) >= 1 for c in joined["components"]))
+
+    def test_the_fixture_plan_would_pass_the_acquisition_gate(self):
+        """Every declared bound is under a second and shorter than the row, so
+        the row this demonstrates is one the plan gate would admit rather than
+        one only reachable around it."""
+        row = END - BEGIN
+        for kind, value in DEADLINES.items():
+            with self.subTest(kind=kind):
+                self.assertLess(value, row)
+                self.assertLessEqual(value, 1_000_000_000)
 
     def test_a_healthy_row_reaches_complete_component_health_with_no_a5_blocker(self):
         result = self.join()

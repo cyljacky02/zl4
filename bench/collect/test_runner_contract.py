@@ -125,6 +125,18 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     return plan
 
 
+def one_second_row():
+    """The same plan with a one-second measurement window, argv included."""
+    plan = base()
+    plan["measure_s"] = 1
+    plan["validation"]["row_specs"][0]["shape"]["duration_s"] = 1
+    for actor in plan["actors"]:
+        if actor.get("mode") == "rr":
+            actor["argv"][5] = "1"
+    plan["health_deadlines"] = dict(plan["health_deadlines"], proxy=500_000_000)
+    return plan
+
+
 class RunnerContractTests(unittest.TestCase):
     def rejects(self, plan, message):
         with self.assertRaisesRegex(ValueError, message):
@@ -167,6 +179,15 @@ class RunnerContractTests(unittest.TestCase):
         broken = base()
         del broken["health_deadlines"]
         self.rejects(broken, "precommit a responsiveness deadline")
+
+    def test_the_deadline_ceiling_is_the_row_when_the_row_is_under_a_second(self):
+        """The one-second ceiling and the row-relative one are separate
+        clauses, and a one-second row is where the second does the work: a
+        bound equal to the row is inside the ceiling and still spans it."""
+        plan = one_second_row()
+        self.assertIs(validate(plan), plan)
+        plan["health_deadlines"]["proxy"] = 1_000_000_000
+        self.rejects(plan, "shorter than the row")
 
     def test_old_plan_version_and_missing_validation_block_are_refused(self):
         plan = base()

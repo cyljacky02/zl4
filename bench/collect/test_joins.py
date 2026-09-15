@@ -193,7 +193,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 10}}]
+                                               "deadline_ns": 5}}]
         self.seed_cpu()
         # The peer thread owes CPU coverage and the peer component owes health;
         # a request may narrow neither roster.
@@ -207,7 +207,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
                                                "actor_id": "helper", "threads": ["helper:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 10}}]
+                                               "deadline_ns": 5}}]
         self.seed_cpu()
         with self.assertRaisesRegex(ValueError, "complete.*roster"):
             self.emit(requests=[{**self.request, "thread_ids": ["proxy:11", "helper:12"]}])
@@ -259,18 +259,59 @@ class JoinsTests(unittest.TestCase):
                 ("claimed by two components",
                  {**self.plan, "components": [COMPONENT, {**COMPONENT, "component_id": "second",
                                                           "actor_id": "second"}]})):
-            with self.subTest(label=label), self.assertRaises(ValueError):
+            with self.subTest(label=label),                     self.assertRaisesRegex(
+                        ValueError,
+                        "claimed by two components|rosters disagree|must name declared actor threads"):
                 validate_plan(plan)
         validate_plan(self.plan)
 
+    def test_a_component_bound_at_or_above_the_row_is_refused(self):
+        """A bound at or above the row lets one pair of publications span the
+        whole thing and read healthy. The gate is here, beside the window it is
+        judged over, and not only in the acquisition plan's own check."""
+        from joins import validate_plan
+        width = self.plan["end_ns"] - self.plan["begin_ns"]
+        for label, value in (("at the row", width), ("past the row", width * 2),
+                             ("at one second", 1_000_000_001), ("zero", 0), ("float", 1.0)):
+            component = {**COMPONENT, "health": {**COMPONENT["health"], "deadline_ns": value}}
+            with self.subTest(label=label),                     self.assertRaisesRegex(ValueError, "shorter than the row"):
+                validate_plan({**self.plan, "components": [component]})
+        component = {**COMPONENT, "health": {**COMPONENT["health"], "deadline_ns": width - 1}}
+        validate_plan({**self.plan, "components": [component]})
+        # The one-second ceiling is a separate clause, and only a row wider
+        # than a second can show it doing any work.
+        wide = {**self.plan, "begin_ns": 0, "end_ns": 5_000_000_000}
+        for label, value in (("just over a second", 1_000_000_001),
+                             ("well over", 4_000_000_000)):
+            component = {**COMPONENT, "health": {**COMPONENT["health"], "deadline_ns": value}}
+            with self.subTest(label=label),                     self.assertRaisesRegex(ValueError, "under one second"):
+                validate_plan({**wide, "components": [component]})
+        component = {**COMPONENT, "health": {**COMPONENT["health"], "deadline_ns": 1_000_000_000}}
+        validate_plan({**wide, "components": [component]})
+
     def test_a_health_row_naming_an_undeclared_component_or_thread_is_rejected(self):
+        # The fifth case is the one that matters most: a thread that *is*
+        # declared, but by another component. Checking only that the thread
+        # exists would let one component's producer cover another's obligation.
+        self.plan["assignments"] = [ASSIGN, {"thread_id": "helper:12", "actor_id": "helper",
+                                             "component_id": "helper",
+                                             "identity": {**ID, "tid": 12}, "cpus": [0]}]
+        self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
+                                               "actor_id": "helper", "threads": ["helper:12"],
+                                               "health": {"producer": "actor-journal",
+                                                          "source": "helper.health",
+                                                          "deadline_ns": 5}}]
+        declared = dict(self.plan)
         for label, row in (("component", {"component_id": "host"}),
                            ("kind", {"component": "backend"}),
                            ("actor", {"actor_id": "host"}),
                            ("thread", {"thread_id": "proxy:99"}),
+                           ("another component's declared thread",
+                            {"thread_id": "helper:12", "identity": {**ID, "tid": 12}}),
                            ("identity", {"identity": {**ID, "tid": 12}})):
             self.setUp()  # each emit writes journals with O_EXCL
-            with self.subTest(label=label), self.assertRaises(ValueError):
+            self.plan = dict(declared)
+            with self.subTest(label=label),                     self.assertRaisesRegex(ValueError, "unknown component/actor lifetime"):
                 self.emit(health=[{**self.health, **row}])
 
     def test_health_outside_plan_rejected(self):
@@ -284,7 +325,7 @@ class JoinsTests(unittest.TestCase):
         self.plan["components"] = [COMPONENT, {"component_id": "backend", "component": "backend",
                                                "actor_id": "backend", "threads": ["backend:12"],
                                                "health": {"producer": "actor-journal", "source": "helper.health",
-                                               "deadline_ns": 10}}]
+                                               "deadline_ns": 5}}]
         result = self.emit(health=[self.health])
         self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["component_id"] == "backend"
                             and (g["begin_ns"], g["end_ns"]) == (10, 20) for g in result["gaps"]))

@@ -66,11 +66,21 @@ def validate_plan(plan):
             raise ValueError("duplicate component declaration")
         component_ids.add(name)
         health = component.get("health")
+        # The bound is bounded here, beside the row window it is judged over,
+        # and not only in `runner.validate`. A bound at or above the row lets
+        # one pair of publications span the whole thing and read `healthy`,
+        # and this is the gate every consumer of a join plan passes through --
+        # the acquisition plan's own check happens before a row window exists.
+        # The ceiling is the contract's own number: §5 fails any request at or
+        # above one second, so a component silent for one is not responsive.
         if (not isinstance(health, dict) or set(health) != {"producer", "source", "deadline_ns"}
                 or health["producer"] != HEALTH_PRODUCERS[component["component"]]
                 or not isinstance(health["source"], str) or not health["source"]
-                or type(health["deadline_ns"]) is not int or health["deadline_ns"] <= 0):
-            raise ValueError("component must declare its kind's health producer, source and deadline")
+                or type(health["deadline_ns"]) is not int
+                or not 0 < health["deadline_ns"] <= 1_000_000_000
+                or health["deadline_ns"] >= plan["end_ns"] - plan["begin_ns"]):
+            raise ValueError("component must declare its kind's health producer, source and a"
+                             " deadline under one second and shorter than the row")
         threads = component.get("threads")
         if (not isinstance(threads, list) or not threads or len(set(threads)) != len(threads)
                 or any(thread not in thread_ids for thread in threads)):
