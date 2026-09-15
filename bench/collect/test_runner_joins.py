@@ -46,13 +46,14 @@ class JoinCaptureWiringTests(unittest.TestCase):
                     "health": {"producer": producer, "source": source,
                                "deadline_ns": deadlines[kind]}}
 
-        names = [(a["actor_id"], a["role"]) for a in self.plan["actors"]] + [("collector", "collector")]
+        names = [(a["actor_id"], a["role"], a.get("wire_id")) for a in self.plan["actors"]]
+        names += [("collector", "collector", None)]
         self.joins = {
             "begin_ns": 100, "end_ns": 200,
             "assignments": [{"thread_id": name + ":1", "actor_id": name, "component_id": name,
-                             "identity": {}, "cpus": [0], "role": kind, "wire_id": None}
-                            for name, kind in names],
-            "components": [component(name, kind) for name, kind in names]}
+                             "identity": {}, "cpus": [0], "role": kind, "wire_id": wire}
+                            for name, kind, wire in names],
+            "components": [component(name, kind) for name, kind, _ in names]}
         self.calls = []
 
     def admitted(self, begin, end):
@@ -62,7 +63,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
     def decode_events(self, out, report):
         self.calls.append("decode")
         (out / "events.jsonl").write_text('{"event":"sched:sched_switch"}\n')
-        self.decoded = {"decode_complete": True, "loss_free_observed": False, "event_count": 1, "parse_errors": 0}
+        self.decoded = {"decode_complete": True, "loss_free_observed": getattr(self, "loss_free", False),
+                        "event_count": 1, "parse_errors": 0}
         return self.decoded
 
     def doubles(self, intervals, **overrides):
@@ -234,6 +236,90 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertEqual([(n["component_id"], n["source"]) for n in missing], [("b1", "b1.health")])
         # It contributes nothing rather than being decoded from elsewhere.
         self.assertEqual(started["decode_actor"].call_count, 4)
+
+    def rr_export(self, **flags):
+        """One real v3 export for the `v1` generator, two requests wide."""
+        def row(request_id, begin, end, **marks):
+            fields = dict({"clipped": 0, "outstanding": 0, "deadline-violation": 0}, **marks)
+            return ("rr-request id:%d generator:2 backend:10 start:%d observed:%d conn:1 "
+                    "generation:2 sequence:%d first:1 status:completed %s"
+                    % (request_id, begin, end, request_id,
+                       " ".join("%s:%d" % item for item in fields.items())))
+        return ("rr-request-evidence version:3 verification-armed:1 generator:2 backend:10 "
+                "dropped:0 listed:2" + chr(10)
+                + row(1, 120, 140, **flags) + chr(10)
+                + row(2, 150, 170) + chr(10)
+                + "rr-request-summary recorded:2 dropped:0 loss-free:1" + chr(10))
+
+    def with_export(self, text):
+        """Run the join with `v1` having produced `text` as its export."""
+        (self.out / "v1.stdout").write_text(text)
+        self.plan["actors"] = [a for a in self.plan["actors"] if a["actor_id"] != "v2"]
+        return self.run_join([self.admitted(100, 200)])
+
+    def test_a_clipped_or_outstanding_sample_blocks_the_row(self):
+        """Section 5: "any clipped or outstanding sample invalidates the row
+        and blocks a pass". The producer states both and nothing read them, so
+        an outstanding request joined exactly as a completed one did."""
+        _, (_, _, gaps, _, _) = self.with_export(self.rr_export())
+        self.assertNotIn("rr-request-clipped-or-outstanding", [g["reason"] for g in gaps])
+        for flag in ("clipped", "outstanding"):
+            self.setUp()
+            _, (_, _, gaps, _, _) = self.with_export(self.rr_export(**{flag: 1}))
+            blocked = [g for g in gaps if g["reason"] == "rr-request-clipped-or-outstanding"]
+            with self.subTest(flag=flag):
+                self.assertEqual([(g["actor_id"], g["count"], g["request_ids"]) for g in blocked],
+                                 [("v1", 1, ["2:1"])])
+
+    def test_a_request_outside_the_row_is_not_a_measurement_sample(self):
+        """It is retained and counted, never joined: the declared row is what
+        every component's coverage was bound over, so a request reaching
+        outside it is one nothing was required to cover."""
+        seen = {}
+
+        def emit_joins(out, decoded, plan, **kwargs):
+            seen["requests"] = kwargs["requests"]
+            return {"gaps": []}
+
+        (self.out / "v1.stdout").write_text(self.rr_export().replace("observed:170", "observed:260"))
+        self.plan["actors"] = [a for a in self.plan["actors"] if a["actor_id"] != "v2"]
+        _, (_, _, _, notes, _) = self.run_join(
+            [self.admitted(100, 200)],
+            emit_joins=mock.patch.object(runner, "emit_joins", side_effect=emit_joins))
+        self.assertEqual([r["request_id"] for r in seen["requests"]], ["2:1"])
+        outside = [n for n in notes if n["note"] == "rr-requests-outside-measurement-window"]
+        self.assertEqual([(n["actor_id"], n["count"]) for n in outside], [("v1", 1)])
+
+    def test_a5_does_not_admit_bytes_a6_rejected(self):
+        """The A6 read archives the frozen wire before it replays it, so the
+        archive can outlive a replay that failed. The proxy's health is then
+        retracted rather than decoded from bytes A6 would not accept."""
+        started, (_, _, _, notes, _) = self.run_join(
+            [self.admitted(100, 200)],
+            read_live=mock.patch.object(runner, "read_live", side_effect=ValueError("torn")))
+        started["decode_proxy"].assert_not_called()
+        retracted = [n for n in notes if n["note"] == "component-health-producer-retracted"]
+        self.assertEqual([(n["component_id"], n["reason"]) for n in retracted],
+                         [("p", "live-journal-incomplete")])
+
+    def test_transport_health_needs_a_loss_free_decode_and_a_complete_capture(self):
+        """`transport_ok` is the collector's own input and both halves matter:
+        a capture that did not finish says nothing about the events it did
+        deliver, and a lossy decode says nothing about the ones it did not."""
+        for loss_free, complete in ((False, True), (True, False), (True, True)):
+            self.setUp()
+            (self.out / "capture.json").write_text(json.dumps(
+                {"complete": complete, "collector_health": {"dropped": 0}}))
+            self.loss_free = loss_free
+            patches = self.doubles([])
+            with mock.patch.dict(patches):
+                started = {name: patch.start() for name, patch in patches.items()}
+                for patch in patches.values():
+                    self.addCleanup(patch.stop)
+                runner.join_capture(self.out, self.plan, self.joins, {}, {},
+                                    decode_events=self.decode_events)
+            with self.subTest(loss_free=loss_free, complete=complete):
+                self.assertEqual(started["collector"].call_args.args[3], loss_free and complete)
 
     def test_missing_live_producer_is_an_error_not_an_empty_stream(self):
         (self.out / "worker-0.live").unlink()

@@ -461,6 +461,38 @@ class IntervalsTests(unittest.TestCase):
         self.assertFalse(relevant_gap(item, [ASSIGN], [],
                                       [{**COMPONENT, "component_id": "other"}]))
 
+    def test_every_cpu_gap_reason_invalidates_the_request(self):
+        """Membership of that set is what turns a scheduling defect into
+        `invalid` rather than `unestablished`. Enumerated rather than sampled:
+        a reason silently dropped from it downgrades a defect the contract
+        calls fatal."""
+        from intervals import join_request
+        reasons = [
+            "transport-loss-or-incomplete", "scheduler-cpus-unobserved", "cpu-boundary-malformed",
+            "cpu-hotplug-or-boundaries-missing", "same-cpu-order-regression", "malformed-switch",
+            "switch-state-discontinuity", "unresolved-lifetime", "initial-cpu-state-missing",
+            "final-switch-out-missing", "newborn-coverage-unresolved", "ambiguous-cross-cpu-order",
+            "actor-scheduling-state-uncovered", "cpu-coverage-missing", "ambiguous-switch-stream",
+            "unplanned-actor-thread", "unresolved-record-identity", "underivable-rendering",
+            "unresolved-setup-record-identity", "row-cpu-violation"]
+        # The thread is fully covered, so the gap reason is the only thing
+        # that can invalidate: with no coverage every case would read invalid
+        # and the enumeration would prove nothing.
+        covered = [{"begin_ns": 10, "end_ns": 20, "identity": ASSIGN["identity"], "cpu": 0,
+                    "state": "running", "source_refs": []}]
+        for reason in reasons:
+            entry = {"reason": reason, "begin_ns": 10, "end_ns": 20,
+                     "identity": ASSIGN["identity"]}
+            with self.subTest(reason=reason):
+                result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT],
+                                      covered, [], [entry])
+                self.assertEqual(result["status"], "invalid")
+        # And a reason outside the set does not invalidate on its own.
+        other = {"reason": "health-source-implementation_missing", "begin_ns": 10, "end_ns": 20,
+                 "identity": ASSIGN["identity"]}
+        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT],
+                                      covered, [], [other])["status"], "unestablished")
+
     def test_gap_only_intersecting_request(self):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [], [],
                               [{"begin_ns": 20, "end_ns": 30, "reason": "later"}])

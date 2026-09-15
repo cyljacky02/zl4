@@ -220,6 +220,26 @@ class CaptureTests(unittest.TestCase):
         self.assertGreaterEqual(len(rows), 2)
         self.assertTrue(all(row["end_ns"] >= row["begin_ns"] for row in rows))
 
+    def test_a_stalled_on_started_does_not_leave_every_later_sample_late(self):
+        """`on_started` runs the whole proxy creation and settle inside
+        `record`, so the schedule is stale by seconds when the loop resumes.
+        Stepping it by one period per sample reported that one interruption as
+        hundreds of late samples; it is re-anchored to the sample that just
+        ended, and the interruption itself still reads late exactly once
+        (ADR-0027)."""
+        import time
+        started = time.monotonic_ns()
+        result = self.run_record(on_started=lambda: time.sleep(0.3))
+        self.assertTrue(result["complete"])
+        rows = [json.loads(line) for line in
+                (self.out / "collector-health-source.jsonl").read_text().splitlines()]
+        self.assertGreaterEqual(len(rows), 3)
+        late = [row for row in rows if row["end_ns"] > row["deadline_ns"]]
+        # At most the one sample whose slot the stall actually blew, and never
+        # a tail of them: the schedule is never left behind the clock.
+        self.assertLessEqual(len(late), 1)
+        self.assertTrue(all(row["scheduled_ns"] >= started for row in rows))
+
     def test_perf_early_exit_is_not_complete(self):
         result = self.run_record(FakePerf(alive=False))
         self.assertFalse(result["complete"])
