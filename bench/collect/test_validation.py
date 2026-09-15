@@ -11,15 +11,19 @@ def load_tests(loader, tests, pattern):
                               for name, value in globals().items() if name.startswith("test_"))
 
 
-ACTORS = {c: c.value for c in Component}
+# One component of each kind, each owning one thread. The component id and the
+# thread id are deliberately different strings: the two rosters are separate
+# populations and a test that named them alike could not tell them apart.
+COMPONENTS = {c.value: c for c in Component}
+THREADS = {c.value + ":1": c for c in Component}
 
 
-def request(end=10):
-    return Request("r1", 0, end, ACTORS)
+def request(end=10, components=None, threads=None):
+    return Request("r1", 0, end, components or COMPONENTS, threads or THREADS)
 
 
 def assigned(end=10):
-    return [CpuObservation(c, c.value, 0, end, 0, 0) for c in Component]
+    return [CpuObservation(c, c.value + ":1", 0, end, 0, 0) for c in Component]
 
 
 def healthy(end=10):
@@ -30,6 +34,7 @@ def test_complete_healthy_join():
     row = validate_requests([request()], assigned(), healthy())[0]
     assert row.status is Status.HEALTHY
     assert all(v.covered_ns == 10 and v.counter_valid for v in row.components.values())
+    assert set(row.components) == set(COMPONENTS)
 
 
 def test_gap_is_unestablished_not_healthy():
@@ -37,7 +42,7 @@ def test_gap_is_unestablished_not_healthy():
     intervals[0] = HealthInterval(Component.PROXY, "proxy", 2, 10, Status.HEALTHY)
     row = validate_requests([request()], assigned(), intervals)[0]
     assert row.status is Status.UNESTABLISHED
-    assert row.components[Component.PROXY].status is Status.UNESTABLISHED
+    assert row.components["proxy"].status is Status.UNESTABLISHED
 
 
 def test_unhealthy_health_propagates_to_request():
@@ -45,11 +50,11 @@ def test_unhealthy_health_propagates_to_request():
     intervals[1] = HealthInterval(Component.GENERATOR, "generator", 0, 10, Status.UNHEALTHY)
     row = validate_requests([request()], assigned(), intervals)[0]
     assert row.status is Status.UNHEALTHY
-    assert row.components[Component.GENERATOR].status is Status.UNHEALTHY
+    assert row.components["generator"].status is Status.UNHEALTHY
 
 
 def test_migration_or_outside_assignment_invalidates_request():
-    cpu = [CpuObservation(Component.PROXY, "proxy", 3, 4, 0, 1)]
+    cpu = [CpuObservation(Component.PROXY, "proxy:1", 3, 4, 0, 1)]
     row = validate_requests([request()], cpu, healthy())[0]
     assert row.status is Status.INVALID
     assert row.cpu_violations == tuple(cpu)
@@ -77,8 +82,45 @@ def test_missing_partial_and_overlapping_cpu_invalid():
 
 def test_null_cpu_requires_explicit_non_running_state():
     for state in ("sleeping", "runnable", "non-running", "running", "unknown"):
-        cpu = assigned()[1:] + [CpuObservation(Component.PROXY, "proxy", 0, 10, 0, None, state=state)]
+        cpu = assigned()[1:] + [CpuObservation(Component.PROXY, "proxy:1", 0, 10, 0, None, state=state)]
         row = validate_requests([request()], cpu, healthy())[0]
         assert row.status is (Status.INVALID if state in ("running", "unknown") else Status.HEALTHY)
         if state == "sleeping":
             assert validate_requests([request()], cpu, None)[0].status is Status.UNESTABLISHED
+
+
+def test_a_second_thread_owes_cpu_coverage_and_no_health_of_its_own():
+    """The ruling, stated as a test.
+
+    A component with two threads owes one health stream, not two -- so adding
+    the peer thread must not make the request unestablished. It does owe its
+    own CPU coverage, and a row that leaves the peer uncovered is invalid.
+    """
+    threads = dict(THREADS, **{"proxy:2": Component.PROXY})
+    both = assigned() + [CpuObservation(Component.PROXY, "proxy:2", 0, 10, 0, 0)]
+    assert validate_requests([request(threads=threads)], both, healthy())[0].status is Status.HEALTHY
+    assert validate_requests([request(threads=threads)], assigned(), healthy())[0].status is Status.INVALID
+
+
+def test_a_row_naming_neither_roster_is_refused():
+    for components, threads in ((COMPONENTS, {}), ({}, THREADS)):
+        try:
+            validate_requests([Request("r1", 0, 10, components, threads)], assigned(), healthy())
+        except ValueError:
+            continue
+        raise AssertionError("an empty roster must be refused, not read as nothing owed")
+
+
+def test_a_cpu_row_misnaming_its_component_covers_nothing():
+    """Coverage is owed by the roster, so a row that disagrees with it is not
+    coverage. Reading the thread id alone would let a generator's observation
+    discharge the proxy's obligation."""
+    wrong = [CpuObservation(Component.BACKEND, "proxy:1", 0, 10, 0, 0)] + assigned()[1:]
+    assert validate_requests([request()], wrong, healthy())[0].status is Status.INVALID
+
+
+def test_a_health_row_misnaming_its_component_covers_nothing():
+    rows = [HealthInterval(Component.BACKEND, "proxy", 0, 10, Status.HEALTHY)] + healthy()[1:]
+    row = validate_requests([request()], assigned(), rows)[0]
+    assert row.status is Status.UNESTABLISHED
+    assert row.components["proxy"].covered_ns == 0

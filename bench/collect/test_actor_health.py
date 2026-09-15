@@ -7,14 +7,31 @@ import unittest
 
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, PROXY_ERRORS,
                           PROGRESS, SCENARIO, CoverageDomain, FrozenStream,
-                          decode_actor, decode_proxy, read)
+                          ProducerBinding, decode_actor, decode_proxy,
+                          producer_task, read)
 from intervals import Lifetimes, health_intervals
 from test_intervals import event
 
 EPOCH = "ab" * 16
 IDENTITY = {"boot_id": "boot", "procfs_ns": {"device": 1, "inode": 2},
             "tgid": 42, "tid": 43, "start_ticks": 99}
-ASSIGNMENT = {"actor_id": "victim", "identity": IDENTITY}
+ASSIGNMENT = {"thread_id": "victim:43", "actor_id": "victim", "component_id": "victim",
+              "identity": IDENTITY}
+# Shorter than every gap in the shared journal fixtures, so their intervals
+# stay `unknown` and the cases below keep testing what they were written to
+# test -- clipping, brackets and counters, not punctuality. The cases that are
+# about the deadline set their own.
+DEADLINE = 5
+
+
+def binding(assignment=None, component="generator", deadline=DEADLINE):
+    """One declared component and the bound it judges its producer by."""
+    return ProducerBinding("victim", component, "victim", deadline,
+                           ASSIGNMENT if assignment is None else assignment)
+
+
+BINDING = binding()
+PROXY_BINDING = binding(component="proxy")
 # The shared journal fixtures run from 10 and the default brackets from 0, so
 # the cases that are not about the boundary use a domain wide enough not to
 # clip them. The domain cases below narrow it deliberately.
@@ -72,12 +89,15 @@ def proxy(sequence=1, at=10, phase="loop_entry", **updates):
 
 class ActorHealthTests(unittest.TestCase):
     def decode(self, rows, **kwargs):
-        return decode_actor(wire(rows, **kwargs), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
+        return decode_actor(wire(rows, **kwargs), BINDING, EPOCH, lifetimes(), DOMAIN)
 
-    def test_clean_progress_is_not_continuous_health(self):
+    def test_clean_progress_past_the_declared_deadline_is_not_health(self):
         rows = self.decode([actor(), actor(2, 20, "progress", requests=1), actor(3, 30, "finish", requests=1)])
         self.assertEqual([r["state"] for r in health_intervals(rows)], ["unknown", "unknown"])
-        self.assertIsNone(rows[0]["deadline_ns"])
+        self.assertEqual([r["reason"] for r in rows], ["publication-deadline-exceeded"] * 2)
+        # The deadline reported is the instant the next publication was owed,
+        # taken from the raw left frame: 10 ns gaps against a 5 ns bound.
+        self.assertEqual([r["deadline_ns"] for r in rows], [10 + DEADLINE, 20 + DEADLINE])
         self.assertEqual(rows[0]["progress_end"], 1)
         self.assertEqual(len(rows[0]["source_refs"][0]["sha256"]), 64)
 
@@ -86,7 +106,13 @@ class ActorHealthTests(unittest.TestCase):
                             actor(3, 30, "wait_leave", phase="epoll"),
                             actor(4, 31, "retry", phase="epoll", result=-4),
                             actor(5, 40, "finish")])
-        self.assertTrue(all(row["state"] == "unknown" for row in rows))
+        # EAGAIN/EINTR/EINPROGRESS are backpressure, not faults, so no bracket
+        # around one is unhealthy. The wait_leave-to-retry bracket is 1 ns and
+        # therefore punctual as well; that is a statement about the producer
+        # having come back on time, not about the retry.
+        self.assertNotIn("unhealthy", [row["state"] for row in rows])
+        self.assertEqual([row["state"] for row in rows],
+                         ["unknown", "unknown", "healthy", "unknown"])
         self.assertEqual(rows[1]["raw_begin"]["kind"], "wait_enter")
         for errno in (-11, -115):
             self.decode([actor(), actor(2, 20, "retry", result=errno)])
@@ -100,7 +126,7 @@ class ActorHealthTests(unittest.TestCase):
         narrow = decode_actor(wire([actor(), actor(2, 20, "gate_wait", phase="measurement"),
                                     actor(3, 30, "gate_release", phase="measurement"),
                                     actor(4, 40, "progress", requests=1)]),
-                              ASSIGNMENT, EPOCH, lifetimes(), CoverageDomain(30, 40))
+                              BINDING, EPOCH, lifetimes(), CoverageDomain(30, 40))
         self.assertEqual(narrow[0]["raw_begin"]["kind"], "gate_release")
         with self.assertRaises(ValueError):
             self.decode([actor(), actor(2, 20, "gate_release")])
@@ -128,11 +154,11 @@ class ActorHealthTests(unittest.TestCase):
     def test_missing_brackets_never_extrapolated(self):
         self.assertEqual(self.decode([actor()]), [])
         rows = [actor(), actor(2, 20, "wait_enter", phase="poll")]
-        narrowed = decode_actor(wire(rows), ASSIGNMENT, EPOCH, lifetimes(), CoverageDomain(15, 90))
+        narrowed = decode_actor(wire(rows), BINDING, EPOCH, lifetimes(), CoverageDomain(15, 90))
         self.assertEqual(narrowed[0]["end_ns"], 20)
         self.assertEqual(narrowed[0]["raw_begin_ns"], 10)
         # Past the journal's last frame there is nothing to extrapolate from.
-        self.assertEqual(decode_actor(wire(rows), ASSIGNMENT, EPOCH, lifetimes(),
+        self.assertEqual(decode_actor(wire(rows), BINDING, EPOCH, lifetimes(),
                                       CoverageDomain(25, 90)), [])
         with self.assertRaises(ValueError):
             self.decode([actor(kind="progress")])
@@ -155,20 +181,20 @@ class ActorHealthTests(unittest.TestCase):
         # 10 and 40 against brackets covering only 16..34 used to kill the run.
         late = lifetimes(brackets=((15, 16), (34, 35)))
         journal = wire([actor(), actor(2, 40, "finish")])
-        rows = decode_actor(journal, ASSIGNMENT, EPOCH, late, CoverageDomain(20, 30))
+        rows = decode_actor(journal, BINDING, EPOCH, late, CoverageDomain(20, 30))
         self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(20, 30)])
         # The journal's own bracket is retained beside the admitted extent.
         self.assertEqual((rows[0]["raw_begin_ns"], rows[0]["raw_end_ns"]), (10, 40))
         # Widening the domain over the same evidence is fail-closed, not a
         # weaker claim: what is unbracketed inside the domain still raises.
         with self.assertRaisesRegex(ValueError, "uncovered"):
-            decode_actor(journal, ASSIGNMENT, EPOCH, late, CoverageDomain(10, 40))
+            decode_actor(journal, BINDING, EPOCH, late, CoverageDomain(10, 40))
 
     def test_assignment_identity_is_checked_outside_the_domain_too(self):
         wrong = copy.deepcopy(ASSIGNMENT)
         wrong["identity"]["start_ticks"] += 1
         with self.assertRaisesRegex(ValueError, "bracketed to another identity"):
-            decode_actor(wire([actor()]), wrong, EPOCH, lifetimes(), DOMAIN)
+            decode_actor(wire([actor()]), binding(wrong), EPOCH, lifetimes(), DOMAIN)
         # A frame naming a task the assignment does not describe is rejected
         # wherever it sits, with no external observation consulted at all.
         # Both halves of the identity are checked: since the per-frame
@@ -180,7 +206,7 @@ class ActorHealthTests(unittest.TestCase):
                             ("sibling-thread", actor(tid=99))):
             with self.subTest(names=name), \
                     self.assertRaisesRegex(ValueError, "wrong producer assignment"):
-                decode_actor(wire([frame]), ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
+                decode_actor(wire([frame]), BINDING, EPOCH, lifetimes(), DOMAIN)
 
     def test_contradiction_outside_the_domain_still_retracts(self):
         # Outside the row a journal owes no bracket, but external evidence
@@ -194,7 +220,7 @@ class ActorHealthTests(unittest.TestCase):
         ]
         for kind, extra, events in denials:
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "contradicted"):
-                decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+                decode_actor(wire([actor(), actor(2, 40, "finish")]), BINDING, EPOCH,
                              lifetimes(brackets=((15, 16), (34, 35)), events=events, extra=extra),
                              CoverageDomain(20, 25))
 
@@ -204,7 +230,7 @@ class ActorHealthTests(unittest.TestCase):
         # one failed read anywhere in a long capture retract an unrelated row.
         journal = wire([actor(), actor(2, 400, "finish")])
         brackets = ((15, 16), (34, 35))
-        rows = decode_actor(journal, ASSIGNMENT, EPOCH,
+        rows = decode_actor(journal, BINDING, EPOCH,
                             lifetimes(brackets=brackets,
                                       extra=(observation(200, 201, identity_consistent=False),)),
                             CoverageDomain(20, 25))
@@ -212,7 +238,7 @@ class ActorHealthTests(unittest.TestCase):
         # A read that succeeded and named a different task at the same
         # instant is a denial, and still retracts from out there.
         with self.assertRaisesRegex(ValueError, "contradicted"):
-            decode_actor(journal, ASSIGNMENT, EPOCH,
+            decode_actor(journal, BINDING, EPOCH,
                          lifetimes(brackets=brackets, extra=(observation(200, 201, start_ticks=1000),)),
                          CoverageDomain(20, 25))
         # Inside the bracket the row is admitted through, the same
@@ -222,7 +248,7 @@ class ActorHealthTests(unittest.TestCase):
         with self.assertRaisesRegex(
                 ValueError, r"contradicted; denied here: unreadable-task-observation at 30 "
                             r"\(observations.jsonl:31\)"):
-            decode_actor(journal, ASSIGNMENT, EPOCH,
+            decode_actor(journal, BINDING, EPOCH,
                          lifetimes(brackets=brackets,
                                    extra=(observation(30, 31, identity_consistent=False),)),
                          CoverageDomain(20, 25))
@@ -230,13 +256,13 @@ class ActorHealthTests(unittest.TestCase):
     def test_unwatched_time_outside_the_domain_is_not_a_denial(self):
         # The counterpart to the case above: nothing at all was observed over
         # most of this journal, and absence must not read as contradiction.
-        rows = decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+        rows = decode_actor(wire([actor(), actor(2, 40, "finish")]), BINDING, EPOCH,
                             lifetimes(brackets=((15, 16), (34, 35))), CoverageDomain(20, 25))
         self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(20, 25)])
 
     def test_pairs_with_no_extent_inside_the_domain_are_not_admitted(self):
         rows = decode_actor(wire([actor(), actor(2, 20, "progress"), actor(3, 40, "finish")]),
-                            ASSIGNMENT, EPOCH, lifetimes(brackets=((15, 16), (34, 35))),
+                            BINDING, EPOCH, lifetimes(brackets=((15, 16), (34, 35))),
                             CoverageDomain(16, 20))
         self.assertEqual([(r["begin_ns"], r["end_ns"]) for r in rows], [(16, 20)])
         self.assertEqual(rows[0]["raw_end_ns"], 20)
@@ -245,11 +271,11 @@ class ActorHealthTests(unittest.TestCase):
         # Clipping first must not turn absent in-row coverage into a pass: the
         # empty result is what the runner turns into a blocking gap, and the
         # whole-row lifetime is still demanded before anything is admitted.
-        rows = decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
+        rows = decode_actor(wire([actor(), actor(2, 20, "finish")]), BINDING, EPOCH,
                             lifetimes(brackets=((0, 1), (99, 100))), CoverageDomain(40, 60))
         self.assertEqual(rows, [])
         with self.assertRaisesRegex(ValueError, "uncovered"):
-            decode_actor(wire([actor(), actor(2, 20, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(), actor(2, 20, "finish")]), BINDING, EPOCH,
                          lifetimes(brackets=((0, 1), (30, 31))), CoverageDomain(40, 60))
 
     def test_a_denial_is_reported_as_a_denial_even_when_the_row_is_unwatched(self):
@@ -259,12 +285,12 @@ class ActorHealthTests(unittest.TestCase):
         # and lose the instant and source that name it.
         barrier = [event(30, "pid=43", name="sched:sched_process_exit")]
         with self.assertRaisesRegex(ValueError, r"contradicted.*lifetime-barrier at 30"):
-            decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(), actor(2, 40, "finish")]), BINDING, EPOCH,
                          Lifetimes([], barrier), CoverageDomain(20, 30))
         # With the row bracketed the denial still wins, and still carries
         # where it was found rather than a bare status word.
         with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 30 \(script.stdout:30\)"):
-            decode_actor(wire([actor(), actor(2, 40, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(), actor(2, 40, "finish")]), BINDING, EPOCH,
                          lifetimes(brackets=((15, 16), (34, 35)), events=barrier),
                          CoverageDomain(20, 30))
 
@@ -286,7 +312,7 @@ class ActorHealthTests(unittest.TestCase):
         self.assertEqual(contested.classify(43, 20, 30)[0], "ambiguous")
         with self.assertRaisesRegex(
                 ValueError, r"is not resolvable: the TID is claimed by more than one identity$"):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          contested, CoverageDomain(20, 30))
         # An unrelated identity's denial neither changes the status nor is
         # blamed on this one.
@@ -297,7 +323,7 @@ class ActorHealthTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"is not resolvable: the TID is claimed by more "
                                                 r"than one identity; another identity claiming "
                                                 r"the TID was denied: "):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          noisy, CoverageDomain(20, 30))
         # But a denial recorded against *this* identity is this identity's
         # answer, whatever the TID as a whole came out as. The headline
@@ -313,7 +339,7 @@ class ActorHealthTests(unittest.TestCase):
         self.assertEqual(denied.classify(43, 20, 30)[0], "ambiguous")
         with self.assertRaisesRegex(ValueError, r"is contradicted; denied here: "
                                                 r"conflicting-task-observation at 50"):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          denied, CoverageDomain(20, 30))
 
     def test_a_denial_against_another_identity_is_not_blamed_on_this_one(self):
@@ -328,7 +354,7 @@ class ActorHealthTests(unittest.TestCase):
         with self.assertRaisesRegex(
                 ValueError, r"is uncovered; another identity claiming the TID was denied: "
                             r"conflicting-task-observation at 50 \(observations.jsonl:51\)$"):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          contested, CoverageDomain(20, 80))
 
     def test_this_identitys_denials_survive_another_identity_bracketing_cleanly(self):
@@ -343,7 +369,7 @@ class ActorHealthTests(unittest.TestCase):
         with self.assertRaisesRegex(
                 ValueError, r"is contradicted; denied here: "
                             r"conflicting-task-observation at 18 \(observations.jsonl:19\)"):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          contested, CoverageDomain(20, 80))
 
     def test_an_assignment_identity_that_is_not_the_canonical_five_is_a_plan_defect(self):
@@ -359,20 +385,21 @@ class ActorHealthTests(unittest.TestCase):
                 with self.subTest(identity=name, lifetimes=label), \
                         self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
                     decode_actor(wire([actor(), actor(2, 40, "finish")]),
-                                 {"actor_id": "victim", "identity": identity},
+                                 binding({**ASSIGNMENT, "identity": identity}),
                                  EPOCH, life, DOMAIN)
         with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
             decode_proxy(wire([{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
                                 "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
                                 "pid": 42, "tid": 43}], PROXY_MAGIC),
-                         {"actor_id": "victim", "identity": short}, list(range(16)), 0,
-                         lifetimes(), DOMAIN)
+                         binding({**ASSIGNMENT, "identity": short}, component="proxy"),
+                         list(range(16)), 0, lifetimes(), DOMAIN)
         # Before any frame is read, so a torn wire does not get to answer
         # first: the plan defect is the operative fault either way.
         torn = FrozenStream(ACTOR_MAGIC + struct.pack("<QQQQ", 1, 96, 96, 0) + bytes(24) + bytes(32),
                             "torn.bin")
         with self.assertRaisesRegex(ValueError, "exactly the canonical fields"):
-            decode_actor(torn, {"actor_id": "victim", "identity": short}, EPOCH, lifetimes(), DOMAIN)
+            decode_actor(torn, binding({**ASSIGNMENT, "identity": short}), EPOCH,
+                         lifetimes(), DOMAIN)
 
     def test_a_denial_in_the_widened_window_is_named_not_summarised(self):
         # The barrier sits outside the declared row but inside the bracket
@@ -380,7 +407,7 @@ class ActorHealthTests(unittest.TestCase):
         # `_retract` never sees it. The bracket must still say what and when.
         brackets = ((15, 16), (34, 35))
         with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 17 \(script.stdout:17\)"):
-            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), ASSIGNMENT, EPOCH,
+            decode_actor(wire([actor(1, 21), actor(2, 22, "finish")]), BINDING, EPOCH,
                          lifetimes(brackets=brackets,
                                    events=[event(17, "pid=43", name="sched:sched_process_exit")]),
                          CoverageDomain(20, 25))
@@ -395,7 +422,7 @@ class ActorHealthTests(unittest.TestCase):
                   "pid": 42, "tid": 43}
         barrier = [event(50, "pid=43", name="sched:sched_process_exit")]
         with self.assertRaisesRegex(ValueError, r"lifetime-barrier at 50 \(script.stdout:50\)"):
-            decode_proxy(wire([header, {"kind": "event"}], PROXY_MAGIC), ASSIGNMENT,
+            decode_proxy(wire([header, {"kind": "event"}], PROXY_MAGIC), PROXY_BINDING,
                          list(range(16)), 0, lifetimes(events=barrier), DOMAIN)
 
     def test_a_proxy_header_naming_another_task_is_rejected_without_health_rows(self):
@@ -403,7 +430,7 @@ class ActorHealthTests(unittest.TestCase):
                   "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
                   "pid": 7, "tid": 8}
         with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
-            decode_proxy(wire([header], PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0,
+            decode_proxy(wire([header], PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0,
                          lifetimes(), DOMAIN)
 
     def test_an_empty_journal_still_owes_the_whole_row_lifetime(self):
@@ -411,15 +438,15 @@ class ActorHealthTests(unittest.TestCase):
         # having nothing to check: the whole-row bracket is demanded off the
         # assignment, before anything the wire did or did not say.
         empty = wire([])
-        self.assertEqual(decode_actor(empty, ASSIGNMENT, EPOCH, lifetimes(), DOMAIN), [])
+        self.assertEqual(decode_actor(empty, BINDING, EPOCH, lifetimes(), DOMAIN), [])
         with self.assertRaisesRegex(ValueError, "uncovered"):
-            decode_actor(empty, ASSIGNMENT, EPOCH, lifetimes(brackets=((0, 1),)), DOMAIN)
+            decode_actor(empty, BINDING, EPOCH, lifetimes(brackets=((0, 1),)), DOMAIN)
         # Same for a proxy wire carrying a header and no health frames.
         header = [{"kind": "header", "schema": "zl4-live-evidence", "version": 1,
                    "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
                    "pid": 42, "tid": 43}]
         with self.assertRaisesRegex(ValueError, "uncovered"):
-            decode_proxy(wire(header, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0,
+            decode_proxy(wire(header, PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0,
                          lifetimes(brackets=((0, 1),)), DOMAIN)
 
     def test_covered_by_measures_the_domain_and_merges_overlap(self):
@@ -460,7 +487,7 @@ class ActorHealthTests(unittest.TestCase):
                 out.write(stream.data + b"uncommitted malformed suffix")
             frozen = read(path, live=False)
             self.assertEqual(frozen.data, stream.data)
-            rows = decode_actor(frozen, ASSIGNMENT, EPOCH, lifetimes(), DOMAIN)
+            rows = decode_actor(frozen, BINDING, EPOCH, lifetimes(), DOMAIN)
             self.assertEqual(rows[0]["producer_flags"], 2)
             self.assertEqual(rows[0]["state"], "unknown")
             with self.assertRaises(ValueError):
@@ -486,17 +513,107 @@ class ActorHealthTests(unittest.TestCase):
         scenario = dict.fromkeys(SCENARIO, 1)
         rows = [header, proxy(), proxy(2, 20, "wait_enter", scenario_counters=scenario),
                 proxy(3, 30, "wait_error", error_name="SignalInterrupt", scenario_counters=scenario)]
-        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
+        decoded = decode_proxy(wire(rows, PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0, lifetimes(), DOMAIN)
         self.assertTrue(all(r["state"] == "unknown" for r in health_intervals(decoded)))
         self.assertEqual(decoded[0]["raw_end"]["scenario_counters"], scenario)
         errors = dict.fromkeys(PROXY_ERRORS, 0)
         errors["sq_full"] = 1
         rows.append(proxy(4, 40, counters=errors))
-        decoded = decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
+        decoded = decode_proxy(wire(rows, PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0, lifetimes(), DOMAIN)
         self.assertEqual(decoded[-1]["state"], "unhealthy")
         rows[-1]["sequence"] = 8
         with self.assertRaises(ValueError):
-            decode_proxy(wire(rows, PROXY_MAGIC), ASSIGNMENT, list(range(16)), 0, lifetimes(), DOMAIN)
+            decode_proxy(wire(rows, PROXY_MAGIC), PROXY_BINDING, list(range(16)), 0, lifetimes(), DOMAIN)
+
+
+class DeclaredDeadlineTests(unittest.TestCase):
+    """The positive claim and the four ways it must not be reachable."""
+
+    def decode(self, rows, deadline=DEADLINE, domain=DOMAIN, component="generator"):
+        return decode_actor(wire(rows), binding(component=component, deadline=deadline),
+                            EPOCH, lifetimes(), domain)
+
+    def test_publishing_inside_the_declared_bound_is_a_healthy_statement(self):
+        rows = self.decode([actor(), actor(2, 20, "progress", requests=1),
+                            actor(3, 30, "finish", requests=2)], deadline=10)
+        self.assertEqual([r["state"] for r in rows], ["healthy", "healthy"])
+        self.assertEqual(rows[0]["reason"], "published-within-declared-deadline")
+        # It must survive the adapter, which is where a healthy statement's
+        # required progress/deadline/counter fields are enforced.
+        self.assertEqual([r["state"] for r in health_intervals(rows)], ["healthy", "healthy"])
+        self.assertEqual([r["component_id"] for r in rows], ["victim", "victim"])
+        self.assertEqual([r["component"] for r in rows], ["generator"] * 2)
+        self.assertEqual([r["thread_id"] for r in rows], ["victim:43"] * 2)
+
+    def test_one_nanosecond_late_is_unknown_and_never_unhealthy(self):
+        rows = self.decode([actor(), actor(2, 21, "finish")], deadline=10)
+        self.assertEqual(rows[0]["state"], "unknown")
+        self.assertEqual(rows[0]["reason"], "publication-deadline-exceeded")
+        # Silence is missing evidence, not an observed fault: an idle producer
+        # and a wedged one are indistinguishable from the wire.
+        self.assertNotEqual(rows[0]["state"], "unhealthy")
+
+    def test_clipping_at_the_row_edge_cannot_make_a_late_interval_punctual(self):
+        # The raw gap is 30 ns against a 10 ns bound. Its extent inside the
+        # domain is 5 ns, so judging the clipped extent would call it healthy:
+        # a producer could then earn a positive claim by going silent across
+        # the row boundary, which is exactly backwards.
+        rows = decode_actor(wire([actor(), actor(2, 40, "finish")]),
+                            binding(deadline=10), EPOCH,
+                            lifetimes(brackets=((5, 6), (44, 45))), CoverageDomain(35, 40))
+        self.assertEqual((rows[0]["begin_ns"], rows[0]["end_ns"]), (35, 40))
+        self.assertEqual((rows[0]["raw_begin_ns"], rows[0]["raw_end_ns"]), (10, 40))
+        self.assertEqual(rows[0]["state"], "unknown")
+
+    def test_an_observed_error_beats_punctuality(self):
+        errors = dict.fromkeys(ERRORS, 0)
+        errors["corruption"] = 1
+        rows = self.decode([actor(), actor(2, 12, "error", errors=errors)], deadline=10)
+        self.assertEqual(rows[0]["state"], "unhealthy")
+
+    def test_a_healthy_statement_must_end_by_the_deadline_it_names(self):
+        rows = self.decode([actor(), actor(2, 15, "finish")], deadline=10)
+        self.assertEqual(rows[0]["state"], "healthy")
+        with self.assertRaisesRegex(ValueError, "healthy statement requires"):
+            health_intervals([{**rows[0], "deadline_ns": rows[0]["end_ns"] - 1}])
+
+    def test_the_wire_role_must_be_the_component_the_plan_declared(self):
+        # A backend's journal offered as a generator's health is a mapping
+        # fault, not a silently accepted stream.
+        with self.assertRaisesRegex(ValueError, "actor identity/sequence"):
+            self.decode([actor(), actor(2, 20, "finish")], component="backend")
+
+    def test_only_the_proxy_component_may_be_stated_by_the_live_wire(self):
+        header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "pid": 42, "tid": 43}
+        with self.assertRaisesRegex(ValueError, "states the proxy component only"):
+            decode_proxy(wire([header], PROXY_MAGIC), binding(component="backend"),
+                         list(range(16)), 0, lifetimes(), DOMAIN)
+
+    def test_a_binding_without_a_declared_kind_thread_or_bound_is_refused(self):
+        for label, kwargs in (("kind", {"component": "sampler"}),
+                              ("zero deadline", {"deadline": 0}),
+                              ("float deadline", {"deadline": 1.5})):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                binding(**kwargs)
+        with self.assertRaisesRegex(ValueError, "declared actor thread"):
+            binding({k: v for k, v in ASSIGNMENT.items() if k != "thread_id"})
+
+    def test_the_task_a_wire_declares_is_readable_before_it_is_believed(self):
+        self.assertEqual(producer_task(wire([actor(pid=7, tid=8)])), (7, 8))
+        header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                  "clock": "MONOTONIC", "run_id": list(range(16)), "worker": 0,
+                  "pid": 42, "tid": 43}
+        self.assertEqual(producer_task(wire([header], PROXY_MAGIC)), (42, 43))
+        for label, rows in (("empty", []), ("no task", [{"kind": "event"}])):
+            with self.subTest(label=label), \
+                    self.assertRaisesRegex(ValueError, "declares no producer task"):
+                producer_task(wire(rows))
+        # Reading it is not trusting it: the declared task still has to be the
+        # assignment, and every frame is checked against that assignment.
+        with self.assertRaisesRegex(ValueError, "wrong producer assignment"):
+            self.decode([actor(pid=7, tid=8)])
 
 
 if __name__ == "__main__":

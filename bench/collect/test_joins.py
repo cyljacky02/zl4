@@ -6,7 +6,7 @@ import unittest
 
 from capture import decode, JournalContext
 from joins import emit_joins, load_rows
-from test_intervals import observation, rendering, ASSIGN, ID
+from test_intervals import observation, rendering, ASSIGN, COMPONENT, ID
 
 
 class JoinsTests(unittest.TestCase):
@@ -14,11 +14,14 @@ class JoinsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.out = Path(self.temp.name)
-        self.plan = {"begin_ns": 10, "end_ns": 20, "assignments": [ASSIGN]}
-        self.health = {"actor_id": "proxy", "identity": ID, "begin_ns": 12, "end_ns": 18,
+        self.plan = {"begin_ns": 10, "end_ns": 20, "assignments": [ASSIGN],
+                     "components": [COMPONENT]}
+        self.health = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
+                       "thread_id": "proxy:11", "identity": ID, "begin_ns": 12, "end_ns": 18,
                        "state": "healthy", "source_refs": [{"file": "fixture", "line": 1}],
                        "progress_begin": 1, "progress_end": 2, "deadline_ns": 20, "counters": {}}
-        self.request = {"request_id": "r1", "begin_ns": 10, "end_ns": 20, "actor_ids": ["proxy"]}
+        self.request = {"request_id": "r1", "begin_ns": 10, "end_ns": 20,
+                        "thread_ids": ["proxy:11"], "component_ids": ["proxy"]}
         rows = [observation(0, 1), observation(99, 100)]
         rows += [{"kind": kind, "value": {"observations": {"online_cpus": {"text": "0"}}}}
                  for kind in ("boundary-before", "boundary-after")]
@@ -51,7 +54,7 @@ class JoinsTests(unittest.TestCase):
         self.assertEqual(len(joined), 1)
         self.assertEqual(joined[0]["health"], "unestablished")
         self.assertFalse(joined[0]["health_established"])
-        self.assertEqual(joined[0]["actors"][0]["cpu"][0]["begin_ns"], 10)
+        self.assertEqual(joined[0]["threads"][0]["cpu"][0]["begin_ns"], 10)
         self.assertEqual(joined[0]["request"]["source_ref"]["file"], "request-source.jsonl")
         self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["request_id"], "r1")
         gaps = load_rows(self.out / "gaps.jsonl")
@@ -78,7 +81,7 @@ class JoinsTests(unittest.TestCase):
         row = load_rows(self.out / "request-joins.jsonl")[0]
         self.assertEqual(row["health"], "healthy")
         self.assertTrue(row["health_established"])
-        self.assertTrue(row["actors"][0]["health_established"])
+        self.assertTrue(row["components"][0]["health_established"])
 
     def test_persisted_missing_health_not_inferred_from_cpu(self):
         self.seed_cpu()
@@ -141,8 +144,8 @@ class JoinsTests(unittest.TestCase):
         row = load_rows(self.out / "request-joins.jsonl")[0]
         self.assertEqual(row["status"], "healthy")
         self.assertEqual(row["cpu_violations"], [])
-        self.assertEqual([r["cpu"] for r in row["actors"][0]["cpu"]], [0, None, 0])
-        self.assertEqual(row["actors"][0]["cpu"][1]["state"], "sleeping")
+        self.assertEqual([r["cpu"] for r in row["threads"][0]["cpu"]], [0, None, 0])
+        self.assertEqual(row["threads"][0]["cpu"][1]["state"], "sleeping")
 
     def test_persisted_sleep_missing_boundary_invalid(self):
         self.seed_sleep(missing_boundary=True)
@@ -182,31 +185,70 @@ class JoinsTests(unittest.TestCase):
             self.emit(requests=[{**self.request, "end_ns": 21}])
         self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["end_ns"], 21)
 
-    def test_request_cannot_omit_declared_helper(self):
-        self.plan["assignments"] = [ASSIGN, {"actor_id": "helper", "identity": {**ID, "tid": 12}, "cpus": [0]}]
+    def test_request_cannot_omit_a_declared_thread_or_component(self):
+        self.plan["assignments"] = [ASSIGN, {"thread_id": "helper:12", "actor_id": "helper",
+                                             "component_id": "helper",
+                                             "identity": {**ID, "tid": 12}, "cpus": [0]}]
+        self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
+                                               "actor_id": "helper", "threads": ["helper:12"],
+                                               "health": dict(COMPONENT["health"])}]
         self.seed_cpu()
+        # The peer thread owes CPU coverage and the peer component owes health;
+        # a request may narrow neither roster.
         with self.assertRaisesRegex(ValueError, "complete.*roster"):
             self.emit(requests=[self.request])
-        self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["actor_ids"], ["proxy"])
+        self.assertEqual(load_rows(self.out / "request-source.jsonl")[0]["component_ids"], ["proxy"])
+        self.setUp()
+        self.plan["assignments"] = [ASSIGN, {"thread_id": "helper:12", "actor_id": "helper",
+                                             "component_id": "helper",
+                                             "identity": {**ID, "tid": 12}, "cpus": [0]}]
+        self.plan["components"] = [COMPONENT, {"component_id": "helper", "component": "backend",
+                                               "actor_id": "helper", "threads": ["helper:12"],
+                                               "health": dict(COMPONENT["health"])}]
+        self.seed_cpu()
+        with self.assertRaisesRegex(ValueError, "complete.*roster"):
+            self.emit(requests=[{**self.request, "thread_ids": ["proxy:11", "helper:12"]}])
 
-    def test_unknown_request_actor_rejected(self):
-        with self.assertRaises(ValueError):
-            self.emit(requests=[{**self.request, "actor_ids": ["host"]}])
+    def test_unknown_request_thread_or_component_rejected(self):
+        for key in ("thread_ids", "component_ids"):
+            self.setUp()  # each emit writes journals with O_EXCL
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.emit(requests=[{**self.request, key: ["host"]}])
 
-    def test_unknown_health_actor_rejected(self):
-        with self.assertRaises(ValueError):
-            self.emit(health=[{**self.health, "actor_id": "host"}])
+    def test_a_health_row_naming_an_undeclared_component_or_thread_is_rejected(self):
+        for label, row in (("component", {"component_id": "host"}),
+                           ("kind", {"component": "backend"}),
+                           ("actor", {"actor_id": "host"}),
+                           ("thread", {"thread_id": "proxy:99"}),
+                           ("identity", {"identity": {**ID, "tid": 12}})):
+            self.setUp()  # each emit writes journals with O_EXCL
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.emit(health=[{**self.health, **row}])
 
     def test_health_outside_plan_rejected(self):
         with self.assertRaises(ValueError):
             self.emit(health=[{**self.health, "end_ns": 21}])
 
-    def test_partial_actor_health_does_not_suppress_peer_gap(self):
-        other = {"actor_id": "backend", "identity": {**ID, "tid": 12}, "cpus": [1]}
+    def test_partial_component_health_does_not_suppress_peer_gap(self):
+        other = {"thread_id": "backend:12", "actor_id": "backend", "component_id": "backend",
+                 "identity": {**ID, "tid": 12}, "cpus": [1]}
         self.plan["assignments"] = [ASSIGN, other]
+        self.plan["components"] = [COMPONENT, {"component_id": "backend", "component": "backend",
+                                               "actor_id": "backend", "threads": ["backend:12"],
+                                               "health": dict(COMPONENT["health"])}]
         result = self.emit(health=[self.health])
-        self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["actor_id"] == "backend"
+        self.assertTrue(any(g["reason"] == "health-coverage-missing" and g["component_id"] == "backend"
                             and (g["begin_ns"], g["end_ns"]) == (10, 20) for g in result["gaps"]))
+
+    def test_a_second_thread_of_one_component_owes_no_health_of_its_own(self):
+        """The ruling: a thread roster must not become a per-TID health
+        requirement. The peer thread owes CPU coverage only, and the component
+        it belongs to is covered by the one stream it declares."""
+        self.plan["assignments"] = [ASSIGN, {**ASSIGN, "thread_id": "proxy:12",
+                                             "identity": {**ID, "tid": 12}}]
+        self.plan["components"] = [{**COMPONENT, "threads": ["proxy:11", "proxy:12"]}]
+        result = self.emit(health=[{**self.health, "begin_ns": 10, "end_ns": 20}])
+        self.assertEqual([g for g in result["gaps"] if g["reason"] == "health-coverage-missing"], [])
 
 
 if __name__ == "__main__":

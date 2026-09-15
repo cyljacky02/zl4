@@ -1,0 +1,470 @@
+"""One complete canonical A5 row, through the real join and validation path.
+
+Every declared actor thread is CPU-attributed and every declared component --
+proxy, three generators, two backends and the collector -- reaches `healthy`,
+with no `health-coverage-missing` or `cpu-coverage-missing` gap. Then the ways
+that must fail closed: missing coverage, an unhealthy component, an identity
+mismatch, a CPU gap, a migration, and contradictory external evidence.
+
+Where the evidence is real it is real. The proxy component's health frames and
+the collector component's samples are **verbatim observations from the retained
+run-5 acquisition** (`D:/Coding/zl4-acq-evidence/acq-evidence.tgz`,
+`acq-run-5/acq/acquisition/worker-0.live` and `collector-health-source.jsonl`),
+as are the nine task identities, which come from that run's `join-plan.json`.
+The proxy frames' `sequence` is the one field renumbered, because the decoder
+requires a journal to start at 1 and this is a slice out of the middle of one;
+everything else -- instants, phases, counters, progress, `record_sequence` --
+is as the run wrote it, which is why the row's declared window is a real
+500 ms of that capture.
+
+The actor journals are **constructed**: no acquisition has ever retained an
+actor `.health` file, so there is nothing real to slice. They are built to the
+schema `bench/actor_health.zig` writes and their publication interval is a
+choice, not a measurement. ADR-0027 records that gap.
+"""
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+import actor_health
+import capture
+import collector_health
+from actor_health import ACTOR_MAGIC, PROXY_MAGIC, ERRORS, CoverageDomain, FrozenStream, ProducerBinding
+from capture import JournalContext
+from intervals import Lifetimes
+from joins import emit_joins, load_rows
+
+BOOT = "a7f3c7bf-6eb5-4b5f-aeee-b27aef41ead0"
+NS = {"device": 4, "inode": 4026531836}
+EPOCH = "ab" * 16
+# run-5 `join-plan.json`: actor id, tid, start_ticks, assigned CPU, component.
+TASKS = [
+    ("p", 10002, 10002, 252808, 0, "proxy"),
+    ("p", 10002, 10003, 252830, 0, "proxy"),
+    ("slow", 10004, 10004, 253195, 2, "generator"),
+    ("v1", 10005, 10005, 253209, 2, "generator"),
+    ("v2", 10006, 10006, 253218, 2, "generator"),
+    ("bs", 9999, 9999, 252805, 1, "backend"),
+    ("bv1", 10000, 10000, 252806, 1, "backend"),
+    ("bv2", 10001, 10001, 252807, 1, "backend"),
+    ("collector", 9986, 9986, 252715, 3, "collector"),
+]
+# Inside run-5's proxy health coverage and inside its collector coverage, and
+# in the stretch where the sampler had caught up with its own schedule.
+BEGIN, END = 2555100000000, 2555600000000
+DEADLINES = {"proxy": 500_000_000, "generator": 100_000_000,
+             "backend": 100_000_000, "collector": 50_000_000}
+
+PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
+                "run_id": [12, 14, 90, 103, 18, 210, 130, 145, 32, 50, 61, 147, 22, 22, 93, 68],
+                "worker": 0, "pid": 10002, "tid": 10003, "capacity": 65536, "clock": "MONOTONIC"}
+# (monotonic_ns, phase, record_sequence, cqes, enters, loop_iterations)
+PROXY_HEALTH = [
+    (2555032671332, "wait_return", 1580, 522, 351, 351),
+    (2555032688332, "iteration_end", 1582, 523, 351, 351),
+    (2555032690582, "wait_enter", 1582, 523, 352, 352),
+    (2555282757510, "wait_return", 1582, 523, 352, 352),
+    (2555282777161, "iteration_end", 1584, 524, 352, 352),
+    (2555282779421, "wait_enter", 1584, 524, 353, 353),
+    (2555532853489, "wait_return", 1584, 524, 353, 353),
+    (2555532884770, "iteration_end", 1586, 525, 353, 353),
+    (2555532886890, "wait_enter", 1586, 525, 354, 354),
+    (2555782963248, "wait_return", 1586, 525, 354, 354),
+    (2555782983028, "iteration_end", 1588, 526, 354, 354),
+    (2555782985098, "wait_enter", 1588, 526, 355, 355),
+]
+# (scheduled_ns, begin_ns, end_ns, observations); period 50 ms, no errors.
+COLLECTOR_SAMPLES = [
+    (2555002403958, 2555002494781, 2555012888796, 9),
+    (2555052403958, 2555052498388, 2555064235596, 9),
+    (2555102403958, 2555102495455, 2555112808970, 9),
+    (2555152403958, 2555152491983, 2555163064971, 9),
+    (2555202403958, 2555202495840, 2555213255543, 9),
+    (2555252403958, 2555252495698, 2555262272763, 9),
+    (2555302403958, 2555302527726, 2555313991100, 9),
+    (2555352403958, 2555352499973, 2555363921886, 9),
+    (2555402403958, 2555402499610, 2555436455206, 9),
+    (2555452403958, 2555452499798, 2555462052649, 9),
+    (2555502403958, 2555502509175, 2555512695658, 9),
+    (2555552403958, 2555552503833, 2555562448220, 9),
+    (2555602403958, 2555602496540, 2555612241765, 9),
+]
+# Well outside the row on both sides: the brackets, the switch chains and the
+# actor journals all live here, so nothing the fixture does lands inside the
+# declared window except the evidence that covers it.
+BEFORE, AFTER = 2554000000000, 2556800000000
+
+
+def identity(tgid, tid, ticks):
+    return {"boot_id": BOOT, "procfs_ns": NS, "tgid": tgid, "tid": tid, "start_ticks": ticks}
+
+
+def thread_id(actor, tid):
+    return "%s:%d" % (actor, tid)
+
+
+def rosters():
+    """The two declared rosters, exactly as the runner writes them at arming."""
+    assignments, components = [], {}
+    for actor, tgid, tid, ticks, cpu, kind in TASKS:
+        name = thread_id(actor, tid)
+        assignments.append({"thread_id": name, "actor_id": actor, "component_id": actor,
+                            "identity": identity(tgid, tid, ticks), "cpus": [cpu],
+                            "role": kind, "wire_id": None})
+        entry = components.setdefault(actor, {
+            "component_id": actor, "component": kind, "actor_id": actor, "threads": [],
+            "health": {"producer": ("proxy-live-journal" if kind == "proxy" else
+                                    "collector-sampler" if kind == "collector" else "actor-journal"),
+                       "source": ("live-journal.bin" if kind == "proxy" else
+                                  "collector-health-source.jsonl" if kind == "collector"
+                                  else actor + ".health"),
+                       "deadline_ns": DEADLINES[kind]}})
+        entry["threads"].append(name)
+    return assignments, list(components.values())
+
+
+def observation(tgid, tid, ticks, before, after, **updates):
+    return {"kind": "task-observation", "identity_consistent": True, "boot_id": BOOT,
+            "procfs_ns": NS, "pid": tgid, "tid": tid, "start_ticks": ticks,
+            "before": {"monotonic_ns": before}, "after": {"monotonic_ns": after},
+            "source_ref": {"file": "observations.jsonl", "line": tid},
+            "namespaces": {"user": {"device": 259, "inode": 8, "retained_handle": True}},
+            **updates}
+
+
+def trace(at, name, text, cpu, tgid, tid):
+    """One record as `capture.parse_event` hands it to a join.
+
+    The derived payload is not optional: the barrier and migration scans read
+    `canonical_fields` for these tracepoints, so a record built without one
+    reads as "nothing happened" -- which is how a fixture can pass while
+    proving nothing.
+    """
+    row = {"monotonic_ns": at, "fields": text, "cpu": cpu, "pid": tgid, "tid": tid,
+           "event": name, "source_line": at % 100000}
+    derived = capture.canonical_fields(name, text)
+    return row if derived is None else {**row, "canonical_fields": derived}
+
+
+def switch(at, previous, following, cpu, state="R"):
+    """One `sched:sched_switch` in the rendering `perf script` really prints."""
+    text = ("prev_comm=previous prev_pid=%d prev_prio=120 prev_state=%s ==> "
+            "next_comm=following next_pid=%d next_prio=120" % (previous, state, following))
+    return trace(at, "sched:sched_switch", text, cpu, previous or following, previous or following)
+
+
+def process_exit(at, tgid, tid, cpu=0):
+    return trace(at, "sched:sched_process_exit",
+                 "comm=exiting pid=%d prio=120 group_dead=false" % tid, cpu, tgid, tid)
+
+
+def cpu_chain(cpu, tids, lead=BEFORE, trail=AFTER):
+    """A physically coherent switch chain: one thread runs the row, the rest sleep.
+
+    Several threads are pinned to one CPU, so only one of them can be on it
+    across the row. The others are switched out before the row opens and back
+    in after it closes, which is what gives each of them a bounded off-CPU
+    interval covering the row rather than an absence.
+    """
+    running, sleeping = tids[0], list(tids[1:])
+    events, at = [], lead
+    previous = 0
+    for tid in sleeping:            # park each one, in turn, before the row
+        events.append(switch(at, previous, tid, cpu))
+        previous, at = tid, at + 1_000_000
+    events.append(switch(at, previous, running, cpu, state="S" if previous else "R"))
+    at = trail
+    previous = running
+    for tid in sleeping:            # and wake each one again after it closes
+        events.append(switch(at, previous, tid, cpu))
+        previous, at = tid, at + 1_000_000
+    events.append(switch(at, previous, 0, cpu))
+    return events
+
+
+def actor_frames(tgid, tid, kind, fault=None, first=BEGIN - 80_000_000,
+                 step=80_000_000, count=10):
+    """A constructed actor journal: a start frame, progress, then a finish."""
+    rows = []
+    for index in range(count):
+        at = first + index * step
+        row = {"schema": "zl4-actor-health", "version": 1, "epoch": EPOCH, "role": kind,
+               "mode": "rr", "pid": tgid, "tid": tid, "sequence": index + 1, "at": at,
+               "started": first, "kind": "start" if index == 0 else
+               "finish" if index == count - 1 else "progress",
+               "phase": "setup" if index == 0 else "workload", "fd": -1, "result": 0,
+               "errors": dict.fromkeys(ERRORS, 0), "sent": index * 64, "received": index * 64,
+               "requests": index, "pending": 0}
+        if fault is not None and index >= fault[0]:
+            # Cumulative counters never regress on this wire, so an observed
+            # error is sticky: the frame that reports it and every frame after
+            # it carry the same total.
+            row.update({k: v for k, v in fault[1].items()
+                        if k != "kind" or index == fault[0]})
+        rows.append(row)
+    return rows
+
+
+def wire(rows, magic=ACTOR_MAGIC):
+    body = bytearray()
+    for row in rows:
+        payload = json.dumps(row).encode()
+        frame = struct.pack("<QQ", len(payload), len(payload)) + payload
+        body.extend(frame + bytes((-len(frame)) % 8))
+    end = 64 + len(body)
+    return FrozenStream(magic + struct.pack("<QQQQ", 1, end + 4096, end, 0) + bytes(24) + body,
+                        "frozen.bin")
+
+
+def proxy_wire(health=PROXY_HEALTH, header=PROXY_HEADER):
+    rows = [header]
+    for index, (at, phase, record, cqes, enters, iterations) in enumerate(health, 1):
+        rows.append({"kind": "health", "worker": 0, "sequence": index, "monotonic_ns": at,
+                     "record_sequence": record, "phase": phase, "error_name": None,
+                     "counters": {"io_errors": 0, "stale_gen": 0, "stale_free": 0,
+                                  "bundle_desync": 0, "sq_full": 0, "cq_overflow": 0},
+                     "scenario_counters": {"timeouts": 0, "peer_resets": 0,
+                                           "buf_exhausted": 0, "zc_enomem": 0},
+                     "progress": {"loop_iterations": iterations, "enters": enters, "cqes": cqes,
+                                  "bytes_up": 128, "bytes_down": 128,
+                                  "conns_accepted": 84, "conns_closed": 84}})
+    return wire(rows, PROXY_MAGIC)
+
+
+def collector_rows(samples=COLLECTOR_SAMPLES):
+    return [{"kind": "collector-health-sample", "scheduled_ns": scheduled, "begin_ns": begin,
+             "end_ns": end, "deadline_ns": scheduled + 50_000_000, "observations": count,
+             "error": None, "failures": 0, "period_ns": 50_000_000}
+            for scheduled, begin, end, count in samples]
+
+
+class Row:
+    """Everything one canonical row needs, with one knob per adversarial case."""
+
+    def __init__(self, **changes):
+        self.assignments, self.components = rosters()
+        self.changes = changes
+        # A bracket is a *pair* of observations, one whose read finished
+        # before the interval and one whose read began after it, so each
+        # thread gets one on each side of everything the fixture does.
+        self.observations = [observation(tgid, tid, ticks, before, after)
+                             for _, tgid, tid, ticks, _, _ in TASKS
+                             for before, after in ((BEFORE - 2_000_000_000, BEFORE - 1_000_000_000),
+                                                   (AFTER + 1_000_000_000, AFTER + 2_000_000_000))]
+        self.observations += [{"kind": kind,
+                               "value": {"observations": {"online_cpus": {"text": "0-3"}}}}
+                              for kind in ("boundary-before", "boundary-after")]
+        self.observations += list(changes.get("extra_observations", ()))
+        self.events = []
+        for cpu in (0, 1, 2, 3):
+            tids = [tid for _, _, tid, _, assigned, _ in TASKS if assigned == cpu]
+            self.events += cpu_chain(cpu, changes.get("cpu_%d" % cpu, tids))
+        self.events += list(changes.get("extra_events", ()))
+
+    def health(self):
+        lifetimes = Lifetimes(self.observations, self.events)
+        domain = CoverageDomain(BEGIN, END)
+        rows = []
+        for component in self.components:
+            name = component["component_id"]
+            if name in self.changes.get("omit_health", ()):
+                continue
+            binding = ProducerBinding(name, component["component"], name,
+                                      component["health"]["deadline_ns"],
+                                      next(a for a in self.assignments
+                                           if a["thread_id"] == self.producer_thread(component)))
+            if component["component"] == "collector":
+                rows += collector_health.intervals(
+                    collector_rows(self.changes.get("samples", COLLECTOR_SAMPLES)),
+                    self.changes.get("dropped", 0), binding,
+                    self.changes.get("transport_ok", True), domain)
+            elif component["component"] == "proxy":
+                rows += actor_health.decode_proxy(
+                    proxy_wire(self.changes.get("proxy_health", PROXY_HEALTH)), binding,
+                    PROXY_HEADER["run_id"], 0, lifetimes, domain)
+            else:
+                tgid, tid = next((t, i) for a, t, i, _, _, _ in TASKS if a == name)
+                rows += actor_health.decode_actor(
+                    wire(actor_frames(tgid, tid, component["component"],
+                                      fault=self.changes.get("actor_" + name))),
+                    binding, EPOCH, lifetimes, domain)
+        return rows
+
+    def producer_thread(self, component):
+        """The thread the producer declares it is, not the component's first.
+
+        The proxy's live wire on run-5 was written by tid 10003 -- the actor's
+        *second* thread -- so selecting the first would bind the journal to a
+        task that never wrote it.
+        """
+        if component["component"] == "proxy":
+            task = actor_health.producer_task(proxy_wire())
+            return next(a["thread_id"] for a in self.assignments
+                        if (a["identity"]["tgid"], a["identity"]["tid"]) == task)
+        return component["threads"][0]
+
+    def join(self, out, requests=()):
+        with JournalContext(out / "observations.jsonl") as journal:
+            for row in self.observations:
+                journal.put(row)
+        with JournalContext(out / "events.jsonl") as journal:
+            for row in self.events:
+                journal.put(row)
+        (out / "capture.json").write_text(json.dumps({"complete": True}), encoding="utf-8")
+        plan = {"begin_ns": BEGIN, "end_ns": END, "assignments": self.assignments,
+                "components": self.components}
+        return emit_joins(out, {"loss_free_observed": True}, plan, health=self.health(),
+                          requests=list(requests), live_journal=[{"kind": "replayed"}])
+
+
+def request(begin=BEGIN + 100_000_000, end=BEGIN + 200_000_000):
+    assignments, components = rosters()
+    return {"request_id": "r1", "begin_ns": begin, "end_ns": end,
+            "thread_ids": [a["thread_id"] for a in assignments],
+            "component_ids": [c["component_id"] for c in components]}
+
+
+class CanonicalRowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+
+    def join(self, requests=(request(),), **changes):
+        return Row(**changes).join(self.out, requests)
+
+    def a5_gaps(self, result):
+        return sorted({g["reason"] for g in result["gaps"]
+                       if g["reason"] in ("health-coverage-missing", "cpu-coverage-missing")})
+
+    def test_a_healthy_row_reaches_complete_component_health_with_no_a5_blocker(self):
+        result = self.join()
+        self.assertEqual(self.a5_gaps(result), [])
+        row, = result["requests"]
+        self.assertEqual(row["status"], "healthy")
+        self.assertEqual(row["health"], "healthy")
+        self.assertTrue(row["health_established"])
+        # Every component the contract names, including the two it is easiest
+        # to leave out.
+        self.assertEqual({c["component_id"]: c["health_state"] for c in row["components"]},
+                         {name: "healthy" for name in ("p", "slow", "v1", "v2", "bs", "bv1", "bv2",
+                                                       "collector")})
+        self.assertEqual({c["component"] for c in row["components"]},
+                         {"proxy", "generator", "backend", "collector"})
+        # And every declared thread is CPU-attributed, the peer proxy thread
+        # included -- nine threads against eight components.
+        self.assertEqual(len(row["threads"]), 9)
+        self.assertEqual(len(row["components"]), 8)
+        self.assertEqual(row["cpu_violations"], [])
+
+    def test_the_second_thread_of_the_proxy_owes_cpu_and_no_health_of_its_own(self):
+        result = self.join()
+        row, = result["requests"]
+        proxy_threads = [t for t in row["threads"] if t["component_id"] == "p"]
+        self.assertEqual(len(proxy_threads), 2)
+        self.assertTrue(all(t["cpu"] for t in proxy_threads))
+        self.assertEqual(len([c for c in row["components"] if c["component_id"] == "p"]), 1)
+
+    def test_the_proxy_wire_is_bound_to_the_thread_that_wrote_it(self):
+        rows = Row().health()
+        proxy = [r for r in rows if r["component_id"] == "p"]
+        self.assertEqual({r["thread_id"] for r in proxy}, {"p:10003"})
+
+    def test_a_component_with_no_producer_output_is_uncovered_not_healthy(self):
+        result = self.join(omit_health=("bv2",))
+        missing = [g for g in result["gaps"] if g["reason"] == "health-coverage-missing"]
+        self.assertEqual([(g["component_id"], g["begin_ns"], g["end_ns"]) for g in missing],
+                         [("bv2", BEGIN, END)])
+        joined, = result["requests"]
+        self.assertEqual(joined["status"], "unestablished")
+        self.assertEqual(next(c["health_state"] for c in joined["components"]
+                              if c["component_id"] == "bv2"), "unestablished")
+
+    def test_an_observed_error_makes_its_component_unhealthy_and_the_row_unhealthy(self):
+        errors = dict.fromkeys(ERRORS, 0)
+        errors["corruption"] = 1
+        # Frame 3 sits at BEGIN + 160 ms, inside the request being joined.
+        result = self.join(actor_v1=(3, {"kind": "error", "errors": errors}))
+        joined, = result["requests"]
+        self.assertEqual(next(c["health_state"] for c in joined["components"]
+                              if c["component_id"] == "v1"), "unhealthy")
+        self.assertEqual(joined["status"], "unhealthy")
+
+    def test_a_late_publication_is_unestablished_not_healthy(self):
+        # One 250 ms proxy gap against the declared 500 ms bound is punctual;
+        # dropping the middle triplet leaves a 500.2 ms gap, which is not.
+        thinned = [row for row in PROXY_HEALTH if not 2555282000000 < row[0] < 2555283000000]
+        result = self.join(proxy_health=thinned)
+        joined, = result["requests"]
+        self.assertEqual(next(c["health_state"] for c in joined["components"]
+                              if c["component_id"] == "p"), "unestablished")
+        self.assertEqual(joined["status"], "unestablished")
+        # And it is not reported as a fault, because silence is not one.
+        self.assertNotEqual(joined["health"], "unhealthy")
+
+    def test_a_health_row_whose_identity_is_not_the_declared_thread_is_rejected(self):
+        row = Row()
+        health = row.health()
+        for index, item in enumerate(health):
+            if item["component_id"] == "bs":
+                health[index] = {**item, "identity": identity(9999, 9999, 999999)}
+        with JournalContext(self.out / "observations.jsonl") as journal:
+            for entry in row.observations:
+                journal.put(entry)
+        with JournalContext(self.out / "events.jsonl") as journal:
+            for entry in row.events:
+                journal.put(entry)
+        (self.out / "capture.json").write_text(json.dumps({"complete": True}), encoding="utf-8")
+        plan = {"begin_ns": BEGIN, "end_ns": END, "assignments": row.assignments,
+                "components": row.components}
+        with self.assertRaisesRegex(ValueError, "unknown component/actor lifetime"):
+            emit_joins(self.out, {"loss_free_observed": True}, plan, health=health,
+                       requests=[request()], live_journal=[{"kind": "replayed"}])
+
+    def test_a_thread_with_no_scheduling_evidence_invalidates_the_row(self):
+        # Drop the parked backend from its CPU's chain: it is still declared,
+        # so it still owes coverage, and nothing observed it.
+        result = self.join(cpu_1=[9999, 10000])
+        self.assertIn("actor-scheduling-state-uncovered", [g["reason"] for g in result["gaps"]])
+        joined, = result["requests"]
+        self.assertEqual(joined["status"], "invalid")
+
+    def test_a_migration_inside_the_row_invalidates_it(self):
+        # The running backend is seen on CPU 2, which is not its assignment.
+        stray = switch(BEGIN + 10_000_000, 0, 9999, 2)
+        result = self.join(extra_events=[stray, switch(BEGIN + 11_000_000, 9999, 0, 2)])
+        self.assertIn("row-cpu-violation", [g["reason"] for g in result["gaps"]])
+        joined, = result["requests"]
+        self.assertEqual(joined["status"], "invalid")
+
+    def test_contradictory_external_evidence_destroys_the_claim(self):
+        # A process exit for the proxy's producer thread inside the span the
+        # journal covers: the health decode must refuse rather than admit it.
+        with self.assertRaisesRegex(ValueError, "contradicted"):
+            Row(extra_events=[process_exit(BEGIN + 1_000_000, 10002, 10003)]).health()
+
+    def test_a_dropped_collector_sample_leaves_the_collector_unestablished(self):
+        result = self.join(dropped=1)
+        joined, = result["requests"]
+        self.assertEqual(next(c["health_state"] for c in joined["components"]
+                              if c["component_id"] == "collector"), "unestablished")
+        self.assertEqual(joined["status"], "unestablished")
+
+    def test_lost_perf_transport_leaves_the_collector_unestablished(self):
+        result = self.join(transport_ok=False)
+        joined, = result["requests"]
+        self.assertEqual(next(c["health_state"] for c in joined["components"]
+                              if c["component_id"] == "collector"), "unestablished")
+
+    def test_the_persisted_row_names_both_rosters(self):
+        self.join()
+        joined = load_rows(self.out / "request-joins.jsonl")[0]
+        self.assertEqual(sorted(t["thread_id"] for t in joined["threads"])[:2],
+                         ["bs:9999", "bv1:10000"])
+        self.assertEqual(sorted(c["component_id"] for c in joined["components"])[0], "bs")
+
+
+if __name__ == "__main__":
+    unittest.main()

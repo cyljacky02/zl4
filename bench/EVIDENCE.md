@@ -1173,29 +1173,95 @@ named it. The raised message carries every finding's instant and source
 file/line, because the runner does not catch it and that message is the whole
 retained record of the denial reaching the A7 attempt.
 
-What this does not establish: no validation row, no A7 product decision, no
-measurement, and no positive health claim — actor intervals remain `unknown`
-absent a counter, so per-request component health stays `unestablished`
-however complete the coverage. Nor does unblocking the decode unblock the
-row: `join_request` keys health on an assignment's exact identity and
-iterates every assignment the plan enrols — one per thread of every actor,
-the proxy included, plus the collector — while `join_capture` decodes health only
-for non-proxy actors and only for the assignment matching
-`startswith(actor_id + ":")`, the actor's first TID. Every other assignment
-receives no health rows and contributes a full-row `health-coverage-missing`
-gap, so `blockers` cannot presently be empty on health grounds whatever a
-producer writes. That is a real remaining A5 gap, predating this change and
-neither widened nor closed by it. Whole-row CPU attribution is a separate
-obligation that `cpu_intervals` already carries over the same window and is
-untouched. The runner still selects an actor's assignment by
-`startswith(actor_id + ":")`, the actor's first TID rather than the one that
-wrote the journal; it fails loudly rather than silently and is left to its
-own change. And the proxy — the object under test, named alongside the
-generators and backends in §5 — is not decoded through this path at all:
-`join_capture` skips `role == "proxy"` and `decode_proxy` has no production
-caller, the proxy's evidence arriving as the A6 live journal instead. The
-coverage rules above therefore bind the actors this path decodes, not the
-proxy. That predates this change and is neither widened nor narrowed by it.
+What this does not establish: no validation row, no A7 product decision and no
+measurement. The four limitations this paragraph used to record next — that
+nothing could be `healthy`, that `blockers` could never be empty on health
+grounds, that a producer was selected by its actor's first TID, and that the
+proxy was not decoded through this path at all — are closed by the component
+split recorded below and in ADR-0027. Whole-row CPU attribution remains a
+separate obligation that `cpu_intervals` already carries over the same window
+and is untouched by either change. *(Amended 2026-09-15.)*
+
+### A5 component health: per component, against a precommitted bound
+
+ADR-0027 is the decision; this records what is instrumented. Two rosters are
+declared at arming and written to `join-plan.json` before the row opens: the
+**thread roster**, which owes running-CPU evidence for every actor thread
+across the whole row, and the **component roster**, which owes health for the
+proxy, each generator, each backend and the collector. Each component names
+the threads it owns and the single producer authorised to state its health —
+`actor-journal`, `proxy-live-journal` or `collector-sampler` — with the source
+file and the deadline. A health row naming a component or thread the plan did
+not declare raises; a component no producer covers is uncovered, which is the
+pre-existing blocking `health-coverage-missing` gap. A component with two
+threads owes one health stream, which is what the old join could not express
+and why `blockers` could never be empty.
+
+A positive claim is now possible, and it is an observation rather than the
+absence of one: an interval between two consecutive publications is `healthy`
+when the producer published again inside a bound the **plan precommitted**,
+and no unexpected error was observed across it. Punctuality is judged on the
+producer's own timestamps, never on the part of the interval that survived
+clipping at the row edge, and a late or missing publication is `unknown`, not
+a fault — an idle producer and a wedged one are indistinguishable from a wire.
+The deadline is per component kind and the plan must state all four; the
+runner supplies no default, because no measurement of an actor's publication
+interval exists. `health_intervals` enforces the shape of the claim: a
+`healthy` statement must name a declared component kind and must end at or
+before the deadline it cites.
+
+Three producers, one of them new twice over:
+
+- **Actors** publish their own journal. Its declared role must equal the
+  component's kind, so a backend's journal cannot be admitted as a
+  generator's health.
+- **The proxy** is decoded by `decode_proxy`, which until now had no
+  production caller. It reads `live-journal.bin` — the exact frozen bytes the
+  A6 read already archived — rather than a second independent freeze of
+  `worker-N.live`, which is still being appended to while the joins run; one
+  freeze, two consumers, and the health rows cite the archive A6 cites. The
+  object under test is unmodified: the bound it is judged against is the
+  plan's, not a promise added to its wire.
+- **The collector** replays `collector-health-source.jsonl`. It is the one
+  producer that declares its own cadence, so the plan's deadline for it is
+  checked *equal* to the `period_ns` every sample recorded rather than imposed
+  on it. It is also the one component whose lifetime is not externally
+  bracketed, because the sampler that would supply the bracket is the thing
+  being judged.
+
+The producer's assignment is selected by the identity the wire declares and
+required to be a declared thread of *that* component. On run-5 the proxy's
+live wire header reads `pid 10002, tid 10003` — the actor's **second** thread
+— so the previous `startswith(actor_id + ":")` selection was binding the
+journal to a task that never wrote it.
+
+**Measured, not predicted: the collector missed its own deadline almost
+everywhere.** On run-5's declared row `[2543609987690, 2553609987690)`, 375 of
+the 472 `collector-health-source.jsonl` samples ending inside it are late, by
+a median 5.5 s and a maximum 13.6 s, while the observed interval between
+samples is a median 10.0 ms against a declared 50 ms period. The cause is
+`capture.record` advancing its schedule by exactly one period per sample:
+`on_started()` runs the proxy creation, the byte-verified warmup and the 5 s
+settle synchronously inside the sampling loop — 13.6 s on that run — and the
+schedule then stays stale, reporting one interruption as hundreds of late
+samples. The schedule is now re-anchored to the end of the sample just taken.
+A sampler genuinely slower than its period still misses every deadline; the
+13.6 s hole itself still reads as one late sample and one `unknown` interval,
+and that interval ends before the row begins.
+
+Established in the suite, not on a host: `bench/collect/test_component_row.py`
+drives one canonical row — eight components and nine threads, proxy and
+collector included — through the real join and validation path and reaches
+`healthy` with an **empty** gap set, and holds the adversarial cases closed
+(missing coverage, an observed error, a late publication, an identity
+mismatch, an uncovered thread, a migration, contradictory external evidence, a
+dropped sample, lost transport). Its proxy health frames, collector samples
+and task identities are verbatim run-5 observations; its actor journals are
+constructed, because no acquisition has ever retained an actor `.health` file.
+**No component has been observed healthy on a real run**, the actor deadline
+has no measurement behind it, and the proxy's has exactly one host's worth:
+run-5's wire, maximum inter-publication gap 263.6 ms and p99 250.1 ms against
+a 250 ms ring wait timeout. One host is not a bound.
 
 ## Current Step 2B integration status
 

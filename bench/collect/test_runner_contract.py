@@ -84,9 +84,14 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     if operation != "capture":
         required = row_spec(workload)["required_evidence"] + [
             {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
-    plan = {"schema": "zl4-acquisition-plan", "version": 2, "operation": operation, "epoch": "0" * 32,
+    plan = {"schema": "zl4-acquisition-plan", "version": 3, "operation": operation, "epoch": "0" * 32,
             "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
+            # Precommitted responsiveness deadlines, one per component kind
+            # (ADR-0027). The collector's must equal its sampling period,
+            # which is the one bound a producer declares for itself.
+            "health_deadlines": {"proxy": 500_000_000, "generator": 250_000_000,
+                                 "backend": 250_000_000, "collector": 50_000_000},
             "validation": {"cli": "/opt/zl4-validation", "cli_sha256": CLI, "root": "/var/zl4-store",
                            "analyzer_source_commit": COMMIT,
                            "run": {"run_id": "0123456789abcdef0123456789abcdef",
