@@ -152,9 +152,12 @@ strength of that 72.5 ms maximum.
 already wrong when it was written. The 72.5 ms was read off a "punctual
 stretch" of run 5 selected after the fact: that same row's in-row
 completion-to-completion distribution has a maximum of 482.0 ms and breaches
-100 ms in 5 of 471 intervals, and its punctual maximum is 57.0 ms, so 72.5 ms
-is neither figure. Run 7 — the first row in which every non-proxy actor
-survived and published — reaches 1614.8 ms with a nearest-rank p99 of 246.4 ms,
+100 ms in 5 of 471 intervals, and its in-row punctual maximum is 57.0 ms, so
+72.5 ms is neither figure: the only 72.53 ms interval in that file ends 1.826 s
+*after* the row closes, so the bound governing the row was read off an interval
+outside it. Run 7 — the first row in which all six non-proxy actors published a
+substantial journal, though `bs` and `slow` still exit inside it — reaches
+1614.8 ms with a nearest-rank p99 of 246.4 ms,
 breaching 100 ms in 7 of 152 in-row intervals; the sampler is starved by the
 work it measures. The bound is **not** widened here: §9's rule is that a bound
 is not relaxed until the row passes, and run 7 is classified `invalid`. What
