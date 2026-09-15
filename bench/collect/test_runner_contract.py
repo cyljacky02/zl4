@@ -18,7 +18,10 @@ VICTIMS = {"size_bytes": 64, "connections": 16, "generators": 2, "generator_acto
            "closed_loop": True, "think_time_us": 0, "reconnect": "as_needed",
            "rotate_connections_for_first_samples": True, "min_first_exchanges": 100,
            "min_steady_exchanges": 10000, "per_request_deadline_ms": 100}
-FIN = {"request_bytes": 8388608, "initial_read_bytes": 131072, "pause_ms": 6000, "shutdown_write_required": True,
+# `pause_ms` outlasts the fixture's 10 s row. Run 7 declared 6000 against the
+# same row: the reader exited at +6.704 s and its own exit was the
+# `lifetime-barrier` that aborted the attempt.
+FIN = {"request_bytes": 8388608, "initial_read_bytes": 131072, "pause_ms": 12000, "shutdown_write_required": True,
        "require_eof": True, "backend_half_close": True, "slow_readers": 10, "slow_reader_generators": 1}
 
 
@@ -64,6 +67,12 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
             value.update(wire_id=wire_id, backend_id=backend_id or name, listener=backend_id or name)
             if role == "backend":
                 value.update(sha256=BACKEND, binary="backend", argv=["/opt/backend"])
+        if mode == "slow-reader":
+            # The stall is the reader's lifetime and the row is what it owes
+            # coverage over, so the declared stall outlasts the row.
+            value.update(argv=["/opt/bench", "slowread", backend_id or name,
+                               str(FIN["slow_readers"]), str(FIN["request_bytes"]),
+                               str(FIN["pause_ms"]), "fin"])
         if mode == "rr":
             value.update(payload_run_id=PAYLOAD[name],
                          argv=["/opt/bench", "rr", "127.0.0.1:1002", "8", "64", "10", "--request-evidence",
@@ -252,6 +261,61 @@ class RunnerContractTests(unittest.TestCase):
         broken = base()
         broken["health_periods"]["backend"] = 1
         self.rejects(broken, "declare a longer publication period")
+
+    def test_the_slow_reader_must_be_commissioned_to_outlast_the_row(self):
+        """Run 7's abort, made unconstructable at the plan gate.
+
+        The plan declared a 10 s coverage domain and commissioned `slowread
+        ... 6000 fin`. The reader exited at +6.704 s and its own exit was the
+        `lifetime-barrier` that denied the producer bracket and aborted the
+        attempt at `post-capture`. The canonical row is the coverage domain,
+        so a component commissioned to finish inside it contradicts the domain
+        rather than ending it (ADR-0026); the plan is refused instead.
+        """
+        plan = base()
+        self.assertIs(validate(plan), plan)
+        slow = next(a for a in plan["actors"] if a.get("mode") == "slow-reader")
+        row = plan["validation"]["row_specs"][plan["validation"]["row_ordinal"]]
+        readers = row["shape"]["workload"]["mixed"]["slow_readers"]
+        for label, stall in (("run 7's own value", 6000), ("exactly the row", 10_000)):
+            broken = base()
+            reader = next(a for a in broken["actors"] if a.get("mode") == "slow-reader")
+            reader["argv"] = list(reader["argv"])
+            reader["argv"][5] = str(stall)
+            spec = broken["validation"]["row_specs"][broken["validation"]["row_ordinal"]]
+            spec["shape"]["workload"]["mixed"]["slow_readers"]["pause_ms"] = stall
+            with self.subTest(label=label):
+                self.rejects(broken, "must outlast the row it covers")
+        for label, change in (("wrong connection count", (3, "11")),
+                              ("wrong request size", (4, "4096")),
+                              ("stall disagreeing with the row", (5, "20000"))):
+            broken = base()
+            reader = next(a for a in broken["actors"] if a.get("mode") == "slow-reader")
+            reader["argv"] = list(reader["argv"])
+            reader["argv"][change[0]] = change[1]
+            with self.subTest(label=label):
+                self.rejects(broken, "disagrees with the row's declared readers")
+        for label, argv in (
+                ("not slowread", ["/opt/bench", "rr", slow["listener"], "10", "8388608", "12000", "fin"]),
+                ("another listener", ["/opt/bench", "slowread", "elsewhere", "10", "8388608", "12000", "fin"]),
+                ("truncated", ["/opt/bench", "slowread", slow["listener"], "10", "8388608", "12000"])):
+            broken = base()
+            next(a for a in broken["actors"] if a.get("mode") == "slow-reader")["argv"] = argv
+            with self.subTest(label=label):
+                self.rejects(broken, "slow-reader argv must be")
+        for label, index, value in (("octal stall", 5, "012000"), ("signed count", 3, "+10")):
+            broken = base()
+            reader = next(a for a in broken["actors"] if a.get("mode") == "slow-reader")
+            reader["argv"] = list(reader["argv"])
+            reader["argv"][index] = value
+            with self.subTest(label=label):
+                self.rejects(broken, "canonical decimal integers")
+        broken = base()
+        reader = next(a for a in broken["actors"] if a.get("mode") == "slow-reader")
+        reader["argv"] = list(reader["argv"])
+        reader["argv"][6] = "drop"
+        self.rejects(broken, "end mode must be fin, rst or hold")
+        self.assertEqual(readers["pause_ms"], int(slow["argv"][5]))
 
     def test_the_deadline_ceiling_is_the_row_when_the_row_is_under_a_second(self):
         """The one-second ceiling and the row-relative one are separate

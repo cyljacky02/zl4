@@ -174,6 +174,17 @@ def rr_parameters(row_spec):
     return None
 
 
+def slow_reader_parameters(row_spec):
+    """The row's slow-reader parameters, whichever workload declares them."""
+    workload = row_spec["shape"]["workload"]
+    (tag, params), = workload.items()
+    if tag == "mixed":
+        return params.get("slow_readers")
+    if tag == "exhaustion":
+        return params["mixed"].get("slow_readers")
+    return None
+
+
 def rr_generator_ids(row_spec):
     """The row's precommitted RR generator actor keys, whichever workload reuses RR."""
     (tag, _), = row_spec["shape"]["workload"].items()
@@ -258,6 +269,7 @@ def validate(plan):
     try:
         tag, generator_ids = rr_generator_ids(row_spec)
         rr_params = rr_parameters(row_spec)
+        slow_params = slow_reader_parameters(row_spec)
         placement = row_spec["placement"]
         shape = row_spec["shape"]
         settle, duration, harness_deadline, warmups = (shape["settle_s"], shape["duration_s"],
@@ -389,6 +401,39 @@ def validate(plan):
                 raise ValueError("argv generator-id disagrees with wire_id: " + name)
         elif "payload_run_id" in actor:
             raise ValueError("only RR generators carry a payload identity")
+        if role == "generator" and actor.get("mode") == "slow-reader":
+            # bench slowread <[host:]port> <conns> <bytes> <stall_ms>
+            # <fin|rst|hold>, on the listener the actor itself declares rather
+            # than the victims' plan port.
+            if len(argv) != 7 or argv[1] != "slowread" or argv[2] != actor.get("listener"):
+                raise ValueError("slow-reader argv must be `slowread <[host:]port> <conns> <bytes>"
+                                 " <stall_ms> <mode>` on its declared listener: " + name)
+            if any(not (x.isascii() and x.isdigit() and str(int(x)) == x) for x in argv[3:6]):
+                raise ValueError("slow-reader positional arguments must be canonical decimal integers: " + name)
+            conns, size, stall_ms = int(argv[3]), int(argv[4]), int(argv[5])
+            if argv[6] not in ("fin", "rst", "hold"):
+                raise ValueError("slow-reader end mode must be fin, rst or hold: " + name)
+            # A recovery row commissions the same reader without declaring
+            # reader parameters of its own, so the agreement is checked where
+            # there is something to agree with. The span rule below needs only
+            # the row's duration and therefore holds for every row.
+            if slow_params is not None and (conns != slow_params["slow_readers"]
+                                            or size != slow_params["request_bytes"]
+                                            or stall_ms != slow_params["pause_ms"]):
+                raise ValueError("slow-reader argv disagrees with the row's declared readers: " + name)
+            # The canonical row is the coverage domain, not whatever the
+            # scenario happened to span (ADR-0026). A reader commissioned to
+            # finish inside the row contradicts the domain rather than ending
+            # it, and run 7 found that out the expensive way: `slowread ...
+            # 6000 fin` exited at +6.704 s of a 10 s row and its own exit was
+            # the `lifetime-barrier` that denied the producer bracket and
+            # aborted the attempt at `post-capture`. The stall is the reader's
+            # lifetime, so the plan must declare one that outlasts the row it
+            # is owed coverage over. It is necessary, not sufficient: the
+            # whole-row bracket is still demanded of the wire afterwards.
+            if stall_ms <= duration * 1000:
+                raise ValueError("the slow reader's declared stall must outlast the row it covers:"
+                                 " %d ms against a %d s row (%s)" % (stall_ms, duration, name))
     if sum(a["role"] == "proxy" for a in actors) != 1:
         raise ValueError("exactly one proxy worker required")
     proxy = next(a for a in actors if a["role"] == "proxy")

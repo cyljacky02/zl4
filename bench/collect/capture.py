@@ -33,10 +33,27 @@ REQUIRED = {
     "raw_syscalls:sys_enter": {"id", "args"},
     "raw_syscalls:sys_exit": {"id", "ret"},
 }
+# Probed so the host's capability is recorded in `environment.json`, and
+# deliberately NOT recorded: no join reads an io_uring tracepoint, and on run 7
+# the two of them were 775,000 of 1,637,399 decoded events -- 47% of the
+# transport's load -- while `perf record` lost 11.50% of 1,850,243 samples and
+# `whole_interval_coverage` stayed `incomplete`. Section 2 asks for the running
+# CPU of every actor thread across the whole row; that is the scheduler set.
+# Spending the ring on evidence nothing consumes, and losing the evidence the
+# row is owed, is the wrong trade. Adding one back means giving it a consumer.
 OPTIONAL = {
     "io_uring:io_uring_submit_req": {"ctx", "req", "user_data", "opcode"},
     "io_uring:io_uring_complete": {"ctx", "req", "user_data", "res", "cflags"},
 }
+RECORDED = REQUIRED
+# Per-CPU ring pages for `perf record -m`. Run 7 wrote 186.842 MB in about ten
+# seconds across eight CPUs with 1024 pages (4 MiB a CPU) and still lost
+# samples in bursts; the losses are bursty rather than a sustained
+# overrun, so the lever is depth. 4096 pages is 16 MiB a CPU, 128 MiB across
+# the contract's eight, which is four times the headroom on top of roughly
+# halving the volume. Neither number is measured under the new event set:
+# only a host run establishes whether the transport is loss-free.
+MMAP_PAGES = 4096
 PREREQUISITES = [
     "missing-audited-running-kernel-source-and-account-release-probe",
     "missing-usable-exact-binary-userspace-live-state-descriptor",
@@ -489,9 +506,10 @@ def environment(out, run=subprocess.run, which=shutil.which, system=platform.sys
 
 def record_command(report, out):
     command = [report["perf"], "record", "--all-cpus", "--clockid", "mono",
-               "--timestamp", "--sample-cpu", "-m", "1024", "-o", str(out / "perf.data")]
+               "--timestamp", "--sample-cpu", "-m", str(MMAP_PAGES),
+               "-o", str(out / "perf.data")]
     for event, spec in report["events"].items():
-        if spec["usable"]:
+        if event in RECORDED and spec["usable"]:
             command += ["-e", event]
             if event.startswith("raw_syscalls:"):
                 command += ["--filter", "id == %d" % report["setup_syscall"]]

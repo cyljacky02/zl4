@@ -1448,7 +1448,31 @@ the A6 event trace are both still per-operation, and the trace is the harder
 of the two: 640,944 records attempted in about three seconds against a 65,536
 ring is not a capacity problem that a larger ring solves.
 
-Whole-row CPU attribution remains unobtained: `capture.json` still reads
+Two harness changes follow from the last two findings, and neither is a
+measurement.
+
+The scenario now has to span the domain the plan declares, checked at the plan
+gate: a slow reader's `slowread <[host:]port> <conns> <bytes> <stall_ms>
+<mode>` must name its declared listener, agree with the row's declared reader
+parameters, and declare a stall strictly longer than the row. Run 7's
+`slowread ... 6000 fin` against a 10 s row is refused before anything starts,
+rather than aborting the attempt at `post-capture`. The FIN **backend** is not
+covered by it and is the open half: `bs` exited at +0.737 s because
+`fin_backend.pump` returns as soon as every connection has half-closed, which
+no argument changes. Either `bench` gains a commissioned lifetime for it or
+the contract needs an amendment saying what a backend that has finished its
+declared work owes for the rest of the row; the coverage gap stays blocking
+until one of those is decided.
+
+The perf transport now records only the events a join consumes. The two
+io_uring tracepoints were 775,000 of run 7's 1,637,399 decoded events -- 47%
+of the load -- and no join reads either; they are still probed, so the host's
+capability stays in `environment.json`, but they are not recorded. The
+per-CPU ring goes from 1024 pages to 4096, four times the depth on roughly
+half the volume. **Whether that is enough is unmeasured**: the losses were
+bursty, the arithmetic above is about averages, and only a host run
+establishes whether the transport is loss-free. Whole-row CPU attribution
+remains unobtained: `capture.json` still reads
 `initial_scheduling_state: missing` and `whole_interval_coverage: incomplete`,
 unchanged from run 5.
 

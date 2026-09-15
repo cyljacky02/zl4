@@ -166,11 +166,11 @@ why pairing is gone). `:405-428` carries the punctuality choice and the
 sticky-flag denial.
 
 The declaration: `bench/collect/runner.py:139-159` (the journal capacity, the
-frame ceiling, the cadence share and `cadence_budget`), `:207-220` (the plan
+frame ceiling, the cadence share and `cadence_budget`), `:219-231` (the plan
 gate: every wire producer kind, no looser than its deadline, and the collector
-absent), `:281-295` (the capacity model over the harness deadline plus
-settle), `:484-513` (`actor_argv`, the cadence beside the epoch),
-`:1120-1128` (the component roster carrying it) and `:1155-1161` (the
+absent), `:293-307` (the capacity model over the harness deadline plus
+settle), `:568-593` (`actor_argv`, the cadence beside the epoch),
+`:1165-1173` (the component roster carrying it) and `:1200-1206` (the
 collector's, carrying `None`). `bench/collect/joins.py:84-98` (the same gate
 at the join plan, beside the row window).
 
