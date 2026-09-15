@@ -1,4 +1,4 @@
-//! worker.zig â€” one shared-nothing worker: one io_uring, one buffer pool, one
+//! worker.zig — one shared-nothing worker: one io_uring, one buffer pool, one
 //! connection table, one CPU.
 //!
 //! Nothing on the data path is shared between workers except a handful of
@@ -88,12 +88,12 @@ pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
 
 /// The lifetime machinery's second line of defence firing: a completion named
 /// an object that is no longer the one it was submitted against. Only
-/// reachable if a submission escaped reference counting, so it is counted â€”
+/// reachable if a submission escaped reference counting, so it is counted —
 /// checked free-first, because a free bumps the generation too and testing
 /// the generation first would fold both events into one. `stale_free` is a
 /// completion for an object back on the freelist: an operation that outlived
 /// its free. `stale_gen` is a completion from an earlier life of a slot that
-/// is live again â€” the pool's LIFO freelist makes that the likely case, which
+/// is live again — the pool's LIFO freelist makes that the likely case, which
 /// is exactly why the generation field is load-bearing. Both must stay zero.
 pub fn noteStale(w: *Worker, comptime noun: []const u8, idx: u32, ud: UD, obj_gen: u16, obj_free: bool, state_name: []const u8) void {
     if (obj_free) w.stats.stale_free.inc() else w.stats.stale_gen.inc();
@@ -104,8 +104,8 @@ pub fn noteStale(w: *Worker, comptime noun: []const u8, idx: u32, ud: UD, obj_ge
 
 /// True for the errnos that mean "the peer went away", as distinct from "an
 /// operation failed unexpectedly". A client that vanishes mid-relay is routine
-/// at any scale â€” every abandoned connection produces one of these on the next
-/// receive, send or accept â€” so counting them as I/O errors makes `io_errors`
+/// at any scale — every abandoned connection produces one of these on the next
+/// receive, send or accept — so counting them as I/O errors makes `io_errors`
 /// useless for alerting. These four are counted as `peer_resets` instead.
 pub inline fn isPeerAbort(e: linux.E) bool {
     return switch (e) {
@@ -124,7 +124,7 @@ pub const Shared = struct {
     groups: []upstream.Group,
     /// Pre-rendered kernel sockaddrs, indexed by global server id. The kernel
     /// dereferences these during IORING_OP_CONNECT, so they must outlive every
-    /// request â€” making them immutable process-global state is the cheapest
+    /// request — making them immutable process-global state is the cheapest
     /// way to guarantee that.
     backend_sa: []posix.sockaddr.storage,
     backend_salen: []linux.socklen_t,
@@ -219,7 +219,7 @@ pub const Worker = struct {
     /// `napi_tracking static`: the NAPI ids this worker has registered with
     /// its ring, deduped so each accept costs one array scan and no syscall
     /// once the box's queues are known. 32 slots outlasts any NIC the fleet
-    /// has seen (virtio-net: 1â€“2 RX queues); a full array logs once and
+    /// has seen (virtio-net: 1–2 RX queues); a full array logs once and
     /// stops adding rather than churning.
     napi_static: bool = false,
     napi_ids: [32]u32 = undefined,
@@ -253,7 +253,7 @@ pub const Worker = struct {
     /// The sockets are bound here rather than on the worker's own thread
     /// because a `SO_REUSEPORT` group orders its sockets by bind order, and
     /// that order is the only handle anything has on which worker owns which
-    /// group slot. Bound from the workers themselves â€” as this used to be â€”
+    /// group slot. Bound from the workers themselves — as this used to be —
     /// the order was whatever the scheduler produced, so slot *i* belonged to
     /// an arbitrary worker. Bound from the loop that spawns them, group slot
     /// *i* belongs to worker *i*.
@@ -262,7 +262,7 @@ pub const Worker = struct {
     /// returns `raw_smp_processor_id()` and the kernel indexes the group with
     /// it. Note what this does NOT establish. Steering reaches the worker
     /// already running on that CPU only if worker *i* is in fact on CPU *i*,
-    /// which needs `affinity on` and no more workers than CPUs â€” `main`
+    /// which needs `affinity on` and no more workers than CPUs — `main`
     /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
     /// correspondence breaks. Ordering the group is necessary for steering to
     /// be correct, not sufficient. `main` attaches the program only behind
@@ -314,12 +314,12 @@ pub const Worker = struct {
 
     /// Called on the worker's own thread. IORING_SETUP_SINGLE_ISSUER binds the
     /// ring to the task that created it, and DEFER_TASKRUN requires the waiter
-    /// to be that same task â€” so the ring, and every allocation it will touch,
+    /// to be that same task — so the ring, and every allocation it will touch,
     /// is set up here rather than by the parent.
     pub fn init(self: *Worker) !void {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
-        // on CPU i, and `affinity on` is a request rather than a guarantee â€”
+        // on CPU i, and `affinity on` is a request rather than a guarantee —
         // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
@@ -401,7 +401,7 @@ pub const Worker = struct {
         const lp: [*]Listener = @ptrCast(@alignCast(self.listeners_mem.ptr));
         self.listeners = lp[0..cfg.listeners.len];
 
-        // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 â€” a
+        // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 — a
         // real descriptor, not the -1 the field defaults to. Give every entry
         // its defaults before anything below can fail, so an error partway
         // through cannot leave `deinit` closing stdin.
@@ -738,7 +738,7 @@ pub const Worker = struct {
     /// Remove every parked entry naming `ci` before its slot is recycled.
     /// The list is singly linked *through the connections themselves*, so a
     /// freed slot's zeroed link would truncate the chain and strand every
-    /// entry behind it with `in_rearm` still set â€” never re-armed, never
+    /// entry behind it with `in_rearm` still set — never re-armed, never
     /// re-parkable. ADR-0007 learned the same lesson for the timer wheel;
     /// the close path is cold, so a walk is the cheap correct answer here.
     pub fn unparkConn(self: *Worker, ci: u32) void {
@@ -831,7 +831,7 @@ pub const Worker = struct {
             // Re-arm buffer-starved receives only once the ring has real
             // headroom: re-arming into a still-dry arena completes ENOBUFS
             // and re-parks, one no-op submission and completion per parked
-            // connection per loop â€” ~100k/s of pure spin derived from
+            // connection per loop — ~100k/s of pure spin derived from
             // ADR-0017's exhaustion window (#28). `starved()` exists for
             // exactly this judgement. Every availability increase passes
             // through a flush, so a skipped re-arm is always retried on the
@@ -861,7 +861,7 @@ pub const Worker = struct {
     /// buffer occupies that buffer from the moment `copy_cqes` returned, not
     /// from the moment it is dispatched. The census is therefore sampled
     /// before any dispatch in the batch, because that instant is the batch's
-    /// physical-occupancy maximum â€” dispatch only trades intake for
+    /// physical-occupancy maximum — dispatch only trades intake for
     /// ownership. A copied batch must not be dispatched any other way, or its
     /// buffers stay invisible to occupancy accounting.
     pub fn dispatchBatch(self: *Worker, cqes: []const linux.io_uring_cqe) void {
@@ -970,7 +970,7 @@ pub const Worker = struct {
     /// every accept and successful upstream connect; after the first
     /// connection per RX queue this is one getsockopt plus an array scan,
     /// and on a device that never sets `sk_napi_id` (loopback) it registers
-    /// nothing at all â€” `zl4_napi_ids_tracked` staying zero is the visible
+    /// nothing at all — `zl4_napi_ids_tracked` staying zero is the visible
     /// form of that. A registered id is never deleted: a stale one after a
     /// queue reconfiguration is a silent no-op in the kernel's busy loop.
     pub fn noteNapiId(self: *Worker, fd: sys.fd_t) void {

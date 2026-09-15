@@ -1439,7 +1439,7 @@ its proxy published 120 health frames inside its row against run 7's 201,646,
 a rate difference of three orders of magnitude at identical code.
 
 The reader compounded it. `record_sequence` is written from
-`recorder.attempted` (`src/evidence_linux.zig:354`) and counts *attempts*,
+`recorder.attempted` (`src/evidence_linux.zig:400`) and counts *attempts*,
 while `validate` counted the `event` frames actually committed and required
 the two equal — a loss-free assertion stated in the voice of an identity
 check, so the row reported `health identity/sequence` and named the wrong
