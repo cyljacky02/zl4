@@ -125,6 +125,15 @@ pub fn build(b: *std.Build) void {
     const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
     test_step.dependOn(evidence_test_step);
     evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
+    const codec_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/evidence_codec.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const codec_run = b.addRunArtifact(codec_tests);
+    codec_run.addFileInput(b.path("bench/collect/fixtures/evidence_codec_v1.json"));
+    codec_run.setCwd(b.path(".")); // paired literal fixtures belong to this checkout
+    evidence_test_step.dependOn(&codec_run.step);
     const request_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/request_evidence.zig"),
         .target = b.graph.host,
