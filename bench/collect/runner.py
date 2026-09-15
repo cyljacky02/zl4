@@ -43,7 +43,7 @@ from actor_health import (read as read_health, decode_actor, decode_proxy, produ
                           CoverageDomain, ProducerBinding)
 import collector_health
 from intervals import Lifetimes
-from joins import emit_joins, load_rows
+from joins import HEALTH_PRODUCERS, emit_joins, load_rows
 from live_journal import read as read_live, lifecycle as live_lifecycle
 from host_reference import HmacSigner, verify as verify_reference, _unique_object
 from reference_session import prepare, request_attestation
@@ -55,12 +55,13 @@ OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
 CONTRACT_CPUS = {"proxy": 0, "backend": 1, "generator": 2}
-# Every component kind the contract's section 5 names owes health, so every
-# one of them must carry a precommitted responsiveness deadline in the plan.
-# No default is supplied: no measurement of an actor's publication interval
+# Every component kind the contract's section 5 names owes health, so every one
+# of them must carry a precommitted responsiveness deadline in the plan. No
+# default is supplied: no measurement of an actor's publication interval
 # exists, and inventing one here would be the harness deciding an acceptance
-# criterion for itself (ADR-0027).
-COMPONENT_KINDS = ("proxy", "generator", "backend", "collector")
+# criterion for itself (ADR-0027). The kinds are read off the producer table
+# rather than restated, so the two cannot drift apart.
+COMPONENT_KINDS = tuple(HEALTH_PRODUCERS)
 CONTRACT_PLACEMENT = {"proxy_cpu": 0, "backend_cpu": 1, "generator_cpu": 2, "collector_cpu": 3}
 RUNNER_SUMMARY = "acquisition-result.json"
 A7_INPUTS = "a7-inputs"
@@ -162,9 +163,17 @@ def validate(plan):
     if plan.get("collector_cpu") != 3:
         raise ValueError("contract collector CPU must be 3")
     deadlines = plan.get("health_deadlines")
+    # The bound is precommitted, but "precommitted" is not "any value the plan
+    # likes". A bound at or above the row lets a single pair of publications
+    # span the whole thing and read `healthy`, which is the favourable reading
+    # this criterion exists to prevent. The ceiling is the contract's own
+    # number: section 5 fails any request at or above one second, so a
+    # component silent for a second cannot be called responsive.
     if (not isinstance(deadlines, dict) or set(deadlines) != set(COMPONENT_KINDS)
-            or any(type(v) is not int or not 0 < v <= 60_000_000_000 for v in deadlines.values())):
-        raise ValueError("every component kind must precommit a responsiveness deadline")
+            or any(type(v) is not int or not 0 < v <= 1_000_000_000
+                   or v >= int(plan["measure_s"] * 1e9) for v in deadlines.values())):
+        raise ValueError("every component kind must precommit a responsiveness deadline"
+                         " under one second and shorter than the row")
     if type(plan.get("port")) is not int or not 1 <= plan["port"] <= 65535:
         raise ValueError("service port required")
     warmup = plan.get("warmup_hex")

@@ -26,8 +26,10 @@ _Avoid_: TID (that is one field of the identity, not the thing)
 **Thread roster**:
 The plan's complete set of actor threads, fixed at arming. CPU evidence is owed
 for every entry across the whole declared row; a missing or migrating thread
-makes the row invalid.
-_Avoid_: assignments (the field name; the concept is the roster)
+makes the row invalid. Serialized in the join plan as `assignments`, because
+each entry also carries the thread's CPU assignment; the roster is the
+concept, and an individual entry is an actor thread, never a component.
+_Avoid_: calling one entry "an assignment" when what is meant is a component
 
 **Component**:
 One logical participant in a request — the proxy, a generator, a backend or the

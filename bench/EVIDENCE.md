@@ -1222,12 +1222,15 @@ Three producers, one of them new twice over:
   freeze, two consumers, and the health rows cite the archive A6 cites. The
   object under test is unmodified: the bound it is judged against is the
   plan's, not a promise added to its wire.
-- **The collector** replays `collector-health-source.jsonl`. It is the one
-  producer that declares its own cadence, so the plan's deadline for it is
-  checked *equal* to the `period_ns` every sample recorded rather than imposed
-  on it. It is also the one component whose lifetime is not externally
-  bracketed, because the sampler that would supply the bracket is the thing
-  being judged.
+- **The collector** replays `collector-health-source.jsonl`. Its deadline is
+  the plan's, like every other component's, and the check that it equals the
+  `period_ns` every sample recorded is a consistency check rather than an
+  independent verification: the runner passes that same value into
+  `capture.record`, so in the production path the two agree by construction.
+  What the check catches is a source file some other run wrote, or a future
+  divergence between the plumbing and the plan. The collector is also the one
+  component whose lifetime is not externally bracketed, because the sampler
+  that would supply the bracket is the thing being judged.
 
 The producer's assignment is selected by the identity the wire declares and
 required to be a declared thread of *that* component. On run-5 the proxy's
@@ -1241,10 +1244,11 @@ the 472 `collector-health-source.jsonl` samples ending inside it are late, by
 a median 5.5 s and a maximum 13.6 s, while the observed interval between
 samples is a median 10.0 ms against a declared 50 ms period. The cause is
 `capture.record` advancing its schedule by exactly one period per sample:
-`on_started()` runs the proxy creation, the byte-verified warmup and the 5 s
-settle synchronously inside the sampling loop — 13.6 s on that run — and the
-schedule then stays stale, reporting one interruption as hundreds of late
-samples. The schedule is now re-anchored to the end of the sample just taken.
+`record` calls `on_started()` synchronously after arming the schedule and
+before entering its polling loop, and that callback runs the proxy creation,
+the byte-verified warmup and the 5 s settle — 13.6 s on that run — so no
+sample is taken across it and the schedule then stays stale, reporting one
+interruption as hundreds of late samples. The schedule is now re-anchored to the end of the sample just taken.
 A sampler genuinely slower than its period still misses every deadline; the
 13.6 s hole itself still reads as one late sample and one `unknown` interval,
 and that interval ends before the row begins.

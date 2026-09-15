@@ -50,9 +50,10 @@ class CollectorHealthTests(unittest.TestCase):
         self.assertEqual(intervals(h.rows, 1, binding(), True, DOMAIN)[0]["state"], "unknown")
 
     def test_the_declared_deadline_must_be_the_period_the_sampler_recorded(self):
-        """The collector is the one producer that declares its own bound, so
-        the plan's value is checked against it rather than imposed on it. A
-        mismatch would judge the sampler against a cadence it never kept."""
+        """A consistency check, not an independent verification: the runner
+        configures the sampler from this same value, so in production the two
+        agree by construction. What it catches is a source file some other run
+        wrote, judged against a cadence its sampler never kept."""
         h = CollectorHealth(10)
         h.sample(0, 0, 5, 1)
         h.sample(5, 5, 10, 1)

@@ -4,11 +4,15 @@ The scheduled cadence is declared before collection. Late sampling remains raw
 and retracts healthy attribution; perf transport health is a separate required
 input. Neither a heartbeat nor a live PID is translated into component health.
 
-The collector is the one component whose producer declares its own bound, so
-the plan's responsiveness deadline for it is *checked equal* to the period
-every sample recorded rather than imposed on it (ADR-0027). It is also the one
-component whose lifetime is not externally bracketed, because the sampler that
-would supply the bracket is the thing being judged; see the ADR.
+The collector's deadline is the plan's, like every other component's; it is
+simply the one producer that stamps the bound it was given onto each
+observation. Checking that the stamped period equals the plan's is a
+consistency check, not an independent verification -- the runner configures
+`capture.record` from that same value -- and it catches a source file some
+other run wrote or a future divergence between plumbing and plan (ADR-0027).
+The collector is also the one component whose lifetime is not externally
+bracketed, because the sampler that would supply the bracket is the thing
+being judged; see the ADR.
 """
 SOURCE = "collector-health-source.jsonl"
 
@@ -59,8 +63,9 @@ def intervals(rows, dropped, binding, transport_ok, domain, source=SOURCE):
 
     Every row must state the cadence the plan declared and the deadline that
     cadence implies. A row that does not is a fault rather than a skipped
-    sample: the statement would otherwise be made against a bound nobody
-    committed to, which is the whole basis of the positive claim.
+    sample: it was written by some other run's sampler, or by one the plan did
+    not configure, and either way the statement would be made against a bound
+    nobody committed to -- which is the whole basis of the positive claim.
 
     The domain is applied when the interval is built, not afterwards, for the
     same reason `actor_health._intervals` applies it there (ADR-0026) --
