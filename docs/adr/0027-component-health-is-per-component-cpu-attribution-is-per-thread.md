@@ -253,9 +253,9 @@ rosters), `:52` (`CpuObservation.thread_id`), `:64`
 (`HealthInterval.component_id`), `:92-116` (`_cover`, keyed on component id
 and kind), `:145-155` (CPU completeness per declared thread) and `:26-30` (the
 `Component` enum, which the join now keys on rather than bypassing).
-`bench/collect/intervals.py:568` (`join_request(request, threads, components,
-...)`), `:587-599` (the shared `cover` helper), `:607-612` (CPU per thread),
-`:613-619` (health per component), `:539-565` (`relevant_gap` over both
+`bench/collect/intervals.py:569` (`join_request(request, threads, components,
+...)`), `:588-600` (the shared `cover` helper), `:608-613` (CPU per thread),
+`:614-620` (health per component), `:540-566` (`relevant_gap` over both
 populations).
 
 The declaration: `bench/collect/joins.py:18-19` (`HEALTH_PRODUCERS`, the one
@@ -266,13 +266,13 @@ producer/source/deadline per component, every thread claimed by exactly one
 component and agreeing that it is, `:92-94`), `:172-184` (a health row must
 name a declared component and one of *its* threads) and `:196-202` (a request
 may narrow neither roster).
-`bench/collect/rr_source.py:74-75` (the producer emits both complete rosters).
+`bench/collect/rr_source.py:84-85` (the producer emits both complete rosters).
 `bench/collect/runner.py:64` (`COMPONENT_KINDS`, read off the producer table
 so the two cannot drift) with `:68-71` (`HEALTH_SOURCES`, beside it for the
 same reason), `:172-183` (every kind must precommit a deadline under one
-second and shorter than the row), `:1017-1038` (the thread and component
-rosters built at arming), `:1061-1071` (the collector's, every thread it has)
-and `:1080-1083` (both written to `join-plan.json` before the row opens).
+second and shorter than the row), `:1045-1066` (the thread and component
+rosters built at arming), `:1089-1099` (the collector's, every thread it has)
+and `:1108-1111` (both written to `join-plan.json` before the row opens).
 
 The positive claim: `bench/collect/actor_health.py:195-235`
 (`ProducerBinding` -- the declared component, its precommitted bound, and the
@@ -292,13 +292,14 @@ called at `:555`, after the schedule is armed and before the polling loop at
 
 The producer-to-component mapping:
 `bench/collect/actor_health.py:393-413` (`producer_task`, the task the wire
-declares), `bench/collect/runner.py:679-707` (`component_binding`: it must be
+declares), `bench/collect/runner.py:689-717` (`component_binding`: it must be
 a declared thread of *this* component, and a producer with no wire binds the
-thread group leader), `:710-737` (dispatch over the declared producer; an
-unknown one raises at `:737`), `:731` (the proxy read as a frozen file from
-`live-journal.bin`, the archive the A6 read at `:766` wrote), `:774-781` (the
-row must declare every kind §5 names) and `:783-798` (an absent declared
-source is a note, left to the coverage gap).
+thread group leader), `:720-747` (dispatch over the declared producer; an
+unknown one raises at `:747`), `:741` (the proxy read as a frozen file from
+`live-journal.bin`, the archive the A6 read at `:776` wrote), `:784-790` (the
+row must declare every kind §5 names) and `:799-821` (an absent declared
+source is a note or, when A6 rejected the wire, a retraction -- both left to
+the coverage gap).
 `bench/collect/actor_health.py:441` (the actor wire's own role must be the
 component's kind) and `:482-491` (only the proxy component may be stated by
 the live wire).
