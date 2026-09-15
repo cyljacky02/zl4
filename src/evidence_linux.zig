@@ -6,6 +6,7 @@ const sys = @import("sys.zig");
 const evidence = @import("evidence.zig");
 const linux = sys.linux;
 const live = @import("evidence_live.zig");
+const cancellation = @import("evidence_cancel.zig");
 
 const enabled = @import("build_options").evidence_events != 0;
 
@@ -249,6 +250,7 @@ pub fn publishStartup(directory: []const u8) ?evidence.RunId {
 
 pub const Trace = struct {
     recorder: evidence.Recorder = .{},
+    cancels: cancellation.Ledger = .{},
     /// The only topology: two setup attempts and the worker-thread exit.
     snapshots: [3]evidence.Snapshot = undefined,
     setup_attempts: u8 = 0,
@@ -280,12 +282,16 @@ pub const Trace = struct {
         if (linux.errno(rc) != .SUCCESS) return error.EvidenceOpenFailed;
         const fd: sys.fd_t = @intCast(rc);
         errdefer sys.closeFd(fd);
-        const bytes = try std.math.mul(usize, capacity, @sizeOf(evidence.Record));
+        const record_bytes = try std.math.mul(usize, capacity, @sizeOf(evidence.Record));
+        const cancel_offset = std.mem.alignForward(usize, record_bytes, @alignOf(cancellation.Entry));
+        const bytes = try std.math.add(usize, cancel_offset, try cancellation.Ledger.storageBytes(capacity));
         const mem = try sys.mapAnon(bytes);
         errdefer sys.unmap(mem);
-        const journal = try live.Journal.init(directory, worker, capacity);
         const records: [*]evidence.Record = @ptrCast(@alignCast(mem.ptr));
-        return .{ .recorder = evidence.Recorder.init(worker, records[0..capacity]), .mem = mem, .fd = fd, .journal = journal };
+        const entries: [*]cancellation.Entry = @ptrCast(@alignCast(mem.ptr + cancel_offset));
+        const cancels = try cancellation.Ledger.init(entries[0..capacity]);
+        const journal = try live.Journal.init(directory, worker, capacity);
+        return .{ .recorder = evidence.Recorder.init(worker, records[0..capacity]), .cancels = cancels, .mem = mem, .fd = fd, .journal = journal };
     }
 
     pub inline fn record(self: *Trace, event: evidence.Event) ?u64 {
@@ -294,10 +300,50 @@ pub const Trace = struct {
         return sequence;
     }
 
-    /// cancelCompleted records internally: funnel both paths through the same
-    /// cursor so every retained Record is exported once, including cancel CQEs.
-    pub fn cancelCompleted(self: *Trace, submission: u64, result: i32, flags: u32) ?u64 {
-        const sequence = self.recorder.cancelCompleted(nowNs(), submission, result, flags);
+    pub const CancelSubmission = struct { sequence: u64, token: u56 };
+
+    /// The SQE is prepared but not submitted yet. Losing correlation never
+    /// changes cancellation behavior: the caller leaves its completion ignored,
+    /// while the recorder failure becomes sticky before returning.
+    pub fn cancelSubmitted(self: *Trace, event: evidence.Event, comptime operation: u6) ?CancelSubmission {
+        std.debug.assert(event.kind == .cancel_submitted and event.target_user_data != null);
+        if (!self.recorder.enabled) return null;
+        const sequence = std.math.add(u64, self.recorder.attempted, 1) catch {
+            self.recorder.uncorrelated_cancels += 1;
+            self.publishRetained();
+            return null;
+        };
+        var submitted = event;
+        const token = self.cancels.reserve(sequence, .{
+            .target_user_data = event.target_user_data.?,
+            .connection = event.connection,
+            .generation = event.generation,
+            .direction = event.direction,
+            .slot = event.slot,
+        }) catch {
+            submitted.user_data = 0; // caller preserves its ignore completion tag
+            _ = self.recorder.record(nowNs(), submitted);
+            self.recorder.uncorrelated_cancels += 1;
+            self.publishRetained();
+            return null;
+        };
+        // Retain the exact SQE tag BEFORE it can reach the kernel. After a hard
+        // stop, a raw CQE can still be joined without the in-memory ledger.
+        submitted.user_data = cancellation.userData(token, operation);
+        if (self.recorder.record(nowNs(), submitted) == null) {
+            _ = self.cancels.complete(token) catch unreachable; // never issued
+            self.publishRetained();
+            return null;
+        }
+        self.publishRetained();
+        return .{ .sequence = sequence, .token = token };
+    }
+
+    /// Only the matching incarnation consumes an owner. Recording loss remains
+    /// explicit even after the observed cancel CQE retires its ledger entry.
+    pub fn cancelCompleted(self: *Trace, token: u56, result: i32, flags: u32) ?u64 {
+        const correlation = self.cancels.complete(token) catch null;
+        const sequence = self.recorder.cancelCompleted(nowNs(), correlation, result, flags);
         self.publishRetained();
         return sequence;
     }
@@ -400,6 +446,7 @@ pub const Trace = struct {
             sys.unmap(self.mem);
             self.mem = &.{};
             self.recorder = .{};
+            self.cancels = .{};
         }
         self.recorder.snapshots = &self.snapshots;
         self.publishRetained();
@@ -591,8 +638,8 @@ test "live Trace pending record and setup survive owning child SIGKILL without r
         trace.snapshots[0] = captured.snapshot;
         _ = trace.record(.{ .kind = .ring_setup_attempt, .snapshot_id = 0 });
         _ = trace.record(.{ .kind = .worker_ready });
-        const submitted = trace.record(.{ .kind = .cancel_submitted, .target_user_data = 123 }).?;
-        _ = trace.cancelCompleted(submitted, -2, 0);
+        const submitted = trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = 123 }, 13).?;
+        _ = trace.cancelCompleted(submitted.token, -2, 0);
         _ = trace.record(.{ .kind = .send_state_settled, .connection = 19, .generation = 37, .direction = 1, .slot = 3, .zc_pending = 8, .zc_failed = 0, .zc_pin = 8, .buffer_id = 4, .partial_prefix_bytes = 32, .refs = 2 });
         if (trace.failed) linux.exit_group(102);
         if (linux.write(pipe[1], "R", 1) != 1) linux.exit_group(103);

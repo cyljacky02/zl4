@@ -1,4 +1,4 @@
-//! worker.zig — one shared-nothing worker: one io_uring, one buffer pool, one
+//! worker.zig â€” one shared-nothing worker: one io_uring, one buffer pool, one
 //! connection table, one CPU.
 //!
 //! Nothing on the data path is shared between workers except a handful of
@@ -63,6 +63,15 @@ pub const UD = packed struct(u64) {
     pub inline fn unpack(v: u64) UD {
         return @bitCast(v);
     }
+
+    pub fn cancel(token: u56) UD {
+        return UD.unpack(@import("evidence_cancel.zig").userData(token, @intFromEnum(Op.evidence_cancel)));
+    }
+
+    pub fn cancelToken(self: UD) ?u56 {
+        if (self.op != .evidence_cancel or self.dir != 0 or self._rsv != 0) return null;
+        return @as(u56, self.idx) | (@as(u56, self.gen) << 24) | (@as(u56, self.aux) << 40);
+    }
 };
 
 pub const SHUT_WR: u32 = 1;
@@ -79,12 +88,12 @@ pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
 
 /// The lifetime machinery's second line of defence firing: a completion named
 /// an object that is no longer the one it was submitted against. Only
-/// reachable if a submission escaped reference counting, so it is counted —
+/// reachable if a submission escaped reference counting, so it is counted â€”
 /// checked free-first, because a free bumps the generation too and testing
 /// the generation first would fold both events into one. `stale_free` is a
 /// completion for an object back on the freelist: an operation that outlived
 /// its free. `stale_gen` is a completion from an earlier life of a slot that
-/// is live again — the pool's LIFO freelist makes that the likely case, which
+/// is live again â€” the pool's LIFO freelist makes that the likely case, which
 /// is exactly why the generation field is load-bearing. Both must stay zero.
 pub fn noteStale(w: *Worker, comptime noun: []const u8, idx: u32, ud: UD, obj_gen: u16, obj_free: bool, state_name: []const u8) void {
     if (obj_free) w.stats.stale_free.inc() else w.stats.stale_gen.inc();
@@ -95,8 +104,8 @@ pub fn noteStale(w: *Worker, comptime noun: []const u8, idx: u32, ud: UD, obj_ge
 
 /// True for the errnos that mean "the peer went away", as distinct from "an
 /// operation failed unexpectedly". A client that vanishes mid-relay is routine
-/// at any scale — every abandoned connection produces one of these on the next
-/// receive, send or accept — so counting them as I/O errors makes `io_errors`
+/// at any scale â€” every abandoned connection produces one of these on the next
+/// receive, send or accept â€” so counting them as I/O errors makes `io_errors`
 /// useless for alerting. These four are counted as `peer_resets` instead.
 pub inline fn isPeerAbort(e: linux.E) bool {
     return switch (e) {
@@ -115,7 +124,7 @@ pub const Shared = struct {
     groups: []upstream.Group,
     /// Pre-rendered kernel sockaddrs, indexed by global server id. The kernel
     /// dereferences these during IORING_OP_CONNECT, so they must outlive every
-    /// request — making them immutable process-global state is the cheapest
+    /// request â€” making them immutable process-global state is the cheapest
     /// way to guarantee that.
     backend_sa: []posix.sockaddr.storage,
     backend_salen: []linux.socklen_t,
@@ -210,7 +219,7 @@ pub const Worker = struct {
     /// `napi_tracking static`: the NAPI ids this worker has registered with
     /// its ring, deduped so each accept costs one array scan and no syscall
     /// once the box's queues are known. 32 slots outlasts any NIC the fleet
-    /// has seen (virtio-net: 1–2 RX queues); a full array logs once and
+    /// has seen (virtio-net: 1â€“2 RX queues); a full array logs once and
     /// stops adding rather than churning.
     napi_static: bool = false,
     napi_ids: [32]u32 = undefined,
@@ -244,7 +253,7 @@ pub const Worker = struct {
     /// The sockets are bound here rather than on the worker's own thread
     /// because a `SO_REUSEPORT` group orders its sockets by bind order, and
     /// that order is the only handle anything has on which worker owns which
-    /// group slot. Bound from the workers themselves — as this used to be —
+    /// group slot. Bound from the workers themselves â€” as this used to be â€”
     /// the order was whatever the scheduler produced, so slot *i* belonged to
     /// an arbitrary worker. Bound from the loop that spawns them, group slot
     /// *i* belongs to worker *i*.
@@ -253,7 +262,7 @@ pub const Worker = struct {
     /// returns `raw_smp_processor_id()` and the kernel indexes the group with
     /// it. Note what this does NOT establish. Steering reaches the worker
     /// already running on that CPU only if worker *i* is in fact on CPU *i*,
-    /// which needs `affinity on` and no more workers than CPUs — `main`
+    /// which needs `affinity on` and no more workers than CPUs â€” `main`
     /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
     /// correspondence breaks. Ordering the group is necessary for steering to
     /// be correct, not sufficient. `main` attaches the program only behind
@@ -305,12 +314,12 @@ pub const Worker = struct {
 
     /// Called on the worker's own thread. IORING_SETUP_SINGLE_ISSUER binds the
     /// ring to the task that created it, and DEFER_TASKRUN requires the waiter
-    /// to be that same task — so the ring, and every allocation it will touch,
+    /// to be that same task â€” so the ring, and every allocation it will touch,
     /// is set up here rather than by the parent.
     pub fn init(self: *Worker) !void {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
-        // on CPU i, and `affinity on` is a request rather than a guarantee —
+        // on CPU i, and `affinity on` is a request rather than a guarantee â€”
         // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
@@ -392,7 +401,7 @@ pub const Worker = struct {
         const lp: [*]Listener = @ptrCast(@alignCast(self.listeners_mem.ptr));
         self.listeners = lp[0..cfg.listeners.len];
 
-        // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 — a
+        // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 â€” a
         // real descriptor, not the -1 the field defaults to. Give every entry
         // its defaults before anything below can fail, so an error partway
         // through cannot leave `deinit` closing stdin.
@@ -635,10 +644,10 @@ pub const Worker = struct {
         s.prep_cancel(ud, 0);
         s.user_data = (UD{ .op = .ignore }).pack();
         if (evidence_enabled) {
-            if (self.recordEvidence(.{ .kind = .cancel_submitted, .target_user_data = ud, .cause_sequence = request })) |sequence| {
-                // A record is never reused. Capacity is u24, so every retained
-                // submission fits directly in idx without a connection ref.
-                s.user_data = (UD{ .op = .evidence_cancel, .idx = @intCast(sequence) }).pack();
+            if (self.trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = ud, .cause_sequence = request }, @intFromEnum(Op.evidence_cancel))) |submission| {
+                // Ledger index plus incarnation, never a retained-record offset
+                // or connection reference. The full token survives CQE dispatch.
+                s.user_data = UD.cancel(submission.token).pack();
                 const target = UD.unpack(ud);
                 if (target.op == .tcp_recv) {
                     _ = self.recordEvidence(.{
@@ -647,7 +656,7 @@ pub const Worker = struct {
                         .generation = target.gen,
                         .direction = target.dir,
                         .target_user_data = ud,
-                        .cause_sequence = sequence,
+                        .cause_sequence = submission.sequence,
                     });
                 }
             }
@@ -729,7 +738,7 @@ pub const Worker = struct {
     /// Remove every parked entry naming `ci` before its slot is recycled.
     /// The list is singly linked *through the connections themselves*, so a
     /// freed slot's zeroed link would truncate the chain and strand every
-    /// entry behind it with `in_rearm` still set — never re-armed, never
+    /// entry behind it with `in_rearm` still set â€” never re-armed, never
     /// re-parkable. ADR-0007 learned the same lesson for the timer wheel;
     /// the close path is cold, so a walk is the cheap correct answer here.
     pub fn unparkConn(self: *Worker, ci: u32) void {
@@ -822,7 +831,7 @@ pub const Worker = struct {
             // Re-arm buffer-starved receives only once the ring has real
             // headroom: re-arming into a still-dry arena completes ENOBUFS
             // and re-parks, one no-op submission and completion per parked
-            // connection per loop — ~100k/s of pure spin derived from
+            // connection per loop â€” ~100k/s of pure spin derived from
             // ADR-0017's exhaustion window (#28). `starved()` exists for
             // exactly this judgement. Every availability increase passes
             // through a flush, so a skipped re-arm is always retried on the
@@ -852,7 +861,7 @@ pub const Worker = struct {
     /// buffer occupies that buffer from the moment `copy_cqes` returned, not
     /// from the moment it is dispatched. The census is therefore sampled
     /// before any dispatch in the batch, because that instant is the batch's
-    /// physical-occupancy maximum — dispatch only trades intake for
+    /// physical-occupancy maximum â€” dispatch only trades intake for
     /// ownership. A copied batch must not be dispatched any other way, or its
     /// buffers stay invisible to occupancy accounting.
     pub fn dispatchBatch(self: *Worker, cqes: []const linux.io_uring_cqe) void {
@@ -923,7 +932,7 @@ pub const Worker = struct {
             .ignore => {},
             .evidence_cancel => {
                 if (evidence_enabled)
-                    _ = self.trace.cancelCompleted(ud.idx, cqe.res, cqe.flags);
+                    _ = self.trace.cancelCompleted(ud.cancelToken() orelse 0, cqe.res, cqe.flags);
             },
             .tick => self.onTick(cqe),
             .wake => self.onWake(cqe),
@@ -961,7 +970,7 @@ pub const Worker = struct {
     /// every accept and successful upstream connect; after the first
     /// connection per RX queue this is one getsockopt plus an array scan,
     /// and on a device that never sets `sk_napi_id` (loopback) it registers
-    /// nothing at all — `zl4_napi_ids_tracked` staying zero is the visible
+    /// nothing at all â€” `zl4_napi_ids_tracked` staying zero is the visible
     /// form of that. A registered id is never deleted: a stale one after a
     /// queue reconfiguration is a silent no-op in the kernel's busy loop.
     pub fn noteNapiId(self: *Worker, fd: sys.fd_t) void {
@@ -1079,6 +1088,8 @@ test "ENOMEM handling alone samples limits and terminal snapshot never touches a
     var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
     var records: [3]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(3, &records);
+    var cancel_entries: [records.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
     w.dispatch(.{ .user_data = 0, .res = 0, .flags = 0 });
     w.dispatch(.{ .user_data = 0, .res = -12, .flags = 0 });
     w.recordTerminal(.worker_init_failed);
@@ -1100,6 +1111,8 @@ test "setup seam matches std constructor and records validation and raw setup ou
     var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
     var records: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(3, &records);
+    var cancel_entries: [records.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
     var invalid = std.mem.zeroes(linux.io_uring_params);
     try std.testing.expectError(error.EntriesZero, w.setupRing(0, &invalid));
     try std.testing.expectEqual(evidence.Kind.ring_setup_attempt, w.trace.recorder.records()[0].event.kind);
@@ -1125,6 +1138,8 @@ test "setup seam modern and basic queues are mapped usable and equivalent to std
         var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
         var records: [1]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(3, &records);
+        var cancel_entries: [records.len]@import("evidence_cancel.zig").Entry = undefined;
+        w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
         var params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
         var observed = try w.setupRing(8, &params);
         defer observed.deinit();
@@ -1155,6 +1170,8 @@ test "evidence correlates a real cancel CQE to its exact target without a connec
     defer w.ring.deinit();
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
     // No SQE has this target, so the kernel must return ENOENT. There is no
     // connection table: cancel completion must never dereference the target.
     const target = (UD{ .op = .tcp_send, .idx = 42, .gen = 9, .dir = 1, .aux = 7 }).pack();
@@ -1181,6 +1198,8 @@ test "receive cancellation submission identifies its operation and direction" {
     defer w.ring.deinit();
     var storage: [3]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     const target = (UD{ .op = .tcp_recv, .idx = 11, .dir = 1, .gen = 5 }).pack();
     w.cancelByUserData(target);
@@ -1209,6 +1228,8 @@ test "dispatch emits connection-free evidence before recycling the connection" {
     c.* = .{ .gen = 37, .state = .closing, .refs = 1 };
     var storage: [3]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = c.gen }).pack();
@@ -1253,6 +1274,8 @@ test "kick emits the selected zero-copy slot and opcode" {
     c.dirs[0] = .{ .head = 0, .tail = 0, .queued = 128 };
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     tcp.kick(&w, ci, 0);
 
@@ -1296,6 +1319,8 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
     c.dirs[0] = .{ .head = 0, .tail = 1, .queued = 192 };
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     tcp.kick(&w, ci, 0);
 
@@ -1327,6 +1352,8 @@ test "dispatch emits a TCP send completion for its exact slot" {
     c.dirs[1].send_aux = slot;
     var storage: [7]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
@@ -1388,6 +1415,8 @@ test "dispatch records notification completion and release separately" {
     w.stats.zc_held_up.add(128);
     var storage: [8]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
@@ -1439,6 +1468,8 @@ test "dispatch records full-buffer ownership in the zero-copy chain" {
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
@@ -1478,6 +1509,8 @@ test "dispatch records the buffer and partial prefix pinned by a send" {
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
@@ -1518,6 +1551,8 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
@@ -1594,6 +1629,8 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
         var storage: [24]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
+        var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+        w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
         var cqe = std.mem.zeroes(linux.io_uring_cqe);
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
@@ -1651,6 +1688,8 @@ test "stale notification completion is classified without dereferencing the free
     w.conns.free(ci);
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = 0, .aux = 0 }).pack();
@@ -1696,6 +1735,8 @@ test "stale receive buffer cleanup retains the old generation and signed error r
         w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
         var storage: [3]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
+        var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+        w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
         var cqe = std.mem.zeroes(linux.io_uring_cqe);
         cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 37, .dir = 1 }).pack();
@@ -1758,6 +1799,8 @@ test "a copied batch holds every buffer it names before dispatch retires them" {
     w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
     var storage: [8]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     // Two already-completed closing receives in one batch. Each is retired
     // inside its own dispatch, so ownership peaks never see them together.
@@ -1835,6 +1878,8 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
     c.dirs[1].evidence_prefix[0] = 32;
     var storage: [16]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
@@ -1937,6 +1982,8 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     c.dirs[1].flags = .{ .recv_armed = true, .send_busy = true };
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
     const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = receive;
@@ -2028,6 +2075,8 @@ test "closing paused receives retain per-buffer arrival evidence before release"
         c.dirs[0].flags = .{ .paused = true, .recv_armed = true };
         var storage: [16]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
+        var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+        w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
         const pause = w.recordEvidence(.{ .kind = .pause_requested, .connection = ci, .generation = c.gen, .direction = 0 }).?;
         c.dirs[0].evidence_pause_sequence = @intCast(pause);
         var cqe = std.mem.zeroes(linux.io_uring_cqe);
@@ -2076,6 +2125,8 @@ test "dispatch classifies a receive completion that arrives after pause" {
     c.dirs[1].flags.paused = true;
     var storage: [3]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
+    var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = c.gen }).pack();
@@ -2156,6 +2207,8 @@ test "real TCP opcode fixtures inspect submit and drain the same SQE through fin
         c.* = .{ .gen = 47, .state = .active, .fd_u = pair[0] };
         var storage: [512]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
+        var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+        w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
         var owed: [tcp.ZC_SLOTS]linux.io_uring_cqe = undefined;
         var owed_count: usize = 0;
         // Real occupied slots force the last-slot selection and then copying.
@@ -2386,6 +2439,8 @@ test "send reference continuity and settled state precede continuation for parti
             c.dirs[0] = .{ .head = 0, .tail = 0, .queued = 128 };
             var storage: [64]evidence.Record = undefined;
             w.trace.recorder = evidence.Recorder.init(0, &storage);
+            var cancel_entries: [storage.len]@import("evidence_cancel.zig").Entry = undefined;
+            w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&cancel_entries);
             tcp.kick(&w, ci, 0);
             const token = w.trace.recorder.records()[1].event.user_data.?;
             // This is a synthetic completion matrix: never submit the SQE.
@@ -2437,6 +2492,97 @@ test "send reference continuity and settled state precede continuation for parti
             try std.testing.expect(w.trace.recorder.summary().loss_free);
         }
     }
+}
+
+test "evidence cancel token occupies index and incarnation without changing operation tags" {
+    comptime {
+        std.debug.assert(@intFromEnum(Op.evidence_cancel) == 13);
+        for ([_]u56{ 0x1000000, 0x123456abcdef01, 0xffffffffffffff }) |token| {
+            const ud = UD.unpack(UD.cancel(token).pack());
+            std.debug.assert(ud.op == .evidence_cancel);
+            std.debug.assert(ud.cancelToken().? == token);
+        }
+        std.debug.assert((UD{ .op = .tcp_send }).cancelToken() == null);
+        std.debug.assert((UD{ .op = .evidence_cancel, .dir = 1 }).cancelToken() == null);
+        std.debug.assert((UD{ .op = .evidence_cancel, ._rsv = 1 }).cancelToken() == null);
+    }
+}
+
+test "evidence cancel correlation outlives submission storage and stale tokens preserve reused owners" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    var records: [32]evidence.Record = undefined;
+    var entries: [1]@import("evidence_cancel.zig").Entry = undefined;
+    w.trace.recorder = evidence.Recorder.init(0, &records);
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&entries);
+    const first_target = (UD{ .op = .tcp_send, .idx = 42, .gen = 9, .dir = 1, .aux = 7 }).pack();
+    w.cancelByUserData(first_target);
+    const first_tag = w.ring.sq.sqes[0].user_data;
+    try std.testing.expectEqual(@as(?u64, first_tag), records[1].event.user_data);
+    try std.testing.expect(UD.unpack(first_tag).cancelToken().? > std.math.maxInt(u24));
+    // Simulate loss of caller-owned historical values, not a valid export.
+    // Prepared tags and forged CQEs exercise routing; no SQE is submitted.
+    records[1].event = .{ .kind = .worker_ready };
+    w.dispatch(.{ .user_data = first_tag, .res = -2, .flags = 0 });
+    const first = w.trace.recorder.records()[3].event;
+    try std.testing.expectEqual(@as(?u64, first_target), first.target_user_data);
+    try std.testing.expectEqual(@as(?u64, 2), first.cause_sequence);
+    const second_target = (UD{ .op = .tcp_send, .idx = 43, .gen = 10, .dir = 0, .aux = 3 }).pack();
+    w.cancelByUserData(second_target);
+    const second_tag = w.ring.sq.sqes[1].user_data;
+    try std.testing.expectEqual(@as(?u64, second_tag), w.trace.recorder.records()[5].event.user_data);
+    try std.testing.expect(first_tag != second_tag);
+    const second_submission = w.trace.recorder.records()[5].sequence;
+    w.dispatch(.{ .user_data = first_tag, .res = -114, .flags = 0 });
+    try std.testing.expectEqual(@as(u64, 1), w.trace.recorder.uncorrelated_cancels);
+    try std.testing.expectEqual(@as(?u64, null), w.trace.recorder.records()[7].event.cause_sequence);
+    w.dispatch(.{ .user_data = second_tag, .res = -2, .flags = 0 });
+    const second = w.trace.recorder.records()[9].event;
+    try std.testing.expectEqual(@as(?u64, second_target), second.target_user_data);
+    try std.testing.expectEqual(@as(?u64, second_submission), second.cause_sequence);
+}
+
+test "full cancel ledger keeps cancellation SQE and publishes sticky correlation loss" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    var records: [16]evidence.Record = undefined;
+    var entries: [1]@import("evidence_cancel.zig").Entry = undefined;
+    var mem: [32768]u8 align(sys.page_size) = @splat(0);
+    w.trace.recorder = evidence.Recorder.init(0, &records);
+    w.trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&entries);
+    w.trace.journal = .{ .mem = &mem, .fd = 0 };
+    w.cancelByUserData(123);
+    const tag = w.ring.sq.sqes[0].user_data;
+    w.cancelByUserData(456);
+    const untracked = w.ring.sq.sqes[1];
+    try std.testing.expectEqual(linux.IORING_OP.ASYNC_CANCEL, untracked.opcode);
+    try std.testing.expectEqual(@as(u64, 456), untracked.addr);
+    try std.testing.expectEqual(Op.ignore, UD.unpack(untracked.user_data).op);
+    try std.testing.expectEqual(@as(?u64, untracked.user_data), w.trace.recorder.records()[3].event.user_data);
+    try std.testing.expectEqual(@as(u64, 1), w.trace.recorder.uncorrelated_cancels);
+    try std.testing.expectEqual(@as(u64, 2), @import("evidence_live.zig").get(&mem, 32));
+    w.dispatch(.{ .user_data = tag, .res = -2, .flags = 0 });
+    try std.testing.expectEqual(@as(?u64, 123), w.trace.recorder.records()[5].event.target_user_data);
+    try std.testing.expect(!w.trace.recorder.summary().loss_free);
+}
+
+test "recorder loss releases a cancellation token that never reached its SQE" {
+    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    var records: [0]evidence.Record = .{};
+    var entries: [1]@import("evidence_cancel.zig").Entry = undefined;
+    var trace = evidence_linux.Trace{ .recorder = evidence.Recorder.init(0, &records) };
+    trace.cancels = try @import("evidence_cancel.zig").Ledger.init(&entries);
+    try std.testing.expectEqual(@as(?evidence_linux.Trace.CancelSubmission, null), trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = 123 }, @intFromEnum(Op.evidence_cancel)));
+    try std.testing.expectEqual(@as(u64, 1), trace.recorder.dropped);
+    const token = try trace.cancels.reserve(2, .{ .target_user_data = 456 });
+    try std.testing.expectEqual(@as(u56, 0x2000000), token);
+    try std.testing.expectEqual(@as(u64, 456), (try trace.cancels.complete(token)).target.target_user_data);
 }
 
 test "user_data round-trips every field" {

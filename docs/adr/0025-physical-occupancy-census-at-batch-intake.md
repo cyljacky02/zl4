@@ -17,17 +17,17 @@ undercounts by the entire unpublished set, and no amount of extra event kinds
 fixes it, because the quantity is a property of the ring's publication state
 and not of any event.
 
-**The decision.** `Worker.dispatchBatch` (`src/worker.zig:858-868`) samples one
+**The decision.** `Worker.dispatchBatch` (`src/worker.zig:867-877`) samples one
 `intake_copied` census per `copy_cqes` batch, *before* any completion in the
 batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
 `held` and `unpublished` straight from the ring's own production bookkeeping
 rather than recounting events, which is what captures the set ownership cannot
-see. `OccupancyTracker` (`src/evidence.zig:639-820`) composes the ownership
+see. `OccupancyTracker` (`src/evidence.zig:640-821`) composes the ownership
 tracker rather than replacing it — the two answer different questions and both
 are still needed — frames each batch by its completion count, and retires each
 named buffer at its own completion record, so the intake-to-ownership handoff
-counts a buffer once per batch (`close`, `src/evidence.zig:788-819`, sums
+counts a buffer once per batch (`close`, `src/evidence.zig:789-820`, sums
 `held + unpublished + carrying` and samples before the batch's own buffers pop).
 
 **The combined bound reads no replayed state, and that is load-bearing.**
@@ -150,7 +150,7 @@ different questions.
 ## The artifact schema, and why version 1 did not bump
 
 The records serialize as JSONL under `schema="zl4-evidence", version=1`
-(`src/evidence.zig:330`). This commit's predecessor added a `Kind` variant and
+(`src/evidence.zig:331-333`). This commit's predecessor added a `Kind` variant and
 two structs to that schema without bumping the version, which is worth
 recording because it looks like an oversight and is not.
 
@@ -317,16 +317,16 @@ promote anything.
 Every line reference above was read at the commit that added this ADR and
 re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
-`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:858-868`
+`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:867-877`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
-`src/evidence.zig:330` (schema and version literal), `:639-820`
-(`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:791`
-and directional maxima independently at `:800` from the shared rows at
-`:796-798`, with peak selection at `:805`);
+`src/evidence.zig:331-333` (schema and version literal), `:640-821`
+(`OccupancyTracker`), `:789-820` (`close`, selecting on `bound` at `:792`
+and directional maxima independently at `:801` from the shared rows at
+`:796-799`, with peak selection at `:806`);
 `bench/evidence.zig:197` (the sole consumer's version gate). `OwnershipTracker`
-declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:416-417`
-and reports both from `summary` at `:494-495`, which is the machinery the
+declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:417-418`
+and reports both from `summary` at `:493-495`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against
-that union at the census instant (`src/evidence.zig:710-711`) and records
+that union at the census instant (`src/evidence.zig:711-712`) and records
 disagreements as `reconcile_errors`; the identity itself remains proved only
 against forged records.

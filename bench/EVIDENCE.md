@@ -93,17 +93,42 @@ never overwrites retained events: subsequent attempts increment `dropped`.
 The returned sequence is present only for retained records. The storage must
 not be changed or recycled while its recorder is in use.
 
-Cancellation submission sequences are opaque correlation tokens. Evidence
-builds put that sequence into the cancel SQE's `UD.idx` under the appended
-`evidence_cancel` operation tag; existing operation tag values do not change.
-The exact target `user_data` is retained in the submission event. Completion
-records link to that submission sequence, even if the same target is cancelled
-more than once or completions arrive out of order. The token is not a
-connection reference and never requires dereferencing a possibly freed
-connection. A missing or wrong-kind token is counted as uncorrelated evidence.
-`-ENOENT` and `-EALREADY` remain raw results, not automatic product failures.
-No new cancellation sites are added: reference-driven zero-copy notifications
-remain deliberately uncancelled under ADR-0006.
+Cancellation correlation is owned by a separate bounded outstanding ledger
+(`src/evidence_cancel.zig`), not by retained trace offsets. `Trace` owns its
+backing memory for the whole worker publication lifetime. Each entry copies
+the exact target `user_data`, optional target identity and full u64 submission
+sequence. A u56 token packs a 24-bit entry index and 32-bit incarnation into
+the cancel SQE's `UD.idx`, `gen` and `aux`; the existing `evidence_cancel` tag
+is unchanged and direction/reserved bits remain zero. The submission record
+retains that exact SQE word as `user_data`, before it can reach the kernel.
+Thus death after a raw CQE but before the correlated completion event does
+not destroy the submission link with the in-memory ledger. A completion consumes
+only its matching occupied incarnation and records the original submission
+sequence. Duplicate, stale, malformed or foreign-index tokens cannot consume
+a newer entry; no connection or retained submission record is dereferenced.
+Tokens are scoped to one worker stream and never reused there: incarnation
+exhaustion fails closed, even if other free entries remain.
+
+The ledger initially has the same entry capacity as the compile-time recorder;
+its allocation is checked as `capacity * @sizeOf(Entry)`, with alignment after
+the separate Record slice in the prefaulted mapping. This is a bounded
+allocation, **not proof of a sufficient outstanding-cancel capacity for future
+streaming**. Full/exhausted tracking retains the prepared cancellation SQE
+with its ignored completion tag, increments `uncorrelated_cancels`, and
+publishes sticky recorder failure immediately. It never suppresses the actual
+cancellation to protect instrumentation. Missing completion correlation also
+increments that counter while retaining the raw result. `-ENOENT` and
+`-EALREADY` are not automatic product failures. No new cancellation sites are
+added; notifications remain deliberately uncancelled under ADR-0006.
+
+Portable tests establish ledger reuse, copied correlation, out-of-order
+completion, exhaustion and independence from poisoned historical record values.
+Worker fixtures cover full-width tags, actual CQE routing, stale-token reuse
+and sticky exhaustion. Those Linux fixtures have only cross-compiled at this
+revision; executable exact-HEAD Linux correctness remains pending. The
+recorder still retains all history and the live journal still mirrors JSON:
+this ownership change does not enable storage recycling, establish bounded
+whole-history transport, or enforce publication deadlines.
 
 ## Ownership Semantics
 
@@ -1488,11 +1513,12 @@ calibration path and its declarations remain exploratory, not qualified bounds.
 **A6 bounded history remains unresolved.** The 65,536-record recorder still
 retains all events in memory and mirrors them as JSON. Lossless compact encoding
 and incremental external archival are candidates, not an implemented decision.
-They must preserve every required transition and cancellation correlation;
-recycling the recorder as it stands breaks cancel-completion lookup, and its
-24-bit cancellation token cannot silently become an unlimited event sequence.
-Complete startup/row/hard-stop storage and drain budgets, stable source
-references and final-prefix witnessing remain owed. Increasing the ring or
+They must preserve every required transition and cancellation correlation.
+Cancellation lookup is now independent of retained records, using a bounded
+outstanding ledger and generational u56 tokens (Recorder Interface above).
+That prerequisite does not make the retained recorder recyclable: incremental
+transport, complete startup/row/hard-stop storage and drain budgets, stable
+source references and final-prefix witnessing remain owed. Increasing the ring or
 retaining only final masks is not a resolution. The proxy health cadence does
 not remove this deterministic evidence-capacity failure.
 
