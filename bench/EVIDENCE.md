@@ -1300,7 +1300,7 @@ Run 7 (host `zl4-issue77-acq`, kernel 6.8.0-134-generic, perf 6.8.12, AMD EPYC
 7713; archive `acq-evidence-run67.tgz`, `acq-run-7/acq/acquisition/`) is the
 first acquisition in which all six non-proxy actors published a substantial
 health journal inside a real 10 s row — run 6's generator journals are 2632
-bytes. It is classified `invalid` and derives no product decision; what follows
+bytes (`v1`, `v2`) and 2672 (`slow`). It is classified `invalid` and derives no product decision; what follows
 is measurement, not a verdict.
 
 Intervals are taken with **both endpoints inside the row** `[883127990615,
@@ -1334,22 +1334,27 @@ is not relaxed until the row passes.
   the actor journal emits a frame per socket operation rather than the periodic
   publication ADR-0027 assumes. A bound that admits a 40,000× slowdown is not
   evidence of health. Yet the same wire exceeds 250 ms once apiece on `bv1`,
-  `bv2` and `slow` even on the strictest interval convention. The publication
-  model, not the number, is what needs deciding.
+  `bv2` and `slow` on the convention *most favourable to the wire*; the looser
+  one doubles the `bv1` and `bv2` breaches. The publication model, not the
+  number, is what needs deciding.
 - **The collector's 100 ms was already contradicted by run 5, and the ADR did
   not say so.** ADR-0027 derived 100 ms from "run-5's own punctual stretch",
   where completion-to-completion gaps "reach 72.5 ms". Run 5's *in-row*
   distribution, from the same retained `collector-health-source.jsonl`, has a
   maximum of 482.0 ms and breaches 100 ms in 5 of 471 intervals. The 72.5 ms
-  figure is neither that row's maximum nor its punctual maximum (57.0 ms), so
-  the number was read off a stretch selected after the fact. Run 7 confirms and
+  figure is neither that row's maximum nor its in-row punctual maximum
+  (57.0 ms, taking punctual as a sample that began no later than its deadline);
+  the file's only 72.53 ms interval is number 548 of 553 and **ends 1.826 s
+  after the row closes**, so the bound governing the row was read off an
+  interval outside it. Run 7 confirms and
   worsens it under real traffic — 1614.8 ms maximum, 246.4 ms p99, 7 of 152
   intervals over bound, the sampler starved by the work it measures — but the
   bound was refutable from evidence already in hand.
 - **Two journals hit their capacity inside the row.** `v1.health` ends at
   268435280 and `v2.health` at 268435440 of a 268435456-byte journal, both with
   header flag 1 set, i.e. `append` refused further frames. At 78,907 and 85,818
-  publications per second a 256 MiB journal is exhausted in about six seconds,
+  publications per second — in-row publications over the in-row coverage span
+  above — a 256 MiB journal is exhausted in about six seconds,
   so the rr generators' wires are truncated mid-row by construction. The flag
   makes the loss visible, which is correct; it also means whole-row actor
   health is unobtainable at this publication rate.
@@ -1367,6 +1372,13 @@ Two further facts each independently block an empty A5 blocker set:
   so three component kinds of four have an admissible producer and the proxy
   does not, even though `worker-0.live` is 134,234,176 bytes under a
   `ZL4LIVE1` header. The proxy wrote a wire; nothing could admit it.
+  **This is a regression against run 6**, whose proxy decoded to
+  `{"kind": "live-journal-history", "complete": true}` with 461,028 bytes of
+  connection history and a 2,527,136-byte `live-journal.bin` archive; run 7
+  produced no `live-journal.bin` at all. Both runs' `worker-0.live` files are
+  134,234,176 bytes, which is the fallocated capacity and says nothing about
+  content, so no cause is asserted here — only that the one run whose actors
+  carried real traffic is the one whose proxy health stopped being admissible.
 - **The declared domain outlives the scenario.** The plan declares a 10 s
   coverage domain but commissions `slowread … 6000 fin` and a FIN backend that
   complete inside it: `bs` exits at +0.737 s and `slow` at +6.704 s, and the
