@@ -138,7 +138,13 @@ pub fn waitGate(fd: i32, timeout_ms: i32) !void {
     if (e != .SUCCESS and e != .INTR) { failure("workload"); return error.MeasurementGate;
     }
     if (rc == 0) { failure("workload"); return error.MeasurementGateTimeout; }
-    if ((p[0].revents & (l.POLL.HUP | l.POLL.ERR | l.POLL.NVAL)) != 0) { failure("workload"); return error.MeasurementGateEof; }
+    // POLLHUP is not EOF while the release byte is still buffered. The
+    // collector writes "G" and closes the write end immediately, so a
+    // generator woken by the write but scheduled after the close sees
+    // POLLIN|POLLHUP and would discard a release it was actually given.
+    // Read first and let a zero-length read be the only EOF: the three
+    // generators share one CPU, so losing that race is the common case.
+    if ((p[0].revents & (l.POLL.ERR | l.POLL.NVAL)) != 0) { failure("workload"); return error.MeasurementGateEof; }
     var b: [1]u8 = undefined;
     const n = l.read(fd, &b, 1);
     if (l.errno(n) != .SUCCESS or n == 0) { failure("workload"); return error.MeasurementGateEof; }
