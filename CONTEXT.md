@@ -64,9 +64,9 @@ declared per component kind in the plan and handed to the producer, which
 echoes it on every frame. It is never looser than the responsiveness deadline.
 It bounds the wire's weight without bounding what the wire can say: frames the
 cadence may not elide -- lifetime boundaries, observed errors and gate
-transitions -- are published whenever they occur. Two producers state none and
-may not have one declared for them: the collector's sampler, which keeps its
-own period, and the proxy's live wire, which is not cadenced yet.
+transitions -- are published whenever they occur. The collector's sampler
+alone keeps its own period and may not have a publication cadence declared
+for it by the plan.
 _Avoid_: sampling rate, frequency, and calling the collector's sampling period
 one of these -- that period is the sampler's own configuration, declared in the
 collector rather than in the plan, and is judged by a different rule
@@ -78,6 +78,13 @@ Its volume is a property of the offered load, its storage is a declared ring,
 and its loss is fail-closed and counted. It is not component health and cannot
 answer a responsiveness deadline.
 _Avoid_: journal (both objects share one file on the proxy wire), log
+
+**Evidence lifetime**:
+The interval for which an actor is commissioned to remain alive and publish
+component health, including after its scenario work has completed. Extending
+evidence lifetime changes neither the traffic schedule nor the scenario's
+required FIN, EOF, pause or recovery outcomes.
+_Avoid_: stall duration, scenario duration
 
 **Coverage domain**:
 The declared interval over which external evidence is owed — the canonical row

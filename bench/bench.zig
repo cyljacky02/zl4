@@ -2130,7 +2130,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    var leading: [9][]const u8 = undefined;
+    var leading: [11][]const u8 = undefined;
     leading[0] = args.next() orelse die("usage: bench [--health-journal <path>] <mode> <[host:]port> ...", .{});
     var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
     for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
@@ -2146,7 +2146,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const flag = peek.next() orelse break;
             if (!std.mem.eql(u8, flag, "--measurement-gate-fd") and
                 !std.mem.eql(u8, flag, "--health-epoch") and
-                !std.mem.eql(u8, flag, "--health-period-ns")) break;
+                !std.mem.eql(u8, flag, "--health-period-ns") and
+                !std.mem.eql(u8, flag, "--health-hold-fd")) break;
             args = peek;
             leading[leading_count] = flag;
             leading[leading_count + 1] = args.next() orelse die("missing value for {s}", .{flag});
@@ -2155,6 +2156,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     const leading_options = health.parseLeading(leading[0..leading_count]) catch die("invalid health journal arguments", .{});
     const mode = leading_options.mode;
+    if (leading_options.hold_fd) |fd| health.validateHoldFd(fd) catch |err| die("health hold: {s}", .{@errorName(err)});
     var journal: health.Journal = .{};
     if (leading_options.path) |path| {
         journal = health.Journal.open(path, mode, leading_options.epoch, leading_options.period_ns orelse 0) catch |err| die("health journal: {s}", .{@errorName(err)});
@@ -2165,6 +2167,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = std.os.linux.close(gate_fd);
     }
     defer {
+        health.holdAfterWork(leading_options.hold_fd) catch |err| die("health hold: {s}", .{@errorName(err)});
         health.event("finish", "return");
         health.active = null;
         journal.closeJournal();

@@ -18,14 +18,10 @@ from validation import Component
 HEALTH_PRODUCERS = {"proxy": "proxy-live-journal", "generator": "actor-journal",
                     "backend": "actor-journal", "collector": "collector-sampler"}
 # The kinds whose producer is handed a publication cadence and echoes it on
-# every frame (ADR-0028). Two are absent, for different reasons, and both
-# absences are checked rather than assumed: the collector's sampler keeps its
-# own period and is judged against it on its own rows, and the proxy's live
-# wire publishes per loop phase and states no cadence, so a period declared
-# for it would be checked against nothing. Stated once, beside the producer
-# table, because two places restating which kinds are which is exactly how the
-# pair drifts.
-CADENCED_KINDS = ("generator", "backend")
+# every frame (ADR-0028). The collector alone is absent: its sampler keeps
+# its own period and is judged against it on its own rows. Stated once beside
+# the producer table so launch and decode cannot disagree about the kinds.
+CADENCED_KINDS = ("proxy", "generator", "backend")
 UNCADENCED_KINDS = tuple(k for k in HEALTH_PRODUCERS if k not in CADENCED_KINDS)
 
 
@@ -96,7 +92,7 @@ def validate_plan(plan):
         # load: run 7's actor journals published per socket operation and
         # filled 256 MiB about six seconds into a ten-second row. A cadence
         # looser than the bound could never meet it. Which kinds are handed
-        # one, and why the other two are not, is `CADENCED_KINDS` above.
+        # one, and why the collector is not, is `CADENCED_KINDS` above.
         period = health["period_ns"]
         if component["component"] in UNCADENCED_KINDS:
             if period is not None:

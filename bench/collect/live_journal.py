@@ -22,6 +22,8 @@ import time
 MAGIC = b"ZL4LIVE1"
 HEADER = 64
 MAX_BYTES = 256 << 20
+HEALTH_FIELDS = frozenset("kind version worker sequence monotonic_ns record_sequence phase error_name counters scenario_counters progress period_ns suppressed waiting".split())
+HEALTH_PAYLOAD_BYTES = 2048
 KINDS = set("ring_setup_attempt worker_ready send_selected send_completed notification_completed notification_released pause_requested receive_cancel_submitted receive_after_pause worker_stopped worker_init_failed completion cancel_requested cancel_submit_failed cancel_submitted cancel_completed connection_free buffer_owned buffer_released buffer_release_deferred buffer_pinned buffer_unpinned chain_released intake_copied reference_acquired reference_released send_state_settled".split())
 BITS = dict(snapshot_id=8, payload_bytes=32, whole_chain_bytes=32, refs=16,
             zc_pending=8, zc_failed=8, connection=32, generation=16, direction=1,
@@ -179,6 +181,7 @@ def validate(frames):
     _header(frames[0])
     worker, sequence, health_sequence, last_ns = frames[0]["worker"], 0, 0, 0
     snapshots, terminal = {}, False
+    health_period, health_suppressed = None, 0
     for frame in frames[1:]:
         if type(frame) is not dict or terminal:
             raise ValueError("invalid/after-summary frame")
@@ -208,7 +211,19 @@ def validate(frames):
                 raise ValueError("snapshot identity/duplicate")
             snapshots[s["id"]] = s
         elif kind == "health":
-            fields(frame, "kind worker sequence monotonic_ns record_sequence phase error_name counters scenario_counters progress".split())
+            fields(frame, HEALTH_FIELDS)
+            if integer(frame["version"], 32) != 2 or type(frame["waiting"]) is not bool:
+                raise ValueError("unsupported health payload/state")
+            period, suppressed = integer(frame["period_ns"]), integer(frame["suppressed"])
+            if health_period is not None and period != health_period:
+                raise ValueError("health cadence changed")
+            if suppressed < health_suppressed:
+                raise ValueError("health suppression counter regressed")
+            health_period, health_suppressed = period, suppressed
+            if ((frame["phase"] == "wait_enter" and not frame["waiting"]) or
+                    (frame["phase"] in ("wait_return", "wait_error", "loop_exit", "worker_stopped", "worker_init_failed")
+                     and frame["waiting"])):
+                raise ValueError("health wait state disagrees with phase")
             if integer(frame["worker"], 32) != worker or integer(frame["sequence"]) != health_sequence + 1:
                 raise ValueError("health identity/sequence")
             # `record_sequence` is the recorder's *attempted* count (the
@@ -316,7 +331,10 @@ def _freeze(fd, maximum):
             raise ValueError("invalid frame commit/length")
         if any(data[cursor + 16 + length:next_cursor]):
             raise ValueError("nonzero frame padding")
-        frames.append(loads(data[cursor + 16:cursor + 16 + length]))
+        frame = loads(data[cursor + 16:cursor + 16 + length])
+        if isinstance(frame, dict) and frame.get("kind") == "health" and length > HEALTH_PAYLOAD_BYTES:
+            raise ValueError("health payload exceeds producer ceiling")
+        frames.append(frame)
         offsets.append(cursor)
         cursor = next_cursor
     sticky = flags | flags2

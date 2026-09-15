@@ -1,12 +1,12 @@
 # A health publication is a cadence, not a trace of every operation
 
-Run 7 is the first acquisition whose actors carried real traffic, and every
-health producer in it exhausted its journal inside the row. `v1.health` and
+Run 7 is the first acquisition whose actors carried real traffic. Two actor
+health producers exhausted their journals inside the row. `v1.health` and
 `v2.health` published 78,907 and 85,818 frames a second, filled a 256 MiB
 preallocation with a sticky overflow flag set, and stopped publishing about
 six seconds into a ten-second row. The proxy's live wire filled its own
-128 MiB at +3.085 s, and its record ring — a separate limit — was exhausted at
-+1.112 s after 575,408 dropped records. None of this is a tuning failure. Both
+preallocation at +3.085 s. Its record ring — a separate limit — was exhausted
+at +1.112 s; by the last committed frame, 575,408 records had been dropped. None of this is a tuning failure. Both
 wires emit a frame per socket operation or per loop phase, so the weight of
 the evidence is a property of the offered load, and no capacity survives a
 load that is free to double.
@@ -32,12 +32,10 @@ the wire that answers §5 is the second one.**
   roster, and **echoed in every frame**, where the decoder requires it to
   equal the declared value.
 - **A producer that states no cadence may not have one declared for it**, and
-  that absence is checked rather than assumed. Two kinds are in that position
-  for different reasons: the collector's sampler keeps its own period, and the
-  proxy's live wire is not cadenced yet. Declaring a period for either would
-  put a number in the plan that no decoder can check against a wire, which is
-  the favourable reading this criterion exists to prevent, so `decode_proxy`
-  refuses a binding that carries one.
+  that absence is checked rather than assumed. Only the collector is in that
+  position: its sampler keeps its own period. The proxy now receives and
+  echoes a cadence too, and `decode_proxy` requires that echo to equal the
+  declared value rather than accepting an unconstrained plan field.
 - **A frame is published when at least one period has elapsed since the last
   one.** Everything else is elided, and the producer counts the elisions in
   `suppressed`, so a reader can tell a cadence sample from a complete trace
@@ -51,14 +49,22 @@ the wire that answers §5 is the second one.**
   leaving a reader to reconstruct it by pairing `wait_enter` with `wait_leave`.
   Under a cadence either half of a pair can be elided, and a decoder that
   paired them would have to choose between refusing every bounded wire and
-  inventing a state it never observed. The only thing left to check is that a
-  frame announcing a transition agrees with itself.
+  inventing a state it never observed. A frame announcing a transition must
+  agree with itself. The actor wire names its wait; the proxy wire states a
+  Boolean ring-wait state, neither of which is scheduler state.
 - **The cadence is at least as tight as the bound**, checked at the plan gate
   and again in the binding. This is the rule ADR-0027 already applies to the
   collector's sampler, now applied to every producer the collector configures.
-- **The actor wire is schema version 2 and version 1 is refused**, not
-  tolerated. Version 1 is the unbounded wire; accepting both would let a
-  producer that cannot cover a row present itself as one that can.
+- **Actor and proxy health payloads are version 2; version 1 is refused**,
+  not tolerated. Version 1 is the unbounded health wire. The proxy's enclosing
+  live header schema and both wires' framing versions remain 1: changing
+  health payload semantics does not change length/commit/JSON framing.
+- **The proxy changes only evidence-only instrumentation.** Existing Stats
+  publication sites update observed clock and wait state on every call.
+  Cadence suppresses only recoverable snapshots. Clock faults, changed
+  unexpected-error counters, explicit errors, error phases and lifetime
+  boundaries bypass suppression. Event recording and the data path are
+  unchanged; no lifecycle event is elided by a health cadence.
 
 ## Why the echo is not the circularity ADR-0027 rejected
 
@@ -79,26 +85,40 @@ plan gate refuses a plan that declares a cadence for it.
 
 ## The capacity model
 
-Bounded storage here is arithmetic, not a bigger file.
+The cadence cost is arithmetic, but its current time budget is not enforced.
 
-A producer publishes from launch to exit. The harness bounds that span by the
-settle it waits out plus the row's own `harness_deadline_s`, so at a declared
-period `P` the cadence costs `ceil(span / P) + 1` frames. A frame is at most
+A producer publishes from launch to exit. The plan gate currently estimates
+that span as settle plus the row's own `harness_deadline_s`, so at a declared
+period `P` it budgets `ceil(span / P) + 1` frames. Adversarial review found
+that actors also publish during startup, readiness and warmup, while the
+harness deadline starts at the later row boundary; publication also continues
+during offline joins. Those phases are not bounded by this estimate. The
+arithmetic therefore does **not** establish a launch-to-exit capacity bound.
+An accepted plan can declare arbitrarily many warmup exchanges under the same
+budget. Enforcing a complete publication lifetime remains a software blocker.
+
+For any actually bounded span, a health frame is at most
 2064 bytes — `append` serialises into a 2048-byte scratch buffer and flags
 rather than growing it, plus the 16-byte length/commit pair at the 8-byte
 frame alignment — so the cost is computable before the run, and the plan gate
 refuses a period whose cadence frames would take more than **half** the
-journal's 256 MiB.
+actor journal's 256 MiB. Proxy health uses the same 2048-byte payload ceiling,
+but its shared live journal is `min(256 MiB, 64 + 16384 + capacity * 2048)`
+bytes. The proxy gate must use that allocation, not the actor allocation;
+the frozen header is checked against it as well. Event and snapshot frames
+retain their separate 16384-byte scratch ceiling.
 
-The other half is the budget for the frames the cadence may never elide. Their
-count is a property of the run and cannot be precommitted, so the model does
-not pretend to bound it; what it does is keep the cadence from consuming the
-budget, and leave overflow past it fail-closed.
+The other half leaves space for frames the cadence may never elide and, on
+the shared proxy wire, lifecycle/provenance frames as well. Their count is a
+property of the run and is not bounded by this model. Under an actually bounded
+publication span the reservation keeps cadence from consuming that space;
+it does not prove the remaining evidence fits. Overflow stays fail-closed.
 
-On the row the harness declares today — a 60 s harness deadline plus a 5 s
-settle — that floor is a period of about 1 ms, which is 250× tighter than the
-generator bound it has to sit under. A 10 µs cadence is refused, and so is the
-per-operation wire it replaces.
+For an estimated 60 s harness deadline plus 5 s settle, the actor floor is
+about 1 ms. The proxy's 65,536-record allocation requires at least about 2 ms
+for the same half-journal cadence reservation. These are storage calculations,
+not replacement responsiveness deadlines or proof of a bounded startup phase.
+The remaining shared journal space is not a proof that A6 history fits.
 
 ## Overflow was carried and constrained nothing
 
@@ -126,8 +146,10 @@ it: a wire that recorded a fault and then overflowed reports the fault.
 - **The cadence does not fix the deadline.** ADR-0027's amendment disqualified
   the collector's 100 ms and this change does not replace it, nor the actor's
   250 ms. Both bounds still need independent justification and precommitment
-  before the row that judges them; §9's rule is that a bound is not relaxed
-  until the row passes. What changes is that the interval being measured is
+  before the row that judges them. The offline-convergence mandate keeps both
+  bounds refuted and unestablished; it authorizes no replacement number.
+  Contract §9 states execution order, not a rule that a row must pass before
+  its bound can change. What changes is that the interval being measured is
   now the interval the criterion was written for.
 - **Publication is still not progress.** A producer spinning on retries
   publishes on cadence and reads healthy, exactly as ADR-0027 recorded. The
@@ -143,61 +165,74 @@ it: a wire that recorded a fault and then overflowed reports the fault.
   address it: it bounds the health publication, not the trace. Either the row
   must commission a load whose trace fits a precommitted ring, or the ring's
   relationship to the declared row needs its own decision.
-- **The proxy's health frames are not yet cadenced.** This change covers the
-  actor wire. The proxy publishes health per loop phase into the same live
-  journal as the trace, which is why that journal filled at +3.085 s, and
-  applying the same model there is a separate change against the object under
-  test's evidence-only instrumentation. Until it lands, the proxy is in the
-  collector's position: the plan declares no cadence for it and `decode_proxy`
-  refuses one, so nothing reads as a bound on that wire that is not one. Its
-  journal remains unbounded, and its whole-row coverage gap remains blocking.
+- **Cadenced proxy health is implemented, not host-established.** The proxy
+  now echoes cadence and self-describing wait state. Synthetic producer and
+  decoder fixtures are correctness checks, not a real acquisition. Its health
+  and operation trace remain separate frame populations in one physical
+  journal; a full or lossy A6 journal still blocks that shared evidence path.
+  Cadencing health alone therefore cannot establish whole-row A6 or qualify
+  the next acquisition.
+- **Scenario work and evidence lifetime are distinct.** A FIN backend or
+  generator may complete its required socket work inside the row without
+  being permitted to disappear from its declared component roster. The
+  collector commissions a post-work evidence hold through capture; the hold
+  publishes actual wait observations and does not delay socket FIN, EOF or
+  existing workload output. Shortening the row or lengthening a mandated pause
+  is not an alternative. This does not enforce the full launch-to-exit budget
+  described above.
 
 ## Source check (2026-09-15)
 
 Every reference is exact at this file's own HEAD.
 
-The producer: `bench/actor_health.zig:50` (`Leading` carries it) with
-`:71-77` (`parseLeading`, the cadence as a collector-supplied leading pair,
-refusing zero), `:146-151` (`notable`, the frames the cadence may never elide,
-with the retry case called out because retries were 17% of run 7's frames),
-`:152-170` (`emit`: the wait state updated whether or not this frame is
-published at `:158-160`, the cadence decision at `:161-166`, and the version-2
-payload at `:169`), `:89` (the journal's cadence state) and `:2-14` (the wire
-documentation). The framing version is unchanged and is pinned at `:43-46`
-and by its own test. `bench/bench.zig:2133` (the leading array's width),
-`:2147-2149` (the peek allowlist) and `:2160` (the cadence reaching `open`).
+The actor producer: `bench/actor_health.zig:50` carries the leading options;
+`:76-82` parses cadence, `:95` stores its state, `:152-157` defines notable
+frames and `:158-176` updates wait state, suppresses recoverable observations
+and writes payload version 2. Framing stays 1 at `:43-46`. The main parser's
+leading array is `bench/bench.zig:2133`, its allowlist `:2147-2150`, and journal
+configuration `:2162`. `:2170` runs the post-work hold before finish.
+`bench/actor_health.zig:193-245` validates the hold reader and publishes actual
+bounded poll observations until collector-owned EOF.
 
-The decoder: `bench/collect/actor_health.py:222-271` (`ProducerBinding`: the
-cadence, why the echo is not circular, and the producers that declare none),
-`:498-499` (an actor wire is inadmissible without one), `:511-514` (the
-version-2 payload requirement and why version 1 is refused), `:523-526` (the
-echo and the wait state's type), `:535` (the elision counter may not regress)
-and `:553-562` (a frame announcing a wait transition must agree with itself,
-and why pairing is gone). `:432-455` carries the punctuality choice and the
-sticky-flag denial, and `:505-507` / `:538-540` check the capacity model's two
-constants against the wire itself.
+The proxy producer: `src/main.zig:75-81` accepts the evidence-only cadence;
+`parseHealthPeriod` at `:264-272` validates it and `:334` passes it into Shared.
+`src/worker.zig:127` is evidence-only storage and `:322` configures Trace.
+`src/evidence_linux.zig:315-364` is the publication path, including observed
+clock faults, suppression, notable frames and the version-2 echo.
+`src/evidence_live.zig:60-61` states the health payload and frame ceilings;
+`:103-139` uses the actual bounded scratch buffer. Other event/snapshot
+publication retains its 16384-byte ceiling. Wire framing remains version 1.
 
-The declaration: `bench/collect/joins.py:20-29` (`CADENCED_KINDS` and its
-complement, stated once beside the producer table) and
-`bench/collect/actor_health.py:35-57` (the journal capacity, the frame
-ceiling, the cadence share and `cadence_budget`),
-`bench/collect/runner.py:196-208` (the plan gate: every cadenced kind, no
-looser than its deadline), `:270-284` (the capacity model over the harness
-deadline plus settle), `:545-570` (`actor_argv`, the cadence beside the
-epoch), `:1142-1149` (the component roster carrying it) and `:1177-1183` (the
-collector's, carrying `None`). `bench/collect/joins.py:94-107` (the same gate
-at the join plan, beside the row window), and
-`bench/collect/actor_health.py:585-587` (the proxy wire refusing a cadence it
-cannot echo).
+The decoders: `bench/collect/actor_health.py:232-293` binds the component,
+responsiveness deadline and publication cadence. `:424-466` admits intervals
+and applies the producer-flag denial. `:508-549` checks actor cadence, payload
+version, counters and capacity; `:563-572` checks self-describing waits.
+`:580-653` admits proxy health, including its declared cadence, actual shared
+allocation, echo, wait state and suppression monotonicity. The shared proxy
+field set and payload ceiling live in `bench/collect/live_journal.py` as
+`HEALTH_FIELDS` and `HEALTH_PAYLOAD_BYTES`; `validate` checks them for A6 replay
+as well, and `_freeze` refuses an oversized health payload before replay.
 
-The tests: `bench/collect/test_runner_contract.py` (the plan gate, the
-capacity arithmetic derived rather than asserted, and the argv position),
-`bench/collect/test_joins.py` (the join-plan gate and the collector's
-exception), `bench/collect/test_actor_health.py` (the version-2 schema, the
-echo, the elided-entry wire, the elision counter, and the flag denial), and
-`bench/health_producer_test.zig` plus `bench/actor_health.zig`'s own tests for
-the producer — the last two are Linux-gated and run in CI, not on Windows,
-where `zig build test-bench` runs zero tests and reports success.
+The declaration: `bench/collect/joins.py:18-25` defines the producer and cadence
+mapping; `:96-103` validates the latter. `bench/collect/actor_health.py:35-67`
+contains the capacity constants/arithmetic, including `proxy_journal_bytes`.
+`bench/collect/runner.py:196-208` checks periods; `:278-290` budgets the actor
+and proxy allocations separately. `actor_argv` at `:558-588` passes actor
+controls. Arming carries cadence at `:1192` and collector absence at `:1226`.
+The live header's actual capacity must also agree with the observed startup
+configuration and the plan's cohort before arming; the runner's
+`proxy_startup` performs that check.
+
+Tests: `bench/collect/test_proxy_cadence.py` checks the decoder against the
+actual Zig producer's field set, framing scratch ceiling and CLI/Shared/Trace
+plumbing, plus actual runner launch and startup-capacity checks. It rejects
+schema/echo/wait/overflow seams independently. `test_wire_guards.py` pins the
+six formerly untested frozen/live fail-closed guards. `test_health_hold.py`
+drives control-pipe ownership and the actual post-capture release order.
+Actor and proxy producer fixtures are Linux-only correctness tests, including
+`bench/health_hold_test.zig`, `bench/health_producer_test.zig` and the Trace
+cadence tests. Windows cross-compilation does not execute them; exact-HEAD CI
+results belong in the PR record, not in a claim of measured row health.
 
 Evidence: `acq-evidence-run67.tgz`, path `acq-run-7/acq/acquisition/`. The
 frame counts, rates and journal extents quoted above are reproduced in
@@ -206,7 +241,7 @@ wire's cause, established offline"; they are not reproducible from this
 repository without the archive.
 
 Contract: `docs/research/2026-09-05-zero-copy-validation-contract.md` §5 (the
-four component kinds and their health state covering the request) and §9 (a
-bound is not relaxed until the row passes), with ADR-0026 (the coverage domain
+four component kinds and their health state covering the request) and §9
+(review and execution order), with ADR-0026 (the coverage domain
 is the declared row) and ADR-0027 (health is per component, and the bound is
 precommitted).

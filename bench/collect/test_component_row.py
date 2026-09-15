@@ -13,21 +13,19 @@ with no `health-coverage-missing` or `cpu-coverage-missing` gap. Then the ways
 that must fail closed: missing coverage, an unhealthy component, an identity
 mismatch, a CPU gap, a migration, and contradictory external evidence.
 
-Where the evidence is real it is real. The proxy component's health frames and
-the collector component's samples are **verbatim observations from the retained
-run-5 acquisition** (`D:/Coding/zl4-acq-evidence/acq-evidence.tgz`,
+The proxy's timestamps and counters and the collector's samples originate in
+the **retained run-5 acquisition** (`D:/Coding/zl4-acq-evidence/acq-evidence.tgz`,
 `acq-run-5/acq/acquisition/worker-0.live` and `collector-health-source.jsonl`),
 as are the nine task identities, which come from that run's `join-plan.json`.
-The proxy frames' `sequence` is the one field renumbered, because the decoder
-requires a journal to start at 1 and this is a slice out of the middle of one;
-everything else -- instants, phases, counters, progress, `record_sequence` --
-is as the run wrote it, which is why the row's declared window is a real
-500 ms of that capture.
+The proxy fixture filters those old per-phase observations to the declared
+cadence, renumbers sequence, and adds constructed version-2 cadence/wait state.
+It is therefore NOT a verbatim version-2 wire or a measurement of that producer.
+The retained instants, phases, counters, progress and record_sequence remain
+run-5 values, and the row uses a real 500 ms interval of that capture.
 
-The actor journals are **constructed**: no acquisition has ever retained an
-actor `.health` file, so there is nothing real to slice. They are built to the
-schema `bench/actor_health.zig` writes and their publication interval is a
-choice, not a measurement. ADR-0027 records that gap.
+The actor journals are also **constructed**, not slices of the subsequently
+retained run-7 actor journals. They match `bench/actor_health.zig`'s schema;
+their publication interval is a fixture choice, not a measurement.
 """
 import inspect
 import json
@@ -42,7 +40,7 @@ import collector_health
 import runner
 from unittest import mock
 from actor_health import (ACTOR_MAGIC, PROXY_MAGIC, ERRORS, CoverageDomain, FrozenStream,
-                          JOURNAL_BYTES, ProducerBinding)
+                          JOURNAL_BYTES, ProducerBinding, proxy_journal_bytes)
 from capture import JournalContext
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
@@ -71,9 +69,8 @@ DEADLINES = {"proxy": 300_000_000, "generator": 100_000_000,
              "backend": 100_000_000, "collector": 100_000_000}
 # The cadence each wire producer is handed, at least as tight as its bound.
 # The collector has none: its sampler keeps its own period (ADR-0027).
-# The proxy joins the collector in declaring none: its live wire publishes per
-# loop phase and states no cadence for a decoder to check one against.
-PERIODS = {"proxy": None, "generator": 20_000_000,
+# Proxy and actors echo their collector-supplied cadence.
+PERIODS = {"proxy": 20_000_000, "generator": 20_000_000,
            "backend": 20_000_000, "collector": None}
 
 PROXY_HEADER = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
@@ -241,14 +238,22 @@ def wire(rows, magic=ACTOR_MAGIC):
         frame = struct.pack("<QQ", len(payload), len(payload)) + payload
         body.extend(frame + bytes((-len(frame)) % 8))
     end = 64 + len(body)
-    return FrozenStream(magic + struct.pack("<QQQQ", 1, JOURNAL_BYTES, end, 0) + bytes(24) + body,
+    capacity = proxy_journal_bytes(rows[0]["capacity"]) if magic == PROXY_MAGIC else JOURNAL_BYTES
+    return FrozenStream(magic + struct.pack("<QQQQ", 1, capacity, end, 0) + bytes(24) + body,
                         "frozen.bin")
 
 
 def proxy_wire(health=PROXY_HEALTH, header=PROXY_HEADER):
     rows = [header]
-    for index, (at, phase, record, cqes, enters, iterations) in enumerate(health, 1):
-        rows.append({"kind": "health", "worker": 0, "sequence": index, "monotonic_ns": at,
+    suppressed, last = 0, None
+    for at, phase, record, cqes, enters, iterations in health:
+        if last is not None and at - last < PERIODS["proxy"]:
+            suppressed += 1
+            continue
+        last = at
+        rows.append({"kind": "health", "version": 2, "period_ns": PERIODS["proxy"],
+                     "suppressed": suppressed, "waiting": phase == "wait_enter",
+                     "worker": 0, "sequence": len(rows), "monotonic_ns": at,
                      "record_sequence": record, "phase": phase, "error_name": None,
                      "counters": {"io_errors": 0, "stale_gen": 0, "stale_free": 0,
                                   "bundle_desync": 0, "sq_full": 0, "cq_overflow": 0},

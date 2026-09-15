@@ -159,10 +159,12 @@ outside it. Run 7 — the first row in which all six non-proxy actors published 
 substantial journal, though `bs` and `slow` still exit inside it — reaches
 1614.8 ms with a nearest-rank p99 of 246.4 ms,
 breaching 100 ms in 7 of 152 in-row intervals; the sampler is starved by the
-work it measures. The bound is **not** widened here: §9's rule is that a bound
-is not relaxed until the row passes, and run 7 is classified `invalid`. What
-the measurement establishes is that neither run supports the number, not what
-the number should become. See `bench/EVIDENCE.md`, "What run 7 measured, and
+work it measures. The bound is **not** widened here: run 7 is classified
+`invalid`, and neither run justifies a replacement number. The
+offline-convergence mandate keeps the bounds refuted and unestablished.
+Contract §9 states execution order; it does not state the previously attributed
+rule that a row must pass before its bound can change. What the measurement
+establishes is that neither run supports the number, not what it should become. See `bench/EVIDENCE.md`, "What run 7 measured, and
 what it refutes", and `acq-evidence-run67.tgz`.)*
 
 ## The proxy's health comes from the A6 archive, not a second read of the wire
@@ -275,61 +277,44 @@ and kind), `:145-155` (CPU completeness per declared thread) and `:26-30` (the
 `:614-620` (health per component), `:540-566` (`relevant_gap` over both
 populations).
 
-The declaration: `bench/collect/joins.py:18-19` (`HEALTH_PRODUCERS`, the one
-producer each kind may name) and `:20-29` (`CADENCED_KINDS`, which producers
-are handed a cadence and why the other two are not), with `:86-93` (the check,
-including the deadline ceilings the acquisition plan's own gate cannot state,
-having no row window there) and `:94-107` (the publication cadence), `:32-118`
-(`validate_plan`: both rosters, one health producer/source/deadline/cadence
-per component, every thread claimed by exactly one component and agreeing that
-it is, `:116-118`), `:208-220` (a health row must name a declared component
-and one of *its* threads) and `:232-238` (a request may narrow neither
-roster).
-`bench/collect/rr_source.py:84-85` (the producer emits both complete rosters).
-`bench/collect/runner.py:65` (`COMPONENT_KINDS`, read off the producer table
-so the two cannot drift) with `:69-72` (`HEALTH_SOURCES`, beside it for the
-same reason), `:184-195` (every kind must precommit a deadline under one
-second and shorter than the row), `:196-208` (every cadenced kind must
-precommit a publication cadence at least as tight as its deadline),
-`:270-284` (the capacity model: those cadence frames must fit a declared share
-of the journal over the whole harness deadline),
-`bench/collect/actor_health.py:35-57` (the constants and the arithmetic that
-model is over, checked against the wire at `:505-507` and `:538-540`),
-`bench/collect/runner.py:1135-1149` (the thread and component rosters built at
-arming), `:1177-1183` (the collector's, every thread it has) and `:1193-1195`
-(both written to `join-plan.json` before the row opens).
+The declaration: `bench/collect/joins.py:18-25` defines the producer mapping
+and the cadenced kinds; `:28-114` validates both rosters, the producer/deadline
+at `:82-90`, cadence at `:96-103`, and total thread ownership at `:104-114`.
+The collector alone has no plan-supplied cadence. Health rows are checked
+against declared components and their threads at `:205-216`; the row coverage
+gaps propagate at `:219`, and requests may narrow neither roster at `:228-234`.
+`bench/collect/rr_source.py:84-85` emits both rosters.
 
-The positive claim: `bench/collect/actor_health.py:222-271`
-(`ProducerBinding` -- the declared component, its precommitted bound, the
-publication cadence it hands the producer, and, at `:273-283`, the `row` it
-scopes every statement with), `:432-455` (punctuality judged on the raw
-interval, a sticky producer flag denying a positive claim outright, and the
-healthy/unknown/unhealthy choice),
-`bench/collect/intervals.py:496-536` (`health_intervals`: a healthy statement
-must name its component, carry the raw publication pair its admitted extent
-lies inside, and have that raw end at or before the deadline it cites).
-`bench/collect/collector_health.py:64-130` (`intervals`: the sampler's period
-must be at least as tight as the declared bound), `:108` (a sampling error is
-an observed error) and `:112` (the bound measured on the interval between two
-completions rather than on the scheduled slot), with `:47-61`
-(`next_schedule`), `bench/collect/capture.py:522` (the sampler's own period,
-its configuration and not the plan's bound) and `:542-549` (the re-anchor).
-`on_started()` is called at `:573`, after the schedule is armed and before the
-polling loop at `:575`, which is why no sample is taken across it.
+`bench/collect/runner.py:65-72` binds kinds to sources. The plan checks deadlines
+at `:184-195` and cadences at `:196-208`; `:278-290` computes the capacity
+reservation using the proxy's actual shared allocation separately from the
+actor journal. That estimate still lacks a fully enforced publication-lifetime
+bound (ADR-0028). Arming builds actor rosters at `:1176-1193`, collector rosters
+at `:1216-1226`, and the declared row at `:1235-1238` before publishing it.
 
-The producer-to-component mapping:
-`bench/collect/actor_health.py:459-479` (`producer_task`, the task the wire
-declares), `bench/collect/runner.py:770-799` (`component_binding`: it must be
-a declared thread of *this* component, and a producer with no wire binds the
-thread group leader), `:802-829` (dispatch over the declared producer; an
-unknown one raises at `:829`), `:823` (the proxy read as a frozen file from
-`live-journal.bin`, the archive the A6 read at `:858` wrote), `:870-873` (the
-row must declare every kind §5 names) and `:881-919` (an absent declared
-source is a note or, when A6 rejected the wire, a retraction -- both left to
-the coverage gap).
-`bench/collect/actor_health.py:520` (the actor wire's own role must be the
-component's kind) and `:578-579` (only the proxy component may be stated by
-the live wire).
+The positive claim: `bench/collect/actor_health.py:232-293` (`ProducerBinding`,
+including the row constructor at `:283`); `:424-466` intersects observations
+with the declared domain, binds each interval, and judges punctuality on the
+raw publication pair. Sticky producer flags deny a positive claim; observed
+errors remain unhealthy. `bench/collect/intervals.py:496-536` checks that a
+healthy statement names its component and carries the raw pair its admitted
+extent lies inside.
+
+The collector remains unchanged: `bench/collect/collector_health.py:64-130`
+checks its own sampling period against the plan's deadline, observed errors
+at `:108` and completion-to-completion gaps at `:112`. `:47-61` is the schedule
+re-anchor. `bench/collect/capture.py:522` configures the sampler period and
+`:542-549` applies the re-anchor; `on_started()` at `:573` still precedes the
+poll loop at `:575`.
+
+The producer-to-component mapping: `bench/collect/actor_health.py:469-489`
+reads producer identity; `bench/collect/runner.py:809-838` binds it to a
+thread of the declared component, and `:841-868` dispatches its producer.
+The proxy consumes `live-journal.bin` at `:862`, the archive written by the A6
+read at `:897`. Missing/retracted sources and coverage notes remain in
+`:920-958`. `bench/collect/actor_health.py:530` checks the actor's role;
+`:588-591` admits only a proxy with a declared cadence, and `:622-630` checks
+the version-2 echo, self-describing wait and bounded health frame.
 
 Evidence: run-5's `join-plan.json`, `worker-0.live` header and
 `collector-health-source.jsonl`, in the acquisition archive held outside any

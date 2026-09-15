@@ -17,7 +17,7 @@ undercounts by the entire unpublished set, and no amount of extra event kinds
 fixes it, because the quantity is a property of the ring's publication state
 and not of any event.
 
-**The decision.** `Worker.dispatchBatch` (`src/worker.zig:840-850`) samples one
+**The decision.** `Worker.dispatchBatch` (`src/worker.zig:858-868`) samples one
 `intake_copied` census per `copy_cqes` batch, *before* any completion in the
 batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
@@ -317,7 +317,7 @@ promote anything.
 Every line reference above was read at the commit that added this ADR and
 re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:149-152` (`push` increments `pending`, decrements `held`) and
-`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:840-850`
+`:269-272` (`flush` advances and zeroes `pending`); `src/worker.zig:858-868`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop);
 `src/evidence.zig:330` (schema and version literal), `:639-820`
 (`OccupancyTracker`), `:788-819` (`close`, selecting on `bound` at `:791`

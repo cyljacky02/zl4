@@ -260,6 +260,11 @@ pub const Trace = struct {
     published: usize = 0,
     health_sequence: u64 = 0,
     health_last_ns: ?u64 = null,
+    health_period_ns: u64 = 0,
+    health_published_ns: ?u64 = null,
+    health_suppressed: u64 = 0,
+    health_waiting: bool = false,
+    health_errors: [6]i128 = @splat(0),
 
     pub fn init(directory: []const u8, worker: u32, capacity: u24) !Trace {
         if (capacity == 0) return error.EmptyEvidenceCapacity;
@@ -303,15 +308,55 @@ pub const Trace = struct {
     /// not a healthy Boolean or proof of progress between observation points.
     pub fn health(self: *Trace, stats: *const @import("metrics.zig").Stats, phase: HealthPhase, error_name: ?[]const u8) void {
         if (self.journal.fd < 0) return;
+        self.healthAt(stats, phase, error_name, nowNs());
+    }
+
+    // Explicit clock seam: tests exercise the actual publication path without
+    // wall-clock races. Production calls only health at the existing Stats sites.
+    fn healthAt(self: *Trace, stats: *const @import("metrics.zig").Stats, phase: HealthPhase, error_name: ?[]const u8, ns: ?u64) void {
         self.publishRetained();
-        const ns = nowNs();
-        if (ns == null or (self.health_last_ns != null and ns.? < self.health_last_ns.?)) {
+        const clock_fault = ns == null or (self.health_last_ns != null and ns.? < self.health_last_ns.?);
+        if (clock_fault) {
             self.journal.flag(2);
             self.failed = true;
         }
-        self.health_last_ns = ns;
-        self.health_sequence += 1;
-        self.publish(.{ .kind = "health", .worker = self.recorder.worker, .sequence = self.health_sequence, .monotonic_ns = ns, .record_sequence = self.recorder.attempted, .phase = phase, .error_name = error_name, .counters = .{ .io_errors = stats.io_errors.get(), .stale_gen = stats.stale_gen.get(), .stale_free = stats.stale_free.get(), .bundle_desync = stats.bundle_desync.get(), .sq_full = stats.sq_full.get(), .cq_overflow = stats.cq_overflow.get() }, .scenario_counters = .{ .timeouts = stats.timeouts.get(), .peer_resets = stats.peer_resets.get(), .buf_exhausted = stats.buf_exhausted.get(), .zc_enomem = stats.zc_enomem.get() }, .progress = .{ .loop_iterations = stats.loop_iterations.get(), .enters = stats.enters.get(), .cqes = stats.cqes.get(), .bytes_up = stats.bytes_up.get(), .bytes_down = stats.bytes_down.get(), .conns_accepted = stats.conns_accepted.get(), .conns_closed = stats.conns_closed.get() } });
+        // Keep the last successful observation across failed reads, so a
+        // regression after a failed read remains detectable as well.
+        if (ns != null) self.health_last_ns = ns;
+        switch (phase) {
+            .wait_enter => self.health_waiting = true,
+            .wait_return, .wait_error, .loop_exit, .worker_stopped, .worker_init_failed => self.health_waiting = false,
+            else => {},
+        }
+        const errors: [6]i128 = .{ stats.io_errors.get(), stats.stale_gen.get(), stats.stale_free.get(), stats.bundle_desync.get(), stats.sq_full.get(), stats.cq_overflow.get() };
+        const changed = !std.mem.eql(i128, &errors, &self.health_errors);
+        self.health_errors = errors;
+        const notable = clock_fault or changed or error_name != null or switch (phase) {
+            .loop_exit, .worker_stopped, .worker_init_failed, .wait_error, .copy_error, .ring_unusable, .submit_error => true,
+            else => false,
+        };
+        if (!notable and self.health_sequence != 0 and self.health_period_ns != 0 and
+            self.health_published_ns != null and ns.? >= self.health_published_ns.? and
+            ns.? - self.health_published_ns.? < self.health_period_ns)
+        {
+            self.health_suppressed = std.math.add(u64, self.health_suppressed, 1) catch {
+                self.journal.flag(1);
+                self.failed = true;
+                return;
+            };
+            return;
+        }
+        const sequence = std.math.add(u64, self.health_sequence, 1) catch {
+            self.journal.flag(1);
+            self.failed = true;
+            return;
+        };
+        self.journal.appendBounded(.{ .kind = "health", .version = 2, .period_ns = self.health_period_ns, .suppressed = self.health_suppressed, .waiting = self.health_waiting, .worker = self.recorder.worker, .sequence = sequence, .monotonic_ns = ns, .record_sequence = self.recorder.attempted, .phase = phase, .error_name = error_name, .counters = .{ .io_errors = stats.io_errors.get(), .stale_gen = stats.stale_gen.get(), .stale_free = stats.stale_free.get(), .bundle_desync = stats.bundle_desync.get(), .sq_full = stats.sq_full.get(), .cq_overflow = stats.cq_overflow.get() }, .scenario_counters = .{ .timeouts = stats.timeouts.get(), .peer_resets = stats.peer_resets.get(), .buf_exhausted = stats.buf_exhausted.get(), .zc_enomem = stats.zc_enomem.get() }, .progress = .{ .loop_iterations = stats.loop_iterations.get(), .enters = stats.enters.get(), .cqes = stats.cqes.get(), .bytes_up = stats.bytes_up.get(), .bytes_down = stats.bytes_down.get(), .conns_accepted = stats.conns_accepted.get(), .conns_closed = stats.conns_closed.get() } }, live.health_payload_bytes) catch {
+            self.failed = true;
+            return;
+        };
+        self.health_sequence = sequence;
+        self.health_published_ns = ns;
     }
 
     fn publish(self: *Trace, value: anytype) void {
@@ -446,6 +491,17 @@ test "trace exports JSONL to a new artifact and refuses to overwrite an attempt"
     var trace = try Trace.init(directory, 3, 2);
     defer trace.finish();
     try std.testing.expectError(error.EvidenceOpenFailed, Trace.init(directory, 3, 2));
+    const stats = @import("metrics.zig").Stats{};
+    trace.health(&stats, .loop_entry, null);
+    trace.health(&stats, .wait_enter, null); // default zero publishes every phase
+    try std.testing.expectEqual(@as(u64, 2), trace.health_sequence);
+    try std.testing.expect(trace.health_last_ns != null);
+    try std.testing.expectEqual(@as(u64, 1), live.get(trace.journal.mem, 8));
+    var live_cursor: usize = live.header_size;
+    const header_json = (try live.nextFrame(trace.journal.mem, &live_cursor, trace.journal.end)).?;
+    try std.testing.expect(std.mem.indexOf(u8, header_json, "\"version\":1") != null);
+    const health_json = (try live.nextFrame(trace.journal.mem, &live_cursor, trace.journal.end)).?;
+    try std.testing.expect(std.mem.indexOf(u8, health_json, "\"version\":2") != null);
     _ = trace.record(.{ .kind = .worker_ready });
     _ = trace.record(.{ .kind = .worker_stopped });
     trace.finish();
@@ -615,6 +671,155 @@ test "live Trace pending record and setup survive owning child SIGKILL without r
     try std.testing.expectEqual(@as(?u8, 8), pending.zc_pending);
     try std.testing.expectEqual(@as(?u8, 8), pending.zc_pin);
     try std.testing.expectEqual(@as(u64, 0), live.get(&bytes, end));
+}
+
+test "proxy health cadence sustained burst retains boundaries errors wait state and clocks" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var mem: [32768]u8 align(sys.page_size) = @splat(0);
+    var trace = Trace{ .journal = .{ .mem = &mem, .fd = 0 }, .health_period_ns = 1_000_000 };
+    var stats = @import("metrics.zig").Stats{};
+    trace.healthAt(&stats, .loop_entry, null, 0);
+    for (1..1_000_000) |ns| trace.healthAt(&stats, .iteration_end, null, ns);
+    try std.testing.expectEqual(@as(u64, 1), trace.health_sequence);
+    try std.testing.expectEqual(@as(u64, 999_999), trace.health_suppressed);
+    trace.healthAt(&stats, .wait_enter, null, 999_999);
+    try std.testing.expect(trace.health_waiting);
+    trace.healthAt(&stats, .wait_return, null, 1_000_000);
+    try std.testing.expect(!trace.health_waiting);
+    try std.testing.expectEqual(@as(u64, 2), trace.health_sequence);
+    stats.io_errors.add(1);
+    trace.healthAt(&stats, .iteration_end, null, 1_000_001);
+    try std.testing.expectEqual(@as(u64, 3), trace.health_sequence);
+    inline for (.{ Trace.HealthPhase.wait_error, .copy_error, .ring_unusable, .submit_error, .loop_exit, .worker_stopped, .worker_init_failed }) |phase| {
+        const before = trace.health_sequence;
+        trace.healthAt(&stats, phase, null, 1_000_002);
+        try std.testing.expectEqual(before + 1, trace.health_sequence);
+    }
+    trace.healthAt(&stats, .iteration_end, "ObservedError", 1_000_003);
+    try std.testing.expectEqual(@as(u64, 11), trace.health_sequence);
+    try std.testing.expectEqual(@as(u64, 0), live.get(&mem, 32));
+    var cursor: usize = live.header_size;
+    _ = try live.nextFrame(&mem, &cursor, trace.journal.end); // real header
+    var count: u64 = 0;
+    while (try live.nextFrame(&mem, &cursor, trace.journal.end)) |json| {
+        try std.testing.expect(json.len <= live.health_payload_bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object;
+        count += 1;
+        try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
+        try std.testing.expectEqual(@as(i64, 1_000_000), row.get("period_ns").?.integer);
+        try std.testing.expectEqual(count, @as(u64, @intCast(row.get("sequence").?.integer)));
+        if (count == 2) {
+            try std.testing.expectEqual(@as(i64, 1_000_000), row.get("suppressed").?.integer);
+            try std.testing.expect(!row.get("waiting").?.bool);
+        }
+    }
+    try std.testing.expectEqual(trace.health_sequence, count);
+    trace.healthAt(&stats, .iteration_end, null, 1_000_100); // suppressed observation
+    trace.healthAt(&stats, .iteration_end, null, 1_000_099); // newer than published, but regressing
+    try std.testing.expectEqual(count + 1, trace.health_sequence);
+    try std.testing.expectEqual(@as(u64, 2), live.get(&mem, 32));
+    try std.testing.expect(trace.failed);
+    trace.healthAt(&stats, .iteration_end, null, null);
+    try std.testing.expectEqual(count + 2, trace.health_sequence);
+    trace.healthAt(&stats, .iteration_end, null, 1_000_098);
+    try std.testing.expectEqual(count + 3, trace.health_sequence);
+    trace.health_suppressed = std.math.maxInt(u64);
+    trace.healthAt(&stats, .iteration_end, null, 1_000_099);
+    try std.testing.expectEqual(@as(u64, 3), live.get(&mem, 32));
+}
+
+test "proxy health mapped journal covers a synthetic ten second row without overflow" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // Controlled timestamps measure representation cost only, not contract
+    // load, responsiveness deadlines, or retained A6 lifecycle history.
+    var path: [256]u8 = undefined;
+    const directory = try std.fmt.bufPrintZ(&path, "/tmp/zl4-health-row-{d}-{d}", .{ linux.getpid(), nowNs().? });
+    if (linux.errno(linux.mkdir(directory, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+    defer _ = linux.rmdir(directory);
+    var exit_path: [512]u8 = undefined;
+    const exit_artifact = try std.fmt.bufPrintZ(&exit_path, "{s}/worker-0.jsonl", .{directory});
+    defer _ = linux.unlink(exit_artifact);
+    var live_path: [512]u8 = undefined;
+    const live_artifact = try std.fmt.bufPrintZ(&live_path, "{s}/worker-0.live", .{directory});
+    defer _ = linux.unlink(live_artifact);
+    var trace = try Trace.init(directory, 0, 65536);
+    defer trace.finish();
+    const run_id: evidence.RunId = @splat(0x51);
+    trace.recorder.run_id = run_id;
+    const period: u64 = 1_000_000;
+    const span: u64 = 10_000_000_000;
+    const step: u64 = 5_000;
+    trace.health_period_ns = period;
+    const stats = @import("metrics.zig").Stats{};
+    for (0..span / step) |tick| trace.healthAt(&stats, .iteration_end, null, @as(u64, @intCast(tick)) * step);
+    trace.healthAt(&stats, .iteration_end, null, span);
+    const expected = span / period + 1;
+    try std.testing.expectEqual(expected, trace.health_sequence);
+    try std.testing.expectEqual(span / step + 1 - expected, trace.health_suppressed);
+    try std.testing.expectEqual(@as(u64, 0), trace.recorder.attempted);
+    try std.testing.expectEqual(@as(usize, 0), trace.recorder.used);
+    try std.testing.expect(!trace.failed);
+    const mem = trace.journal.mem;
+    const end = trace.journal.end;
+    try std.testing.expectEqualStrings("ZL4LIVE1", mem[0..8]);
+    try std.testing.expectEqual(@as(u64, 1), live.get(mem, 8));
+    try std.testing.expectEqual(mem.len, live.get(mem, 16));
+    try std.testing.expectEqual(end, live.get(mem, 24));
+    try std.testing.expectEqual(@as(u64, 0), live.get(mem, 32));
+    try std.testing.expect(end <= mem.len and end % 8 == 0);
+    var cursor: usize = live.header_size;
+    const Header = struct { kind: []const u8, schema: []const u8, version: u32, run_id: ?evidence.RunId, worker: u32, pid: u32, tid: u32, capacity: usize, clock: []const u8 };
+    const header = try std.json.parseFromSlice(Header, std.testing.allocator, (try live.nextFrame(mem, &cursor, end)).?, .{});
+    defer header.deinit();
+    try std.testing.expectEqualStrings("header", header.value.kind);
+    try std.testing.expectEqual(@as(u32, 1), header.value.version);
+    try std.testing.expectEqual(@as(usize, 65536), header.value.capacity);
+    try std.testing.expectEqualDeep(@as(?evidence.RunId, run_id), header.value.run_id);
+    const health_begin = cursor;
+    var count: u64 = 0;
+    var last_ns: u64 = 0;
+    while (try live.nextFrame(mem, &cursor, end)) |json| {
+        try std.testing.expect(json.len <= live.health_payload_bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object;
+        const ns: u64 = @intCast(row.get("monotonic_ns").?.integer);
+        try std.testing.expectEqualStrings("health", row.get("kind").?.string);
+        try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
+        try std.testing.expectEqual(period, @as(u64, @intCast(row.get("period_ns").?.integer)));
+        try std.testing.expectEqual(count + 1, @as(u64, @intCast(row.get("sequence").?.integer)));
+        try std.testing.expectEqual(@as(i64, 0), row.get("record_sequence").?.integer);
+        try std.testing.expect(!row.get("waiting").?.bool);
+        try std.testing.expectEqual(count * period, ns); // first and all regular endpoints
+        try std.testing.expect(ns >= last_ns and ns - last_ns <= period);
+        try std.testing.expectEqual(count * (period / step - 1), @as(u64, @intCast(row.get("suppressed").?.integer)));
+        last_ns = ns;
+        count += 1;
+    }
+    try std.testing.expectEqual(expected, count);
+    try std.testing.expectEqual(span, last_ns);
+    try std.testing.expectEqual(end, cursor);
+    try std.testing.expect(end - health_begin <= mem.len / 2);
+    try std.testing.expect(end <= mem.len / 2); // header overhead also fits
+    trace.finish(); // normal artifact export and actual mapping/fd cleanup
+    try std.testing.expect(!trace.failed);
+}
+
+test "proxy health oversize is sticky and never advances publication sequence" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var mem: [8192]u8 align(sys.page_size) = @splat(0);
+    var trace = Trace{ .journal = .{ .mem = &mem, .fd = 0 } };
+    const stats = @import("metrics.zig").Stats{};
+    trace.healthAt(&stats, .loop_entry, null, 1);
+    const end = trace.journal.end;
+    const long: [live.health_payload_bytes]u8 = @splat('x');
+    trace.healthAt(&stats, .copy_error, &long, 2);
+    try std.testing.expect(trace.failed);
+    try std.testing.expectEqual(@as(u64, 1), live.get(&mem, 32));
+    try std.testing.expectEqual(@as(u64, 1), trace.health_sequence);
+    try std.testing.expectEqual(end, trace.journal.end);
 }
 
 pub fn nowNs() ?u64 {

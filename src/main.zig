@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var verbose = false;
     var workers_override: u32 = 0;
     var evidence_dir: ?[]const u8 = null;
+    var health_period_ns: u64 = 0;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -72,6 +73,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
             evidence_dir = args.next() orelse {
                 sys.err("missing argument to --evidence-dir", .{});
+                return 2;
+            };
+        } else if (eq(a, "--health-period-ns")) {
+            health_period_ns = parseHealthPeriod(wrk.evidence_enabled, health_period_ns, args.next()) catch {
+                sys.err("--health-period-ns requires an evidence build and one positive u64 argument (no duplicates)", .{});
                 return 2;
             };
         } else if (eq(a, "-w") or eq(a, "--workers")) {
@@ -113,7 +119,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, &cfg, evidence_dir, init.environ) catch |e| {
+    run(gpa, &cfg, evidence_dir, health_period_ns, init.environ) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -245,7 +251,27 @@ const WorkerThread = struct {
     thread: std.Thread = undefined,
 };
 
-fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, environ: std.process.Environ) !void {
+test "health period option requires unique positive decimal u64 and evidence" {
+    try std.testing.expectEqual(@as(u64, 1), try parseHealthPeriod(true, 0, "1"));
+    try std.testing.expectEqual(std.math.maxInt(u64), try parseHealthPeriod(true, 0, "18446744073709551615"));
+    inline for (.{ "", "0", "-1", "+1", "1_000", "1x", "18446744073709551616" }) |text|
+        try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(true, 0, text));
+    try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(true, 0, null));
+    try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(true, 1, "2"));
+    try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(false, 0, "1"));
+}
+
+fn parseHealthPeriod(evidence_enabled: bool, previous: u64, text: ?[]const u8) !u64 {
+    if (!evidence_enabled or previous != 0) return error.InvalidHealthPeriod;
+    const value = text orelse return error.InvalidHealthPeriod;
+    if (value.len == 0) return error.InvalidHealthPeriod;
+    for (value) |c| if (c < '0' or c > '9') return error.InvalidHealthPeriod;
+    const period = std.fmt.parseInt(u64, value, 10) catch return error.InvalidHealthPeriod;
+    if (period == 0) return error.InvalidHealthPeriod;
+    return period;
+}
+
+fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, health_period_ns: u64, environ: std.process.Environ) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)
@@ -305,6 +331,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, e
         .stop = &g_stop,
         .stats = stats,
         .evidence_dir = evidence_dir,
+        .health_period_ns = if (comptime wrk.evidence_enabled) health_period_ns else {},
         .run_id = run_id,
         .creator_gate = if (comptime wrk.evidence_enabled) &gate else {},
     };

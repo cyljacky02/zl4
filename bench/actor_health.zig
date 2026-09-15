@@ -47,10 +47,11 @@ pub const wire_version = 1;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
 
-pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, epoch: ?[]const u8 = null, period_ns: ?u64 = null, mode: []const u8, consumed: usize };
+pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, hold_fd: ?i32 = null, epoch: ?[]const u8 = null, period_ns: ?u64 = null, mode: []const u8, consumed: usize };
 /// Only a leading option is consumed; all positional/trailing legacy syntax stays owned by its mode.
 pub fn parseLeading(args: []const []const u8) !Leading {
     if (args.len == 0) return error.HealthArguments;
+    if (std.mem.eql(u8, args[0], "--health-hold-fd")) return error.HealthArguments;
     if (!std.mem.eql(u8, args[0], "--health-journal")) return .{ .mode = args[0], .consumed = 1 };
     if (args.len < 3 or args[1].len == 0 or args[2].len == 0 or std.mem.startsWith(u8, args[2], "--")) return error.HealthArguments;
     // Optional leading pairs follow the mode, in any order, each consuming two
@@ -64,6 +65,10 @@ pub fn parseLeading(args: []const []const u8) !Leading {
         if (std.mem.eql(u8, flag, "--measurement-gate-fd")) {
             if (result.gate_fd != null) return error.HealthArguments;
             result.gate_fd = std.fmt.parseInt(i32, value, 10) catch return error.HealthArguments;
+        } else if (std.mem.eql(u8, flag, "--health-hold-fd")) {
+            if (result.hold_fd != null) return error.HealthArguments;
+            result.hold_fd = std.fmt.parseInt(i32, value, 10) catch return error.HealthArguments;
+            if (result.hold_fd.? < 3) return error.HealthArguments;
         } else if (std.mem.eql(u8, flag, "--health-epoch")) {
             if (result.epoch != null or value.len != 32) return error.HealthArguments;
             for (value) |c| if (!std.ascii.isHex(c) or std.ascii.isUpper(c)) return error.HealthArguments;
@@ -78,6 +83,7 @@ pub fn parseLeading(args: []const []const u8) !Leading {
         } else break;
         result.consumed += 2;
     }
+    if (result.hold_fd != null and result.hold_fd == result.gate_fd) return error.HealthArguments;
     return result;
 }
 pub const Counters = struct { read: u64 = 0, write: u64 = 0, connect: u64 = 0, socket: u64 = 0, accept: u64 = 0, epoll: u64 = 0, poll: u64 = 0, listen: u64 = 0, bind: u64 = 0, shutdown: u64 = 0, close: u64 = 0, option: u64 = 0, zero_write: u64 = 0, truncated: u64 = 0, corruption: u64 = 0, workload: u64 = 0, fatal: u64 = 0 };
@@ -184,6 +190,57 @@ pub fn nextFrame(m: []const u8, cursor: *usize, end: usize) !?[]const u8 {
     return bytes;
 }
 pub fn event(kind: []const u8, phase: []const u8) void { if (active) |j| j.emit(kind, phase, -1, 0); }
+/// Validate before opening the journal, which could otherwise reuse a bad fd.
+pub fn validateHoldFd(fd: i32) !void {
+    if (fd < 3) return error.HealthHoldFd;
+    var flags: usize = undefined;
+    while (true) {
+        flags = l.fcntl(fd, l.F.GETFL, 0);
+        if (l.errno(flags) != .INTR) break;
+    }
+    if (l.errno(flags) != .SUCCESS or flags & 3 != 0) return error.HealthHoldFd;
+    var st: l.Statx = undefined;
+    while (true) {
+        const rc = l.statx(fd, "", l.AT.EMPTY_PATH, .{ .TYPE = true }, &st);
+        if (l.errno(rc) == .INTR) continue;
+        if (l.errno(rc) != .SUCCESS or (st.mode & l.S.IFMT) != l.S.IFIFO) return error.HealthHoldFd;
+        break;
+    }
+}
+/// Collector-owned EOF releases evidence lifetime, not socket/workload lifetime.
+/// Called only after workload output and socket cleanup; never resets pending.
+pub fn holdAfterWork(fd: ?i32) !void {
+    const reader = fd orelse return;
+    defer _ = l.close(reader);
+    const journal = active orelse return error.HealthHoldRequiresJournal;
+    if (reader < 3) { failure("workload"); return error.HealthHoldFd; }
+    // Round up to milliseconds, but never block for more than 50 ms.
+    const period = @min(journal.period_ns, 50_000_000);
+    const ms: i32 = @intCast(@max(1, (period + 999_999) / 1_000_000));
+    while (true) {
+        event("state", "post_work");
+        var fds = [_]l.pollfd{.{ .fd = reader, .events = l.POLL.IN, .revents = 0 }};
+        const rc = pollPhase(&fds, 1, ms, "post_work");
+        switch (l.errno(rc)) {
+            .INTR => continue,
+            .SUCCESS => {},
+            else => { failure("workload"); return error.HealthHoldFd; },
+        }
+        if ((fds[0].revents & (l.POLL.ERR | l.POLL.NVAL)) != 0) {
+            failure("workload"); return error.HealthHoldFd;
+        }
+        if (rc == 0) continue;
+        // The control pipe carries no data. Read raw: not workload bytes.
+        if ((fds[0].revents & (l.POLL.IN | l.POLL.HUP)) == 0) {
+            failure("workload"); return error.HealthHoldFd;
+        }
+        var byte: [1]u8 = undefined;
+        const n = l.read(reader, &byte, 1);
+        if (l.errno(n) == .INTR) continue;
+        if (l.errno(n) == .SUCCESS and n == 0) return;
+        failure("workload"); return error.HealthHoldFd;
+    }
+}
 pub fn waitGate(fd: i32, timeout_ms: i32) !void {
     if (active == null) return error.HealthGateRequiresJournal;
     event("gate_wait", "measurement");
@@ -239,7 +296,13 @@ pub fn bind(fd: i32, sa: *const std.posix.sockaddr, len: l.socklen_t) usize { re
 pub fn epoll_ctl(ep: i32, op: u32, fd: i32, ev: ?*l.epoll_event) usize { return outcome("epoll", fd, l.epoll_ctl(ep, op, fd, ev)); }
 pub fn epoll_create1(flags: u32) usize { return outcome("epoll", -1, l.epoll_create1(flags)); }
 pub fn epoll_wait(ep: i32, ev: [*]l.epoll_event, max: u32, ms: i32) usize { event("wait_enter", "epoll"); const rc = l.epoll_wait(ep, ev, max, ms); event("wait_leave", "epoll"); return outcome("epoll", ep, rc); }
-pub fn poll(fds: [*]l.pollfd, n: u32, ms: i32) usize { event("wait_enter", "poll"); const rc = l.poll(fds, n, ms); event("wait_leave", "poll"); return outcome("poll", -1, rc); }
+pub fn poll(fds: [*]l.pollfd, n: u32, ms: i32) usize { return pollPhase(fds, n, ms, "poll"); }
+fn pollPhase(fds: [*]l.pollfd, n: u32, ms: i32, phase: []const u8) usize {
+    event("wait_enter", phase);
+    const rc = l.poll(fds, n, ms);
+    event("wait_leave", phase);
+    return outcome("poll", -1, rc);
+}
 pub fn nanosleep(ts: *const l.timespec, rem: ?*l.timespec) usize { event("wait_enter", "sleep"); const rc = l.nanosleep(ts, rem); event("wait_leave", "sleep"); return rc; }
 pub fn socket(domain: u32, typ: u32, protocol: u32) usize { return outcome("socket", -1, l.socket(domain, typ, protocol)); }
 pub fn accept4(fd: i32, sa: ?*std.posix.sockaddr, len: ?*l.socklen_t, flags: u32) usize { return outcome("accept", fd, l.accept4(fd, sa, len, flags)); }

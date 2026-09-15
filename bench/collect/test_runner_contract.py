@@ -18,9 +18,7 @@ VICTIMS = {"size_bytes": 64, "connections": 16, "generators": 2, "generator_acto
            "closed_loop": True, "think_time_us": 0, "reconnect": "as_needed",
            "rotate_connections_for_first_samples": True, "min_first_exchanges": 100,
            "min_steady_exchanges": 10000, "per_request_deadline_ms": 100}
-# `pause_ms` outlasts the fixture's 10 s row. Run 7 declared 6000 against the
-# same row: the reader exited at +6.704 s and its own exit was the
-# `lifetime-barrier` that aborted the attempt.
+# Scenario timing is independent of the collector-owned evidence hold.
 FIN = {"request_bytes": 8388608, "initial_read_bytes": 131072, "pause_ms": 12000, "shutdown_write_required": True,
        "require_eof": True, "backend_half_close": True, "slow_readers": 10, "slow_reader_generators": 1}
 
@@ -68,8 +66,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
             if role == "backend":
                 value.update(sha256=BACKEND, binary="backend", argv=["/opt/backend"])
         if mode == "slow-reader":
-            # The stall is the reader's lifetime and the row is what it owes
-            # coverage over, so the declared stall outlasts the row.
+            # The collector separately holds post-work evidence publication.
             value.update(argv=["/opt/bench", "slowread", backend_id or name,
                                str(FIN["slow_readers"]), str(FIN["request_bytes"]),
                                str(FIN["pause_ms"]), "fin"])
@@ -93,7 +90,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     if operation != "capture":
         required = row_spec(workload)["required_evidence"] + [
             {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
-    plan = {"schema": "zl4-acquisition-plan", "version": 4, "operation": operation, "epoch": "0" * 32,
+    plan = {"schema": "zl4-acquisition-plan", "version": 5, "operation": operation, "epoch": "0" * 32,
             "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
             # Precommitted responsiveness deadlines, one per component kind
@@ -103,7 +100,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
                                  "backend": 250_000_000, "collector": 100_000_000},
             # The cadence each wire producer is handed. The collector has
             # none: its sampler keeps its own period (ADR-0027).
-            "health_periods": {"generator": 50_000_000, "backend": 50_000_000},
+            "health_periods": {"proxy": 50_000_000, "generator": 50_000_000, "backend": 50_000_000},
             "validation": {"cli": "/opt/zl4-validation", "cli_sha256": CLI, "root": "/var/zl4-store",
                            "analyzer_source_commit": COMMIT,
                            "run": {"run_id": "0123456789abcdef0123456789abcdef",
@@ -272,30 +269,22 @@ class RunnerContractTests(unittest.TestCase):
         refused["health_periods"]["generator"] = 500_000
         self.rejects(refused, "past the journal's cadence share")
 
-    def test_the_slow_reader_must_be_commissioned_to_outlast_the_row(self):
-        """Run 7's abort, made unconstructable at the plan gate.
-
-        The plan declared a 10 s coverage domain and commissioned `slowread
-        ... 6000 fin`. The reader exited at +6.704 s and its own exit was the
-        `lifetime-barrier` that denied the producer bracket and aborted the
-        attempt at `post-capture`. The canonical row is the coverage domain,
-        so a component commissioned to finish inside it contradicts the domain
-        rather than ending it (ADR-0026); the plan is refused instead.
-        """
+    def test_canonical_six_second_pause_fifteen_second_row_and_argv_agreement(self):
+        """The actual workload need not outlast collector-owned evidence."""
         plan = base()
         self.assertIs(validate(plan), plan)
         slow = next(a for a in plan["actors"] if a.get("mode") == "slow-reader")
         row = plan["validation"]["row_specs"][plan["validation"]["row_ordinal"]]
         readers = row["shape"]["workload"]["mixed"]["slow_readers"]
-        for label, stall in (("run 7's own value", 6000), ("exactly the row", 10_000)):
-            broken = base()
-            reader = next(a for a in broken["actors"] if a.get("mode") == "slow-reader")
-            reader["argv"] = list(reader["argv"])
-            reader["argv"][5] = str(stall)
-            spec = broken["validation"]["row_specs"][broken["validation"]["row_ordinal"]]
-            spec["shape"]["workload"]["mixed"]["slow_readers"]["pause_ms"] = stall
-            with self.subTest(label=label):
-                self.rejects(broken, "must outlast the row it covers")
+        # Evidence lifetime is explicitly held by the collector, not by pause.
+        plan["measure_s"] = 15
+        row["shape"]["duration_s"] = 15
+        readers["pause_ms"] = 6000
+        slow["argv"][5] = "6000"
+        for actor in plan["actors"]:
+            if actor.get("mode") == "rr":
+                actor["argv"][5] = "15"
+        self.assertIs(validate(plan), plan)
         for label, change in (("wrong connection count", (3, "11")),
                               ("wrong request size", (4, "4096")),
                               ("stall disagreeing with the row", (5, "20000"))):

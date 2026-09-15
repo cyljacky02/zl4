@@ -27,8 +27,9 @@
 //! Null run_id is explicitly unbound, never accepted as provenance. Remaining
 //! JSON frames match exit JSONL rows: {kind:"snapshot",snapshot:Snapshot},
 //! {kind:"event",record:Record}, {kind:"summary",summary:Summary}.
-//! Health frames: {kind:"health",worker,sequence,monotonic_ns,record_sequence,
-//! phase,error_name,counters,scenario_counters,progress}. Health sequence starts
+//! Health frames: {kind:"health",version:2,period_ns,suppressed,waiting,
+//! worker,sequence,monotonic_ns,record_sequence,phase,error_name,counters,
+//! scenario_counters,progress}. Health sequence starts
 //! at 1 independently of Record sequence; record_sequence is latest recording
 //! attempt. phase is the HealthPhase enum string in evidence_linux.zig. Counters
 //! are owner-thread coherent Stats snapshots: counters={io_errors,stale_gen,
@@ -36,8 +37,10 @@
 //! peer_resets,buf_exhausted,zc_enomem}; progress={loop_iterations,enters,cqes,
 //! bytes_up,bytes_down,conns_accepted,conns_closed}. cq_overflow is signed i64,
 //! others u64; null timestamp/error retain unknown/not-applicable. No healthy
-//! label is derived. wait_enter followed by wait_return/wait_error brackets
-//! the ring call, not scheduling/CPU state or proof of continuous health.
+//! label is derived. waiting states the observed ring-wait state even when a
+//! transition was suppressed. It is not scheduling/CPU or continuous health.
+//! Period zero keeps standalone per-phase publication; configured cadence
+//! elides only recoverable snapshots, never errors or lifetime boundaries.
 //! Gauges/counters reflect their existing Stats update sites (cq_overflow is
 //! refreshed at iteration end); kernel changes between samples are not observed.
 //! Snapshot precedes its referencing event. Parse integers exactly (Python int).
@@ -54,6 +57,8 @@ const linux = std.os.linux;
 const sys = @import("sys.zig");
 
 pub const header_size = 64;
+pub const health_payload_bytes = 2048;
+pub const max_health_frame_bytes = std.mem.alignForward(usize, 16 + health_payload_bytes, 8);
 /// The framing version in the 64-byte header. `bench/collect/live_journal.py`
 /// and `bench/collect/actor_health.py` accept exactly this value; a change
 /// here without a change there makes every live wire unreadable at freeze,
@@ -96,10 +101,14 @@ pub const Journal = struct {
     }
 
     pub fn append(self: *Journal, value: anytype) !void {
+        return self.appendBounded(value, 16384);
+    }
+
+    pub fn appendBounded(self: *Journal, value: anytype, comptime capacity: usize) !void {
         if (self.mem.len == 0) return;
         if (get(self.mem, 32) & 1 != 0) return error.LivePublicationStopped;
-        // Fixed scratch bounds variable provenance strings as well as Records.
-        var scratch: [16384]u8 = undefined;
+        // Health has its own scratch bound; events/provenance retain theirs.
+        var scratch: [capacity]u8 = undefined;
         var writer = std.Io.Writer.fixed(&scratch);
         std.json.Stringify.value(value, .{}, &writer) catch {
             self.flag(1);
@@ -153,6 +162,18 @@ pub fn nextFrame(mem: []const u8, cursor: *usize, end: usize) !?[]const u8 {
     cursor.* += std.mem.alignForward(usize, 16 + @as(usize, @intCast(len)), 8);
     if (cursor.* > end) return error.InvalidPrefix;
     return payload;
+}
+
+test "health scratch bound is distinct from event and snapshot capacity" {
+    var mem: [32768]u8 align(sys.page_size) = @splat(0);
+    var journal = Journal{ .mem = &mem };
+    const long: [health_payload_bytes]u8 = @splat('x');
+    try journal.append(.{ .kind = "snapshot", .text = &long });
+    const end = journal.end;
+    try std.testing.expectError(error.LiveEncodingFailed, journal.appendBounded(.{ .kind = "health", .text = &long }, health_payload_bytes));
+    try std.testing.expectEqual(end, journal.end);
+    try std.testing.expectEqual(@as(u64, 1), get(&mem, 32));
+    try std.testing.expectEqual(@as(usize, 2064), max_health_frame_bytes);
 }
 
 test "live wire keeps committed prefix and rejects torn terminal frame" {

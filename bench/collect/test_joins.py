@@ -241,7 +241,7 @@ class JoinsTests(unittest.TestCase):
             # one entry that declares none.
             component = {**COMPONENT, "component": kind,
                          "health": {**COMPONENT["health"], "producer": producer,
-                                    "period_ns": None if kind in ("collector", "proxy") else 1}}
+                                    "period_ns": None if kind == "collector" else 1}}
             with self.subTest(kind=kind, producer=producer):
                 validate_plan({**self.plan, "components": [component]})
 
@@ -249,10 +249,9 @@ class JoinsTests(unittest.TestCase):
         """The join plan gate, beside the row window, not only `runner.validate`.
 
         A cadence is what keeps a journal's weight a property of the harness.
-        Two producers state none and both absences are checked: the
-        collector's sampler keeps its own period and is judged against it on
-        its own rows, and the proxy's live wire publishes per loop phase, so a
-        period declared for it would be checked against nothing.
+        Only the collector states none: its sampler keeps its own period and
+        is judged against it on its own rows. Proxy and actors must echo the
+        cadence the plan declares.
         """
         from joins import validate_plan
         generator = {**COMPONENT, "component": "generator", "actor_id": "gen",
@@ -267,7 +266,7 @@ class JoinsTests(unittest.TestCase):
             broken = {**generator, "health": {**generator["health"], "period_ns": value}}
             with self.subTest(label=label),                    self.assertRaisesRegex(ValueError, "publication cadence"):
                 validate_plan({**plan, "components": [broken]})
-        for kind, producer in (("collector", "collector-sampler"), ("proxy", "proxy-live-journal")):
+        for kind, producer in (("collector", "collector-sampler"),):
             stateless = {**COMPONENT, "component": kind,
                          "health": {**COMPONENT["health"], "producer": producer, "period_ns": 1}}
             with self.subTest(kind=kind),                    self.assertRaisesRegex(ValueError, "states no cadence for the plan to declare"):

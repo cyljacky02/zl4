@@ -124,6 +124,7 @@ pub const Shared = struct {
     stop: *std.atomic.Value(bool),
     stats: []metrics.Stats,
     evidence_dir: ?[]const u8 = null,
+    health_period_ns: if (evidence_enabled) u64 else void = if (evidence_enabled) 0 else {},
     run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
     creator_gate: if (evidence_enabled) ?*@import("evidence_gate.zig").Gate else void = if (evidence_enabled) null else {},
 };
@@ -318,6 +319,7 @@ pub const Worker = struct {
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;
+            self.trace.health_period_ns = self.shared.health_period_ns;
         }
 
         for (cfg.listeners) |*l| {
