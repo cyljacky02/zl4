@@ -13,8 +13,9 @@ the ones that have been settled so far.
 
 **Actor**:
 One process the acquisition plan declares, spawns and owns — the proxy, a
-generator or a backend. The collector is the runner's own process and is not an
-actor.
+generator or a backend. The collector is the runner's own process rather than
+one it spawned, so it is not an actor; it is a component and its threads are
+rostered and attributed exactly as an actor's are.
 _Avoid_: participant, task, job
 
 **Actor thread**:
@@ -24,9 +25,9 @@ assigned CPU. The unit of CPU attribution.
 _Avoid_: TID (that is one field of the identity, not the thing)
 
 **Thread roster**:
-The plan's complete set of actor threads, fixed at arming. CPU evidence is owed
-for every entry across the whole declared row; a missing or migrating thread
-makes the row invalid. Serialized in the join plan as `assignments`, because
+The plan's complete set of threads owing CPU evidence, fixed at arming — every
+actor's, and the collector's own. CPU evidence is owed for every entry across
+the whole declared row; a missing or migrating thread makes the row invalid. Serialized in the join plan as `assignments`, because
 each entry also carries the thread's CPU assignment; the roster is the
 concept, and an individual entry is an actor thread, never a component.
 _Avoid_: calling one entry "an assignment" when what is meant is a component

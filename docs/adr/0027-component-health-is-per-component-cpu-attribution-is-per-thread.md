@@ -76,8 +76,8 @@ time — and not an inference from silence. **Absence of observed errors is not
 health**, which is why a late or missing publication reads `unknown` and never
 `healthy`.
 
-The alternative was to make each producer declare its own deadline on its own
-wire. It was rejected for the proxy and the actors and kept for the collector:
+The alternative was to let each producer declare its own bound on its own wire.
+It was rejected for all three, the collector included:
 
 - The proxy is the object under test. The placement rule in the Step 2B review
   says it is not modified to make itself observable beyond evidence-only,
@@ -89,7 +89,9 @@ wire. It was rejected for the proxy and the actors and kept for the collector:
   written before it. For an acceptance criterion the second is strictly
   better, and it is the same discipline the run epoch already follows: the
   collector supplies it and the producer is checked against it, rather than
-  the producer self-generating it.
+  the producer self-generating it. That argument applies to the collector's
+  own claim as much as to the other two, which is why it does not get to set
+  the bound it is judged by either.
 - **The collector is judged the same way, against its own sampling period.** A
   sampling period and a responsiveness deadline are different numbers, and an
   earlier draft of this change conflated them: it required the plan's deadline
@@ -261,10 +263,10 @@ The positive claim: `bench/collect/actor_health.py:195-229`
 (`ProducerBinding` -- the declared component, its precommitted bound, and the
 `row` it scopes every statement with), `:371-389` (punctuality judged on the
 raw interval, and the healthy/unknown/unhealthy choice),
-`bench/collect/intervals.py:496-535` (`health_intervals`: a healthy statement
+`bench/collect/intervals.py:496-536` (`health_intervals`: a healthy statement
 must name its component, carry the raw publication pair its admitted extent
 lies inside, and have that raw end at or before the deadline it cites).
-`bench/collect/collector_health.py:64-129` (`intervals`: the sampler's period
+`bench/collect/collector_health.py:64-130` (`intervals`: the sampler's period
 must be at least as tight as the declared bound), `:108` (a sampling error is
 an observed error) and `:112` (the bound measured on the interval between two
 completions rather than on the scheduled slot), with `:47-61`
@@ -279,7 +281,7 @@ declares), `bench/collect/runner.py:679-702` (`component_binding`: it must be
 a declared thread of *this* component), `:705-732` (dispatch over the declared
 producer; an unknown one raises at `:732`), `:726` (the proxy read as a frozen
 file from `live-journal.bin`, the archive the A6 read at `:761` wrote),
-`:771-777` (the row must declare every kind §5 names) and `:778-793` (an
+`:769-776` (the row must declare every kind §5 names) and `:779-793` (an
 absent declared source is a note, left to the coverage gap).
 `bench/collect/actor_health.py:441` (the actor wire's own role must be the
 component's kind) and `:482-491` (only the proxy component may be stated by
@@ -287,9 +289,17 @@ the live wire).
 
 Evidence: run-5's `join-plan.json`, `worker-0.live` header and
 `collector-health-source.jsonl`, in the acquisition archive held outside any
-worktree; the figures quoted above are reproduced by
-`bench/collect/test_component_row.py`, which carries the observations
-themselves.
+worktree (`acq-evidence.tgz`, path `acq-run-5/acq/acquisition/`). The counts
+and distributions above -- 554 samples, 472 in the row, 375 late, the 5.5 s
+median and 13.6 s maximum lateness, the 10.0 ms observed spacing, and the
+proxy wire's 263.6 ms maximum gap -- are computed over those whole files and
+are **not reproducible from this repository**; recomputing them needs the
+archive. `bench/collect/test_component_row.py` carries a slice of the same two
+files and no more: twelve proxy health frames and thirteen collector samples,
+deliberately taken from the stretch where the sampler had caught up, which is
+the opposite population to the cadence finding. The 72.5 ms
+completion-to-completion maximum and the proxy's 250 ms spacing are
+arithmetically present in that slice; nothing else quoted here is.
 
 Contract: `docs/research/2026-09-05-zero-copy-validation-contract.md` §2
 ("the actual running CPU of every actor thread traced for the whole row") and

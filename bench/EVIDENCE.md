@@ -1116,7 +1116,10 @@ reading favourably:
   short and by how much, as the notes `actor-health-absent-in-row` and
   `actor-health-partial-row-coverage`. The domain is declared by the plan and
   never derived from what a producer emitted, so an empty journal cannot
-  shrink what is owed.
+  shrink what is owed. *(Amended 2026-09-15: the gap is now emitted per
+  declared **component** and the notes are `component-health-absent-in-row`
+  and `component-health-partial-row-coverage`; see the section below. The
+  gates and the rule are otherwise unchanged.)*
 
 `Lifetimes.resolve` returned one null answer to four different questions — no
 bracketing pair, a fork/exec/exit barrier, a conflicting observation, and two

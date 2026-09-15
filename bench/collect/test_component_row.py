@@ -1,7 +1,7 @@
 """One complete canonical A5 row, through the real join and validation path.
 
 Every declared actor thread is CPU-attributed and every declared component --
-proxy, three generators, two backends and the collector -- reaches `healthy`,
+proxy, three generators, three backends and the collector -- reaches `healthy`,
 with no `health-coverage-missing` or `cpu-coverage-missing` gap. Then the ways
 that must fail closed: missing coverage, an unhealthy component, an identity
 mismatch, a CPU gap, a migration, and contradictory external evidence.

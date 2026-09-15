@@ -600,6 +600,16 @@ class DeclaredDeadlineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "declared actor thread"):
             binding({k: v for k, v in ASSIGNMENT.items() if k != "thread_id"})
 
+    def test_a_statement_cannot_relabel_the_component_it_speaks_for(self):
+        """The scope comes from the plan, not from whatever the decoder
+        assembling the statement passes: a producer able to set its own
+        `component_id` would be choosing which obligation it discharged."""
+        row = BINDING.row(component_id="somebody-else", component="collector",
+                          thread_id="other:1", actor_id="other", begin_ns=1, end_ns=2)
+        self.assertEqual((row["component_id"], row["component"]), ("victim", "generator"))
+        self.assertEqual((row["thread_id"], row["actor_id"]), ("victim:43", "victim"))
+        self.assertEqual(row["identity"], IDENTITY)
+
     def test_the_task_a_wire_declares_is_readable_before_it_is_believed(self):
         self.assertEqual(producer_task(wire([actor(pid=7, tid=8)])), (7, 8))
         header = {"kind": "header", "schema": "zl4-live-evidence", "version": 1,
