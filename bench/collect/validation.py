@@ -3,6 +3,13 @@
 CPU observations cover only their explicit intervals; null CPU requires a
 known non-running state. Health must be provided by an explicit producer;
 liveness and scheduler observations never become health implicitly.
+
+Two populations, two obligations (ADR-0027). CPU attribution is owed per
+**actor thread**: §2 wants the running CPU of every declared thread for the
+whole row. Health is owed per **component** -- the proxy, one generator, one
+backend, the collector -- because that is what §5 names, and a component with
+two threads owes one health stream rather than two. A request therefore
+carries both rosters and neither stands in for the other.
 """
 from dataclasses import dataclass
 from enum import Enum
@@ -25,16 +32,24 @@ class Component(str, Enum):
 
 @dataclass(frozen=True)
 class Request:
+    """One measured request and the two rosters its verdict is owed over.
+
+    `components` maps a component id to its kind; `threads` maps an actor
+    thread id to the kind of the component owning it. Both are declared by the
+    plan: a row may not narrow either and thereby hide a helper thread's
+    missing CPU coverage or a peer component's missing health.
+    """
     request_id: str
     start_ns: int
     end_ns: int
-    components: Mapping[Component | str, str]
+    components: Mapping[str, Component | str]
+    threads: Mapping[str, Component | str]
 
 
 @dataclass(frozen=True)
 class CpuObservation:
     component: Component | str
-    actor_id: str
+    thread_id: str
     start_ns: int
     end_ns: int
     assigned_cpu: int
@@ -46,7 +61,7 @@ class CpuObservation:
 @dataclass(frozen=True)
 class HealthInterval:
     component: Component | str
-    actor_id: str
+    component_id: str
     start_ns: int
     end_ns: int
     status: Status
@@ -70,14 +85,14 @@ class ComponentHealth:
 class RequestValidation:
     request_id: str
     status: Status
-    components: Mapping[Component | str, ComponentHealth]
+    components: Mapping[str, ComponentHealth]
     cpu_violations: tuple[CpuObservation, ...] = ()
 
 
-def _cover(intervals: Iterable[HealthInterval], component: Component | str, actor: str,
+def _cover(intervals: Iterable[HealthInterval], component_id: str, kind: Component | str,
            start: int, end: int) -> ComponentHealth:
     relevant = sorted(
-        (x for x in intervals if x.component == component and x.actor_id == actor),
+        (x for x in intervals if x.component_id == component_id and x.component == kind),
         key=lambda x: x.start_ns,
     )
     relevant = [x for x in relevant if x.start_ns < end and x.end_ns > start]
@@ -111,11 +126,11 @@ def validate_requests(
     health_rows = tuple(health.intervals() if health is not None and hasattr(health, "intervals") else (health or ()))
     result = []
     for request in requests:
-        if request.start_ns >= request.end_ns or not request.components:
-            raise ValueError("request requires a nonempty interval and components")
+        if request.start_ns >= request.end_ns or not request.components or not request.threads:
+            raise ValueError("request requires a nonempty interval, components and threads")
         violations = tuple(
             row for row in cpu_rows
-            if request.components.get(row.component) == row.actor_id
+            if request.threads.get(row.thread_id) == row.component
             and row.start_ns < request.end_ns and row.end_ns > request.start_ns
             and (row.migration or
                  (row.state == "running" and (row.cpu is None or row.cpu != row.assigned_cpu)) or
@@ -123,13 +138,13 @@ def validate_requests(
                  row.state not in ("running", "sleeping", "runnable", "non-running"))
         )
         components = {
-            component: _cover(health_rows, component, actor, request.start_ns, request.end_ns)
-            for component, actor in request.components.items()
+            component_id: _cover(health_rows, component_id, kind, request.start_ns, request.end_ns)
+            for component_id, kind in request.components.items()
         }
         cpu_complete = True
-        for component, actor in request.components.items():
+        for thread_id, kind in request.threads.items():
             cursor = request.start_ns
-            selected = sorted((r for r in cpu_rows if r.component == component and r.actor_id == actor
+            selected = sorted((r for r in cpu_rows if r.thread_id == thread_id and r.component == kind
                                and r.start_ns < request.end_ns and r.end_ns > request.start_ns),
                               key=lambda r: r.start_ns)
             for row in selected:

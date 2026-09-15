@@ -1,0 +1,243 @@
+# Component health is per component; CPU attribution stays per thread
+
+A5 owes two different kinds of evidence about two different populations, and
+the join had collapsed them onto one. Contract §2 requires "the actual running
+CPU of **every actor thread** traced for the whole row"; §5 requires "the
+proxy, generator, backend, and collector thread CPU and **health state**
+covering the request". The first is a statement about OS threads. The second is
+a statement about the four kinds of participant §5 names. The plan's thread
+roster was being used as both, so every thread of every actor was silently
+required to publish its own independent health stream.
+
+Nothing could satisfy that. The plan enrols one assignment per thread of every
+actor plus the proxy and the collector, while the decoder produced health for
+one journal per non-proxy actor and none for the proxy or the collector. Every
+other assignment received no health rows and contributed a full-row
+`health-coverage-missing` gap, which `emit_joins` forwards and `acquire` puts
+in `blockers`. `blockers` could not be empty on health grounds whatever a
+producer wrote. ADR-0026 recorded this under "What this does not establish";
+this is the change that closes it.
+
+## The decision
+
+**The thread roster and the component roster are separate declarations, and
+each owes its own evidence.**
+
+- **CPU attribution is per actor thread.** Every entry of the thread roster
+  owes running-CPU evidence across the complete declared row. A gap, a
+  contradictory overlap or a migration outside the assignment makes the row
+  invalid. Unchanged in substance; only the field naming moved, so that a
+  thread-scoped gap can no longer be read as an actor-scoped one.
+- **Health is per component.** A component is the proxy, one generator, one
+  backend, or the collector: a component id, its kind, the actor threads it
+  owns, and **exactly one** producer authorised to state its health. Coverage
+  is owed per component over the declared row and, independently, over each
+  request.
+- **A thread roster never becomes a health requirement.** A component with two
+  threads owes one health stream, not two.
+- **The mapping is declared, not inferred.** The component roster is fixed at
+  arming and written to `join-plan.json` before the row begins. A health row
+  naming a component the roster does not declare is a hard error, not an
+  ignored row; a component the roster declares and no producer covers is
+  uncovered, which is a blocking gap and `unestablished`.
+- Missing component-health evidence stays `unestablished`; migration or
+  incomplete per-thread CPU attribution stays `invalid`. The four-way
+  distinction between `healthy`, `unhealthy`, `unestablished` and `invalid` is
+  preserved.
+
+The `Component` enum already existed and was being bypassed, because the join
+passed `{actor_id: actor_id}` as the request's component map and "component"
+collapsed to "thread key". It is now what the roster is keyed by.
+
+## A positive health claim needs a precommitted bound, and the plan declares it
+
+Before this change nothing could say `healthy`. `validate_requests` could
+return it and `health_intervals` already accepted and type-checked a `healthy`
+statement, but no producer could make one: neither the actor wire nor the proxy
+wire declares an operation deadline or observes continuous responsiveness, so
+every clean interval decoded as `unknown` and every request came out
+`unestablished` on health regardless of coverage.
+
+**The responsiveness deadline is declared in the plan, per component kind,
+before the run.** An interval between two consecutive publications by a
+component's producer is `healthy` when the producer published again within that
+declared bound and no unexpected error was observed across it; `unhealthy` when
+an error was observed; and `unknown` otherwise. The positive half of that is an
+observation — the producer demonstrably returned to its publication point on
+time — and not an inference from silence. **Absence of observed errors is not
+health**, which is why a late or missing publication reads `unknown` and never
+`healthy`.
+
+The alternative was to make each producer declare its own deadline on its own
+wire. It was rejected for the proxy and the actors and kept for the collector:
+
+- The proxy is the object under test. The placement rule in the Step 2B review
+  says it is not modified to make itself observable beyond evidence-only,
+  comptime-gated instrumentation. Adding a self-declared responsiveness
+  promise to its wire would be the object under test grading itself, and it
+  would need a wire schema change on both producers for a value the harness
+  has to precommit anyway.
+- A value on the wire is written by the run it judges. A value in the plan is
+  written before it. For an acceptance criterion the second is strictly
+  better, and it is the same discipline the run epoch already follows: the
+  collector supplies it and the producer is checked against it, rather than
+  the producer self-generating it.
+- **The collector keeps declaring its own**, because it already did:
+  `CollectorHealth` takes a sampling period before collection and stamps
+  `deadline_ns = scheduled_ns + period_ns` on every sample. The plan's value
+  for the collector is checked *equal* to the period the sampler recorded, so
+  the one producer that does declare its own cadence is verified rather than
+  overridden.
+
+This is validation policy — a harness acceptance criterion for judging whether
+a component was itself stalled during a cluster — and not a product default, a
+proxy SLA, or a claim about `zl4` in production. §5 wants it for exactly one
+purpose: to tell a proxy isolation failure apart from a harness-wide stall.
+
+## The collector's declared cadence was not being met, and why
+
+Wiring the collector in as a component exposed that it fails its own deadline
+almost everywhere. On the retained run-5 acquisition (`join-plan.json` row
+`[2543609987690, 2553609987690)`, `collector-health-source.jsonl`, 554
+samples), 375 of the 472 samples ending inside the row are late, by a median of
+5.5 s and a maximum of 13.6 s — while the *observed* interval between samples
+is a median 10.0 ms against a declared 50 ms period. The collector was
+sampling five times faster than its schedule and was still late, which is only
+possible if the schedule itself was stale.
+
+It was. `capture.record` advanced `scheduled` by exactly one period per sample,
+so a single interruption made every subsequent sample late until the schedule
+caught up at 40 ms of arrears per 10 ms of wall clock. The interruption is
+structural: `on_started()` is called synchronously inside the sampling loop and
+the runner's callback creates the proxy, observes creators, runs the
+byte-verified warmup and sleeps the contract's 5 s settle — 13.6 s on run-5 —
+during which the loop takes no samples at all. The row then begins 1 s later,
+inside the catch-up.
+
+`scheduled` is now re-anchored to `max(scheduled + period_ns, end of the
+sample just taken)`, so the declared cadence is "at most one period between the
+end of one sample and the end of the next" — which is the interval the health
+intervals are built from anyway. A stall is reported once, by the one sample
+whose deadline it actually blew, instead of being smeared over the hundreds
+that follow it. A sampler that is simply too slow still misses every deadline,
+because re-anchoring moves the next deadline, not the current one. The
+13.6 s hole itself is *not* papered over: it remains one late sample and one
+`unknown` interval, and that interval ends before the row begins.
+
+## The proxy's health comes from the A6 archive, not a second read of the wire
+
+`decode_proxy` existed with no production caller. It is now called, on
+`live-journal.bin` — the exact frozen bytes `live_journal.read` already
+archived for A6 — rather than on a second independent freeze of
+`worker-N.live`. The live wire is still being appended to while the joins run,
+so two freezes would be two different prefixes, and A5 and A6 would be
+describing different evidence. One freeze, two consumers, and the source
+references in the health rows name the archive that A6 also cites.
+
+It also settles which thread the wire belongs to. `runner.py` had been
+selecting a producer's assignment with `startswith(actor_id + ":")` — the
+actor's *first* TID, not necessarily the one that wrote the journal. On run-5
+the proxy's live wire header reads `pid 10002, tid 10003`: the second thread.
+The assignment is now selected by the identity the journal declares, and is
+required to be a thread the roster assigns to *that* component, so a wire
+cannot name a thread of some other component and be believed. ADR-0026 left
+this "for its own change"; this is it.
+
+## What this does not establish
+
+- **No row, no verdict.** This makes a complete A5 row possible. It produces no
+  validation row, no A7 product decision and no measurement, and does not claim
+  `a5.component_health` — there is still no typed verifier for that key, and
+  offering a file under it would be `evidence.no_typed_verifier`. Issue #77 is
+  unchanged.
+- **No component has been observed healthy on a real run.** Every acquisition
+  so far aborted before the joins. That a representative fixture reaches
+  complete component health is demonstrated in the suite; that a real host does
+  is not, and the collector evidence above says the unmodified sampler would
+  not have.
+- **The actor deadline has no measurement behind it.** No acquisition has
+  retained an actor `.health` journal, so the interval between an actor's
+  publications has never been measured. The plan must state the value and the
+  harness refuses to run without it; nothing in this repo infers one. The proxy
+  value has one data point — run-5's wire, maximum gap 263.6 ms, p99 250.1 ms,
+  against a 250 ms ring wait timeout — and one data point on one host is not a
+  bound.
+- **Publication is not progress.** A producer spinning on retries publishes on
+  time and reads healthy. The deadline detects a stalled or descheduled
+  component, which is what §5 asks it for; it does not detect a busy one making
+  no progress. Progress counters ride every interval and are not part of the
+  test.
+- **A parked generator is honestly unknown, not healthy.** An rr generator sits
+  in `gate_wait` until the runner releases it at the row's first instant, so
+  the interval straddling `begin_ns` exceeds any sane deadline and is `unknown`.
+  It covers the row — so it raises no gap — and no admissible request overlaps
+  it, because no request can start before the generator is released.
+- **The collector's own threads are still rostered as one.** The runner enrols
+  every thread of every actor but only its own main thread, so a recovery
+  supervisor thread is outside the thread roster. Pre-existing, untouched here,
+  and orthogonal to the component split.
+
+## Source check (2026-09-15)
+
+Every reference is exact at this file's own HEAD. ADR-0026's own source check
+cited code this change moved; those citations were corrected in this change's
+commit, as `docs/adr/README.md` requires.
+
+The split: `bench/collect/validation.py:33-46` (`Request` carries both
+rosters), `:52` (`CpuObservation.thread_id`), `:64`
+(`HealthInterval.component_id`), `:92-116` (`_cover`, keyed on component id
+and kind), `:144-155` (CPU completeness per declared thread) and `:26-31` (the
+`Component` enum, which the join now keys on rather than bypassing).
+`bench/collect/intervals.py:558` (`join_request(request, threads, components,
+...)`), `:577-589` (the shared `cover` helper), `:594-599` (CPU per thread),
+`:600-606` (health per component), `:532-551` (`relevant_gap` over both
+populations).
+
+The declaration: `bench/collect/joins.py:11` (`HEALTH_PRODUCERS`, the only
+producers a component may name), `:14-76` (`validate_plan`: both rosters, one
+health producer/source/deadline per component, every thread claimed by exactly
+one component and agreeing that it is, `:74-76`), `:154-166` (a health row
+must name a declared component and one of its threads) and `:178-184` (a
+request may narrow neither roster). `bench/collect/rr_source.py:74-75` (the
+producer emits both complete rosters).
+`bench/collect/runner.py:63` (`COMPONENT_KINDS`), `:164-168` (every kind must
+precommit a deadline), `:993-1013` (the thread and component rosters built at
+arming), `:1030-1038` (the collector's), `:1047-1049` (both written to
+`join-plan.json` before the row opens).
+
+The positive claim: `bench/collect/actor_health.py:194-229`
+(`ProducerBinding` — the declared component, its precommitted bound, and the
+`row` it scopes every statement with), `:371-390` (punctuality judged on the
+raw interval, and the healthy/unknown/unhealthy choice),
+`bench/collect/intervals.py:512-528` (`health_intervals`: a healthy statement
+must name its component and end at or before the deadline it names).
+`bench/collect/collector_health.py:57-104` (`intervals`: the plan's deadline
+checked *equal* to the period every sample recorded) and `:40-54`
+(`next_schedule`), with `bench/collect/capture.py:503-504` and `:523-531`
+(the re-anchor, and `on_started` running inside the sampling loop at `:555`).
+
+The producer-to-component mapping:
+`bench/collect/actor_health.py:393-413` (`producer_task`, the task the wire
+declares), `bench/collect/runner.py:663-686` (`component_binding`: it must be
+a declared thread of *this* component), `:689-716` (dispatch over the declared
+producer; an unknown one raises at `:716`), `:706-715` (the proxy read as a
+frozen file from `live-journal.bin`, the archive the A6 read at `:745` wrote)
+and `:754-769` (an absent declared source is a note, left to the coverage
+gap). `bench/collect/actor_health.py:441` (the actor wire's own role must be
+the component's kind) and `:482-491` (only the proxy component may be stated
+by the live wire).
+
+Evidence: run-5's `join-plan.json`, `worker-0.live` header and
+`collector-health-source.jsonl`, in the acquisition archive held outside any
+worktree; the figures quoted above are reproduced by
+`bench/collect/test_component_row.py`, which carries the observations
+themselves.
+
+Contract: `docs/research/2026-09-05-zero-copy-validation-contract.md` §2
+("the actual running CPU of every actor thread traced for the whole row") and
+§5 ("the proxy, generator, backend, and collector thread CPU and health state
+covering the request"; "healthy and within their declared CPU assignments for
+the cluster"; "a harness-wide stall ... makes the row invalid rather than a
+proxy failure"), with
+`docs/research/2026-09-10-issue77-validation-contract-review.md` §A row A5 and
+its placement rule.

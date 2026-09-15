@@ -1,6 +1,10 @@
 """Wiring of the post-capture join step: the perf decode must run first and its
 result, not the capture record, is what the joins consume. Every producer
 adapter is replaced by a recording double; nothing here is Linux evidence.
+
+Health is joined per declared **component**, not per actor thread (ADR-0027),
+so the plan the runner is handed here carries both rosters and the doubles are
+keyed by the producer each component declares.
 """
 import json
 from pathlib import Path
@@ -24,20 +28,69 @@ class JoinCaptureWiringTests(unittest.TestCase):
             (self.out / (actor["actor_id"] + ".stdout")).write_text("no export\n")
         (self.out / "observations.jsonl").write_text('{"kind":"boundary-before"}\n')
         (self.out / "worker-0.live").write_bytes(b"")
-        self.joins = {"begin_ns": 100, "end_ns": 200,
-                      "assignments": [{"actor_id": a["actor_id"] + ":1", "identity": {}, "cpus": [a["cpu"]],
-                                       "role": a["role"], "wire_id": a.get("wire_id")} for a in self.plan["actors"]]}
+        # The A6 read archives the frozen wire here; the proxy component's
+        # health is decoded from that archive, so the fixture provides it.
+        (self.out / "live-journal.bin").write_bytes(b"")
+        (self.out / "collector-health-source.jsonl").write_text("")
+        (self.out / "capture.json").write_text(json.dumps(
+            {"complete": True, "collector_health": {"dropped": 0}}))
+        deadlines = self.plan["health_deadlines"]
+
+        def component(name, kind):
+            producer = ("proxy-live-journal" if kind == "proxy" else
+                        "collector-sampler" if kind == "collector" else "actor-journal")
+            source = ("live-journal.bin" if kind == "proxy" else
+                      "collector-health-source.jsonl" if kind == "collector" else name + ".health")
+            return {"component_id": name, "component": kind, "actor_id": name,
+                    "threads": [name + ":1"],
+                    "health": {"producer": producer, "source": source,
+                               "deadline_ns": deadlines[kind]}}
+
+        names = [(a["actor_id"], a["role"]) for a in self.plan["actors"]] + [("collector", "collector")]
+        self.joins = {
+            "begin_ns": 100, "end_ns": 200,
+            "assignments": [{"thread_id": name + ":1", "actor_id": name, "component_id": name,
+                             "identity": {}, "cpus": [0], "role": kind, "wire_id": None}
+                            for name, kind in names],
+            "components": [component(name, kind) for name, kind in names]}
         self.calls = []
 
     def admitted(self, begin, end):
         """One health interval already narrowed to the declared row."""
-        return {"actor_id": "a", "begin_ns": begin, "end_ns": end, "state": "unknown"}
+        return {"component_id": "a", "begin_ns": begin, "end_ns": end, "state": "unknown"}
 
     def decode_events(self, out, report):
         self.calls.append("decode")
         (out / "events.jsonl").write_text('{"event":"sched:sched_switch"}\n')
         self.decoded = {"decode_complete": True, "loss_free_observed": False, "event_count": 1, "parse_errors": 0}
         return self.decoded
+
+    def doubles(self, intervals, **overrides):
+        """Patch every producer adapter; each returns `intervals`."""
+        patches = {
+            "Lifetimes": mock.patch.object(runner, "Lifetimes", return_value="lifetimes"),
+            "read_health": mock.patch.object(runner, "read_health", return_value="stream"),
+            "producer_task": mock.patch.object(runner, "producer_task", return_value=(0, 0)),
+            "component_binding": mock.patch.object(runner, "component_binding", return_value="binding"),
+            "decode_actor": mock.patch.object(runner, "decode_actor", return_value=intervals),
+            "decode_proxy": mock.patch.object(runner, "decode_proxy", return_value=intervals),
+            "collector": mock.patch.object(runner.collector_health, "intervals", return_value=intervals),
+            "read_live": mock.patch.object(runner, "read_live", return_value={"frames": []}),
+            "live_lifecycle": mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}),
+            "emit_joins": mock.patch.object(runner, "emit_joins", return_value={"gaps": []}),
+        }
+        patches.update(overrides)
+        return patches
+
+    def run_join(self, intervals, **overrides):
+        patches = self.doubles(intervals, **overrides)
+        with mock.patch.dict(patches):
+            started = {name: patch.start() for name, patch in patches.items()}
+            for patch in patches.values():
+                self.addCleanup(patch.stop)
+            result = runner.join_capture(self.out, self.plan, self.joins, {}, {},
+                                         decode_events=self.decode_events)
+        return started, result
 
     def test_decode_precedes_every_join_and_its_result_is_what_emit_joins_receives(self):
         seen = {}
@@ -55,7 +108,11 @@ class JoinCaptureWiringTests(unittest.TestCase):
 
         with mock.patch.object(runner, "Lifetimes", side_effect=lifetimes), \
                 mock.patch.object(runner, "read_health", return_value="stream"), \
+                mock.patch.object(runner, "producer_task", return_value=(0, 0)), \
+                mock.patch.object(runner, "component_binding", return_value="binding"), \
                 mock.patch.object(runner, "decode_actor", return_value=[self.admitted(100, 200)]), \
+                mock.patch.object(runner, "decode_proxy", return_value=[self.admitted(100, 200)]), \
+                mock.patch.object(runner.collector_health, "intervals", return_value=[self.admitted(100, 200)]), \
                 mock.patch.object(runner, "read_live", return_value={"frames": []}), \
                 mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
                 mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
@@ -70,7 +127,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertFalse(seen["decoded"]["loss_free_observed"])
         self.assertEqual(seen["kwargs"]["live_journal"], [{"kind": "replayed"}])
         self.assertIsNone(seen["kwargs"]["host_reference"])
-        self.assertEqual(len(seen["kwargs"]["health"]), 5)
+        # Seven components: proxy, three generators, two backends, collector.
+        self.assertEqual(len(seen["kwargs"]["health"]), 7)
         self.assertEqual(rr_evidence, {})
         reasons = sorted(g["reason"] for g in gaps)
         self.assertEqual(reasons, ["rr-evidence-export-missing", "rr-evidence-export-missing",
@@ -93,7 +151,11 @@ class JoinCaptureWiringTests(unittest.TestCase):
         with mock.patch.object(runner.capture, "decode_events", side_effect=self.decode_events) as default_decode, \
                 mock.patch.object(runner, "Lifetimes", return_value="lifetimes"), \
                 mock.patch.object(runner, "read_health", return_value="stream"), \
+                mock.patch.object(runner, "producer_task", return_value=(0, 0)), \
+                mock.patch.object(runner, "component_binding", return_value="binding"), \
                 mock.patch.object(runner, "decode_actor", return_value=[]), \
+                mock.patch.object(runner, "decode_proxy", return_value=[]), \
+                mock.patch.object(runner.collector_health, "intervals", return_value=[]), \
                 mock.patch.object(runner, "read_live", side_effect=ValueError("torn live wire")), \
                 mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
             decoded, joined, gaps, notes, rr_evidence = runner.join_capture(
@@ -105,22 +167,24 @@ class JoinCaptureWiringTests(unittest.TestCase):
         self.assertIn("torn live wire", (self.out / "live-journal.jsonl").read_text())
         self.assertEqual(seen["attestation"], ({"reference": 1}, "verifier", {"ctx": 1}))
 
-    def join(self, intervals):
-        """Run the join with every actor's decode returning `intervals`."""
-        with mock.patch.object(runner, "Lifetimes", return_value="lifetimes"), \
-                mock.patch.object(runner, "read_health", return_value="stream"), \
-                mock.patch.object(runner, "decode_actor", return_value=intervals) as decode, \
-                mock.patch.object(runner, "read_live", return_value={"frames": []}), \
-                mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
-                mock.patch.object(runner, "emit_joins", return_value={"gaps": []}):
-            _, _, gaps, notes, _ = runner.join_capture(
-                self.out, self.plan, self.joins, {}, {}, decode_events=self.decode_events)
-        return decode, gaps, notes
+    def test_the_declared_row_is_the_domain_every_producer_is_given(self):
+        started, _ = self.run_join([self.admitted(100, 200)])
+        for name in ("decode_actor", "decode_proxy"):
+            domain = started[name].call_args.args[-1]
+            self.assertEqual((domain.begin_ns, domain.end_ns),
+                             (self.joins["begin_ns"], self.joins["end_ns"]))
+        self.assertEqual(started["collector"].call_args.args[-1].begin_ns, self.joins["begin_ns"])
 
-    def test_the_declared_row_is_the_domain_decode_is_given(self):
-        decode, _, _ = self.join([self.admitted(100, 200)])
-        domain = decode.call_args.args[-1]
-        self.assertEqual((domain.begin_ns, domain.end_ns), (self.joins["begin_ns"], self.joins["end_ns"]))
+    def test_each_component_is_decoded_by_the_producer_its_roster_entry_names(self):
+        started, _ = self.run_join([self.admitted(100, 200)])
+        self.assertEqual(started["decode_proxy"].call_count, 1)
+        self.assertEqual(started["collector"].call_count, 1)
+        self.assertEqual(started["decode_actor"].call_count, 5)
+        # The proxy is read from the A6 archive, as a frozen file.
+        proxy_read = [c for c in started["read_health"].call_args_list
+                      if c.args[0].name == "live-journal.bin"]
+        self.assertEqual(len(proxy_read), 1)
+        self.assertFalse(proxy_read[0].kwargs["live"])
 
     def test_decoded_intervals_reach_the_joins_unnarrowed(self):
         # The evidence boundary is the domain handed to the decoder. Nothing
@@ -136,39 +200,40 @@ class JoinCaptureWiringTests(unittest.TestCase):
             seen["health"] = kwargs["health"]
             return {"gaps": []}
 
-        with mock.patch.object(runner, "Lifetimes", return_value="lifetimes"), \
-                mock.patch.object(runner, "read_health", return_value="stream"), \
-                mock.patch.object(runner, "decode_actor", return_value=rows), \
-                mock.patch.object(runner, "read_live", return_value={"frames": []}), \
-                mock.patch.object(runner, "live_lifecycle", return_value={"kind": "replayed"}), \
-                mock.patch.object(runner, "emit_joins", side_effect=emit_joins):
-            runner.join_capture(self.out, self.plan, self.joins, {}, {},
-                                decode_events=self.decode_events)
-        self.assertEqual(seen["health"], rows * 5)
+        self.run_join(rows, emit_joins=mock.patch.object(runner, "emit_joins", side_effect=emit_joins))
+        self.assertEqual(seen["health"], rows * 7)
 
     def shortfall(self, intervals, reason, covered):
         # Absence and shortfall are already fail-closed by `join_request`'s
         # `health-coverage-missing`, which `emit_joins` forwards into the
         # blockers; that gate is exercised where it lives, in `test_joins`
         # and `test_intervals`, and is stubbed out here. What this pins is
-        # only the runner's side: the notes name which producer fell short
+        # only the runner's side: the notes name which component fell short
         # and by how much, and add no second blocker on the same fact.
-        _, gaps, notes = self.join(intervals)
+        _, (_, _, gaps, notes, _) = self.run_join(intervals)
         named = [n for n in notes if n["note"] == reason]
-        self.assertEqual(len(named), 5)
+        self.assertEqual(len(named), 7)
         self.assertEqual((named[0]["covered_ns"], named[0]["row_ns"]), (covered, 100))
         self.assertEqual(sorted({g["reason"] for g in gaps}), ["rr-evidence-export-missing"])
 
-    def test_an_actor_silent_across_the_row_is_named_not_passed_over(self):
-        self.shortfall([], "actor-health-absent-in-row", 0)
+    def test_a_component_silent_across_the_row_is_named_not_passed_over(self):
+        self.shortfall([], "component-health-absent-in-row", 0)
 
-    def test_an_actor_covering_part_of_the_row_is_named(self):
-        self.shortfall([self.admitted(100, 150)], "actor-health-partial-row-coverage", 50)
+    def test_a_component_covering_part_of_the_row_is_named(self):
+        self.shortfall([self.admitted(100, 150)], "component-health-partial-row-coverage", 50)
 
     def test_full_row_coverage_is_neither_gap_nor_note(self):
-        _, gaps, notes = self.join([self.admitted(100, 200)])
+        _, (_, _, gaps, notes, _) = self.run_join([self.admitted(100, 200)])
         self.assertEqual(notes, [])
         self.assertEqual(sorted({g["reason"] for g in gaps}), ["rr-evidence-export-missing"])
+
+    def test_an_absent_declared_source_is_named_and_left_to_the_coverage_gap(self):
+        (self.out / "b1.health").unlink()
+        started, (_, _, _, notes, _) = self.run_join([self.admitted(100, 200)])
+        missing = [n for n in notes if n["note"] == "component-health-producer-missing"]
+        self.assertEqual([(n["component_id"], n["source"]) for n in missing], [("b1", "b1.health")])
+        # It contributes nothing rather than being decoded from elsewhere.
+        self.assertEqual(started["decode_actor"].call_count, 4)
 
     def test_missing_live_producer_is_an_error_not_an_empty_stream(self):
         (self.out / "worker-0.live").unlink()
@@ -179,6 +244,11 @@ class JoinCaptureWiringTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing proxy live producer"):
                 runner.join_capture(self.out, self.plan, self.joins, {}, {}, decode_events=self.decode_events)
         emit.assert_not_called()
+
+    def test_an_undeclared_producer_is_a_plan_fault(self):
+        self.joins["components"][0]["health"]["producer"] = "guesswork"
+        with self.assertRaisesRegex(ValueError, "unknown health producer"):
+            self.run_join([])
 
 
 if __name__ == "__main__":

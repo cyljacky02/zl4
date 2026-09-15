@@ -1,6 +1,6 @@
 """Offline, conservative MONOTONIC joins; observations are not health evidence."""
 import re
-from validation import CpuObservation, HealthInterval, Request, Status, validate_requests
+from validation import Component, CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
 BRACKETED, UNCOVERED, CONTRADICTED, AMBIGUOUS = "bracketed", "uncovered", "contradicted", "ambiguous"
@@ -297,7 +297,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                         assignment = next((a for a in assignments if a["identity"] == identity), None) if identity else None
                         intervals.append({"kind": "cpu-interval", "begin_ns": lo, "end_ns": hi,
                                           "cpu": cpu, "state": "running", "tid": tid, "identity": identity,
-                                          "actor_id": assignment["actor_id"] if assignment else None,
+                                          "thread_id": assignment["thread_id"] if assignment else None,
                                           "outside_assignment": cpu not in assignment["cpus"] if assignment else None,
                                           "source_refs": [source, ref(event), *refs]})
                         if identity is None and any(a["identity"]["tid"] == tid for a in assignments):
@@ -336,7 +336,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
             identity, refs = lifetimes.resolve(tid, at, at)
             assignment = next((a for a in assignments if a["identity"] == identity), None)
             if assignment is not None:
-                key = assignment["actor_id"]
+                key = assignment["thread_id"]
                 migrated = key in last_cpu and last_cpu[key] != event["cpu"]
                 if begin <= at < end and (event["cpu"] not in assignment["cpus"] or migrated):
                     gaps.append(gap("row-cpu-violation", begin, end, identity=identity,
@@ -384,14 +384,14 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                     intervals.append({"kind": "cpu-interval", "begin_ns": a, "end_ns": b,
                                       "cpu": None, "state": state, "prev_state": prev_state,
                                       "tid": tid, "identity": identity,
-                                      "actor_id": assignment["actor_id"] if assignment else None,
+                                      "thread_id": assignment["thread_id"] if assignment else None,
                                       "outside_assignment": False if assignment else None,
                                       "source_refs": [ref(out), ref(incoming), *refs, *wake_refs]})
     # Observed peers of an actor process and fork descendants require their own
     # planned lifetime. They must not disappear merely because resolution fails.
-    actor_tids = {a["identity"]["tid"]: a["actor_id"] for a in assignments}
+    actor_tids = {a["identity"]["tid"]: a["thread_id"] for a in assignments}
     for actor in assignments:
-        actor_tids.setdefault(actor["identity"]["tgid"], actor["actor_id"])
+        actor_tids.setdefault(actor["identity"]["tgid"], actor["thread_id"])
     # Inventory includes the capture's lead/tail proc brackets: an unresolved
     # helper must not disappear merely because it has no full-row lifetime.
     # Each observed task of a declared process must match the *entire* identity,
@@ -407,7 +407,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
             if (row.get("pid") == identity["tgid"]
                     and (not row.get("identity_consistent")
                          or not any(a["identity"] == observed for a in assignments))):
-                gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
+                gaps.append(gap("unplanned-actor-thread", begin, end, thread_id=actor["thread_id"],
                                 observed_tid=row.get("tid"), source_refs=[ref(row)]))
     for event in sorted(events, key=lambda e: e["monotonic_ns"]):
         # Gated on neither the measurement window nor a CPU, because none of
@@ -444,17 +444,17 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                     # is reported rather than passed over.
                     if event.get("unresolved_identity"):
                         gaps.append(gap("unresolved-record-identity", begin, end,
-                                        actor_id=actor["actor_id"], source_refs=[ref(event)]))
+                                        thread_id=actor["thread_id"], source_refs=[ref(event)]))
                     continue
                 if not any(a["identity"]["tgid"] == event["pid"]
                            and a["identity"]["tid"] == event["tid"] for a in assignments):
-                    gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor["actor_id"],
+                    gaps.append(gap("unplanned-actor-thread", begin, end, thread_id=actor["thread_id"],
                                     observed_tid=event["tid"], source_refs=[ref(event)]))
         if event["event"] == "sched:sched_process_fork" and event["monotonic_ns"] < end:
             parent, child = field(event, "parent_pid"), field(event, "child_pid")
             if parent in actor_tids and child not in actor_tids:
                 actor_tids[child] = actor_tids[parent]
-                gaps.append(gap("unplanned-actor-thread", begin, end, actor_id=actor_tids[parent],
+                gaps.append(gap("unplanned-actor-thread", begin, end, thread_id=actor_tids[parent],
                                 observed_tid=child, source_refs=[ref(event)]))
     by_identity = {}
     for row in intervals:
@@ -474,11 +474,11 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                           key=lambda r: r["begin_ns"]):
             if row["begin_ns"] > cursor:
                 gaps.append(gap("actor-scheduling-state-uncovered", cursor, row["begin_ns"],
-                                actor_id=assignment["actor_id"], identity=assignment["identity"]))
+                                thread_id=assignment["thread_id"], identity=assignment["identity"]))
             cursor = max(cursor, row["end_ns"])
         if cursor < end:
             gaps.append(gap("actor-scheduling-state-uncovered", cursor, end,
-                            actor_id=assignment["actor_id"], identity=assignment["identity"]))
+                            thread_id=assignment["thread_id"], identity=assignment["identity"]))
     # CPU-wide unknown idle/host state is not an actor coverage defect when
     # every relevant actor has an explicitly bounded scheduling timeline.
     uncovered = [g for g in gaps if g["reason"] == "actor-scheduling-state-uncovered"]
@@ -496,16 +496,26 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
 def health_intervals(statements):
     """Adapter boundary, not a health producer or source authenticator.
 
-    Each statement explicitly covers an interval, names the actor lifetime and
-    source, and retains progress begin/end, deadline and counter observations.
-    Heartbeats/liveness have no translation to healthy here.
+    Each statement explicitly covers an interval, names the **component** it
+    speaks for and the actor thread and source behind it, and retains progress
+    begin/end, deadline and counter observations. Heartbeats/liveness have no
+    translation to healthy here.
+
+    A `healthy` statement must also end at or before the deadline it names.
+    That is the structural form of ADR-0027's rule: healthy means the producer
+    published again within a bound declared before the run, so an interval
+    running past its own deadline cannot be one however clean its counters.
     """
+    kinds = {item.value for item in Component}
     result = []
     for raw in statements:
-        required = ("actor_id", "identity", "begin_ns", "end_ns", "source_refs", "state",
+        required = ("component_id", "component", "actor_id", "thread_id", "identity",
+                    "begin_ns", "end_ns", "source_refs", "state",
                     "progress_begin", "progress_end", "deadline_ns", "counters")
         if any(k not in raw for k in required) or not raw["source_refs"]:
             raise ValueError("health statement lacks source-backed interval fields")
+        if raw["component"] not in kinds or not raw["component_id"]:
+            raise ValueError("health statement names no declared component kind")
         if raw["state"] not in ("healthy", "unhealthy", "unknown") or raw["begin_ns"] >= raw["end_ns"]:
             raise ValueError("invalid health interval")
         if not isinstance(raw["identity"], dict) or any(raw["identity"].get(k) is None for k in
@@ -513,18 +523,29 @@ def health_intervals(statements):
             raise ValueError("health actor lifetime missing")
         if raw["state"] == "healthy" and (
                 any(type(raw[k]) is not int for k in ("progress_begin", "progress_end", "deadline_ns"))
-                or not isinstance(raw["counters"], dict)):
+                or not isinstance(raw["counters"], dict) or raw["end_ns"] > raw["deadline_ns"]):
             raise ValueError("healthy statement requires observed progress/deadline/counters")
         result.append({**raw, "kind": "health-interval"})
     return result
 
 
-def relevant_gap(item, actors, cpu):
-    """Lifetime scope wins over numeric TIDs; transport loss has no scope."""
+def relevant_gap(item, actors, cpu, components=()):
+    """Lifetime scope wins over numeric TIDs; transport loss has no scope.
+
+    `actors` is the thread roster, so a thread-scoped gap is checked against
+    it and a component-scoped one against the component roster. The two are
+    separate populations and a gap belonging to neither is out of scope
+    (ADR-0027).
+    """
     if item.get("identity") is not None:
         return any(a["identity"] == item["identity"] for a in actors)
+    if item.get("thread_id") is not None:
+        return any(a["thread_id"] == item["thread_id"] for a in actors)
+    if item.get("component_id") is not None:
+        return any(c["component_id"] == item["component_id"] for c in components)
     if item.get("actor_id") is not None:
-        return any(a["actor_id"] == item["actor_id"] for a in actors)
+        return (any(a.get("actor_id") == item["actor_id"] for a in actors)
+                or any(c.get("actor_id") == item["actor_id"] for c in components))
     if item.get("tid") not in (None, 0):
         return any(a["identity"]["tid"] == item["tid"] for a in actors)
     if item.get("cpu") is not None:
@@ -534,8 +555,13 @@ def relevant_gap(item, actors, cpu):
     return True
 
 
-def join_request(request, actors, cpu, health, gaps):
+def join_request(request, threads, components, cpu, health, gaps):
     """Return every intersecting segment AND uncovered portions of full request.
+
+    Two rosters, two obligations (ADR-0027). Every declared **actor thread**
+    owes CPU coverage; every declared **component** owes health coverage. A
+    component with several threads owes one health stream, and a thread never
+    owes one of its own.
 
     Bounded off-CPU states cover scheduling only; they imply neither CPU
     assignment while running nor component health.
@@ -543,51 +569,71 @@ def join_request(request, actors, cpu, health, gaps):
     begin, end = request["begin_ns"], request["end_ns"]
     if begin >= end:
         raise ValueError("invalid request interval")
-    result = {"request": request, "actors": [], "gaps": [g for g in gaps
-              if relevant_gap(g, actors, cpu) and (g["begin_ns"] is None or g["end_ns"] is None or
+    result = {"request": request, "threads": [], "components": [], "gaps": [g for g in gaps
+              if relevant_gap(g, threads, cpu, components) and
+              (g["begin_ns"] is None or g["end_ns"] is None or
               (g["begin_ns"] < end and g["end_ns"] > begin))]}
-    for actor in actors:
-        joined = {"actor_id": actor["actor_id"], "cpu": [], "health": []}
-        for name, rows in (("cpu", cpu), ("health", health)):
-            selected = [r for r in rows if r.get("identity") == actor["identity"]
-                        and r["begin_ns"] < end and r["end_ns"] > begin]
-            joined[name] = selected
-            cursor = begin
-            for row in sorted(selected, key=lambda r: r["begin_ns"]):
-                lo, hi = max(begin, row["begin_ns"]), min(end, row["end_ns"])
-                if lo > cursor:
-                    result["gaps"].append(gap(name + "-coverage-missing", cursor, lo, actor_id=actor["actor_id"]))
-                cursor = max(cursor, hi)
-            if cursor < end:
-                result["gaps"].append(gap(name + "-coverage-missing", cursor, end, actor_id=actor["actor_id"]))
-        result["actors"].append(joined)
+
+    def cover(rows, key, reason, **scope):
+        """Select the rows covering [begin, end) and report what they miss."""
+        selected = [r for r in rows if r.get(key[0]) == key[1]
+                    and r["begin_ns"] < end and r["end_ns"] > begin]
+        cursor = begin
+        for row in sorted(selected, key=lambda r: r["begin_ns"]):
+            lo, hi = max(begin, row["begin_ns"]), min(end, row["end_ns"])
+            if lo > cursor:
+                result["gaps"].append(gap(reason, cursor, lo, **scope))
+            cursor = max(cursor, hi)
+        if cursor < end:
+            result["gaps"].append(gap(reason, cursor, end, **scope))
+        return selected
+
+    # The component roster is the single place a thread's component kind is
+    # stated; the thread roster names its component and does not repeat it.
+    kinds = {c["component_id"]: c["component"] for c in components}
+    for thread in threads:
+        result["threads"].append({
+            "thread_id": thread["thread_id"], "actor_id": thread["actor_id"],
+            "component_id": thread["component_id"],
+            "cpu": cover(cpu, ("identity", thread["identity"]), "cpu-coverage-missing",
+                         thread_id=thread["thread_id"], actor_id=thread["actor_id"])})
+    for component in components:
+        result["components"].append({
+            "component_id": component["component_id"], "component": component["component"],
+            "actor_id": component["actor_id"],
+            "health": cover(health, ("component_id", component["component_id"]),
+                            "health-coverage-missing", component_id=component["component_id"],
+                            actor_id=component["actor_id"])})
     # Adapt the lifetime-resolved, source-backed records, not scheduler/liveness
-    # guesses. Actor IDs are keys here because the plan admits multiple threads
-    # of a component; no thread may stand in for a missing peer.
+    # guesses. No thread may stand in for a missing peer, and no component for
+    # another: both keys come from the plan, never from the evidence.
     health_rows, cpu_rows = [], []
-    for actor, joined in zip(actors, result["actors"]):
-        key = actor["actor_id"]
+    for thread, joined in zip(threads, result["threads"]):
+        for row in joined["cpu"]:
+            cpu_rows.append(CpuObservation(
+                kinds.get(thread["component_id"]), thread["thread_id"],
+                row["begin_ns"], row["end_ns"],
+                row["cpu"] if row["cpu"] in thread["cpus"] else -1,
+                row["cpu"], row.get("migration", False), row.get("state", "running")))
+    for component, joined in zip(components, result["components"]):
         for row in joined["health"]:
             counters = row.get("counters")
             valid = (isinstance(counters, dict)
                      and all(type(v) is int and v >= 0 for v in counters.values()))
             health_rows.append(HealthInterval(
-                key, key, row["begin_ns"], row["end_ns"],
+                component["component"], component["component_id"], row["begin_ns"], row["end_ns"],
                 Status.UNESTABLISHED if row["state"] == "unknown" else Status(row["state"]), valid))
-        for row in joined["cpu"]:
-            cpu_rows.append(CpuObservation(
-                key, key, row["begin_ns"], row["end_ns"],
-                row["cpu"] if row["cpu"] in actor["cpus"] else -1,
-                row["cpu"], row.get("migration", False), row.get("state", "running")))
-    if not actors:
+    if not threads or not components:
         result.update(health="unestablished", health_established=False,
                       cpu_violations=[], status="unestablished")
         return result
     validation = validate_requests(
         [Request(request.get("request_id"), begin, end,
-                 {a["actor_id"]: a["actor_id"] for a in actors})], cpu_rows, health_rows)[0]
-    for joined in result["actors"]:
-        component = validation.components[joined["actor_id"]]
+                 {c["component_id"]: c["component"] for c in components},
+                 {t["thread_id"]: kinds.get(t["component_id"]) for t in threads})],
+        cpu_rows, health_rows)[0]
+    for joined in result["components"]:
+        component = validation.components[joined["component_id"]]
         joined["health_state"] = component.status.value
         joined["health_established"] = (
             component.covered_ns == end - begin and component.counter_valid
@@ -595,11 +641,11 @@ def join_request(request, actors, cpu, health, gaps):
     states = [c.status for c in validation.components.values()]
     result["health"] = ("unhealthy" if Status.UNHEALTHY in states else
                         "healthy" if all(s == Status.HEALTHY for s in states) else "unestablished")
-    result["health_established"] = all(a["health_established"] for a in result["actors"])
-    result["cpu_violations"] = [row for a in result["actors"] for row in a["cpu"]
+    result["health_established"] = all(c["health_established"] for c in result["components"])
+    result["cpu_violations"] = [row for t in result["threads"] for row in t["cpu"]
                                 if row.get("outside_assignment") or row.get("migration")
-                                or row["cpu"] is not None and row["cpu"] not in next(x["cpus"] for x in actors
-                                                          if x["actor_id"] == a["actor_id"])]
+                                or row["cpu"] is not None and row["cpu"] not in next(x["cpus"] for x in threads
+                                                          if x["thread_id"] == t["thread_id"])]
     cpu_gap_reasons = {
         "transport-loss-or-incomplete", "scheduler-cpus-unobserved", "cpu-boundary-malformed",
         "cpu-hotplug-or-boundaries-missing", "same-cpu-order-regression", "malformed-switch",

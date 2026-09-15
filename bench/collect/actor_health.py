@@ -8,11 +8,14 @@ That bracket is owed over the declared `CoverageDomain`, not over the
 producer's own lifetime: outside the domain the journal is still decoded,
 checked and able to retract, but owes no external observation (ADR-0026).
 
-Neither current actor nor proxy wire declares an operation deadline or observes
-continuous responsiveness. Therefore clean intervals are UNKNOWN, never healthy.
-Wait/retry/backpressure and scenario counters remain diagnostic, not faults or
-stall attribution. Positive cumulative unexpected errors are unhealthy; their
-onset inside a sampling bracket is unknown. No extrapolation past either bracket.
+Neither wire declares a responsiveness bound of its own, so the plan declares
+one for it before the run and each journal speaks for one declared component
+(ADR-0027). An interval is HEALTHY only when the producer published again
+inside that bound: absence of observed errors is not health, and a late or
+missing publication is UNKNOWN rather than a fault. Wait/retry/backpressure and
+scenario counters remain diagnostic, not faults or stall attribution. Positive
+cumulative unexpected errors are unhealthy; their onset inside a sampling
+bracket is unknown. No extrapolation past either bracket.
 """
 from dataclasses import dataclass
 import hashlib
@@ -24,6 +27,7 @@ import stat
 import struct
 
 from intervals import AMBIGUOUS, BRACKETED, CONTRADICTED, UNCOVERED
+from validation import Component
 
 HEADER = 64
 MAX_BYTES = 256 << 20
@@ -187,6 +191,44 @@ class CoverageDomain:
         return covered
 
 
+@dataclass(frozen=True)
+class ProducerBinding:
+    """Which component a journal speaks for, and the bound it is judged by.
+
+    Both halves are declared by the plan before the row runs (ADR-0027) and
+    neither is read off the wire. `assignment` is the thread-roster entry for
+    the thread that wrote the journal; the caller selects it by the identity
+    the journal declares and must have checked that the component roster
+    assigns that thread to *this* component, so a wire cannot claim a thread
+    of some other component and be believed.
+
+    `deadline_ns` is the precommitted maximum interval between two
+    consecutive publications. It is what makes a positive claim possible at
+    all: a producer that published again inside its declared bound was
+    demonstrably running, which silence never establishes.
+    """
+    component_id: str
+    component: str
+    actor_id: str
+    deadline_ns: int
+    assignment: dict
+
+    def __post_init__(self):
+        if (not self.component_id or not self.actor_id
+                or self.component not in {item.value for item in Component}
+                or type(self.deadline_ns) is not int or self.deadline_ns <= 0):
+            raise ValueError("component binding requires a declared kind and positive deadline")
+        _identity(self.assignment)
+        if not self.assignment.get("thread_id"):
+            raise ValueError("component binding requires a declared actor thread")
+
+    def row(self, **fields):
+        """One health statement, scoped to this component and its thread."""
+        return {"component_id": self.component_id, "component": self.component,
+                "actor_id": self.actor_id, "thread_id": self.assignment["thread_id"],
+                "identity": self.assignment["identity"], **fields}
+
+
 def _identity(assignment):
     """The assigned task's identity, or a plan defect named as one.
 
@@ -289,7 +331,7 @@ def _source(reference):
     return "%s:%s" % (reference.get("file"), reference.get("line"))
 
 
-def _admit(observations, assignment, lifetimes, producer, flags, domain):
+def _admit(observations, binding, lifetimes, producer, flags, domain):
     """The shared tail of both decoders, in the order the three rules run.
 
     Retraction goes first. A denial and an absence are both fatal, but only
@@ -305,48 +347,85 @@ def _admit(observations, assignment, lifetimes, producer, flags, domain):
     invariant relied on is one-way -- non-empty `observations` always come
     with a non-None `producer` whose identity every frame already matched.
     """
+    assignment = binding.assignment
     if observations:
         _retract(assignment, lifetimes, observations[0]["at"], observations[-1]["at"])
     _bracket(assignment["identity"], lifetimes, domain.begin_ns, domain.end_ns)
     if not observations:
         return []
-    return _intervals(observations, assignment, lifetimes,
+    return _intervals(observations, binding, lifetimes,
                       producer["pid"], producer["tid"], flags, domain)
 
 
-def _intervals(observations, assignment, lifetimes, pid, tid, flags, domain):
+def _intervals(observations, binding, lifetimes, pid, tid, flags, domain):
     result = []
     for left, right in zip(observations, observations[1:]):
         begin, end = left["at"], right["at"]
         admitted = domain.admit(begin, end)
         if admitted is None:
             continue
-        refs = _binding(assignment, lifetimes, pid, tid, *admitted)
+        refs = _binding(binding.assignment, lifetimes, pid, tid, *admitted)
         # An increment somewhere in the bracket does not identify its onset.
         # Report observed error bracket, not an attributed proxy stall.
         bad = any(right["errors"].values()) or right["unexpected_error"] or left["unexpected_error"]
-        result.append({"actor_id": assignment["actor_id"], "identity": assignment["identity"],
-                       "begin_ns": admitted[0], "end_ns": admitted[1],
-                       "state": "unhealthy" if bad else "unknown",
-                       "reason": "unexpected-error-observed" if bad else "continuous-health-not-observed",
-                       "progress_begin": left["progress"], "progress_end": right["progress"],
-                       "deadline_ns": None, "counters": dict(right["errors"]),
-                       "producer_flags": flags, "source_refs": [left["ref"], right["ref"], *refs],
-                       "raw_begin": left["raw"], "raw_end": right["raw"],
-                       "raw_begin_ns": begin, "raw_end_ns": end})
+        # Punctuality is judged on the raw interval between the two
+        # publications, never on the part of it that survived clipping: an
+        # extent must not become punctual by being cut short at the row edge.
+        # Healthy is therefore a positive observation -- the producer came
+        # back inside a bound declared before the run -- and lateness is
+        # unknown rather than a fault, because an idle producer and a wedged
+        # one are indistinguishable from here.
+        punctual = end - begin <= binding.deadline_ns
+        result.append(binding.row(
+            begin_ns=admitted[0], end_ns=admitted[1],
+            state="unhealthy" if bad else "healthy" if punctual else "unknown",
+            reason=("unexpected-error-observed" if bad else
+                    "published-within-declared-deadline" if punctual else
+                    "publication-deadline-exceeded"),
+            progress_begin=left["progress"], progress_end=right["progress"],
+            deadline_ns=begin + binding.deadline_ns, counters=dict(right["errors"]),
+            producer_flags=flags, source_refs=[left["ref"], right["ref"], *refs],
+            raw_begin=left["raw"], raw_end=right["raw"],
+            raw_begin_ns=begin, raw_end_ns=end))
     return result
 
 
-def decode_actor(stream, assignment, epoch, lifetimes, domain):
+def producer_task(stream):
+    """The `(tgid, tid)` the wire declares, before anything about it is believed.
+
+    Every actor frame carries its writer's identity and the proxy header is
+    the live wire's only statement of one, so the first frame answers for
+    both. Reading it here lets the caller pick the thread-roster entry the
+    journal actually claims and then check that the component roster assigns
+    that thread to this component -- an explicit mapping, where selecting by
+    `startswith(actor_id + ":")` picked the actor's first TID and hoped. The
+    answer is not trusted on its own: the entry it selects still has to be a
+    declared thread of the component being decoded, and the decoders still
+    check every frame against it.
+    """
+    _magic, _flags, frames = stream.frames()
+    if not frames:
+        raise ValueError("wire declares no producer task")
+    row = frames[0][0]
+    pid, tid = row.get("pid"), row.get("tid")
+    if type(pid) is not int or type(tid) is not int:
+        raise ValueError("wire declares no producer task")
+    return pid, tid
+
+
+def decode_actor(stream, binding, epoch, lifetimes, domain):
     """Admit intervals inside `domain` from immutable actor wire and exact identity.
 
     Every frame is decoded and structurally checked over the whole journal,
     and the whole journal's span is scanned for external contradiction. Only
     the extents falling inside the declared domain are bound to an external
     lifetime and returned; see ADR-0026 for why the boundary sits here rather
-    than in a `clip` applied afterwards.
+    than in a `clip` applied afterwards. `binding` says which component the
+    journal speaks for and the deadline it is judged against (ADR-0027); the
+    wire's own declared role must agree with that component's kind, so a
+    backend journal cannot be admitted as a generator's health.
     """
-    _identity(assignment)
+    assignment = binding.assignment
     magic, flags, frames = stream.frames()
     if magic != ACTOR_MAGIC or not re.fullmatch(r"[0-9a-f]{32}", epoch):
         raise ValueError("actor wire/epoch required")
@@ -359,6 +438,7 @@ def decode_actor(stream, assignment, epoch, lifetimes, domain):
             _integer(row[key])
         _integer(row["fd"], True); _integer(row["result"], True)
         if (row["epoch"] != epoch or row["sequence"] != index or row["role"] not in ("generator", "backend") or
+                row["role"] != binding.component or
                 not isinstance(row["mode"], str) or not row["mode"] or not isinstance(row["phase"], str)):
             raise ValueError("actor identity/sequence")
         errors = _counters(row["errors"], ERRORS)
@@ -396,15 +476,20 @@ def decode_actor(stream, assignment, epoch, lifetimes, domain):
                              "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
                              "ref": ref, "raw": row})
         previous = row
-    return _admit(observations, assignment, lifetimes, previous, flags, domain)
+    return _admit(observations, binding, lifetimes, previous, flags, domain)
 
 
-def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
+def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
     """Join owner-thread Health frames; scenario counters never become faults.
 
-    Same coverage domain rule as `decode_actor` (ADR-0026).
+    Same coverage domain rule as `decode_actor` (ADR-0026) and same declared
+    component binding as the actor wire (ADR-0027). The binding must name the
+    proxy: this decoder reads the object under test's own evidence wire and
+    nothing else may be attributed to it.
     """
-    _identity(assignment)
+    if binding.component != Component.PROXY.value:
+        raise ValueError("the proxy live wire states the proxy component only")
+    assignment = binding.assignment
     magic, flags, frames = stream.frames()
     if magic != PROXY_MAGIC or not frames:
         raise ValueError("proxy wire required")
@@ -450,7 +535,7 @@ def decode_proxy(stream, assignment, run_id, worker, lifetimes, domain):
                               ("SignalInterrupt", "CompletionQueueOvercommitted")),
                              "raw": row, "ref": ref})
         previous = row
-    return _admit(observations, assignment, lifetimes, header, flags, domain)
+    return _admit(observations, binding, lifetimes, header, flags, domain)
 
 
 # `clip` is deliberately gone. It narrowed already-bound intervals after the

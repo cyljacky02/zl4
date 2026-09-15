@@ -7,7 +7,15 @@ import capture
 from intervals import Lifetimes, cpu_intervals, field, health_intervals, join_request, ref
 
 ID = {"boot_id": "boot", "procfs_ns": {"device": 4, "inode": 5}, "tgid": 10, "tid": 11, "start_ticks": 1}
-ASSIGN = {"actor_id": "proxy", "identity": ID, "cpus": [0]}
+# One actor thread and the one component that owns it. The thread id and
+# the component id are different strings on purpose: they are separate
+# rosters and a fixture that named them alike could not tell them apart.
+ASSIGN = {"thread_id": "proxy:11", "actor_id": "proxy", "component_id": "proxy",
+          "identity": ID, "cpus": [0]}
+COMPONENT = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
+             "threads": ["proxy:11"],
+             "health": {"producer": "actor-journal", "source": "proxy.health",
+                        "deadline_ns": 10}}
 
 
 def observation(before, after, ticks=1):
@@ -139,10 +147,19 @@ class IntervalsTests(unittest.TestCase):
         self.events[1] = event(20, "prev_pid=12 next_pid=0")
         self.assertIn("switch-state-discontinuity", [g["reason"] for g in self.collect()[1]])
 
-    def statement(self):
-        return {"actor_id": "proxy", "identity": ID, "begin_ns": 12, "end_ns": 18, "state": "healthy",
-                "source_refs": [{"file": "fixture-only", "line": 1}], "progress_begin": 2,
-                "progress_end": 3, "deadline_ns": 19, "counters": {"errors": 0}}
+    def statement(self, **fields):
+        row = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
+               "thread_id": "proxy:11", "identity": ID, "begin_ns": 12, "end_ns": 18,
+               "state": "healthy", "source_refs": [{"file": "fixture-only", "line": 1}],
+               "progress_begin": 2, "progress_end": 3, "deadline_ns": 19,
+               "counters": {"errors": 0}}
+        # A healthy statement must end at or before the deadline it names, so
+        # a widened fixture widens both rather than silently becoming invalid.
+        row.update(fields)
+        row.setdefault("deadline_ns", row["end_ns"] + 1)
+        if row["state"] == "healthy" and row["end_ns"] > row["deadline_ns"]:
+            row["deadline_ns"] = row["end_ns"]
+        return row
 
     def test_no_alive_to_health(self):
         statement = self.statement()
@@ -158,7 +175,7 @@ class IntervalsTests(unittest.TestCase):
 
     def test_full_request_not_endpoints_or_forward_fill(self):
         cpu, gaps = self.collect()
-        result = join_request({"begin_ns": 8, "end_ns": 22}, [ASSIGN], cpu,
+        result = join_request({"begin_ns": 8, "end_ns": 22}, [ASSIGN], [COMPONENT], cpu,
                               health_intervals([self.statement()]), gaps)
         missing = [(g["begin_ns"], g["end_ns"]) for g in result["gaps"] if g["reason"] == "health-coverage-missing"]
         self.assertEqual(missing, [(8, 12), (18, 22)])
@@ -182,13 +199,13 @@ class IntervalsTests(unittest.TestCase):
                   event(15, "child_pid=99", 2, "sched:sched_process_fork")]
         rows, gaps = cpu_intervals(events, Lifetimes(self.obs, events), [ASSIGN], 10, 20, boundaries=["0-3", "0-3"])
         health = {**self.statement(), "begin_ns": 10, "end_ns": 20}
-        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], rows, [health], gaps)["gaps"], [])
+        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT], rows, [health], gaps)["gaps"], [])
 
     def test_foreign_lifetime_gap_not_imported_by_tid(self):
         foreign = {**ID, "start_ticks": 2}
         health = {**self.statement(), "begin_ns": 10, "end_ns": 20}
         cpu, _ = self.collect()
-        result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], cpu, [health],
+        result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT], cpu, [health],
                               [{"begin_ns": 10, "end_ns": 20, "identity": foreign, "tid": 11, "reason": "foreign"}])
         self.assertEqual(result["gaps"], [])
 
@@ -201,11 +218,11 @@ class IntervalsTests(unittest.TestCase):
         self.assertEqual(gaps, [])
         self.assertEqual([r["state"] for r in rows], ["running", "sleeping", "runnable", "running"])
         self.assertEqual([r["cpu"] for r in rows], [0, None, None, 0])
-        result = join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)
+        result = join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)
         self.assertEqual(result["status"], "unestablished")
         self.assertEqual(result["cpu_violations"], [])
         health = {**self.statement(), "begin_ns": 5, "end_ns": 30}
-        self.assertEqual(join_request(result["request"], [ASSIGN], rows, [health], gaps)["status"], "healthy")
+        self.assertEqual(join_request(result["request"], [ASSIGN], [COMPONENT], rows, [health], gaps)["status"], "healthy")
 
     def test_sleep_brackets_and_negative_evidence(self):
         base = [event(3, "prev_pid=11 prev_state=S next_pid=0"),
@@ -219,10 +236,10 @@ class IntervalsTests(unittest.TestCase):
         for events in variants:
             with self.subTest(events=events):
                 rows, gaps = self.collect(events)
-                self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+                self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
         rows, gaps = self.collect(base, transport_ok=False)
         self.assertFalse(any(r["cpu"] is None for r in rows))
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
 
     def test_sleep_migration_and_row_wide_violation(self):
         events = [event(3, "prev_pid=0 next_pid=11"), event(12, "prev_pid=11 next_pid=0"),
@@ -231,7 +248,7 @@ class IntervalsTests(unittest.TestCase):
         self.assertTrue(rows[-1]["migration"])
         self.assertTrue(rows[-1]["outside_assignment"])
         # Violation later in the same row cannot be hidden by an earlier request.
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
 
     def test_unplanned_actor_descendant_and_observed_peer_invalid(self):
         base = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
@@ -240,13 +257,13 @@ class IntervalsTests(unittest.TestCase):
                             (base + [event(15, "parent_pid=11 child_pid=12", name="sched:sched_process_fork")], self.obs)):
             rows, gaps = self.collect(events, obs)
             self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
-            self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+            self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
 
     def test_unbracketed_outside_execution_still_invalidates_whole_row(self):
         events = [event(3, "prev_pid=0 next_pid=11"), event(12, "prev_pid=11 next_pid=0"),
                   event(22, "prev_pid=0 next_pid=11", 2)]
         rows, gaps = self.collect(events)
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 10}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
 
     def test_bracketed_unplanned_peer_not_silently_ignored(self):
         events = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0")]
@@ -258,7 +275,7 @@ class IntervalsTests(unittest.TestCase):
         events = [event(3, "prev_pid=0 next_pid=11"), event(35, "prev_pid=11 next_pid=0"),
                   {**event(15, "id=425", name="raw_syscalls:sys_enter"), "tid": 12}]
         rows, gaps = self.collect(events)
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"], "invalid")
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"], "invalid")
         self.assertIn("unplanned-actor-thread", [g["reason"] for g in gaps])
 
     def test_unresolved_peer_in_bracket_inventory_is_not_dropped(self):
@@ -280,8 +297,8 @@ class IntervalsTests(unittest.TestCase):
                   event(20, "zl4:11 [120] X ==> swapper/0:0 [120]")]
         rows, gaps = self.collect(events)
         self.assertNotIn("malformed-switch", [g["reason"] for g in gaps])
-        self.assertEqual([(r["begin_ns"], r["end_ns"], r["actor_id"]) for r in rows],
-                         [(10, 20, "proxy")])
+        self.assertEqual([(r["begin_ns"], r["end_ns"], r["thread_id"]) for r in rows],
+                         [(10, 20, "proxy:11")])
 
     def test_switch_whose_rendering_is_not_one_we_derive_stays_malformed(self):
         # Neither the plugin nor the declared shape: the payload is whatever
@@ -301,7 +318,7 @@ class IntervalsTests(unittest.TestCase):
         rows, gaps = self.collect(events)
         reasons = [g["reason"] for g in gaps]
         self.assertIn("underivable-rendering", reasons)
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"],
                          "invalid")
 
     def test_an_underivable_record_outside_the_window_still_costs_the_row(self):
@@ -313,7 +330,7 @@ class IntervalsTests(unittest.TestCase):
                                       name="sched:sched_process_exit", verbatim=True)]
         rows, gaps = self.collect(events)
         self.assertIn("underivable-rendering", [g["reason"] for g in gaps])
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"],
                          "invalid")
 
     def test_an_underivable_switch_off_the_assignment_still_costs_the_row(self):
@@ -325,7 +342,7 @@ class IntervalsTests(unittest.TestCase):
         events = self.events + [event(15, "some future switch rendering", cpu=7, verbatim=True)]
         rows, gaps = self.collect(events, boundaries=["0-7", "0-7"])
         self.assertIn("underivable-rendering", [g["reason"] for g in gaps])
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"],
                          "invalid")
 
     def test_a_derivable_exit_rendering_costs_nothing(self):
@@ -344,7 +361,7 @@ class IntervalsTests(unittest.TestCase):
         rows, gaps = self.collect(events)
         self.assertIn("unresolved-record-identity", [g["reason"] for g in gaps])
         self.assertNotIn("unplanned-actor-thread", [g["reason"] for g in gaps])
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"],
                          "invalid")
 
     def test_unresolved_identity_outside_a_planned_process_does_not_invalidate(self):
@@ -369,7 +386,7 @@ class IntervalsTests(unittest.TestCase):
                                  "tid": None, "unresolved_identity": True}]
         rows, gaps = self.collect(events)
         self.assertIn("unresolved-record-identity", [g["reason"] for g in gaps])
-        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], rows, [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 5, "end_ns": 30}, [ASSIGN], [COMPONENT], rows, [], gaps)["status"],
                          "invalid")
 
     def test_unresolved_emitter_identity_still_attributes_the_payload(self):
@@ -379,11 +396,11 @@ class IntervalsTests(unittest.TestCase):
         events = [{**event(10, "prev_pid=0 next_pid=11"), "pid": 2463, "tid": None},
                   event(20, "prev_pid=11 next_pid=0")]
         rows, gaps = self.collect(events)
-        self.assertEqual([(r["begin_ns"], r["end_ns"], r["actor_id"]) for r in rows],
-                         [(10, 20, "proxy")])
+        self.assertEqual([(r["begin_ns"], r["end_ns"], r["thread_id"]) for r in rows],
+                         [(10, 20, "proxy:11")])
 
     def test_gap_only_intersecting_request(self):
-        result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [],
+        result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [], [],
                               [{"begin_ns": 20, "end_ns": 30, "reason": "later"}])
         self.assertEqual(result["gaps"], [])
 

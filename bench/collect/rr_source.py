@@ -32,13 +32,15 @@ def integer(row, key):
 def rr_requests(text, plan, generator_id, backend_id, source_name):
     """Adapt one complete producer export; IDs/roles are predeclared in plan.
 
-    For safety all declared threads participate, including peer generators.
-    The plan must name all four component roles. Setup/outstanding/error
-    outcomes are retained; none is a successful exchange by omission.
+    For safety every declared actor thread and every declared component
+    participates, peer generators included. The component roster must name all
+    four kinds §5 lists. Setup/outstanding/error outcomes are retained; none is
+    a successful exchange by omission.
     """
     assignments = plan["assignments"]
-    if {a.get("role") for a in assignments} != _ROLES:
-        raise ValueError("RR joins require all four declared component roles")
+    components = plan["components"]
+    if {c.get("component") for c in components} != _ROLES:
+        raise ValueError("RR joins require all four declared component kinds")
     for role, wire_id in (("generator", generator_id), ("backend", backend_id)):
         if not any(a.get("role") == role and a.get("wire_id") == wire_id for a in assignments):
             raise ValueError("undeclared RR actor identity")
@@ -69,7 +71,8 @@ def rr_requests(text, plan, generator_id, backend_id, source_name):
             raise ValueError("invalid RR observation interval")
         output.append({"request_id": f"{generator_id}:{request_id}",
                        "begin_ns": begin, "end_ns": observed,
-                       "actor_ids": [a["actor_id"] for a in assignments],
+                       "thread_ids": [a["thread_id"] for a in assignments],
+                       "component_ids": [c["component_id"] for c in components],
                        "generator_id": generator_id, "backend_id": backend_id,
                        "connection": integer(row, "conn"), "generation": integer(row, "generation"),
                        "sequence": integer(row, "sequence"), "first": integer(row, "first"),

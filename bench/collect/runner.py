@@ -39,7 +39,9 @@ from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_b
                             check_rollback_compatibility, sha256 as startup_sha256,
                             ROLLBACK_OPERATIONS)
 from recovery import recover_from_live, verified_echo, Deadlines
-from actor_health import read as read_health, decode_actor, CoverageDomain
+from actor_health import (read as read_health, decode_actor, decode_proxy, producer_task,
+                          CoverageDomain, ProducerBinding)
+import collector_health
 from intervals import Lifetimes
 from joins import emit_joins, load_rows
 from live_journal import read as read_live, lifecycle as live_lifecycle
@@ -48,11 +50,17 @@ from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
-PLAN_VERSION = 2
+PLAN_VERSION = 3
 OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
 CONTRACT_CPUS = {"proxy": 0, "backend": 1, "generator": 2}
+# Every component kind the contract's section 5 names owes health, so every
+# one of them must carry a precommitted responsiveness deadline in the plan.
+# No default is supplied: no measurement of an actor's publication interval
+# exists, and inventing one here would be the harness deciding an acceptance
+# criterion for itself (ADR-0027).
+COMPONENT_KINDS = ("proxy", "generator", "backend", "collector")
 CONTRACT_PLACEMENT = {"proxy_cpu": 0, "backend_cpu": 1, "generator_cpu": 2, "collector_cpu": 3}
 RUNNER_SUMMARY = "acquisition-result.json"
 A7_INPUTS = "a7-inputs"
@@ -153,6 +161,10 @@ def validate(plan):
         raise ValueError("require >=1s trace brackets and contract 5s settle")
     if plan.get("collector_cpu") != 3:
         raise ValueError("contract collector CPU must be 3")
+    deadlines = plan.get("health_deadlines")
+    if (not isinstance(deadlines, dict) or set(deadlines) != set(COMPONENT_KINDS)
+            or any(type(v) is not int or not 0 < v <= 60_000_000_000 for v in deadlines.values())):
+        raise ValueError("every component kind must precommit a responsiveness deadline")
     if type(plan.get("port")) is not int or not 1 <= plan["port"] <= 65535:
         raise ValueError("service port required")
     warmup = plan.get("warmup_hex")
@@ -648,8 +660,64 @@ def collect_requests(output, plan, joins, gaps, notes):
     return requests, rr_evidence
 
 
+def component_binding(component, assignments, task):
+    """The roster entry for the actor thread a producer claims, or a refusal.
+
+    `task` is the `(tgid, tid)` the wire declared, or None when the producer
+    has no wire of its own and the component declares its single thread. The
+    entry must exist and must be one of the threads *this* component declares:
+    a wire naming a thread of some other component is refused rather than
+    believed, which is what makes the evidence-to-component mapping explicit
+    and fail-closed (ADR-0027).
+    """
+    if task is None:
+        if len(component["threads"]) != 1:
+            raise ValueError("a wireless health producer needs one declared thread: "
+                             + component["component_id"])
+        assignment = next((a for a in assignments
+                           if a["thread_id"] == component["threads"][0]), None)
+    else:
+        assignment = next((a for a in assignments if a["identity"]["tgid"] == task[0]
+                           and a["identity"]["tid"] == task[1]), None)
+    if assignment is None or assignment["thread_id"] not in component["threads"]:
+        raise ValueError("health producer names no declared thread of "
+                         + component["component_id"])
+    return ProducerBinding(component["component_id"], component["component"],
+                           component["actor_id"], component["health"]["deadline_ns"], assignment)
+
+
+def decode_component_health(output, component, joins, plan, lifetimes, domain, captured,
+                            transport_ok, proxy_run_id):
+    """One component's health, from the one producer its roster entry names.
+
+    The dispatch is over the declared producer, never over whatever happens to
+    be on disk, so a source the plan did not declare cannot contribute and an
+    unknown producer is a plan fault. A declared source that is *absent* is
+    handled by the caller: it yields no intervals, which the whole-row
+    `health-coverage-missing` gap already blocks on.
+    """
+    producer, path = component["health"]["producer"], output / component["health"]["source"]
+    if producer == "collector-sampler":
+        binding = component_binding(component, joins["assignments"], None)
+        rows = [json.loads(line) for line in
+                path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return collector_health.intervals(rows, captured["collector_health"]["dropped"],
+                                          binding, transport_ok, domain,
+                                          source=component["health"]["source"])
+    # The proxy's source is `live-journal.bin`, an archive this step already
+    # wrote, so it is read as a frozen file; an actor journal may still be
+    # open and is read as a live prefix.
+    stream = read_health(path, live=producer != "proxy-live-journal")
+    binding = component_binding(component, joins["assignments"], producer_task(stream))
+    if producer == "actor-journal":
+        return decode_actor(stream, binding, plan["epoch"], lifetimes, domain)
+    if producer == "proxy-live-journal":
+        return decode_proxy(stream, binding, proxy_run_id, LIVE_WORKER, lifetimes, domain)
+    raise ValueError("unknown health producer: " + str(producer))
+
+
 def join_capture(output, plan, joins, report, observer_capture, *, late_generators=(), decode_events=None,
-                 host_reference=None, authenticate=None, reference_context=None):
+                 host_reference=None, authenticate=None, reference_context=None, proxy_run_id=None):
     """Decode the perf capture first, then join every producer over it.
 
     `events.jsonl` and the transport verdict exist only after the decode step,
@@ -664,39 +732,15 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     # producer's own lifetime; the window is fixed by the plan at arming and
     # never narrowed to what a producer happened to emit (ADR-0026).
     domain = CoverageDomain(joins["begin_ns"], joins["end_ns"])
-    decoded_health = []
-    for actor in plan["actors"]:
-        if actor["role"] == "proxy":
-            continue
-        path = output / (actor["actor_id"] + ".health")
-        if not path.exists():
-            raise ValueError("missing actor health producer: " + actor["actor_id"])
-        assignment = next((x for x in joins["assignments"] if x["actor_id"].startswith(actor["actor_id"] + ":")), None)
-        if assignment is None:
-            raise ValueError("missing actor lifetime assignment")
-        admitted = decode_actor(read_health(path), assignment, plan["epoch"], lifetimes, domain)
-        decoded_health.extend(admitted)
-        # Diagnostic, not the gate. Absent and partial in-row health are
-        # already fail-closed before this: `join_request` emits a blocking
-        # `health-coverage-missing` gap for every uncovered sub-span of the
-        # row per assignment, `emit_joins` forwards it, and `acquire` puts it
-        # in `blockers`. Per-request coverage is separately fail-closed in
-        # `validate_requests`. What those two cannot say is which producer
-        # fell short at decode time and by how much, so it is recorded here
-        # rather than duplicated as a second blocker on the same fact.
-        covered = domain.covered_by(admitted)
-        if covered != domain.end_ns - domain.begin_ns:
-            runner_notes.append({"note": "actor-health-absent-in-row" if not covered
-                                 else "actor-health-partial-row-coverage",
-                                 "actor_id": actor["actor_id"], "covered_ns": covered,
-                                 "row_ns": domain.end_ns - domain.begin_ns})
     proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
     if not proxy_path.exists():
         raise ValueError("missing proxy live producer")
     # The live proxy wire is consumed by its strict reader and replayed; it is
-    # also the A6 source passed to joins. No actor-wire decoder may parse it. A
-    # wire that does not read or replay is an explicit incomplete row, never
-    # an accepted empty history.
+    # also the A6 source passed to joins. No *actor*-wire decoder may parse it.
+    # A wire that does not read or replay is an explicit incomplete row, never
+    # an accepted empty history. The proxy component's health is decoded from
+    # `live-journal.bin`, the archive this read just froze, so A5 and A6
+    # describe the same bytes of a wire still being appended to (ADR-0027).
     try:
         live = [live_lifecycle(read_live(proxy_path, output / "live-journal.bin"))]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -704,6 +748,41 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     with capture.JournalContext(output / "live-journal.jsonl") as journal:
         for row in live:
             journal.put(row)
+    captured = json.loads((output / "capture.json").read_text(encoding="utf-8"))
+    transport_ok = bool(decoded["loss_free_observed"]) and bool(captured.get("complete"))
+    decoded_health = []
+    for component in joins["components"]:
+        source = output / component["health"]["source"]
+        if source.exists():
+            admitted = decode_component_health(output, component, joins, plan, lifetimes, domain,
+                                               captured, transport_ok, proxy_run_id)
+        else:
+            # A declared producer that wrote nothing at all. This is not an
+            # abort: the whole-row `health-coverage-missing` gap already
+            # blocks the row, and aborting here would replace a classified
+            # incomplete attempt with no attempt. The note says which source
+            # was absent, which the gap cannot.
+            admitted = []
+            runner_notes.append({"note": "component-health-producer-missing",
+                                 "component_id": component["component_id"],
+                                 "actor_id": component["actor_id"],
+                                 "source": component["health"]["source"]})
+        decoded_health.extend(admitted)
+        # Diagnostic, not the gate. Absent and partial in-row health are
+        # already fail-closed before this: `join_request` emits a blocking
+        # `health-coverage-missing` gap for every uncovered sub-span of the
+        # row per component, `emit_joins` forwards it, and `acquire` puts it
+        # in `blockers`. Per-request coverage is separately fail-closed in
+        # `validate_requests`. What those two cannot say is which producer
+        # fell short at decode time and by how much, so it is recorded here
+        # rather than duplicated as a second blocker on the same fact.
+        covered = domain.covered_by(admitted)
+        if covered != domain.end_ns - domain.begin_ns:
+            runner_notes.append({"note": "component-health-absent-in-row" if not covered
+                                 else "component-health-partial-row-coverage",
+                                 "component_id": component["component_id"],
+                                 "actor_id": component["actor_id"], "covered_ns": covered,
+                                 "row_ns": domain.end_ns - domain.begin_ns})
     for name in late_generators:
         runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
     requests, rr_evidence = collect_requests(output, plan, joins, runner_gaps, runner_notes)
@@ -910,14 +989,28 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                                                     "readiness_attempts": readiness_attempts})
         warmup_verified["value"] = performed >= required_warmups
         time.sleep(plan["settle_s"])
-        assignments, arming_actors, observed = [], [], {}
+        assignments, components, arming_actors, observed = [], [], [], {}
+        deadlines = plan["health_deadlines"]
         for actor in plan["actors"]:
             pid = owned.children[actor["actor_id"]].pid
             pin(pid, actor["cpu"], actor["actor_id"])
             tids = thread_ids(pid)
             for tid in tids:
-                assignments.append({"actor_id": actor["actor_id"] + ":" + str(tid), "identity": task_identity(pid, tid),
+                assignments.append({"thread_id": actor["actor_id"] + ":" + str(tid),
+                                    "actor_id": actor["actor_id"], "component_id": actor["actor_id"],
+                                    "identity": task_identity(pid, tid),
                                     "cpus": [actor["cpu"]], "role": actor["role"], "wire_id": actor.get("wire_id")})
+            # One component per actor, owning every thread the actor has. The
+            # proxy's health is its A6 live wire archive; every other actor
+            # publishes its own journal (ADR-0027).
+            components.append({
+                "component_id": actor["actor_id"], "component": actor["role"],
+                "actor_id": actor["actor_id"],
+                "threads": [actor["actor_id"] + ":" + str(tid) for tid in tids],
+                "health": {"producer": "proxy-live-journal" if actor["role"] == "proxy" else "actor-journal",
+                           "source": "live-journal.bin" if actor["role"] == "proxy"
+                                     else actor["actor_id"] + ".health",
+                           "deadline_ns": deadlines[actor["role"]]}})
             if actor["role"] == "proxy":
                 identity = attempt_store.identity(actor["actor_id"], "proxy", "proxy_process_run_id", "observed",
                                                   proxy_identity["run_id"].hex())
@@ -934,8 +1027,15 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         cli_binary = next(b for b in plan["binaries"] if b["path"] == validation["cli"])
         observed.setdefault(cli_binary["role"], attempt_store.observed_binary(cli_binary, session.cli.sha256))
         self_tids = thread_ids(os.getpid())
-        assignments.append({"actor_id": "collector", "identity": task_identity(os.getpid(), os.getpid()), "cpus": [3],
+        assignments.append({"thread_id": "collector:" + str(os.getpid()), "actor_id": "collector",
+                            "component_id": "collector",
+                            "identity": task_identity(os.getpid(), os.getpid()), "cpus": [3],
                             "role": "collector", "wire_id": None})
+        components.append({"component_id": "collector", "component": "collector",
+                           "actor_id": "collector", "threads": ["collector:" + str(os.getpid())],
+                           "health": {"producer": "collector-sampler",
+                                      "source": "collector-health-source.jsonl",
+                                      "deadline_ns": deadlines["collector"]}})
         arming_actors.append(attempt_store.actor_record("collector", "collector", os.getpid(), self_tids,
                                                         attempt_store.affinity_text(os.sched_getaffinity(0)),
                                                         list(sys.argv), None))
@@ -945,7 +1045,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         capture.durable_json(output / "arming-observed.json", arming)
         session.armed(arming)
         begin = time.monotonic_ns() + int(plan["lead_s"] * 1e9)
-        joins = {"begin_ns": begin, "end_ns": begin + int(plan["measure_s"] * 1e9), "assignments": assignments}
+        joins = {"begin_ns": begin, "end_ns": begin + int(plan["measure_s"] * 1e9),
+                 "assignments": assignments, "components": components}
         capture.durable_json(output / "join-plan.json", joins)
 
     def sampling():
@@ -1015,7 +1116,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 state["environment_errors"] = report["environment_errors"]
                 raise Blocker("zl4.issue77.harness.collector_not_armed", "collector environment errors", collector="perf")
             captured = capture.record(output, report, actors, plan["lead_s"] + plan["measure_s"] + plan["tail_s"],
-                                      on_started=started, on_sample=sampling)
+                                      on_started=started, on_sample=sampling,
+                                      collector_period_ns=plan["health_deadlines"]["collector"])
             state["capture"] = captured
             if joins is None:
                 # record() retains startup failures raised inside on_started as
@@ -1050,6 +1152,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
             decoded, joined, runner_gaps, runner_notes, rr_evidence = join_capture(
                 output, plan, joins, report, observer.capture, late_generators=late,
                 host_reference=reference, reference_context=context,
+                proxy_run_id=list(proxy_identity["run_id"]),
                 authenticate=partial(verify_reference, verifier=verifier) if verifier is not None else None)
             # `unresolved_identity_records` travels with the rest: a record
             # perf could not attribute is a property of this attempt, not a

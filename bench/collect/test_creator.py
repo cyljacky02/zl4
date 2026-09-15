@@ -6,7 +6,7 @@ from creator import pair_setups, join_creators, native_device, snapshot_result
 from intervals import Lifetimes
 from joins import emit_joins, validate_plan
 from capture import JournalContext
-from test_intervals import observation, event, ID, ASSIGN
+from test_intervals import observation, event, ID, ASSIGN, COMPONENT
 from host_reference import HmacSigner, create, verify
 from test_host_reference import reference_fixture
 
@@ -65,7 +65,7 @@ class CreatorTests(unittest.TestCase):
         pairs, gaps = pair_setups(self.events, Lifetimes(self.obs, self.events), window=(5, 30))
         self.assertEqual([(g["reason"], g["begin_ns"], g["end_ns"]) for g in gaps],
                          [("unresolved-setup-record-identity", 5, 30)])
-        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [], [], gaps)["status"],
+        self.assertEqual(join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT], [], [], gaps)["status"],
                          "invalid")
 
     def test_two_unresolved_setups_are_not_paired_with_each_other(self):
@@ -230,7 +230,7 @@ class CreatorTests(unittest.TestCase):
                     for row in rows:
                         journal.put(row)
             result = emit_joins(out, {"loss_free_observed": True},
-                                {"begin_ns": 5, "end_ns": 30, "assignments": [ASSIGN]},
+                                {"begin_ns": 5, "end_ns": 30, "assignments": [ASSIGN], "components": [COMPONENT]},
                                 snapshots=[self.snapshot, self.link])
             for name in ("cpu-intervals.jsonl", "health-intervals.jsonl", "creator-joins.jsonl", "gaps.jsonl"):
                 self.assertTrue((out / name).exists())
@@ -244,7 +244,7 @@ class CreatorTests(unittest.TestCase):
 
     def test_plan_requires_explicit_identity(self):
         with self.assertRaisesRegex(ValueError, "explicit lifetime assignments required"):
-            validate_plan({"begin_ns": 1, "end_ns": 2, "assignments": []})
+            validate_plan({"begin_ns": 1, "end_ns": 2, "assignments": [], "components": [COMPONENT]})
 
     def test_plan_identity_must_be_exactly_the_canonical_fields(self):
         # The health decoders compare an assignment identity with one
@@ -255,8 +255,8 @@ class CreatorTests(unittest.TestCase):
                      "tgid": 10, "tid": 11, "start_ticks": 1}
 
         def plan(identity):
-            return {"begin_ns": 1, "end_ns": 2,
-                    "assignments": [{"actor_id": "proxy", "identity": identity, "cpus": [0]}]}
+            return {"begin_ns": 1, "end_ns": 2, "components": [COMPONENT],
+                    "assignments": [{**ASSIGN, "identity": identity}]}
 
         validate_plan(plan(dict(canonical)))
         # The first two are the key-set rule this test is named for; the last

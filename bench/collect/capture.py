@@ -500,12 +500,13 @@ def record_command(report, out):
 
 @scoped_signals
 def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=ProcSampler,
-           on_started=None, control_type=PerfControl, on_sample=None):
+           on_started=None, control_type=PerfControl, on_sample=None,
+           collector_period_ns=50_000_000):
     journal = Journal(out / "observations.jsonl")
     sampler = sampler_type(actors, journal)
     process = None
     control = None
-    health = CollectorHealth(50_000_000)
+    health = CollectorHealth(collector_period_ns)
     scheduled = time.monotonic_ns()
 
     def sample():
@@ -520,8 +521,14 @@ def record(out, report, actors, duration, popen=subprocess.Popen, sampler_type=P
             error = type(exc).__name__ + ": " + str(exc)
             raise
         finally:
-            health.sample(scheduled, begin, time.monotonic_ns(), count, error)
-            scheduled += health.period_ns
+            end = time.monotonic_ns()
+            health.sample(scheduled, begin, end, count, error)
+            # Re-anchor rather than stepping the grid blindly: `on_started`
+            # runs the whole proxy creation and settle inside this loop and
+            # takes seconds, and a stale schedule would then report that one
+            # interruption as several hundred consecutive late samples
+            # (ADR-0027).
+            scheduled = health.next_schedule(scheduled, end)
 
     result = {"complete": False, "duration_requested_s": duration, "actors": actors,
               "initial_scheduling_state": "missing", "component_progress": "missing",

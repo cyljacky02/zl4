@@ -143,23 +143,28 @@ same error as converting absence into a pass, pointed the other way.
   the contract never required. It produces no validation row, no A7 product
   decision and no measurement. Issue #77 is unchanged.
 - **Unblocking the decode does not unblock the row, and the gate downstream
-  is currently tripped unconditionally.** `join_request` keys health rows on
-  an assignment's exact identity and iterates *every* assignment in the plan.
+  was tripped unconditionally.** `join_request` keyed health rows on an
+  assignment's exact identity and iterated *every* assignment in the plan.
   The plan enrols one assignment per thread of every actor, the proxy
-  included, plus the collector, while `join_capture` decodes health only for
+  included, plus the collector, while `join_capture` decoded health only for
   non-proxy
   actors and only for the assignment matching `startswith(actor_id + ":")` —
-  the actor's first TID. Every other assignment therefore receives no health
-  rows at all and contributes a full-row `health-coverage-missing` gap, so
-  `blockers` cannot presently be empty on health grounds whatever a producer
-  writes. That is a real remaining A5 gap, not a consequence of this change,
-  and this change neither widens nor closes it. It does mean the pipeline
-  reaching measurement is not the same as a row completing.
-- **Health is still never healthy.** Actor intervals remain `unknown` unless a
-  counter says otherwise; no deadline or continuous-responsiveness statement
-  exists on either wire, so per-request status stays `unestablished` for
-  component health regardless of coverage. Widening admission does not create
-  a positive health claim.
+  the actor's first TID. Every other assignment therefore received no health
+  rows at all and contributed a full-row `health-coverage-missing` gap, so
+  `blockers` could not be empty on health grounds whatever a producer wrote.
+  That was a real remaining A5 gap, not a consequence of this change, and
+  this change neither widened nor closed it. **ADR-0027 closes it**: health is
+  owed per declared component rather than per actor thread, and the proxy and
+  the collector became components with producers of their own.
+  *(Amended 2026-09-15 by ADR-0027.)*
+- **Health is still never healthy** — at this ADR. Actor intervals remained
+  `unknown` unless a counter said otherwise; no deadline or
+  continuous-responsiveness statement existed on either wire, so per-request
+  status stayed `unestablished` for component health regardless of coverage.
+  Widening admission did not create a positive health claim.
+  **ADR-0027 supplies the missing half**: the plan precommits a
+  responsiveness deadline per component kind, and an interval is healthy when
+  the producer published again inside it. *(Amended 2026-09-15 by ADR-0027.)*
 - **Whole-row CPU attribution is a separate obligation.** `cpu_intervals`
   already runs over the declared row and is untouched here. This ADR governs
   the lifetime binding on the health producers, not scheduler coverage.
@@ -171,16 +176,25 @@ same error as converting absence into a pass, pointed the other way.
   aborted at this decoder. That the relaxed domain lets the pipeline reach
   measurement is predicted from the 50 ms sampling cadence, not observed.
 - **Multi-threaded producers are still selected by first thread.**
-  `runner.py` picks an actor's assignment with `startswith(actor_id + ":")`,
+  `runner.py` picked an actor's assignment with `startswith(actor_id + ":")`,
   which is the actor's first TID and not necessarily the one that wrote the
-  journal. It fails loudly rather than silently today, and is left for its own
+  journal. It failed loudly rather than silently, and was left for its own
   change; this one moves an evidence boundary and is kept to that.
+  **ADR-0027 is that change**: the assignment is now selected by the identity
+  the journal declares and required to be a declared thread of the component
+  being decoded. On run-5 the proxy's wire header reads `tid 10003` — the
+  second thread — so this was live, not theoretical.
+  *(Amended 2026-09-15 by ADR-0027.)*
 - **The proxy's own health does not go through this path.** `join_capture`
-  skips `role == "proxy"`, and `decode_proxy` has no production caller; the
-  proxy's evidence arrives as the A6 live journal instead. §5 names the proxy
-  alongside the generators and backends, so the coverage rules above cover
+  skipped `role == "proxy"`, and `decode_proxy` had no production caller; the
+  proxy's evidence arrived as the A6 live journal instead. §5 names the proxy
+  alongside the generators and backends, so the coverage rules above covered
   the actors this path decodes and not the object under test itself. That
-  predates this change and is not narrowed or widened by it.
+  predated this change and was not narrowed or widened by it.
+  **ADR-0027 gives the proxy a component and a producer**: `decode_proxy` now
+  runs, over `live-journal.bin` — the frozen bytes the A6 read already
+  archived — so A5 and A6 describe the same wire.
+  *(Amended 2026-09-15 by ADR-0027.)*
 - **Cost is per admitted extent, and lower only above two frames.** Each
   `classify` or `contradictions` call walks the observations and events, so
   binding is O(scans x rows). The pre-change decoder ran one scan per frame
@@ -228,21 +242,26 @@ same error as converting absence into a pass, pointed the other way.
   validates, are recorded at the branch — and is kept because falling through
   would silently admit a candidate.
 
-## Source check (2026-09-15)
+## Source check (2026-09-15, re-checked after ADR-0027)
 
 Every reference below is exact at this file's own HEAD: each commit of this
 change that moved cited code re-read and corrected them, as
 `docs/adr/README.md` requires. References naming pre-change code say which
 commit they are relative to rather than pointing at a line this change moved.
+The component-health change recorded in ADR-0027 moved several of them again;
+those were re-read and corrected in that change's own commit and are the
+numbers below.
 
-`bench/collect/capture.py:508` (`CollectorHealth(50_000_000)`, the 50 ms
-sampling period), `:531-532` (the `boundary-before` journal entry and the
-`sample()` that precedes the `perf` spawn), `:554` (the in-loop `sample()`),
-`:572` (the `sample()` in `finally`); `:274-286` (`ProcSampler`, "Poll
-observations, not continuous coverage") and `:287` (`sample`).
+`bench/collect/capture.py:503-504` (`collector_period_ns=50_000_000`, the
+declared sampling period, now a parameter the runner supplies from the plan)
+and `:509` (`CollectorHealth(collector_period_ns)`); `:538-539` (the
+`boundary-before` journal entry and the `sample()` that precedes the `perf`
+spawn), `:561` (the in-loop `sample()`), `:579` (the `sample()` in
+`finally`); `:274-286` (`ProcSampler`, "Poll observations, not continuous
+coverage") and `:287` (`sample`).
 
-`bench/collect/runner.py:947-948` (the row window is `monotonic_ns() +
-lead_s`, width `measure_s`) and `:642` (requests are admitted only when
+`bench/collect/runner.py:1047-1048` (the row window is `monotonic_ns() +
+lead_s`, width `measure_s`) and `:654` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
 `bench/collect/intervals.py:153` (`classify`), `:220` (`resolve`, now the
@@ -251,12 +270,14 @@ bracketing pair, barrier scan over the widened window, conflicting-observation
 scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
-`bench/collect/validation.py:77-101` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:559`
-and `:562` (the pre-existing `health-coverage-missing` gap, emitted for a
-sub-span gap and for a shortfall at the row's end) with
-`bench/collect/joins.py:112` (its forwarding) and
-`bench/collect/runner.py:1064` (`blockers = joined["gaps"] + runner_gaps`).
+`bench/collect/validation.py:92-116` (`_cover`: `covered == end - start` and
+all-known status, else `unestablished`). `bench/collect/intervals.py:585` and
+`:588` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
+a shortfall at the row's end, by the `cover` helper at `:577-589`) with
+`:600-606` (the call that asks it per **component** rather than per
+assignment, which is ADR-0027's change), `bench/collect/joins.py:169` (its
+forwarding) and `bench/collect/runner.py:1167`
+(`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive
 assigned test CPUs; "traced for the whole row") and §5 ("CPU and health state
