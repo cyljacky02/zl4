@@ -206,18 +206,39 @@ class ProducerBinding:
     consecutive publications. It is what makes a positive claim possible at
     all: a producer that published again inside its declared bound was
     demonstrably running, which silence never establishes.
+
+    `period_ns` is the publication cadence the collector *gave* this producer,
+    the way it gives it the run epoch, and the wire must echo it. It bounds
+    how much a wire can weigh without bounding what it can say: run 7's actor
+    journals published per socket operation, at 78,907 and 85,818 frames a
+    second, and filled a 256 MiB journal about six seconds into a ten-second
+    row. Echoing it is not the circularity ADR-0027 rejected -- what the
+    deadline is measured on is still the observed interval between two
+    publications, which a stalled producer misses whatever cadence it was
+    given. The echo establishes only that the wire is a sample of the declared
+    density rather than of some other one. It is absent for exactly one
+    producer: the collector's sampler keeps its own period and is checked
+    against it on its own rows (ADR-0027), because a sampler handed the number
+    it is then judged by establishes nothing. Both wire decoders require it.
     """
     component_id: str
     component: str
     actor_id: str
     deadline_ns: int
     assignment: dict
+    period_ns: int = None
 
     def __post_init__(self):
         if (not self.component_id or not self.actor_id
                 or self.component not in {item.value for item in Component}
                 or type(self.deadline_ns) is not int or self.deadline_ns <= 0):
             raise ValueError("component binding requires a declared kind and positive deadline")
+        # A cadence looser than the bound could never meet it, which is the
+        # rule ADR-0027 already applies to the collector's sampler; it is the
+        # same rule and it now holds for every producer the collector configures.
+        if self.period_ns is not None and (type(self.period_ns) is not int
+                                           or not 0 < self.period_ns <= self.deadline_ns):
+            raise ValueError("component binding requires a cadence at least as tight as its deadline")
         _identity(self.assignment)
         if not self.assignment.get("thread_id"):
             raise ValueError("component binding requires a declared actor thread")
@@ -382,10 +403,22 @@ def _intervals(observations, binding, lifetimes, pid, tid, flags, domain):
         # unknown rather than a fault, because an idle producer and a wedged
         # one are indistinguishable from here.
         punctual = end - begin <= binding.deadline_ns
+        # A sticky producer flag is the wire saying its own publication broke:
+        # bit 1 that it overflowed or failed to encode and stopped publishing
+        # permanently, bit 2 that its clock reads failed. Both are carried
+        # into every row and neither constrained anything, so run 7's `v1` and
+        # `v2` -- which filled a 256 MiB journal inside the row and set bit 1
+        # -- would have read `healthy` over the prefix they did publish. A
+        # positive claim rests on exactly the two things the flags deny: that
+        # the producer kept publishing, and that the timestamps the
+        # punctuality is measured on are its own. The interval is `unknown`,
+        # not `unhealthy`: what is faulty is the evidence, not the component.
+        published = flags == 0
         result.append(binding.row(
             begin_ns=admitted[0], end_ns=admitted[1],
-            state="unhealthy" if bad else "healthy" if punctual else "unknown",
+            state="unhealthy" if bad else "healthy" if punctual and published else "unknown",
             reason=("unexpected-error-observed" if bad else
+                    "producer-publication-fault" if not published else
                     "published-within-declared-deadline" if punctual else
                     "publication-deadline-exceeded"),
             progress_begin=left["progress"], progress_end=right["progress"],
@@ -435,18 +468,27 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
     magic, flags, frames = stream.frames()
     if magic != ACTOR_MAGIC or not re.fullmatch(r"[0-9a-f]{32}", epoch):
         raise ValueError("actor wire/epoch required")
-    required = set("schema version epoch role mode pid tid sequence at started kind phase fd result errors sent received requests pending".split())
-    observations, previous, wait, gate = [], None, None, False
+    if binding.period_ns is None:
+        raise ValueError("an actor wire is only admissible under a declared publication cadence")
+    required = set("schema version epoch role mode pid tid sequence at started kind phase fd result errors sent received requests pending waiting suppressed period_ns".split())
+    observations, previous, gate = [], None, False
     for index, (row, ref) in enumerate(frames, 1):
-        if row.keys() != required or row["schema"] != "zl4-actor-health" or type(row["version"]) is not int or row["version"] != 1:
+        # Version 1 is refused rather than tolerated. It is the unbounded
+        # per-operation wire, and accepting both would let a producer that
+        # cannot cover a row present itself as one that can.
+        if row.keys() != required or row["schema"] != "zl4-actor-health" or type(row["version"]) is not int or row["version"] != 2:
             raise ValueError("actor schema")
-        for key in ("pid", "tid", "sequence", "at", "started", "sent", "received", "requests", "pending"):
+        for key in ("pid", "tid", "sequence", "at", "started", "sent", "received", "requests", "pending", "suppressed", "period_ns"):
             _integer(row[key])
         _integer(row["fd"], True); _integer(row["result"], True)
         if (row["epoch"] != epoch or row["sequence"] != index or row["role"] not in ("generator", "backend") or
                 row["role"] != binding.component or
                 not isinstance(row["mode"], str) or not row["mode"] or not isinstance(row["phase"], str)):
             raise ValueError("actor identity/sequence")
+        if row["period_ns"] != binding.period_ns:
+            raise ValueError("wire cadence disagrees with the declared publication period")
+        if row["waiting"] is not None and not isinstance(row["waiting"], str):
+            raise ValueError("actor wait state must be a phase or absent")
         errors = _counters(row["errors"], ERRORS)
         if index == 1 and (row["kind"] != "start" or row["started"] > row["at"]):
             raise ValueError("start bracket missing")
@@ -455,7 +497,7 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
                 raise ValueError("producer changed/clock regressed")
             if previous["kind"] == "finish" or row["kind"] == "start":
                 raise ValueError("invalid lifetime boundary")
-            if any(row[k] < previous[k] for k in ("sent", "received", "requests")) or any(errors[k] < previous["errors"][k] for k in ERRORS):
+            if any(row[k] < previous[k] for k in ("sent", "received", "requests", "suppressed")) or any(errors[k] < previous["errors"][k] for k in ERRORS):
                 raise ValueError("counter regression")
         _assigned(assignment, row["pid"], row["tid"])
         if row["kind"] not in ("start", "finish", "state", "progress", "error", "operation", "retry", "wait_enter", "wait_leave", "gate_wait", "gate_release"):
@@ -470,14 +512,16 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
             if not gate:
                 raise ValueError("measurement gate release without wait")
             gate = False
-        if row["kind"] == "wait_enter":
-            if wait is not None:
-                raise ValueError("nested wait")
-            wait = row["phase"]
-        elif row["kind"] == "wait_leave":
-            if wait != row["phase"]:
-                raise ValueError("unpaired wait")
-            wait = None
+        # The wait is read off the frame, never reconstructed by pairing two
+        # of them. Under a cadence either half of a pair can be elided, and a
+        # decoder that paired them would have to choose between refusing a
+        # bounded wire and inventing a state it never saw. Each frame states
+        # the wait it was published inside, so the only thing left to check is
+        # that a frame announcing a transition agrees with itself.
+        if row["kind"] == "wait_enter" and row["waiting"] != row["phase"]:
+            raise ValueError("wait entry disagrees with the stated wait state")
+        if row["kind"] == "wait_leave" and row["waiting"] is not None:
+            raise ValueError("wait leave still states a wait")
         observations.append({"at": row["at"], "errors": errors, "progress": row["requests"],
                              "unexpected_error": row["kind"] == "error" or (row["kind"] == "operation" and row["result"] < 0),
                              "ref": ref, "raw": row})

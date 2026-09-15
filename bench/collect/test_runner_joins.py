@@ -44,7 +44,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
             return {"component_id": name, "component": kind, "actor_id": name,
                     "threads": [name + ":1"],
                     "health": {"producer": producer, "source": source,
-                               "deadline_ns": deadlines[kind]}}
+                               "deadline_ns": deadlines[kind],
+                               "period_ns": None if kind == "collector" else deadlines[kind] // 2}}
 
         names = [(a["actor_id"], a["role"], a.get("wire_id")) for a in self.plan["actors"]]
         names += [("collector", "collector", None)]
@@ -345,7 +346,7 @@ class JoinCaptureWiringTests(unittest.TestCase):
         component = {"component_id": "v1", "component": "generator", "actor_id": "v1",
                      "threads": ["v1:10"],
                      "health": {"producer": "actor-journal", "source": "v1.health",
-                                "deadline_ns": 5}}
+                                "deadline_ns": 5, "period_ns": 1}}
         bound = runner.component_binding(component, assignments, (10, 10))
         self.assertEqual(bound.assignment["thread_id"], "v1:10")
         for label, task in (("another component's thread", (9, 9)),
@@ -367,7 +368,8 @@ class JoinCaptureWiringTests(unittest.TestCase):
                      "actor_id": "collector",
                      "threads": ["collector:9", "collector:12"],
                      "health": {"producer": "collector-sampler",
-                                "source": "collector-health-source.jsonl", "deadline_ns": 5}}
+                                "source": "collector-health-source.jsonl",
+                                "deadline_ns": 5, "period_ns": None}}
         self.assertEqual(runner.component_binding(component, assignments, None)
                          .assignment["thread_id"], "collector:9")
         component["threads"] = ["collector:12"]

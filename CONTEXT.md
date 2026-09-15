@@ -58,6 +58,25 @@ component's health producer, declared per component kind in the plan before the
 run. Exceeding it makes the interval unknown, never unhealthy.
 _Avoid_: timeout, SLA
 
+**Publication cadence**:
+The minimum interval a health producer leaves between two publications,
+declared per component kind in the plan and handed to the producer, which
+echoes it on every frame. It is never looser than the responsiveness deadline.
+It bounds the wire's weight without bounding what the wire can say: frames the
+cadence may not elide -- lifetime boundaries, observed errors and gate
+transitions -- are published whenever they occur. The collector's sampler is
+the one producer with no declared cadence; it keeps its own period.
+_Avoid_: sampling rate, period (the collector's sampler has a period, which is
+its own configuration and not this), frequency
+
+**Operation trace**:
+The per-operation record a producer writes for causality replay -- the proxy's
+live journal events, and what the actor wire was before it became a cadence.
+Its volume is a property of the offered load, its storage is a declared ring,
+and its loss is fail-closed and counted. It is not component health and cannot
+answer a responsiveness deadline.
+_Avoid_: journal (both objects share one file on the proxy wire), log
+
 **Coverage domain**:
 The declared interval over which external evidence is owed — the canonical row
 window fixed by the plan at arming. Never derived from what a producer emitted.

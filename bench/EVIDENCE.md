@@ -1430,6 +1430,24 @@ in `acquisition-plan.json` and observed in `effective-config.json`). And the
 proxy's health publication has the same unbounded shape as the actor journals
 above: it is emitted per loop phase, not on a cadence.
 
+##### What the cadence changes, and what it does not
+
+The actor wire now publishes on a collector-supplied cadence rather than per
+socket operation (ADR-0028), and the plan gate refuses a period whose frames
+would not fit half the journal over the whole harness deadline -- about 1 ms
+on the row declared today. Reviewing that turned up the reason the capacity
+exhaustion was silent: `producer_flags` was copied into every health row and
+read by nothing, so `v1` and `v2` would both have read `healthy` over the
+prefix they published before their sticky overflow bit was set. A flagged
+producer is now `unknown`.
+
+None of this is a measurement. No acquisition has run under a cadence; that a
+real generator under real traffic covers a real row at 1 ms is the question a
+host run would answer, not one this session did. The proxy's health frames and
+the A6 event trace are both still per-operation, and the trace is the harder
+of the two: 640,944 records attempted in about three seconds against a 65,536
+ring is not a capacity problem that a larger ring solves.
+
 Whole-row CPU attribution remains unobtained: `capture.json` still reads
 `initial_scheduling_state: missing` and `whole_interval_coverage: incomplete`,
 unchanged from run 5.

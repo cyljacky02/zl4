@@ -50,7 +50,7 @@ from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
-PLAN_VERSION = 3
+PLAN_VERSION = 4
 OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
@@ -135,6 +135,30 @@ def _flag_value(argv, flag):
     return argv[index + 1]
 
 
+# The actor journal's preallocation (`capacity` in `bench/actor_health.zig`)
+# and the largest frame its writer can emit: `append` serialises into a
+# 2048-byte scratch buffer and flags rather than growing it, so 2048 plus the
+# 16-byte length/commit pair, rounded to the 8-byte frame alignment, is a hard
+# ceiling and not an estimate. Both are stated here because the capacity model
+# below is arithmetic over them; `test_the_cadence_must_fit_the_journal`
+# carries the numbers the check is derived from.
+HEALTH_JOURNAL_BYTES = 256 << 20
+HEALTH_FRAME_BYTES = 2064
+# A producer's cadence frames may occupy at most this share of its journal.
+# The rest is the budget for the frames the cadence may never elide -- the
+# lifetime boundaries, observed errors and gate transitions -- whose count is
+# a property of the run and cannot be precommitted. Exhausting it remains
+# fail-closed: the wire sets its sticky overflow bit, stops publishing, and
+# `actor_health._intervals` refuses a positive claim from a flagged producer.
+HEALTH_CADENCE_SHARE = 2
+
+
+def cadence_budget(period_ns, span_ns):
+    """Frames a producer at this cadence publishes over `span_ns`, and its cost."""
+    frames = -(-span_ns // period_ns) + 1
+    return frames, frames * HEALTH_FRAME_BYTES
+
+
 def rr_parameters(row_spec):
     """The row's RR parameters, whichever workload reuses RR; None if none does."""
     workload = row_spec["shape"]["workload"]
@@ -181,6 +205,19 @@ def validate(plan):
                    or v >= int(plan["measure_s"] * 1e9) for v in deadlines.values())):
         raise ValueError("every component kind must precommit a responsiveness deadline"
                          " under one second and shorter than the row")
+    # The publication cadence the collector hands each wire producer. It is
+    # declared per kind and before the run for the same reason the bound is,
+    # and it is what makes the wire's weight a harness property rather than a
+    # workload one. The collector is absent: its sampler keeps its own period
+    # (`capture.record`) and is judged against it on its own rows, so the plan
+    # declaring one would be the circularity ADR-0027 rejected.
+    periods = plan.get("health_periods")
+    wire_kinds = set(COMPONENT_KINDS) - {"collector"}
+    if (not isinstance(periods, dict) or set(periods) != wire_kinds
+            or any(type(periods[k]) is not int or not 0 < periods[k] <= deadlines[k]
+                   for k in wire_kinds)):
+        raise ValueError("every wire producer kind must precommit a publication cadence"
+                         " at least as tight as its deadline")
     if type(plan.get("port")) is not int or not 1 <= plan["port"] <= 65535:
         raise ValueError("service port required")
     warmup = plan.get("warmup_hex")
@@ -241,6 +278,21 @@ def validate(plan):
         raise ValueError("measure_s must equal the row's precommitted duration_s")
     if type(harness_deadline) is not int or plan["lead_s"] + plan["measure_s"] + plan["tail_s"] > harness_deadline:
         raise ValueError("trace brackets plus measurement must fit the row's harness_deadline_s")
+    # The capacity model. A producer publishes from launch to exit, which the
+    # harness bounds by the settle it waits out plus the row's own deadline,
+    # and at the declared cadence that span costs a computable number of
+    # frames. Requiring it to fit a share of the journal is what makes the
+    # storage bounded rather than merely large: run 7's generators published
+    # per socket operation at 78,907 and 85,818 frames a second and exhausted
+    # 256 MiB about six seconds into a ten-second row, which no capacity would
+    # have survived because nothing bounded the rate.
+    span_ns = int((harness_deadline + settle) * 1e9)
+    for kind in wire_kinds:
+        frames, cost = cadence_budget(periods[kind], span_ns)
+        if cost * HEALTH_CADENCE_SHARE > HEALTH_JOURNAL_BYTES:
+            raise ValueError("%s cadence would publish %d frames over %d s, past the journal's"
+                             " cadence share: declare a longer publication period"
+                             % (kind, frames, span_ns // 10**9))
     if type(warmups) is not int or warmups < 0:
         raise ValueError("row byte_verified_warmup_exchanges must be an exact count")
     expected_tag = WORKLOAD_FOR_OPERATION.get(operation)
@@ -468,7 +520,7 @@ def await_readiness(exchange, deadline_ns, clock=time.monotonic_ns, sleep=time.s
             sleep(0.05)
 
 
-def actor_argv(argv, health, gate_fd, epoch=None):
+def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None):
     """Build a non-proxy actor's argv in the grammar `bench` actually parses.
 
     That grammar is `--health-journal <path> <mode> [--measurement-gate-fd
@@ -481,13 +533,18 @@ def actor_argv(argv, health, gate_fd, epoch=None):
     The run epoch is passed explicitly rather than left to the actor. Every
     journal was previously stamped with a per-process `getrandom` epoch while
     `decode_actor` binds each journal to the declared run's epoch, so no
-    journal could ever satisfy that binding.
+    journal could ever satisfy that binding. The publication cadence is passed
+    for the same reason and is checked the same way: a producer that chose its
+    own would be choosing how much evidence it owed, and `decode_actor`
+    requires the wire to echo the declared one.
     """
     args = [argv[0], "--health-journal", health, argv[1]]
     if gate_fd is not None:
         args += ["--measurement-gate-fd", str(gate_fd)]
     if epoch is not None:
         args += ["--health-epoch", epoch]
+    if period_ns is not None:
+        args += ["--health-period-ns", str(period_ns)]
     return args + list(argv[2:])
 
 
@@ -502,10 +559,12 @@ def pin(pid, cpu, actor_id):
 
 
 class OwnedActors:
-    def __init__(self, output, epoch):
+    def __init__(self, output, epoch, periods=None):
         # The run epoch every actor journal is stamped with, so `decode_actor`
-        # can bind each journal to this declared run.
+        # can bind each journal to this declared run, and the per-kind
+        # publication cadence each one is given.
         self.epoch = epoch
+        self.periods = periods or {}
         self.output, self.children, self.streams, self.gates = Path(output), {}, [], {}
         self.argv = {}
         self.closed = False
@@ -533,7 +592,7 @@ class OwnedActors:
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
-                args = actor_argv(argv, health, read_fd, self.epoch)
+                args = actor_argv(argv, health, read_fd, self.epoch, self.periods.get(role))
                 child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                          pass_fds=() if read_fd is None else (read_fd,))
                 if write_fd is not None:
@@ -714,7 +773,8 @@ def component_binding(component, assignments, task):
         raise ValueError("health producer names no declared thread of "
                          + component["component_id"])
     return ProducerBinding(component["component_id"], component["component"],
-                           component["actor_id"], component["health"]["deadline_ns"], assignment)
+                           component["actor_id"], component["health"]["deadline_ns"], assignment,
+                           component["health"]["period_ns"])
 
 
 def decode_component_health(output, component, joins, plan, lifetimes, domain, captured,
@@ -869,7 +929,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
-    owned = OwnedActors(output, plan["epoch"])
+    owned = OwnedActors(output, plan["epoch"], plan["health_periods"])
     actors = [os.getpid()]
     state = {"validation_row": False, "product_decision": "not-derived", "software_acquisition_complete": False,
              "operation": operation, "a7": {"attempt": None, "root": validation["root"], "classified": False}}
@@ -1042,7 +1102,7 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         warmup_verified["value"] = performed >= required_warmups
         time.sleep(plan["settle_s"])
         assignments, components, arming_actors, observed = [], [], [], {}
-        deadlines = plan["health_deadlines"]
+        deadlines, periods = plan["health_deadlines"], plan["health_periods"]
         for actor in plan["actors"]:
             pid = owned.children[actor["actor_id"]].pid
             pin(pid, actor["cpu"], actor["actor_id"])
@@ -1063,7 +1123,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                 "threads": [actor["actor_id"] + ":" + str(tid) for tid in tids],
                 "health": {"producer": HEALTH_PRODUCERS[actor["role"]],
                            "source": HEALTH_SOURCES[actor["role"]](actor["actor_id"]),
-                           "deadline_ns": deadlines[actor["role"]]}})
+                           "deadline_ns": deadlines[actor["role"]],
+                           "period_ns": periods[actor["role"]]}})
             if actor["role"] == "proxy":
                 identity = attempt_store.identity(actor["actor_id"], "proxy", "proxy_process_run_id", "observed",
                                                   proxy_identity["run_id"].hex())
@@ -1096,7 +1157,8 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
                            "threads": ["collector:" + str(tid) for tid in self_tids],
                            "health": {"producer": HEALTH_PRODUCERS["collector"],
                                       "source": HEALTH_SOURCES["collector"]("collector"),
-                                      "deadline_ns": deadlines["collector"]}})
+                                      "deadline_ns": deadlines["collector"],
+                                      "period_ns": None}})
         arming_actors.append(attempt_store.actor_record("collector", "collector", os.getpid(), self_tids,
                                                         attempt_store.affinity_text(os.sched_getaffinity(0)),
                                                         list(sys.argv), None))

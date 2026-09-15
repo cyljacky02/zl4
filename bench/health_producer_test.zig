@@ -48,6 +48,84 @@ test "leading health option preserves mode and leaves legacy arguments untouched
     try std.testing.expectError(error.HealthArguments, health.parseLeading(&.{"--health-journal", "", "rr"}));
 }
 
+test "a cadence bounds publication without eliding what a snapshot cannot recover" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var memory: [1 << 20]u8 align(4096) = @splat(0);
+    var journal = health.Journal{ .mem = &memory, .role = "generator", .mode = "rr",
+                                  .period_ns = 1_000_000_000 };
+    // One second of cadence and no sleeping: every elidable frame after the
+    // first must be suppressed, and every unelidable one must survive.
+    journal.emit("start", "setup", -1, 0);
+    for (0..500) |_| {
+        journal.emit("wait_enter", "epoll", -1, 0);
+        journal.emit("wait_leave", "epoll", -1, 0);
+        journal.emit("operation", "read", 3, 64);
+        journal.emit("retry", "read", 3, -11);
+        journal.emit("state", "workload", -1, 0);
+    }
+    journal.emit("operation", "write", 3, -32);
+    journal.emit("error", "workload", -1, 0);
+    journal.emit("finish", "return", -1, 0);
+
+    var cursor: usize = 64;
+    const end = health.get(&memory, 24);
+    var kinds: [8][]const u8 = undefined;
+    var count: usize = 0;
+    var sequence: i64 = 0;
+    var last_suppressed: i64 = -1;
+    while (try health.nextFrame(&memory, &cursor, end)) |bytes| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object;
+        try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
+        try std.testing.expectEqual(@as(i64, 1_000_000_000), row.get("period_ns").?.integer);
+        sequence += 1;
+        try std.testing.expectEqual(sequence, row.get("sequence").?.integer);
+        const suppressed = row.get("suppressed").?.integer;
+        try std.testing.expect(suppressed >= last_suppressed);
+        last_suppressed = suppressed;
+        if (count < kinds.len) kinds[count] = row.get("kind").?.string;
+        count += 1;
+    }
+    // `start` opens the cadence; the 2500 elidable frames that follow all
+    // fall inside one period and none of them is published. What survives is
+    // exactly the set a later cumulative snapshot could not have recovered.
+    try std.testing.expectEqual(@as(usize, 4), count);
+    try std.testing.expectEqualStrings("start", kinds[0]);
+    try std.testing.expectEqualStrings("operation", kinds[1]);
+    try std.testing.expectEqualStrings("error", kinds[2]);
+    try std.testing.expectEqualStrings("finish", kinds[3]);
+    try std.testing.expectEqual(@as(u64, 2500), journal.suppressed);
+}
+
+test "an elided wait still states itself on the next published frame" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var memory: [1 << 20]u8 align(4096) = @splat(0);
+    var journal = health.Journal{ .mem = &memory, .role = "generator", .mode = "rr",
+                                  .period_ns = 1_000_000_000 };
+    journal.emit("start", "setup", -1, 0);
+    journal.emit("wait_enter", "epoll", -1, 0); // elided: inside the cadence
+    journal.emit("error", "workload", -1, 0);   // unelidable, and inside the wait
+    var cursor: usize = 64;
+    const end = health.get(&memory, 24);
+    var waiting: ?[]const u8 = null;
+    var last: ?[]const u8 = null;
+    while (try health.nextFrame(&memory, &cursor, end)) |bytes| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object;
+        last = row.get("kind").?.string;
+        waiting = switch (row.get("waiting").?) {
+            .string => |s| s,
+            else => null,
+        };
+        if (std.mem.eql(u8, last.?, "error")) {
+            try std.testing.expectEqualStrings("epoll", waiting.?);
+        }
+    }
+    try std.testing.expectEqualStrings("error", last.?);
+}
+
 test "a release byte buffered behind a closed write end still releases the gate" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var memory: [16384]u8 align(4096) = @splat(0);

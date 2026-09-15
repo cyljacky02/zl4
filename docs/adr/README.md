@@ -48,6 +48,7 @@ loopback.
 | [0025](0025-physical-occupancy-census-at-batch-intake.md) | Physical arena occupancy is a census sampled at batch intake, not a count of ownership events |
 | [0026](0026-a5-coverage-domains-are-declared-not-derived.md) | A5 coverage domains are the declared row, not the producer lifetime |
 | [0027](0027-component-health-is-per-component-cpu-attribution-is-per-thread.md) | Component health is per component; CPU attribution stays per thread |
+| [0028](0028-a-health-publication-is-a-cadence-not-a-trace.md) | A health publication is a cadence, not a trace of every operation |
 
 ## Reading the numbers
 

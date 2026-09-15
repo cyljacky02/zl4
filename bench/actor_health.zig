@@ -1,5 +1,18 @@
 //! Actual single-thread benchmark syscall/loop health, opt-in only.
-//! Wire: ZL4HLTH1 header (64 bytes), LE u64 version@8=1, capacity@16,
+//! Publication is bounded by a collector-supplied cadence, not by the
+//! workload: with `--health-period-ns` set, a frame is published only when at
+//! least that much has elapsed since the last one, except for frames that may
+//! never be elided -- start, finish, an observed error, a failed operation and
+//! the measurement-gate transitions. Every frame states the wait it is inside
+//! (`waiting`), how many publications the cadence has elided (`suppressed`)
+//! and the cadence it was given (`period_ns`), so a reader never reconstructs
+//! producer state by pairing frames and can tell a cadence sample from a
+//! complete trace. Period 0 publishes every event, which is what a standalone
+//! `bench` run wants and what no acquisition may declare. A long wait
+//! self-publishes on return, because its own emission point is already past
+//! the cadence; a wait shorter than the period cannot breach a deadline that
+//! is at least the period.
+//! Wire: ZL4HLTH1 header (64 bytes), LE u64 version@8=2, capacity@16,
 //! committed end@24, sticky flags@32 (1 overflow/encoding, 2 clock failure).
 //! Frames: LE u64 length, LE u64 commit=length, JSON bytes, zero pad to 8.
 //! Payload then release commit then release end; committed frames NEVER mutate.
@@ -24,7 +37,7 @@ pub const header_size = 64;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
 
-pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, epoch: ?[]const u8 = null, mode: []const u8, consumed: usize };
+pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, epoch: ?[]const u8 = null, period_ns: ?u64 = null, mode: []const u8, consumed: usize };
 /// Only a leading option is consumed; all positional/trailing legacy syntax stays owned by its mode.
 pub fn parseLeading(args: []const []const u8) !Leading {
     if (args.len == 0) return error.HealthArguments;
@@ -45,6 +58,13 @@ pub fn parseLeading(args: []const []const u8) !Leading {
             if (result.epoch != null or value.len != 32) return error.HealthArguments;
             for (value) |c| if (!std.ascii.isHex(c) or std.ascii.isUpper(c)) return error.HealthArguments;
             result.epoch = value;
+        } else if (std.mem.eql(u8, flag, "--health-period-ns")) {
+            // The cadence is supplied by the collector for the same reason the
+            // epoch is: a producer that chose its own publication density
+            // would be choosing how much evidence it owed.
+            if (result.period_ns != null) return error.HealthArguments;
+            result.period_ns = std.fmt.parseInt(u64, value, 10) catch return error.HealthArguments;
+            if (result.period_ns.? == 0) return error.HealthArguments;
         } else break;
         result.consumed += 2;
     }
@@ -56,7 +76,8 @@ pub const Journal = struct {
     epoch: [32]u8 = @splat('0'), role: []const u8 = "unknown", mode: []const u8 = "unknown", pid: i32 = 0, tid: i32 = 0,
     sequence: u64 = 0, started: u64 = 0, errors: Counters = .{},
     sent: u64 = 0, received: u64 = 0, requests: u64 = 0, pending: u64 = 0,
-    pub fn open(path: []const u8, mode: []const u8, epoch: ?[]const u8) !Journal {
+    period_ns: u64 = 0, published_ns: u64 = 0, suppressed: u64 = 0, waiting: ?[]const u8 = null,
+    pub fn open(path: []const u8, mode: []const u8, epoch: ?[]const u8, period_ns: u64) !Journal {
         var name: [4096]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&name, "{s}", .{path});
         const rc = l.openat(l.AT.FDCWD, z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0o600);
@@ -71,10 +92,10 @@ pub const Journal = struct {
         const mem = try std.posix.mmap(null, capacity, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer std.posix.munmap(mem);
         @memset(mem, 0);
-        @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, 1); put(mem, 16, capacity); put(mem, 24, 64);
+        @memcpy(mem[0..8], "ZL4HLTH1"); put(mem, 8, 2); put(mem, 16, capacity); put(mem, 24, 64);
         var random: [16]u8 = undefined;
         if (epoch == null and l.getrandom(&random, random.len, 0) != random.len) return error.HealthEpoch;
-        var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = if (std.mem.eql(u8, mode, "server")) "backend" else "generator", .mode = mode, .pid = l.getpid(), .tid = l.gettid() };
+        var self = Journal{ .mem = @alignCast(mem), .fd = fd, .role = if (std.mem.eql(u8, mode, "server")) "backend" else "generator", .mode = mode, .pid = l.getpid(), .tid = l.gettid(), .period_ns = period_ns };
         // A collector-supplied epoch binds this journal to the declared run;
         // the random fallback keeps standalone `bench` runs self-identifying.
         if (epoch) |given| @memcpy(self.epoch[0..], given) else self.epoch = std.fmt.bytesToHex(random, .lower);
@@ -107,11 +128,35 @@ pub const Journal = struct {
         put(self.mem, self.end, bytes.len); @memcpy(self.mem[self.end + 16 ..][0..bytes.len], bytes);
         store(self.mem, self.end + 8, bytes.len); store(self.mem, 24, next); self.end = next;
     }
+    /// A frame the cadence may never elide. These are the four things a
+    /// reader cannot recover from a later cumulative snapshot: the two
+    /// lifetime boundaries, an observed error (the decoder reads
+    /// `unexpected_error` off the kind and a failed operation's result) and
+    /// the measurement-gate transitions, which are still read as a pair.
+    fn notable(kind: []const u8, result: i64) bool {
+        for ([_][]const u8{ "start", "finish", "error", "gate_wait", "gate_release" }) |name| {
+            if (std.mem.eql(u8, kind, name)) return true;
+        }
+        return result < 0 and std.mem.eql(u8, kind, "operation");
+    }
     pub fn emit(self: *Journal, kind: []const u8, phase: []const u8, fd: i32, result: i64) void {
         if (@import("builtin").os.tag != .linux) return;
         if (get(self.mem, 32) & 1 != 0) return;
+        // The wait state is the producer's, not the frame's: it is updated
+        // whether or not this frame is published, so the next published frame
+        // states it correctly. A reader never pairs frames to recover it.
+        if (std.mem.eql(u8, kind, "wait_enter")) self.waiting = phase;
+        const at = self.clock();
+        if (std.mem.eql(u8, kind, "wait_leave")) self.waiting = null;
+        if (self.period_ns != 0 and !notable(kind, result) and self.sequence != 0 and
+            at -| self.published_ns < self.period_ns)
+        {
+            self.add(&self.suppressed, 1);
+            return;
+        }
+        self.published_ns = at;
         self.add(&self.sequence, 1);
-        self.append(.{ .schema = "zl4-actor-health", .version = 1, .epoch = self.epoch[0..], .role = self.role, .mode = self.mode, .pid = self.pid, .tid = self.tid, .sequence = self.sequence, .at = self.clock(), .started = self.started, .kind = kind, .phase = phase, .fd = fd, .result = result, .errors = self.errors, .sent = self.sent, .received = self.received, .requests = self.requests, .pending = self.pending });
+        self.append(.{ .schema = "zl4-actor-health", .version = 2, .epoch = self.epoch[0..], .role = self.role, .mode = self.mode, .pid = self.pid, .tid = self.tid, .sequence = self.sequence, .at = at, .started = self.started, .kind = kind, .phase = phase, .fd = fd, .result = result, .errors = self.errors, .sent = self.sent, .received = self.received, .requests = self.requests, .pending = self.pending, .waiting = self.waiting, .suppressed = self.suppressed, .period_ns = self.period_ns });
     }
 };
 pub fn get(m: []const u8, at: usize) u64 { return std.mem.readInt(u64, m[at..][0..8], .little); }
@@ -253,6 +298,32 @@ pub const sys = struct {
     pub const openat = l.openat;
     pub const socketpair = l.socketpair;
 };
+
+test "the cadence may never elide a boundary, an error or a gate transition" {
+    // Publication density is bounded by the period; what a later cumulative
+    // snapshot cannot recover is not.
+    for ([_][]const u8{ "start", "finish", "error", "gate_wait", "gate_release" }) |kind| {
+        try std.testing.expect(Journal.notable(kind, 0));
+    }
+    try std.testing.expect(Journal.notable("operation", -11));
+    for ([_][]const u8{ "operation", "retry", "state", "progress", "wait_enter", "wait_leave" }) |kind| {
+        try std.testing.expect(!Journal.notable(kind, 0));
+    }
+    // A retry carries EAGAIN/EINPROGRESS/EINTR and is expected backpressure,
+    // not an observed error: it must stay elidable or the cadence buys
+    // nothing on a busy wire, where retries were 17% of run 7's frames.
+    try std.testing.expect(!Journal.notable("retry", -11));
+}
+
+test "an acquisition cadence is a positive integer the producer is given" {
+    const with = try parseLeading(&.{ "--health-journal", "j", "rr", "--health-period-ns", "1000000" });
+    try std.testing.expectEqual(@as(?u64, 1_000_000), with.period_ns);
+    try std.testing.expectEqual(@as(usize, 5), with.consumed);
+    const without = try parseLeading(&.{ "--health-journal", "j", "rr" });
+    try std.testing.expectEqual(@as(?u64, null), without.period_ns);
+    try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", "rr", "--health-period-ns", "0" }));
+    try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", "rr", "--health-period-ns", "-1" }));
+}
 
 test "portable checked wire immutable prefix and sticky exhaustion" {
     var m: [4096]u8 align(4096) = @splat(0);
