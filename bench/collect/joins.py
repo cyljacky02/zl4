@@ -90,9 +90,10 @@ def validate_plan(plan):
         # on its own rows, because a sampler handed the number it is then
         # judged by establishes nothing (ADR-0027).
         period = health["period_ns"]
-        if component["component"] == "collector":
+        if component["component"] in ("collector", "proxy"):
             if period is not None:
-                raise ValueError("the collector's sampler keeps its own period; the plan declares its bound")
+                raise ValueError("this producer states no cadence for the plan to declare: "
+                                 + component["component"])
         elif type(period) is not int or not 0 < period <= health["deadline_ns"]:
             raise ValueError("a wire producer must be given a publication cadence at least as"
                              " tight as its deadline: " + name)

@@ -24,13 +24,20 @@ that admits a 40,000× slowdown is not evidence of health.
 **A per-operation trace and a health publication are different objects, and
 the wire that answers §5 is the second one.**
 
-- **The collector hands each wire producer a publication cadence**, the way it
-  already hands it the run epoch and for the same reason: a producer that
-  chose its own would be choosing how much evidence it owed. It is declared
-  per component kind in the acquisition plan (`health_periods`), passed on the
-  command line (`--health-period-ns`), carried in the component roster, and
-  **echoed in every frame**, where the decoder requires it to equal the
-  declared value.
+- **The collector hands each cadenced producer a publication cadence**, the
+  way it already hands it the run epoch and for the same reason: a producer
+  that chose its own would be choosing how much evidence it owed. It is
+  declared per component kind in the acquisition plan (`health_periods`),
+  passed on the command line (`--health-period-ns`), carried in the component
+  roster, and **echoed in every frame**, where the decoder requires it to
+  equal the declared value.
+- **A producer that states no cadence may not have one declared for it**, and
+  that absence is checked rather than assumed. Two kinds are in that position
+  for different reasons: the collector's sampler keeps its own period, and the
+  proxy's live wire is not cadenced yet. Declaring a period for either would
+  put a number in the plan that no decoder can check against a wire, which is
+  the favourable reading this criterion exists to prevent, so `decode_proxy`
+  refuses a binding that carries one.
 - **A frame is published when at least one period has elapsed since the last
   one.** Everything else is elided, and the producer counts the elisions in
   `suppressed`, so a reader can tell a cadence sample from a complete trace
@@ -140,7 +147,10 @@ it: a wire that recorded a fault and then overflowed reports the fault.
   actor wire. The proxy publishes health per loop phase into the same live
   journal as the trace, which is why that journal filled at +3.085 s, and
   applying the same model there is a separate change against the object under
-  test's evidence-only instrumentation.
+  test's evidence-only instrumentation. Until it lands, the proxy is in the
+  collector's position: the plan declares no cadence for it and `decode_proxy`
+  refuses one, so nothing reads as a bound on that wire that is not one. Its
+  journal remains unbounded, and its whole-row coverage gap remains blocking.
 
 ## Source check (2026-09-15)
 
@@ -165,14 +175,16 @@ the wait state's type), `:500` (the elision counter may not regress) and
 why pairing is gone). `:405-428` carries the punctuality choice and the
 sticky-flag denial.
 
-The declaration: `bench/collect/runner.py:139-159` (the journal capacity, the
-frame ceiling, the cadence share and `cadence_budget`), `:219-231` (the plan
-gate: every wire producer kind, no looser than its deadline, and the collector
-absent), `:293-307` (the capacity model over the harness deadline plus
-settle), `:568-593` (`actor_argv`, the cadence beside the epoch),
-`:1165-1173` (the component roster carrying it) and `:1200-1206` (the
-collector's, carrying `None`). `bench/collect/joins.py:84-98` (the same gate
-at the join plan, beside the row window).
+The declaration: `bench/collect/runner.py:70` (`CADENCED_KINDS`, the producers
+that are handed one) and `:144-165` (the journal capacity, the frame ceiling,
+the cadence share and `cadence_budget`), `:225-244` (the plan gate: every
+cadenced kind, no looser than its deadline, and why two kinds are absent),
+`:306-320` (the capacity model over the harness deadline plus settle),
+`:581-606` (`actor_argv`, the cadence beside the epoch), `:1178-1186` (the
+component roster carrying it) and `:1213-1219` (the collector's, carrying
+`None`). `bench/collect/joins.py:84-99` (the same gate at the join plan,
+beside the row window), and `bench/collect/actor_health.py:547-549` (the proxy
+wire refusing a cadence it cannot echo).
 
 The tests: `bench/collect/test_runner_contract.py` (the plan gate, the
 capacity arithmetic derived rather than asserted, and the argv position),

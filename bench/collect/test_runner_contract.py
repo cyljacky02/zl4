@@ -103,8 +103,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
                                  "backend": 250_000_000, "collector": 100_000_000},
             # The cadence each wire producer is handed. The collector has
             # none: its sampler keeps its own period (ADR-0027).
-            "health_periods": {"proxy": 100_000_000, "generator": 50_000_000,
-                               "backend": 50_000_000},
+            "health_periods": {"generator": 50_000_000, "backend": 50_000_000},
             "validation": {"cli": "/opt/zl4-validation", "cli_sha256": CLI, "root": "/var/zl4-store",
                            "analyzer_source_commit": COMMIT,
                            "run": {"run_id": "0123456789abcdef0123456789abcdef",

@@ -258,29 +258,37 @@ class JoinsTests(unittest.TestCase):
             # one entry that declares none.
             component = {**COMPONENT, "component": kind,
                          "health": {**COMPONENT["health"], "producer": producer,
-                                    "period_ns": None if kind == "collector" else 1}}
+                                    "period_ns": None if kind in ("collector", "proxy") else 1}}
             with self.subTest(kind=kind, producer=producer):
                 validate_plan({**self.plan, "components": [component]})
 
-    def test_a_wire_producer_needs_a_cadence_and_the_collector_may_not_have_one(self):
+    def test_a_cadenced_producer_needs_one_and_an_uncadenced_one_may_not_have_one(self):
         """The join plan gate, beside the row window, not only `runner.validate`.
 
-        A wire producer's cadence is what keeps its journal's weight a
-        property of the harness; the collector's sampler keeps its own period
-        and is judged against it on its own rows, so a plan that declared one
-        for it would be supplying the number it then checks.
+        A cadence is what keeps a journal's weight a property of the harness.
+        Two producers state none and both absences are checked: the
+        collector's sampler keeps its own period and is judged against it on
+        its own rows, and the proxy's live wire publishes per loop phase, so a
+        period declared for it would be checked against nothing.
         """
         from joins import validate_plan
+        generator = {**COMPONENT, "component": "generator", "actor_id": "gen",
+                     "component_id": "gen", "threads": ["proxy:11"],
+                     "health": {**COMPONENT["health"], "producer": "actor-journal",
+                                "source": "gen.health", "period_ns": 1}}
+        assign = {**ASSIGN, "actor_id": "gen", "component_id": "gen"}
+        plan = {**self.plan, "assignments": [assign], "components": [generator]}
+        validate_plan(plan)
         for label, value in (("looser than its deadline", 6), ("zero", 0),
                              ("negative", -1), ("float", 1.0), ("absent", None)):
-            component = {**COMPONENT, "health": {**COMPONENT["health"], "period_ns": value}}
+            broken = {**generator, "health": {**generator["health"], "period_ns": value}}
             with self.subTest(label=label),                    self.assertRaisesRegex(ValueError, "publication cadence"):
-                validate_plan({**self.plan, "components": [component]})
-        collector = {**COMPONENT, "component": "collector",
-                     "health": {**COMPONENT["health"], "producer": "collector-sampler",
-                                "period_ns": 1}}
-        with self.assertRaisesRegex(ValueError, "keeps its own period"):
-            validate_plan({**self.plan, "components": [collector]})
+                validate_plan({**plan, "components": [broken]})
+        for kind, producer in (("collector", "collector-sampler"), ("proxy", "proxy-live-journal")):
+            stateless = {**COMPONENT, "component": kind,
+                         "health": {**COMPONENT["health"], "producer": producer, "period_ns": 1}}
+            with self.subTest(kind=kind),                    self.assertRaisesRegex(ValueError, "states no cadence for the plan to declare"):
+                validate_plan({**self.plan, "components": [stateless]})
         missing = {**COMPONENT, "health": {k: v for k, v in COMPONENT["health"].items()
                                            if k != "period_ns"}}
         with self.assertRaisesRegex(ValueError, "kind's health producer"):
