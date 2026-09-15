@@ -223,10 +223,16 @@ class ProducerBinding:
             raise ValueError("component binding requires a declared actor thread")
 
     def row(self, **fields):
-        """One health statement, scoped to this component and its thread."""
-        return {"component_id": self.component_id, "component": self.component,
+        """One health statement, scoped to this component and its thread.
+
+        The scope is applied last on purpose. A decoder assembling a statement
+        must not be able to relabel it -- the component and thread a statement
+        speaks for come from the plan, and a producer that passed its own
+        would be choosing which obligation it discharged.
+        """
+        return {**fields, "component_id": self.component_id, "component": self.component,
                 "actor_id": self.actor_id, "thread_id": self.assignment["thread_id"],
-                "identity": self.assignment["identity"], **fields}
+                "identity": self.assignment["identity"]}
 
 
 def _identity(assignment):

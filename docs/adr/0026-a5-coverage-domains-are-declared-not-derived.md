@@ -67,7 +67,11 @@ Concretely, four rules:
    the same fact: it records which producer fell short and by how much, as
    the notes `actor-health-absent-in-row` and
    `actor-health-partial-row-coverage`, which is what neither existing gate
-   can say.
+   can say. *(Amended 2026-09-15 by ADR-0027: the gap is emitted per declared
+   **component**, not per assignment, and the notes are
+   `component-health-absent-in-row` and `component-health-partial-row-coverage`.
+   Both gates and the "absence is never a pass" rule are otherwise unchanged;
+   the per-assignment form is what made `blockers` impossible to empty.)*
 
 ## Why the domain is declared rather than derived
 
