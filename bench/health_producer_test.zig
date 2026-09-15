@@ -56,12 +56,16 @@ test "a release byte buffered behind a closed write end still releases the gate"
     defer health.active = null;
     // Exactly what `runner.release_generators` does: write the byte, then drop
     // the write end before the reader has been scheduled. Treating the HUP as
-    // EOF here killed all three generators ~80 ms into the row.
+    // EOF here killed all three generators inside the first 100 ms of the row
+    // on run 6 (+66.5, +78.4, +82.7 ms) and the first 40 ms on run 5 (+24,
+    // +28, +37 ms). The gate is a pipe, so it is written with `l.write`: the
+    // instrumented `sys` facade is for network operations and would append a
+    // frame to the journal this test asserts on.
     const l = std.os.linux;
     var released: [2]i32 = undefined;
     try std.testing.expectEqual(l.E.SUCCESS, l.errno(l.pipe2(&released, .{})));
     defer _ = l.close(released[0]);
-    try std.testing.expectEqual(@as(usize, 1), health.sys.write(released[1], "G", 1));
+    try std.testing.expectEqual(@as(usize, 1), l.write(released[1], "G", 1));
     _ = l.close(released[1]);
     try health.waitGate(released[0], 1000);
     try std.testing.expectEqual(@as(u64, 0), journal.errors.workload);

@@ -1298,70 +1298,87 @@ generator's last exchange straddles the row end on every run by construction.
 
 Run 7 (host `zl4-issue77-acq`, kernel 6.8.0-134-generic, perf 6.8.12, AMD EPYC
 7713; archive `acq-evidence-run67.tgz`, `acq-run-7/acq/acquisition/`) is the
-first acquisition in which every actor published a health journal over a real
-10 s row. It is classified `invalid` and derives no product decision; what
-follows is measurement, not a verdict.
+first acquisition in which all six non-proxy actors published a substantial
+health journal inside a real 10 s row — run 6's generator journals are 2632
+bytes. It is classified `invalid` and derives no product decision; what follows
+is measurement, not a verdict.
 
-The four deadlines above were precommitted without measurement behind three of
-them. Measured against the row `[883127990615, 893127990615)`:
+Intervals are taken with **both endpoints inside the row** `[883127990615,
+893127990615)`, p99 is nearest-rank, and coverage is the span from a
+component's first to last in-row publication. The convention is load-bearing
+and is stated because it changes the answer: counting intervals that merely
+*end* in the row instead admits each component's entry gap, and `bv1` and
+`bv2` then read 7498.3 ms and 7490.5 ms with two breaches each, and the
+collector 8/153.
 
-| component | source | in-row median | in-row p99 | in-row max | over bound |
-|---|---|---|---|---|---|
-| `bs` backend | `bs.health` | 0.006 ms | 1.88 ms | 67.8 ms | 0/2430 |
-| `bv1` backend | `bv1.health` | 0.004 ms | 0.287 ms | 334.6 ms | 1/306506 |
-| `bv2` backend | `bv2.health` | 0.004 ms | 0.260 ms | 334.7 ms | 1/368212 |
-| `slow` generator | `slow.health` | 0.002 ms | 1.23 ms | 491.7 ms | 1/37468 |
-| `v1` generator | `v1.health` | 0.003 ms | 0.149 ms | 126.8 ms | 0/502139 |
-| `v2` generator | `v2.health` | 0.003 ms | 0.142 ms | 166.6 ms | 0/502122 |
-| collector | `collector-health-source.jsonl` | 49.7 ms | 207.9 ms | **1614.8 ms** | **7/152** |
+| component | source | in-row coverage | median | p99 | max | over bound |
+|---|---|---|---|---|---|---|
+| `bs` backend | `bs.health` | +0.001…+0.722 s (7.2%) | 0.0060 ms | 1.881 ms | 67.8 ms | 0/2430 |
+| `bv1` backend | `bv1.health` | +0.417…+10.000 s (95.8%) | 0.0042 ms | 0.287 ms | 334.6 ms | 1/306506 |
+| `bv2` backend | `bv2.health` | +1.028…+10.000 s (89.7%) | 0.0040 ms | 0.260 ms | 334.7 ms | 1/368212 |
+| `slow` generator | `slow.health` | +0.086…+6.677 s (65.9%) | 0.0016 ms | 1.226 ms | 491.7 ms | 1/37468 |
+| `v1` generator | `v1.health` | +0.416…+6.780 s (63.6%) | 0.0029 ms | 0.149 ms | 126.7 ms | 0/502139 |
+| `v2` generator | `v2.health` | +0.860…+6.711 s (58.5%) | 0.0029 ms | 0.143 ms | 166.6 ms | 0/502122 |
+| collector | `collector-health-source.jsonl` | 152 intervals | 49.7 ms | 246.4 ms | 1614.8 ms | 7/152 |
 
-Three things follow, and none of them widens a bound: §9's rule is that a bound
+**No component covers the row.** The coverage column is the first thing to read
+and the reason no over-bound count in this table is a whole-row result: `bs`'s
+`0/2430` is 0.72 s of a 10 s row, not a clean row. Only `bv1` and `bv2` reach
+the row end at all.
+
+Four things follow, and none of them widens a bound: §9's rule is that a bound
 is not relaxed until the row passes.
 
 - **The actor bound is loose by five orders of magnitude and still violated.**
-  The median actor interval is 2–6 µs against a 250 ms deadline, because the
-  actor journal emits a frame per socket operation rather than a periodic
-  liveness beat. A bound that admits a 40,000× slowdown is not evidence of
-  health. Yet the same wire exceeds 250 ms once per run on `bv1`, `bv2` and
-  `slow`, so tightening it to anything near the observed distribution fails the
-  row outright. The publication model, not the number, is what needs deciding.
-- **The collector's 100 ms is measurably wrong under load.** ADR-0027 records
-  that it was read off run 5's max of 72.5 ms — a row whose three generators
-  died 24, 28 and 37 ms into it and which therefore carried almost no traffic.
-  Under a row that actually runs, completion-to-completion reaches 1.61 s,
-  16× the bound, and
-  breaches it 7 times in 152 in-row intervals. The sampler is starved by the
-  work it is measuring. This is the figure §9 asked for, and it disqualifies
-  the current bound rather than confirming it.
-- **Two journals hit their capacity inside the row.** `v1.health` and
-  `v2.health` both end at ≈268435440 of a 268435456-byte journal with header
-  flag 1 set, i.e. `append` refused further frames. At ~83,000 publications per
-  second a 256 MiB journal is exhausted in about six seconds, so the rr
-  generators' wires are truncated mid-row by construction. The flag makes the
-  loss visible, which is correct; it also means whole-row actor health is
-  unobtainable at this publication rate.
+  The median actor interval is 1.6–6.0 µs against a 250 ms deadline, because
+  the actor journal emits a frame per socket operation rather than the periodic
+  publication ADR-0027 assumes. A bound that admits a 40,000× slowdown is not
+  evidence of health. Yet the same wire exceeds 250 ms once apiece on `bv1`,
+  `bv2` and `slow` even on the strictest interval convention. The publication
+  model, not the number, is what needs deciding.
+- **The collector's 100 ms was already contradicted by run 5, and the ADR did
+  not say so.** ADR-0027 derived 100 ms from "run-5's own punctual stretch",
+  where completion-to-completion gaps "reach 72.5 ms". Run 5's *in-row*
+  distribution, from the same retained `collector-health-source.jsonl`, has a
+  maximum of 482.0 ms and breaches 100 ms in 5 of 471 intervals. The 72.5 ms
+  figure is neither that row's maximum nor its punctual maximum (57.0 ms), so
+  the number was read off a stretch selected after the fact. Run 7 confirms and
+  worsens it under real traffic — 1614.8 ms maximum, 246.4 ms p99, 7 of 152
+  intervals over bound, the sampler starved by the work it measures — but the
+  bound was refutable from evidence already in hand.
+- **Two journals hit their capacity inside the row.** `v1.health` ends at
+  268435280 and `v2.health` at 268435440 of a 268435456-byte journal, both with
+  header flag 1 set, i.e. `append` refused further frames. At 78,907 and 85,818
+  publications per second a 256 MiB journal is exhausted in about six seconds,
+  so the rr generators' wires are truncated mid-row by construction. The flag
+  makes the loss visible, which is correct; it also means whole-row actor
+  health is unobtainable at this publication rate.
+- **The row lost samples, not just chunks.** `record.stderr` carries both
+  `Processed 1638991 events and lost 2 chunks!` and `Processed 1850243 samples
+  and lost 11.50%!`, and `decode.json` records `loss_free_observed: false` with
+  six `PERF_RECORD_LOST_SAMPLES` records, the largest 86,230. The chunk figure
+  alone reads as a rounding error; the sample figure is the one a whole-row
+  claim has to survive, and it does not.
 
-Three further facts the row establishes, each of which independently blocks an
-empty A5 blocker set:
+Two further facts each independently block an empty A5 blocker set:
 
 - **The proxy obtained no health.** `live-journal.jsonl` holds one row,
   `{"kind": "live-journal-incomplete", "reason": "health identity/sequence"}`,
-  so three component kinds of four have an authoritative producer and the proxy
-  does not, even though `worker-0.live` carries 134 MB under a valid `ZL4LIVE1`
-  header.
-- **Whole-row CPU attribution is still unobtained.** `capture.json` reads
-  `initial_scheduling_state: missing` and `whole_interval_coverage: incomplete`,
-  unchanged from run 5, and `record.stderr` reports `Processed 1638991 events
-  and lost 2 chunks!` — real perf ring loss under the busy row, which no
-  whole-row claim can be made across.
+  so three component kinds of four have an admissible producer and the proxy
+  does not, even though `worker-0.live` is 134,234,176 bytes under a
+  `ZL4LIVE1` header. The proxy wrote a wire; nothing could admit it.
 - **The declared domain outlives the scenario.** The plan declares a 10 s
   coverage domain but commissions `slowread … 6000 fin` and a FIN backend that
   complete inside it: `bs` exits at +0.737 s and `slow` at +6.704 s, and the
   latter is the `lifetime-barrier` that denies the producer bracket and aborts
   the attempt at `post-capture`. Either the scenario must span the domain the
-  plan declares, or a component that finishes its declared work must be modelled
-  as ending its coverage rather than contradicting it — an ADR-0026/0027
-  question, not a harness constant.
+  plan declares, or a component that finishes its declared work must be
+  modelled as ending its coverage rather than contradicting it — an
+  ADR-0026/0027 question, not a harness constant.
+
+Whole-row CPU attribution remains unobtained: `capture.json` still reads
+`initial_scheduling_state: missing` and `whole_interval_coverage: incomplete`,
+unchanged from run 5.
 
 ## Current Step 2B integration status
 

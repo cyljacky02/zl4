@@ -148,17 +148,19 @@ a collector bound cannot be its period: the honest figure is a period plus the
 worst sample, and the plan declares 100 ms against a 50 ms period on the
 strength of that 72.5 ms maximum.
 
-*(Amended 2026-09-15 by run 7 measurement: 100 ms is disqualified. Run 5's
-72.5 ms was read off a row whose three generators died 24, 28 and 37 ms into
-it, so it carried almost no traffic. On run 7 — the first row in which every
-actor survived and published — in-row completion-to-completion reaches
-1614.8 ms with a p99 of 207.9 ms, breaching 100 ms in 7 of 152 intervals; the
-sampler is starved by the work it measures. The bound is **not** widened here:
-§9's rule is that a bound is not relaxed until the row passes, and this row
-is classified `invalid`. What the measurement establishes is that the
-derivation above no longer supports the number, not what the number should
-become. See `bench/EVIDENCE.md`, "What run 7 measured, and what it refutes",
-and `acq-evidence-run67.tgz`.)*
+*(Amended 2026-09-15: 100 ms is disqualified, and the derivation above was
+already wrong when it was written. The 72.5 ms was read off a "punctual
+stretch" of run 5 selected after the fact: that same row's in-row
+completion-to-completion distribution has a maximum of 482.0 ms and breaches
+100 ms in 5 of 471 intervals, and its punctual maximum is 57.0 ms, so 72.5 ms
+is neither figure. Run 7 — the first row in which every non-proxy actor
+survived and published — reaches 1614.8 ms with a nearest-rank p99 of 246.4 ms,
+breaching 100 ms in 7 of 152 in-row intervals; the sampler is starved by the
+work it measures. The bound is **not** widened here: §9's rule is that a bound
+is not relaxed until the row passes, and run 7 is classified `invalid`. What
+the measurement establishes is that neither run supports the number, not what
+the number should become. See `bench/EVIDENCE.md`, "What run 7 measured, and
+what it refutes", and `acq-evidence-run67.tgz`.)*
 
 ## The proxy's health comes from the A6 archive, not a second read of the wire
 
