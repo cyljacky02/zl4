@@ -199,6 +199,24 @@ class IntervalsTests(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 health_intervals([row])
 
+    def test_a_statement_carrying_no_counters_is_not_counter_evidence(self):
+        """`all` over an empty mapping is vacuously true, so an empty
+        `counters` would report valid counter evidence and carry a component
+        to `healthy` on having said nothing -- absence read favourably at the
+        one boundary whose job is to refuse that.
+
+        Both halves are pinned: the adapter refuses the statement, and the
+        join refuses to call the emptiness valid if one ever reaches it."""
+        with self.assertRaisesRegex(ValueError, "healthy statement requires"):
+            health_intervals([self.statement(counters={})])
+        # `unknown` may carry none; it is claiming nothing.
+        health_intervals([self.statement(state="unknown", counters={})])
+        empty = self.statement(begin_ns=10, end_ns=20, counters={})
+        result = join_request({"begin_ns": 10, "end_ns": 20}, [ASSIGN], [COMPONENT],
+                              [], [empty], [])
+        self.assertEqual(result["health"], "unestablished")
+        self.assertFalse(result["components"][0]["health_established"])
+
     def test_no_sourceless_health(self):
         statement = self.statement()
         statement["source_refs"] = []

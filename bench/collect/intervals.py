@@ -530,7 +530,8 @@ def health_intervals(statements):
             raise ValueError("health actor lifetime missing")
         if raw["state"] == "healthy" and (
                 any(type(raw[k]) is not int for k in ("progress_begin", "progress_end", "deadline_ns"))
-                or not isinstance(raw["counters"], dict) or raw["raw_end_ns"] > raw["deadline_ns"]):
+                or not isinstance(raw["counters"], dict) or not raw["counters"]
+                or raw["raw_end_ns"] > raw["deadline_ns"]):
             raise ValueError("healthy statement requires observed progress/deadline/counters")
         result.append({**raw, "kind": "health-interval"})
     return result
@@ -631,7 +632,11 @@ def join_request(request, threads, components, cpu, health, gaps):
     for component, joined in zip(components, result["components"]):
         for row in joined["health"]:
             counters = row.get("counters")
-            valid = (isinstance(counters, dict)
+            # `all` over an empty mapping is vacuously true, so a statement
+            # carrying no counters would report valid counter evidence and
+            # reach `healthy` on having said nothing. Emptiness is the absence
+            # this whole join refuses to read favourably.
+            valid = (isinstance(counters, dict) and bool(counters)
                      and all(type(v) is int and v >= 0 for v in counters.values()))
             health_rows.append(HealthInterval(
                 component["component"], component["component_id"], row["begin_ns"], row["end_ns"],

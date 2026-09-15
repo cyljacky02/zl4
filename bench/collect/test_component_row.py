@@ -1,4 +1,11 @@
-"""One complete canonical A5 row, through the real join and validation path.
+"""One complete canonical A5 row, end to end through the production path.
+
+Every producer's source is written at the path its roster entry names and
+decoded by `runner.decode_component_health`, so the evidence-to-component
+mapping -- the binding, the dispatch, the source names, the wire's own role
+check -- is the runner's and not a second copy living here. The one thing
+replaced is `actor_health.read`'s liveness guard, which refuses a non-Linux
+host; these are frozen files.
 
 Every declared actor thread is CPU-attributed and every declared component --
 proxy, three generators, three backends and the collector -- reaches `healthy`,
@@ -32,6 +39,8 @@ import unittest
 import actor_health
 import capture
 import collector_health
+import runner
+from unittest import mock
 from actor_health import ACTOR_MAGIC, PROXY_MAGIC, ERRORS, CoverageDomain, FrozenStream, ProducerBinding
 from capture import JournalContext
 from intervals import Lifetimes
@@ -272,59 +281,70 @@ class Row:
             self.events += cpu_chain(cpu, changes.get("cpu_%d" % cpu, tids))
         self.events += list(changes.get("extra_events", ()))
 
-    def health(self):
-        lifetimes = Lifetimes(self.observations, self.events)
-        domain = CoverageDomain(BEGIN, END)
-        rows = []
+    def write_sources(self, out):
+        """Every producer's source, at the path its roster entry names.
+
+        The names come from `runner.HEALTH_SOURCES` by way of the roster, so
+        the row is decoded through the runner's own dispatch rather than a
+        second copy of it living here.
+        """
         for component in self.components:
             name = component["component_id"]
+            path = out / component["health"]["source"]
             if name in self.changes.get("omit_health", ()):
                 continue
-            binding = ProducerBinding(name, component["component"], name,
-                                      component["health"]["deadline_ns"],
-                                      next(a for a in self.assignments
-                                           if a["thread_id"] == self.producer_thread(component)))
             if component["component"] == "collector":
-                rows += collector_health.intervals(
-                    collector_rows(self.changes.get("samples", COLLECTOR_SAMPLES)),
-                    self.changes.get("dropped", 0), binding,
-                    self.changes.get("transport_ok", True), domain)
+                rows = collector_rows(self.changes.get("samples", COLLECTOR_SAMPLES))
+                path.write_text("".join(json.dumps(row) + chr(10) for row in rows),
+                                encoding="utf-8")
             elif component["component"] == "proxy":
-                rows += actor_health.decode_proxy(
-                    proxy_wire(self.changes.get("proxy_health", PROXY_HEALTH)), binding,
-                    PROXY_HEADER["run_id"], 0, lifetimes, domain)
+                path.write_bytes(proxy_wire(self.changes.get("proxy_health", PROXY_HEALTH)).data)
             else:
                 tgid, tid = next((t, i) for a, t, i, _, _, _ in TASKS if a == name)
-                rows += actor_health.decode_actor(
-                    wire(actor_frames(tgid, tid, component["component"],
-                                      fault=self.changes.get("actor_" + name))),
-                    binding, EPOCH, lifetimes, domain)
+                path.write_bytes(wire(actor_frames(tgid, tid, component["component"],
+                                                   fault=self.changes.get("actor_" + name))).data)
+        (out / "capture.json").write_text(
+            json.dumps({"complete": True, "collector_health": {"dropped": self.changes.get("dropped", 0)}}),
+            encoding="utf-8")
+
+    def health(self, out):
+        """Decode every component through `runner.decode_component_health`.
+
+        The only thing replaced is the liveness guard on `actor_health.read`:
+        it refuses a non-Linux host, and these are frozen files. Everything
+        the evidence-to-component mapping turns on -- `component_binding`, the
+        producer dispatch, the source names, the wire's own role check -- is
+        the runner's.
+        """
+        self.write_sources(out)
+        lifetimes = Lifetimes(self.observations, self.events)
+        domain = CoverageDomain(BEGIN, END)
+        joins = {"begin_ns": BEGIN, "end_ns": END, "assignments": self.assignments,
+                 "components": self.components}
+        rows = []
+        with mock.patch.object(runner, "read_health",
+                               side_effect=lambda path, **kwargs: actor_health.read(path, live=False)):
+            for component in self.components:
+                source = out / component["health"]["source"]
+                if not source.exists():
+                    continue
+                rows += runner.decode_component_health(
+                    out, component, joins, {"epoch": EPOCH}, lifetimes, domain,
+                    json.loads((out / "capture.json").read_text(encoding="utf-8")),
+                    self.changes.get("transport_ok", True), PROXY_HEADER["run_id"])
         return rows
 
-    def producer_thread(self, component):
-        """The thread the producer declares it is, not the component's first.
-
-        The proxy's live wire on run-5 was written by tid 10003 -- the actor's
-        *second* thread -- so selecting the first would bind the journal to a
-        task that never wrote it.
-        """
-        if component["component"] == "proxy":
-            task = actor_health.producer_task(proxy_wire())
-            return next(a["thread_id"] for a in self.assignments
-                        if (a["identity"]["tgid"], a["identity"]["tid"]) == task)
-        return component["threads"][0]
-
     def join(self, out, requests=()):
+        health = self.health(out)
         with JournalContext(out / "observations.jsonl") as journal:
             for row in self.observations:
                 journal.put(row)
         with JournalContext(out / "events.jsonl") as journal:
             for row in self.events:
                 journal.put(row)
-        (out / "capture.json").write_text(json.dumps({"complete": True}), encoding="utf-8")
         plan = {"begin_ns": BEGIN, "end_ns": END, "assignments": self.assignments,
                 "components": self.components}
-        return emit_joins(out, {"loss_free_observed": True}, plan, health=self.health(),
+        return emit_joins(out, {"loss_free_observed": True}, plan, health=health,
                           requests=list(requests), **LIVE)
 
 
@@ -360,15 +380,26 @@ class CanonicalRowTests(unittest.TestCase):
         self.assertEqual(joined["status"], "healthy")
         self.assertTrue(all(len(c["health"]) >= 1 for c in joined["components"]))
 
-    def test_the_fixture_plan_would_pass_the_acquisition_gate(self):
-        """Every declared bound is under a second and shorter than the row, so
-        the row this demonstrates is one the plan gate would admit rather than
-        one only reachable around it."""
-        row = END - BEGIN
-        for kind, value in DEADLINES.items():
-            with self.subTest(kind=kind):
-                self.assertLess(value, row)
-                self.assertLessEqual(value, 1_000_000_000)
+    def test_the_fixture_plan_passes_the_gate_it_is_demonstrated_through(self):
+        """Asked of the gate itself, not re-asserted as two inequalities: the
+        row this demonstrates is one `validate_plan` admits, and raising any
+        bound to the row's own width is refused."""
+        from joins import validate_plan
+        assignments, components = rosters()
+        plan = {"begin_ns": BEGIN, "end_ns": END, "assignments": assignments,
+                "components": components}
+        validate_plan(plan)
+        for index, component in enumerate(components):
+            widened = [dict(c) for c in components]
+            widened[index]["health"] = dict(component["health"], deadline_ns=END - BEGIN)
+            with self.subTest(component=component["component_id"]),                     self.assertRaisesRegex(ValueError, "shorter than the row"):
+                validate_plan({**plan, "components": widened})
+
+    def test_the_roster_names_every_kind_the_contract_does(self):
+        """The check itself lives in `join_capture` and is exercised there;
+        what this pins is that the canonical roster satisfies it."""
+        _, components = rosters()
+        self.assertEqual({c["component"] for c in components}, set(runner.COMPONENT_KINDS))
 
     def test_a_healthy_row_reaches_complete_component_health_with_no_a5_blocker(self):
         result = self.join()
@@ -401,7 +432,7 @@ class CanonicalRowTests(unittest.TestCase):
         self.assertEqual(len([c for c in row["components"] if c["component_id"] == "p"]), 1)
 
     def test_the_proxy_wire_is_bound_to_the_thread_that_wrote_it(self):
-        rows = Row().health()
+        rows = Row().health(self.out)
         proxy = [r for r in rows if r["component_id"] == "p"]
         self.assertEqual({r["thread_id"] for r in proxy}, {"p:10003"})
 
@@ -439,7 +470,7 @@ class CanonicalRowTests(unittest.TestCase):
 
     def test_a_health_row_whose_identity_is_not_the_declared_thread_is_rejected(self):
         row = Row()
-        health = row.health()
+        health = row.health(self.out)
         for index, item in enumerate(health):
             if item["component_id"] == "bs":
                 health[index] = {**item, "identity": identity(9999, 9999, 999999)}
@@ -476,7 +507,7 @@ class CanonicalRowTests(unittest.TestCase):
         # A process exit for the proxy's producer thread inside the span the
         # journal covers: the health decode must refuse rather than admit it.
         with self.assertRaisesRegex(ValueError, "contradicted"):
-            Row(extra_events=[process_exit(BEGIN + 1_000_000, 10002, 10003)]).health()
+            Row(extra_events=[process_exit(BEGIN + 1_000_000, 10002, 10003)]).health(self.out)
 
     def test_a_dropped_collector_sample_leaves_the_collector_unestablished(self):
         result = self.join(dropped=1)

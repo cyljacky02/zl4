@@ -1268,7 +1268,9 @@ separately.
 
 Established in the suite, not on a host: `bench/collect/test_component_row.py`
 drives one canonical row — eight components and nine threads, proxy and
-collector included — through the real join and validation path and reaches
+collector included — through the runner's own producer dispatch, component
+binding and source names and then the real join and validation path, and
+reaches
 `healthy` with an **empty** gap set, and holds the adversarial cases closed
 (missing coverage, an observed error, a late publication, an identity
 mismatch, an uncovered thread, a migration, contradictory external evidence, a
