@@ -148,6 +148,18 @@ a collector bound cannot be its period: the honest figure is a period plus the
 worst sample, and the plan declares 100 ms against a 50 ms period on the
 strength of that 72.5 ms maximum.
 
+*(Amended 2026-09-15 by run 7 measurement: 100 ms is disqualified. Run 5's
+72.5 ms was read off a row whose three generators died 24, 28 and 37 ms into
+it, so it carried almost no traffic. On run 7 — the first row in which every
+actor survived and published — in-row completion-to-completion reaches
+1614.8 ms with a p99 of 207.9 ms, breaching 100 ms in 7 of 152 intervals; the
+sampler is starved by the work it measures. The bound is **not** widened here:
+§9's rule is that a bound is not relaxed until the row passes, and this row
+is classified `invalid`. What the measurement establishes is that the
+derivation above no longer supports the number, not what the number should
+become. See `bench/EVIDENCE.md`, "What run 7 measured, and what it refutes",
+and `acq-evidence-run67.tgz`.)*
+
 ## The proxy's health comes from the A6 archive, not a second read of the wire
 
 `decode_proxy` existed with no production caller. It is now called, on
