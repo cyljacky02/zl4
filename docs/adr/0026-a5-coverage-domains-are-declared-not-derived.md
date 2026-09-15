@@ -256,16 +256,16 @@ The component-health change recorded in ADR-0027 moved several of them again;
 those were re-read and corrected in that change's own commit and are the
 numbers below.
 
-`bench/collect/capture.py:504` (`collector_period_ns=50_000_000`, the
+`bench/collect/capture.py:522` (`collector_period_ns=50_000_000`, the
 sampler's own declared period, which the runner no longer overrides)
-and `:509` (`CollectorHealth(collector_period_ns)`); `:538-539` (the
+and `:527` (`CollectorHealth(collector_period_ns)`); `:556-557` (the
 `boundary-before` journal entry and the `sample()` that precedes the `perf`
-spawn), `:561` (the in-loop `sample()`), `:579` (the `sample()` in
-`finally`); `:274-285` (`ProcSampler`, "Poll observations, not continuous
-coverage") and `:287` (`sample`).
+spawn), `:579` (the in-loop `sample()`), `:597` (the `sample()` in
+`finally`); `:291-302` (`ProcSampler`, "Poll observations, not continuous
+coverage") and `:304` (`sample`).
 
-`bench/collect/runner.py:1108-1109` (the row window is `monotonic_ns() +
-lead_s`, width `measure_s`) and `:670` (requests are admitted only when
+`bench/collect/runner.py:1192-1194` (the row window is `monotonic_ns() +
+lead_s`, width `measure_s`) and `:751` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
 `bench/collect/intervals.py:153` (`classify`), `:220` (`resolve`, now the

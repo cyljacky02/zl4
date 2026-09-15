@@ -729,3 +729,40 @@ class OwnedActorsCarriesEpoch(unittest.TestCase):
             self.assertEqual(
                 actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None, owned.epoch)[4:6],
                 ["--health-epoch", "f782986501c58dc65e6f93500f4bf78e"])
+
+    def test_the_cadence_reaches_the_producer_from_the_plan(self):
+        """The seam between the plan's `health_periods` and the launched argv.
+
+        `actor_argv` is unit-tested and the plan gate is gate-tested, and
+        neither touches the two lines between them. Drop the cadence there and
+        every actor runs at period 0 -- publishing per socket operation, the
+        run-7 behaviour this exists to stop -- and then `decode_actor` refuses
+        every wire for echoing a cadence the plan did not declare. Green suite,
+        dead acquisition.
+        """
+        import inspect
+        import tempfile
+        from runner import OwnedActors, acquire
+        periods = {"generator": 1_000_000, "backend": 2_000_000}
+        with tempfile.TemporaryDirectory() as tmp:
+            owned = OwnedActors(tmp, "f782986501c58dc65e6f93500f4bf78e", periods)
+            self.assertEqual(owned.periods, periods)
+            for role, expected in (("generator", "1000000"), ("backend", "2000000")):
+                built = actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None,
+                                   owned.epoch, owned.periods.get(role))
+                with self.subTest(role=role):
+                    self.assertEqual(built[6:8], ["--health-period-ns", expected])
+            # The proxy is uncadenced, so it must reach the producer as absent
+            # rather than as some default.
+            self.assertIsNone(owned.periods.get("proxy"))
+        # And the one caller must hand the instance the plan's own mapping,
+        # and write the same cadence into the component roster the decoder
+        # checks each wire's echo against. Both live inside `acquire`, which
+        # spawns children and cannot be driven from here, so the seam is
+        # covered the way the epoch's already is.
+        source = inspect.getsource(acquire)
+        self.assertIn('OwnedActors(output, plan["epoch"], plan["health_periods"])', source)
+        self.assertIn('"period_ns": periods.get(actor["role"])', source)
+        self.assertIn('"period_ns": None', source)      # the collector's entry
+        launch = inspect.getsource(OwnedActors.launch)
+        self.assertIn("self.epoch, self.periods.get(role)", launch)

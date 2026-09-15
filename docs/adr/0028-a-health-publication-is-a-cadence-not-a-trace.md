@@ -170,11 +170,11 @@ and by its own test. `bench/bench.zig:2133` (the leading array's width),
 The decoder: `bench/collect/actor_health.py:222-271` (`ProducerBinding`: the
 cadence, why the echo is not circular, and the producers that declare none),
 `:498-499` (an actor wire is inadmissible without one), `:511-514` (the
-version-2 payload requirement and why version 1 is refused), `:524-526` (the
+version-2 payload requirement and why version 1 is refused), `:523-526` (the
 echo and the wait state's type), `:535` (the elision counter may not regress)
 and `:553-562` (a frame announcing a wait transition must agree with itself,
 and why pairing is gone). `:432-455` carries the punctuality choice and the
-sticky-flag denial, and `:506-508` / `:527-529` check the capacity model's two
+sticky-flag denial, and `:505-507` / `:538-540` check the capacity model's two
 constants against the wire itself.
 
 The declaration: `bench/collect/joins.py:20-29` (`CADENCED_KINDS` and its

@@ -158,7 +158,7 @@ pub const Journal = struct {
         if (std.mem.eql(u8, kind, "wait_enter")) self.waiting = phase;
         const at = self.clock();
         if (std.mem.eql(u8, kind, "wait_leave")) self.waiting = null;
-        if (self.period_ns != 0 and !notable(kind, result) and self.sequence != 0 and
+        if (self.period_ns != 0 and !notable(kind, result) and
             at -| self.published_ns < self.period_ns)
         {
             self.add(&self.suppressed, 1);
