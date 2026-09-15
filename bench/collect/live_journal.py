@@ -178,7 +178,6 @@ def validate(frames):
         raise ValueError("header not committed")
     _header(frames[0])
     worker, sequence, health_sequence, last_ns = frames[0]["worker"], 0, 0, 0
-    last_attempted = 0
     snapshots, terminal = {}, False
     for frame in frames[1:]:
         if type(frame) is not dict or terminal:
@@ -224,13 +223,17 @@ def validate(frames):
             # hole in the event stream makes every causality check `lifecycle`
             # runs over it (slot reuse, generation reuse, use after free)
             # unsound, so a gapped wire is refused rather than replayed.
+            # Both directions are refused, so after this pair the two counts
+            # are equal and an across-frames comparison would be unreachable:
+            # the recorded count only grows, so a later attempt count can never
+            # be behind an earlier one without also being behind the recorded
+            # one. One check, not two that look independent.
             attempted = integer(frame["record_sequence"])
-            if attempted < sequence or attempted < last_attempted:
-                raise ValueError("health record attempt regression")
+            if attempted < sequence:
+                raise ValueError("health record attempt behind the recorded count")
             if attempted > sequence:
                 raise ValueError("recorder dropped %d of %d attempted records"
                                  % (attempted - sequence, attempted))
-            last_attempted = attempted
             health_sequence += 1
             ns = integer(frame["monotonic_ns"])
             if ns < last_ns:

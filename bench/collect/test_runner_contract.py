@@ -239,18 +239,16 @@ class RunnerContractTests(unittest.TestCase):
         stays fail-closed: the wire sets its sticky bit, stops publishing, and
         a flagged producer can no longer state a positive claim.
         """
-        from runner import (HEALTH_JOURNAL_BYTES, HEALTH_FRAME_BYTES,
-                            HEALTH_CADENCE_SHARE, cadence_budget)
+        from actor_health import JOURNAL_BYTES, FRAME_BYTES, CADENCE_SHARE, cadence_budget
         plan = base()
         self.assertIs(validate(plan), plan)
         row = plan["validation"]["row_specs"][plan["validation"]["row_ordinal"]]
         span_ns = int((row["shape"]["harness_deadline_s"] + plan["settle_s"]) * 1e9)
         # The floor the arithmetic implies, derived here rather than asserted
         # as a constant, so a change to either number moves the test with it.
-        allowed = HEALTH_JOURNAL_BYTES // HEALTH_CADENCE_SHARE // HEALTH_FRAME_BYTES
+        allowed = JOURNAL_BYTES // CADENCE_SHARE // FRAME_BYTES
         floor = -(-span_ns // (allowed - 1))
-        self.assertEqual(cadence_budget(floor, span_ns)[1] * HEALTH_CADENCE_SHARE
-                         <= HEALTH_JOURNAL_BYTES, True)
+        self.assertTrue(cadence_budget(floor, span_ns)[1] * CADENCE_SHARE <= JOURNAL_BYTES)
         ok = base()
         ok["health_periods"]["generator"] = floor
         self.assertIs(validate(ok), ok)
@@ -260,6 +258,19 @@ class RunnerContractTests(unittest.TestCase):
         broken = base()
         broken["health_periods"]["backend"] = 1
         self.rejects(broken, "declare a longer publication period")
+        # Derivation alone verifies the arithmetic against itself: halving the
+        # frame ceiling, doubling the journal or spending the whole journal on
+        # the cadence all move the floor and the derived case with it. The
+        # concrete pair pins where the floor actually falls on the row the
+        # contract declares -- 1 ms in, half a millisecond out.
+        self.assertLess(floor, 1_000_000)
+        self.assertGreater(floor, 500_000)
+        accepted = base()
+        accepted["health_periods"]["generator"] = 1_000_000
+        self.assertIs(validate(accepted), accepted)
+        refused = base()
+        refused["health_periods"]["generator"] = 500_000
+        self.rejects(refused, "past the journal's cadence share")
 
     def test_the_slow_reader_must_be_commissioned_to_outlast_the_row(self):
         """Run 7's abort, made unconstructable at the plan gate.

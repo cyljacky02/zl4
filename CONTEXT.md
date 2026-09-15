@@ -67,8 +67,9 @@ cadence may not elide -- lifetime boundaries, observed errors and gate
 transitions -- are published whenever they occur. Two producers state none and
 may not have one declared for them: the collector's sampler, which keeps its
 own period, and the proxy's live wire, which is not cadenced yet.
-_Avoid_: sampling rate, period (the collector's sampler has a period, which is
-its own configuration and not this), frequency
+_Avoid_: sampling rate, frequency, and calling the collector's sampling period
+one of these -- that period is the sampler's own configuration, declared in the
+collector rather than in the plan, and is judged by a different rule
 
 **Operation trace**:
 The per-operation record a producer writes for causality replay -- the proxy's
