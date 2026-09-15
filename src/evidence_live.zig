@@ -54,6 +54,11 @@ const linux = std.os.linux;
 const sys = @import("sys.zig");
 
 pub const header_size = 64;
+/// The framing version in the 64-byte header. `bench/collect/live_journal.py`
+/// and `bench/collect/actor_health.py` accept exactly this value; a change
+/// here without a change there makes every live wire unreadable at freeze,
+/// which is what a bump to the ZL4HLTH1 header cost the actor journal once.
+pub const wire_version = 1;
 pub const Journal = struct {
     mem: []align(sys.page_size) u8 = &.{},
     fd: i32 = -1,
@@ -72,7 +77,7 @@ pub const Journal = struct {
         errdefer std.posix.munmap(mem);
         @memset(mem, 0);
         @memcpy(mem[0..8], "ZL4LIVE1");
-        put(mem, 8, 1);
+        put(mem, 8, wire_version);
         put(mem, 16, size);
         put(mem, 24, header_size);
         if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.LiveSyncFailed;

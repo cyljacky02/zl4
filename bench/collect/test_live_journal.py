@@ -149,6 +149,49 @@ class LiveJournalTests(unittest.TestCase):
                                 health(2, 1), event(2, "worker_stopped"), health(3, 2)]))
             self.assertTrue(lifecycle(read(p))["complete"])
 
+    def test_a_single_dropped_record_is_still_a_drop(self):
+        """The count is not the point; the hole is."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "worker.live"
+            p.write_bytes(wire([header(), event(1, "worker_ready"), health(1, 2)]))
+            with self.assertRaisesRegex(ValueError, "recorder dropped 1 of 2 attempted records"):
+                read(p)
+
+    def test_a_flag_raised_during_the_copy_is_kept(self):
+        """The freeze re-reads the header after copying and unions the flags.
+
+        Losing that union makes a producer that overflowed *while* the
+        collector was copying read loss-free, and `complete` is what the
+        blocking `live-journal-not-loss-free` gap is computed from. The second
+        header read is intercepted rather than the file mutated, because the
+        race it models cannot be staged from outside the reader.
+        """
+        import live_journal
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "worker.live"
+            p.write_bytes(wire([header(), event(1, "worker_ready")]))
+            real, reads = live_journal._exact, []
+
+            def exact(fd, length, offset):
+                data = real(fd, length, offset)
+                if offset == 0:
+                    reads.append(1)
+                    if len(reads) == 2:      # the re-read, after the payload copy
+                        data = bytearray(data)
+                        struct.pack_into("<Q", data, 32, 1)
+                        return bytes(data)
+                return data
+
+            live_journal._exact = exact
+            try:
+                result = read(p)
+            finally:
+                live_journal._exact = real
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(result["flags"], 1)
+            self.assertFalse(result["loss_free"])
+            self.assertFalse(lifecycle(result)["complete"])
+
     def test_a_replayable_prefix_that_is_not_loss_free_is_not_complete(self):
         """The wire filled its preallocation: nothing is torn, nothing is whole."""
         with tempfile.TemporaryDirectory() as d:

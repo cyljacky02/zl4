@@ -294,7 +294,7 @@ precommit a publication cadence at least as tight as its deadline),
 `:270-284` (the capacity model: those cadence frames must fit a declared share
 of the journal over the whole harness deadline),
 `bench/collect/actor_health.py:35-57` (the constants and the arithmetic that
-model is over, checked against the wire at `:506-508` and `:527-529`),
+model is over, checked against the wire at `:505-507` and `:538-540`),
 `bench/collect/runner.py:1135-1149` (the thread and component rosters built at
 arming), `:1177-1183` (the collector's, every thread it has) and `:1193-1195`
 (both written to `join-plan.json` before the row opens).
