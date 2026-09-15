@@ -279,8 +279,8 @@ all-known status, else `unestablished`). `bench/collect/intervals.py:595` and
 `:598` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
 a shortfall at the row's end, by the `cover` helper at `:587-599`) with
 `:613-619` (the call that asks it per **component** rather than per
-assignment, which is ADR-0027's change), `bench/collect/joins.py:177` (its
-forwarding) and `bench/collect/runner.py:1203`
+assignment, which is ADR-0027's change), `bench/collect/joins.py:187` (its
+forwarding) and `bench/collect/runner.py:1208`
 (`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive

@@ -244,7 +244,7 @@ class CreatorTests(unittest.TestCase):
 
     def test_plan_requires_explicit_identity(self):
         with self.assertRaisesRegex(ValueError, "explicit lifetime assignments required"):
-            validate_plan({"begin_ns": 1, "end_ns": 2, "assignments": [], "components": [COMPONENT]})
+            validate_plan({"begin_ns": 0, "end_ns": 10, "assignments": [], "components": [COMPONENT]})
 
     def test_plan_identity_must_be_exactly_the_canonical_fields(self):
         # The health decoders compare an assignment identity with one
@@ -255,7 +255,8 @@ class CreatorTests(unittest.TestCase):
                      "tgid": 10, "tid": 11, "start_ticks": 1}
 
         def plan(identity):
-            return {"begin_ns": 1, "end_ns": 2, "components": [COMPONENT],
+            # The row must be wider than the component's declared bound.
+            return {"begin_ns": 0, "end_ns": 10, "components": [COMPONENT],
                     "assignments": [{**ASSIGN, "identity": identity}]}
 
         validate_plan(plan(dict(canonical)))

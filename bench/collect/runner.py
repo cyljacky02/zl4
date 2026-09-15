@@ -680,18 +680,23 @@ def component_binding(component, assignments, task):
     """The roster entry for the actor thread a producer claims, or a refusal.
 
     `task` is the `(tgid, tid)` the wire declared, or None when the producer
-    has no wire of its own and the component declares its single thread. The
-    entry must exist and must be one of the threads *this* component declares:
-    a wire naming a thread of some other component is refused rather than
-    believed, which is what makes the evidence-to-component mapping explicit
-    and fail-closed (ADR-0027).
+    has no wire of its own. The entry must exist and must be one of the threads
+    *this* component declares: a wire naming a thread of some other component is
+    refused rather than believed, which is what makes the evidence-to-component
+    mapping explicit and fail-closed (ADR-0027).
     """
     if task is None:
-        if len(component["threads"]) != 1:
-            raise ValueError("a wireless health producer needs one declared thread: "
-                             + component["component_id"])
-        assignment = next((a for a in assignments
-                           if a["thread_id"] == component["threads"][0]), None)
+        # No wire to name a task, so the producer is the component's thread
+        # group leader: the sampling loop runs on the process's main thread.
+        # "The component's only thread" would have done until the collector
+        # started rostering every thread it has, and would then have refused
+        # the one component that has no wire.
+        leaders = [a for a in assignments if a["thread_id"] in component["threads"]
+                   and a["identity"]["tid"] == a["identity"]["tgid"]]
+        if len(leaders) != 1:
+            raise ValueError("a wireless health producer needs exactly one declared"
+                             " thread group leader: " + component["component_id"])
+        assignment = leaders[0]
     else:
         assignment = next((a for a in assignments if a["identity"]["tgid"] == task[0]
                            and a["identity"]["tid"] == task[1]), None)

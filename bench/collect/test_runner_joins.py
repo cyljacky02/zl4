@@ -245,6 +245,49 @@ class JoinCaptureWiringTests(unittest.TestCase):
                 runner.join_capture(self.out, self.plan, self.joins, {}, {}, decode_events=self.decode_events)
         emit.assert_not_called()
 
+    def test_a_wire_naming_another_components_thread_is_refused(self):
+        """ADR-0027's headline guard, exercised on the real function rather
+        than the double: the thread a producer declares must be one *this*
+        component owns, or a generator's journal could discharge the proxy's
+        obligation by naming the proxy's thread."""
+        identity = {"boot_id": "b", "procfs_ns": {"device": 1, "inode": 2},
+                    "tgid": 9, "tid": 9, "start_ticks": 3}
+        assignments = [{"thread_id": "p:9", "actor_id": "p", "component_id": "p",
+                        "identity": identity, "cpus": [0]},
+                       {"thread_id": "v1:10", "actor_id": "v1", "component_id": "v1",
+                        "identity": {**identity, "tgid": 10, "tid": 10}, "cpus": [2]}]
+        component = {"component_id": "v1", "component": "generator", "actor_id": "v1",
+                     "threads": ["v1:10"],
+                     "health": {"producer": "actor-journal", "source": "v1.health",
+                                "deadline_ns": 5}}
+        bound = runner.component_binding(component, assignments, (10, 10))
+        self.assertEqual(bound.assignment["thread_id"], "v1:10")
+        for label, task in (("another component's thread", (9, 9)),
+                            ("no declared thread at all", (11, 11))):
+            with self.subTest(label=label),                     self.assertRaisesRegex(ValueError, "names no declared thread of"):
+                runner.component_binding(component, assignments, task)
+
+    def test_a_wireless_producer_binds_the_thread_group_leader(self):
+        """The collector rosters every thread it has, so "the only declared
+        thread" would refuse the one component that has no wire."""
+        identity = {"boot_id": "b", "procfs_ns": {"device": 1, "inode": 2},
+                    "tgid": 9, "tid": 9, "start_ticks": 3}
+        assignments = [{"thread_id": "collector:9", "actor_id": "collector",
+                        "component_id": "collector", "identity": identity, "cpus": [3]},
+                       {"thread_id": "collector:12", "actor_id": "collector",
+                        "component_id": "collector", "identity": {**identity, "tid": 12},
+                        "cpus": [3]}]
+        component = {"component_id": "collector", "component": "collector",
+                     "actor_id": "collector",
+                     "threads": ["collector:9", "collector:12"],
+                     "health": {"producer": "collector-sampler",
+                                "source": "collector-health-source.jsonl", "deadline_ns": 5}}
+        self.assertEqual(runner.component_binding(component, assignments, None)
+                         .assignment["thread_id"], "collector:9")
+        component["threads"] = ["collector:12"]
+        with self.assertRaisesRegex(ValueError, "thread group leader"):
+            runner.component_binding(component, assignments, None)
+
     def test_a_row_missing_any_component_kind_is_refused(self):
         """Section 5 names four kinds and the row owes health for all of them,
         so a `joins` that did not come from the arming roster cannot quietly

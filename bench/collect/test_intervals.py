@@ -14,8 +14,10 @@ ASSIGN = {"thread_id": "proxy:11", "actor_id": "proxy", "component_id": "proxy",
           "identity": ID, "cpus": [0]}
 COMPONENT = {"component_id": "proxy", "component": "proxy", "actor_id": "proxy",
              "threads": ["proxy:11"],
+             # Shorter than the fixtures' 10 ns row, which the plan gate
+             # requires: a bound at or above the row is not a bound.
              "health": {"producer": "proxy-live-journal", "source": "live-journal.bin",
-                        "deadline_ns": 10}}
+                        "deadline_ns": 5}}
 
 
 def observation(before, after, ticks=1):
@@ -428,6 +430,18 @@ class IntervalsTests(unittest.TestCase):
         rows, gaps = self.collect(events)
         self.assertEqual([(r["begin_ns"], r["end_ns"], r["thread_id"]) for r in rows],
                          [(10, 20, "proxy:11")])
+
+    def test_an_undecidable_scope_is_kept_not_discarded(self):
+        """`relevant_gap` is asked with no component roster wherever the
+        caller has none. A component-scoped gap cannot be placed then, and an
+        undecidable scope is kept: a default that discards evidence fails in
+        the wrong direction."""
+        from intervals import relevant_gap
+        item = {"reason": "health-coverage-missing", "component_id": "proxy"}
+        self.assertTrue(relevant_gap(item, [ASSIGN], []))
+        self.assertTrue(relevant_gap(item, [ASSIGN], [], [COMPONENT]))
+        self.assertFalse(relevant_gap(item, [ASSIGN], [],
+                                      [{**COMPONENT, "component_id": "other"}]))
 
     def test_gap_only_intersecting_request(self):
         result = join_request({"begin_ns": 10, "end_ns": 20}, [], [], [], [],
