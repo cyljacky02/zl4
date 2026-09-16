@@ -125,6 +125,20 @@ pub fn build(b: *std.Build) void {
     const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
     test_step.dependOn(evidence_test_step);
     evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
+    const containment_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/attempt_containment.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(containment_tests).step);
+    const containment_helper = b.addExecutable(.{ .name = "zl4-attempt-containment", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/attempt_containment.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux }),
+        .optimize = optimize,
+    }) });
+    b.step("containment-helper", "Build standalone Linux containment helper (requires explicit delegated domain)")
+        .dependOn(&b.addInstallArtifact(containment_helper, .{}).step);
+    test_compile_step.dependOn(&containment_helper.step);
     const codec_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/evidence_codec.zig"),
         .target = b.graph.host,
@@ -134,6 +148,30 @@ pub fn build(b: *std.Build) void {
     codec_run.addFileInput(b.path("bench/collect/fixtures/evidence_codec_v1.json"));
     codec_run.setCwd(b.path(".")); // paired literal fixtures belong to this checkout
     evidence_test_step.dependOn(&codec_run.step);
+    const transport_module = b.createModule(.{
+        .root_source_file = b.path("src/evidence_transport.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const transport_tests = b.addTest(.{ .root_module = transport_module });
+    const transport_run = b.addRunArtifact(transport_tests);
+    const transport_driver_module = b.createModule(.{
+        .root_source_file = b.path("bench/evidence_transport_driver.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    transport_driver_module.addImport("transport", transport_module);
+    transport_driver_module.addImport("codec", codec_tests.root_module);
+    const transport_driver = b.addExecutable(.{ .name = "evidence-transport-driver", .root_module = transport_driver_module });
+    const transport_interop = b.addSystemCommand(&.{ python, "-B" });
+    transport_interop.addFileArg(b.path("bench/collect/test_evidence_transport.py"));
+    transport_interop.addArtifactArg(transport_driver);
+    transport_interop.has_side_effects = true; // imported Python checks must never be stale
+    const transport_step = b.step("test-transport", "Run actual native transport/archive acknowledgement interoperability");
+    transport_step.dependOn(&transport_run.step);
+    transport_step.dependOn(&transport_interop.step);
+    evidence_test_step.dependOn(transport_step);
+    collector_test_step.dependOn(&transport_interop.step);
     const request_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/request_evidence.zig"),
         .target = b.graph.host,
