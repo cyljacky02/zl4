@@ -164,6 +164,80 @@ capacity admission decision. It neither authorizes recycling records nor
 establishes whole-history survival, final-prefix durability, or independent
 publication-lifetime deadline enforcement. The offline gate remains NOT CLEAN.
 
+### Bounded transport/archive implementation work (not yet live)
+
+`src/evidence_transport.zig` supplies a caller-owned bounded byte ring with
+absolute frame sequences and logical byte positions. A cumulative ACK must end
+at an exact retained frame boundary before bytes can be reused. Overflow or a
+bad ACK permanently faults that ring. Its standalone interface assumes one
+serialized owner; it does not supply shared-memory ordering, authenticate an
+archive, or establish durability. Frames carry an explicit little-endian header,
+a SHA-256 payload checksum and checked zero padding. Record payloads use the
+paired codec above. The 64-byte frame overhead is additional to that codec's
+payload bound.
+
+`bench/collect/evidence_archive.py` retains bounded batches in exclusive segment
+files with hash-chained checkpoints. A new ACK is returned only after segment
+and checkpoint durability operations, then directory durability. A durability
+failure poisons the owner. Restart requires the producer's last received ACK,
+checks the retained chain, and re-syncs before returning another ACK; a partial
+tail is refused rather than silently repaired. Restart also requires exclusive
+ownership transfer by the caller. The reader streams bounded batches and binds
+references to archive identity, stream identity, segment, offset and absolute
+frame sequence; it does not retain a full list of historical source references.
+Archive disk use grows with history. Neither bounded memory nor successful
+unit fixtures establishes sufficient arrival/drain service or disk capacity.
+
+`bench/collect/bounded_replay.py` retains current connection/slot/buffer owners,
+per-pool-slot generation highwaters, bounded cancellation owners and their token
+highwaters. It does not keep every retired connection generation. Cancellation
+request, submission, raw CQE and correlated completion remain distinct archived
+observations; a cancellation targeting a freed/reused connection cannot revive
+that connection. A prefix ending after the raw CQE retains its submission link.
+Missing, stale, skipped or wrapped identities poison the replay. Source checks
+establish initial TCP generation zero and cancellation incarnation one, with
+exact increments; they are not arbitrary fixture seeds. A snapshot is bounded
+current state, not a complete-history or successful-lifecycle Boolean. Physical
+occupancy, producer health and finality still require their separate evidence.
+
+`bench/evidence_transport_driver.zig` and `zig build test-transport` provide a
+native producer/consumer correctness seam. The driver is a fixture, not the
+proxy's `Trace`/Worker path. Python-only discovery explicitly skips the driver
+checks unless its executable is supplied; the build step supplies and runs the
+actual executable. Windows archive tests inject the filesystem durability seam
+and establish ordering/failure handling only. The real directory-fsync adapter
+refuses Windows rather than equating portable execution with Linux durability.
+
+**These modules are not connected to the live proxy or acquisition runner.**
+The current live journal and retained recorder still have the limits documented
+above. Independent containment, writer-quiescence-based final witnessing and
+complete archive/replay/consumer integration remain owed. This is neither an
+A6 completion claim nor permission to recycle the current live journal. The
+whole offline gate remains NOT CLEAN.
+
+### Standalone attempt containment work (not runner ownership yet)
+
+`bench/attempt_containment.zig` accepts an explicitly supplied fresh, empty,
+delegated cgroup-v2 domain. It checks the kernel filesystem and domain, arms
+independent primary/guardian deadlines outside it, then uses gated
+`clone3(CLONE_INTO_CGROUP | CLONE_PIDFD)` launch. No provisioning or process-group
+fallback is provided. Expiry and peer-death paths request subtree killing
+without replay, filesystem publication or verdict persistence. Its bounded
+pipe observation separates primary kill attempts, successful writes, failed
+writes, target wait status and sampled subtree emptiness. None establishes
+notification/reference release or a durable final-prefix witness.
+
+The Python adapter is standalone. The acquisition runner still does not enter
+containment before its first publication; producer-only scopes and final archive
+publication under the same envelope remain integration work. The adapter may
+wait for a stopped primary even after the guardian requests subtree killing;
+that is not a bounded authority-return claim. Exclusive domain ownership and
+trusted targets that cannot escape or attack the authorities are prerequisites.
+Simultaneous authority loss, host failure and hard real-time termination are
+not covered. Native fixtures require an explicitly authorized existing domain;
+absence is reported as not executed. Cross-compilation does not establish
+`clone3`, pidfd, cgroup fork/kill race or quiescence behavior on any host.
+
 ## Ownership Semantics
 
 A buffer's category describes its post-event retention: `zc_held` if a whole
