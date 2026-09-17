@@ -28,6 +28,10 @@ class ReplayTests(unittest.TestCase):
                      user_data=0x06000000, refs=1,
                      zc_pending=0, zc_failed=0, zc_pin=0)
         event.update(extra)
+        if kind == 'send_selected' and event['refs'] == 1:
+            connections = self.replay.snapshot()['connections']
+            if not connections or connections[0]['refs'] == 0:
+                self.emit('reference_acquired', **event)
         return self.emit(kind, **event)
 
     def test_error_more_owes_notification_despite_settled_zero_masks(self):
@@ -105,6 +109,152 @@ class ReplayTests(unittest.TestCase):
         self.send('reference_released', refs=0)
         self.emit('connection_free', connection=0, generation=0, refs=0)
         self.assertEqual([], self.replay.snapshot()['connections'])
+
+    def test_whole_chain_cannot_release_before_its_notification(self):
+        self.send('send_selected', opcode='send_zc')
+        self.send('send_completed', result=32, cqe_flags=2)
+        self.send('buffer_owned', buffer_id=0, ownership='zc_held', payload_bytes=32)
+        with self.assertRaises(ValueError):
+            self.send('buffer_released', buffer_id=0, ownership='ring', payload_bytes=32, pin_count=0)
+        with self.assertRaises(ValueError):
+            self.replay.snapshot()
+
+    def test_foreign_reference_cannot_discharge_connection(self):
+        self.emit('reference_acquired', connection=0, generation=0, refs=1, user_data=0x04000000)
+        with self.assertRaises(ValueError):
+            self.emit('reference_released', connection=0, generation=0, refs=0, user_data=0x05000001)
+        with self.assertRaises(ValueError):
+            self.replay.snapshot()
+
+    def test_chain_and_older_partial_pin_have_independent_notification_owners(self):
+        # tcp.consume parks the remaining buffer under slot 1 after slot 0
+        # pinned a prefix. onSend unpins with slot 0 even when category=zc_held.
+        for first in (0, 1):
+            with self.subTest(first_notification=first):
+                self.setUp()
+                refs = 0
+                def event(kind, slot, **extra):
+                    return self.emit(kind, connection=0, generation=0, direction=0,
+                                     slot=slot, refs=refs, **extra)
+                def send(kind, slot, **extra):
+                    return event(kind, slot, user_data=(slot << 48) | 0x06000000, **extra)
+                event('buffer_owned', None, buffer_id=0, ownership='queued', payload_bytes=32)
+                refs = 1
+                send('reference_acquired', 0)
+                send('send_selected', 0, opcode='send_zc')
+                send('send_completed', 0, result=16, cqe_flags=2)
+                event('buffer_pinned', 0, buffer_id=0, ownership='partial_prefix',
+                      payload_bytes=32, pin_count=1, partial_prefix_bytes=16)
+                refs = 2
+                send('reference_acquired', 1)
+                send('send_selected', 1, opcode='send_zc')
+                send('send_completed', 1, result=16, cqe_flags=2)
+                event('buffer_owned', 1, buffer_id=0, ownership='zc_held', payload_bytes=16, pin_count=1)
+                self.assertEqual(1, self.replay.snapshot()['buffers'][0]['chain_slot'])
+                for slot in (first, 1 - first):
+                    send('notification_completed', slot, result=0, cqe_flags=8)
+                    if slot == 1:
+                        deferred = first == 1
+                        event('buffer_release_deferred' if deferred else 'buffer_released', 1,
+                              buffer_id=0, ownership='partial_prefix' if deferred else 'ring',
+                              payload_bytes=16, pin_count=1 if deferred else 0)
+                        event('chain_released', 1, whole_chain_bytes=16)
+                    else:
+                        event('buffer_unpinned', 0, buffer_id=0,
+                              ownership='zc_held' if first == 0 else 'ring', payload_bytes=16,
+                              pin_count=0, partial_prefix_bytes=16)
+                    if slot == first:
+                        buffer = self.replay.snapshot()['buffers'][0]
+                        self.assertEqual(1 if first == 0 else None, buffer['chain_slot'])
+                    refs -= 1
+                    send('reference_released', slot)
+                    masks = 1 << (1 - slot) if refs else 0
+                    send('send_state_settled', slot, zc_pending=masks, zc_failed=0,
+                         zc_pin=1 if first == 1 and refs else 0)
+                    send('notification_released', slot, result=0, cqe_flags=8,
+                         zc_pending=masks, zc_failed=0, zc_pin=1 if first == 1 and refs else 0)
+                self.emit('connection_free', connection=0, generation=0, refs=0)
+                self.assertEqual([], self.replay.snapshot()['buffers'])
+
+    def test_chain_cannot_be_erased_by_snapshot_or_wrong_release_slot(self):
+        for action in ('notification_released', 'buffer_owned', 'buffer_release_deferred', 'buffer_released'):
+            with self.subTest(action=action):
+                self.setUp()
+                self.send('send_selected', opcode='send_zc')
+                self.send('send_completed', result=32, cqe_flags=2)
+                self.send('buffer_owned', buffer_id=0, ownership='zc_held', payload_bytes=32)
+                self.send('notification_completed', result=0, cqe_flags=8)
+                with self.assertRaises(ValueError):
+                    if action == 'notification_released':
+                        self.send(action, result=0, cqe_flags=8)
+                    else:
+                        category = {'buffer_owned': 'queued', 'buffer_release_deferred': 'partial_prefix',
+                                    'buffer_released': 'ring'}[action]
+                        self.send(action, slot=1, buffer_id=0, ownership=category,
+                                  payload_bytes=32, pin_count=0)
+                with self.assertRaises(ValueError): self.replay.snapshot()
+
+    def test_reference_count_must_equal_owned_tokens_before_snapshot(self):
+        for refs in (0, 2, 65535):
+            self.setUp()
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                self.emit('reference_acquired', connection=0, generation=0,
+                          refs=refs, user_data=0x04000000)
+            with self.assertRaises(ValueError):
+                self.replay.snapshot()
+
+    def test_malformed_reference_acquisition_cannot_create_an_owner(self):
+        for word in (0x84000000, 0x0001000004000000, 0x44000000,
+                     0x04000001, 0x104000000, 0x03000000):
+            self.setUp()
+            with self.subTest(word=hex(word)), self.assertRaises(ValueError):
+                self.emit('reference_acquired', connection=0, generation=0,
+                          refs=1, user_data=word)
+            with self.assertRaises(ValueError):
+                self.replay.snapshot()
+
+    def test_reference_tokens_validate_full_identity_and_nullable_fields(self):
+        cases = [dict(user_data=0x05000000, direction=0),  # valid but never acquired
+                 dict(user_data=0x04000001), dict(user_data=0x104000000),
+                 dict(user_data=0x84000000), dict(user_data=0x44000000),
+                 dict(user_data=0x1000004000000), dict(user_data=0x03000000),
+                 dict(direction=0), dict(slot=0)]
+        for changes in cases:
+            self.setUp()
+            self.emit('reference_acquired', connection=0, generation=0, refs=1, user_data=0x04000000)
+            event = dict(connection=0, generation=0, refs=0, user_data=0x04000000)
+            event.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.emit('reference_released', **event)
+            with self.assertRaises(ValueError): self.replay.snapshot()
+
+    def test_reference_multiset_allows_two_identical_closes_but_no_third(self):
+        for third in (False, True):
+            self.setUp()
+            self.emit('reference_acquired', connection=0, generation=0, refs=1, user_data=0x07000000)
+            self.emit('reference_acquired', connection=0, generation=0, refs=2, user_data=0x07000000)
+            if third:
+                with self.assertRaises(ValueError):
+                    self.emit('reference_acquired', connection=0, generation=0, refs=3, user_data=0x07000000)
+            else:
+                self.emit('reference_released', connection=0, generation=0, refs=1, user_data=0x07000000)
+                self.assertEqual({0x07000000: 1}, self.replay.snapshot()['connections'][0]['references'])
+                self.emit('reference_released', connection=0, generation=0, refs=0, user_data=0x07000000)
+                self.assertEqual({}, self.replay.snapshot()['connections'][0]['references'])
+                self.emit('connection_free', connection=0, generation=0, refs=0)
+
+    def test_reference_initial_count_and_duplicate_nonclose_tokens_fail_closed(self):
+        with self.assertRaises(ValueError):
+            self.emit('reference_released', connection=0, generation=0, refs=0, user_data=0x04000000)
+        self.setUp()
+        with self.assertRaises(ValueError):
+            self.emit('send_state_settled', connection=0, generation=0, direction=0, refs=1)
+        for word, direction, slot in ((0x04000000, None, None), (0x05000000, 0, None),
+                                      (0x06000000, 0, 0), (0xffff000046000000, 1, None)):
+            self.setUp()
+            identity = dict(connection=0, generation=0, user_data=word, direction=direction, slot=slot)
+            self.emit('reference_acquired', **identity, refs=1)
+            with self.assertRaises(ValueError): self.emit('reference_acquired', **identity, refs=2)
 
     def test_owned_buffer_release_allows_free(self):
         identity = dict(connection=0, generation=0, direction=0, buffer_id=0, payload_bytes=32)
@@ -191,7 +341,7 @@ class ReplayTests(unittest.TestCase):
         token, cause, target, submitted = self.cancel()
         self.send('reference_released', refs=0)
         self.emit('connection_free', connection=0, generation=0, refs=0)
-        self.emit('reference_acquired', connection=0, generation=1, refs=1, user_data=0x105000000)
+        self.emit('reference_acquired', connection=0, generation=1, direction=0, refs=1, user_data=0x105000000)
         raw = self.emit('completion', user_data=token, result=-2, cqe_flags=0)
         owner = self.replay.snapshot()['cancellations'][0]
         self.assertEqual('raw-completion-observed', owner['state'])
