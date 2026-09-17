@@ -242,7 +242,7 @@ class LifecycleReplay:
                 raise ValueError('skipped connection generation')
         if conn not in self._connections:
             self._pool[conn] = (gen, False)
-            self._connections[conn] = dict(connection=conn, generation=gen, refs=None, directions={})
+            self._connections[conn] = dict(connection=conn, generation=gen, refs=0, references={}, directions={})
         c = self._connections[conn]
         if kind == 'connection_free':
             require(e, 'refs')
@@ -258,7 +258,30 @@ class LifecycleReplay:
             return
         if kind in ('reference_acquired', 'reference_released'):
             require(e, 'refs', 'user_data')
-            if c['refs'] is not None and e['refs'] != c['refs'] + (1 if kind == 'reference_acquired' else -1):
+            word = e['user_data']
+            op, direction, aux = (word >> 24) & 63, (word >> 30) & 1, word >> 48
+            if (op not in (4, 5, 6, 7) or (word >> 31) & 1 or
+                    (word & 0xffffff, (word >> 32) & 0xffff) != (conn, gen) or
+                    (op != 6 and aux != 0) or
+                    (op == 6 and aux != 0xffff and aux >= self.slots) or
+                    (op in (4, 7) and direction != 0) or
+                    e.get('direction') != (direction if op in (5, 6) else None) or
+                    e.get('slot') != (aux if op == 6 and aux < self.slots else None)):
+                raise ValueError('reference identity disagrees with TCP user_data')
+            owners = c['references']
+            count = owners.get(word, 0)
+            if kind == 'reference_acquired':
+                if count >= (2 if op == 7 else 1):
+                    raise ValueError('duplicate active reference token')
+                owners[word] = count + 1
+            else:
+                if count == 0:
+                    raise ValueError('reference released without exact acquisition')
+                if count == 1:
+                    del owners[word]
+                else:
+                    owners[word] = count - 1
+            if e['refs'] != sum(owners.values()):
                 raise ValueError('reference transition disagreement')
         elif e.get('refs') is not None and c['refs'] is not None and e['refs'] != c['refs']:
             raise ValueError('reference snapshot changed without transition')
@@ -317,6 +340,9 @@ class LifecycleReplay:
                     raise ValueError('notification result changed at release')
                 if current.get('pinned_buffer') is not None:
                     raise ValueError('notification release before tracked unpin')
+                if any(b['connection'] == e['connection'] and b['direction'] == e['direction']
+                       and b['chain_slot'] == slot for b in self._buffers.values()):
+                    raise ValueError('notification release before whole-chain release')
                 if any(e.get(n) is None or e[n] & (1 << slot) for n in MASKS):
                     raise ValueError('notification release retains slot masks')
                 current['state'] = 'released'
@@ -350,6 +376,24 @@ class LifecycleReplay:
             other = self._buffers.get((bid, other_direction))
             if other and (other['connection'], other['generation']) != (e['connection'], e['generation']):
                 raise ValueError('buffer claimed by foreign connection')
+        previous = self._buffers.get(key)
+        chain_slot = previous['chain_slot'] if previous else None
+        slots = self._connections[e['connection']]['directions'][direction]['slots']
+        if kind == 'buffer_owned' and category == 'zc_held':
+            slot = e.get('slot')
+            if chain_slot is not None or slot not in slots or slots[slot]['state'] != 'owed':
+                raise ValueError('whole-chain acquisition without matching owed slot')
+            chain_slot = slot
+        elif chain_slot is not None:
+            if kind in ('buffer_released', 'buffer_release_deferred'):
+                if (e.get('slot') != chain_slot or
+                        slots[chain_slot]['state'] != 'completion-observed-release-unobserved'):
+                    raise ValueError('whole-chain release before matching notification')
+                chain_slot = None
+            elif kind != 'buffer_unpinned' or category != 'zc_held':
+                raise ValueError('whole-chain ownership erased without release')
+        if category == 'zc_held' and chain_slot is None:
+            raise ValueError('whole-chain category without owner')
         if category == 'ring':
             tracked_pin = any(s.get('pinned_buffer') == bid
                 for c in self._connections.values() for d in c['directions'].values()
@@ -362,7 +406,7 @@ class LifecycleReplay:
             if other and other['payload_bytes'] != e['payload_bytes']:
                 raise ValueError('overlapping buffer payload disagreement')
             self._buffers[key] = {n: e.get(n) for n in ('buffer_id', 'direction', 'connection', 'generation', 'ownership', 'payload_bytes', 'pin_count')}
-            self._buffers[key]['source_ref'] = ref
+            self._buffers[key].update(source_ref=ref, chain_slot=chain_slot)
 
     def snapshot(self):
         """Independent bounded current-state copy, never a complete-history/pass flag."""

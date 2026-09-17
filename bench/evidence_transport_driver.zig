@@ -29,6 +29,15 @@ pub fn main(init: std.process.Init) !void {
     var i: u64 = 0;
     while (i < count) : (i += 1) {
         sequence = try std.math.add(u64, sequence, 1);
+        try emitter.emit(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence, .event = .{
+            .kind = .reference_acquired,
+            .user_data = 0xffff000006000001,
+            .connection = 1,
+            .generation = 0,
+            .direction = 0,
+            .refs = 1,
+        } });
+        sequence = try std.math.add(u64, sequence, 1);
         try emitter.emit(.{
             .worker = 0,
             .sequence = sequence,
@@ -56,6 +65,15 @@ pub fn main(init: std.process.Init) !void {
             .direction = 0,
             .refs = 1,
         } });
+        sequence = try std.math.add(u64, sequence, 1);
+        try emitter.emit(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence, .event = .{
+            .kind = .reference_released,
+            .user_data = 0xffff000006000001,
+            .connection = 1,
+            .generation = 0,
+            .direction = 0,
+            .refs = 0,
+        } });
     }
     sequence = try std.math.add(u64, sequence, 1);
     try emitter.emit(.{ .worker = 0, .sequence = sequence, .monotonic_ns = sequence, .event = .{ .kind = .worker_stopped } });
@@ -65,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
 const Options = struct { count: u64, interactive: bool };
 fn parseOptions(count_arg: ?[]const u8, mode_arg: ?[]const u8, extra: ?[]const u8) !Options {
     const count = try std.fmt.parseInt(u64, count_arg orelse "100", 10);
-    if (extra != null or count > (std.math.maxInt(u64) - 2) / 2) return error.InvalidArguments;
+    if (extra != null or count > (std.math.maxInt(u64) - 2) / 4) return error.InvalidArguments;
     if (mode_arg) |mode| if (!std.mem.eql(u8, mode, "--interactive")) return error.InvalidArguments;
     return .{ .count = count, .interactive = mode_arg != null };
 }

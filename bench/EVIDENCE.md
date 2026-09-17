@@ -176,17 +176,29 @@ a SHA-256 payload checksum and checked zero padding. Record payloads use the
 paired codec above. The 64-byte frame overhead is additional to that codec's
 payload bound.
 
-`bench/collect/evidence_archive.py` retains bounded batches in exclusive segment
-files with hash-chained checkpoints. A new ACK is returned only after segment
-and checkpoint durability operations, then directory durability. A durability
-failure poisons the owner. Restart requires the producer's last received ACK,
-checks the retained chain, and re-syncs before returning another ACK; a partial
-tail is refused rather than silently repaired. Restart also requires exclusive
-ownership transfer by the caller. The reader streams bounded batches and binds
-references to archive identity, stream identity, segment, offset and absolute
-frame sequence; it does not retain a full list of historical source references.
-Archive disk use grows with history. Neither bounded memory nor successful
-unit fixtures establishes sufficient arrival/drain service or disk capacity.
+`bench/collect/evidence_archive.py` archive version 3 retains bounded batches
+in exactly three files: immutable `archive.json`, append-only `data.bin`, and
+hash-chained 4096-byte checkpoint slots in `checkpoints.bin`. A new ACK follows
+data and checkpoint fsyncs, then directory fsync. Before each cumulative ACK,
+constant-size metadata checks bind the three named files to their recorded
+identities, link counts, extents and modification/change timestamps. Observable
+loss or modification poisons the owner; ordinary ACK issuance does not reread
+historical bytes. The rejected version-2 implementation checked only its directory
+and manifest and could ACK after loss of an earlier segment. A temporary fix
+rescanned history before each ACK; it was replaced rather than adopted as an
+incremental solution.
+
+Restart requires the producer's last received ACK, validates the full retained
+chain with bounded memory, and re-syncs before another ACK. A partial tail is
+refused rather than repaired. Exclusive ownership transfer is required. Readers
+check stable file snapshots, not concurrently appended files, and clear their
+structural receipt after a read failure. References retain archive and stream
+identity, logical batch ordinal, within-batch offset and absolute frame sequence;
+no historical reference list is retained. Actual storage durability rests on
+filesystem fsync semantics, not resistance to undetectable media corruption or
+malicious writers forging metadata/racing the owner. Archive disk use grows with
+history. Bounded memory and portable fixtures do not establish sufficient
+arrival/drain service or disk capacity.
 
 `bench/collect/bounded_replay.py` retains current connection/slot/buffer owners,
 per-pool-slot generation highwaters, bounded cancellation owners and their token
@@ -194,9 +206,14 @@ highwaters. It does not keep every retired connection generation. Cancellation
 request, submission, raw CQE and correlated completion remain distinct archived
 observations; a cancellation targeting a freed/reused connection cannot revive
 that connection. A prefix ending after the raw CQE retains its submission link.
-Missing, stale, skipped or wrapped identities poison the replay. Source checks
-establish initial TCP generation zero and cancellation incarnation one, with
-exact increments; they are not arbitrary fixture seeds. A snapshot is bounded
+Missing, stale, skipped or wrapped identities poison the replay. Whole-chain
+ownership retains its notification slot independently of partial-pin ownership:
+an older pin's unpin event cannot change the slot owning a later whole chain.
+Reference accounting retains a bounded multiset of exact TCP `user_data` words,
+not merely a numeric count. Two closes may share one word; other active words
+are single owners. A foreign or unmatched release cannot discharge that count.
+Source checks establish initial TCP generation zero and cancellation incarnation
+one, with exact increments; they are not arbitrary fixture seeds. A snapshot is bounded
 current state, not a complete-history or successful-lifecycle Boolean. Physical
 occupancy, producer health and finality still require their separate evidence.
 

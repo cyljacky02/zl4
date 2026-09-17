@@ -45,7 +45,7 @@ class ProducerTests(unittest.TestCase):
                 timeout = threading.Timer(20, child.kill)
                 timeout.start()
                 try:
-                    for _ in range(202):
+                    for _ in range(402):
                         header = exact(child.stdout, 64)
                         size = struct.unpack_from("<Q", header, 16)[0]
                         self.assertLessEqual(size, 119)
@@ -72,22 +72,25 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(value.sequence, count)
                 self.assertEqual(record["sequence"], count)
                 self.assertEqual(record["monotonic_ns"], count)
-                expected = ("worker_ready" if count == 1 else "worker_stopped" if count == 202
-                            else "send_selected" if count % 2 == 0 else "send_completed")
+                expected = ("worker_ready" if count == 1 else "worker_stopped" if count == 402
+                            else "reference_acquired" if count % 4 == 2 else
+                            "send_selected" if count % 4 == 3 else
+                            "send_completed" if count % 4 == 0 else "reference_released")
                 self.assertEqual(record["event"]["kind"], expected)
-            self.assertEqual(count, 202)
+            self.assertEqual(count, 402)
             state = replay.snapshot()
             self.assertEqual(state["storage"]["pool_highwaters"], 1)
             self.assertEqual(state["storage"]["connections"], 1)
-            self.assertEqual(state["connections"][0]["refs"], 1)
+            self.assertEqual(state["connections"][0]["refs"], 0)
             # A normal terminal Record is NOT proof that the connection settled.
             self.assertGreater(ack.logical_end, 512 * 30)
 
     def test_driver_rejects_invalid_options_before_publishing(self):
         for args in (("42", "--other"), ("42", "--interactive", "extra"),
-                     ("18446744073709551615",), ("--interactive",)):
+                     ("18446744073709551615",), ("4611686018427387904", "--interactive"),
+                     ("--interactive",)):
             with self.subTest(args=args):
-                child = subprocess.run([DRIVER, *args], capture_output=True, timeout=20)
+                child = subprocess.run([DRIVER, *args], input=b"", capture_output=True, timeout=20)
                 self.assertNotEqual(child.returncode, 0)
                 self.assertEqual(child.stdout, b"")
 
