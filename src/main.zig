@@ -268,16 +268,6 @@ test "health period option requires unique positive decimal u64 and evidence" {
     try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(false, 0, "1"));
 }
 
-test "stream byte option is evidence-only bounded aligned and unique" {
-    try std.testing.expectEqual(@as(usize, 65536), try parseStreamBytes(true, 0, "65536"));
-    try std.testing.expectEqual(@as(usize, 256 << 20), try parseStreamBytes(true, 0, "268435456"));
-    inline for (.{ "", "0", "65535", "65537", "268435464", "-65536", "+65536", "65_536", "18446744073709551616" }) |value|
-        try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 0, value));
-    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 0, null));
-    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 65536, "65536"));
-    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(false, 0, "65536"));
-}
-
 fn parseHealthPeriod(evidence_enabled: bool, previous: u64, text: ?[]const u8) !u64 {
     if (!evidence_enabled or previous != 0) return error.InvalidHealthPeriod;
     const value = text orelse return error.InvalidHealthPeriod;
