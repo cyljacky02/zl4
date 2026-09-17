@@ -194,14 +194,16 @@ configuration `:2162`. `:2170` runs the post-work hold before finish.
 `bench/actor_health.zig:193-245` validates the hold reader and publishes actual
 bounded poll observations until collector-owned EOF.
 
-The proxy producer: `src/main.zig:75-81` accepts the evidence-only cadence;
-`parseHealthPeriod` at `:264-272` validates it and `:334` passes it into Shared.
-`src/worker.zig:136` is evidence-only storage and `:331` configures Trace.
-`src/evidence_linux.zig:362-406` is the publication path, including observed
-clock faults, suppression, notable frames and the version-2 echo.
+The proxy producer: `src/main.zig:80-84` accepts the evidence-only cadence;
+`parseHealthPeriod` at `:281-289` validates it and `:357` passes it into Shared.
+`src/worker.zig:136` is evidence-only storage and `:341` configures Trace.
+`src/evidence_linux.zig:398-439` is the health publication path, including observed
+clock faults, suppression, notable frames and the version-2 echo. `:454-460`
+routes the same bounded health payload to legacy or opt-in stream transport.
 `src/evidence_live.zig:60-61` states the health payload and frame ceilings;
 `:103-139` uses the actual bounded scratch buffer. Other event/snapshot
-publication retains its 16384-byte ceiling. Wire framing remains version 1.
+publication retains its 16384-byte ceiling. Legacy wire framing remains version 1;
+the opt-in bounded source uses the separate framing in `src/evidence_stream.zig`.
 
 The decoders: `bench/collect/actor_health.py:232-293` binds the component,
 responsiveness deadline and publication cadence. `:424-466` admits intervals

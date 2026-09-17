@@ -71,7 +71,7 @@ zig build -Dtarget=x86_64-linux -Drelease=true -Devidence-events=1000000
 ```
 
 When execution is separately authorized, the additional runtime argument is
-`--evidence-dir <fresh-existing-directory>`. Files are named
+`--evidence-dir <fresh-existing-directory>`. By default, files are named
 `worker-<id>.jsonl`, created exclusively with mode `0600`; an existing file
 makes worker startup fail instead of overwriting a previous attempt. Evidence
 mode requires all configured workers to start. The capacity is per worker,
@@ -90,8 +90,13 @@ are permitted. Backward timestamps are retained and counted, not repaired.
 
 Sequences start at 1 and increase per recording attempt. A full recorder
 never overwrites retained events: subsequent attempts increment `dropped`.
-The returned sequence is present only for retained records. The storage must
-not be changed or recycled while its recorder is in use.
+The returned sequence is present only for retained records. Caller-owned
+storage must not be mutated externally while the recorder is in use. The
+opt-in streaming adapter may transfer a staged prefix with `consumePublished`
+only after committing its copy to protected transport. This frees staging, not
+transport: transport bytes remain protected until durable archive ACK. Recorded
+counts remain cumulative and sequences absolute; retained JSONL serialization
+refuses a consumed prefix. Sequence-domain exhaustion is sticky and never wraps.
 
 Cancellation correlation is owned by a separate bounded outstanding ledger
 (`src/evidence_cancel.zig`), not by retained trace offsets. `Trace` owns its
@@ -126,11 +131,11 @@ completion, exhaustion and independence from poisoned historical record values.
 Worker fixtures cover full-width tags, actual CQE routing, stale-token reuse
 and sticky exhaustion. Those Linux fixtures have only cross-compiled at this
 revision; executable exact-HEAD Linux correctness remains pending. The
-recorder still retains all history and the live journal still mirrors JSON:
+default recorder still retains all history and its live journal still mirrors JSON:
 this ownership change does not enable storage recycling, establish bounded
 whole-history transport, or enforce publication deadlines.
 
-### Portable codec prerequisite (not live transport)
+### Portable codec and opt-in stream integration
 
 `src/evidence_codec.zig` and `bench/collect/evidence_codec.py` implement one
 lossless binary Record payload. It retains all Event fields, including exact
@@ -158,13 +163,14 @@ reader checks. Swapped opcode,
 ownership, Kind and field-bit mappings are rejected by those fixtures. These
 are portable correctness checks, not Linux or offered-load evidence.
 
-**The live path still records and publishes JSON and retains its full Record
-array.** This codec is not yet a transport, archive, replay integration or
-capacity admission decision. It neither authorizes recycling records nor
-establishes whole-history survival, final-prefix durability, or independent
-publication-lifetime deadline enforcement. The offline gate remains NOT CLEAN.
+**The default evidence path still publishes JSON and retains its full Record
+array.** The explicit stream option below now uses this codec in the actual
+Trace producer. Its implementation does not establish whole-history survival,
+final-prefix durability, independent attempt-lifetime enforcement, or a capacity
+admission decision. The acquisition runner still uses the default path; the
+offline gate remains NOT CLEAN.
 
-### Bounded transport/archive implementation work (not yet live)
+### Bounded transport/archive implementation (acquisition integration incomplete)
 
 `src/evidence_transport.zig` supplies a caller-owned bounded byte ring with
 absolute frame sequences and logical byte positions. A cumulative ACK must end
@@ -225,8 +231,30 @@ actual executable. Windows archive tests inject the filesystem durability seam
 and establish ordering/failure handling only. The real directory-fsync adapter
 refuses Windows rather than equating portable execution with Linux durability.
 
-**These modules are not connected to the live proxy or acquisition runner.**
-The current live journal and retained recorder still have the limits documented
+The new stream path is now available as an explicit evidence-build option,
+`--evidence-stream-bytes N`, and `Worker.init` selects it when that option is
+nonzero. `Trace.initStreaming` publishes metadata, transports each staged
+Record through the tested codec, and consumes staging only after the bounded
+transport accepts it. Health uses the same bounded stream and summary publication
+is stream-native; legacy `worker-N.jsonl` remains the default when the option is
+absent. `bench/collect/stream_archive.py` supplies the paired bounded source
+consumer and archive pump. It durably retains source-header observations in a
+sibling journal before ACK, retains valid unhealthy measurements separately from
+structural failures, and drains committed frames after ACK-channel closure while
+permanently disabling reclamation. Neither channel EOF nor producer seal proves
+writer quiescence. The canonical acquisition path does not start this pump or provide arming for
+the stream option; owned continuous archival and final witnessing remain
+integration work.
+
+`zig build test-live-stream` builds a Linux fixture using the actual Trace and
+Worker cancellation-word encoder, paired with the Python archive pump. It covers
+transport wrap, normal summary drain after socket EOF, and SIGKILL between a raw
+cancel CQE record and its correlated event. The fixture generates Records; it
+does not execute io_uring operations or a validation workload. Its pacing is
+test-only, never a wait added to proxy recording. Both fixture cases explicitly
+skip off Linux; they have not executed on this Windows host.
+
+The default live journal and retained recorder still have the limits documented
 above. Independent containment, writer-quiescence-based final witnessing and
 complete archive/replay/consumer integration remain owed. This is neither an
 A6 completion claim nor permission to recycle the current live journal. The
@@ -1635,15 +1663,18 @@ Real actor/collector responsiveness bounds remain refuted and unestablished;
 no replacements are selected offline. The harness retains the raw-interval
 calibration path and its declarations remain exploratory, not qualified bounds.
 
-**A6 bounded history remains unresolved.** The 65,536-record recorder still
-retains all events in memory and mirrors them as JSON. Lossless compact encoding
-and incremental external archival are candidates, not an implemented decision.
-They must preserve every required transition and cancellation correlation.
+**A6 bounded history remains unresolved for acquisition.** Its default
+65,536-record recorder still retains all events and mirrors JSON. The opt-in
+stream producer and paired archive pump described above now implement lossless
+compact transport and incremental raw retention, but are not wired into owned
+acquisition or external final-prefix witnessing. They do not establish a
+reviewed complete architecture or measured arrival/drain-service capacity.
 Cancellation lookup is now independent of retained records, using a bounded
 outstanding ledger and generational u56 tokens (Recorder Interface above).
-That prerequisite does not make the retained recorder recyclable: incremental
-transport, complete startup/row/hard-stop storage and drain budgets, stable
-source references and final-prefix witnessing remain owed. Increasing the ring or
+That prerequisite alone does not make the default retained recorder recyclable.
+The stream path transfers staging into ACK-protected transport and has stable
+archive references, but complete startup/row/hard-stop integration, service
+qualification and final-prefix witnessing remain owed. Increasing the ring or
 retaining only final masks is not a resolution. The proxy health cadence does
 not remove this deterministic evidence-capacity failure.
 

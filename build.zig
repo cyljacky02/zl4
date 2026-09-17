@@ -125,6 +125,51 @@ pub fn build(b: *std.Build) void {
     const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
     test_step.dependOn(evidence_test_step);
     evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
+    const stream_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/evidence_stream.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    evidence_test_step.dependOn(&b.addRunArtifact(stream_tests).step);
+    const stream_target_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/evidence_stream.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_compile_step.dependOn(&stream_target_tests.step);
+    const stream_driver_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux });
+    const stream_driver_options = b.addOptions();
+    stream_driver_options.addOption(u8, "experimental_zc_slots", 4);
+    stream_driver_options.addOption(u24, "evidence_events", 16);
+    const stream_worker_module = b.createModule(.{
+        .root_source_file = b.path("src/worker.zig"),
+        .target = stream_driver_target,
+        .optimize = optimize,
+    });
+    stream_worker_module.addOptions("build_options", stream_driver_options);
+    const stream_driver_module = b.createModule(.{
+        .root_source_file = b.path("bench/evidence_stream_driver.zig"),
+        .target = stream_driver_target,
+        .optimize = optimize,
+    });
+    stream_driver_module.addImport("worker", stream_worker_module);
+    const stream_driver = b.addExecutable(.{ .name = "evidence-stream-driver", .root_module = stream_driver_module });
+    test_compile_step.dependOn(&stream_driver.step);
+    const live_stream_interop = b.addSystemCommand(&.{ python, "-B" });
+    live_stream_interop.addFileArg(b.path("bench/collect/test_stream_producer.py"));
+    live_stream_interop.addArtifactArg(stream_driver);
+    live_stream_interop.has_side_effects = true;
+    const live_stream_step = b.step("test-live-stream", "Run actual Linux Trace/archive interoperability (explicit skips off Linux)");
+    live_stream_step.dependOn(&live_stream_interop.step);
+    test_step.dependOn(live_stream_step);
+    const stream_option_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    stream_option_module.addOptions("build_options", exe_options);
+    const stream_option_tests = b.addTest(.{ .root_module = stream_option_module, .filters = &.{"stream byte option"} });
+    evidence_test_step.dependOn(&b.addRunArtifact(stream_option_tests).step);
     const containment_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/attempt_containment.zig"),
         .target = b.graph.host,

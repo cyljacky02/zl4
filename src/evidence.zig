@@ -254,7 +254,8 @@ pub const Record = struct {
 };
 
 /// Single writer; backing storage belongs to the caller and must outlive this
-/// recorder. Records are never overwritten, so their sequences remain stable.
+/// recorder. Staged records are not overwritten until consumePublished transfers
+/// them to protected transport; their absolute sequences never change.
 pub const Recorder = struct {
     worker: u32 = 0,
     run_id: ?RunId = null,
@@ -262,7 +263,9 @@ pub const Recorder = struct {
     storage: []Record = &.{},
     enabled: bool = false,
     used: usize = 0,
+    consumed: u64 = 0,
     attempted: u64 = 0,
+    sequence_exhausted: bool = false,
     dropped: u64 = 0,
     clock_regressions: u64 = 0,
     clock_failures: u64 = 0,
@@ -275,7 +278,10 @@ pub const Recorder = struct {
 
     pub fn record(self: *Recorder, monotonic_ns: ?u64, event: Event) ?u64 {
         if (!self.enabled) return null;
-        self.attempted += 1;
+        self.attempted = std.math.add(u64, self.attempted, 1) catch {
+            self.sequence_exhausted = true;
+            return null;
+        };
         if (monotonic_ns) |ns| {
             if (self.last_ns) |last| {
                 if (ns < last) self.clock_regressions += 1;
@@ -323,10 +329,25 @@ pub const Recorder = struct {
         return self.storage[0..self.used];
     }
 
+    /// Transfer a staged prefix only after the live adapter has committed its
+    /// copy to protected transport. This does not retire transport bytes: that
+    /// owner must retain them until durable archive acknowledgement. Legacy
+    /// callers need not consume; their complete retained export is unchanged.
+    pub fn consumePublished(self: *Recorder, count: usize) !void {
+        if (count > self.used) return error.InvalidStagingPrefix;
+        const consumed = try std.math.add(u64, self.consumed, @intCast(count));
+        const remaining = self.used - count;
+        std.mem.copyForwards(Record, self.storage[0..remaining], self.storage[count..self.used]);
+        self.used = remaining;
+        self.consumed = consumed;
+    }
+
     /// Serialize only while recording is stopped. A missing terminal summary
     /// or any writer/flush error means the artifact is incomplete. Consumers
     /// must not interpret loss_free as proof that the workload or lifecycle passed.
     pub fn serialize(self: *const Recorder, writer: *std.Io.Writer) !void {
+        if (self.sequence_exhausted) return error.SequenceExhausted;
+        if (self.consumed != 0) return error.IncompleteRetainedHistory;
         if (self.run_id) |id| {
             try std.json.Stringify.value(.{ .kind = "header", .schema = "zl4-evidence", .version = 1, .run_id = id }, .{}, writer);
         } else {
@@ -352,13 +373,13 @@ pub const Recorder = struct {
             .worker = self.worker,
             .enabled = self.enabled,
             .capacity = self.storage.len,
-            .recorded = self.used,
+            .recorded = self.consumed + @as(u64, @intCast(self.used)),
             .attempted = self.attempted,
             .dropped = self.dropped,
             .clock_regressions = self.clock_regressions,
             .clock_failures = self.clock_failures,
             .uncorrelated_cancels = self.uncorrelated_cancels,
-            .loss_free = self.enabled and self.dropped == 0 and self.clock_regressions == 0 and self.clock_failures == 0 and self.uncorrelated_cancels == 0,
+            .loss_free = self.enabled and !self.sequence_exhausted and self.dropped == 0 and self.clock_regressions == 0 and self.clock_failures == 0 and self.uncorrelated_cancels == 0,
         };
     }
 };
@@ -367,7 +388,7 @@ pub const Summary = struct {
     worker: u32,
     enabled: bool,
     capacity: usize,
-    recorded: usize,
+    recorded: u64,
     attempted: u64,
     dropped: u64,
     clock_regressions: u64,
@@ -1566,6 +1587,58 @@ test "JSONL serialization preserves records and ends with explicit evidence heal
     try std.testing.expectEqual(@as(u64, 1), end.value.summary.dropped);
     try std.testing.expect(!end.value.summary.loss_free);
     try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "staging transfer preserves absolute accounting but forbids retained-history export" {
+    var storage: [1]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    try std.testing.expectEqual(@as(?u64, 1), recorder.record(1, .{ .kind = .worker_ready }));
+    // The live adapter must first copy this prefix into protected transport.
+    // Transferring staging is not permission to recycle transport before ACK.
+    try recorder.consumePublished(1);
+    try std.testing.expectEqual(@as(?u64, 2), recorder.record(2, .{ .kind = .worker_stopped }));
+    try std.testing.expectEqual(@as(usize, 1), recorder.records().len);
+    try std.testing.expectEqual(@as(u64, 2), recorder.records()[0].sequence);
+    try std.testing.expectEqual(@as(u64, 2), recorder.summary().recorded);
+    try std.testing.expect(recorder.summary().loss_free);
+    var bytes: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.testing.expectError(error.IncompleteRetainedHistory, recorder.serialize(&writer));
+    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+}
+
+test "staging prefix transfer keeps remaining records and lifetime health" {
+    var storage: [3]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    _ = recorder.record(3, .{ .kind = .worker_ready });
+    _ = recorder.record(4, .{ .kind = .completion });
+    _ = recorder.record(5, .{ .kind = .completion });
+    try recorder.consumePublished(2);
+    try std.testing.expectEqual(@as(u64, 3), recorder.records()[0].sequence);
+    try std.testing.expectEqual(@as(?u64, 4), recorder.record(4, .{ .kind = .worker_stopped }));
+    try std.testing.expectEqual(@as(u64, 4), recorder.summary().recorded);
+    try std.testing.expectEqual(@as(u64, 1), recorder.summary().clock_regressions);
+    try std.testing.expect(!recorder.summary().loss_free);
+    try std.testing.expectError(error.InvalidStagingPrefix, recorder.consumePublished(3));
+    try recorder.consumePublished(0);
+    try std.testing.expectEqual(@as(usize, 2), recorder.records().len);
+    try std.testing.expectEqual(@as(u64, 3), recorder.records()[0].sequence);
+    try std.testing.expectEqual(@as(u64, 4), recorder.records()[1].sequence);
+}
+
+test "record sequence exhaustion is sticky and never wraps or exports clean history" {
+    var storage: [1]Record = undefined;
+    var recorder = Recorder.init(0, &storage);
+    // Reach the numeric boundary without attempting 2^64 publications.
+    recorder.attempted = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?u64, null), recorder.record(1, .{ .kind = .completion }));
+    try std.testing.expect(!recorder.summary().loss_free);
+    try std.testing.expectEqual(@as(?u64, null), recorder.record(2, .{ .kind = .completion }));
+    try std.testing.expectEqual(std.math.maxInt(u64), recorder.summary().attempted);
+    var bytes: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.testing.expectError(error.SequenceExhausted, recorder.serialize(&writer));
+    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
 }
 
 test "serialization failure is returned rather than silently truncating evidence" {

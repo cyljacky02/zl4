@@ -134,6 +134,7 @@ pub const Shared = struct {
     stats: []metrics.Stats,
     evidence_dir: ?[]const u8 = null,
     health_period_ns: if (evidence_enabled) u64 else void = if (evidence_enabled) 0 else {},
+    evidence_stream_bytes: if (evidence_enabled) usize else void = if (evidence_enabled) 0 else {},
     run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
     creator_gate: if (evidence_enabled) ?*@import("evidence_gate.zig").Gate else void = if (evidence_enabled) null else {},
 };
@@ -326,7 +327,16 @@ pub const Worker = struct {
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
         // main exports it even when a later initialization step fails.
         if (comptime evidence_enabled) {
-            self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
+            self.trace = if (self.shared.evidence_stream_bytes == 0)
+                try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity)
+            else
+                try evidence_linux.Trace.initStreaming(self.shared.evidence_dir.?, self.id, evidence_capacity, .{
+                    .run_id = self.shared.run_id,
+                    .ring_bytes = self.shared.evidence_stream_bytes,
+                    .pool_capacity = perWorkerCap(cfg),
+                    .buffer_capacity = cfg.buffers,
+                    .slots = tcp.ZC_SLOTS,
+                });
             self.trace.recorder.run_id = self.shared.run_id;
             self.trace.health_period_ns = self.shared.health_period_ns;
         }
