@@ -1,12 +1,14 @@
-//! Linux evidence adapter: retained records also publish to an append-only
-//! MAP_SHARED journal while alive (wire protocol in evidence_live.zig).
-//! Exit JSONL remains separate; neither artifact is live kernel tracing.
+//! Linux evidence adapter. Legacy init retains JSON history; initStreaming
+//! transfers one staging record into durable-ACK-protected transport.
+//! Neither source publication nor source fsync establishes archive finality.
 const std = @import("std");
 const sys = @import("sys.zig");
 const evidence = @import("evidence.zig");
 const linux = sys.linux;
 const live = @import("evidence_live.zig");
 const cancellation = @import("evidence_cancel.zig");
+const streaming = @import("evidence_stream.zig");
+const codec = @import("evidence_codec.zig");
 
 const enabled = @import("build_options").evidence_events != 0;
 
@@ -258,6 +260,10 @@ pub const Trace = struct {
     fd: sys.fd_t = -1,
     failed: bool = false,
     journal: live.Journal = .{},
+    stream: ?streaming.Journal = null,
+    stream_config: ?StreamConfig = null,
+    snapshots_published: [3]bool = @splat(false),
+
     live_started: bool = false,
     published: usize = 0,
     health_sequence: u64 = 0,
@@ -267,6 +273,14 @@ pub const Trace = struct {
     health_suppressed: u64 = 0,
     health_waiting: bool = false,
     health_errors: [6]i128 = @splat(0),
+
+    pub const StreamConfig = struct {
+        run_id: ?evidence.RunId,
+        ring_bytes: usize,
+        pool_capacity: u32,
+        buffer_capacity: u32,
+        slots: u8,
+    };
 
     pub fn init(directory: []const u8, worker: u32, capacity: u24) !Trace {
         if (capacity == 0) return error.EmptyEvidenceCapacity;
@@ -282,16 +296,37 @@ pub const Trace = struct {
         if (linux.errno(rc) != .SUCCESS) return error.EvidenceOpenFailed;
         const fd: sys.fd_t = @intCast(rc);
         errdefer sys.closeFd(fd);
-        const record_bytes = try std.math.mul(usize, capacity, @sizeOf(evidence.Record));
+        var trace = try allocate(worker, capacity, capacity);
+        errdefer sys.unmap(trace.mem);
+        trace.journal = try live.Journal.init(directory, worker, capacity);
+        trace.fd = fd;
+        return trace;
+    }
+
+    fn allocate(worker: u32, record_capacity: usize, cancel_capacity: u24) !Trace {
+        if (cancel_capacity == 0) return error.EmptyEvidenceCapacity;
+        const record_bytes = try std.math.mul(usize, record_capacity, @sizeOf(evidence.Record));
         const cancel_offset = std.mem.alignForward(usize, record_bytes, @alignOf(cancellation.Entry));
-        const bytes = try std.math.add(usize, cancel_offset, try cancellation.Ledger.storageBytes(capacity));
+        const bytes = try std.math.add(usize, cancel_offset, try cancellation.Ledger.storageBytes(cancel_capacity));
         const mem = try sys.mapAnon(bytes);
         errdefer sys.unmap(mem);
         const records: [*]evidence.Record = @ptrCast(@alignCast(mem.ptr));
         const entries: [*]cancellation.Entry = @ptrCast(@alignCast(mem.ptr + cancel_offset));
-        const cancels = try cancellation.Ledger.init(entries[0..capacity]);
-        const journal = try live.Journal.init(directory, worker, capacity);
-        return .{ .recorder = evidence.Recorder.init(worker, records[0..capacity]), .cancels = cancels, .mem = mem, .fd = fd, .journal = journal };
+        const cancels = try cancellation.Ledger.init(entries[0..cancel_capacity]);
+        return .{ .recorder = evidence.Recorder.init(worker, records[0..record_capacity]), .cancels = cancels, .mem = mem };
+    }
+
+    /// Caller must own containment before init: creation itself publishes.
+    /// Only one staging record is retained; the independent ledger survives it.
+    pub fn initStreaming(directory: []const u8, worker: u32, cancel_capacity: u24, config: StreamConfig) !Trace {
+        var trace = try allocate(worker, 1, cancel_capacity);
+        errdefer sys.unmap(trace.mem);
+        trace.stream = try streaming.Journal.init(directory, worker, config.run_id orelse @splat(0), config.ring_bytes);
+        trace.stream_config = config;
+        trace.recorder.run_id = config.run_id;
+        if (config.run_id == null) trace.flag(2);
+        trace.publishRetained();
+        return trace;
     }
 
     pub inline fn record(self: *Trace, event: evidence.Event) ?u64 {
@@ -309,6 +344,7 @@ pub const Trace = struct {
         std.debug.assert(event.kind == .cancel_submitted and event.target_user_data != null);
         if (!self.recorder.enabled) return null;
         const sequence = std.math.add(u64, self.recorder.attempted, 1) catch {
+            self.recorder.sequence_exhausted = true;
             self.recorder.uncorrelated_cancels += 1;
             self.publishRetained();
             return null;
@@ -353,7 +389,7 @@ pub const Trace = struct {
     /// Called synchronously by the sole Stats writer. These are observations,
     /// not a healthy Boolean or proof of progress between observation points.
     pub fn health(self: *Trace, stats: *const @import("metrics.zig").Stats, phase: HealthPhase, error_name: ?[]const u8) void {
-        if (self.journal.fd < 0) return;
+        if (self.journal.fd < 0 and self.stream == null) return;
         self.healthAt(stats, phase, error_name, nowNs());
     }
 
@@ -363,8 +399,7 @@ pub const Trace = struct {
         self.publishRetained();
         const clock_fault = ns == null or (self.health_last_ns != null and ns.? < self.health_last_ns.?);
         if (clock_fault) {
-            self.journal.flag(2);
-            self.failed = true;
+            self.flag(2);
         }
         // Keep the last successful observation across failed reads, so a
         // regression after a failed read remains detectable as well.
@@ -386,23 +421,42 @@ pub const Trace = struct {
             ns.? - self.health_published_ns.? < self.health_period_ns)
         {
             self.health_suppressed = std.math.add(u64, self.health_suppressed, 1) catch {
-                self.journal.flag(1);
-                self.failed = true;
+                self.flag(1);
                 return;
             };
             return;
         }
         const sequence = std.math.add(u64, self.health_sequence, 1) catch {
-            self.journal.flag(1);
-            self.failed = true;
+            self.flag(1);
             return;
         };
-        self.journal.appendBounded(.{ .kind = "health", .version = 2, .period_ns = self.health_period_ns, .suppressed = self.health_suppressed, .waiting = self.health_waiting, .worker = self.recorder.worker, .sequence = sequence, .monotonic_ns = ns, .record_sequence = self.recorder.attempted, .phase = phase, .error_name = error_name, .counters = .{ .io_errors = stats.io_errors.get(), .stale_gen = stats.stale_gen.get(), .stale_free = stats.stale_free.get(), .bundle_desync = stats.bundle_desync.get(), .sq_full = stats.sq_full.get(), .cq_overflow = stats.cq_overflow.get() }, .scenario_counters = .{ .timeouts = stats.timeouts.get(), .peer_resets = stats.peer_resets.get(), .buf_exhausted = stats.buf_exhausted.get(), .zc_enomem = stats.zc_enomem.get() }, .progress = .{ .loop_iterations = stats.loop_iterations.get(), .enters = stats.enters.get(), .cqes = stats.cqes.get(), .bytes_up = stats.bytes_up.get(), .bytes_down = stats.bytes_down.get(), .conns_accepted = stats.conns_accepted.get(), .conns_closed = stats.conns_closed.get() } }, live.health_payload_bytes) catch {
+        self.publishHealth(.{ .kind = "health", .version = 2, .period_ns = self.health_period_ns, .suppressed = self.health_suppressed, .waiting = self.health_waiting, .worker = self.recorder.worker, .sequence = sequence, .monotonic_ns = ns, .record_sequence = self.recorder.attempted, .phase = phase, .error_name = error_name, .counters = .{ .io_errors = stats.io_errors.get(), .stale_gen = stats.stale_gen.get(), .stale_free = stats.stale_free.get(), .bundle_desync = stats.bundle_desync.get(), .sq_full = stats.sq_full.get(), .cq_overflow = stats.cq_overflow.get() }, .scenario_counters = .{ .timeouts = stats.timeouts.get(), .peer_resets = stats.peer_resets.get(), .buf_exhausted = stats.buf_exhausted.get(), .zc_enomem = stats.zc_enomem.get() }, .progress = .{ .loop_iterations = stats.loop_iterations.get(), .enters = stats.enters.get(), .cqes = stats.cqes.get(), .bytes_up = stats.bytes_up.get(), .bytes_down = stats.bytes_down.get(), .conns_accepted = stats.conns_accepted.get(), .conns_closed = stats.conns_closed.get() } }) catch {
             self.failed = true;
             return;
         };
         self.health_sequence = sequence;
         self.health_published_ns = ns;
+    }
+
+    fn flag(self: *Trace, bits: u64) void {
+        self.failed = true;
+        if (self.stream) |*stream| stream.flag(bits) else self.journal.flag(bits);
+    }
+
+    fn streamJson(self: *Trace, kind: streaming.Kind, value: anytype, comptime capacity: usize) !void {
+        errdefer self.flag(1);
+        var scratch: [capacity]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&scratch);
+        try std.json.Stringify.value(value, .{}, &writer);
+        _ = try self.stream.?.append(kind, writer.buffered());
+    }
+
+    fn publishHealth(self: *Trace, value: anytype) !void {
+        if (self.stream != null) {
+            try self.streamJson(.health, value, live.health_payload_bytes);
+        } else {
+            try self.journal.appendBounded(value, live.health_payload_bytes);
+        }
     }
 
     fn publish(self: *Trace, value: anytype) void {
@@ -412,13 +466,17 @@ pub const Trace = struct {
     }
 
     fn publishRetained(self: *Trace) void {
+        if (self.stream != null) {
+            self.publishStaging() catch self.flag(1);
+            return;
+        }
         if (self.journal.fd < 0) return; // in-memory fixtures / disabled owner
         if (!self.live_started) {
             // Worker sets run_id after init, before any setup/recording.
             self.publish(.{ .kind = "header", .schema = "zl4-live-evidence", .version = 1, .run_id = self.recorder.run_id, .worker = self.recorder.worker, .pid = linux.getpid(), .tid = linux.gettid(), .capacity = self.recorder.storage.len, .clock = "MONOTONIC" });
             self.live_started = true;
         }
-        if (!self.recorder.summary().loss_free) self.journal.flag(2);
+        if (!self.recorder.summary().loss_free) self.flag(2);
         while (self.published < self.recorder.used) : (self.published += 1) {
             const entry = self.recorder.records()[self.published];
             if (entry.event.snapshot_id) |id| {
@@ -433,7 +491,62 @@ pub const Trace = struct {
         }
     }
 
+    fn publishStaging(self: *Trace) !void {
+        if (!self.recorder.summary().loss_free) {
+            self.flag(2);
+            return; // No potentially blocking diagnostic I/O on the record path.
+        }
+        if (self.failed) return;
+        if (!self.live_started) {
+            const config = self.stream_config.?;
+            try self.streamJson(.metadata, .{ .kind = "header", .schema = "zl4-stream-evidence", .version = 2, .run_id = self.recorder.run_id, .worker = self.recorder.worker, .pid = linux.getpid(), .tid = linux.gettid(), .evidence_events = self.cancels.storage.len, .record_staging_capacity = 1, .pool_capacity = config.pool_capacity, .buffer_capacity = config.buffer_capacity, .slots = config.slots, .cancel_capacity = self.cancels.storage.len, .clock = "MONOTONIC" }, 16384);
+            self.live_started = true;
+        }
+        while (self.recorder.used != 0) {
+            const entry = self.recorder.records()[0];
+            if (entry.event.snapshot_id) |id| {
+                if (id >= self.snapshots.len) return error.InvalidSnapshot;
+                if (!self.snapshots_published[id]) {
+                    try self.streamJson(.snapshot, .{ .kind = "snapshot", .snapshot = self.snapshots[id] }, 16384);
+                    self.snapshots_published[id] = true;
+                }
+            }
+            var payload: [119]u8 = undefined;
+            const encoded = try codec.encode(entry, &payload);
+            _ = try self.stream.?.append(.record, encoded);
+            // Only the committed ring now owns the last copy. Reuse of ring
+            // bytes remains exclusively gated by the external durable ACK.
+            try self.recorder.consumePublished(1);
+        }
+    }
+
+    fn finishStreaming(self: *Trace) void {
+        defer {
+            if (self.failed) self.stream.?.flag(4);
+            self.stream.?.seal() catch {
+                self.failed = true;
+            };
+            self.stream.?.close() catch {
+                self.failed = true;
+                sys.err("worker {d}: stream source sync failed; not an archive witness", .{self.recorder.worker});
+            };
+            self.stream = null;
+            sys.unmap(self.mem);
+            self.mem = &.{};
+            self.recorder = .{};
+            self.cancels = .{};
+        }
+        if (self.recorder.sequence_exhausted)
+            sys.err("worker {d}: evidence sequence exhausted", .{self.recorder.worker});
+        self.publishRetained();
+        self.streamJson(.summary, .{ .kind = "summary", .summary = self.recorder.summary(), .sequence_exhausted = self.recorder.sequence_exhausted }, 16384) catch self.flag(1);
+    }
+
     pub fn finish(self: *Trace) void {
+        if (self.stream != null) {
+            self.finishStreaming();
+            return;
+        }
         if (self.fd < 0) return;
         defer {
             if (self.failed) self.journal.flag(4);
@@ -454,8 +567,8 @@ pub const Trace = struct {
         self.publish(.{ .kind = "summary", .summary = summary });
         if (!summary.loss_free) {
             self.failed = true;
-            sys.err("worker {d}: invalid evidence: dropped={d} clock_regressions={d} clock_failures={d} uncorrelated_cancels={d}", .{
-                summary.worker, summary.dropped, summary.clock_regressions, summary.clock_failures, summary.uncorrelated_cancels,
+            sys.err("worker {d}: invalid evidence: dropped={d} clock_regressions={d} clock_failures={d} uncorrelated_cancels={d} sequence_exhausted={}", .{
+                summary.worker, summary.dropped, summary.clock_regressions, summary.clock_failures, summary.uncorrelated_cancels, self.recorder.sequence_exhausted,
             });
         }
         var buffer: [8192]u8 = undefined;
@@ -471,6 +584,257 @@ pub const Trace = struct {
         }
     }
 };
+
+test "stream Trace transfers one staging record repeatedly without legacy history export" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    var path: [96]u8 = undefined;
+    const directory = try std.fmt.bufPrintZ(&path, "/tmp/zl4-trace-stream-{d}-{d}", .{ linux.getpid(), nowNs().? });
+    if (linux.errno(linux.mkdir(directory, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+    defer _ = linux.rmdir(directory);
+    var file_path: [160]u8 = undefined;
+    defer {
+        inline for (.{ "stream", "ack" }) |suffix| {
+            const name = std.fmt.bufPrintZ(&file_path, "{s}/worker-3.{s}", .{ directory, suffix }) catch unreachable;
+            _ = linux.unlink(name);
+        }
+    }
+    var trace = try Trace.initStreaming(directory, 3, 8, .{ .run_id = @splat(7), .ring_bytes = 65536, .pool_capacity = 32, .buffer_capacity = 64, .slots = 4 });
+    defer trace.finish();
+    try std.testing.expectEqual(@as(usize, 1), trace.recorder.storage.len);
+    try std.testing.expectEqual(@as(i32, -1), trace.fd);
+    try std.testing.expectEqual(@as(i32, -1), trace.journal.fd);
+    trace.snapshots[0] = .{ .worker = 3, .id = 0, .purpose = .setup };
+    for (0..100) |i| {
+        try std.testing.expectEqual(@as(?u64, i + 1), trace.record(.{ .kind = .completion, .snapshot_id = if (i < 2) 0 else null }));
+        try std.testing.expectEqual(@as(usize, 0), trace.recorder.used);
+    }
+    try std.testing.expectEqual(@as(u64, 100), trace.recorder.summary().recorded);
+    var output: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output);
+    try std.testing.expectError(error.IncompleteRetainedHistory, trace.recorder.serialize(&writer));
+    const stats = @import("metrics.zig").Stats{};
+    trace.health(&stats, .loop_entry, null);
+    try std.testing.expectEqual(@as(u64, 1), trace.health_sequence);
+    trace.finish();
+    try std.testing.expect(!trace.failed);
+    try std.testing.expect(trace.stream == null);
+    const source = try std.fmt.bufPrintZ(&file_path, "{s}/worker-3.stream", .{directory});
+    const rc = linux.openat(linux.AT.FDCWD, source, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.TestReadFailed;
+    const source_fd: i32 = @intCast(rc);
+    defer sys.closeFd(source_fd);
+    var bytes: [65536 + 64]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, linux.pread(source_fd, &bytes, bytes.len, 0));
+    try std.testing.expectEqualStrings("ZL4STRM2", bytes[0..8]);
+    try std.testing.expectEqual(@as(u64, 0), streaming.get(&bytes, 32));
+    try std.testing.expectEqual(@as(u64, 104), streaming.get(&bytes, 40));
+    try std.testing.expectEqual(@as(u64, 104), streaming.get(&bytes, 48));
+    try std.testing.expectEqual(@as(u64, 1), streaming.get(&bytes, 56));
+    const transport = @import("evidence_transport.zig");
+    const end = streaming.get(&bytes, 24);
+    var cursor: usize = 0;
+    var sequence: u64 = 0;
+    var records: u64 = 0;
+    while (cursor < end) {
+        const size = try transport.frameSize(@enumFromInt(streaming.get(&bytes, 64 + cursor + 24)), streaming.get(&bytes, 64 + cursor + 16));
+        const frame = try transport.decodeFrame(bytes[64 + cursor ..][0..size]);
+        sequence += 1;
+        try std.testing.expectEqual(sequence, frame.descriptor.sequence);
+        try std.testing.expectEqual(cursor, frame.descriptor.logical_start);
+        if (frame.kind == .record) {
+            records += 1;
+            const record = try codec.decode(frame.payload);
+            try std.testing.expectEqual(records, record.sequence);
+            try std.testing.expectEqual(@as(u32, 3), record.worker);
+            try std.testing.expectEqual(evidence.Kind.completion, record.event.kind);
+        } else {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame.payload, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            switch (frame.kind) {
+                .metadata => {
+                    try std.testing.expectEqual(@as(u64, 1), sequence);
+                    try std.testing.expectEqual(@as(usize, 14), row.count());
+                    try std.testing.expectEqualStrings("zl4-stream-evidence", row.get("schema").?.string);
+                    try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
+                    try std.testing.expectEqual(@as(i64, 1), row.get("record_staging_capacity").?.integer);
+                    try std.testing.expectEqual(@as(i64, 8), row.get("cancel_capacity").?.integer);
+                    try std.testing.expectEqual(@as(i64, 8), row.get("evidence_events").?.integer);
+                    try std.testing.expectEqual(@as(i64, 32), row.get("pool_capacity").?.integer);
+                    try std.testing.expectEqual(@as(i64, 64), row.get("buffer_capacity").?.integer);
+                    try std.testing.expectEqual(@as(i64, 4), row.get("slots").?.integer);
+                    try std.testing.expectEqual(@as(usize, 16), row.get("run_id").?.array.items.len);
+                },
+                .snapshot => {
+                    try std.testing.expectEqual(@as(u64, 2), sequence);
+                    try std.testing.expectEqual(@as(usize, 2), row.count());
+                    try std.testing.expectEqual(@as(i64, 0), row.get("snapshot").?.object.get("id").?.integer);
+                },
+                .health => {
+                    try std.testing.expectEqual(@as(u64, 103), sequence);
+                    try std.testing.expect(frame.payload.len <= live.health_payload_bytes);
+                    const fields = .{ "kind", "version", "period_ns", "suppressed", "waiting", "worker", "sequence", "monotonic_ns", "record_sequence", "phase", "error_name", "counters", "scenario_counters", "progress" };
+                    try std.testing.expectEqual(fields.len, row.count());
+                    inline for (fields) |field| try std.testing.expect(row.contains(field));
+                    try std.testing.expectEqual(@as(i64, 2), row.get("version").?.integer);
+                    try std.testing.expectEqual(@as(i64, 100), row.get("record_sequence").?.integer);
+                },
+                .summary => {
+                    try std.testing.expectEqual(@as(u64, 104), sequence);
+                    try std.testing.expectEqual(@as(usize, 3), row.count());
+                    try std.testing.expect(!row.get("sequence_exhausted").?.bool);
+                    try std.testing.expectEqual(@as(i64, 100), row.get("summary").?.object.get("recorded").?.integer);
+                    try std.testing.expect(row.get("summary").?.object.get("loss_free").?.bool);
+                },
+                .record => unreachable,
+            }
+        }
+        cursor += size;
+    }
+    try std.testing.expectEqual(end, cursor);
+    try std.testing.expectEqual(@as(u64, 100), records);
+    const legacy = try std.fmt.bufPrintZ(&file_path, "{s}/worker-3.jsonl", .{directory});
+    try std.testing.expectEqual(linux.E.NOENT, linux.errno(linux.openat(linux.AT.FDCWD, legacy, .{ .ACCMODE = .RDONLY }, 0)));
+}
+
+test "stream Trace preserves cancellation correlation independently of consumed history" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    var fixture = try StreamFixture.init();
+    defer fixture.deinit();
+    var trace = try Trace.initStreaming(fixture.directory(), 3, 1, .{ .run_id = @splat(7), .ring_bytes = 65536, .pool_capacity = 32, .buffer_capacity = 64, .slots = 4 });
+    defer trace.finish();
+    const first = trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = 123, .connection = 4, .generation = 5, .direction = 1 }, 13).?;
+    try std.testing.expectEqual(@as(u64, 1), first.sequence);
+    try std.testing.expectEqual(@as(usize, 0), trace.recorder.used);
+    for (0..50) |_| _ = trace.record(.{ .kind = .completion });
+    try std.testing.expectEqual(@as(?u64, 52), trace.cancelCompleted(first.token, -2, 0));
+    const next = trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = 456 }, 13).?;
+    try std.testing.expect(first.token != next.token);
+    try std.testing.expectEqual(@as(?u64, 54), trace.cancelCompleted(next.token, -114, 0));
+    const ring = &trace.stream.?.ring;
+    const transport = @import("evidence_transport.zig");
+    var start: u64 = 0;
+    var scratch: [transport.max_frame]u8 = undefined;
+    var found: usize = 0;
+    while (start < ring.published) {
+        const frame = try transport.decodeFrame(try ring.copyFrame(start, &scratch));
+        if (frame.kind == .record) {
+            const record = try codec.decode(frame.payload);
+            if (record.sequence == 1) try std.testing.expectEqual(@as(?u64, cancellation.userData(first.token, 13)), record.event.user_data);
+            if (record.event.kind == .cancel_completed) {
+                found += 1;
+                try std.testing.expectEqual(@as(?u64, if (found == 1) 123 else 456), record.event.target_user_data);
+                try std.testing.expectEqual(@as(?u64, if (found == 1) 1 else 53), record.event.cause_sequence);
+            }
+        }
+        start = frame.descriptor.logical_end;
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
+    trace.finish();
+    try std.testing.expect(!trace.failed);
+}
+
+const StreamFixture = struct {
+    path: [96]u8,
+    len: usize,
+    fn init() !StreamFixture {
+        var fixture: StreamFixture = undefined;
+        const name = try std.fmt.bufPrintZ(&fixture.path, "/tmp/zl4-trace-fault-{d}-{d}", .{ linux.getpid(), nowNs().? });
+        fixture.len = name.len;
+        if (linux.errno(linux.mkdir(name, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+        return fixture;
+    }
+    fn directory(self: *const StreamFixture) [:0]const u8 {
+        return self.path[0..self.len :0];
+    }
+    fn deinit(self: *const StreamFixture) void {
+        var path: [160]u8 = undefined;
+        inline for (.{ "stream", "ack" }) |suffix| {
+            const name = std.fmt.bufPrintZ(&path, "{s}/worker-3.{s}", .{ self.directory(), suffix }) catch unreachable;
+            _ = linux.unlink(name);
+        }
+        _ = linux.rmdir(self.directory());
+    }
+};
+
+test "stream Trace overflow keeps unpublished staging and never reuses unacknowledged bytes" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    var fixture = try StreamFixture.init();
+    defer fixture.deinit();
+    var trace = try Trace.initStreaming(fixture.directory(), 3, 1, .{ .run_id = @splat(7), .ring_bytes = 65536, .pool_capacity = 32, .buffer_capacity = 64, .slots = 4 });
+    defer trace.finish();
+    var count: u64 = 0;
+    while (!trace.failed and count < 1000) : (count += 1) _ = trace.record(.{ .kind = .completion });
+    try std.testing.expect(trace.failed);
+    try std.testing.expectEqual(@as(usize, 1), trace.recorder.used);
+    try std.testing.expectEqual(count, trace.recorder.records()[0].sequence);
+    try std.testing.expectEqual(count - 1, trace.recorder.consumed);
+    try std.testing.expectEqual(@as(u64, 0), trace.stream.?.ring.ack_end);
+    try std.testing.expectEqual(@as(u64, 1), streaming.get(trace.stream.?.mem, 32));
+    const end = trace.stream.?.ring.published;
+    var retained: [65536]u8 = undefined;
+    @memcpy(&retained, trace.stream.?.ring.storage);
+    _ = trace.record(.{ .kind = .worker_stopped });
+    try std.testing.expectEqual(@as(u64, 1), trace.recorder.dropped);
+    try std.testing.expectEqual(end, trace.stream.?.ring.published);
+    try std.testing.expectEqualSlices(u8, &retained, trace.stream.?.ring.storage);
+    trace.finish();
+    trace.finish();
+    try std.testing.expect(trace.failed);
+    try std.testing.expect(trace.stream == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.mem.len);
+    try std.testing.expectEqual(@as(usize, 0), trace.cancels.storage.len);
+}
+
+test "stream Trace missing provenance recorder faults and health encoding fail closed" {
+    if (@import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    for (0..6) |case| {
+        var fixture = try StreamFixture.init();
+        defer fixture.deinit();
+        var trace = try Trace.initStreaming(fixture.directory(), 3, 1, .{ .run_id = if (case == 0) null else @splat(7), .ring_bytes = 65536, .pool_capacity = 32, .buffer_capacity = 64, .slots = 4 });
+        defer trace.finish();
+        const before = trace.stream.?.ring.published;
+        switch (case) {
+            0 => {
+                try std.testing.expect(trace.recorder.run_id == null);
+                try std.testing.expectEqual(@as(u64, 0), before);
+                _ = trace.record(.{ .kind = .worker_ready });
+            },
+            1 => {
+                _ = trace.recorder.record(null, .{ .kind = .worker_ready });
+                const stats = @import("metrics.zig").Stats{};
+                trace.health(&stats, .loop_entry, null);
+            },
+            2 => {
+                trace.recorder.attempted = std.math.maxInt(u64);
+                try std.testing.expectEqual(@as(?u64, null), trace.record(.{ .kind = .worker_ready }));
+                try std.testing.expect(trace.recorder.sequence_exhausted);
+            },
+            3 => {
+                const stats = @import("metrics.zig").Stats{};
+                const long: [2048]u8 = @splat('x');
+                trace.health(&stats, .copy_error, &long);
+                try std.testing.expectEqual(@as(u64, 0), trace.health_sequence);
+            },
+            4 => {
+                const stats = @import("metrics.zig").Stats{};
+                trace.healthAt(&stats, .loop_entry, null, null);
+            },
+            else => {
+                trace.recorder.attempted = std.math.maxInt(u64);
+                try std.testing.expectEqual(@as(?Trace.CancelSubmission, null), trace.cancelSubmitted(.{ .kind = .cancel_submitted, .target_user_data = 123 }, 13));
+                try std.testing.expect(trace.recorder.sequence_exhausted);
+            },
+        }
+        try std.testing.expect(trace.failed);
+        try std.testing.expectEqual(before, trace.stream.?.ring.published);
+        try std.testing.expect(streaming.get(trace.stream.?.mem, 32) & (if (case == 3) @as(u64, 1) else @as(u64, 2)) != 0);
+        trace.finish();
+        trace.finish();
+        try std.testing.expect(trace.failed);
+        try std.testing.expect(trace.stream == null);
+    }
+}
 
 test "startup provenance exports one exclusive sidecar with independent memlock readback" {
     if (@import("builtin").os.tag != .linux or !enabled) return error.SkipZigTest;

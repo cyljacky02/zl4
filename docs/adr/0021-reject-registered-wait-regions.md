@@ -18,7 +18,7 @@ tags, is in
    path**: one 24-byte `struct io_uring_getevents_arg` uaccess plus one
    16-byte `get_timespec64` copy-and-validate per enter. zl4 never takes
    that path. The loop's wait is `submit_and_wait(1)`
-   (`src/worker.zig:795`), which enters with `argp = NULL` and no
+   (`src/worker.zig:805`), which enters with `argp = NULL` and no
    `EXT_ARG`; the kernel's non-EXT_ARG argument handling is, in its
    entirety, `ext_arg->sig = argp; return 0;`, and a NULL sig skips the
    sigmask work in `io_cqring_wait` too. The timeout that would live in a

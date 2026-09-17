@@ -28,8 +28,17 @@ class ProxyCadenceTests(unittest.TestCase):
         if any(not path.exists() for path in paths):
             self.skipTest("proxy producer sources are not beside this decoder copy")
         producer, live, main, worker = [path.read_text(encoding="utf-8") for path in paths]
-        emitted = re.search(r'appendBounded\(\.\{ \.kind = "health".*?\}, live\.health_payload_bytes\)',
+        emitted = re.search(r'publishHealth\(\.\{ \.kind = "health".*?\}\)',
                             producer, re.S)
+        dispatch = re.search(r'fn publishHealth\(.*?\n    \}', producer, re.S)
+        self.assertIsNotNone(dispatch)
+        self.assertIn('try self.journal.appendBounded(value, live.health_payload_bytes);', dispatch.group())
+        self.assertIn('try self.streamJson(.health, value, live.health_payload_bytes);', dispatch.group())
+        bounded = re.search(r'fn streamJson\(.*?\n    \}', producer, re.S)
+        self.assertIsNotNone(bounded)
+        self.assertIn('var scratch: [capacity]u8', bounded.group())
+        self.assertIn('std.Io.Writer.fixed(&scratch)', bounded.group())
+        self.assertIn('try self.stream.?.append(kind, writer.buffered())', bounded.group())
         self.assertIsNotNone(emitted)
         depth, keys = 0, set()
         for token in re.finditer(r'\{|\}|\.([a-z_]+)\s*=', emitted.group()):

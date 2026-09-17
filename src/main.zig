@@ -27,7 +27,8 @@ const USAGE =
     \\  -h, --help            this message
     \\
 ++ (if (wrk.evidence_enabled)
-    \\  --evidence-dir <dir>  existing fresh directory for per-worker JSONL evidence
+    \\  --evidence-dir <dir>  existing fresh directory for per-worker evidence
+    \\  --evidence-stream-bytes <N>  opt-in bounded live transport (65536..268435456, multiple of 8)
     \\
 else
     "");
@@ -47,6 +48,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var workers_override: u32 = 0;
     var evidence_dir: ?[]const u8 = null;
     var health_period_ns: u64 = 0;
+    var stream_bytes: usize = 0;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -78,6 +80,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (eq(a, "--health-period-ns")) {
             health_period_ns = parseHealthPeriod(wrk.evidence_enabled, health_period_ns, args.next()) catch {
                 sys.err("--health-period-ns requires an evidence build and one positive u64 argument (no duplicates)", .{});
+                return 2;
+            };
+        } else if (eq(a, "--evidence-stream-bytes")) {
+            stream_bytes = parseStreamBytes(wrk.evidence_enabled, stream_bytes, args.next()) catch {
+                sys.err("--evidence-stream-bytes requires an evidence build and one aligned byte capacity in [65536,268435456] (no duplicates)", .{});
                 return 2;
             };
         } else if (eq(a, "-w") or eq(a, "--workers")) {
@@ -119,7 +126,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, &cfg, evidence_dir, health_period_ns, init.environ) catch |e| {
+    run(gpa, &cfg, evidence_dir, health_period_ns, stream_bytes, init.environ) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -261,6 +268,16 @@ test "health period option requires unique positive decimal u64 and evidence" {
     try std.testing.expectError(error.InvalidHealthPeriod, parseHealthPeriod(false, 0, "1"));
 }
 
+test "stream byte option is evidence-only bounded aligned and unique" {
+    try std.testing.expectEqual(@as(usize, 65536), try parseStreamBytes(true, 0, "65536"));
+    try std.testing.expectEqual(@as(usize, 256 << 20), try parseStreamBytes(true, 0, "268435456"));
+    inline for (.{ "", "0", "65535", "65537", "268435464", "-65536", "+65536", "65_536", "18446744073709551616" }) |value|
+        try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 0, value));
+    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 0, null));
+    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(true, 65536, "65536"));
+    try std.testing.expectError(error.InvalidStreamBytes, parseStreamBytes(false, 0, "65536"));
+}
+
 fn parseHealthPeriod(evidence_enabled: bool, previous: u64, text: ?[]const u8) !u64 {
     if (!evidence_enabled or previous != 0) return error.InvalidHealthPeriod;
     const value = text orelse return error.InvalidHealthPeriod;
@@ -271,7 +288,13 @@ fn parseHealthPeriod(evidence_enabled: bool, previous: u64, text: ?[]const u8) !
     return period;
 }
 
-fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, health_period_ns: u64, environ: std.process.Environ) !void {
+fn parseStreamBytes(evidence_enabled: bool, previous: usize, text: ?[]const u8) !usize {
+    const bytes = parseHealthPeriod(evidence_enabled, previous, text) catch return error.InvalidStreamBytes;
+    if (bytes < 65536 or bytes > 256 << 20 or bytes % 8 != 0) return error.InvalidStreamBytes;
+    return @intCast(bytes);
+}
+
+fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, health_period_ns: u64, stream_bytes: usize, environ: std.process.Environ) !void {
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)
@@ -332,6 +355,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, h
         .stats = stats,
         .evidence_dir = evidence_dir,
         .health_period_ns = if (comptime wrk.evidence_enabled) health_period_ns else {},
+        .evidence_stream_bytes = if (comptime wrk.evidence_enabled) stream_bytes else {},
         .run_id = run_id,
         .creator_gate = if (comptime wrk.evidence_enabled) &gate else {},
     };
@@ -351,7 +375,10 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8, h
     // --- workers ------------------------------------------------------------
     summarise(cfg);
     if (wrk.evidence_enabled) {
-        sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
+        if (stream_bytes == 0)
+            sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? })
+        else
+            sys.info("evidence: stream=2 ring_bytes_per_worker={d} staging_records=1 directory={s}; external archive ACK and final witness required", .{ stream_bytes, evidence_dir.? });
         try writeEvidenceConfig(evidence_dir.?, cfg, run_id);
     }
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
