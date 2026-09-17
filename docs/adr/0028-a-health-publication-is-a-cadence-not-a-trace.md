@@ -195,7 +195,7 @@ configuration `:2162`. `:2170` runs the post-work hold before finish.
 bounded poll observations until collector-owned EOF.
 
 The proxy producer: `src/main.zig:80-84` accepts the evidence-only cadence;
-`parseHealthPeriod` at `:281-289` validates it and `:357` passes it into Shared.
+`parseHealthPeriod` at `:271-279` validates it and `:347` passes it into Shared.
 `src/worker.zig:136` is evidence-only storage and `:341` configures Trace.
 `src/evidence_linux.zig:398-439` is the health publication path, including observed
 clock faults, suppression, notable frames and the version-2 echo. `:454-460`

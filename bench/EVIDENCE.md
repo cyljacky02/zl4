@@ -252,7 +252,13 @@ transport wrap, normal summary drain after socket EOF, and SIGKILL between a raw
 cancel CQE record and its correlated event. The fixture generates Records; it
 does not execute io_uring operations or a validation workload. Its pacing is
 test-only, never a wait added to proxy recording. Both fixture cases explicitly
-skip off Linux; they have not executed on this Windows host.
+skip off Linux; they have not executed on this Windows host. The same build step
+also supplies actual evidence-enabled and ordinary proxy executables to public
+CLI tests. These check capacity/duplicate/disabled-build rejection and observe
+Worker-selected source artifacts at a nondefault capacity and in legacy mode.
+Transport selection precedes ring setup: these assertions do not credit an
+unavailable ring as successful proxy startup or workload execution. They replace
+the private stream-option parser test and also remain unexecuted on Windows.
 
 The default live journal and retained recorder still have the limits documented
 above. Independent containment, writer-quiescence-based final witnessing and

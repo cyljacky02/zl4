@@ -162,14 +162,31 @@ pub fn build(b: *std.Build) void {
     const live_stream_step = b.step("test-live-stream", "Run actual Linux Trace/archive interoperability (explicit skips off Linux)");
     live_stream_step.dependOn(&live_stream_interop.step);
     test_step.dependOn(live_stream_step);
-    const stream_option_module = b.createModule(.{
+    const stream_proxy_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
-        .target = b.graph.host,
+        .target = stream_driver_target,
         .optimize = optimize,
     });
-    stream_option_module.addOptions("build_options", exe_options);
-    const stream_option_tests = b.addTest(.{ .root_module = stream_option_module, .filters = &.{"stream byte option"} });
-    evidence_test_step.dependOn(&b.addRunArtifact(stream_option_tests).step);
+    stream_proxy_module.addOptions("build_options", stream_driver_options);
+    const stream_proxy = b.addExecutable(.{ .name = "stream-cli-evidence-proxy", .root_module = stream_proxy_module });
+    const plain_proxy_options = b.addOptions();
+    plain_proxy_options.addOption(u8, "experimental_zc_slots", 4);
+    plain_proxy_options.addOption(u24, "evidence_events", 0);
+    const plain_proxy_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = stream_driver_target,
+        .optimize = optimize,
+    });
+    plain_proxy_module.addOptions("build_options", plain_proxy_options);
+    const plain_proxy = b.addExecutable(.{ .name = "stream-cli-plain-proxy", .root_module = plain_proxy_module });
+    test_compile_step.dependOn(&stream_proxy.step);
+    test_compile_step.dependOn(&plain_proxy.step);
+    const stream_cli_tests = b.addSystemCommand(&.{ python, "-B" });
+    stream_cli_tests.addFileArg(b.path("bench/collect/test_stream_cli.py"));
+    stream_cli_tests.addArtifactArg(stream_proxy);
+    stream_cli_tests.addArtifactArg(plain_proxy);
+    stream_cli_tests.has_side_effects = true;
+    live_stream_step.dependOn(&stream_cli_tests.step);
     const containment_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/attempt_containment.zig"),
         .target = b.graph.host,
