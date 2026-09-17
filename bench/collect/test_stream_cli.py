@@ -70,15 +70,30 @@ class StreamCliTests(unittest.TestCase):
                                   stderr=subprocess.PIPE, env=env) as process:
                 try:
                     deadline = time.monotonic() + 10
-                    header = b''
-                    while time.monotonic() < deadline:
-                        if selected.exists():
+                    def read_header():
+                        try:
                             with selected.open('rb') as source:
-                                header = source.read(64)
-                            magic = b'ZL4STRM2' if capacity is not None else b'ZL4LIVE1'
-                            if len(header) == 64 and header[:8] == magic:
+                                return source.read(64)
+                        except FileNotFoundError:
+                            return b''
+
+                    header = b''
+                    magic = b'ZL4STRM2' if capacity is not None else b'ZL4LIVE1'
+                    while time.monotonic() < deadline:
+                        header = read_header()
+                        # Both producers write magic BEFORE version/capacity.
+                        # Seeing magic alone is not initialization readiness.
+                        if len(header) == 64 and header[:8] == magic:
+                            if capacity is not None:
+                                ready = struct.unpack_from('<QQ', header, 8) == (2, capacity)
+                            else:
+                                ready = struct.unpack_from('<Q', header, 8)[0] == 1
+                            if ready:
                                 break
                         if process.poll() is not None:
+                            # Creation may have happened after our preceding
+                            # read, followed immediately by failed ring setup.
+                            header = read_header()
                             break
                         time.sleep(.005)
                     self.assertEqual(header[:8], b'ZL4STRM2' if capacity is not None else b'ZL4LIVE1',
