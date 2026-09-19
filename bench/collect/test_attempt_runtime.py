@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -67,6 +68,162 @@ class NativeOwnedLaunchTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertEqual((fake / "cgroup.kill").read_text(), "")
 
+    def require_native(self):
+        result = self.run_target('pass')
+        if result.outcome == 'bootstrap':
+            self.skipTest('ordinary native containment unavailable; not executed')
+        self.assertEqual(result.outcome, 'natural')
+
+    def test_handoff_is_closed_read_only_envelope_before_publication(self):
+        self.require_native()
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "envelope.json"
+            before = time.monotonic_ns()
+            result = run_contained(Path(os.environ["ZL4_CONTAINMENT_HELPER"]), Path(os.environ["ZL4_CONTAINMENT_CGROUP"]), 2_000_000_000, [sys.executable, "-c", f"""
+import errno, fcntl, json, os, pathlib, stat, time
+assert stat.S_ISFIFO(os.fstat(198).st_mode)
+assert fcntl.fcntl(198, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+raw = os.read(198, 513)
+assert len(raw) <= 512 and raw.endswith(b'\\n') and raw.count(b'\\n') == 1
+assert os.read(198, 1) == b''
+try:
+    os.write(198, b'x')
+except OSError as exc:
+    assert exc.errno == errno.EBADF
+else:
+    raise AssertionError('envelope writable')
+e = json.loads(raw)
+assert set(e) == {{'version', 'start_ns', 'deadline_ns', 'primary_pid', 'guardian_pid'}}
+assert all(type(v) is int for v in e.values())
+assert e['version'] == 1 and e['primary_pid'] == os.getppid()
+assert e['deadline_ns'] - e['start_ns'] == 2_000_000_000
+assert {before} <= e['start_ns'] <= time.monotonic_ns() < e['deadline_ns']
+children = pathlib.Path(f'/proc/{{os.getppid()}}/task/{{os.getppid()}}/children').read_text().split()
+assert str(e['guardian_pid']) in children and e['guardian_pid'] != os.getpid()
+for name in os.listdir('/proc/self/fd'):
+    descriptor = int(name)
+    if descriptor <= 2 or descriptor == 198:
+        continue
+    try:
+        os.fstat(descriptor)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError(f'unrelated descriptor {{descriptor}} inherited')
+pathlib.Path({str(marker)!r}).write_bytes(raw)
+"""], handoff=True, namespace_fd=None)
+            self.assertEqual(result.outcome, "natural")
+            envelope = json.loads(marker.read_bytes())
+            self.assertEqual(envelope["start_ns"], result.start_ns)
+            self.assertEqual(envelope["deadline_ns"], result.deadline_ns)
+
+    def test_collector_consumes_native_envelope_without_renewal(self):
+        self.require_native()
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'collector.json'
+            module_dir = str(Path(__file__).resolve().parent)
+            cgroup = os.environ['ZL4_CONTAINMENT_CGROUP']
+            result = run_contained(Path(os.environ['ZL4_CONTAINMENT_HELPER']), Path(cgroup),
+                                   2_000_000_000, [sys.executable, '-B', '-c', f'''
+import dataclasses, json, pathlib, sys
+sys.path.insert(0, {module_dir!r})
+from attempt_runtime import AttemptEnvelope
+envelope = AttemptEnvelope.inherit({cgroup!r}, 2_000_000_000)
+assert envelope.cutoff(envelope.deadline_ns + 1000000000) == envelope.deadline_ns
+try:
+    envelope.deadline_ns += 1000000000
+except dataclasses.FrozenInstanceError:
+    pass
+else:
+    raise AssertionError('collector renewed immutable envelope')
+pathlib.Path({str(marker)!r}).write_text(json.dumps(envelope.observation()))
+envelope.close()
+try:
+    envelope.check()
+except RuntimeError:
+    pass
+else:
+    raise AssertionError('closed collector capability accepted')
+'''], handoff=True)
+            self.assertEqual(result.outcome, 'natural')
+            observation = json.loads(marker.read_text())
+            self.assertEqual(observation['start_ns'], result.start_ns)
+            self.assertEqual(observation['deadline_ns'], result.deadline_ns)
+            self.assertEqual(observation['finality'], 'unestablished')
+
+    def test_handoff_preserves_external_user_namespace_handle(self):
+        self.require_native()
+        import fcntl
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "namespace-observed"
+            source = os.open("/proc/self/ns/user", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                identity = os.fstat(source)
+                result = run_contained(Path(os.environ["ZL4_CONTAINMENT_HELPER"]), Path(os.environ["ZL4_CONTAINMENT_CGROUP"]), 2_000_000_000, [sys.executable, "-c", f"""
+import fcntl, os, pathlib
+assert fcntl.ioctl(199, 0xb703) == 0x10000000
+s = os.fstat(199)
+assert (s.st_dev, s.st_ino) == ({identity.st_dev}, {identity.st_ino})
+assert os.read(198, 512).endswith(b'\\n') and os.read(198, 1) == b''
+pathlib.Path({str(marker)!r}).write_text('observed')
+"""], handoff=True, namespace_fd=source)
+                self.assertEqual(result.outcome, "natural")
+                self.assertEqual(marker.read_text(), "observed")
+                self.assertEqual(fcntl.ioctl(source, 0xb703), 0x10000000)
+            finally:
+                os.close(source)
+
+    def test_collector_reference_does_not_cross_descendant_exec(self):
+        self.require_native()
+        module_dir = str(Path(__file__).resolve().parent)
+        cgroup = os.environ['ZL4_CONTAINMENT_CGROUP']
+        descendant = "import errno,os;\ntry: os.fstat(199)\nexcept OSError as e: assert e.errno == errno.EBADF\nelse: raise AssertionError('host reference leaked into actor')"
+        source = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            result = run_contained(Path(os.environ['ZL4_CONTAINMENT_HELPER']), Path(cgroup),
+                                   2_000_000_000, [sys.executable, '-B', '-c', f'''
+import errno, fcntl, os, sys
+sys.path.insert(0, {module_dir!r})
+from attempt_runtime import AttemptEnvelope
+envelope = AttemptEnvelope.inherit({cgroup!r}, 2_000_000_000, namespace_fd=199)
+assert fcntl.ioctl(envelope.namespace_fd, 0xb703) == 0x10000000
+pid = os.fork()
+if pid == 0:
+    os.execvpe(sys.executable, [sys.executable, '-B', '-c', {descendant!r}], os.environ)
+assert os.waitpid(pid, 0)[1] == 0
+assert fcntl.ioctl(envelope.namespace_fd, 0xb703) == 0x10000000
+envelope.close()
+try:
+    os.fstat(199)
+except OSError as exc:
+    assert exc.errno == errno.EBADF
+else:
+    raise AssertionError('reference retained after collector close')
+'''], handoff=True, namespace_fd=source)
+            self.assertEqual(result.outcome, 'natural')
+        finally:
+            os.close(source)
+
+    def test_invalid_namespace_is_not_admitted(self):
+        probe = self.run_target("pass")
+        if probe.outcome == "bootstrap":
+            self.skipTest("native containment capability unavailable; target not admitted")
+        self.assertEqual(probe.outcome, "natural")
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "must-not-publish"
+            ordinary = Path(directory) / "writable"
+            ordinary.write_bytes(b'not a namespace')
+            for path, mode in ((ordinary, os.O_RDWR), ("/proc/self/ns/mnt", os.O_RDONLY)):
+                source = os.open(path, mode | os.O_CLOEXEC)
+                try:
+                    result = run_contained(Path(os.environ["ZL4_CONTAINMENT_HELPER"]), Path(os.environ["ZL4_CONTAINMENT_CGROUP"]), 2_000_000_000, [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('bad')"], handoff=True, namespace_fd=source)
+                    self.assertEqual(result.outcome, "bootstrap")
+                    self.assertIsNone(result.target_status)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(ordinary.read_bytes(), b'not a namespace')
+                finally:
+                    os.close(source)
+
     def test_real_natural_exit(self):
         result = self.run_target("pass")
         if result.outcome == "bootstrap":
@@ -117,6 +274,30 @@ class NativeOwnedLaunchTests(unittest.TestCase):
             self.skipTest("native containment capability unavailable; target not admitted")
         self.assertEqual(result.outcome, "descendants")
         self.assertTrue(result.kill_requested)
+
+
+    def test_rejects_duplicate_or_invalid_handoff_options_before_admission(self):
+        probe = self.run_target("pass")
+        if probe.outcome == "bootstrap":
+            self.skipTest("native containment capability unavailable; target not admitted")
+        self.assertEqual(probe.outcome, "natural")
+        with tempfile.TemporaryDirectory() as directory, open("/proc/self/ns/user", "rb") as namespace:
+            marker = Path(directory) / "must-not-publish"
+            source = str(namespace.fileno())
+            for options in (["--handoff", "--handoff"], ["--namespace-fd", source],
+                            ["--handoff", "--namespace-fd", source, "--namespace-fd", source],
+                            *(["--handoff", "--namespace-fd", value] for value in
+                              ("0", "2", "128", "-1", "+3", "3.0", " 3", "true", "999999999999"))):
+                with self.subTest(options=options):
+                    child = subprocess.run([os.environ["ZL4_CONTAINMENT_HELPER"], "--cgroup", os.environ["ZL4_CONTAINMENT_CGROUP"],
+                                            "--budget-ns", "2000000000", *options, "--", sys.executable,
+                                            "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('bad')"],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                                           pass_fds=(namespace.fileno(),))
+                    result = parse_observation(child.stdout, child.returncode)
+                    self.assertEqual(result.outcome, "bootstrap")
+                    self.assertIsNone(result.target_status)
+                    self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

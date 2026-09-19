@@ -1,4 +1,4 @@
-"""Standalone native owned-launch adapter; not yet wired into acquisition.
+"""Native owned-launch adapter for the acquisition collector.
 
 Invoke before ANY collector/store publication. The helper, not this wrapper,
 sets the one CLOCK_MONOTONIC envelope. Its result is a bounded observation,
@@ -8,12 +8,140 @@ trusted native helper. No provisioning, shell command or migration fallback.
 Targets must not escape the domain or attack same-UID authorities.
 """
 from dataclasses import dataclass
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import stat
+import time
 from typing import Sequence
+
+
+ENVELOPE_FD = 198
+NAMESPACE_FD = 199
+
+
+@dataclass(frozen=True, init=False)
+class AttemptEnvelope:
+    """Consumed native bootstrap IPC; cooperative checks, not deadline authority.
+
+    The two native processes enforce expiry independently of this object and
+    all collector I/O. Inherited pipe ownership is a trusted-launch protocol,
+    not authentication against malicious same-UID processes. This instance
+    cannot be transferred to another process or renew its absolute deadline.
+    """
+    start_ns: int
+    deadline_ns: int
+    primary_pid: int
+    guardian_pid: int
+    pid: int
+    cgroup: Path
+    peers: list
+    namespace_fd: int | None
+
+    def __init__(self, value, cgroup):
+        for name in ('start_ns', 'deadline_ns', 'primary_pid', 'guardian_pid'):
+            object.__setattr__(self, name, value[name])
+        object.__setattr__(self, 'pid', os.getpid())
+        object.__setattr__(self, 'cgroup', Path(cgroup))
+        object.__setattr__(self, 'peers', [])
+        object.__setattr__(self, 'namespace_fd', None)
+        try:
+            for pid in (self.primary_pid, self.guardian_pid):
+                self.peers.append(os.pidfd_open(pid))
+            self.check()
+            # This is a corroborating admission observation, not the mechanism
+            # that contains the process: clone3 created it in this domain.
+            if str(self.pid) not in (self.cgroup / 'cgroup.procs').read_text().splitlines():
+                raise RuntimeError('collector not in its supplied attempt domain')
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def inherit(cls, cgroup, budget_ns, *, namespace_fd=None):
+        """Consume bootstrap IPC and own the optional collector-only reference.
+
+        The namespace crosses exactly one exec boundary. Clear inheritability
+        before any actor launch, and retain ownership until close, including
+        cleanup on a rejected envelope. It is never a proxy capability.
+        """
+        if sys.platform != 'linux':
+            raise RuntimeError('contained acquisition requires Linux native bootstrap')
+        if namespace_fd is not None and (type(namespace_fd) is not int or namespace_fd != NAMESPACE_FD):
+            raise ValueError('native namespace descriptor required')
+        import fcntl
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate native envelope field')
+                result[key] = value
+            return result
+        try:
+            with ExitStack() as references:
+                if namespace_fd is not None:
+                    os.fstat(namespace_fd)
+                    references.callback(os.close, namespace_fd)
+                    os.set_inheritable(namespace_fd, False)
+                    if fcntl.ioctl(namespace_fd, 0xb703) != 0x10000000:
+                        raise ValueError('host reference is not a user namespace')
+                with os.fdopen(ENVELOPE_FD, 'rb', buffering=0) as pipe:
+                    if (not stat.S_ISFIFO(os.fstat(pipe.fileno()).st_mode) or
+                            fcntl.fcntl(pipe.fileno(), fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY):
+                        raise ValueError('native envelope pipe required')
+                    os.set_blocking(pipe.fileno(), False)
+                    data = os.read(pipe.fileno(), 513)
+                    if len(data) > 512 or not data.endswith(b'\n') or os.read(pipe.fileno(), 1):
+                        raise ValueError('incomplete native envelope')
+                value = json.loads(data, object_pairs_hook=unique)
+                fields = {'version', 'start_ns', 'deadline_ns', 'primary_pid', 'guardian_pid'}
+                if (not isinstance(value, dict) or set(value) != fields or
+                        any(type(v) is not int for v in value.values()) or value['version'] != 1 or
+                        type(budget_ns) is not int or
+                        not 0 <= value['start_ns'] < value['deadline_ns'] <= 2**64 - 1 or
+                        value['deadline_ns'] - value['start_ns'] != budget_ns or
+                        not 0 < value['primary_pid'] < 2**31 or not 0 < value['guardian_pid'] < 2**31 or
+                        value['primary_pid'] == value['guardian_pid']):
+                    raise ValueError('invalid native attempt envelope')
+                envelope = cls(value, cgroup)
+                object.__setattr__(envelope, 'namespace_fd', namespace_fd)
+                references.pop_all()  # ownership transferred to envelope.close
+                return envelope
+        except (OSError, ValueError) as exc:
+            raise RuntimeError('contained acquisition native bootstrap unavailable: ' + str(exc)) from exc
+
+    def check(self):
+        import select
+        if (os.getpid() != self.pid or os.getppid() != self.primary_pid or
+                len(self.peers) != 2 or time.monotonic_ns() >= self.deadline_ns):
+            raise RuntimeError('contained acquisition authority absent or expired')
+        poll = select.poll()
+        for peer in self.peers:
+            poll.register(peer, select.POLLIN)
+        if poll.poll(0):
+            raise RuntimeError('contained acquisition authority exited')
+
+    def cutoff(self, proposed_ns):
+        self.check()
+        return min(proposed_ns, self.deadline_ns)
+
+    def observation(self):
+        self.check()
+        return {'version': 1, 'start_ns': self.start_ns, 'deadline_ns': self.deadline_ns,
+                'primary_pid': self.primary_pid, 'guardian_pid': self.guardian_pid,
+                'collector_pid': self.pid, 'finality': 'unestablished'}
+
+    def close(self):
+        for peer in self.peers:
+            os.close(peer)
+        self.peers.clear()
+        if self.namespace_fd is not None:
+            descriptor = self.namespace_fd
+            object.__setattr__(self, 'namespace_fd', None)
+            os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -83,7 +211,8 @@ def parse_observation(data: bytes, returncode: int) -> LaunchObservation:
     return LaunchObservation(**{k: v for k, v in value.items() if k != "version"})
 
 
-def run_contained(helper: Path, cgroup: Path, budget_ns: int, argv: Sequence[str]) -> LaunchObservation:
+def run_contained(helper: Path, cgroup: Path, budget_ns: int, argv: Sequence[str], *,
+                  handoff=False, namespace_fd=None) -> LaunchObservation:
     """One real helper invocation; no retry or envelope extension on failure.
 
     Native kill acknowledgement and subtree observation remain separate. This
@@ -105,8 +234,18 @@ def run_contained(helper: Path, cgroup: Path, budget_ns: int, argv: Sequence[str
         raise ValueError("invalid target argv")
     # Targets cannot inherit this pipe: the native gate closes management FDs
     # and redirects stdio before exec. No caller-provided success predicate.
-    command = [str(helper), "--cgroup", str(cgroup), "--budget-ns", str(budget_ns), "--", *argv]
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True) as process:
+    if type(handoff) is not bool:
+        raise ValueError('handoff must be Boolean')
+    if namespace_fd is not None and (not handoff or type(namespace_fd) is not int or not 3 <= namespace_fd <= 127):
+        raise ValueError('namespace handoff requires an explicit FD in [3,127]')
+    command = [str(helper), "--cgroup", str(cgroup), "--budget-ns", str(budget_ns)]
+    if handoff:
+        command.append('--handoff')
+    if namespace_fd is not None:
+        command.extend(['--namespace-fd', str(namespace_fd)])
+    command.extend(['--', *argv])
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          close_fds=True, pass_fds=() if namespace_fd is None else (namespace_fd,)) as process:
         assert process.stdout is not None
         data = process.stdout.read(513)
         code = process.wait()

@@ -1,4 +1,4 @@
-//! Standalone owned-launch authority, not runner integration or a durable witness.
+//! Owned-launch authority with optional bounded bootstrap IPC, not a durable witness.
 //! Requires exclusive ownership of an already delegated, fresh empty domain.
 //! Trusted targets must not escape/mutate cgroups or attack same-UID authorities.
 //! This is not protection against privileged adversaries, simultaneous authority
@@ -154,7 +154,31 @@ fn launch(init: std.process.Init.Minimal, obs: *Observation) !void {
     if (path.len == 0 or path[0] != '/') return error.Usage;
     if (!std.mem.eql(u8, args.next() orelse "", "--budget-ns")) return error.Usage;
     obs.deadline_ns = try deadline(obs.start_ns, try std.fmt.parseInt(u64, args.next() orelse return error.Usage, 10));
-    if (!std.mem.eql(u8, args.next() orelse "", "--")) return error.Usage;
+    var handoff = false;
+    var namespace: ?i32 = null;
+    while (true) {
+        const option = args.next() orelse return error.Usage;
+        if (std.mem.eql(u8, option, "--")) break;
+        if (std.mem.eql(u8, option, "--handoff")) {
+            if (handoff) return error.Usage;
+            handoff = true;
+        } else if (std.mem.eql(u8, option, "--namespace-fd")) {
+            if (namespace != null) return error.Usage;
+            const value = args.next() orelse return error.Usage;
+            if (value.len == 0) return error.Usage;
+            for (value) |digit| if (digit < '0' or digit > '9') return error.Usage;
+            const source = try std.fmt.parseInt(u8, value, 10);
+            if (source < 3 or source > 127) return error.Usage;
+            namespace = source;
+        } else return error.Usage;
+    }
+    if (namespace) |source| {
+        if (!handoff) return error.Usage;
+        // NS_GET_NSTYPE: establish a user namespace handle, never accept a
+        // caller-supplied writable file as an inherited management capability.
+        if (try checked(linux.ioctl(source, 0xb703, 0)) != linux.CLONE.NEWUSER)
+            return error.NotUserNamespace;
+    }
     var argv: [257:null]?[*:0]const u8 = @splat(null);
     var count: usize = 0;
     while (args.next()) |a| {
@@ -225,6 +249,21 @@ fn launch(init: std.process.Init.Minimal, obs: *Observation) !void {
         _ = linux.close(gate[0]);
         _ = linux.close(gate[1]);
     }
+    // Created after guardian fork: no authority/target can retain a writer.
+    // The complete bounded envelope and EOF exist before clone or gate release.
+    var envelope: [2]i32 = .{ -1, -1 };
+    defer {
+        _ = linux.close(envelope[0]);
+        _ = linux.close(envelope[1]);
+    }
+    if (handoff) {
+        envelope = try pipe();
+        var buffer: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{{\"version\":1,\"start_ns\":{d},\"deadline_ns\":{d},\"primary_pid\":{d},\"guardian_pid\":{d}}}\n", .{ obs.start_ns, obs.deadline_ns, linux.getpid(), guard_pid });
+        if (try checked(linux.write(envelope[1], text.ptr, text.len)) != text.len) return error.Protocol;
+        _ = linux.close(envelope[1]);
+        envelope[1] = -1;
+    }
     var target_fd: i32 = -1;
     var ca: CloneArgs = .{ .flags = linux.CLONE.INTO_CGROUP | linux.CLONE.PIDFD, .pidfd = @intFromPtr(&target_fd), .cgroup = @intCast(dir) };
     const pid = try checked(linux.syscall2(.clone3, @intFromPtr(&ca), @sizeOf(CloneArgs)));
@@ -235,7 +274,23 @@ fn launch(init: std.process.Init.Minimal, obs: *Observation) !void {
         while (linux.errno(linux.poll(&g, 1, -1)) == .INTR) {}
         byteRead(gate[0], 'G') catch linux.exit(126);
         if ((now() catch obs.deadline_ns) >= obs.deadline_ns) linux.exit(126);
-        _ = checked(linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0)) catch linux.exit(126);
+        if (handoff) {
+            // Preserve both sources before overwriting either reserved destination.
+            // Inherited/opened management FDs may themselves occupy 198/199.
+            const envelope_spare = fd(linux.fcntl(envelope[0], linux.F.DUPFD_CLOEXEC, 200)) catch linux.exit(126);
+            const namespace_spare = if (namespace) |source|
+                fd(linux.fcntl(source, linux.F.DUPFD_CLOEXEC, 200)) catch linux.exit(126)
+            else
+                null;
+            _ = checked(linux.dup2(envelope_spare, 198)) catch linux.exit(126);
+            if (namespace_spare) |source| {
+                _ = checked(linux.dup2(source, 199)) catch linux.exit(126);
+            }
+            _ = checked(linux.syscall3(.close_range, 3, 197, 0)) catch linux.exit(126);
+            _ = checked(linux.syscall3(.close_range, if (namespace != null) 200 else 199, std.math.maxInt(u32), 0)) catch linux.exit(126);
+        } else {
+            _ = checked(linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0)) catch linux.exit(126);
+        }
         const devnull = openAt(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }) catch linux.exit(126);
         // Only authority emits stdout observations; targets cannot forge them.
         _ = checked(linux.dup2(devnull, 0)) catch linux.exit(126);

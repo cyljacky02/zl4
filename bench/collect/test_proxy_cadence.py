@@ -151,9 +151,9 @@ class RunnerProxyCadenceTests(unittest.TestCase):
         import runner
         from test_runner_contract import base
         plan = copy.deepcopy(base())
-        plan["health_periods"]["proxy"] = 2_000_000
+        plan["health_periods"]["proxy"] = 4_000_000
         runner.validate(plan)
-        plan["health_periods"]["proxy"] = 1_000_000
+        plan["health_periods"]["proxy"] = 2_000_000
         with self.assertRaisesRegex(ValueError, "proxy cadence.*past the journal's cadence share"):
             runner.validate(plan)
 
