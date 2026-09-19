@@ -285,12 +285,15 @@ against declared components and their threads at `:205-216`; the row coverage
 gaps propagate at `:219`, and requests may narrow neither roster at `:228-234`.
 `bench/collect/rr_source.py:84-85` emits both rosters.
 
-`bench/collect/runner.py:65-72` binds kinds to sources. The plan checks deadlines
-at `:184-195` and cadences at `:196-208`; `:278-290` computes the capacity
+`bench/collect/runner.py:66-73` binds kinds to sources. The plan checks deadlines
+at `:188-199` and cadences at `:200-212`; `:280-292` computes the capacity
 reservation using the proxy's actual shared allocation separately from the
-actor journal. That estimate still lacks a fully enforced publication-lifetime
-bound (ADR-0028). Arming builds actor rosters at `:1176-1193`, collector rosters
-at `:1216-1226`, and the declared row at `:1235-1238` before publishing it.
+actor journal. Before collector-bootstrap integration, that estimate lacked a
+complete publication envelope (ADR-0028). Current bootstrap coverage and its
+kernel-latency, noncadenced-capacity and unresolved producer-quiescence/final-
+witnessing limits are recorded in `bench/EVIDENCE.md`, "Contained collector
+bootstrap". Arming builds actor rosters at `:1195-1212`, collector rosters
+at `:1235-1245`, and the declared row at `:1263-1266` before publishing it.
 
 The positive claim: `bench/collect/actor_health.py:232-293` (`ProducerBinding`,
 including the row constructor at `:283`); `:424-466` intersects observations
@@ -308,11 +311,11 @@ re-anchor. `bench/collect/capture.py:522` configures the sampler period and
 poll loop at `:575`.
 
 The producer-to-component mapping: `bench/collect/actor_health.py:469-489`
-reads producer identity; `bench/collect/runner.py:809-838` binds it to a
-thread of the declared component, and `:841-868` dispatches its producer.
-The proxy consumes `live-journal.bin` at `:862`, the archive written by the A6
-read at `:897`. Missing/retracted sources and coverage notes remain in
-`:920-958`. `bench/collect/actor_health.py:530` checks the actor's role;
+reads producer identity; `bench/collect/runner.py:811-840` binds it to a
+thread of the declared component, and `:843-870` dispatches its producer.
+The proxy consumes `live-journal.bin` at `:864`, the archive written by the A6
+read at `:899`. Missing/retracted sources and coverage notes remain in
+`:922-960`. `bench/collect/actor_health.py:530` checks the actor's role;
 `:588-591` admits only a proxy with a declared cadence, and `:622-630` checks
 the version-2 echo, self-describing wait and bounded health frame.
 

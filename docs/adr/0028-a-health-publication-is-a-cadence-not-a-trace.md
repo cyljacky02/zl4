@@ -85,17 +85,21 @@ plan gate refuses a plan that declares a cadence for it.
 
 ## The capacity model
 
-The cadence cost is arithmetic, but its current time budget is not enforced.
+The following time-budget gap is historical, before collector-bootstrap
+integration; see `bench/EVIDENCE.md`, "Contained collector bootstrap", for the
+current complete declared attempt envelope. It does not guarantee kernel
+scheduling/termination latency after expiry or noncadenced trace capacity;
+producer quiescence and durable final-prefix witnessing remain unresolved.
 
-A producer publishes from launch to exit. The plan gate currently estimates
+A producer publishes from launch to exit. The plan gate then estimated
 that span as settle plus the row's own `harness_deadline_s`, so at a declared
 period `P` it budgets `ceil(span / P) + 1` frames. Adversarial review found
 that actors also publish during startup, readiness and warmup, while the
 harness deadline starts at the later row boundary; publication also continues
-during offline joins. Those phases are not bounded by this estimate. The
-arithmetic therefore does **not** establish a launch-to-exit capacity bound.
-An accepted plan can declare arbitrarily many warmup exchanges under the same
-budget. Enforcing a complete publication lifetime remains a software blocker.
+during offline joins. Those phases were not bounded by that estimate. The
+arithmetic therefore did **not** establish a launch-to-exit capacity bound.
+An accepted plan could declare arbitrarily many warmup exchanges under the same
+budget. A complete publication envelope was missing before bootstrap integration.
 
 For any actually bounded span, a health frame is at most
 2064 bytes — `append` serialises into a 2048-byte scratch buffer and flags
@@ -114,7 +118,7 @@ property of the run and is not bounded by this model. Under an actually bounded
 publication span the reservation keeps cadence from consuming that space;
 it does not prove the remaining evidence fits. Overflow stays fail-closed.
 
-For an estimated 60 s harness deadline plus 5 s settle, the actor floor is
+Under that historical estimate of a 60 s harness deadline plus 5 s settle, the actor floor was
 about 1 ms. The proxy's 65,536-record allocation requires at least about 2 ms
 for the same half-journal cadence reservation. These are storage calculations,
 not replacement responsiveness deadlines or proof of a bounded startup phase.
@@ -178,8 +182,10 @@ it: a wire that recorded a fault and then overflowed reports the fault.
   collector commissions a post-work evidence hold through capture; the hold
   publishes actual wait observations and does not delay socket FIN, EOF or
   existing workload output. Shortening the row or lengthening a mandated pause
-  is not an alternative. This does not enforce the full launch-to-exit budget
-  described above.
+  is not an alternative. Before collector-bootstrap integration, this hold
+  did not enforce the full launch-to-exit budget described above; current
+  bootstrap coverage and remaining limits are recorded in `bench/EVIDENCE.md`,
+  "Contained collector bootstrap".
 
 ## Source check (2026-09-15)
 
@@ -218,9 +224,9 @@ as well, and `_freeze` refuses an oversized health payload before replay.
 The declaration: `bench/collect/joins.py:18-25` defines the producer and cadence
 mapping; `:96-103` validates the latter. `bench/collect/actor_health.py:35-67`
 contains the capacity constants/arithmetic, including `proxy_journal_bytes`.
-`bench/collect/runner.py:196-208` checks periods; `:278-290` budgets the actor
-and proxy allocations separately. `actor_argv` at `:558-588` passes actor
-controls. Arming carries cadence at `:1192` and collector absence at `:1226`.
+`bench/collect/runner.py:200-212` checks periods; `:280-292` budgets the actor
+and proxy allocations separately. `actor_argv` at `:560-590` passes actor
+controls. Arming carries cadence at `:1211` and collector absence at `:1245`.
 The live header's actual capacity must also agree with the observed startup
 configuration and the plan's cohort before arming; the runner's
 `proxy_startup` performs that check.

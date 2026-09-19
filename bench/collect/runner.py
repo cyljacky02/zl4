@@ -34,6 +34,7 @@ import time
 import capture
 import creator_observer
 import attempt_store
+from attempt_runtime import AttemptEnvelope, NAMESPACE_FD, run_contained
 from attempt_store import AttemptId, AttemptSession, StoreCli, StoreError
 from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_bytes,
                             check_rollback_compatibility, sha256 as startup_sha256,
@@ -51,7 +52,7 @@ from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
-PLAN_VERSION = 5
+PLAN_VERSION = 6
 OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
@@ -79,7 +80,7 @@ SAFE = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 # Stems of the runner's own output files; an actor may not be attributed the
 # collector's or the proxy's files by sharing a stem with them.
 RESERVED_ACTOR_IDS = {"collector", "perf", "recovery", "replacement-evidence", "process", "effective-config",
-                      "creator-gate", "creator-observation", "acquisition-plan", "acquisition-result",
+                      "creator-gate", "creator-observation", "acquisition-plan", "acquisition-result", "attempt-envelope",
                       "join-plan", "warmup", "measurement-release", "environment", "command", "record",
                       "observations", "events", "setup-attempts", "decode", "script", "dump", "capture",
                       "live-journal", "runner-gaps", "recovery-precheck", "arming-observed",
@@ -173,6 +174,9 @@ def validate(plan):
     """Pure structural validation; no file is read here."""
     if plan.get("schema") != PLAN_SCHEMA or type(plan.get("version")) is not int or plan["version"] != PLAN_VERSION:
         raise ValueError("unsupported acquisition plan")
+    budget = plan.get('attempt_budget_ns')
+    if type(budget) is not int or not 0 < budget <= 2**64 - 1:
+        raise ValueError('positive u64 complete attempt budget required')
     for key in ("measure_s", "lead_s", "tail_s", "settle_s"):
         value = plan.get(key)
         if type(value) not in (float, int) or not 0 < value <= 120:
@@ -267,15 +271,13 @@ def validate(plan):
         raise ValueError("measure_s must equal the row's precommitted duration_s")
     if type(harness_deadline) is not int or plan["lead_s"] + plan["measure_s"] + plan["tail_s"] > harness_deadline:
         raise ValueError("trace brackets plus measurement must fit the row's harness_deadline_s")
-    # Capacity reservation over an ESTIMATED span, not a proved lifetime.
-    # Startup/readiness/warmup precedes the row-relative harness deadline;
-    # proxy publication also continues during offline joining. Neither phase
-    # is bounded by this arithmetic (ADR-0028). Enforcing the complete span
-    # remains an offline gate blocker, and no accepted plan proves capacity.
-    # Within a genuinely bounded span cadence cost is computable; half the
-    # actual allocation is reserved here, leaving the rest for notable frames
-    # and, on the proxy's shared wire, lifecycle/provenance records.
-    span_ns = int((harness_deadline + settle) * 1e9)
+    if budget <= int((harness_deadline + settle + plan['lead_s']) * 1e9):
+        raise ValueError('complete attempt budget must reserve startup and final publication time')
+    # The native authority starts this envelope before collector launch and
+    # keeps it through final publication. This budgets permitted publication,
+    # not unbounded kernel/scheduler delay after expiry or archive service.
+    # Notable frames and operation history still need separate admission.
+    span_ns = budget
     try:
         record_capacity = cohort["toolchain"]["evidence_events"]
         proxy_bytes = proxy_journal_bytes(record_capacity)
@@ -979,14 +981,30 @@ def output_files(output):
         yield relative, path
 
 
-def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=None):
+def validate_execution(plan):
+    """Structural compatibility never supplies the missing rollback policy."""
     validate(plan)
+    if plan.get('operation') in ROLLBACK_OPERATIONS:
+        raise ValueError('rollback acceptance requires a reviewed contract amendment')
+
+
+def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=None, verifier=None):
+    # No publisher (including this collector or its store children) is allowed
+    # outside the native attempt umbrella. Direct legacy callers fail before
+    # even creating the acquisition directory.
+    if not isinstance(envelope, AttemptEnvelope):
+        raise RuntimeError("contained acquisition requires native bootstrap")
+    envelope.check()
+    validate_execution(plan)
+    if envelope.deadline_ns - envelope.start_ns != plan['attempt_budget_ns']:
+        raise ValueError('native attempt budget disagrees with plan')
     if sys.platform != "linux":
         raise OSError("owned acquisition requires Linux")
     output = Path(output).resolve()
     output.mkdir(mode=0o700, exist_ok=False)
     capture.sync_directory(output.parent)
     capture.durable_json(output / "acquisition-plan.json", plan)
+    capture.durable_json(output / "attempt-envelope.json", envelope.observation())
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
@@ -1154,11 +1172,12 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         readiness_begin = time.monotonic_ns()
         readiness_attempts = await_readiness(
             lambda: verified_echo("127.0.0.1", plan["port"], warmup,
-                                  time.monotonic_ns() + 5_000_000_000),
-            readiness_begin + 30_000_000_000)
+                                  envelope.cutoff(time.monotonic_ns() + 5_000_000_000)),
+            envelope.cutoff(readiness_begin + 30_000_000_000))
         performed = 0
         for _ in range(max(1, required_warmups)):
-            verified_echo("127.0.0.1", plan["port"], warmup, time.monotonic_ns() + 5_000_000_000)
+            verified_echo("127.0.0.1", plan["port"], warmup,
+                          envelope.cutoff(time.monotonic_ns() + 5_000_000_000))
             performed += 1
         capture.durable_json(output / "warmup.json", {"begin_ns": readiness_begin, "end_ns": time.monotonic_ns(),
                                                     "bytes": len(warmup), "exchanges": performed,
@@ -1227,6 +1246,15 @@ def acquire(plan, output, *, host_reference_fd=None, attestor=None, verifier=Non
         arming_actors.append(attempt_store.actor_record("collector", "collector", os.getpid(), self_tids,
                                                         attempt_store.affinity_text(os.sched_getaffinity(0)),
                                                         list(sys.argv), None))
+        # Do not arm a row whose declared scenario no longer fits. This does
+        # not reserve a guessed fsync/service duration; publication still runs
+        # under the unchanged independent envelope and may fail to complete.
+        remaining_scenario = int((plan['lead_s'] + validation['row_specs'][validation['row_ordinal']]
+                                  ['shape']['harness_deadline_s']) * 1e9)
+        envelope.check()
+        if time.monotonic_ns() + remaining_scenario >= envelope.deadline_ns:
+            raise Blocker('zl4.issue77.harness.preflight_failed',
+                          'startup consumed the immutable attempt envelope', field='attempt_budget_ns')
         arming = attempt_store.arming(session.attempt, list(observed.values()), attempt_store.host_record(),
                                       arming_actors, proxy_identity["config"], warmup_verified["value"],
                                       plan["settle_s"], attempt_store.clock_anchor)
@@ -1422,12 +1450,48 @@ def main(argv=None):
     parser.add_argument("--host-reference-fd", type=int)
     parser.add_argument("--verifier-key", type=Path)
     parser.add_argument("--attestor", nargs="+")
+    parser.add_argument("--containment-helper", type=Path)
+    parser.add_argument("--attempt-cgroup", type=Path)
+    parser.add_argument("--contained", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-plan-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    verifier = HmacSigner(args.verifier_key.read_bytes()) if args.verifier_key else None
-    result = acquire(load(args.plan), args.output, host_reference_fd=args.host_reference_fd,
-                     attestor=args.attestor, verifier=verifier)
-    print(json.dumps(result, sort_keys=True))
-    return 0 if result["software_acquisition_complete"] else 2
+    if not args.contained and (args.containment_helper is None or args.attempt_cgroup is None):
+        parser.error("--containment-helper and --attempt-cgroup are required; no uncontained acquisition")
+    plan = load(args.plan)
+    plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode('utf-8')).hexdigest()
+    if args.contained:
+        if (args.containment_helper is not None or args.attempt_cgroup is None or
+                args.expected_plan_sha256 != plan_hash or
+                args.host_reference_fd not in (None, NAMESPACE_FD)):
+            parser.error("invalid contained acquisition handoff")
+        envelope = AttemptEnvelope.inherit(args.attempt_cgroup, plan.get('attempt_budget_ns'), namespace_fd=args.host_reference_fd)
+        try:
+            verifier = HmacSigner(args.verifier_key.read_bytes()) if args.verifier_key else None
+            result = acquire(plan, args.output, envelope=envelope, host_reference_fd=envelope.namespace_fd,
+                             attestor=args.attestor, verifier=verifier)
+            return 0 if result["software_acquisition_complete"] else 2
+        finally:
+            envelope.close()
+    if args.expected_plan_sha256 is not None:
+        parser.error("native envelope fields are not outer invocation options")
+    validate_execution(plan)
+    # This process reads input only. All acquisition/store/archive output is
+    # produced by the child the native helper creates atomically in the domain.
+    child = [sys.executable, '-B', str(Path(__file__).resolve()), '--contained',
+             '--plan', str(args.plan.resolve()), '--output', str(args.output.resolve()),
+             '--attempt-cgroup', str(args.attempt_cgroup.resolve()), '--expected-plan-sha256', plan_hash]
+    if args.host_reference_fd is not None:
+        child.extend(['--host-reference-fd', str(NAMESPACE_FD)])
+    if args.verifier_key is not None:
+        child.extend(['--verifier-key', str(args.verifier_key.resolve())])
+    if args.attestor is not None:
+        child.extend(['--attestor', *args.attestor])
+    observation = run_contained(args.containment_helper.resolve(), args.attempt_cgroup.resolve(),
+                                plan.get('attempt_budget_ns'), child, handoff=True,
+                                namespace_fd=args.host_reference_fd)
+    # The return observation is not a durable final-prefix witness or A7 pass.
+    print(json.dumps(observation.__dict__, sort_keys=True))
+    return 0 if observation.outcome == 'natural' else 2
 
 
 if __name__ == "__main__":

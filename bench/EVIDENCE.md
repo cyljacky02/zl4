@@ -261,12 +261,13 @@ unavailable ring as successful proxy startup or workload execution. They replace
 the private stream-option parser test and also remain unexecuted on Windows.
 
 The default live journal and retained recorder still have the limits documented
-above. Independent containment, writer-quiescence-based final witnessing and
-complete archive/replay/consumer integration remain owed. This is neither an
+above. Collector bootstrap now uses the independent native attempt authority
+below; producer-scope quiescence, final witnessing and complete
+archive/replay/consumer integration remain owed. This is neither an
 A6 completion claim nor permission to recycle the current live journal. The
 whole offline gate remains NOT CLEAN.
 
-### Standalone attempt containment work (not runner ownership yet)
+### Contained collector bootstrap (archive integration still incomplete)
 
 `bench/attempt_containment.zig` accepts an explicitly supplied fresh, empty,
 delegated cgroup-v2 domain. It checks the kernel filesystem and domain, arms
@@ -278,11 +279,38 @@ pipe observation separates primary kill attempts, successful writes, failed
 writes, target wait status and sampled subtree emptiness. None establishes
 notification/reference release or a durable final-prefix witness.
 
-The Python adapter is standalone. The acquisition runner still does not enter
-containment before its first publication; producer-only scopes and final archive
-publication under the same envelope remain integration work. The adapter may
-wait for a stopped primary even after the guardian requests subtree killing;
-that is not a bounded authority-return claim. Exclusive domain ownership and
+The canonical runner now requires `--containment-helper` and `--attempt-cgroup`.
+Its outer invocation reads inputs only and launches the collector itself through
+this helper, before the collector creates any acquisition or store output.
+Plan version 6 precommits `attempt_budget_ns`; the native origin is fixed before
+collector launch, and both authority timers remain active through startup,
+warmup, descendants, store classification and final collector output. Direct
+`acquire` calls without the inherited envelope are refused before publication.
+The child consumes a bounded, EOF-terminated read-only bootstrap pipe on FD 198,
+checks the unchanged budget, parent and live authority pidfds, and corroborates
+its own cgroup membership. A supplied host user-namespace handle is type-checked
+and explicitly passed as FD 199; no other management FDs survive collector exec.
+The collector immediately clears reference inheritability, owns it through its
+bootstrap envelope, and closes it on completion or failed admission. The proxy's
+later fork/exec cannot inherit that collector-side reference. The native
+second-exec fixture is unexecuted locally. This is a trusted-launch protocol,
+not authentication against malicious same-UID code.
+`attempt-envelope.json` retains those bootstrap observations, never finality.
+Cadence reservation uses the complete declared budget, not row-plus-settle time;
+it does not guarantee kernel scheduling/termination latency after expiry or
+sufficient archive service. Startup checks and cooperative waits cannot renew
+the native deadline. Rollback execution is refused pending a reviewed amendment;
+structural config compatibility remains inspectable without accepting +15/+30.
+
+This is bootstrap integration only: the acquisition still commissions the
+legacy producer and does not own continuous stream archival. Producer-only
+scopes, writer quiescence and durable final-prefix witnessing remain owed.
+Neither whole-attempt emptiness after collector exit nor the collector's own
+summary supplies a witness to a living archiver. The adapter may still wait
+for a stopped primary after the guardian requests subtree killing; there is
+no bounded authority-return claim. The real-collector exceptional-publication
+fixture and native FD handoff fixtures are Linux-only and unexecuted locally;
+portable CLI refusal tests establish no native containment behavior. Exclusive domain ownership and
 trusted targets that cannot escape or attack the authorities are prerequisites.
 Simultaneous authority loss, host failure and hard real-time termination are
 not covered. Native fixtures require an explicitly authorized existing domain;
@@ -1631,13 +1659,14 @@ Both health producers serialize into a 2048-byte scratch buffer, with at most
 so the plan budgets cadence against its actual allocation rather than against
 the actor journal's 256 MiB. It checks the observed startup event capacity
 against the cohort, and the decoder checks the live header allocation against
-that capacity's allocation formula. The current estimated 65-second span fits
+that capacity's allocation formula. The former estimated 65-second span fitted
 an actor cadence of 1 ms and a proxy cadence of 2 ms within each allocation's
-half-journal reservation. **That span is not a proved publication lifetime**:
-startup/readiness/warmup and the proxy's publication during offline joins are
-not bounded by the current row-relative deadline. Adversarial review reproduced
-a plan accepting arbitrarily many warmups with the same capacity estimate.
-This remains a software/design blocker, not a favourable capacity decision.
+half-journal reservation, but omitted startup/readiness/warmup and publication
+during offline joins. Adversarial review reproduced arbitrarily many warmups
+under that estimate. The version-6 plan instead budgets the complete native
+attempt envelope described above. This bounds granted time, not Linux kill
+latency, non-cadenced frame volume or archive service; it is not a favourable
+whole-history capacity decision.
 
 Sticky producer flags still retract positive health, and live-history loss
 still blocks the attempt. The six formerly unpinned guards now have dedicated
@@ -1729,7 +1758,7 @@ an aborted attempt classifies by its causal code with no raw set.
 
 `bench/collect/attempt_store.py` assembles the typed values with exactly the
 canonical field names and drives the fingerprinted CLI; `bench/collect/runner.py`
-is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 5)
+is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 6)
 carries the run cohort and typed row specifications verbatim, and declares each
 binary's build fingerprint; the runner replaces each declared hash with the hash
 of the running image, records the proxy's observed run identity from its own

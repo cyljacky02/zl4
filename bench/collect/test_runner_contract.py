@@ -90,7 +90,8 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     if operation != "capture":
         required = row_spec(workload)["required_evidence"] + [
             {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
-    plan = {"schema": "zl4-acquisition-plan", "version": 5, "operation": operation, "epoch": "0" * 32,
+    plan = {"schema": "zl4-acquisition-plan", "version": 6, "operation": operation, "epoch": "0" * 32,
+            "attempt_budget_ns": 120_000_000_000,
             "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
             # Precommitted responsiveness deadlines, one per component kind
@@ -228,8 +229,8 @@ class RunnerContractTests(unittest.TestCase):
     def test_the_cadence_must_fit_the_journal(self):
         """Bounded storage is arithmetic over the cadence, not a bigger file.
 
-        A producer publishes from launch to exit; the harness bounds that span
-        by the settle it waits out plus the row's own `harness_deadline_s`. At
+        A producer publishes from launch to exit; the native authority grants
+        one complete attempt envelope, including startup and publication. At
         the declared period that span costs a computable number of frames, and
         at most half the 256 MiB journal may go to them -- the rest is the
         budget for the frames the cadence may never elide. Overflow past that
@@ -239,8 +240,7 @@ class RunnerContractTests(unittest.TestCase):
         from actor_health import JOURNAL_BYTES, FRAME_BYTES, CADENCE_SHARE, cadence_budget
         plan = base()
         self.assertIs(validate(plan), plan)
-        row = plan["validation"]["row_specs"][plan["validation"]["row_ordinal"]]
-        span_ns = int((row["shape"]["harness_deadline_s"] + plan["settle_s"]) * 1e9)
+        span_ns = plan['attempt_budget_ns']
         # The floor the arithmetic implies, derived here rather than asserted
         # as a constant, so a change to either number moves the test with it.
         allowed = JOURNAL_BYTES // CADENCE_SHARE // FRAME_BYTES
@@ -259,14 +259,14 @@ class RunnerContractTests(unittest.TestCase):
         # frame ceiling, doubling the journal or spending the whole journal on
         # the cadence all move the floor and the derived case with it. The
         # concrete pair pins where the floor actually falls on the row the
-        # contract declares -- 1 ms in, half a millisecond out.
-        self.assertLess(floor, 1_000_000)
-        self.assertGreater(floor, 500_000)
+        # fixture declares -- 2 ms in, one millisecond out over 120 seconds.
+        self.assertLess(floor, 2_000_000)
+        self.assertGreater(floor, 1_000_000)
         accepted = base()
-        accepted["health_periods"]["generator"] = 1_000_000
+        accepted["health_periods"]["generator"] = 2_000_000
         self.assertIs(validate(accepted), accepted)
         refused = base()
-        refused["health_periods"]["generator"] = 500_000
+        refused["health_periods"]["generator"] = 1_000_000
         self.rejects(refused, "past the journal's cadence share")
 
     def test_canonical_six_second_pause_fifteen_second_row_and_argv_agreement(self):
