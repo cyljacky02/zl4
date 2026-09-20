@@ -11,7 +11,8 @@ import tempfile
 
 from attempt_store import AttemptId
 from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
-                    await_readiness, live_history_descriptor, Blocker)
+                    await_readiness, live_history_descriptor, a5_coverage_descriptor,
+                    row_required_evidence, A5_SOURCES, Blocker)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -668,6 +669,56 @@ class RunnerContractTests(unittest.TestCase):
             self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"},
                              {"final_prefix", "archive_manifest", "archive_checkpoints", "archive_data"})
             self.assertNotIn("complete", json.dumps(descriptor))
+
+
+    def test_a5_descriptor_names_the_joined_row_or_refuses_to_exist(self):
+        attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw).resolve()
+            # A row that requires neither A5 key gets no descriptor at all.
+            self.assertIsNone(a5_coverage_descriptor(output, base(), attempt, []))
+            plan = base()
+            spec = plan["validation"]["row_specs"][0]
+            spec["required_evidence"] = spec["required_evidence"] + [
+                {"key": "a5.cpu_attribution", "subject_actor_id": "p", "producer_actor_id": "collector"},
+                {"key": "a5.component_health", "subject_actor_id": "p", "producer_actor_id": "collector"},
+                {"key": "a5.cpu_attribution", "subject_actor_id": "collector", "producer_actor_id": "collector"}]
+            # A required A5 whose joins never ran is a collector blocker, not a
+            # descriptor over files that are not there.
+            required = row_required_evidence(plan)
+            for present in range(len(A5_SOURCES)):
+                with self.assertRaises(Blocker) as missing:
+                    a5_coverage_descriptor(output, plan, attempt, required)
+                self.assertEqual(missing.exception.code, "zl4.issue77.harness.collector_not_armed")
+                (output / A5_SOURCES[present]).write_bytes(b"{}\n")
+            descriptor = a5_coverage_descriptor(output, plan, attempt, required)
+            self.assertEqual(descriptor["schema"], "zl4-a5-coverage")
+            self.assertEqual(descriptor["attempt"], attempt.as_dict())
+            names = ("join_plan", "cpu_intervals", "health_intervals")
+            self.assertEqual([descriptor[name]["path"] for name in names],
+                             ["raw/" + source for source in A5_SOURCES])
+            # The declared row carries no observation and so no clock; the two
+            # interval journals are CLOCK_MONOTONIC records joined over it.
+            self.assertEqual([descriptor[name]["clock_domain"] for name in names],
+                             ["none", "monotonic", "monotonic"])
+            for name in names:
+                self.assertEqual(descriptor[name]["evidence_keys"], [])
+                self.assertEqual(descriptor[name]["producer_actor_id"], "collector")
+                self.assertEqual(descriptor[name]["subject_actor_ids"], ["collector"])
+            # Nothing about coverage is asserted by the file, and it names no
+            # subject list of its own: the collected reference carries that.
+            self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"}, set(names))
+            for derived in ("row_coverage", "gaps", "uncovered", "threads", "components"):
+                self.assertNotIn(derived, json.dumps(descriptor))
+            # The descriptor claims exactly the keys the row required, for
+            # exactly the subjects it named, in the order the row names them.
+            self.assertEqual(artifact_metadata("a5-coverage.json", plan, {}),
+                             ("collector", ["p", "collector"], "monotonic", "evidence",
+                              ["a5.cpu_attribution", "a5.component_health"]))
+            # A row requiring only one of the two keys claims only that one.
+            spec["required_evidence"] = [r for r in spec["required_evidence"]
+                                         if r["key"] != "a5.component_health"]
+            self.assertEqual(artifact_metadata("a5-coverage.json", plan, {})[4], ["a5.cpu_attribution"])
 
 
 if __name__ == "__main__":

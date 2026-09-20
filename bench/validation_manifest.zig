@@ -1328,6 +1328,18 @@ pub const VerifyOutcome = struct {
     /// A1/A4: cancellation completions carrying no target `user_data` (§3).
     /// The retained history is defective, not merely late.
     uncorrelated_cancels: u64 = 0,
+    /// A5 only: spans of the declared row for which no scheduling record
+    /// attributes a declared actor thread's running CPU (§2, "for the whole
+    /// row"). Counted per span, not per nanosecond: one thread that no record
+    /// covers at all contributes exactly one.
+    cpu_uncovered: u64 = 0,
+    /// A5 only: scheduling records placing a declared thread on a CPU outside
+    /// its assignment, or migrating it between CPUs inside the row (§2/B3).
+    cpu_violations: u64 = 0,
+    /// A5 only: health intervals across which a declared component's producer
+    /// observed an unexpected error. Absence of observed errors is not health
+    /// and is not counted here either way (ADR-0027).
+    health_unhealthy: u64 = 0,
 };
 
 /// A typed verifier is the only thing that can mark a key `present`.
@@ -1557,6 +1569,8 @@ pub const production_verifiers = [_]Verifier{
     .{ .key = .a1_opcode_identity, .name = "a1.opcode_identity", .version = 1, .verify = &@import("validation_trace.zig").verifyOpcodeIdentity, .requires_context = true },
     .{ .key = .a4_transition_refcount, .name = "a4.transition_refcount", .version = 1, .verify = &@import("validation_trace.zig").verifyTransitionRefcount, .requires_context = true },
     .{ .key = .a6_hardstop_history, .name = "a6.hardstop_history", .version = 1, .verify = &@import("validation_live.zig").verify, .requires_context = true },
+    .{ .key = .a5_cpu_attribution, .name = "a5.cpu_attribution", .version = 1, .verify = &@import("validation_a5.zig").verifyCpuAttribution, .requires_context = true },
+    .{ .key = .a5_component_health, .name = "a5.component_health", .version = 1, .verify = &@import("validation_a5.zig").verifyComponentHealth, .requires_context = true },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -1676,6 +1690,16 @@ fn assessWith(
                     .{ outcome.opcode_violations, ReasonCode.harness_required_config_wrong, "opcode-identity" },
                     .{ outcome.config_violations, ReasonCode.harness_required_config_wrong, "config.zerocopy" },
                     .{ outcome.uncorrelated_cancels, ReasonCode.evidence_malformed, "uncorrelated-cancels" },
+                    // §2's whole-row obligation and §5's health statement.
+                    // Both are `invalid`-class in §8: an incomplete per-thread
+                    // attribution or a migration invalidates the row, and an
+                    // observed component error is a counter failure. Missing
+                    // health evidence is not here -- it is `unestablished` and
+                    // the verifier refuses to admit rather than admitting a
+                    // negative count (ADR-0027).
+                    .{ outcome.cpu_uncovered, ReasonCode.evidence_cpu_attribution_missing, "cpu-coverage-missing" },
+                    .{ outcome.cpu_violations, ReasonCode.evidence_cpu_migration, "row-cpu-violation" },
+                    .{ outcome.health_unhealthy, ReasonCode.evidence_health_counter_failure, "component-unhealthy" },
                 };
                 inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
             },
@@ -3259,7 +3283,10 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expectError(error.PresentWithoutProductionVerifier, verifyResult(forged_present));
     // A key with no positive verifier at all cannot be marked present by any
     // name or version.
-    var reserved_present = [_]EvidenceEntry{.{ .key = .a5_cpu_attribution, .subject_actor_id = "proxy", .producer_actor_id = "collector", .state = .present, .verifier = "a5.attributed_collector", .verifier_version = 1, .artifact = "raw/cpu.jsonl" }};
+    // A2 stands in for the reserved set: it is the remaining key whose probe
+    // has no consume path into the attempt at all. A5 was this case until its
+    // two verifiers were registered.
+    var reserved_present = [_]EvidenceEntry{.{ .key = .a2_charged_pages, .subject_actor_id = "proxy", .producer_actor_id = "collector", .state = .present, .verifier = "a2.charged_pages", .verifier_version = 1, .artifact = "raw/terminal.json" }};
     forged_present.evidence = &reserved_present;
     try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged_present));
 
