@@ -478,9 +478,9 @@ trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
 `present` under version 1 is rejected. A2 and B6 have registered verifiers
 that admit nothing (below), so neither can become `present` in production. B7
-has a registered verifier that admits `present` only through an anchor in the
-analyzer's reviewed-kernel registry, which is empty (below), so it cannot
-become `present` in production today either -- by data, not by construction.
+has a registered verifier guarded by `admits_present = false` while its
+reviewed-kernel registry is empty (below). Persisted result validation and
+replay both refuse production presence.
 
 ### A6: the history that survives the stop, replayed out of the archive
 
@@ -979,8 +979,10 @@ no cell whose meaning depends on the accounting bypass is promoted by this key.
 ### B7: the running kernel's source identity is bound, and admitted only through a reviewed anchor
 
 `b7.kernel_source_identity` has a typed verifier, `bench/validation_b7.zig`,
-registered **`admits_present = true`**, and the reason is the mirror image of
-A2's and B6's. Section 6's B7 amendment and the review's B7 ruling say what a
+registered **`admits_present = false`** while no reviewed production kernel
+anchor exists. This protects persisted-result validation as well as replay;
+the latter still runs and retains its precise refusal. Section 6's B7 amendment
+and the review's B7 ruling say what a
 kernel cell must record -- kernel release, the source commit or tag the
 running kernel was built from, its config, the identity of the `io_uring/net.c`
 accounting code actually running (the notification account site and its
@@ -989,10 +991,8 @@ judged: an exact upstream or source-identifiable kernel is admissible
 directly, a vendor kernel only with its source package and a backport/source
 audit showing the accounting site matches the contract's assumption for that
 tag, and otherwise the cell is `unestablished`. **`uname` is not source
-semantics.** A positive is therefore honestly reachable through evidence, and
-nothing structural stands in the way as it does for A2 (no version-matched
-probe by the producer's own statement) and B6 (an authentication key that is
-deliberately never retained).
+semantics.** Conditional admission is exercised through explicit fixture
+anchors only; enabling production positives requires reviewed qualification.
 
 **Where the evidence comes from.** The producer is `bench/kernel`, the same
 accounting attempt A2 replays. Its `resolve.py` binds a *reviewed profile* --
@@ -1009,7 +1009,7 @@ row requiring the key publishes one collector descriptor,
 `b7-kernel-identity.json`, naming eleven of those archive files as frozen
 (`attempt-material.json`, `profile.json`, `runtime-notes`, `boot-id`, `config`,
 `source_binding`, `accounting_audit`, `vendor_audit` when retained,
-`input-resolved.json`, `ownership.json`, `runtime-mapping.json`) plus the
+`input-resolved.json`, `ownership.json`, `runtime-mapping.json`) plus actual per-event tracefs format references and the
 collector's own read of `/proc/sys/kernel/osrelease`, `kernel-osrelease`. All
 of them stay keyless raw evidence; only the descriptor claims the key.
 
@@ -1031,9 +1031,12 @@ fixture for exactly that reason -- the same fixture the test admits through a
 fixture anchor, so the only difference between refusal and admission is the
 anchor. Adding an entry is that kernel's qualification decision and is
 reviewed as one; a registry entry naming a tag `audited_tags` does not hold is
-refused as an analyzer limit. Registering the verifier `false` instead would
-have reported `positive verifier not implemented` for a verifier that is
-implemented, which is the untrue reason the C1 repair exists to prevent.
+refused as an analyzer limit. Registration remains false: `assessWith`
+only replaces a returned positive, never an existing refusal gap. The earlier
+claim that false registration would erase `profile_unreviewed_gap` was wrong.
+A regression rejects a forged B7 positive through both `verifyResult` and
+strict persisted-result parsing; full classification asserts the specific
+unestablished refusal survives.
 
 **What is bound, in order.** Descriptor shape and provenance (this attempt,
 the collector's, distinct keyless sources, the material monotonic and every
@@ -1044,8 +1047,8 @@ identity, both opcodes once, all five coverage-review texts, the review
 record, the seven required roles, hash-bound source files, explicit
 locations, one reviewed digest per site) -> the profile's `config`,
 `source_binding`, `accounting_audit` and `vendor_audit` digests equal to the
-collected digests, with `vendor_audit` present exactly for `source_mode:
-vendor` -> the resolver's candidate over this profile's digest, this build ID
+collected digests, with a vendor audit when available; its absence is specifically unestablished
+rather than a contradictory archive -> the resolver's candidate over this profile's digest, this build ID
 and the reviewed disassembly digest -> every probe attach site (below) -> the
 row's cell from the run's `kernel_cells`, its tag in `audited_tags`, and its
 `expected_sendmsg_zc_charged` agreeing with the note -> the archived `boot-id`
@@ -1084,9 +1087,13 @@ definitions per reviewed site. The verifier requires the resolver's sites to
 be exactly the profile's, every generated definition to be installed exactly
 once, the installed line to differ from the reviewed line only in its event
 name, the owned name to be `<group>/<group>_<site>_<index>` for that
-definition's index in the resolver's list, and the kernel's own
-`<event>.format` to be in the material's digest map -- the kernel accepted the
-attach. Hit counts, samples and the ledger are A2's chain, not this one's.
+definition's index in the resolver's list. Reviewed definition-list hashes
+are recomputed using `resolve.encoded`'s encoding; both mapping definition
+hashes are recomputed over their exact strings. Every expected `<event>.format`
+is resolved from an explicit descriptor reference in the frozen inventory,
+streamed, and checked against both collected metadata and the material digest.
+A digest-map entry alone is not retained evidence. Hit counts, samples and the
+ledger are A2's chain, not this one's.
 
 **What is not established, stated.** The audit's truth: that tag T with config
 C yields build ID B, and that a vendor backport's site matches upstream, are
@@ -1107,13 +1114,14 @@ opcode set, coverage-review texts, hash-bound file shapes, source-file
 relativity, site names, known roles, bound source files, explicit locations,
 operand grammar, review kind and reviewer, one definition digest per site, all
 seven required roles -- and the following are deliberately **not**: the
-`readelf`/`objdump` invocations, the source-directory reads and the
-recomputation of each `definition_sha256` over `resolve.encoded`, all of which
-are collection steps over files the inventory does not hold (the analyzer
-holds the profile's *statement* of those digests, and the resolver's
-`disassembly_sha256` is bound to `review.instruction_sha256`), and
-`reviewed_operands`' per-role operand sets, which are the ledger's schema and
-A2's concern. Against `collect.capture`: owned-group and event naming, the
+`readelf`/`objdump` invocations and source-directory reads. Definition lists
+are retained, so their `definition_sha256` is now recomputed using the
+producer's encoding; mapping hashes and original-event bijection are checked
+as well. The resolver's `disassembly_sha256` remains bound to
+`review.instruction_sha256`, not independently re-derived from disassembly.
+`reviewed_operands`' per-role operand sets remain the ledger's schema and
+A2's concern. `material.profile_sha256` names the distinct normalization v2
+profile, not the source identity v1 profile; B7 does not judge it. Against `collect.capture`: owned-group and event naming, the
 installed-definition construction, the bijection between installed events and
 reviewed sites, and the per-event format retention are restated; the
 tracefs absence checks before each append, the `installed_lines ==
@@ -1122,22 +1130,28 @@ counterpart. Against `attempt.finalize`: the bare-name digest map and its
 exclusion of the material itself are restated, as A2 already restates them.
 Same standing rule: consolidate only on a concrete correctness defect.
 
-**Mutation-run.** Every `if (...) return <refusal>` guard in
-`bench/validation_b7.zig` was disabled one at a time (`(cond) and false`) and
-every returned gap swapped for another, each mutation required to fail at
-least one test: 124 mutations, 118 killed, three uninformative (an
-optional-capture `if` cannot be and-ed), and three survivors recorded in the
-source as second barriers with no natural input -- the duplicate-actor test in
-`actor`, which the arming record's own validation precedes; the
-descriptor-names-itself test, which the source-role rule already refuses; and
-the duplicate-resolved-definition test, whose second instance the owned-name
-index rule cannot name. The first two rounds surfaced 29 and 14 survivors that
-were test defects of the kind the B6 record names -- fixtures refused by an
-earlier rule than the one they named (a mutated ref refused by
-`AttemptContext.resolve` before the role rule; an out-of-set role refused as a
-missing required role; a duplicated event refused by the count rule) -- and
-each gained a fixture that reaches the rule it names, or the redundant rule was
-removed and its coverage stated at the rule that remains.
+**Earlier candidate mutation run (not acceptance).** The initial candidate
+recorded 124 mutations: 118 killed, three optional-capture compile errors,
+and three claimed second-barrier survivors. Independent review subsequently
+found omitted hash, format-retention and publication-authority checks despite
+that run. Those counts describe the initial candidate, not repaired coverage.
+Current repair regressions reproduce coherent definition tampering under an
+unchanged profile anchor, forged mapping hashes, the distinct normalization
+profile digest, and absent vendor audit classification. Removing actual format
+resolution/hash checks makes the retained-bytes regression fail. Producer-valid
+controls and independent review remain required before accepting this repair.
+
+**Bounds are consumer-selected**, not producer-enforced limits on review text,
+sites or definitions. Constant window assertions do not measure real archives;
+no B7 archive-size qualification follows from A2's measured 73-file fixture.
+Attach names beyond the fixed 256-byte name window report
+`attach_name_bound_gap` (`evidence.analyzer_limit`), not malformed evidence;
+full classification pins the exact gap and invalid class. Review also found
+five grammar fixtures masked by the newly added definition hash check. They
+now rebuild their test-only profile hashes before testing probe prefix,
+installed probe kind, missing operands, tabs, and empty operands. Each of
+those five checks was individually disabled and its regression failed before
+the original check was restored.
 
 **The collector half refuses to invent a kernel attempt.** A row that requires
 B7 and has no retained `kernel-attempt/` archive gets no descriptor and the key
@@ -1147,18 +1161,43 @@ A2's and B6's collector halves treat their external trust roots. A
 its profile but no owned events never reached the attach it would identify, or
 was half-copied. The `vendor_audit` file is offered when the tool retained one
 and stated `null` otherwise; the collector does not read the profile to
-decide, and the verifier refuses a mismatch in either direction. The kernel
+decide. A missing vendor audit returns an unestablished gap; a retained audit
+whose digest contradicts the profile remains malformed. The kernel
 release is written once with `open("xb")`: a second descriptor build over the
 same output is a defect, not a refresh. Nothing in the descriptor copies a
 release string, tag, build ID or source mode.
+
+`retain_kernel_attempt` now calls the producer-owned `kernel_snapshot` export.
+One nonblocking publication lease covers terminal validation, fixed-chunk
+copying, hashing the retained bytes, root/lock/file identity checks, membership
+checks and final directory sync. The terminal grammar and classification are
+shared with `attempt.read_terminal`, not duplicated in the collector. Missing,
+pending or in-flight authority is refused, including the publisher's final
+sync window after pending removal. Negative terminal outcomes remain valid
+archives, not successful measurements. Partial destinations remain occupied
+and are never retried or cleaned. Import occurs inside the declared A7 attempt's
+guarded lifecycle, before affinity or workload launch; a failure reaches causal
+abort and classification. These are advisory-lock and observable-identity
+checks, not protection from a hostile metadata-forging writer. Windows fixtures
+establish neither native containment nor Linux directory durability.
 
 **Nothing here has executed on Linux, and no kernel has been profiled,
 reviewed or anchored.** No `bench/kernel` attempt has run against a Task 4
 host, so no `profile.json`, `runtime-notes` or `ownership.json` exists
 anywhere but in fixtures built in the producer's own document shapes. B7
 stays `unestablished` in practice under section 8 for every cell until a
-reviewed commit anchors a kernel; the software knows how to consume that
-evidence and either admit it or fail closed, and nothing else is claimed.
+reviewed commit anchors a kernel. The shared control
+`bench/kernel/fixtures/b7-v617.json` is generated by real resolution,
+normalization and capture code over synthetic OS inputs, then terminalized
+as an explicitly unestablished capture-only fixture. No child is launched;
+the normalization-digest record field is supplied in the same shape as
+`run_selftest_attempt` writes. Python validates the reviewed definition lists,
+normalization binding, terminal chain and every material digest, and regenerates
+path-independent content. Zig consumes these exact archived bytes and all 14
+format files through `verifyWith` with an explicitly pinned **test-only**
+anchor, then full production classification refuses the same bytes with
+`profile_unreviewed_gap`. This proves portable producer/consumer compatibility,
+not the truth of the synthetic source audit or host qualification.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -1818,9 +1857,9 @@ traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
 A2, B6 and B7
-cannot become `present` in production -- A2 and B6 because their verifiers are
-registered with `admits_present = false`, B7 because its verifier admits only
-through `reviewed_kernels`, which anchors no kernel yet. **A seventh instance**
+cannot become `present` in production -- all three verifiers are registered
+with `admits_present = false`; B7 also has no reviewed kernel anchor.
+**A seventh instance**
 of the restated-producer-grammar class was added with B7:
 `bench/validation_b7.zig` restates `collect.note_build_id`'s ELF note walk, the
 structural half of `resolve.profile_inputs` / `check_review` /
@@ -1853,8 +1892,8 @@ treats identically for promotion, medians and same-run supersession.
 no gap falls back to the invalid analyzer-defect code rather than to the
 softest one available.**
 
-Two tests hold that together, and both were mutation-checked. All 36 gaps (34
-declared across the six verifiers, plus the two this module owns and every
+Two tests hold that together, and both were mutation-checked. All 47 gaps (45
+declared across the seven verifier modules, plus the two this module owns and every
 verifier shares) are enumerated with the source that settles each class, and
 that table is **checked reflectively against the verifiers' own declarations**,
 so a gap added without a class fails rather than passing silently -- a

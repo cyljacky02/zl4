@@ -52,21 +52,14 @@
 //! artifact's own `review.kind: "human-reviewed-kernel"` is the producer's
 //! statement and is checked for grammar only; anchoring is the analyzer's.
 //!
-//! **The registry is empty, and that is the current qualification state, not
-//! a posture of this verifier.** No kernel has been built, reviewed and
-//! profiled for Task 4. Until a reviewed commit adds an entry, every real
-//! artifact is refused with `profile_unreviewed_gap` after everything else has
-//! been checked, and `bench/validation_b7_test.zig` asserts both facts: that
-//! the production registry is empty, and that the production `verify` refuses
-//! a complete, self-consistent fixture for exactly that reason. The verifier
-//! is registered `admits_present = true` because a positive is honestly
-//! reachable through evidence -- unlike A2, whose section 3 probe is not
-//! version-matched by the producer's own statement, and B6, whose section 6
-//! authentication key is deliberately never retained -- and because the
-//! alternative would report `positive verifier not implemented` for a
-//! verifier that is implemented, which the C1 corollary forbids: a refusal's
-//! reported reason is part of failing closed. Adding a registry entry is the
-//! qualification decision for that kernel and is reviewed as one.
+//! **The registry is empty.** No kernel has been built, reviewed and profiled
+//! for Task 4. Production registration is `admits_present = false`, guarding
+//! persisted results independently of replay: a result naming this verifier
+//! cannot manufacture a positive. Replay still runs and its precise refusal
+//! survives unchanged; the registry flag replaces only a returned positive.
+//! Fixture anchors exercise the conditional admission path, not production
+//! qualification. Adding an anchor and enabling production positives requires
+//! review of that kernel's qualification.
 //!
 //! **What is bound, and to what.** The registry anchors the profile. The
 //! profile's `build_id` must be the GNU build ID this verifier parses out of
@@ -85,7 +78,9 @@
 //! (`runtime-mapping.json`) onto a definition the resolver generated
 //! (`input-resolved.json`) for a reviewed site, bijectively, with the
 //! installed line differing from the reviewed line only in the owned event
-//! name, and the kernel's own tracefs format for each must be in the material.
+//! name. Reviewed definition-list and mapping digests are re-derived; every
+//! required format resolves through the frozen inventory and is streamed and
+//! hash-checked against its material entry.
 //!
 //! **What this does NOT establish, first: the audit's truth.** That tag T built
 //! with config C yields build ID B, and that a vendor backport's accounting
@@ -107,8 +102,9 @@
 //! nothing, because there is nothing it could honestly be compared with.
 //!
 //! **What this does NOT establish, fourth: a live attach.** A retained tracefs
-//! format proves the kernel created the event; hit counts, sample capture and
-//! the ledger are A2's chain, not this one's.
+//! format is the collector's record of what the kernel exposed, not an
+//! independent authentication of a host or an observation of probe hits.
+//! Hit counts, sample capture and the ledger are A2's chain, not this one's.
 //!
 //! Retained duplication, deliberate and enumerated in `bench/EVIDENCE.md`:
 //! `collect.note_build_id`'s ELF note walk, the structural half of
@@ -121,13 +117,11 @@
 //! **seventh** instance of that class in this tree; its differences are
 //! enumerated there.
 //!
-//! Borrowed storage. Every source is bounded by the producer's own fixed
-//! program rather than by row scale: a profile carries a fixed set of roles
-//! with bounded review text, the resolver emits one definition list per site,
-//! `ownership.json` lists those same definitions once, and the material maps
-//! one digest per archive file (A2 measured 73 for a complete attempt). A
-//! source that exceeds its window is reported with a stated gap and is never
-//! judged over a truncated prefix.
+//! Borrowed storage. These windows are consumer limits, not producer bounds:
+//! the producer does not bound review text, number of sites, or definitions
+//! per site. A source that exceeds its window is reported with a stated gap,
+//! never judged over a truncated prefix. Format files stream through the
+//! artifact reader rather than being materialized.
 const std = @import("std");
 const m = @import("validation_manifest.zig");
 
@@ -135,8 +129,8 @@ const m = @import("validation_manifest.zig");
 pub const descriptor_limit = 16384;
 /// `attempt-material.json`: the same window A2 reads the same file through.
 pub const material_limit = 262144;
-/// `profile.json`: fixed roles, per-site rationale and review text, one
-/// reviewed digest per site.
+/// Consumer-selected window for profile.json; the producer does not bound
+/// review text or the number of sites.
 pub const profile_limit = 262144;
 /// `input-resolved.json`: one generated definition list per reviewed site.
 pub const resolved_limit = 65536;
@@ -172,6 +166,7 @@ pub const ownership_name = "ownership.json";
 pub const mapping_name = "runtime-mapping.json";
 
 pub const source_bound_gap: m.AdmissionGap = .{ .text = "a source the descriptor names exceeds the bounded window this verifier reads it through", .class = .analyzer_limit };
+pub const attach_name_bound_gap: m.AdmissionGap = .{ .text = "a probe attach name exceeds this analyzer's fixed name window; the retained evidence is not judged over a truncated name", .class = .analyzer_limit };
 pub const unaudited_tag_gap: m.AdmissionGap = .{ .text = "the row's declared kernel cell names an upstream tag the companion kernel note did not audit, so this analyzer holds no contract assumption to judge the accounting site against", .class = .analyzer_limit };
 pub const undeclared_cell_gap: m.AdmissionGap = .{ .text = "the row names a kernel cell the run does not declare exactly once, so there is no declared tag or accounting assumption to judge the kernel against", .class = .row_spec_incoherent };
 pub const cell_assumption_gap: m.AdmissionGap = .{ .text = "the row's kernel cell declares a SENDMSG_ZC charging assumption that contradicts the companion kernel note's audit of the tag it declares", .class = .row_spec_incoherent };
@@ -179,6 +174,7 @@ pub const boot_scope_gap: m.AdmissionGap = .{ .text = "the kernel attempt that o
 pub const build_identity_gap: m.AdmissionGap = .{ .text = "the running kernel's GNU build ID read off /sys/kernel/notes is not the reviewed profile's, so the retained source identity describes some other kernel image than the one that ran", .class = .unestablished };
 pub const profile_unreviewed_gap: m.AdmissionGap = .{ .text = "the retained kernel profile is not anchored by this analyzer's reviewed-kernel registry; its own review record is the producer's statement, a release string is not source semantics, and no reviewed kernel has been registered for any cell yet", .class = .unestablished };
 pub const cell_mismatch_gap: m.AdmissionGap = .{ .text = "the anchored kernel profile carries the audited accounting semantics of a different upstream tag than the kernel cell the row declares, so the row ran on a kernel of the wrong cell", .class = .unestablished };
+pub const vendor_audit_gap: m.AdmissionGap = .{ .text = "the vendor kernel's source package and backport/source audit are not retained, so its accounting semantics are unestablished for this cell", .class = .unestablished };
 pub const accounting_site_gap: m.AdmissionGap = .{ .text = "the anchored profile's notification accounting sites or opcode coverage are not the ones the companion kernel note audited for the row's declared tag, so the accounting code actually running is not the contract's assumption for that cell", .class = .unestablished };
 
 /// The kernel note's audited facts per upstream tag: the contract's assumption
@@ -214,8 +210,8 @@ pub fn auditedTag(tag: []const u8) ?AuditedTag {
 /// One kernel a review has anchored: the SHA256 of the reviewed profile's
 /// exact bytes -- the kernel tool's own trust anchor -- and the upstream tag
 /// whose audited accounting semantics that kernel carries (for a vendor
-/// kernel, the tag its backport audit matched). The profile's own fields are
-/// read only once its digest is found here.
+/// kernel, the tag its backport audit matched). Grammar and bindings are
+/// checked before this anchor is consulted; unanchored claims are not admitted.
 pub const ReviewedKernel = struct {
     profile_sha256: []const u8,
     audited_upstream_tag: []const u8,
@@ -266,6 +262,8 @@ pub const Bundle = struct {
     ownership: m.ArtifactRef,
     /// The collector's installed-to-reviewed event mapping.
     runtime_mapping: m.ArtifactRef,
+    /// Actual tracefs format files, not entries asserted by the material map.
+    formats: []const m.ArtifactRef = &.{},
 };
 
 const BoundedError = error{ Malformed, Unbounded };
@@ -359,7 +357,8 @@ const Material = struct {
     attempt_complete: bool,
     authoritative: bool,
     live_qualified: bool,
-    profile_sha256: ?[]const u8 = null,
+    // profile_sha256 belongs to the separate normalization v2 profile.
+    // B7's source profile is bound by artifacts[profile_name] and resolved.
 };
 
 // ---------------------------------------------------------------------------
@@ -472,10 +471,9 @@ fn checkProfile(profile: Profile) bool {
     if (!upstream and !vendor) return false;
     if (!nonBlank(profile.source_identity)) return false;
     if (!hashedFileValid(profile.source_binding) or !hashedFileValid(profile.accounting_audit) or !hashedFileValid(profile.config)) return false;
-    // `vendor_audit` is mandatory for a vendor kernel; an upstream profile
-    // that carries one is a profile the tool did not hash-bind, so it is not
-    // a shape this verifier knows how to judge.
-    if (vendor != (profile.vendor_audit != null)) return false;
+    // A missing vendor audit is an unestablished observation handled by the
+    // admission path; an upstream profile claiming one is contradictory.
+    if (!vendor and profile.vendor_audit != null) return false;
     if (profile.vendor_audit) |audit| if (!hashedFileValid(audit)) return false;
     // `require(profile['sources'])` has no separate restatement: every site
     // must name a bound source below and there is at least one site, so an
@@ -610,10 +608,24 @@ fn formatName(buffer: []u8, name: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{s}.format", .{name[slash + 1 ..]}) catch null;
 }
 
-/// Every installed probe is a reviewed definition under an owned name, every
-/// reviewed definition was installed exactly once, and the kernel created a
-/// tracefs event for each -- its format is in the material's digest map.
-fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, mapping: std.json.ArrayHashMap(Mapping), material: Material) bool {
+/// Reproduce resolve.encoded's list encoding (two-space indentation,
+/// ensure_ascii, trailing newline), streaming it into SHA256. Definitions are
+/// already retained in the bounded resolver document; no source tree is needed.
+fn definitionListMatches(definitions: []const []const u8, expected: []const u8) bool {
+    var buffer: [1024]u8 = undefined;
+    var hashing = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&buffer);
+    std.json.Stringify.value(definitions, .{ .whitespace = .indent_2, .escape_unicode = true }, &hashing.writer) catch return false;
+    hashing.writer.writeByte('\n') catch return false;
+    hashing.writer.flush() catch return false;
+    var digest: [32]u8 = undefined;
+    hashing.hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.mem.eql(u8, &hex, expected);
+}
+
+/// Installed probes are bound to reviewed definition-list hashes and mapping
+/// hashes. Every expected tracefs format resolves to actual frozen bytes.
+fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, mapping: std.json.ArrayHashMap(Mapping), material: Material, bundle: Bundle, context: *const m.AttemptContext) error{Unbounded}!bool {
     if (!groupValid(ownership.group)) return false;
     // The resolver generated at least one definition for exactly the reviewed
     // sites, none twice. Nothing installed at all is then refused by the
@@ -625,6 +637,8 @@ fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, 
     while (definitions.next()) |entry| {
         if (profile.sites.map.get(entry.key_ptr.*) == null) return false;
         if (entry.value_ptr.*.len == 0) return false;
+        const reviewed_digest = profile.review.definition_sha256.map.get(entry.key_ptr.*) orelse return false;
+        if (!definitionListMatches(entry.value_ptr.*, reviewed_digest)) return false;
         // `resolve.definitions` refuses a duplicate definition. Restated as a
         // second barrier with no natural input: a duplicated definition's
         // second instance can only be installed under a name whose index the
@@ -634,7 +648,7 @@ fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, 
         }
         expected += entry.value_ptr.*.len;
     }
-    if (ownership.events.len != expected or mapping.map.count() != expected) return false;
+    if (ownership.events.len != expected or mapping.map.count() != expected or bundle.formats.len != expected) return false;
     var name_buffer: [256]u8 = undefined;
     var key_buffer: [256]u8 = undefined;
     var format_buffer: [256]u8 = undefined;
@@ -644,7 +658,7 @@ fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, 
         for (ownership.events[0..i]) |prior| if (std.mem.eql(u8, prior[0], name)) return false;
         // The mapping key is the tracefs `group:event` spelling of the name.
         // The length guard is what keeps the copy below in bounds.
-        if (name.len > key_buffer.len) return false;
+        if (name.len > key_buffer.len) return error.Unbounded;
         const key = key_buffer[0..name.len];
         @memcpy(key, name);
         std.mem.replaceScalar(u8, key, '/', ':');
@@ -665,14 +679,40 @@ fn checkAttachSites(profile: Profile, resolved: Resolved, ownership: Ownership, 
             index = j;
         };
         const j = index orelse return false;
-        const owned = ownedName(&name_buffer, ownership.group, mapped.named_recipe, j) orelse return false;
+        const owned = ownedName(&name_buffer, ownership.group, mapped.named_recipe, j) orelse return error.Unbounded;
         if (!std.mem.eql(u8, owned, name)) return false;
-        if (!isLowerHex(mapped.original_definition_sha256, 64) or !isLowerHex(mapped.installed_definition_sha256, 64)) return false;
+        const original_digest = m.sha256Hex(mapped.original_definition);
+        const installed_digest = m.sha256Hex(installed);
+        if (!std.mem.eql(u8, mapped.original_definition_sha256, original_digest.slice()) or
+            !std.mem.eql(u8, mapped.installed_definition_sha256, installed_digest.slice())) return false;
+        for (ownership.events[0..i]) |prior| {
+            const prior_key = key_buffer[0..prior[0].len];
+            @memcpy(prior_key, prior[0]);
+            std.mem.replaceScalar(u8, prior_key, '/', ':');
+            const prior_mapping = mapping.map.get(prior_key) orelse return false;
+            if (std.mem.eql(u8, prior_mapping.original_site, mapped.original_site)) return false;
+        }
         if (!nonBlank(mapped.kind)) return false;
-        // The kernel accepted the attach: its own format for the event is in
-        // the archive the material digests.
+        // The canonical collector flattens kernel-attempt/<name> to this raw
+        // path. Resolve actual bytes, not just the producer's digest-map claim.
         const format = formatName(&format_buffer, name) orelse return false;
-        if (material.artifacts.map.get(format) == null) return false;
+        var path_buffer: [512]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buffer, "raw/kernel-attempt__{s}", .{format}) catch return false;
+        var found: ?m.ArtifactRef = null;
+        for (bundle.formats) |ref| if (std.mem.eql(u8, ref.path, path)) {
+            if (found != null) return false;
+            found = ref;
+        };
+        const ref = found orelse return false;
+        if (!sourceRole(ref, bundle.material.producer_actor_id, .none) or ref.bytes == 0 or
+            !materialBinds(material, format, ref)) return false;
+        const source = context.resolve(ref) catch return false;
+        var reader = source.open() catch return false;
+        defer reader.close() catch {};
+        const measured = m.artifact_reader.digest(&reader) catch return false;
+        reader.close() catch return false;
+        const hex = std.fmt.bytesToHex(measured.hash, .lower);
+        if (measured.bytes != ref.bytes or !std.mem.eql(u8, &hex, ref.sha256.slice())) return false;
     }
     return true;
 }
@@ -761,9 +801,9 @@ pub fn verifyWith(input: m.VerifyInput, registry: []const ReviewedKernel) m.Veri
     if (!std.mem.eql(u8, collector.role, "collector")) return .{ .state = .mismatched };
 
     const optional_refs = [_]?m.ArtifactRef{
-        bundle.kernel_release, bundle.material,     bundle.profile,          bundle.runtime_notes,
-        bundle.boot_id,        bundle.config,       bundle.source_binding,   bundle.accounting_audit,
-        bundle.resolved,       bundle.ownership,    bundle.runtime_mapping,  bundle.vendor_audit,
+        bundle.kernel_release, bundle.material,  bundle.profile,         bundle.runtime_notes,
+        bundle.boot_id,        bundle.config,    bundle.source_binding,  bundle.accounting_audit,
+        bundle.resolved,       bundle.ownership, bundle.runtime_mapping, bundle.vendor_audit,
     };
     var refs: [optional_refs.len]m.ArtifactRef = undefined;
     var count: usize = 0;
@@ -854,7 +894,7 @@ pub fn verifyWith(input: m.VerifyInput, registry: []const ReviewedKernel) m.Veri
     for (bound) |b| if (!materialBinds(material, b.name, b.ref)) return .{ .state = .malformed };
     if (bundle.vendor_audit) |audit| {
         if (!materialBinds(material, vendor_audit_name, audit)) return .{ .state = .malformed };
-    } else if (material.artifacts.map.get(vendor_audit_name) != null) return .{ .state = .malformed };
+    }
 
     const profile = std.json.parseFromSliceLeaky(Profile, a, profile_bytes, .{ .ignore_unknown_fields = true }) catch return .{ .state = .malformed };
     if (!checkProfile(profile)) return .{ .state = .malformed };
@@ -862,26 +902,29 @@ pub fn verifyWith(input: m.VerifyInput, registry: []const ReviewedKernel) m.Veri
     if (!std.mem.eql(u8, profile.config.sha256, bundle.config.sha256.slice())) return .{ .state = .malformed };
     if (!std.mem.eql(u8, profile.source_binding.sha256, bundle.source_binding.sha256.slice())) return .{ .state = .malformed };
     if (!std.mem.eql(u8, profile.accounting_audit.sha256, bundle.accounting_audit.sha256.slice())) return .{ .state = .malformed };
-    const vendor = profile.vendor_audit != null;
-    if (vendor != (bundle.vendor_audit != null)) return .{ .state = .malformed };
+    const vendor = std.mem.eql(u8, profile.source_mode, "vendor");
+    if (bundle.vendor_audit != null and profile.vendor_audit == null) return .{ .state = .malformed };
+    if (!vendor and material.artifacts.map.get(vendor_audit_name) != null) return .{ .state = .malformed };
+    if (vendor and (profile.vendor_audit == null or bundle.vendor_audit == null)) return .{ .state = .unverifiable, .admission_gap = vendor_audit_gap };
     if (profile.vendor_audit) |audit| if (!std.mem.eql(u8, audit.sha256, bundle.vendor_audit.?.sha256.slice())) return .{ .state = .malformed };
 
     const resolved = std.json.parseFromSliceLeaky(Resolved, a, resolved_bytes, .{}) catch return .{ .state = .malformed };
     if (resolved.version != 1) return .{ .state = .malformed };
-    // The anchor the kernel tool was given is the digest of the bytes it
-    // archived, and the material's binding (when the attempt phase wrote it)
-    // is the same digest.
+    // The source-profile anchor is the resolver's digest of profile.json.
+    // material.profile_sha256 names normalization-profile.json instead and
+    // is deliberately not used as a source-identity binding.
     const profile_sha256 = bundle.profile.sha256.slice();
     if (!std.mem.eql(u8, resolved.profile_sha256, profile_sha256)) return .{ .state = .malformed };
     if (!std.mem.eql(u8, resolved.build_id, profile.build_id)) return .{ .state = .malformed };
     if (!isLowerHex(resolved.image_sha256, 64) or !isLowerHex(resolved.debug_sha256, 64) or !isLowerHex(resolved.disassembly_sha256, 64)) return .{ .state = .malformed };
     if (!std.mem.eql(u8, resolved.disassembly_sha256, profile.review.instruction_sha256)) return .{ .state = .malformed };
-    if (material.profile_sha256) |declared| if (!std.mem.eql(u8, declared, profile_sha256)) return .{ .state = .malformed };
 
     // 5. Every probe attach site.
     const ownership = std.json.parseFromSliceLeaky(Ownership, a, ownership_bytes, .{}) catch return .{ .state = .malformed };
     const mapping = std.json.parseFromSliceLeaky(std.json.ArrayHashMap(Mapping), a, mapping_bytes, .{}) catch return .{ .state = .malformed };
-    if (!checkAttachSites(profile, resolved, ownership, mapping, material)) return .{ .state = .malformed };
+    const attach_valid = checkAttachSites(profile, resolved, ownership, mapping, material, bundle, context) catch
+        return .{ .state = .unverifiable, .admission_gap = attach_name_bound_gap };
+    if (!attach_valid) return .{ .state = .malformed };
 
     // The row's own declaration, before the evidence is judged against it.
     const cell = declaredCell(context) orelse return .{ .state = .unverifiable, .admission_gap = undeclared_cell_gap };

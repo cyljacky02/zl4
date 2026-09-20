@@ -363,6 +363,19 @@ class AcquisitionLifecycleTests(unittest.TestCase):
         positions = [self.timeline.index(event) for event in events]
         self.assertEqual(positions, sorted(positions), self.timeline)
 
+    def test_kernel_import_failure_is_declared_aborted_and_classified_before_workload(self):
+        self.plan['kernel_attempt'] = '/absent-kernel-attempt'
+        state = self.acquire()
+        self.assertFalse(state['software_acquisition_complete'])
+        self.assertTrue(state['a7']['classified'])
+        self.assert_order('store.declared', 'store.aborted', 'store.classify')
+        self.assertEqual(self.children, {})
+        self.assertNotIn('capture.start', self.timeline)
+        self.assertNotIn('store.armed', self.timeline)
+        aborted = next(m for m in self.milestones if m['milestone'] == 'aborted')
+        self.assertEqual(aborted['abort']['code'], 'zl4.issue77.harness.collector_not_armed')
+        self.assertIn('kernel attempt', state['error'])
+
     def test_archive_is_commissioned_before_any_producer_and_creator_is_registered(self):
         state = self.acquire()
         self.assertTrue(state['software_acquisition_complete'], state)
