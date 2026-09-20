@@ -89,7 +89,9 @@ The following time-budget gap is historical, before collector-bootstrap
 integration; see `bench/EVIDENCE.md`, "Contained collector bootstrap", for the
 current complete declared attempt envelope. It does not guarantee kernel
 scheduling/termination latency after expiry or noncadenced trace capacity;
-producer quiescence and durable final-prefix witnessing remain unresolved.
+the current producer-quiescence and durable final-prefix witnessing
+implementation candidate is recorded under "Acquisition-owned stream lifecycle
+candidate" there. Neither implementation establishes whole-gate clearance.
 
 A producer publishes from launch to exit. The plan gate then estimated
 that span as settle plus the row's own `harness_deadline_s`, so at a declared
@@ -107,7 +109,7 @@ rather than growing it, plus the 16-byte length/commit pair at the 8-byte
 frame alignment — so the cost is computable before the run, and the plan gate
 refuses a period whose cadence frames would take more than **half** the
 actor journal's 256 MiB. Proxy health uses the same 2048-byte payload ceiling,
-but its shared live journal is `min(256 MiB, 64 + 16384 + capacity * 2048)`
+but its legacy shared live journal is `min(256 MiB, 64 + 16384 + capacity * 2048)`
 bytes. The proxy gate must use that allocation, not the actor allocation;
 the frozen header is checked against it as well. Event and snapshot frames
 retain their separate 16384-byte scratch ceiling.
@@ -141,8 +143,8 @@ it: a wire that recorded a fault and then overflowed reports the fault.
 
 ## What this does not establish
 
-- **No row, no verdict, and no measurement of the new wire.** No acquisition
-  has run under a cadence. That the bounded producer elides what it should and
+- **At this decision: no row, no verdict, and no measurement of the new wire.**
+  No acquisition had run under a cadence. That the bounded producer elides what it should and
   keeps what it must is demonstrated in the suite, on Linux, over a
   constructed burst; that a real generator under real traffic covers a real
   row at 1 ms is not. It is one of the questions the next host run exists to
@@ -162,13 +164,16 @@ it: a wire that recorded a fault and then overflowed reports the fault.
   inside one period publishes no frame of its own. It cannot breach a deadline
   that is at least the period, so nothing the criterion judges is lost; what
   is lost is the trace, which is the object this ADR separates out.
-- **The A6 event trace is untouched and is still unbounded.** The proxy's
+- **The A6 event trace was untouched by this cadence decision.** The proxy's
   record ring is sized in the plan (`evidence_events`, 65,536) and run 7
   attempted 640,944 records in about three seconds. Whole-row A6 history at
   that offered load is unobtainable by construction, and this change does not
   address it: it bounds the health publication, not the trace. Either the row
   must commission a load whose trace fits a precommitted ring, or the ring's
-  relationship to the declared row needs its own decision.
+  relationship to the declared row needs its own decision. This is the
+  historical retained-ring limit; the current bounded stream/archive
+  implementation candidate is recorded in `bench/EVIDENCE.md`, not established
+  as whole-gate evidence by this ADR.
 - **Cadenced proxy health is implemented, not host-established.** The proxy
   now echoes cadence and self-describing wait state. Synthetic producer and
   decoder fixtures are correctness checks, not a real acquisition. Its health
@@ -192,12 +197,12 @@ it: a wire that recorded a fault and then overflowed reports the fault.
 Every reference is exact at this file's own HEAD.
 
 The actor producer: `bench/actor_health.zig:50` carries the leading options;
-`:76-82` parses cadence, `:95` stores its state, `:152-157` defines notable
-frames and `:158-176` updates wait state, suppresses recoverable observations
+`:80-86` parses cadence, `:103` stores its state, `:170-175` defines notable
+frames and `:176-194` updates wait state, suppresses recoverable observations
 and writes payload version 2. Framing stays 1 at `:43-46`. The main parser's
-leading array is `bench/bench.zig:2133`, its allowlist `:2147-2150`, and journal
-configuration `:2162`. `:2170` runs the post-work hold before finish.
-`bench/actor_health.zig:193-245` validates the hold reader and publishes actual
+leading array is `bench/bench.zig:2176`, its allowlist `:2190-2194`, and journal
+configuration `:2226`. `:2234` runs the post-work hold before finish.
+`bench/actor_health.zig:212-261` validates the hold reader and publishes actual
 bounded poll observations until collector-owned EOF.
 
 The proxy producer: `src/main.zig:80-84` accepts the evidence-only cadence;
@@ -215,8 +220,11 @@ The decoders: `bench/collect/actor_health.py:232-293` binds the component,
 responsiveness deadline and publication cadence. `:424-466` admits intervals
 and applies the producer-flag denial. `:508-549` checks actor cadence, payload
 version, counters and capacity; `:563-572` checks self-describing waits.
-`:580-653` admits proxy health, including its declared cadence, actual shared
-allocation, echo, wait state and suppression monotonicity. The shared proxy
+`:587-655` admits legacy proxy health, including its declared cadence, actual
+shared allocation, echo, wait state and suppression monotonicity.
+`:658-742` (`decode_proxy_archive`) is the current candidate's bounded archive
+path, preserving retraction before row coverage and the same A5/A6 receipt
+(ADR-0027). The shared proxy
 field set and payload ceiling live in `bench/collect/live_journal.py` as
 `HEALTH_FIELDS` and `HEALTH_PAYLOAD_BYTES`; `validate` checks them for A6 replay
 as well, and `_freeze` refuses an oversized health payload before replay.
@@ -224,9 +232,9 @@ as well, and `_freeze` refuses an oversized health payload before replay.
 The declaration: `bench/collect/joins.py:18-25` defines the producer and cadence
 mapping; `:96-103` validates the latter. `bench/collect/actor_health.py:35-67`
 contains the capacity constants/arithmetic, including `proxy_journal_bytes`.
-`bench/collect/runner.py:200-212` checks periods; `:280-292` budgets the actor
-and proxy allocations separately. `actor_argv` at `:560-590` passes actor
-controls. Arming carries cadence at `:1211` and collector absence at `:1245`.
+`bench/collect/runner.py:220-226` checks periods; `:294-306` budgets the actor
+and proxy allocations separately. `actor_argv` at `:580-612` passes actor
+controls. Arming carries cadence at `:1596` and collector absence at `:1654`.
 The live header's actual capacity must also agree with the observed startup
 configuration and the plan's cohort before arming; the runner's
 `proxy_startup` performs that check.

@@ -1,5 +1,7 @@
 """Offline, conservative MONOTONIC joins; observations are not health evidence."""
 import re
+from copy import deepcopy
+from dataclasses import dataclass
 from validation import Component, CpuObservation, HealthInterval, Request, Status, validate_requests
 
 
@@ -241,12 +243,272 @@ class Lifetimes:
         return found
 
 
-def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True, boundaries=None):
+@dataclass(frozen=True)
+class IncarnationCoverage:
+    """Derived external applicability, not an arming amendment or A7 admission.
+
+    Domains contain {begin_ns, end_ns, source_refs}. Empty domains do not
+    discharge the logical component's full-row obligation: gaps retain it.
+    """
+    plan: dict
+    assignments: list
+    components: list
+    thread_domains: dict
+    incarnation_domains: dict
+    gaps: list
+
+    def thread_intersections(self, thread_id, begin, end):
+        """The actual-thread obligation inside a request, never health extent."""
+        return _intersections(self.thread_domains[thread_id], begin, end)
+
+    def request_kinds(self):
+        components = {c['component_id']: c['component'] for c in self.components}
+        threads = {a['thread_id']: components[a['component_id']] for a in self.assignments}
+        return components, threads
+
+    def check_request(self, request, *, required=False):
+        """Requests may name the armed or expanded roster, never a subset."""
+        if not self.plan['begin_ns'] <= request['begin_ns'] < request['end_ns'] <= self.plan['end_ns']:
+            raise ValueError('request outside immutable coverage row')
+        accepted = {
+            'thread_ids': [{a['thread_id'] for a in self.plan['assignments']},
+                           {a['thread_id'] for a in self.assignments}],
+            'component_ids': [{c['component_id'] for c in self.components}],
+        }
+        for key, rosters in accepted.items():
+            if key not in request and not required:
+                continue
+            named = request.get(key)
+            if (not isinstance(named, list) or not named or len(named) != len(set(named)) or
+                    set(named) not in rosters):
+                raise ValueError('request cannot narrow the complete declared roster: ' + key)
+
+    def check_plan(self, plan):
+        if self.plan != plan:
+            raise ValueError("incarnation coverage belongs to another immutable plan")
+
+    def check_health(self, rows):
+        """Require exact actual producer and uniquely owned admitted extents."""
+        by_thread = {a["thread_id"]: a for a in self.assignments}
+        by_component = {c["component_id"]: c for c in self.components}
+        for row in rows:
+            a = by_thread.get(row["thread_id"])
+            c = by_component.get(row["component_id"])
+            if (a is None or c is None or row["component"] != c["component"]
+                    or row["actor_id"] != a["actor_id"] or row["identity"] != a["identity"]
+                    or row["component_id"] != a["component_id"]
+                    or not self.plan["begin_ns"] <= row["begin_ns"] < row["end_ns"] <= self.plan["end_ns"]):
+                raise ValueError("health outside exact incarnation actor/thread/identity")
+            domains = self.incarnation_domains.get(a["actor_id"])
+            if domains is None:
+                if c["actor_id"] != a["actor_id"]:
+                    raise ValueError("health actor differs from immutable component")
+            elif sum(hi - lo for lo, hi in _intersections(domains, row["begin_ns"], row["end_ns"])) != row["end_ns"] - row["begin_ns"]:
+                raise ValueError("health outside unique incarnation ownership domain")
+
+    def check_rosters(self, assignments, components=None):
+        if assignments != self.assignments and assignments != self.plan["assignments"]:
+            raise ValueError("incarnation coverage requires the complete thread roster")
+        if components is not None and components != self.components:
+            raise ValueError("incarnation coverage requires the complete component roster")
+
+
+def _append_span(spans, begin, end, refs):
+    if spans and spans[-1]["end_ns"] == begin:
+        spans[-1]["end_ns"] = end
+        spans[-1]["source_refs"].extend(r for r in refs if r not in spans[-1]["source_refs"])
+    else:
+        spans.append({"begin_ns": begin, "end_ns": end, "source_refs": list(refs)})
+
+
+def _intersections(domains, begin, end):
+    return [(max(begin, d["begin_ns"]), min(end, d["end_ns"])) for d in domains
+            if d["begin_ns"] < end and d["end_ns"] > begin]
+
+
+def resolve_incarnation_coverage(plan, candidates, lifetimes, transport_ok):
+    """Resolve ledger-bound candidates using external brackets, never health.
+
+    The caller authenticates registration/ledger provenance. not_before_ns is
+    that external ownership floor, not a guessed birth/death. not_after_ns
+    defaults to row end; only an external process-exit observation may supply
+    an earlier upper bound, with its reference in source_refs. Missing brackets
+    never relinquish possible ownership. binding_established=False retains
+    possible ownership but admits no evidence, and the key is **required** on
+    every candidate that is not the component's armed original: a replacement's
+    binding is externally observed provenance, and §2 makes a missing
+    provenance field unestablished rather than clean, so its absence is a
+    caller defect rather than a default. Only the original may omit it, because
+    its ownership comes from arming and there is no separate startup proof to
+    observe. established_ns defaults to the registration floor; a later external establishment only admits contribution
+    from that later instant, without delaying possible-ownership ambiguity.
+    Original proxy
+    candidates must repeat the armed assignments with the row-begin floor.
+    Nonreplacement components retain their unchanged whole-row obligations.
+    """
+    from joins import validate_plan
+    validate_plan(plan)
+    if type(transport_ok) is not bool:
+        raise ValueError("explicit transport verdict required")
+    candidates = deepcopy(list(candidates))
+    begin, end = plan["begin_ns"], plan["end_ns"]
+    components = {c["component_id"]: c for c in plan["components"]}
+    grouped = {}
+    for candidate in candidates:
+        component = components.get(candidate.get("component_id"))
+        if (component is None or component["component"] != "proxy"
+                or not candidate.get("actor_id") or not candidate.get("assignments")
+                or type(candidate.get("not_before_ns")) is not int
+                or candidate["not_before_ns"] < 0
+                or type(candidate.get("binding_established", True)) is not bool
+                or ("binding_established" not in candidate
+                    and candidate.get("actor_id") != component["actor_id"])
+                or type(candidate.get("established_ns", candidate["not_before_ns"])) is not int
+                or candidate.get("established_ns", candidate["not_before_ns"]) < 0
+                or type(candidate.get("not_after_ns", end)) is not int
+                or ("not_after_ns" in candidate and candidate["not_after_ns"] < candidate["not_before_ns"])
+                or not isinstance(candidate.get("source_refs"), list) or not candidate["source_refs"]
+                or any(not isinstance(r, dict) or not r for r in candidate["source_refs"])
+                or any(candidate.get(k, "proxy") != "proxy" for k in ("role", "component"))):
+            raise ValueError("invalid predeclared proxy incarnation candidate")
+        grouped.setdefault(component["component_id"], []).append(candidate)
+    assignments = deepcopy([a for a in plan["assignments"] if a["component_id"] not in grouped])
+    actors = {a["actor_id"] for a in assignments}
+    threads = {a["thread_id"] for a in assignments}
+    identities = [a["identity"] for a in assignments]
+    for component_id, entries in grouped.items():
+        component = components[component_id]
+        original = [a for a in plan["assignments"] if a["component_id"] == component_id]
+        originals = [c for c in entries if c["actor_id"] == component["actor_id"]]
+        if (len(originals) != 1 or originals[0]["assignments"] != original
+                or originals[0]["not_before_ns"] != begin):
+            raise ValueError("original candidate must preserve armed assignments and row floor")
+        cpu_sets = {tuple(sorted(a["cpus"])) for a in original}
+        if len(cpu_sets) != 1:
+            raise ValueError("proxy incarnation requires one immutable CPU assignment")
+        for candidate in entries:
+            if candidate["actor_id"] in actors:
+                raise ValueError("duplicate incarnation actor")
+            actors.add(candidate["actor_id"])
+            for a in candidate["assignments"]:
+                identity = a.get("identity")
+                if (not a.get("thread_id") or a["thread_id"] in threads
+                        or a.get("actor_id") != candidate["actor_id"]
+                        or a.get("component_id") != component_id
+                        or not isinstance(identity, dict)
+                        or identity.keys() != {"boot_id", "procfs_ns", "tgid", "tid", "start_ticks"}
+                        or any(v is None for v in identity.values()) or identity in identities
+                        or not isinstance(a.get("cpus"), list)
+                        or any(type(cpu) is not int or cpu < 0 for cpu in a["cpus"])
+                        or tuple(sorted(a["cpus"])) not in cpu_sets
+                        or any(a.get(k, "proxy") != "proxy" for k in ("role", "component"))):
+                    raise ValueError("candidate thread/identity/CPU disagrees with immutable component")
+                threads.add(a["thread_id"])
+                identities.append(identity)
+                assignments.append(a)
+    domains = {a["thread_id"]: [] for a in assignments}
+    unique = {c["actor_id"]: [] for c in candidates}
+    gaps = []
+    for a in assignments:
+        if a["component_id"] not in grouped:
+            domains[a["thread_id"]] = [{"begin_ns": begin, "end_ns": end, "source_refs": []}]
+    syntax_ok = not any(e["event"] in DERIVED_ONLY and not payload(e) for e in lifetimes.events)
+    for component_id, entries in grouped.items():
+        tids = {a["identity"]["tid"] for c in entries for a in c["assignments"]}
+        cuts = {begin, end}
+        sources = [r for c in entries for r in c["source_refs"]]
+        for c in entries:
+            cuts.add(max(begin, min(end, c["not_before_ns"])))
+            cuts.add(max(begin, min(end, c.get("not_after_ns", end))))
+            cuts.add(max(begin, min(end, c.get("established_ns", c["not_before_ns"]))))
+        for row in lifetimes.observations:
+            if row.get("kind") == "task-observation" and row.get("tid") in tids:
+                cuts.update(max(begin, min(end, row[k]["monotonic_ns"])) for k in ("before", "after"))
+        for event in lifetimes.events:
+            if event["event"] in DERIVED_ONLY[3:]:
+                cuts.add(max(begin, min(end, event["monotonic_ns"])))
+        ordered = sorted(cuts)
+        for lo, hi in zip(ordered, ordered[1:]):
+            owners, refs = [], list(sources)
+            possible = [c for c in entries if c["not_before_ns"] <= lo
+                        and hi <= c.get("not_after_ns", end)]
+            for c in entries:
+                resolved = []
+                for a in c["assignments"]:
+                    status, identity, observed_refs, denials = lifetimes.classify(a["identity"]["tid"], lo, hi)
+                    refs.extend(observed_refs)
+                    refs.extend(r for d in denials for r in d["source_refs"])
+                    admitted = (transport_ok and c.get("binding_established", True)
+                                and c in possible and lo >= c.get("established_ns", c["not_before_ns"])
+                                and status == BRACKETED and identity == a["identity"]
+                                and syntax_ok)
+                    resolved.append(admitted)
+                    if admitted:
+                        _append_span(domains[a["thread_id"]], lo, hi, c["source_refs"] + observed_refs)
+                if all(resolved):
+                    owners.append(c)
+            if len(possible) == 1 and len(owners) == 1:
+                _append_span(unique[owners[0]["actor_id"]], lo, hi, refs)
+            else:
+                reason = "incarnation-ownership-ambiguous" if len(possible) > 1 else "incarnation-applicability-unestablished"
+                if gaps and gaps[-1]["reason"] == reason and gaps[-1]["component_id"] == component_id and gaps[-1]["end_ns"] == lo:
+                    gaps[-1]["end_ns"] = hi
+                    gaps[-1]["source_refs"].extend(r for r in refs if r not in gaps[-1]["source_refs"])
+                else:
+                    gaps.append(gap(reason, lo, hi, component_id=component_id, source_refs=refs))
+    return IncarnationCoverage(deepcopy(plan), assignments, deepcopy(plan["components"]), domains, unique, gaps)
+
+
+def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True, boundaries=None,
+                  coverage=None):
+    if coverage is None:
+        return _cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok, boundaries)
+    coverage.check_rosters(assignments)
+    if (begin, end) != (coverage.plan["begin_ns"], coverage.plan["end_ns"]):
+        raise ValueError("CPU coverage must use the immutable row")
+    assignments = coverage.assignments
+    if not coverage.incarnation_domains:
+        return _cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok, boundaries)
+    # Keep global inventory, malformed transport and migration findings. Only
+    # coverage shortfalls move to actual-thread domains; birth/death are not
+    # coverage endpoints and no scheduling state is invented at either edge.
+    _, audit = _cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok, boundaries)
+    local_reasons = {"actor-scheduling-state-uncovered", "initial-cpu-state-missing",
+                     "final-switch-out-missing", "unresolved-lifetime", "newborn-coverage-unresolved",
+                     "row-cpu-violation"}
+    gaps = [g for g in audit if g["reason"] not in local_reasons] + list(coverage.gaps)
+    intervals = []
+    for assignment in assignments:
+        for domain in coverage.thread_domains[assignment["thread_id"]]:
+            rows, missing = _cpu_intervals(events, lifetimes, assignments,
+                                          domain["begin_ns"], domain["end_ns"], transport_ok,
+                                          boundaries, domain_bound=assignment["actor_id"] in coverage.incarnation_domains)
+            intervals.extend({**r, "source_refs": r["source_refs"] + domain["source_refs"]}
+                             for r in rows if r["identity"] == assignment["identity"])
+            gaps.extend(g for g in missing if g["reason"] in {"actor-scheduling-state-uncovered", "unresolved-lifetime", "row-cpu-violation"}
+                        and relevant_gap(g, [assignment], rows))
+    intervals.sort(key=lambda r: r["begin_ns"])
+    return intervals, gaps
+
+
+def _cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True, boundaries=None,
+                   domain_bound=False):
     """Preserve each CPU's raw order, including equal timestamp switches.
 
     Payload prev_pid/next_pid are TIDs, unrelated to the emitting task's TGID.
     Exit is not switch-out. Cross-CPU overlaps/ties remain explicit ambiguity.
     """
+    def resolve(tid, start, stop):
+        if not domain_bound:
+            return lifetimes.resolve(tid, start, stop)
+        identity, sources = lifetimes.resolve(tid, max(begin, start), min(end, stop))
+        # Clipping the obligation cannot erase the causal scheduler pair. A
+        # switch before exec/exit/reuse cannot supply a replacement switch-in
+        # (nor a putative sleep) merely because its visible tail is bracketed.
+        if identity is not None and lifetimes.contradictions(tid, identity, start, stop):
+            return None, []
+        return identity, sources
+
     intervals, gaps = [], []
     observed_cpus = {e["cpu"] for e in events}
     if boundaries:
@@ -293,7 +555,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
                     if tid != prev:
                         gaps.append(gap("switch-state-discontinuity", lo, hi, cpu=cpu, source_refs=[source, ref(event)]))
                     elif tid != 0:
-                        identity, refs = lifetimes.resolve(tid, start, at)
+                        identity, refs = resolve(tid, start, at)
                         assignment = next((a for a in assignments if a["identity"] == identity), None) if identity else None
                         intervals.append({"kind": "cpu-interval", "begin_ns": lo, "end_ns": hi,
                                           "cpu": cpu, "state": "running", "tid": tid, "identity": identity,
@@ -356,7 +618,7 @@ def cpu_intervals(events, lifetimes, assignments, begin, end, transport_ok=True,
             lo, hi = max(begin, start), min(end, stop)
             if kind != "out" or next_kind != "in" or lo >= hi:
                 continue
-            identity, refs = lifetimes.resolve(tid, start, stop)
+            identity, refs = resolve(tid, start, stop)
             if identity is None:
                 continue
             # A broken CPU stream could hide execution during the putative sleep.
@@ -566,7 +828,7 @@ def relevant_gap(item, actors, cpu, components=()):
     return True
 
 
-def join_request(request, threads, components, cpu, health, gaps):
+def join_request(request, threads, components, cpu, health, gaps, coverage=None):
     """Return every intersecting segment AND uncovered portions of full request.
 
     Two rosters, two obligations (ADR-0027). Every declared **actor thread**
@@ -578,6 +840,12 @@ def join_request(request, threads, components, cpu, health, gaps):
     assignment while running nor component health.
     """
     begin, end = request["begin_ns"], request["end_ns"]
+    if coverage is not None:
+        coverage.check_rosters(threads, components)
+        coverage.check_health(health)
+        coverage.check_request(request)
+        threads = coverage.assignments
+        gaps = list(gaps) + coverage.gaps
     if begin >= end:
         raise ValueError("invalid request interval")
     result = {"request": request, "threads": [], "components": [], "gaps": [g for g in gaps
@@ -585,18 +853,22 @@ def join_request(request, threads, components, cpu, health, gaps):
               (g["begin_ns"] is None or g["end_ns"] is None or
               (g["begin_ns"] < end and g["end_ns"] > begin))]}
 
-    def cover(rows, key, reason, **scope):
-        """Select the rows covering [begin, end) and report what they miss."""
-        selected = [r for r in rows if r.get(key[0]) == key[1]
-                    and r["begin_ns"] < end and r["end_ns"] > begin]
-        cursor = begin
-        for row in sorted(selected, key=lambda r: r["begin_ns"]):
-            lo, hi = max(begin, row["begin_ns"]), min(end, row["end_ns"])
-            if lo > cursor:
-                result["gaps"].append(gap(reason, cursor, lo, **scope))
-            cursor = max(cursor, hi)
-        if cursor < end:
-            result["gaps"].append(gap(reason, cursor, end, **scope))
+    def cover(rows, key, reason, domains=None, **scope):
+        """Health owes the full request; CPU owes applicable intersections."""
+        extents = [(begin, end)] if domains is None else _intersections(domains, begin, end)
+        selected = []
+        for start, stop in extents:
+            matches = [r for r in rows if r.get(key[0]) == key[1]
+                       and r["begin_ns"] < stop and r["end_ns"] > start]
+            cursor = start
+            for row in sorted(matches, key=lambda r: r["begin_ns"]):
+                lo, hi = max(start, row["begin_ns"]), min(stop, row["end_ns"])
+                if lo > cursor:
+                    result["gaps"].append(gap(reason, cursor, lo, **scope))
+                cursor = max(cursor, hi)
+                selected.append(row if domains is None else {**row, "begin_ns": lo, "end_ns": hi})
+            if cursor < stop:
+                result["gaps"].append(gap(reason, cursor, stop, **scope))
         return selected
 
     # A thread-roster entry names its component and does not restate that
@@ -610,6 +882,7 @@ def join_request(request, threads, components, cpu, health, gaps):
             "thread_id": thread["thread_id"], "actor_id": thread["actor_id"],
             "component_id": thread["component_id"],
             "cpu": cover(cpu, ("identity", thread["identity"]), "cpu-coverage-missing",
+                         domains=None if coverage is None else coverage.thread_domains[thread["thread_id"]],
                          thread_id=thread["thread_id"], actor_id=thread["actor_id"])})
     for component in components:
         result["components"].append({
@@ -649,7 +922,7 @@ def join_request(request, threads, components, cpu, health, gaps):
         [Request(request.get("request_id"), begin, end,
                  {c["component_id"]: c["component"] for c in components},
                  {t["thread_id"]: kinds.get(t["component_id"]) for t in threads})],
-        cpu_rows, health_rows)[0]
+        cpu_rows, health_rows, coverage=coverage)[0]
     for joined in result["components"]:
         component = validation.components[joined["component_id"]]
         joined["health_state"] = component.status.value
@@ -672,7 +945,11 @@ def join_request(request, threads, components, cpu, health, gaps):
         "actor-scheduling-state-uncovered", "cpu-coverage-missing", "ambiguous-switch-stream",
         "unplanned-actor-thread", "unresolved-record-identity", "underivable-rendering",
         "unresolved-setup-record-identity", "row-cpu-violation",
+        "incarnation-ownership-ambiguous", "incarnation-applicability-unestablished",
     }
+    if any(g["reason"].startswith("incarnation-") for g in result["gaps"]):
+        result["health_established"] = False
+        result["health"] = "unestablished"
     result["status"] = ("invalid" if any(g["reason"] in cpu_gap_reasons for g in result["gaps"])
                         else validation.status.value)
     return result

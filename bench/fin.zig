@@ -51,6 +51,10 @@ pub const State = struct {
     verified: usize = 0,
     shutdown_ns: ?u64 = null,
     pause_ns: ?u64 = null,
+    /// Bytes verified and consumed when the pause began. Exported so a reader
+    /// can see the pause started at the declared initial read instead of
+    /// trusting this producer's own read limiting.
+    pause_consumed: ?usize = null,
     resume_ns: ?u64 = null,
     eof_ns: ?u64 = null,
     close_ns: ?u64 = null,
@@ -83,7 +87,10 @@ pub const State = struct {
             s.verified += 1;
         }
         s.received += bytes.len;
-        if (s.pause_ns == null and s.received == o.initial_read) s.pause_ns = now;
+        if (s.pause_ns == null and s.received == o.initial_read) {
+            s.pause_ns = now;
+            s.pause_consumed = s.received;
+        }
     }
     pub fn expired(s: State, o: Options) error{ MissingEof, Deadline } {
         return if (s.received == o.bytes and s.eof_ns == null) error.MissingEof else error.Deadline;
@@ -98,12 +105,30 @@ pub const State = struct {
             (s.close_ns orelse deadline) < deadline;
     }
 };
+/// Wire format of both FIN exports. Version 2 adds the client's observed pause
+/// boundary; version 1 could not show where the stall actually began.
+pub const wire_version = "2";
+/// The backend's own per-connection accounting, exported through the same
+/// producer the strict backend uses. Consumers replay these exact lines; no
+/// second, test-only rendering of the format exists.
+pub const BackendRecord = struct { received: usize, sent: usize, eof_ns: ?u64, shutdown_ns: ?u64 };
+pub fn backendHeader(w: *std.Io.Writer, o: Options, started: u64, stopped: u64) !void {
+    try w.print("fin-evidence version:" ++ wire_version ++ " role:backend connections:{d} deadline-ms:{d} started:{d} stopped:{d} buffer-bytes:16384\n", .{ o.connections, o.deadline_ms, started, stopped });
+}
+pub fn backendRecord(w: *std.Io.Writer, id: usize, b: BackendRecord) !void {
+    try w.print("fin-backend id:{d} received:{d} sent:{d} eof:{?d} shutdown:{?d}\n", .{ id, b.received, b.sent, b.eof_ns, b.shutdown_ns });
+}
+pub fn backendSummary(w: *std.Io.Writer, accepted: usize, completed: usize, failure: ?[]const u8) !void {
+    try w.print("fin-summary accepted:{d} completed:{d} failure:{s}\n", .{ accepted, completed, failure orelse "none" });
+    try w.flush();
+}
+
 pub fn serialize(w: *std.Io.Writer, o: Options, states: []const State, started: u64, stopped: u64, failure: ?[]const u8) !void {
-    try w.print("fin-evidence version:1 role:client connections:{d} bytes:{d} initial-read:{d} pause-ms:{d} deadline-ms:{d} started:{d} stopped:{d} backend-observation:separate\n", .{ o.connections, o.bytes, o.initial_read, o.pause_ms, o.deadline_ms, started, stopped });
+    try w.print("fin-evidence version:" ++ wire_version ++ " role:client connections:{d} bytes:{d} initial-read:{d} pause-ms:{d} deadline-ms:{d} started:{d} stopped:{d} backend-observation:separate\n", .{ o.connections, o.bytes, o.initial_read, o.pause_ms, o.deadline_ms, started, stopped });
     var completed: usize = 0;
     for (states, 0..) |s, id| {
         if (s.complete()) completed += 1;
-        try w.print("fin-connection id:{d} sent:{d} received:{d} consumed:{d} verified:{d} shutdown:{?d} pause:{?d} resume:{?d} eof:{?d} close:{?d} mismatch:{?d} failure:{s}\n", .{ id, s.sent, s.observed_bytes, s.received, s.verified, s.shutdown_ns, s.pause_ns, s.resume_ns, s.eof_ns, s.close_ns, s.mismatch_offset, s.failure orelse "none" });
+        try w.print("fin-connection id:{d} sent:{d} received:{d} consumed:{d} verified:{d} shutdown:{?d} pause:{?d} pause-consumed:{?d} resume:{?d} eof:{?d} close:{?d} mismatch:{?d} failure:{s}\n", .{ id, s.sent, s.observed_bytes, s.received, s.verified, s.shutdown_ns, s.pause_ns, s.pause_consumed, s.resume_ns, s.eof_ns, s.close_ns, s.mismatch_offset, s.failure orelse "none" });
     }
     try w.print("fin-summary connections:{d} completed:{d} failure:{s}\n", .{ states.len, completed, failure orelse "none" });
     try w.flush();

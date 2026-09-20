@@ -151,6 +151,15 @@ def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None,
             identity, _ = lifetimes.resolve(tid, begin, end)
             matches = [p for p in pairs if p["identity"] == identity and
                        begin <= p["begin_ns"] <= p["end_ns"] <= end]
+            # An owned syscall proves only this invocation, not the procfs
+            # lifetime of its wider userspace wrapper (or health/CPU spans).
+            if creator_observation is not None:
+                owned = [p for p in pairs if p.get("owned_setup") and
+                         p["identity"]["tid"] == tid and
+                         begin <= p["begin_ns"] <= p["end_ns"] <= end and
+                         _owned_observation(creator_observation, p, begin, end, lifetimes) is not None]
+                if len(owned) == 1 and (identity is None or identity == owned[0]["identity"]):
+                    identity, matches = owned[0]["identity"], owned
         else:
             reasons.append("missing-raw-setup-bounds-or-tid")
         if identity is None:
@@ -244,4 +253,184 @@ def join_creators(pairs, snapshot_rows, observations, lifetimes, reference=None,
         raw = join["snapshot_raw"].get("setup", {}).get("raw", {})
         for reason in join["reasons"]:
             gaps.append(gap(reason, raw.get("begin_ns"), raw.get("end_ns"), source_refs=join["source_refs"]))
+    return joins, gaps
+
+
+def _owned_observation(capture, pair, begin, end, lifetimes):
+    """Additional checks for the narrow pre-poll startup identity seam."""
+    from capture import stat_identity
+    from intervals import field, payload
+    try:
+        observed = matched_observation(capture, pair, begin, end)
+        if observed is None:
+            return None
+        identity = observed["identity"]
+        if (not isinstance(identity["boot_id"], str) or not identity["boot_id"] or
+                set(identity["procfs_ns"]) != {"device", "inode"} or
+                any(type(identity[k]) is not int or identity[k] <= 0
+                    for k in ("tgid", "tid", "start_ticks")) or
+                any(type(v) is not int or v < 0 for v in identity["procfs_ns"].values())):
+            return None
+        for text in (observed["stat_before"], observed["stat_after"]):
+            if stat_identity(text, identity["tid"])["start_ticks"] != identity["start_ticks"]:
+                return None
+        status = dict(line.split(":", 1) for line in observed["status"].splitlines() if ":" in line)
+        if int(status["Tgid"]) != identity["tgid"] or int(status["Pid"]) != identity["tid"]:
+            return None
+        attempt, = [a for a in capture["attempts"] if a["identity"] == identity and
+                    a["sequence"] == pair["sequence"]]
+        rows = capture["interventions"]
+        entry, read, resume, exit_row = [rows[attempt[k] - 1] for k in ("entry", "read", "resume", "exit")]
+        if any(type(observed[k]) is not int for k in ("before_ns", "after_ns")):
+            return None
+        if [r for r in rows[attempt["entry"]:attempt["resume"] - 1]
+                if r["tid"] == identity["tid"]] != [read]:
+            return None
+        if not resume["monotonic_ns"] <= pair["begin_ns"] <= pair["end_ns"] <= exit_row["monotonic_ns"]:
+            return None
+        if lifetimes.contradictions(identity["tid"], identity, entry["monotonic_ns"], exit_row["monotonic_ns"]):
+            return None
+        for event in lifetimes.events:
+            if (entry["monotonic_ns"] <= event["monotonic_ns"] <= exit_row["monotonic_ns"] and
+                    event["event"] in ("sched:sched_process_fork", "sched:sched_process_exec", "sched:sched_process_exit")):
+                if not payload(event) or (event["event"] == "sched:sched_process_fork" and
+                                          field(event, "parent_pid") == identity["tid"]):
+                    return None
+        resolved, _ = lifetimes.resolve(identity["tid"], pair["begin_ns"], pair["end_ns"])
+        if resolved is not None and resolved != identity:
+            return None
+        return observed
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _creator_source(source):
+    """Validate archive rows, never a saved creator-join summary."""
+    stream = source["stream"]
+    run = stream["run_id"]
+    if (set(stream) != {"run_id", "worker"} or not isinstance(run, str) or
+            len(run) != 32 or run != bytes.fromhex(run).hex() or
+            type(stream["worker"]) is not int or stream["worker"] < 0 or
+            not isinstance(source["actor_id"], str) or not source["actor_id"] or
+            not isinstance(source["source_refs"], list) or not source["source_refs"]):
+        raise ValueError("invalid creator source")
+    rows = source["startup_rows"]
+    header, = [r for r in rows if r.get("kind") == "header"]
+    header_run = header["run_id"]
+    if isinstance(header_run, list):
+        if any(type(v) is not int or not 0 <= v <= 255 for v in header_run):
+            raise ValueError("invalid header run")
+        header_run = bytes(header_run).hex()
+    if (header_run != run or header["worker"] != stream["worker"] or
+            any(type(header[k]) is not int or header[k] <= 0 for k in ("pid", "tid")) or
+            source["creator_observation"]["owned_pid"] != header["pid"]):
+        raise ValueError("creator header identity mismatch")
+    for row in rows:
+        if row["kind"] == "snapshot":
+            snapshot = row["snapshot"]
+            if snapshot["worker"] != header["worker"] or snapshot["tid"]["value"] != header["tid"]:
+                raise ValueError("creator snapshot identity mismatch")
+        elif row["kind"] == "event" and row["record"]["worker"] != header["worker"]:
+            raise ValueError("creator event worker mismatch")
+    return header
+
+
+def join_creator_incarnations(events, observations, lifetimes, sources, *, window,
+                              reference=None, authenticate=None, reference_context=None):
+    """Return (creator joins, gaps) for source-scoped archived startup streams.
+
+    Each source is {actor_id, stream: {run_id: lower-case hex, worker},
+    startup_rows: [header, snapshot/event rows], creator_observation: capture,
+    source_refs: [exact archive receipt/capture references]}. The caller reads
+    these rows from the selected archive receipt, not an offered join summary.
+    Row source_ref values are preserved inside stream-qualified references.
+
+    reference_context is independent collection metadata, never read from a
+    source. A single context can attest only its exact subject; callers needing
+    distinct contexts may supply a callable (actor_id, stream, identity) ->
+    context. reference/authenticate retain join_creators semantics.
+    No CPU/health lifetime is extended, and every unconsumed raw edge is passed
+    through legacy pairing to retain malformed/orphan/undeclared evidence.
+    """
+    from copy import deepcopy
+    from capture import _raw_setup, normalize_syscall
+    events = list(events)
+    prepared, candidates, joins, gaps = [], [], [], []
+    for source in sources:
+        try:
+            header = _creator_source(source)
+            rows = deepcopy(source["startup_rows"])
+            for index, row in enumerate(rows):
+                row["source_ref"] = {"stream": source["stream"], "row": index,
+                                     "source": ref(row), "archive_refs": source["source_refs"]}
+            prepared.append((source, header, rows))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            gaps.append(gap("invalid-creator-source", *window,
+                            source_refs=source.get("source_refs", []) if isinstance(source, dict) else []))
+    for source, header, rows in prepared:
+        capture = source["creator_observation"]
+        for attempt in capture.get("attempts", []):
+            try:
+                identity = attempt["identity"]
+                if identity["tid"] != header["tid"] or identity["tgid"] != header["pid"]:
+                    continue
+                transcript = capture["interventions"]
+                resume, stop = [transcript[attempt[k] - 1]["monotonic_ns"] for k in ("resume", "exit")]
+                native = [(i, e) for i, e in enumerate(events) if e["tid"] == identity["tid"] and
+                          e["event"] in ("raw_syscalls:sys_enter", "raw_syscalls:sys_exit") and
+                          resume <= e["monotonic_ns"] <= stop]
+                if len(native) != 2:
+                    continue
+                (ei, entry), (xi, exit_row) = native
+                if (entry["event"] != "raw_syscalls:sys_enter" or exit_row["event"] != "raw_syscalls:sys_exit" or
+                        entry["pid"] != identity["tgid"] or exit_row["pid"] != identity["tgid"] or
+                        entry["monotonic_ns"] == exit_row["monotonic_ns"] and entry["cpu"] != exit_row["cpu"]):
+                    continue
+                args, value = _raw_setup(entry["fields"], entry["event"]), _raw_setup(exit_row["fields"], exit_row["event"])
+                if args is None or value is None:
+                    continue
+                pair = {"kind": "native-setup-pair", "owned_setup": True, "identity": identity,
+                        "sequence": attempt["sequence"], "begin_ns": entry["monotonic_ns"],
+                        "end_ns": exit_row["monotonic_ns"], "arguments_raw": args, "return_raw": value,
+                        "result": normalize_syscall("kernel", value),
+                        "source_refs": [ref(entry), ref(exit_row),
+                                        {"stream": source["stream"], "observer_attempt": attempt["sequence"],
+                                         "source_refs": source["source_refs"]}]}
+                raw_bounds = [r["snapshot"]["setup"]["raw"] for r in rows if r.get("kind") == "snapshot"
+                              and r["snapshot"].get("purpose") == "setup"]
+                if any(_owned_observation(capture, pair, raw["begin_ns"], raw["end_ns"], lifetimes)
+                       is not None for raw in raw_bounds):
+                    candidates.append((source, pair, (ei, xi)))
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+    consumed = set()
+    for source, header, rows in prepared:
+        duplicate = sum(s["stream"] == source["stream"] for s, _, _ in prepared) > 1
+        selected = [(p, indices) for s, p, indices in candidates if s is source]
+        collision = any(sum(bool(set(indices) & set(other)) for _, _, other in candidates) > 1
+                        for _, indices in selected)
+        pairs = [] if duplicate or collision else [p for p, _ in selected]
+        for _, indices in ([] if duplicate or collision else selected):
+            consumed.update(indices)
+        context = reference_context
+        if callable(context):
+            context = context(source["actor_id"], source["stream"], pairs[0]["identity"] if pairs else None)
+        scoped, missing = join_creators(pairs, rows, observations, lifetimes, reference, authenticate,
+                                       reference_context=context, creator_observation=source["creator_observation"])
+        reasons = (["duplicate-creator-stream"] if duplicate else []) + (["duplicate-native-pair-consumption"] if collision else [])
+        if not scoped:
+            reasons.append("creator-snapshot-missing")
+        for join in scoped:
+            join.update(actor_id=source["actor_id"], stream=source["stream"])
+            join["reasons"].extend(reasons)
+            join["conditional_namespace_match"] = not join["reasons"]
+            join["source_refs"].append({"stream": source["stream"], "source_refs": source["source_refs"]})
+        joins.extend(scoped)
+        gaps.extend({**g, "actor_id": source["actor_id"], "stream": source["stream"]} for g in missing)
+        gaps.extend(gap(r, *window, actor_id=source["actor_id"], stream=source["stream"],
+                        source_refs=source["source_refs"]) for r in reasons)
+    remaining, missing = pair_setups([e for i, e in enumerate(events) if i not in consumed], lifetimes, window)
+    gaps.extend(missing)
+    gaps.extend(gap("creator-snapshot-missing", p["begin_ns"], p["end_ns"], source_refs=p["source_refs"])
+                for p in remaining)
     return joins, gaps

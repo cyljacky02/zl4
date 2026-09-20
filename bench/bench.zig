@@ -339,6 +339,8 @@ const Hist = struct {
 // request/response
 // ---------------------------------------------------------------------------
 
+const rrRotation = @import("rr_rotation.zig");
+
 const Conn = struct {
     fd: i32 = -1,
     sent: usize = 0,
@@ -354,8 +356,7 @@ const Conn = struct {
     /// Armed verification only: this connection's expected payload, filled
     /// once per admitted request and reused unchanged by every retry.
     payload: []u8 = &.{},
-    /// Slot generation; a replacement socket would increment it. No reconnect
-    /// schedule exists yet, so it stays 1.
+    /// Evidence event tags and payload identities share this checked generation.
     generation: u64 = 1,
     /// Per-connection request sequence, incremented on admission.
     sequence: u64 = 0,
@@ -374,6 +375,7 @@ const RrOptions = struct {
     request_evidence: bool = false,
     verify_payload: bool = false,
     payload_run_id: ?requestPayload.RunId = null,
+    first_exchanges: ?u64 = null,
 
     fn armed(self: RrOptions) bool {
         return self.verify_payload;
@@ -394,6 +396,9 @@ fn parseRrOptions(args: anytype) !RrOptions {
             opts.request_evidence = true;
         } else if (std.mem.eql(u8, arg, "--verify-payload")) {
             opts.verify_payload = true;
+        } else if (std.mem.eql(u8, arg, "--first-exchanges")) {
+            if (opts.first_exchanges != null) return error.DuplicateFirstExchanges;
+            opts.first_exchanges = std.fmt.parseInt(u64, args.next() orelse return error.FirstExchangesRequiresInteger, 10) catch return error.BadFirstExchanges;
         } else if (std.mem.eql(u8, arg, "--payload-run-id")) {
             opts.payload_run_id = try requestPayload.parseRunId(args.next() orelse return error.PayloadRunIdRequiresHex);
         } else return error.UnknownRrOption;
@@ -403,6 +408,7 @@ fn parseRrOptions(args: anytype) !RrOptions {
     if (opts.verify_payload and !opts.request_evidence) return error.VerifyRequiresEvidence;
     if (opts.verify_payload and opts.payload_run_id == null) return error.VerifyRequiresRunId;
     if (opts.payload_run_id != null and !opts.verify_payload) return error.RunIdRequiresVerify;
+    if (opts.first_exchanges != null and !opts.armed()) return error.FirstExchangesRequiresVerification;
     return opts;
 }
 
@@ -413,6 +419,9 @@ fn parseRrOptions(args: anytype) !RrOptions {
 const REQUEST_TRACE_CAP = 1_000_000;
 
 fn currentCpu() i32 {
+    // Portable request-admission fixtures cannot execute Linux syscall numbers
+    // on another kernel. Unknown remains -1, never an invented CPU observation.
+    if (@import("builtin").os.tag != .linux) return -1;
     var cpu: usize = 0;
     const rc = linux.getcpu(&cpu, null);
     if (linux.errno(rc) != .SUCCESS) return -1;
@@ -518,7 +527,7 @@ fn rearmRequest(trace: *RequestTrace, c: *Conn, ep: i32, mask: u32, idx: usize) 
         epollMod(ep, c.fd, mask, idx);
         return true;
     }
-    var event = linux.epoll_event{ .events = mask, .data = .{ .u64 = idx } };
+    var event = linux.epoll_event{ .events = mask, .data = .{ .u64 = try rrRotation.eventTag(@intCast(idx), c.generation) } };
     const err = linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, c.fd, &event));
     if (err == .SUCCESS) return true;
     try recordRequestFailure(trace, c, .{ .kind = .epoll, .code = @intCast(@intFromEnum(err)) });
@@ -582,6 +591,33 @@ fn clusterEnd(slow: []const Slow, i: usize) usize {
     return j;
 }
 
+/// One setup attempt, shared by initial slots and precommitted rotations.
+/// Failure is terminal for the slot, never a reason to retry.
+fn setupEvidenceRr(c: *Conn, idx: usize, ep: i32, sa: *const posix.sockaddr.in, setup: *requestEvidence.Setup) !bool {
+    const tag = try rrRotation.eventTag(@intCast(idx), c.generation);
+    setup.attempted += 1;
+    const socket = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(socket) != .SUCCESS) {
+        setup.failed += 1;
+        return false;
+    }
+    c.fd = @intCast(socket);
+    var success = false;
+    defer if (!success) {
+        setup.failed += 1;
+        _ = linux.close(c.fd);
+        c.fd = -1;
+    };
+    var one: i32 = 1;
+    if (linux.errno(linux.setsockopt(c.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4)) != .SUCCESS) return false;
+    const connected = linux.errno(linux.connect(c.fd, @ptrCast(sa), @sizeOf(posix.sockaddr.in)));
+    if (connected != .SUCCESS and connected != .INPROGRESS and connected != .AGAIN) return false;
+    var event = linux.epoll_event{ .events = EPOLLOUT, .data = .{ .u64 = tag } };
+    if (linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, c.fd, &event)) != .SUCCESS) return false;
+    success = true;
+    return true;
+}
+
 fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa: std.mem.Allocator) !void {
     const request_evidence = opts.request_evidence;
     const armed = opts.armed();
@@ -592,13 +628,19 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
         if (nconns == 0 or secs == 0) return error.EmptyEvidenceRun;
     }
     if (armed and !requestPayload.supportedLength(size)) return error.UnsupportedPayloadLength;
+    const schedule: ?rrRotation.Schedule = if (opts.first_exchanges) |target| blk: {
+        if (!armed or !request_evidence or opts.generator == null or opts.backend == null or opts.payload_run_id == null)
+            return error.FirstExchangesRequiresVerification;
+        break :blk try rrRotation.Schedule.init(target, nconns, REQUEST_TRACE_CAP);
+    } else null;
     const duration_ns = try std.math.mul(u64, secs, 1_000_000_000);
     const conns = try gpa.alloc(Conn, nconns);
     const hist_mem = try gpa.alloc(u64, MAX_SAMPLES);
     var hist = Hist{ .samples = hist_mem };
     // The same samples split by cohort: each connection's first exchange
-    // versus everything after it (issue #45). A run of N connections
-    // contributes exactly N first exchanges, and at N / total of 0.1–0.3% a
+    // versus everything after it (issue #45). Without rotations, N connections
+    // contribute at most N first exchanges; the explicit schedule reserves its
+    // checked full-generation count instead. At N / total of 0.1–0.3% a
     // whole-run p99.9 is read from inside that cohort, and reads it whenever
     // the cohort is slower than the steady tail — so the two are
     // reported apart, and `hist` above stays the whole run so every earlier
@@ -606,7 +648,9 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
     // samples are counted as dropped, so the split describes the same samples
     // as the whole run only below the cap;
     // overflow is reported explicitly by the evidence output.
-    const first_mem = try gpa.alloc(u64, nconns);
+    const first_count = if (schedule) |plan| plan.planned else nconns;
+    _ = try std.math.mul(usize, first_count, @sizeOf(u64));
+    const first_mem = try gpa.alloc(u64, first_count);
     var first = Hist{ .samples = first_mem };
     const steady_mem = try gpa.alloc(u64, MAX_SAMPLES);
     var steady = Hist{ .samples = steady_mem };
@@ -643,23 +687,10 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
         c.* = .{};
         if (armed) c.payload = try gpa.alloc(u8, size);
         if (request_evidence) {
-            setup.attempted += 1;
-            const socket = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-            if (linux.errno(socket) != .SUCCESS) {
-                setup.failed += 1;
-                setup_errors += 1;
-                continue;
-            }
-            c.fd = @intCast(socket);
-            var one: i32 = 1;
-            if (linux.errno(linux.setsockopt(c.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&one), 4)) != .SUCCESS) {
-                setup.failed += 1;
-                setup_errors += 1;
-                _ = linux.close(c.fd);
-                c.fd = -1;
-                continue;
-            }
-        } else c.fd = tcpSocket();
+            if (!try setupEvidenceRr(c, i, ep, &sa, &setup)) setup_errors += 1;
+            continue;
+        }
+        c.fd = tcpSocket();
         const connected = linux.errno(linux.connect(c.fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)));
         if (connected != .SUCCESS and connected != .INPROGRESS and connected != .AGAIN) {
             if (request_evidence) setup.failed += 1;
@@ -668,16 +699,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
             c.fd = -1;
             continue;
         }
-        if (request_evidence) {
-            var event = linux.epoll_event{ .events = EPOLLOUT, .data = .{ .u64 = i } };
-            const added = linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, c.fd, &event);
-            if (linux.errno(added) != .SUCCESS) {
-                setup.failed += 1;
-                setup_errors += 1;
-                _ = linux.close(c.fd);
-                c.fd = -1;
-            }
-        } else epollAdd(ep, c.fd, EPOLLOUT, i);
+        epollAdd(ep, c.fd, EPOLLOUT, i);
     }
 
     var events: [MAX_EVENTS]linux.epoll_event = undefined;
@@ -686,6 +708,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
     var completed: u64 = 0;
     var window_completed: u64 = 0;
     var errors: u64 = setup_errors;
+    var stale_events: u64 = 0;
     const t0 = nowNs();
 
     defer health.snapshot(errors, completed, 0);
@@ -712,7 +735,12 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
         // An interrupted evidence wait still runs the deadline sweep.
         const n = if (wait_error == .INTR) 0 else waited;
         for (events[0..n]) |ev| {
-            const idx: usize = @intCast(ev.data.u64);
+            const idx: usize = if (request_evidence) rrRotation.eventSlot(ev.data.u64) else @intCast(ev.data.u64);
+            if (request_evidence and (idx >= conns.len or !rrRotation.eventMatches(ev.data.u64, conns[idx].generation))) {
+                stale_events += 1;
+                errors += 1;
+                continue;
+            }
             const c = &conns[idx];
             if (c.fd < 0) continue;
             if ((ev.events & (EPOLLERR | EPOLLHUP)) != 0) {
@@ -842,6 +870,18 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
             c.reqs += 1;
             completed += 1;
             if (request_evidence and done < deadline) window_completed += 1;
+            if (schedule) |plan| {
+                if (try plan.rotate(c.generation, nowNs(), deadline)) {
+                    // finishObserved has retired the old request. Reuse only its
+                    // payload backing, never its per-connection identity/state.
+                    _ = linux.close(c.fd);
+                    const backing = c.payload;
+                    const generation = try std.math.add(u64, c.generation, 1);
+                    c.* = .{ .payload = backing, .generation = generation };
+                    if (!try setupEvidenceRr(c, idx, ep, &sa, &setup)) errors += 1;
+                    continue;
+                }
+            }
             // Include the wait for the next writable event in steady latency.
             if (!try admitRequest(&request_trace, c, idx, nowNs())) {
                 _ = linux.close(c.fd);
@@ -993,12 +1033,15 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
         i = j;
     }
     if (request_evidence) {
+        if (schedule) |plan| out("rr-first-schedule policy:first-only-full-generations target:{d} generations:{d} slots:{d} planned:{d}", .{ plan.target, plan.generations, plan.slots, plan.planned });
+        if (stale_events != 0) out("rr-stale-events count:{d}", .{stale_events});
         var output_buffer: [4096]u8 = undefined;
         var writer = std.Io.Writer{ .buffer = &output_buffer, .vtable = &.{ .drain = outputDrain } };
         try request_trace.emit(&writer, @intCast(linux.getpid()), setup);
         // The evidence is exported first; an observed integrity failure then
         // makes the armed run exit nonzero, distinct from an export failure.
         if (armed and request_trace.integrityFailures() != 0) return error.IntegrityFailure;
+        if (stale_events != 0) return error.StaleGenerationEvent;
     }
 }
 
@@ -1530,11 +1573,11 @@ inline fn pat(seed: usize, off: usize) u8 {
     return @truncate((off *% 131) ^ (off >> 13) ^ (seed *% 251));
 }
 
-fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, gpa: std.mem.Allocator) !void {
+fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, gpa: std.mem.Allocator, reader_paused: ?@import("reader_pause.zig").Options) !void {
     if (end == .fin) {
         var storage: [4096]u8 = undefined;
         var writer = std.Io.Writer{ .buffer = &storage, .vtable = &.{ .drain = outputDrain } };
-        if (health.active != null) return @import("fin_backend.zig").runClient(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer);
+        if (health.active != null) return @import("fin_backend.zig").runClient(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer, reader_paused);
         return finLinux.run(addrOf(port), .{ .connections = nconns, .bytes = total, .pause_ms = stall_ms }, gpa, &writer);
     }
     const PRE: usize = 128 << 10;
@@ -2121,7 +2164,7 @@ test "slow completion clusters use a transitive 100ms gap" {
     try std.testing.expectEqual(@as(usize, 3), clusterEnd(&samples, 0));
 }
 
-test { _ = @import("health_producer_test.zig"); }
+test { _ = @import("health_producer_test.zig"); _ = @import("reader_pause.zig"); }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2130,7 +2173,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();
-    var leading: [11][]const u8 = undefined;
+    var leading: [13][]const u8 = undefined;
     leading[0] = args.next() orelse die("usage: bench [--health-journal <path>] <mode> <[host:]port> ...", .{});
     var leading_count: usize = if (std.mem.eql(u8, leading[0], "--health-journal")) 3 else 1;
     for (1..leading_count) |i| leading[i] = args.next() orelse die("missing health journal path or mode", .{});
@@ -2147,7 +2190,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (!std.mem.eql(u8, flag, "--measurement-gate-fd") and
                 !std.mem.eql(u8, flag, "--health-epoch") and
                 !std.mem.eql(u8, flag, "--health-period-ns") and
-                !std.mem.eql(u8, flag, "--health-hold-fd")) break;
+                !std.mem.eql(u8, flag, "--health-hold-fd") and
+                !std.mem.eql(u8, flag, "--reader-paused-fd")) break;
             args = peek;
             leading[leading_count] = flag;
             leading[leading_count + 1] = args.next() orelse die("missing value for {s}", .{flag});
@@ -2157,6 +2201,26 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const leading_options = health.parseLeading(leading[0..leading_count]) catch die("invalid health journal arguments", .{});
     const mode = leading_options.mode;
     if (leading_options.hold_fd) |fd| health.validateHoldFd(fd) catch |err| die("health hold: {s}", .{@errorName(err)});
+    var reader_paused: ?@import("reader_pause.zig").Options = null;
+    if (leading_options.reader_paused_fd) |fd| {
+        @import("reader_pause.zig").validateFd(fd) catch |err| die("reader pause: {s}", .{@errorName(err)});
+        var epoch: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&epoch, leading_options.epoch.?) catch die("reader pause epoch", .{});
+        reader_paused = .{ .fd = fd, .epoch = epoch };
+        // Inspect the complete FIN command before journal setup or the launch
+        // gate. The normal parser below still owns legacy RST/hold behavior.
+        var check = args;
+        _ = check.next() orelse die("missing [host:]port", .{});
+        var values: [4][]const u8 = undefined;
+        var count: usize = 0;
+        while (check.next()) |value| {
+            if (count == values.len) die("trailing reader pause FIN argument", .{});
+            values[count] = value;
+            count += 1;
+        }
+        const options = fin.Options.parse(values[0..count]) catch |err| die("reader pause requires FIN: {s}", .{@errorName(err)});
+        if (options.connections > @import("reader_pause.zig").max_clients) die("reader pause supports at most 64 connections", .{});
+    }
     var journal: health.Journal = .{};
     if (leading_options.path) |path| {
         journal = health.Journal.open(path, mode, leading_options.epoch, leading_options.period_ns orelse 0) catch |err| die("health journal: {s}", .{@errorName(err)});
@@ -2172,6 +2236,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         health.active = null;
         journal.closeJournal();
     }
+    // FIN observation ownership ends with socket work, before the separate
+    // health hold. The hold must not keep a dead pause publisher apparently open.
+    defer if (reader_paused) |o| { _ = std.os.linux.close(o.fd); };
 
     const target = parseTarget(args.next() orelse die("missing [host:]port", .{}));
     g_addr = target.addr;
@@ -2211,7 +2278,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!legacy) {
             if (peek.next() != null) die("trailing FIN argument", .{});
             const options = fin.Options.parse(values[0..count]) catch |err| die("FIN options: {s}", .{@errorName(err)});
-            runSlowread(port, options.connections, options.bytes, options.pause_ms, .fin, gpa) catch |err| die("FIN: {s}", .{@errorName(err)});
+            runSlowread(port, options.connections, options.bytes, options.pause_ms, .fin, gpa, reader_paused) catch |err| die("FIN: {s}", .{@errorName(err)});
             return 0;
         }
     }
@@ -2263,7 +2330,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .fin
         else
             die("slowread mode must be fin, rst or hold, not {s}", .{end_s});
-        runSlowread(port, a1, a2, a3, end, gpa) catch die("slowread failed", .{});
+        runSlowread(port, a1, a2, a3, end, gpa, null) catch die("slowread failed", .{});
     } else die("unknown mode {s}", .{mode});
     return 0;
 }

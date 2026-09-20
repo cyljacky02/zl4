@@ -47,11 +47,11 @@ pub const wire_version = 1;
 pub const capacity = 256 << 20;
 pub var active: ?*Journal = null;
 
-pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, hold_fd: ?i32 = null, epoch: ?[]const u8 = null, period_ns: ?u64 = null, mode: []const u8, consumed: usize };
+pub const Leading = struct { path: ?[]const u8 = null, gate_fd: ?i32 = null, hold_fd: ?i32 = null, reader_paused_fd: ?i32 = null, epoch: ?[]const u8 = null, period_ns: ?u64 = null, mode: []const u8, consumed: usize };
 /// Only a leading option is consumed; all positional/trailing legacy syntax stays owned by its mode.
 pub fn parseLeading(args: []const []const u8) !Leading {
     if (args.len == 0) return error.HealthArguments;
-    if (std.mem.eql(u8, args[0], "--health-hold-fd")) return error.HealthArguments;
+    if (std.mem.eql(u8, args[0], "--health-hold-fd") or std.mem.eql(u8, args[0], "--reader-paused-fd")) return error.HealthArguments;
     if (!std.mem.eql(u8, args[0], "--health-journal")) return .{ .mode = args[0], .consumed = 1 };
     if (args.len < 3 or args[1].len == 0 or args[2].len == 0 or std.mem.startsWith(u8, args[2], "--")) return error.HealthArguments;
     // Optional leading pairs follow the mode, in any order, each consuming two
@@ -69,6 +69,10 @@ pub fn parseLeading(args: []const []const u8) !Leading {
             if (result.hold_fd != null) return error.HealthArguments;
             result.hold_fd = std.fmt.parseInt(i32, value, 10) catch return error.HealthArguments;
             if (result.hold_fd.? < 3) return error.HealthArguments;
+        } else if (std.mem.eql(u8, flag, "--reader-paused-fd")) {
+            if (result.reader_paused_fd != null) return error.HealthArguments;
+            result.reader_paused_fd = std.fmt.parseInt(i32, value, 10) catch return error.HealthArguments;
+            if (result.reader_paused_fd.? < 3) return error.HealthArguments;
         } else if (std.mem.eql(u8, flag, "--health-epoch")) {
             if (result.epoch != null or value.len != 32) return error.HealthArguments;
             for (value) |c| if (!std.ascii.isHex(c) or std.ascii.isUpper(c)) return error.HealthArguments;
@@ -83,7 +87,11 @@ pub fn parseLeading(args: []const []const u8) !Leading {
         } else break;
         result.consumed += 2;
     }
+    if (args.len > result.consumed and std.mem.eql(u8, args[result.consumed], "--reader-paused-fd")) return error.HealthArguments;
     if (result.hold_fd != null and result.hold_fd == result.gate_fd) return error.HealthArguments;
+    if (result.reader_paused_fd != null and
+        (!std.mem.eql(u8, result.mode, "slowread") or result.epoch == null or
+        result.reader_paused_fd == result.hold_fd or result.reader_paused_fd == result.gate_fd)) return error.HealthArguments;
     return result;
 }
 pub const Counters = struct { read: u64 = 0, write: u64 = 0, connect: u64 = 0, socket: u64 = 0, accept: u64 = 0, epoll: u64 = 0, poll: u64 = 0, listen: u64 = 0, bind: u64 = 0, shutdown: u64 = 0, close: u64 = 0, option: u64 = 0, zero_write: u64 = 0, truncated: u64 = 0, corruption: u64 = 0, workload: u64 = 0, fatal: u64 = 0 };
@@ -93,6 +101,16 @@ pub const Journal = struct {
     sequence: u64 = 0, started: u64 = 0, errors: Counters = .{},
     sent: u64 = 0, received: u64 = 0, requests: u64 = 0, pending: u64 = 0,
     period_ns: u64 = 0, published_ns: u64 = 0, suppressed: u64 = 0, waiting: ?[]const u8 = null,
+    /// Raw observation facts, not responsiveness or a component-health verdict.
+    pub fn snapshotStatus(self: *const Journal) struct { publication_fault: bool, observed_errors: bool } {
+        var observed_errors = false;
+        inline for (@typeInfo(Counters).@"struct".fields) |field| {
+            if (@field(self.errors, field.name) != 0) observed_errors = true;
+        }
+        return .{ .publication_fault = self.mem.len < 40 or get(self.mem, 32) != 0,
+                  .observed_errors = observed_errors };
+    }
+
     pub fn open(path: []const u8, mode: []const u8, epoch: ?[]const u8, period_ns: u64) !Journal {
         var name: [4096]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&name, "{s}", .{path});
@@ -397,6 +415,22 @@ test "the cadence may never elide a boundary, an error or a gate transition" {
     // not an observed error: it must stay elidable or the cadence buys
     // nothing on a busy wire, where retries were 17% of run 7's frames.
     try std.testing.expect(!Journal.notable("retry", -11));
+}
+
+test "reader paused descriptor requires a unique slowread journal epoch and control fd" {
+    const epoch = "11111111111111111111111111111111";
+    const options = try parseLeading(&.{ "--health-journal", "j", "slowread", "--reader-paused-fd", "7", "--health-epoch", epoch });
+    try std.testing.expectEqual(@as(?i32, 7), options.reader_paused_fd);
+    try std.testing.expectEqual(@as(usize, 7), options.consumed);
+    try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--reader-paused-fd", "7" }));
+    try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", "slowread", "--reader-paused-fd" }));
+    try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", "slowread", "--reader-paused-fd", "7" }));
+    for ([_][]const u8{ "rr", "server", "bulk" }) |mode| {
+        try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", mode, "--reader-paused-fd", "7", "--health-epoch", epoch }));
+    }
+    for ([_][]const u8{ "--health-hold-fd", "--measurement-gate-fd", "--reader-paused-fd" }) |flag| {
+        try std.testing.expectError(error.HealthArguments, parseLeading(&.{ "--health-journal", "j", "slowread", "--reader-paused-fd", "7", "--health-epoch", epoch, flag, "7" }));
+    }
 }
 
 test "an acquisition cadence is a positive integer the producer is given" {

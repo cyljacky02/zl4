@@ -22,10 +22,9 @@ const linux = std.os.linux;
 const enabled = builtin.os.tag == .linux;
 const fd_t = store.fd_t;
 
-/// Collected raw artifacts are read whole for the classifier's hash check.
-/// A larger capture is retained on disk but cannot be classified by this
-/// process; the attempt then stays unclassified rather than partially read.
-pub const RAW_READ_LIMIT: usize = 1 << 30;
+/// Raw artifacts are reopened and streamed with bounded buffers; only typed
+/// command input documents have the separate INPUT_LIMIT below.
+const artifact_reader = @import("artifact_reader.zig");
 const INPUT_LIMIT: usize = 64 << 20;
 
 pub const usage =
@@ -104,25 +103,83 @@ fn zname(buffer: *[256]u8, text: []const u8) ![:0]const u8 {
 
 /// A raw artifact name accepted by `raw-import`: one path component, not a
 /// dot entry, not a store temporary.
-pub fn validRawName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 200) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) return false;
-    if (std.mem.endsWith(u8, name, ".tmp")) return false;
-    return true;
+pub const validRawName = store.validRawName;
+
+test "boot probe is bounded and never stamps identity onto a generated multi-GiB binary" {
+    const Generated = struct {
+        remaining: u64 = (1 << 32) + 7,
+        read_bytes: u64 = 0,
+        closed: bool = false,
+        fn open(ctx: *anyopaque) anyerror!artifact_reader.Reader {
+            return .{ .external = .{ .ctx = ctx, .readFn = read, .closeFn = close } };
+        }
+        fn read(ctx: *anyopaque, buffer: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (buffer.len > 65536) return error.UnboundedRead;
+            const n: usize = @intCast(@min(self.remaining, buffer.len));
+            @memset(buffer[0..n], 0);
+            self.remaining -= n;
+            self.read_bytes += n;
+            return n;
+        }
+        fn close(ctx: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.closed = true;
+        }
+    };
+    var generated: Generated = .{};
+    var artifact = vm.fixtures.processArtifact(vm.fixtures.process_json);
+    artifact.content = &.{};
+    artifact.source = .{ .ctx = &generated, .openFn = Generated.open };
+    try std.testing.expect((try artifactBootIdSource(std.testing.allocator, artifact)) == null);
+    try std.testing.expect(generated.closed and generated.read_bytes == 65536);
 }
 
-/// The boot identity a producer wrote into its artifact, when the artifact's
-/// first line is a JSON object carrying a top-level `boot_id` string. Anything
-/// else is `null`: the classifier then requires it only for timing-dependent
-/// keys, and nothing here guesses one.
+test "source boot identity outlives probe storage and subsequent probes" {
+    var storage: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var artifact = vm.fixtures.processArtifact("{\"boot_id\":\"first-boot\"}\n");
+    const first = (try artifactBootIdSource(fixed.allocator(), artifact)).?;
+    // Check ownership before dereferencing: a borrowed stack slice is already
+    // invalid here, even if its bytes happen to survive until the next call.
+    try std.testing.expect(@intFromPtr(first.ptr) >= @intFromPtr(&storage));
+    try std.testing.expect(@intFromPtr(first.ptr) + first.len <= @intFromPtr(&storage) + storage.len);
+    artifact.content = "{\"boot_id\":\"other-boot\"}\n";
+    const second = (try artifactBootIdSource(fixed.allocator(), artifact)).?;
+    try std.testing.expectEqualStrings("first-boot", first);
+    try std.testing.expectEqualStrings("other-boot", second);
+}
+
+/// Probe only a bounded first line. Opaque bytes never acquire an arming boot ID.
+pub fn artifactBootIdSource(allocator: std.mem.Allocator, artifact: vm.ArtifactInput) !?[]const u8 {
+    var reader = try artifact.open();
+    defer reader.close() catch {};
+    var buffer: [65536]u8 = undefined;
+    var used: usize = 0;
+    var done = false;
+    while (used < buffer.len and !done) {
+        const n = try reader.read(buffer[used..]);
+        if (n == 0) break;
+        if (std.mem.indexOfScalar(u8, buffer[used..][0..n], '\n')) |end| {
+            used += end;
+            done = true;
+        } else used += n;
+    }
+    try reader.close();
+    // A binary archive or overlong first line has no source boot identity.
+    if (!done and used == buffer.len) return null;
+    return artifactBootId(allocator, buffer[0..used]);
+}
+
+/// Returns an allocator-owned identity; caller frees it (or owns the arena).
 pub fn artifactBootId(allocator: std.mem.Allocator, content: []const u8) ?[]const u8 {
     const end = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
     const line = std.mem.trim(u8, content[0..end], " \t\r");
     if (line.len == 0 or line[0] != '{') return null;
     const Probe = struct { boot_id: ?[]const u8 = null };
-    const parsed = std.json.parseFromSliceLeaky(Probe, allocator, line, .{ .ignore_unknown_fields = true }) catch return null;
-    return parsed.boot_id;
+    const parsed = std.json.parseFromSlice(Probe, allocator, line, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    return allocator.dupe(u8, parsed.value.boot_id orelse return null) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,17 +312,14 @@ pub fn classify(allocator: std.mem.Allocator, opened: Opened, commit_text: []con
     const milestone_bytes = files.milestones orelse return error.NoMilestones;
     const milestones = try vm.parseMilestonesLeaky(a, milestone_bytes);
     var artifacts: []vm.ArtifactInput = &.{};
+    var raw_dir: ?fd_t = null;
+    defer if (raw_dir) |fd| store.closeFd(fd);
     if (vm.milestonesTerminal(milestones) == .collected) {
         const refs = milestones[milestones.len - 1].raw_artifacts.?;
         const raw = try store.openDir(opened.attempt, "raw", .must_exist);
-        defer store.closeFd(raw);
-        const list = try a.alloc(vm.ArtifactInput, refs.len);
-        for (refs, 0..) |ref, i| {
-            var name: [256]u8 = undefined;
-            const content = (try readBounded(a, raw, try zname(&name, ref.path[4..]), RAW_READ_LIMIT)) orelse return error.CollectedArtifactMissing;
-            list[i] = .{ .ref = ref, .content = content, .boot_id = artifactBootId(a, content) };
-        }
-        artifacts = list;
+        raw_dir = raw;
+        artifacts = try store.artifactInputsLeaky(a, opened.attempt, raw, refs);
+        for (artifacts) |*artifact| artifact.boot_id = try artifactBootIdSource(a, artifact.*);
     }
     const classified = try vm.classifyAttempt(allocator, .{
         .run = run,
@@ -487,7 +541,12 @@ test "raw names and boot identity probing are conservative" {
     try t.expect(!validRawName(".."));
     try t.expect(!validRawName("a/b"));
     try t.expect(!validRawName("late.tmp"));
-    try t.expectEqualStrings(fx.boot_id, artifactBootId(t.allocator, "{\"boot_id\":\"" ++ fx.boot_id ++ "\",\"x\":1}\nmore\n").?);
+    try t.expect(!validRawName("a\x00b"));
+    try t.expect(validRawName("a" ** 200));
+    try t.expect(!validRawName("a" ** 201));
+    const boot = artifactBootId(t.allocator, "{\"boot_id\":\"" ++ fx.boot_id ++ "\",\"x\":1}\nmore\n").?;
+    defer t.allocator.free(boot);
+    try t.expectEqualStrings(fx.boot_id, boot);
     try t.expect(artifactBootId(t.allocator, fx.process_json) == null);
     try t.expect(artifactBootId(t.allocator, fx.a8Text("0")) == null);
     try t.expect(artifactBootId(t.allocator, "{\"boot_id\":7}\n") == null);

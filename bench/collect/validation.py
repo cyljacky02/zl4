@@ -120,6 +120,7 @@ def validate_requests(
     requests: Iterable[Request],
     cpu: Iterable[CpuObservation],
     health: HealthProducer | Iterable[HealthInterval] | None,
+    coverage=None,
 ) -> list[RequestValidation]:
     """Join evidence per request; any CPU assignment violation invalidates it."""
     cpu_rows = tuple(cpu)
@@ -128,10 +129,17 @@ def validate_requests(
     for request in requests:
         if request.start_ns >= request.end_ns or not request.components or not request.threads:
             raise ValueError("request requires a nonempty interval, components and threads")
+        if coverage is not None:
+            component_kinds, thread_kinds = coverage.request_kinds()
+            if request.components != component_kinds or request.threads != thread_kinds:
+                raise ValueError("request must preserve resolved coverage rosters and row")
+            coverage.check_request(dict(begin_ns=request.start_ns, end_ns=request.end_ns))
         violations = tuple(
             row for row in cpu_rows
             if request.threads.get(row.thread_id) == row.component
             and row.start_ns < request.end_ns and row.end_ns > request.start_ns
+            and (coverage is None or coverage.thread_intersections(row.thread_id,
+                max(row.start_ns, request.start_ns), min(row.end_ns, request.end_ns)))
             and (row.migration or
                  (row.state == "running" and (row.cpu is None or row.cpu != row.assigned_cpu)) or
                  (row.state in ("sleeping", "runnable", "non-running") and row.cpu is not None) or
@@ -143,16 +151,21 @@ def validate_requests(
         }
         cpu_complete = True
         for thread_id, kind in request.threads.items():
-            cursor = request.start_ns
-            selected = sorted((r for r in cpu_rows if r.thread_id == thread_id and r.component == kind
-                               and r.start_ns < request.end_ns and r.end_ns > request.start_ns),
-                              key=lambda r: r.start_ns)
-            for row in selected:
-                lo, hi = max(request.start_ns, row.start_ns), min(request.end_ns, row.end_ns)
-                if lo != cursor:  # gaps AND contradictory overlapping states
-                    cpu_complete = False
-                cursor = max(cursor, hi)
-            cpu_complete = cpu_complete and cursor == request.end_ns
+            domains = ([(request.start_ns, request.end_ns)] if coverage is None else
+                       coverage.thread_intersections(thread_id, request.start_ns, request.end_ns))
+            for start, stop in domains:
+                cursor = start
+                selected = sorted((r for r in cpu_rows if r.thread_id == thread_id and r.component == kind
+                                   and r.start_ns < stop and r.end_ns > start), key=lambda r: r.start_ns)
+                for row in selected:
+                    lo, hi = max(start, row.start_ns), min(stop, row.end_ns)
+                    if lo != cursor:  # gaps AND contradictory overlapping states
+                        cpu_complete = False
+                    cursor = max(cursor, hi)
+                cpu_complete = cpu_complete and cursor == stop
+        if coverage is not None and any(g["begin_ns"] < request.end_ns and g["end_ns"] > request.start_ns
+                                        for g in coverage.gaps):
+            cpu_complete = False
         status = Status.INVALID if violations or not cpu_complete else (
             Status.HEALTHY if all(x.status == Status.HEALTHY for x in components.values())
             else Status.UNHEALTHY if any(x.status == Status.UNHEALTHY for x in components.values())

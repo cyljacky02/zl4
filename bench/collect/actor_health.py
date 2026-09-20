@@ -577,6 +577,13 @@ def decode_actor(stream, binding, epoch, lifetimes, domain):
     return _admit(observations, binding, lifetimes, previous, flags, domain)
 
 
+def _proxy_unexpected_error(row):
+    return (row['phase'] in ('copy_error', 'ring_unusable', 'submit_error', 'worker_init_failed') or
+            (row['phase'] == 'wait_error' and row['error_name'] not in
+             ('SignalInterrupt', 'CompletionQueueOvercommitted')) or
+            (row['error_name'] is not None and row['phase'] != 'wait_error'))
+
+
 def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
     """Join owner-thread Health frames; scenario counters never become faults.
 
@@ -642,14 +649,97 @@ def decode_proxy(stream, binding, run_id, worker, lifetimes, domain):
                          any(errors[k] < previous["counters"][k] for k in PROXY_ERRORS)):
             raise ValueError("proxy observation regression")
         observations.append({"at": row["monotonic_ns"], "errors": errors,
-                             "progress": progress["cqes"], "unexpected_error": row["phase"] in
-                             ("copy_error", "ring_unusable", "submit_error", "worker_init_failed") or
-                             (row["phase"] == "wait_error" and row["error_name"] not in
-                              ("SignalInterrupt", "CompletionQueueOvercommitted")) or
-                             (row["error_name"] is not None and row["phase"] != "wait_error"),
+                             "progress": progress["cqes"], "unexpected_error": _proxy_unexpected_error(row),
                              "raw": row, "ref": ref})
         previous = row
     return _admit(observations, binding, lifetimes, header, flags, domain)
+
+
+def decode_proxy_archive(directory, checkpoint, binding, run_id, worker, lifetimes, domain, *, source_flags,
+                         applicable_domains=None):
+    """Health over the exact A6 archive prefix, without retaining operation history.
+
+    The receipt binds bytes, not finality: acquisition must separately witness
+    closed producer admission, writer quiescence and final-prefix durability.
+    All frames are interpreted, even outside the row; only adjacent health
+    observations and the returned admitted intervals are retained here.
+    applicable_domains, when supplied, are externally resolved incarnation
+    extents inside the unchanged declared row. They are never derived from the
+    stream. The caller must retain interruption/ambiguity as blocking gaps;
+    an empty list admits nothing, not a continuous-coverage success.
+    """
+    try:
+        from .evidence_archive import ArchiveReader, StreamId
+        from .stream_archive import Interpretation
+        from .live_journal import loads
+    except ImportError:
+        from evidence_archive import ArchiveReader, StreamId
+        from stream_archive import Interpretation
+        from live_journal import loads
+    if binding.component != Component.PROXY.value or binding.period_ns is None:
+        raise ValueError("proxy archive requires proxy component and cadence")
+    domains = [domain] if applicable_domains is None else list(applicable_domains)
+    previous_end = domain.begin_ns
+    for extent in domains:
+        if (not isinstance(extent, CoverageDomain) or extent.begin_ns < previous_end or
+                extent.end_ns > domain.end_ns):
+            raise ValueError('incarnation applicability outside row or overlapping')
+        previous_end = extent.end_ns
+    if (type(run_id) is not list or len(run_id) != 16 or
+            any(type(n) is not int or not 0 <= n <= 255 for n in run_id)):
+        raise ValueError("proxy run epoch required")
+    _integer(source_flags)
+    if source_flags & ~7:
+        raise ValueError("unknown source flags")
+    reader = ArchiveReader(directory)
+    if reader.stream != StreamId(bytes(run_id), worker):
+        raise ValueError("proxy archive stream mismatch")
+    interpreter = None
+    first = last = None
+    for frame in reader.frames(through=checkpoint):
+        if interpreter is None:
+            interpreter = Interpretation(reader.stream, binding.assignment["identity"]["tgid"])
+            interpreter.bind(frame)
+            header = interpreter.metadata
+            _assigned(binding.assignment, header["pid"], header["tid"])
+        interpreter.accept(frame, frame.source)
+        if frame.kind != 4:
+            continue
+        row = loads(frame.payload)
+        if row["period_ns"] != binding.period_ns:
+            raise ValueError("proxy health payload cadence echo")
+        if first is None:
+            first = row['monotonic_ns']
+        last = row['monotonic_ns']
+    if interpreter is None or reader.last_ack != checkpoint:
+        raise ValueError("proxy archive receipt missing")
+    # Retraction precedes even the whole-row bracket (ADR-0026). A second
+    # bounded archive pass avoids retaining the health history to do so.
+    if first is not None:
+        _retract(binding.assignment, lifetimes, first, last)
+    for extent in domains:
+        _bracket(binding.assignment['identity'], lifetimes, extent.begin_ns, extent.end_ns)
+    previous, result = None, []
+    reader = ArchiveReader(directory)
+    for frame in reader.frames(through=checkpoint):
+        if frame.kind != 4:
+            continue
+        row = loads(frame.payload)
+        ref = {"file": str(directory), "archive_id": frame.source.archive_id,
+               "checkpoint": frame.source.segment, "offset": frame.source.offset,
+               "frame_sequence": frame.sequence, "stream": reader.stream.wire()}
+        observation = {"at": row["monotonic_ns"], "errors": row["counters"],
+                       "progress": row["progress"]["cqes"],
+                       "unexpected_error": _proxy_unexpected_error(row),
+                       "raw": row, "ref": ref}
+        if previous is not None:
+            for extent in domains:
+                result.extend(_intervals([previous, observation], binding, lifetimes,
+                                         header["pid"], header["tid"], source_flags, extent))
+        previous = observation
+    if reader.last_ack != checkpoint:
+        raise ValueError('proxy archive receipt missing on health admission')
+    return result
 
 
 # `clip` is deliberately gone. It narrowed already-bound intervals after the

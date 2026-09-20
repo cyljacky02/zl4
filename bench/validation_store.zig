@@ -703,11 +703,20 @@ pub fn withNewRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [
     return withRawWriterObserved(allocator, attempt_dir, name, context, body, null, .create);
 }
 
+/// One raw path component shared by writers, imports and reopened sources.
+pub fn validRawName(name: []const u8) bool {
+    return name.len > 0 and name.len <= 200 and
+        std.mem.indexOfScalar(u8, name, '/') == null and
+        std.mem.indexOfScalar(u8, name, 0) == null and
+        !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and
+        !std.mem.endsWith(u8, name, ".tmp");
+}
+
 const RawOpenMode = enum { append, create };
 
 fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype, hook: ?FreezeHook, mode: RawOpenMode) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
+    if (!validRawName(name)) return error.InvalidRawName;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     // A callback may append in multiple writes. Keep the exclusive lease for
@@ -731,6 +740,94 @@ fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: 
 }
 
 pub const RawFile = struct { name: []const u8, bytes: u64, sha256: vm.Sha256Hex };
+
+/// One borrowed context per collected entry, never one retained fd per file.
+/// The caller holds attempt/raw directory descriptors through classification.
+pub const ArtifactSource = struct {
+    attempt: fd_t,
+    raw: fd_t,
+    name: [:0]const u8,
+    directory: linux.Statx,
+    expected: linux.Statx,
+    active: ?fd_t = null,
+
+    fn snapshot(fd: fd_t) !linux.Statx {
+        var s: linux.Statx = undefined;
+        try check(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true, .NLINK = true, .SIZE = true, .MTIME = true, .CTIME = true }, &s));
+        if (!s.mask.TYPE or !s.mask.INO or !s.mask.NLINK or !s.mask.SIZE or !s.mask.MTIME or !s.mask.CTIME) return error.ArtifactIdentityUnavailable;
+        return s;
+    }
+    fn same(a: linux.Statx, b: linux.Statx) bool {
+        return a.ino == b.ino and a.dev_major == b.dev_major and a.dev_minor == b.dev_minor and a.mode == b.mode and a.nlink == b.nlink and a.size == b.size and std.meta.eql(a.mtime, b.mtime) and std.meta.eql(a.ctime, b.ctime);
+    }
+    fn directoryCheck(self: *ArtifactSource) !void {
+        const named = try openDir(self.attempt, "raw", .must_exist);
+        defer closeFd(named);
+        if (!same(self.directory, try snapshot(named)) or !same(self.directory, try snapshot(self.raw))) return error.ArtifactChanged;
+    }
+    fn openFile(self: *ArtifactSource) !fd_t {
+        try self.directoryCheck();
+        const fd = try fdOf(linux.openat(self.raw, self.name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
+        errdefer closeFd(fd);
+        _ = try regularStat(fd, error.RawNotRegularFile);
+        if (!same(self.expected, try snapshot(fd))) return error.ArtifactChanged;
+        return fd;
+    }
+    pub fn init(attempt: fd_t, raw: fd_t, name: [:0]const u8) !ArtifactSource {
+        if (comptime !enabled) return error.UnsupportedPlatform;
+        if (!validRawName(name)) return error.InvalidRawName;
+        const fd = try fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
+        defer closeFd(fd);
+        _ = try regularStat(fd, error.RawNotRegularFile);
+        var self: ArtifactSource = .{ .attempt = attempt, .raw = raw, .name = name, .directory = try snapshot(raw), .expected = try snapshot(fd) };
+        try self.directoryCheck();
+        return self;
+    }
+    pub fn source(self: *ArtifactSource) vm.artifact_reader.Source {
+        return .{ .ctx = self, .openFn = open };
+    }
+    fn open(ctx: *anyopaque) anyerror!vm.artifact_reader.Reader {
+        const self: *ArtifactSource = @ptrCast(@alignCast(ctx));
+        if (self.active != null) return error.ReaderAlreadyOpen;
+        self.active = try self.openFile();
+        return .{ .external = .{ .ctx = self, .readFn = read, .closeFn = close } };
+    }
+    fn read(ctx: *anyopaque, buffer: []u8) anyerror!usize {
+        const self: *ArtifactSource = @ptrCast(@alignCast(ctx));
+        while (true) {
+            const n = linux.read(self.active orelse return error.ReaderClosed, buffer.ptr, buffer.len);
+            if (linux.errno(n) == .INTR) continue;
+            try check(n);
+            return n;
+        }
+    }
+    fn close(ctx: *anyopaque) anyerror!void {
+        const self: *ArtifactSource = @ptrCast(@alignCast(ctx));
+        const fd = self.active orelse return error.ReaderClosed;
+        defer {
+            closeFd(fd);
+            self.active = null;
+        }
+        if (!same(self.expected, try snapshot(fd))) return error.ArtifactChanged;
+        const named = try self.openFile();
+        defer closeFd(named);
+    }
+};
+
+/// Arena-owned inputs, opaque source contexts and names. The arena and both
+/// borrowed directory descriptors must outlive every reader/classification.
+/// Partial allocations on error are reclaimed when the caller destroys its arena.
+pub fn artifactInputsLeaky(allocator: std.mem.Allocator, attempt: fd_t, raw: fd_t, refs: []const vm.ArtifactRef) ![]vm.ArtifactInput {
+    const inputs = try allocator.alloc(vm.ArtifactInput, refs.len);
+    const contexts = try allocator.alloc(ArtifactSource, refs.len);
+    for (refs, 0..) |ref, i| {
+        if (!std.mem.startsWith(u8, ref.path, "raw/")) return error.InvalidRawName;
+        const name = try allocator.dupeZ(u8, ref.path[4..]);
+        contexts[i] = try ArtifactSource.init(attempt, raw, name);
+        inputs[i] = .{ .ref = ref, .source = contexts[i].source() };
+    }
+    return inputs;
+}
 
 const RawHasher = struct {
     allocator: std.mem.Allocator,
@@ -976,8 +1073,10 @@ const Loaded = struct {
     arming: ?vm.Arming,
     milestones: []vm.Milestone,
     artifacts: []vm.ArtifactInput,
+    raw_dir: ?fd_t = null,
 
     fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
+        if (self.raw_dir) |fd| closeFd(fd);
         self.files.deinit(allocator);
         self.arena.deinit();
     }
@@ -1023,14 +1122,11 @@ fn load(gpa: std.mem.Allocator, run_dir: fd_t, attempt_dir: fd_t) !Loaded {
     if (vm.milestonesTerminal(loaded.milestones) == .collected) {
         const refs = loaded.milestones[loaded.milestones.len - 1].raw_artifacts.?;
         const raw = try openDir(attempt_dir, "raw", .must_exist);
-        defer closeFd(raw);
-        const artifacts = try arena.alloc(vm.ArtifactInput, refs.len);
-        for (refs, 0..) |ref, i| {
-            var name: [256]u8 = undefined;
-            const content = (try readFile(arena, raw, try zpath(&name, "{s}", .{ref.path[4..]}))) orelse return error.NotFound;
-            artifacts[i] = .{ .ref = ref, .content = content, .boot_id = fx.boot_id };
-        }
-        loaded.artifacts = artifacts;
+        errdefer closeFd(raw);
+        loaded.raw_dir = raw;
+        loaded.artifacts = try artifactInputsLeaky(arena, attempt_dir, raw, refs);
+        // Fixture boot labels are explicit; production probes only source bytes.
+        for (loaded.artifacts) |*artifact| artifact.boot_id = fx.boot_id;
     }
     return loaded;
 }
@@ -1106,6 +1202,43 @@ fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
     };
     try appendMilestone(gpa, attempt, setup.collected(&refs));
     return setup;
+}
+
+test "linux: sparse raw archive beyond 1 GiB classifies with lazy bounded readers" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    try appendRaw(t.allocator, setup.attempt_dir, "gen0.rr", fx.a8Text("0"));
+    try appendRaw(t.allocator, setup.attempt_dir, "process.json", fx.process_json);
+    const raw = try openDir(setup.attempt_dir, "raw", .must_exist);
+    defer closeFd(raw);
+    const fd = try fdOf(linux.openat(raw, "data.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+    defer closeFd(fd);
+    try check(linux.ftruncate(fd, (1 << 30) + 17));
+    const files = try collectRaw(t.allocator, setup.attempt_dir);
+    defer freeRaw(t.allocator, files);
+    const refs = [_]vm.ArtifactRef{
+        try rawRef(files, "gen0.rr", "gen0", &fx.subject_gen0, .evidence, &fx.a8_keys, "raw/gen0.rr"),
+        try rawRef(files, "process.json", "proxy", &fx.subject_proxy, .proxy_process_provenance, &fx.no_keys, "raw/process.json"),
+        try rawRef(files, "data.bin", "proxy", &fx.subject_proxy, .evidence, &fx.no_keys, "raw/data.bin"),
+    };
+    try appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&refs));
+    var loaded = try load(t.allocator, setup.run_dir, setup.attempt_dir);
+    defer loaded.deinit(t.allocator);
+    for (loaded.artifacts) |a| try t.expect(a.content.len == 0 and a.source != null);
+    const result = try vm.classifyAttempt(t.allocator, loaded.input(null));
+    defer result.deinit(t.allocator);
+    try t.expectEqual(vm.Classification.pass, result.result.classification);
+    try publishResult(t.allocator, setup.attempt_dir, result.result);
+    var source = try ArtifactSource.init(setup.attempt_dir, raw, "data.bin");
+    var reader = try source.source().open();
+    try t.expectError(error.ReaderAlreadyOpen, source.source().open());
+    try check(linux.ftruncate(fd, 7));
+    try t.expectError(error.ArtifactChanged, reader.close());
+    try t.expect(source.active == null);
+    try t.expectError(error.ArtifactChanged, source.source().open());
 }
 
 // Linux regression harness: pipes establish order; poll deadlines are watchdogs,

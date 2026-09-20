@@ -35,12 +35,18 @@ import capture
 import creator_observer
 import attempt_store
 from attempt_runtime import AttemptEnvelope, NAMESPACE_FD, run_contained
+from producer_scope import ProducerScope, ScopeCleanupError
+from replacement_launcher import ReplacementLauncher
+from reader_barrier import ReaderBarrier, decode as decode_pause, check_admissions
+from incarnations import IncarnationLedger, validate_component
+from incarnation_join import join_proxy_incarnations
+from acquisition_evidence import AcquisitionEvidence, final_checkpoint, archived_startup
 from attempt_store import AttemptId, AttemptSession, StoreCli, StoreError
 from startup_config import (ReplacementSpec, effective_view, a7_config, run_id_bytes,
-                            check_rollback_compatibility, sha256 as startup_sha256,
+                            check_rollback_compatibility, verify_startup, sha256 as startup_sha256,
                             ROLLBACK_OPERATIONS)
-from recovery import recover_from_live, verified_echo, Deadlines
-from actor_health import (read as read_health, decode_actor, decode_proxy, producer_task,
+from recovery import recover_from_archive, verified_echo, Deadlines
+from actor_health import (read as read_health, decode_actor, decode_proxy, decode_proxy_archive, producer_task,
                           cadence_budget, CoverageDomain, ProducerBinding,
                           CADENCE_SHARE, JOURNAL_BYTES, proxy_journal_bytes)
 import collector_health
@@ -52,7 +58,7 @@ from reference_session import prepare, request_attestation
 from rr_source import rr_requests
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
-PLAN_VERSION = 6
+PLAN_VERSION = 7
 OPERATIONS = ("capture", "silent-peer") + ROLLBACK_OPERATIONS
 RECOVERY_OPERATIONS = ("silent-peer",) + ROLLBACK_OPERATIONS
 WORKLOAD_FOR_OPERATION = {"silent-peer": "silent_peer", "rollback-off": "rollback", "rollback-four": "rollback"}
@@ -79,8 +85,9 @@ REPLACEMENT_SUFFIX = "-replacement"
 SAFE = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 # Stems of the runner's own output files; an actor may not be attributed the
 # collector's or the proxy's files by sharing a stem with them.
-RESERVED_ACTOR_IDS = {"collector", "perf", "recovery", "replacement-evidence", "process", "effective-config",
+RESERVED_ACTOR_IDS = {"collector", "archive", "recovery-broker", "perf", "recovery", "replacement-evidence", "process", "effective-config",
                       "creator-gate", "creator-observation", "acquisition-plan", "acquisition-result", "attempt-envelope",
+                      'incarnation-ledger', 'incarnation-applicability', 'producer-retirement', 'reader-paused',
                       "join-plan", "warmup", "measurement-release", "environment", "command", "record",
                       "observations", "events", "setup-attempts", "decode", "script", "dump", "capture",
                       "live-journal", "runner-gaps", "recovery-precheck", "arming-observed",
@@ -88,10 +95,10 @@ RESERVED_ACTOR_IDS = {"collector", "perf", "recovery", "replacement-evidence", "
                       "cpu-intervals", "health-intervals", "creator-joins", "gaps", "request-joins",
                       "host-topology", "host-reference-request", "host-reference-response",
                       "reference-context", "host-reference", "attestor"}
-RESERVED_ACTOR_PREFIXES = ("worker-", "rr-source-", "live-")
+RESERVED_ACTOR_PREFIXES = ("worker-", "rr-source-", "live-", "stream-")
 HEX = set("0123456789abcdef")
 # Runner-side timeline artifacts carry CLOCK_MONOTONIC nanoseconds.
-MONOTONIC_SUFFIXES = (".jsonl", ".health", ".live", ".bin")
+MONOTONIC_SUFFIXES = (".jsonl", ".health", ".live", ".stream", ".bin", ".final.json")
 
 
 class Blocker(Exception):
@@ -100,6 +107,13 @@ class Blocker(Exception):
     def __init__(self, code, message, **detail):
         super().__init__(message)
         self.code, self.detail = code, detail
+
+
+class GeneratorReleaseError(RuntimeError):
+    """Partial control-write observations, not proof a generator admitted work."""
+    def __init__(self, records):
+        self.records = records
+        super().__init__('generator gate release failed: ' + repr(records))
 
 
 def load(path):
@@ -337,7 +351,8 @@ def validate(plan):
         if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
             raise ValueError("explicit argv required")
         if any(flag in argv for flag in ("--health-journal", "--health-epoch", "--health-period-ns",
-                                        "--health-hold-fd", "--measurement-gate-fd")):
+                                        "--health-hold-fd", "--measurement-gate-fd", "--evidence-stream-bytes",
+                                        '--reader-paused-fd', '--first-exchanges')):
             raise ValueError("the runner supplies health and measurement control arguments")
         binary = by_role.get(actor.get("binary"))
         if binary is None or binary["sha256"] != actor.get("sha256"):
@@ -467,8 +482,11 @@ def validate(plan):
         if not any(r.get("key") == "a6.hardstop_history" and r.get("subject_actor_id") == proxy["actor_id"] for r in required):
             raise ValueError("recovery rows must require a6.hardstop_history for the proxy (§4)")
         replacement = plan.get("replacement")
-        if not isinstance(replacement, dict) or set(replacement) != {"executable", "executable_sha256", "config_source", "config_sha256", "argv", "expected_config"}:
+        if not isinstance(replacement, dict) or set(replacement) - {'component'} != {"executable", "executable_sha256", "config_source", "config_sha256", "argv", "expected_config"}:
             raise ValueError("replacement proof declaration is incomplete")
+        if 'component' not in replacement:
+            raise ValueError('replacement component declaration required')
+        validate_component(replacement['component'], proxy['actor_id'], [proxy['cpu']])
         _hex(replacement["executable_sha256"], 64, "replacement executable_sha256")
         _hex(replacement["config_sha256"], 64, "replacement config_sha256")
         argv = replacement["argv"]
@@ -478,6 +496,8 @@ def validate(plan):
             raise ValueError("replacement argv must run the declared executable and config without --evidence-dir")
         if not isinstance(replacement["expected_config"], dict):
             raise ValueError("replacement expected effective config required")
+        if operation == 'silent-peer' and set(replacement['expected_config']) != set(row_spec['config']) | {'slots'}:
+            raise ValueError('silent-peer replacement must predeclare the complete effective config')
         spec = ReplacementSpec(Path(replacement["executable"]), "sha256:" + replacement["executable_sha256"],
                                Path(replacement["config_source"]), "sha256:" + replacement["config_sha256"],
                                Path("unused"), replacement["expected_config"], bytes(16))
@@ -557,7 +577,7 @@ def await_readiness(exchange, deadline_ns, clock=time.monotonic_ns, sleep=time.s
             sleep(0.05)
 
 
-def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None, hold_fd=None):
+def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None, hold_fd=None, *, reader_paused_fd=None):
     """Build a non-proxy actor's argv in the grammar `bench` actually parses.
 
     That grammar is `--health-journal <path> <mode> [--measurement-gate-fd
@@ -584,6 +604,11 @@ def actor_argv(argv, health, gate_fd, epoch=None, period_ns=None, hold_fd=None):
         args += ["--health-period-ns", str(period_ns)]
     if hold_fd is not None:
         args += ["--health-hold-fd", str(hold_fd)]
+    if reader_paused_fd is not None:
+        if (argv[1] != 'slowread' or type(reader_paused_fd) is not int or reader_paused_fd < 3 or
+                reader_paused_fd in (gate_fd, hold_fd) or epoch is None):
+            raise ValueError('reader pause requires a distinct slowread control descriptor and epoch')
+        args += ['--reader-paused-fd', str(reader_paused_fd)]
     return args + list(argv[2:])
 
 
@@ -598,17 +623,24 @@ def pin(pid, cpu, actor_id):
 
 
 class OwnedActors:
-    def __init__(self, output, epoch, periods=None):
+    def __init__(self, output, epoch, periods=None, *, scope=None, evidence_owner=None, stream_bytes=None,
+                 reader_parameters=None, rr_first_target=None):
         # The run epoch every actor journal is stamped with, so `decode_actor`
         # can bind each journal to this declared run, and the per-kind
         # publication cadence each one is given.
         self.epoch = epoch
+        self.scope, self.evidence_owner, self.stream_bytes = scope, evidence_owner, stream_bytes
         self.periods = periods or {}
         self.output, self.children, self.streams, self.gates = Path(output), {}, [], {}
         self.holds = {}
         self.argv = {}
         self.closed = False
         self.late = []
+        self.stream_names = []
+        self.reader_parameters = reader_parameters
+        self.rr_first_target = rr_first_target
+        self.reader_barriers = {}
+        self.pause_receipts = {}
 
     def logs(self, actor):
         streams = [(self.output / (actor + "." + suffix)).open("xb") for suffix in ("stdout", "stderr")]
@@ -616,6 +648,8 @@ class OwnedActors:
         return streams
 
     def launch(self, actor):
+        if self.closed:
+            raise RuntimeError('producer admission closed')
         name, role = actor["actor_id"], actor["role"]
         argv = list(actor["argv"])
         if digest(argv[0]) != actor["sha256"]:
@@ -624,19 +658,45 @@ class OwnedActors:
         if role == "proxy":
             argv += ["--evidence-dir", str(self.output),
                      "--health-period-ns", str(self.periods["proxy"])]
-            child = creator_observer.launch(argv, expected_setups=actor["expected_setups"],
-                                           evidence_dir=str(self.output),
-                                           stdout_fd=stdout.fileno(), stderr_fd=stderr.fileno())
+            options = dict(expected_setups=actor["expected_setups"], evidence_dir=str(self.output),
+                           stdout_fd=stdout.fileno(), stderr_fd=stderr.fileno())
+            if self.evidence_owner is not None:
+                if self.scope is None:
+                    raise ValueError('stream publication requires owned producer scope')
+                argv += ['--evidence-stream-bytes', str(self.stream_bytes)]
+                scope_identity = dict(cgroup=str(self.scope.path), device=self.scope.identity[0],
+                                      inode=self.scope.identity[1])
+                def register(pid):
+                    self.evidence_owner.register(name, pid, self.output, scope_identity)
+                    self.stream_names.append(name)
+                options.update(on_spawn=register,
+                               read_worker=lambda worker: self.evidence_owner.startup(name))
+            child = (creator_observer.launch(argv, **options) if self.scope is None else
+                     self.scope.spawn(argv, creator_observer.launch, **options))
         else:
             health = str(self.output / (name + ".health"))
+            if actor.get('mode') == 'rr' and self.rr_first_target is not None:
+                argv += ['--first-exchanges', str(self.rr_first_target)]
             read_fd = write_fd = hold_read = hold_write = None
             try:
                 if role == "generator":
                     read_fd, write_fd = os.pipe()
                 hold_read, hold_write = os.pipe()
-                args = actor_argv(argv, health, read_fd, self.epoch, self.periods.get(role), hold_read)
-                child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                         pass_fds=tuple(fd for fd in (read_fd, hold_read) if fd is not None))
+                barrier = None
+                if actor.get('mode') == 'slow-reader' and self.reader_parameters is not None:
+                    barrier = ReaderBarrier()
+                    self.reader_barriers[name] = barrier
+                pause_fd = None if barrier is None else barrier.child_fd
+                args = actor_argv(argv, health, read_fd, self.epoch, self.periods.get(role), hold_read,
+                                  reader_paused_fd=pause_fd)
+                def launch_actor(command, *, before_exec=None):
+                    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                            preexec_fn=before_exec,
+                                            pass_fds=tuple(fd for fd in (read_fd, hold_read, pause_fd) if fd is not None))
+                child = (launch_actor(args) if self.scope is None else
+                         self.scope.spawn(args, launch_actor))
+                if barrier is not None:
+                    barrier.after_spawn()
                 self.holds[name] = hold_write
                 hold_write = None
                 if write_fd is not None:
@@ -678,12 +738,51 @@ class OwnedActors:
             return
         self.children[name] = child
 
-    def release_generators(self):
+    def release_generators(self, names=None):
+        selected = set(self.gates) if names is None else set(names)
+        if not selected.issubset(self.gates):
+            raise ValueError('generator gate absent or already released')
+        records = {}
         for name, fd in list(self.gates.items()):
-            if os.write(fd, b"G") != 1:
-                raise OSError("short measurement release")
-            os.close(fd)
-            del self.gates[name]
+            if name not in selected:
+                continue
+            record = records[name] = dict(before_ns=time.monotonic_ns(), after_ns=None,
+                                           bytes_written=None, error=None)
+            try:
+                record['bytes_written'] = os.write(fd, b'G')
+                if record['bytes_written'] != 1:
+                    raise OSError('short measurement release')
+            except Exception as exc:
+                record['error'] = type(exc).__name__ + ': ' + str(exc)
+            finally:
+                record['after_ns'] = time.monotonic_ns()
+                os.close(fd)
+                del self.gates[name]
+            if record['error'] is not None:
+                raise GeneratorReleaseError(records)
+        return records
+
+    def start_readers(self, deadline_ns):
+        """Start FIN work separately; observe the source's actual common pause."""
+        if self.reader_parameters is None:
+            return {}
+        if len(self.reader_barriers) != 1 or self.reader_parameters['slow_reader_generators'] != 1:
+            raise ValueError('one declared slow-reader generator is required')
+        self.release_generators(self.reader_barriers)
+        for name, barrier in self.reader_barriers.items():
+            self.pause_receipts[name] = barrier.observe(self.children[name].pid, self.epoch,
+                self.reader_parameters['slow_readers'], self.reader_parameters['pause_ms'] * 1_000_000,
+                deadline_ns)
+        return dict(self.pause_receipts)
+
+    def check_readers_paused(self, *, proposed_begin=None):
+        checks = {}
+        for name, barrier in self.reader_barriers.items():
+            receipt = self.pause_receipts[name]
+            checks[name] = barrier.check_pause_window_unexpired(receipt)
+            if proposed_begin is not None and proposed_begin >= receipt['observation']['min_resume_ns']:
+                raise ValueError('declared victim start falls outside the common reader pause')
+        return checks
 
     def release_holds(self):
         errors = []
@@ -696,11 +795,19 @@ class OwnedActors:
         if errors:
             raise errors[0]
 
-    def close(self):
+    def close(self, *, shutdown_deadline_ns=None, deferred_wait_owners=()):
+        """Defer active owners to scope shutdown, retaining unknown teardown."""
+        deferred = set(deferred_wait_owners)
+        if deferred and self.scope is None:
+            raise ValueError('deferred wait ownership requires a producer scope')
         if self.closed:
             return []
         self.closed = True
-        errors = []
+        if self.scope is not None:
+            self.scope.close_admission()
+        errors = [{'actor': name, 'wait_ownership': 'deferred',
+                   'error': 'child teardown unobserved; shutdown delegated to producer scope'}
+                  for name in sorted(deferred)]
         try:
             self.release_holds()
         except OSError as exc:
@@ -708,8 +815,24 @@ class OwnedActors:
         for fd in self.gates.values():
             os.close(fd)
         self.gates.clear()
+        if shutdown_deadline_ns is not None:
+            for name, child in self.children.items():
+                if name in deferred:
+                    continue
+                try:
+                    if child.poll() is None:
+                        child.terminate()
+                except Exception as exc:
+                    errors.append({'actor': name, 'shutdown_request': repr(exc)})
         for name, child in reversed(list(self.children.items())):
+            if name in deferred:
+                continue
             try:
+                if shutdown_deadline_ns is not None and child.poll() is None:
+                    try:
+                        child.wait(timeout=max(0, (shutdown_deadline_ns - time.monotonic_ns()) / 1e9))
+                    except subprocess.TimeoutExpired:
+                        errors.append({'actor': name, 'shutdown': 'forced-cleanup-not-graceful'})
                 if child.poll() is None:
                     child.kill()
                 child.wait(timeout=2)
@@ -717,6 +840,8 @@ class OwnedActors:
                     child.close()
             except Exception as exc:
                 errors.append({"actor": name, "error": repr(exc)})
+        for barrier in self.reader_barriers.values():
+            barrier.close()
         for stream in self.streams:
             try:
                 stream.flush()
@@ -725,6 +850,47 @@ class OwnedActors:
             except OSError as exc:
                 errors.append({"stream": str(stream.name), "error": repr(exc)})
         return errors
+
+
+FIN_DESCRIPTOR = "fin.json"
+FIN_SCHEMA = "zl4-fin-bundle"
+
+
+def fin_pair(plan):
+    """The FIN slow reader and its own backend, or None when the row has none.
+
+    Both are named by the plan the actors were launched from, never by file
+    naming: the descriptor below pairs producers, not paths.
+    """
+    slow = next((a for a in plan["actors"] if a.get("mode") == "slow-reader" and a["argv"][-1] == "fin"), None)
+    if slow is None:
+        return None
+    backend = next((a for a in plan["actors"] if a["actor_id"] == slow["backend_id"] and a["role"] == "backend"), None)
+    return None if backend is None else (slow["actor_id"], backend["actor_id"])
+
+
+def fin_descriptor(output, plan, attempt, required_evidence):
+    """The collector's A3 descriptor over both producers' own FIN exports.
+
+    It carries the two sources as they are frozen, so the analyzer resolves
+    them inside the collected inventory instead of trusting this file. It
+    asserts nothing about the wire; the paired replay reads the sources.
+    """
+    pair = fin_pair(plan)
+    if pair is None or not any(r["key"] == "a3.fin_eof" for r in required_evidence):
+        return None
+    refs = []
+    for actor_id in pair:
+        relative = Path(actor_id + ".stdout")
+        path = output / relative
+        if not path.is_file():
+            raise Blocker("zl4.issue77.harness.verifier_not_armed",
+                          "FIN producer left no export to pair", path=str(relative), actor_id=actor_id)
+        producer, subjects, domain, role, keys = artifact_metadata(relative, plan, {})
+        refs.append(attempt_store.artifact_ref("raw/" + attempt_store.raw_name(relative), path.stat().st_size,
+                                               digest(path), producer, subjects, domain, role, keys))
+    return {"schema": FIN_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+            "attempt": attempt.as_dict(), "client_stdout": refs[0], "backend_stdout": refs[1]}
 
 
 def artifact_metadata(relative, plan, rr_evidence):
@@ -745,10 +911,28 @@ def artifact_metadata(relative, plan, rr_evidence):
         return proxy["actor_id"], [proxy["actor_id"]], "none", "proxy_process_provenance", []
     if text in rr_evidence:
         return rr_evidence[text], [rr_evidence[text]], "monotonic", "evidence", ["a8.payload_verification"]
+    pair = fin_pair(plan)
+    if pair is not None:
+        # Both FIN exports are their producer's own monotonic record; the
+        # collector's descriptor is the only file that claims the key.
+        if text in (pair[0] + ".stdout", pair[1] + ".stdout"):
+            return stem, [stem], "monotonic", "evidence", []
+        if text == FIN_DESCRIPTOR:
+            return "collector", [pair[0]], "monotonic", "evidence", ["a3.fin_eof"]
     if text in ("effective-config.json", "creator-gate.jsonl") or first.startswith("worker-"):
         return proxy["actor_id"], [proxy["actor_id"]], monotonic, "evidence", []
     if first.startswith("live-journal."):
         return "collector", [proxy["actor_id"]], monotonic, "evidence", []
+    if first == 'stream-archives':
+        replacement_name = proxy['actor_id'] + REPLACEMENT_SUFFIX
+        entry = text.split('/')[1] if '/' in text else ''
+        subject = replacement_name if entry in (replacement_name, replacement_name + '.source.jsonl',
+                                                  replacement_name + '.final.json') else proxy['actor_id']
+        return 'collector', [subject], monotonic, 'evidence', []
+    if text == 'reader-paused.json':
+        return 'collector', [a['actor_id'] for a in plan['actors'] if a.get('mode') == 'slow-reader'], 'monotonic', 'evidence', []
+    if text in ('incarnation-ledger.jsonl', 'incarnation-applicability.json'):
+        return 'collector', [proxy['actor_id'], proxy['actor_id'] + REPLACEMENT_SUFFIX], 'monotonic', 'evidence', []
     if stem in actor_ids and "/" not in text:
         return stem, [stem], monotonic, "evidence", []
     # Files the replacement proxy wrote (its evidence directory, its captured
@@ -756,13 +940,14 @@ def artifact_metadata(relative, plan, rr_evidence):
     # the store records that producer as unknown to the roster; that reason is
     # truthful, and a false "collector" provenance would not be.
     replacement = proxy["actor_id"] + REPLACEMENT_SUFFIX
-    if first == "replacement-evidence" or text in ("recovery/replacement.stdout", "recovery/replacement.stderr"):
+    if first == "replacement-evidence" or text in ("recovery/replacement.stdout", "recovery/replacement.stderr",
+                                                    'recovery-broker/replacement.stdout', 'recovery-broker/replacement.stderr'):
         return replacement, [proxy["actor_id"], replacement], monotonic, "evidence", []
     subjects = [proxy["actor_id"]] if first == "recovery" else ["collector"]
     return "collector", subjects, monotonic, "evidence", []
 
 
-def collect_requests(output, plan, joins, gaps, notes):
+def collect_requests(output, plan, joins, gaps, notes, *, pause_observation=None):
     """Adapt each RR generator's own armed export into request joins."""
     requests, rr_evidence = [], {}
     for actor in plan["actors"]:
@@ -786,6 +971,12 @@ def collect_requests(output, plan, joins, gaps, notes):
         except ValueError as exc:
             gaps.append({"reason": "rr-source-rejected", "actor_id": name, "error": str(exc)})
             continue
+        if pause_observation is not None:
+            try:
+                check_admissions(pause_observation, rows, int(actor['argv'][3]))
+            except ValueError as exc:
+                gaps.append({'reason': 'victim-admission-outside-reader-pause', 'actor_id': name,
+                             'error': str(exc), 'retained': evidence_name})
         # Requests admitted or completed outside the declared window are not
         # measurement samples; they stay in the retained export and are
         # counted here without blocking software completion.
@@ -824,6 +1015,7 @@ def component_binding(component, assignments, task):
         # started rostering every thread it has, and would then have refused
         # the one component that has no wire.
         leaders = [a for a in assignments if a["thread_id"] in component["threads"]
+                   and a["actor_id"] == component["actor_id"]
                    and a["identity"]["tid"] == a["identity"]["tgid"]]
         if len(leaders) != 1:
             raise ValueError("a wireless health producer needs exactly one declared"
@@ -841,7 +1033,7 @@ def component_binding(component, assignments, task):
 
 
 def decode_component_health(output, component, joins, plan, lifetimes, domain, captured,
-                            transport_ok, proxy_run_id):
+                            transport_ok, proxy_run_id, stream_witness=None):
     """One component's health, from the one producer its roster entry names.
 
     The dispatch is over the declared producer, never over whatever happens to
@@ -858,6 +1050,13 @@ def decode_component_health(output, component, joins, plan, lifetimes, domain, c
         return collector_health.intervals(rows, captured["collector_health"]["dropped"],
                                           binding, transport_ok, domain,
                                           source=component["health"]["source"])
+    if producer == 'proxy-live-journal' and stream_witness is not None:
+        receipt = final_checkpoint(stream_witness)
+        metadata = stream_witness['metadata']
+        binding = component_binding(component, joins['assignments'], (metadata['pid'], metadata['tid']))
+        return decode_proxy_archive(stream_witness['archive_directory'], receipt, binding,
+                                    proxy_run_id, LIVE_WORKER, lifetimes, domain,
+                                    source_flags=stream_witness['source_flags'])
     # The proxy's source is `live-journal.bin`, an archive this step already
     # wrote, so it is read as a frozen file; an actor journal may still be
     # open and is read as a live prefix.
@@ -871,7 +1070,8 @@ def decode_component_health(output, component, joins, plan, lifetimes, domain, c
 
 
 def join_capture(output, plan, joins, report, observer_capture, *, late_generators=(), decode_events=None,
-                 host_reference=None, authenticate=None, reference_context=None, proxy_run_id=None):
+                 host_reference=None, authenticate=None, reference_context=None, proxy_run_id=None,
+                 stream_witness=None, incarnation_declaration=None):
     """Decode the perf capture first, then join every producer over it.
 
     `events.jsonl` and the transport verdict exist only after the decode step,
@@ -886,8 +1086,25 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     # producer's own lifetime; the window is fixed by the plan at arming and
     # never narrowed to what a producer happened to emit (ADR-0026).
     domain = CoverageDomain(joins["begin_ns"], joins["end_ns"])
+    captured = json.loads((output / "capture.json").read_text(encoding="utf-8"))
+    transport_ok = bool(decoded["loss_free_observed"]) and bool(captured.get("complete"))
+    incarnation_join = None
+    if plan.get('operation') in RECOVERY_OPERATIONS:
+        if incarnation_declaration is None or stream_witness is None:
+            raise ValueError('recovery join requires prearmed incarnation declaration and original receipt')
+        if incarnation_declaration['replacement']['component'] != plan['replacement']['component']:
+            raise ValueError('replacement applicability differs from armed acquisition plan')
+        incarnation_join = join_proxy_incarnations(output, joins, incarnation_declaration,
+            stream_witness, proxy_run_id, lifetimes, transport_ok, original_creator=observer_capture)
+        coverage = incarnation_join.coverage
+        capture.durable_json(output / 'incarnation-applicability.json',
+            dict(assignments=coverage.assignments, components=coverage.components,
+                 thread_domains=coverage.thread_domains, incarnation_domains=coverage.incarnation_domains,
+                 gaps=coverage.gaps))
+    elif incarnation_declaration is not None:
+        raise ValueError('incarnation declaration outside recovery operation')
     proxy_path = output / ("worker-%d.live" % LIVE_WORKER)
-    if not proxy_path.exists():
+    if stream_witness is None and not proxy_path.exists():
         raise ValueError("missing proxy live producer")
     # The live proxy wire is consumed by its strict reader and replayed; it is
     # also the A6 source passed to joins. No *actor*-wire decoder may parse it.
@@ -896,14 +1113,21 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     # `live-journal.bin`, the archive this read just froze, so A5 and A6
     # describe the same bytes of a wire still being appended to (ADR-0027).
     try:
-        live = [live_lifecycle(read_live(proxy_path, output / "live-journal.bin"))]
+        if incarnation_join is not None:
+            live = incarnation_join.live
+        elif stream_witness is None:
+            live = [live_lifecycle(read_live(proxy_path, output / "live-journal.bin"))]
+        else:
+            receipt = final_checkpoint(stream_witness)
+            live = [{'kind': 'live-journal-history', 'complete': True,
+                     'final_prefix': stream_witness, 'stream': receipt.stream.wire(),
+                     'kernel_reference_release': 'not-derived',
+                     'source_refs': [stream_witness['checkpoint']]}]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         live = [{"kind": "live-journal-incomplete", "reason": str(exc)}]
     with capture.JournalContext(output / "live-journal.jsonl") as journal:
         for row in live:
             journal.put(row)
-    captured = json.loads((output / "capture.json").read_text(encoding="utf-8"))
-    transport_ok = bool(decoded["loss_free_observed"]) and bool(captured.get("complete"))
     # Section 5 names four kinds and the row owes health for all of them. The
     # arming roster always builds all four, so this guards a `joins` that did
     # not come from it; `joins.validate_plan` deliberately does not, because it
@@ -921,16 +1145,18 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
     decoded_health = []
     for component in joins["components"]:
         source = output / component["health"]["source"]
-        if rejected and component["health"]["producer"] == "proxy-live-journal":
+        if incarnation_join is not None and component['health']['producer'] == 'proxy-live-journal':
+            admitted = incarnation_join.health
+        elif rejected and component["health"]["producer"] == "proxy-live-journal":
             admitted = []
             runner_notes.append({"note": "component-health-producer-retracted",
                                  "component_id": component["component_id"],
                                  "actor_id": component["actor_id"],
                                  "source": component["health"]["source"],
                                  "reason": "live-journal-incomplete"})
-        elif source.exists():
+        elif source.exists() or (stream_witness is not None and component['health']['producer'] == 'proxy-live-journal'):
             admitted = decode_component_health(output, component, joins, plan, lifetimes, domain,
-                                               captured, transport_ok, proxy_run_id)
+                                               captured, transport_ok, proxy_run_id, stream_witness)
         else:
             # A declared producer that wrote nothing at all. This is not an
             # abort: the whole-row `health-coverage-missing` gap already
@@ -960,8 +1186,42 @@ def join_capture(output, plan, joins, report, observer_capture, *, late_generato
                                  "row_ns": domain.end_ns - domain.begin_ns})
     for name in late_generators:
         runner_gaps.append({"reason": "rr-generator-not-exited-before-collection", "actor_id": name})
-    requests, rr_evidence = collect_requests(output, plan, joins, runner_gaps, runner_notes)
+    pause_observation = None
+    parameters = (slow_reader_parameters(plan['validation']['row_specs'][plan['validation']['row_ordinal']])
+                  if stream_witness is not None else None)
+    if parameters is not None:
+        slow = [a for a in plan['actors'] if a.get('mode') == 'slow-reader']
+        receipts = load(output / 'reader-paused.json')
+        if len(slow) != 1 or set(receipts) != {slow[0]['actor_id']}:
+            raise ValueError('reader pause source roster mismatch')
+        name = slow[0]['actor_id']
+        pids = {a['identity']['tgid'] for a in joins['assignments'] if a['actor_id'] == name}
+        if len(pids) != 1:
+            raise ValueError('reader pause producer identity ambiguous')
+        receipt = receipts[name]
+        envelope_observation = load(output / 'attempt-envelope.json')
+        pause_observation = decode_pause(bytes.fromhex(receipt['packet_hex']), expected_pid=pids.pop(),
+            epoch=plan['epoch'], count=parameters['slow_readers'], pause_ns=parameters['pause_ms'] * 1_000_000,
+            not_before_ns=envelope_observation['start_ns'], now_ns=receipt['observation']['observed_ns'])
+        if (pause_observation != receipt['observation'] or
+                pause_observation['observed_ns'] >= envelope_observation['deadline_ns']):
+            raise ValueError('reader pause retained observation mismatch')
+    request_plan = joins if incarnation_join is None else dict(joins,
+        assignments=incarnation_join.coverage.assignments, components=incarnation_join.coverage.components)
+    requests, rr_evidence = collect_requests(output, plan, request_plan, runner_gaps, runner_notes,
+                                            pause_observation=pause_observation)
+    creator_sources = None
+    if incarnation_join is not None:
+        creator_sources = incarnation_join.creator_sources
+    elif stream_witness is not None:
+        proxy_component = next(c for c in joins['components'] if c['component'] == 'proxy')
+        creator_sources = [dict(actor_id=proxy_component['actor_id'],
+            stream=final_checkpoint(stream_witness).stream.wire(),
+            startup_rows=archived_startup(stream_witness), creator_observation=observer_capture,
+            source_refs=[stream_witness['checkpoint'], {'file': 'creator-observation.json', 'line': 1}])]
     joined = emit_joins(output, decoded, joins, health=decoded_health, requests=requests, live_journal=live,
+                        coverage=None if incarnation_join is None else incarnation_join.coverage,
+                        creator_sources=creator_sources,
                         creator_observation=observer_capture, host_reference=host_reference,
                         authenticate=authenticate, reference_context=reference_context)
     # Runner-side gaps are retained beside the join gaps so the raw set
@@ -1008,7 +1268,12 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
-    owned = OwnedActors(output, plan["epoch"], plan["health_periods"])
+    row_spec = validation['row_specs'][validation['row_ordinal']]
+    rr = rr_parameters(row_spec)
+    first_target = ((rr['min_first_exchanges'] + rr['generators'] - 1) // rr['generators']
+                    if rr and rr['rotate_connections_for_first_samples'] else None)
+    owned = OwnedActors(output, plan["epoch"], plan["health_periods"],
+                        reader_parameters=slow_reader_parameters(row_spec), rr_first_target=first_target)
     actors = [os.getpid()]
     state = {"validation_row": False, "product_decision": "not-derived", "software_acquisition_complete": False,
              "operation": operation, "a7": {"attempt": None, "root": validation["root"], "classified": False}}
@@ -1018,8 +1283,13 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     binaries_by_role = {b["role"]: b for b in plan["binaries"]}
     health_paths = []
     session = None
+    scope = evidence_owner = None
+    finalized = False
+    final_streams = {}
     proxy_identity = {}
-    recovery = {"thread": None, "result": None, "error": None, "spec": None, "precheck": None}
+    recovery = {"thread": None, "result": None, "error": None, "spec": None, "precheck": None,
+                'triggered': False, 'go': threading.Event(), 'cancel': threading.Event(),
+                'ready': threading.Event(), 'launcher': None, 'ledger': None, 'ledger_observed': False}
     warmup = bytes.fromhex(plan["warmup_hex"])
     warmup_verified = {"value": False}
     root = str(Path(validation["root"]).resolve())
@@ -1067,6 +1337,10 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         if startup_sha256(Path(proxy_spec["config_source"])) != "sha256:" + proxy_spec["config_sha256"]:
             raise Blocker("zl4.issue77.harness.required_config_wrong", "proxy config source hash mismatch",
                           field="config_source")
+        for export in observer.capture['gate']['worker_exports']:
+            header = export['frames'][0]
+            if header.get('evidence_events') != declared_capacity:
+                raise ValueError('archived stream event capacity disagrees with cohort')
         proxy_identity.update(run_id=run_id, view=view, config=a7_config(view))
         state["effective_view"] = view
         state["proxy_run_id"] = run_id.hex()
@@ -1078,7 +1352,9 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         capture.sync_directory(output)
         spec = ReplacementSpec(Path(declared["executable"]), "sha256:" + declared["executable_sha256"],
                                Path(declared["config_source"]), "sha256:" + declared["config_sha256"],
-                               evidence_dir, declared["expected_config"], proxy_identity["run_id"])
+                               evidence_dir, declared["expected_config"] | {
+                                   'evidence_events': validation['run']['cohort']['toolchain']['evidence_events']},
+                               proxy_identity["run_id"])
         if startup_sha256(spec.executable) != spec.executable_sha256:
             raise Blocker("zl4.issue77.harness.required_config_wrong", "replacement executable hash mismatch",
                           field="replacement.executable")
@@ -1103,42 +1379,143 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                         "replacement_s": workload["replacement_s"]}
             deadlines = Deadlines(hard_stop_s=workload["hardstop_s"], recovery_s=workload["replacement_s"])
         recovery.update(spec=spec, precheck=precheck, deadlines=deadlines,
-                        argv=list(declared["argv"]) + ["--evidence-dir", str(evidence_dir)])
+                        argv=list(declared["argv"]) + ['--evidence-dir', str(evidence_dir),
+                            '--evidence-stream-bytes', str(owned.stream_bytes),
+                            '--health-period-ns', str(plan['health_periods']['proxy'])])
+        recovery['incarnation_declaration'] = dict(
+            attempt_id=session.attempt.render(), plan_sha256=digest(output / 'acquisition-plan.json'),
+            envelope=dict(start_ns=envelope.start_ns, deadline_ns=envelope.deadline_ns),
+            predecessor=dict(actor_id=proxy_spec['actor_id'], pid=observer.pid,
+                             run_id=proxy_identity['run_id'].hex()),
+            replacement=dict(actor_id=proxy_spec['actor_id'] + REPLACEMENT_SUFFIX,
+                executable_sha256=spec.executable_sha256, config_sha256=spec.config_sha256,
+                expected_config=spec.expected_config, argv=recovery['argv'],
+                component=declared['component']))
+        recovery['ledger'] = IncarnationLedger(output / 'incarnation-ledger.jsonl',
+            **recovery['incarnation_declaration'], clock=time.monotonic_ns)
+        broker_output = output / 'recovery-broker'
+        broker_output.mkdir(mode=0o700)
+        capture.sync_directory(output)
+        recovery['launcher'] = ReplacementLauncher(broker_output, envelope, scope, old_pid=observer.pid)
+        pin(recovery['launcher'].pid, 3, 'recovery-broker')
+        actors.append(recovery['launcher'].pid)
         capture.durable_json(output / "recovery-precheck.json",
                              {"operation": operation, "precheck": precheck, "old_run_id": proxy_identity["run_id"].hex(),
                               "replacement_argv": recovery["argv"], "deadlines": deadlines.__dict__})
 
-    def start_recovery():
+    def prearm_recovery():
         def body():
+            recovery['ready'].set()
+            recovery['go'].wait()
+            if recovery['cancel'].is_set():
+                return
             try:
-                recovery["result"] = recover_from_live(
-                    observer, live_path=output / ("worker-%d.live" % LIVE_WORKER),
+                def launch_replacement(argv, stdout_fd, stderr_fd):
+                    if stdout_fd is not None or stderr_fd is not None:
+                        raise ValueError('prearmed replacement launcher owns its log descriptors')
+                    name = proxy_spec['actor_id'] + REPLACEMENT_SUFFIX
+                    scope_identity = dict(cgroup=str(scope.path), device=scope.identity[0], inode=scope.identity[1])
+                    def registered(pid):
+                        # Observation enrolment, not containment: the broker's
+                        # child already inherited the producer scope before fork.
+                        actors.append(pid)
+                        pin(pid, proxy_spec['cpu'], name)
+                        evidence_owner.register(name, pid, recovery['spec'].evidence_dir, scope_identity)
+                        owned.stream_names.append(name)
+                        recovery['ledger'].registered(pid, task_identity(pid, pid), argv, scope_identity)
+                    def ready(remote):
+                        observation = remote.capture
+                        observation['gate'].update(creator_observer.bind_proxy_gate(
+                            recovery['spec'].evidence_dir, remote.pid, observation['gate']['fd'],
+                            observation['attempts'], observation['interventions'],
+                            read_worker=lambda worker: evidence_owner.startup(name)))
+                        proof = verify_startup(recovery['spec'], remote.pid)
+                        if not observation.get('inventory_complete'):
+                            raise ValueError('replacement startup inventory incomplete')
+                        identities = [row['identity'] for row in observation['startup_inventory']]
+                        report_path = output / 'replacement-startup.json'
+                        # Persist the still-gated observation before admission or
+                        # release. Later recovery/release cannot rewrite this source.
+                        capture_document = dict(startup_proof=proof,
+                            authority_observation=remote.authority_observation,
+                            creator_observation=observation)
+                        capture.durable_json(report_path, capture_document)
+                        recovery['ledger'].observed(report_path, proof, identities)
+                        recovery['ledger_observed'] = True
+                        recovery['startup_proof'] = proof
+                        remote.release()
+                        released = remote.wait_gate_released(timeout=max(0,
+                            min(5, (envelope.deadline_ns - time.monotonic_ns()) / 1e9)))
+                        capture.durable_json(output / 'replacement-release.json', released)
+                    return recovery['launcher'].launch_observed(argv,
+                        expected_setups=proxy_spec['expected_setups'], evidence_dir=recovery['spec'].evidence_dir,
+                        cpu=proxy_spec['cpu'], on_spawn=registered, on_ready=ready)
+                recovery["result"] = recover_from_archive(
+                    observer, evidence_owner=evidence_owner, stream_name=proxy_spec['actor_id'],
                     expected_run_id=proxy_identity["run_id"], expected_worker=LIVE_WORKER,
+                    replacement_launcher=launch_replacement, launcher_owns_output=True,
+                    action_authority=recovery['launcher'],
+                    absolute_deadline_ns=envelope.deadline_ns,
                     output=output / "recovery", replacement_argv=recovery["argv"],
                     config_identity="sha256:" + plan["replacement"]["config_sha256"], port=plan["port"],
                     payload=warmup, replacement_spec=recovery["spec"], deadlines=recovery["deadlines"],
                     operation=operation, precheck=recovery["precheck"])
             except BaseException as exc:  # retained; the join decides the attempt's fate
                 recovery["error"] = type(exc).__name__ + ": " + str(exc)
-        recovery["swap_ns"] = time.monotonic_ns()
-        # Not a daemon: the supervisor's own cleanup must run even when the
-        # runner fails around it, and settle_recovery() always joins it.
-        thread = threading.Thread(target=body, name="zl4-recovery", daemon=False)
+            finally:
+                if recovery.get('handoff_failed'):
+                    # Only this publisher may close its ledger after failed
+                    # handoff; main must neither close nor freeze it mid-write.
+                    recovery['ledger'].close()
+        # A blocked publisher cannot keep collector exit alive indefinitely.
+        # The independent scope/envelope contains writers; failed ownership
+        # handoff remains unknown and forbids raw freeze.
+        thread = threading.Thread(target=body, name="zl4-recovery", daemon=True)
         recovery["thread"] = thread
         thread.start()
+        if not recovery['ready'].wait(timeout=max(0, (envelope.deadline_ns - time.monotonic_ns()) / 1e9)):
+            raise RuntimeError('recovery supervision could not be prearmed')
+
+    def start_recovery():
+        if recovery['thread'] is None or not recovery['ready'].is_set():
+            raise RuntimeError('recovery was not prearmed')
+        recovery['swap_ns'] = time.monotonic_ns()
+        recovery['triggered'] = True
+        recovery['go'].set()
 
     def settle_recovery():
         """Join the supervisor if it ran and own whatever it handed back."""
         thread = recovery["thread"]
         if thread is None or recovery.get("settled"):
             return
-        thread.join(timeout=recovery["deadlines"].recovery_s + 10)
+        if recovery.get('handoff_failed'):
+            # Late completion does not rescue the attempt or transfer child
+            # control. It only permits release of the now-unowned ledger FD.
+            if not thread.is_alive():
+                recovery['ledger'].close()
+            return
+        if not recovery['triggered']:
+            recovery['cancel'].set()
+            recovery['go'].set()
+        thread.join(timeout=max(0, min(recovery['deadlines'].recovery_s + 10,
+                                       (envelope.deadline_ns - time.monotonic_ns()) / 1e9)))
         recovery["settled"] = not thread.is_alive()
+        if not recovery['settled']:
+            recovery['handoff_failed'] = True
+            # Close the exit-between-observation-and-revocation race: worker
+            # cleanup saw either this revocation, or completion is now visible.
+            if not thread.is_alive():
+                recovery['ledger'].close()
+            return  # Neither old handle nor result may cross an active owner.
         result = recovery["result"]
         if result is not None and result.replacement is not None:
             name = proxy_spec["actor_id"] + REPLACEMENT_SUFFIX
             if name not in owned.children:
                 owned.adopt(name, result.replacement)
+            if not recovery['ledger_observed']:
+                raise ValueError('replacement lacked pre-release observed startup binding')
+            if result.report.get('startup_proof') != recovery['startup_proof']:
+                raise ValueError('recovery startup proof differs from pre-release observation')
 
     def started():
         nonlocal joins, reference, context, observer
@@ -1174,8 +1551,10 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
             lambda: verified_echo("127.0.0.1", plan["port"], warmup,
                                   envelope.cutoff(time.monotonic_ns() + 5_000_000_000)),
             envelope.cutoff(readiness_begin + 30_000_000_000))
-        performed = 0
-        for _ in range(max(1, required_warmups)):
+        # Readiness already completed one verified exchange. Count it instead
+        # of silently commissioning an extra exchange beyond the declared warmup.
+        performed = 1
+        for _ in range(max(1, required_warmups) - 1):
             verified_echo("127.0.0.1", plan["port"], warmup,
                           envelope.cutoff(time.monotonic_ns() + 5_000_000_000))
             performed += 1
@@ -1185,6 +1564,11 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                                                     "readiness_attempts": readiness_attempts})
         warmup_verified["value"] = performed >= required_warmups
         time.sleep(plan["settle_s"])
+        if owned.reader_parameters is not None:
+            paused = owned.start_readers(envelope.cutoff(time.monotonic_ns() + 30_000_000_000))
+            capture.durable_json(output / 'reader-paused.json', paused)
+        if operation in RECOVERY_OPERATIONS:
+            prearm_recovery()
         assignments, components, arming_actors, observed = [], [], [], {}
         deadlines, periods = plan["health_deadlines"], plan["health_periods"]
         for actor in plan["actors"]:
@@ -1206,7 +1590,8 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                 "actor_id": actor["actor_id"],
                 "threads": [actor["actor_id"] + ":" + str(tid) for tid in tids],
                 "health": {"producer": HEALTH_PRODUCERS[actor["role"]],
-                           "source": HEALTH_SOURCES[actor["role"]](actor["actor_id"]),
+                           "source": ('stream-archives/' + actor['actor_id'] if actor['role'] == 'proxy'
+                                      else HEALTH_SOURCES[actor["role"]](actor["actor_id"])),
                            "deadline_ns": deadlines[actor["role"]],
                            "period_ns": periods.get(actor["role"])}})
             if actor["role"] == "proxy":
@@ -1217,11 +1602,20 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                                                   actor["payload_run_id"])
             else:
                 identity = None
+            # The actor's own live process image, hashed while it is alive.
+            # Retaining it per actor is what later binds an artifact to the
+            # executable that produced it; the cohort record alone says only
+            # which images were accepted, never which actor ran which.
+            # Divergence between this hash and the actor's declared binary is
+            # already refused at launch; the analyzer re-checks the retained
+            # binding against the arming binaries rather than trusting either.
+            declared = binaries_by_role[actor["binary"]]
+            image = attempt_store.observed_binary(declared, digest(Path("/proc") / str(pid) / "exe"))
+            observed.setdefault(declared["role"], image)
             arming_actors.append(attempt_store.actor_record(
                 actor["actor_id"], actor["role"], pid, tids,
-                attempt_store.affinity_text(os.sched_getaffinity(pid)), owned.argv[actor["actor_id"]], identity))
-            declared = binaries_by_role[actor["binary"]]
-            observed.setdefault(declared["role"], attempt_store.observed_binary(declared, digest(Path("/proc") / str(pid) / "exe")))
+                attempt_store.affinity_text(os.sched_getaffinity(pid)), owned.argv[actor["actor_id"]], identity,
+                attempt_store.observed_executable(pid, declared["role"], declared["kind"], image["sha256"])))
         cli_binary = next(b for b in plan["binaries"] if b["path"] == validation["cli"])
         observed.setdefault(cli_binary["role"], attempt_store.observed_binary(cli_binary, session.cli.sha256))
         self_tids = thread_ids(os.getpid())
@@ -1236,9 +1630,24 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                                 "component_id": "collector",
                                 "identity": task_identity(os.getpid(), tid), "cpus": [3],
                                 "role": "collector", "wire_id": None})
+        auxiliary_threads = []
+        auxiliaries = [('archive', evidence_owner)]
+        if recovery['launcher'] is not None:
+            auxiliaries.append(('recovery-broker', recovery['launcher']))
+        for name, auxiliary in auxiliaries:
+            tids = thread_ids(auxiliary.pid)
+            for tid in tids:
+                thread = name + ':' + str(tid)
+                auxiliary_threads.append(thread)
+                assignments.append({'thread_id': thread, 'actor_id': name, 'component_id': 'collector',
+                                    'identity': task_identity(auxiliary.pid, tid), 'cpus': [3],
+                                    'role': 'collector', 'wire_id': None})
+            arming_actors.append(attempt_store.actor_record(name, 'collector', auxiliary.pid, tids,
+                attempt_store.affinity_text(os.sched_getaffinity(auxiliary.pid)), auxiliary.argv, None))
         components.append({"component_id": "collector", "component": "collector",
                            "actor_id": "collector",
-                           "threads": ["collector:" + str(tid) for tid in self_tids],
+                           "threads": (["collector:" + str(tid) for tid in self_tids] +
+                                       auxiliary_threads),
                            "health": {"producer": HEALTH_PRODUCERS["collector"],
                                       "source": HEALTH_SOURCES["collector"]("collector"),
                                       "deadline_ns": deadlines["collector"],
@@ -1261,6 +1670,7 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         capture.durable_json(output / "arming-observed.json", arming)
         session.armed(arming)
         begin = time.monotonic_ns() + int(plan["lead_s"] * 1e9)
+        owned.check_readers_paused(proposed_begin=begin)
         joins = {"begin_ns": begin, "end_ns": begin + int(plan["measure_s"] * 1e9),
                  "assignments": assignments, "components": components}
         capture.durable_json(output / "join-plan.json", joins)
@@ -1269,17 +1679,28 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         nonlocal released
         now = time.monotonic_ns()
         if joins and not released and now >= joins["begin_ns"]:
-            before = time.monotonic_ns()
-            owned.release_generators()
-            capture.durable_json(output / "measurement-release.json", {"begin_ns": before, "end_ns": time.monotonic_ns()})
+            release = dict(begin_ns=time.monotonic_ns(), gate_releases={}, accepted=False)
+            try:
+                release['reader_pause_checks_before'] = owned.check_readers_paused()
+                release['gate_releases'] = owned.release_generators()
+                release['reader_pause_checks_after'] = owned.check_readers_paused()
+                release['accepted'] = True
+            except Exception as exc:
+                if isinstance(exc, GeneratorReleaseError):
+                    release['gate_releases'] = exc.records
+                release['error'] = type(exc).__name__ + ': ' + str(exc)
+                raise
+            finally:
+                release['end_ns'] = time.monotonic_ns()
+                capture.durable_json(output / 'measurement-release.json', release)
             released = True
             session.started(detail="generators released")
-        if (released and operation in RECOVERY_OPERATIONS and recovery["thread"] is None
+        if (released and operation in RECOVERY_OPERATIONS and not recovery['triggered']
                 and now >= joins["begin_ns"] + int(plan["swap_at_s"] * 1e9)):
             start_recovery()
 
     def join_recovery():
-        if recovery["thread"] is None:
+        if not recovery['triggered']:
             raise Blocker("zl4.issue77.harness.collector_not_armed",
                           "capture ended before the declared swap; recovery never armed",
                           collector="a6.live_capture")
@@ -1291,7 +1712,89 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                              "report": None if result is None else result.report}
         return result is not None and bool(result.report.get("recovery_observed"))
 
+    def deferred_wait_owners():
+        if recovery['thread'] is not None and not recovery.get('settled'):
+            return (proxy_spec['actor_id'],)
+        return ()
+
+    def finalize_producers():
+        nonlocal finalized
+        if finalized:
+            return
+        if state.get('finalization_error'):
+            raise RuntimeError(state['finalization_error'])
+        failure = None
+        try:
+            # Close launch admission and stop writers while the archive pumps.
+            if scope is not None:
+                try:
+                    scope.close_admission()
+                except Exception as exc:
+                    failure = exc
+            try:
+                settle_recovery()
+            except Exception as exc:
+                failure = exc
+            deferred = deferred_wait_owners()
+            # Revoke control even if recovery is blocked in archive publication.
+            # Never touch a remote result handle before ownership handoff.
+            if deferred and recovery['launcher'] is not None:
+                try:
+                    recovery['launcher'].close()
+                except Exception as exc:
+                    failure = failure or exc
+            try:
+                state['cleanup_errors'] = owned.close(
+                    shutdown_deadline_ns=min(envelope.deadline_ns, time.monotonic_ns() + 5_000_000_000),
+                    deferred_wait_owners=deferred)
+                if not deferred and recovery['launcher'] is not None:
+                    recovery['launcher'].close()
+            except Exception as exc:
+                failure = failure or exc
+            # Cleanup/IPC failure must not skip independent writer shutdown.
+            if scope is not None:
+                receipt = scope.quiesce(envelope.deadline_ns)
+                state['producer_quiescence'] = receipt.wire()
+                if recovery['thread'] is not None and not recovery.get('settled'):
+                    raise RuntimeError('recovery supervision remains unobserved after scope shutdown')
+                if failure is not None:
+                    raise failure
+                if evidence_owner is not None:
+                    for name in owned.stream_names:
+                        final_streams[name] = evidence_owner.finish(name, receipt.wire())
+                        if recovery['ledger'] is not None and name == proxy_spec['actor_id'] + REPLACEMENT_SUFFIX:
+                            archive_path = Path(final_streams[name]['archive_directory'])
+                            recovery['ledger'].final_prefix(archive_path.with_name(archive_path.name + '.final.json'))
+            state['final_streams'] = final_streams
+        except Exception as exc:
+            failure = exc
+        finally:
+            if recovery['ledger'] is not None and not deferred_wait_owners():
+                recovery['ledger'].close()
+            try:
+                if evidence_owner is not None and not evidence_owner.close():
+                    raise RuntimeError('archive writer exit remains unobserved')
+                if scope is not None:
+                    retirement = scope.retire().wire()
+                    state['producer_retirement'] = retirement
+                    capture.durable_json(output / 'producer-retirement.json', retirement)
+            except Exception as exc:
+                state['retirement_error'] = type(exc).__name__ + ': ' + str(exc)
+                if isinstance(exc, ScopeCleanupError):
+                    state['producer_retirement'] = exc.observation.wire()
+                failure = failure or exc
+        if failure is not None:
+            state['finalization_error'] = type(failure).__name__ + ': ' + str(failure)
+            raise failure
+        finalized = True
+
     def collect_and_classify(rr_evidence):
+        if not finalized or deferred_wait_owners():
+            raise RuntimeError('producer/publisher finalization required before raw freeze')
+        descriptor = fin_descriptor(output, plan, session.attempt,
+                                    validation["row_specs"][validation["row_ordinal"]]["required_evidence"])
+        if descriptor is not None:
+            capture.durable_json(output / FIN_DESCRIPTOR, descriptor)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)
@@ -1321,12 +1824,20 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
 
     rr_evidence = {}
     try:
+        scope = ProducerScope(envelope)
+        capacity = validation['run']['cohort']['toolchain']['evidence_events']
+        stream_bytes = max(65536, proxy_journal_bytes(capacity) - 64)
+        evidence_owner = AcquisitionEvidence(output / 'stream-archives', envelope, ring_bytes=stream_bytes,
+                                             quantum_bytes=min(stream_bytes, 256 << 10))
+        owned.scope, owned.evidence_owner, owned.stream_bytes = scope, evidence_owner, stream_bytes
+        actors.append(evidence_owner.pid)
         declare()
         try:
             if not {0, 1, 2, 3}.issubset(original_affinity):
                 raise Blocker("zl4.issue77.harness.insufficient_exclusive_cpus", "four contract CPUs unavailable to collector",
                               expected="0-3", actual=attempt_store.affinity_text(original_affinity))
             os.sched_setaffinity(0, {3})
+            pin(evidence_owner.pid, 3, 'archive')
             report = capture.environment(output)
             if report["environment_errors"]:
                 state["environment_errors"] = report["environment_errors"]
@@ -1369,12 +1880,14 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                         owned.children[actor["actor_id"]].wait(timeout=max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9))
                     except subprocess.TimeoutExpired:
                         late.append(actor["actor_id"])
-            # Consume only the files produced by this capture.  In particular, do
-            # not turn a missing stream into an empty (and therefore clean) stream.
+            finalize_producers()
+            # Only quiescent, durably witnessed stream prefixes feed offline joins.
             decoded, joined, runner_gaps, runner_notes, rr_evidence = join_capture(
                 output, plan, joins, report, observer.capture, late_generators=late,
                 host_reference=reference, reference_context=context,
                 proxy_run_id=list(proxy_identity["run_id"]),
+                stream_witness=final_streams[proxy_spec['actor_id']],
+                incarnation_declaration=recovery.get('incarnation_declaration'),
                 authenticate=partial(verify_reference, verifier=verifier) if verifier is not None else None)
             # `unresolved_identity_records` travels with the rest: a record
             # perf could not attribute is a property of this attempt, not a
@@ -1387,11 +1900,14 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
             state["runner_gaps"] = runner_gaps
             state["runner_notes"] = runner_notes
             blockers = joined["gaps"] + runner_gaps
-            state["cleanup_errors"] = owned.close()
             state["software_acquisition_complete"] = (bool(captured.get("complete")) and released and not blockers
                                                       and recovered and not state["cleanup_errors"])
         except Exception as exc:
             state["error"] = type(exc).__name__ + ": " + str(exc)
+            try:
+                finalize_producers()
+            except Exception as cleanup_exc:
+                state['finalization_error'] = type(cleanup_exc).__name__ + ': ' + str(cleanup_exc)
             if session is not None and session.terminal is None:
                 code = exc.code if isinstance(exc, Blocker) else "zl4.issue77.harness.preflight_failed"
                 phase = "post-capture" if "capture" in state else "pre-capture"
@@ -1401,7 +1917,7 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         if session is not None:
             settle_recovery()
             if state.get("cleanup_errors") is None:
-                state["cleanup_errors"] = owned.close()
+                state["cleanup_errors"] = owned.close(deferred_wait_owners=deferred_wait_owners())
                 if state["cleanup_errors"]:
                     state["software_acquisition_complete"] = False
             if session.terminal is None:
@@ -1430,7 +1946,7 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         except Exception as exc:  # never lose the summary over a late supervisor
             state["a7"]["recovery_settle_error"] = type(exc).__name__ + ": " + str(exc)
         if state.get("cleanup_errors") is None:
-            state["cleanup_errors"] = owned.close()
+            state["cleanup_errors"] = owned.close(deferred_wait_owners=deferred_wait_owners())
         # `late` is folded exactly once, here: close() never returns it.
         state["cleanup_errors"] = list(state["cleanup_errors"]) + owned.late
         if state["cleanup_errors"]:
@@ -1438,6 +1954,18 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
             state.setdefault("error", "cleanup failed")
         if not state["a7"].get("classified"):
             state["software_acquisition_complete"] = False
+        try:
+            finalize_producers()
+        except Exception as exc:
+            state['finalization_error'] = type(exc).__name__ + ': ' + str(exc)
+            state['software_acquisition_complete'] = False
+        finally:
+            if evidence_owner is not None:
+                evidence_owner.close()
+            if recovery['launcher'] is not None:
+                recovery['launcher'].close()
+            if scope is not None:
+                scope.close()
         os.sched_setaffinity(0, original_affinity)
         capture.durable_json(output / RUNNER_SUMMARY, state)
     return state

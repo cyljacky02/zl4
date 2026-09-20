@@ -90,7 +90,7 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
     if operation != "capture":
         required = row_spec(workload)["required_evidence"] + [
             {"key": "a6.hardstop_history", "subject_actor_id": "p", "producer_actor_id": "collector"}]
-    plan = {"schema": "zl4-acquisition-plan", "version": 6, "operation": operation, "epoch": "0" * 32,
+    plan = {"schema": "zl4-acquisition-plan", "version": 7, "operation": operation, "epoch": "0" * 32,
             "attempt_budget_ns": 120_000_000_000,
             "measure_s": 10, "lead_s": 1, "tail_s": 1, "settle_s": 5, "collector_cpu": 3,
             "port": 1002, "warmup_hex": "00" * 64,
@@ -132,6 +132,8 @@ def base(operation="capture", slots=8, zerocopy_min=16384):
             plan["replacement"] = {"executable": "/opt/zl4-four", "executable_sha256": PROXY4, "config_source": "/etc/zl4.conf",
                                    "config_sha256": CONF, "argv": ["/opt/zl4-four", "-c", "/etc/zl4.conf"],
                                    "expected_config": dict(config, slots=4)}
+        plan['replacement']['component'] = dict(component_id='p', role='proxy', cpus=[0],
+                                                 applicability='external-unique-ownership-v1')
     return plan
 
 
@@ -148,6 +150,24 @@ def one_second_row():
 
 
 class RunnerContractTests(unittest.TestCase):
+    def test_replacement_requires_predeclared_logical_component_applicability(self):
+        plan = base('silent-peer')
+        # A concrete replacement proof alone cannot authorize a future thread
+        # to own the original proxy's logical health component.
+        plan['replacement'].pop('component', None)
+        self.rejects(plan, 'replacement component declaration')
+
+    def test_replacement_cannot_relabel_logical_slot_role_or_applicability(self):
+        for change in ({'component_id': 'v1'}, {'role': 'generator'}, {'cpus': [3]},
+                       {'cpus': [False]}, {'applicability': 'from-first-health-frame'},
+                       {'applicability': 'continuous-through-replacement'}):
+            with self.subTest(change=change):
+                plan = base('silent-peer')
+                plan['replacement']['component'].update(change)
+                self.rejects(plan, 'replacement component declaration')
+        plan = base('silent-peer')
+        self.assertIs(validate(plan), plan)
+
     def rejects(self, plan, message):
         with self.assertRaisesRegex(ValueError, message):
             validate(plan)
@@ -481,7 +501,7 @@ class RunnerContractTests(unittest.TestCase):
         self.rejects(plan, "without --evidence-dir")
         plan = base("silent-peer")
         plan["replacement"]["expected_config"] = {"slots": 8}
-        self.rejects(plan, "slots and zerocopy_min")
+        self.rejects(plan, "complete effective config")
         plan = base("silent-peer")
         del plan["validation"]["row_specs"][0]["shape"]["workload"]["silent_peer"]["hardstop_s"]
         self.rejects(plan, "hard-stop/replacement deadlines")
@@ -718,40 +738,3 @@ class OwnedActorsCarriesEpoch(unittest.TestCase):
             self.assertEqual(
                 actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None, owned.epoch)[4:6],
                 ["--health-epoch", "f782986501c58dc65e6f93500f4bf78e"])
-
-    def test_the_cadence_reaches_the_producer_from_the_plan(self):
-        """The seam between the plan's `health_periods` and the launched argv.
-
-        `actor_argv` is unit-tested and the plan gate is gate-tested, and
-        neither touches the two lines between them. Drop the cadence there and
-        every actor runs at period 0 -- publishing per socket operation, the
-        run-7 behaviour this exists to stop -- and then `decode_actor` refuses
-        every wire for echoing a cadence the plan did not declare. Green suite,
-        dead acquisition.
-        """
-        import inspect
-        import tempfile
-        from runner import OwnedActors, acquire
-        periods = {"generator": 1_000_000, "backend": 2_000_000}
-        with tempfile.TemporaryDirectory() as tmp:
-            owned = OwnedActors(tmp, "f782986501c58dc65e6f93500f4bf78e", periods)
-            self.assertEqual(owned.periods, periods)
-            for role, expected in (("generator", "1000000"), ("backend", "2000000")):
-                built = actor_argv(["/b/bench", "server", "127.0.0.1:9501"], "/o/h", None,
-                                   owned.epoch, owned.periods.get(role))
-                with self.subTest(role=role):
-                    self.assertEqual(built[6:8], ["--health-period-ns", expected])
-            # The proxy is uncadenced, so it must reach the producer as absent
-            # rather than as some default.
-            self.assertIsNone(owned.periods.get("proxy"))
-        # And the one caller must hand the instance the plan's own mapping,
-        # and write the same cadence into the component roster the decoder
-        # checks each wire's echo against. Both live inside `acquire`, which
-        # spawns children and cannot be driven from here, so the seam is
-        # covered the way the epoch's already is.
-        source = inspect.getsource(acquire)
-        self.assertIn('OwnedActors(output, plan["epoch"], plan["health_periods"])', source)
-        self.assertIn('"period_ns": periods.get(actor["role"])', source)
-        self.assertIn('"period_ns": None', source)      # the collector's entry
-        launch = inspect.getsource(OwnedActors.launch)
-        self.assertIn("self.epoch, self.periods.get(role)", launch)

@@ -4,6 +4,7 @@ const health = @import("actor_health.zig");
 const l = health.sys;
 const transport = @import("fin_linux.zig");
 const fin = @import("fin.zig");
+const reader_pause = @import("reader_pause.zig");
 pub fn run(address: std.posix.sockaddr.in, options: fin.Options, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
     try options.validate();
     errdefer health.failure("workload");
@@ -22,14 +23,13 @@ pub fn run(address: std.posix.sockaddr.in, options: fin.Options, allocator: std.
     pump(address, backends, &accepted, deadline) catch |err| {
         failure = @errorName(err);
     };
-    try writer.print("fin-evidence version:1 role:backend connections:{d} deadline-ms:{d} started:{d} stopped:{d} buffer-bytes:16384\n", .{ options.connections, options.deadline_ms, started, try transport.now() });
+    try fin.backendHeader(writer, options, started, try transport.now());
     var completed: usize = 0;
     for (backends[0..accepted], 0..) |b, id| {
         if (b.shutdown_ns != null) completed += 1;
-        try writer.print("fin-backend id:{d} received:{d} sent:{d} eof:{?d} shutdown:{?d}\n", .{ id, b.received, b.sent, b.eof_ns, b.shutdown_ns });
+        try fin.backendRecord(writer, id, .{ .received = b.received, .sent = b.sent, .eof_ns = b.eof_ns, .shutdown_ns = b.shutdown_ns });
     }
-    try writer.print("fin-summary accepted:{d} completed:{d} failure:{s}\n", .{ accepted, completed, failure orelse "none" });
-    try writer.flush();
+    try fin.backendSummary(writer, accepted, completed, failure);
     if (failure != null) return error.FinBackendFailed;
 }
 /// Aggregate public-pump observations: internal retries are deliberately not
@@ -51,8 +51,14 @@ fn wait() !void {
 
 /// Instrumented command runner around the existing public FIN state/transport
 /// seams. The disabled command still uses transport.run without this adapter.
-pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
+pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.mem.Allocator, writer: *std.Io.Writer, paused: ?reader_pause.Options) !void {
     try o.validate();
+    var publisher: ?reader_pause.Publisher = null;
+    if (paused) |options| {
+        if (health.active == null or o.connections > reader_pause.max_clients) return error.ReaderPauseState;
+        try reader_pause.validateFd(options.fd);
+        publisher = .{ .options = options };
+    }
     if (address.port == 0) return error.InvalidPort;
     errdefer health.failure("workload");
     health.event("state", "strict_fin_client");
@@ -67,14 +73,15 @@ pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.
     @memset(clients, .{});
     defer for (clients) |c| { if (c.fd >= 0) _ = l.close(c.fd); };
     var failure: ?[]const u8 = null;
-    clientPump(address, o, clients, states, deadline) catch |err| {
+    clientPump(address, o, clients, states, deadline, if (publisher) |*p| p else null) catch |err| {
         failure = @errorName(err);
         for (states) |*s| if (!s.complete() and s.failure == null) { s.failure = "AbortedWithoutTerminalObservation"; };
     };
     try fin.serialize(writer, o, states, started, try transport.now(), failure);
     if (failure != null) return error.FinFailed;
 }
-fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transport.Client, states: []fin.State, deadline: u64) !void {
+fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transport.Client, states: []fin.State, deadline: u64, publisher: ?*reader_pause.Publisher) !void {
+    var barrier_failure: ?anyerror = null;
     var sa = address;
     for (clients) |*c| {
         if (try transport.now() >= deadline) return error.Deadline;
@@ -108,8 +115,28 @@ fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transpo
                 completed += 1;
             }
         }
+        if (publisher) |p| {
+            if (!p.sent and barrier_failure == null) {
+                var pause_evidence_usable = false;
+                if (health.active) |j| {
+                    const status = j.snapshotStatus();
+                    pause_evidence_usable = !status.publication_fault and !status.observed_errors;
+                }
+                // A publication error retracts the barrier, not the mandated
+                // FIN schedule. No wait/retry and no alteration of State.
+                p.afterScan(states, o.initial_read, o.pause_ms * 1_000_000, try transport.now(), pause_evidence_usable) catch |err| {
+                    barrier_failure = err;
+                    health.failure("workload");
+                };
+            }
+        }
         health.snapshot(0, completed, clients.len - completed);
-        if (completed == clients.len) return fin.observedDeadline(try transport.now(), deadline);
+        if (completed == clients.len) {
+            try fin.observedDeadline(try transport.now(), deadline);
+            if (barrier_failure) |err| return err;
+            if (publisher) |p| { if (!p.sent) return error.ReaderPauseMissing; }
+            return;
+        }
         try wait();
     }
 }
