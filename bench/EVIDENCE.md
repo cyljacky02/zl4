@@ -1031,7 +1031,10 @@ fixture for exactly that reason -- the same fixture the test admits through a
 fixture anchor, so the only difference between refusal and admission is the
 anchor. Adding an entry is that kernel's qualification decision and is
 reviewed as one; a registry entry naming a tag `audited_tags` does not hold is
-refused as an analyzer limit. Registration remains false: `assessWith`
+refused as an analyzer limit with `anchor_tag_gap`. This names the registry's
+unsupported tag, not an unaudited row cell (`unaudited_tag_gap`); those are
+separate conditions even when both report the same invalid-class code.
+Registration remains false: `assessWith`
 only replaces a returned positive, never an existing refusal gap. The earlier
 claim that false registration would erase `profile_unreviewed_gap` was wrong.
 A regression rejects a forged B7 positive through both `verifyResult` and
@@ -1892,7 +1895,7 @@ treats identically for promotion, medians and same-run supersession.
 no gap falls back to the invalid analyzer-defect code rather than to the
 softest one available.**
 
-Two tests hold that together, and both were mutation-checked. All 47 gaps (45
+Two tests hold that together, and both were mutation-checked. All 48 gaps (46
 declared across the seven verifier modules, plus the two this module owns and every
 verifier shares) are enumerated with the source that settles each class, and
 that table is **checked reflectively against the verifiers' own declarations**,

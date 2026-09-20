@@ -555,6 +555,19 @@ const Scenario = struct {
         });
     }
 
+    /// Change one resolver field, then let seal rebuild the enclosing hashes.
+    fn changeResolved(self: *Scenario, field: []const u8, value: std.json.Value) !void {
+        try self.seal();
+        for (self.artifacts.items) |artifact| {
+            if (!std.mem.eql(u8, artifact.ref.path, self.bundle.resolved.path)) continue;
+            var doc = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, artifact.content, .{});
+            try doc.object.put(self.arena, field, value);
+            self.raw_resolved = try json(self.arena, doc);
+            return;
+        }
+        return error.MissingResolvedFixture;
+    }
+
     /// The reviewed profile with one site's field replaced.
     fn site(self: *Scenario, name: []const u8) *Site {
         return self.profile.sites.map.getPtr(name).?;
@@ -886,7 +899,10 @@ test "a run whose cell contradicts the audit, names no cell, or names an unaudit
     // A registry entry naming a tag nobody audited is the analyzer's defect.
     var bad_anchor = try v617(&fx);
     bad_anchor.anchor_tag = "v6.13";
-    try bad_anchor.expectGap(b7.unaudited_tag_gap);
+    try bad_anchor.expectGap(.{
+        .text = "the analyzer's reviewed-kernel registry names an upstream tag absent from this analyzer's audited-tag table",
+        .class = .analyzer_limit,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,46 +1205,21 @@ test "the profile's hash-bound files must be the collected files, and the materi
 test "the resolver's candidate must be over this profile, this image and this disassembly" {
     var fx: Fixture = .{ .arena = .init(t.allocator) };
     defer fx.deinit();
-    const a = fx.arena.allocator();
     var anchor = try v617(&fx);
-    try anchor.seal();
-    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, anchor.artifacts.items[9].content, .{});
-    var object = doc.object;
-    try object.put(a, "profile_sha256", .{ .string = other_sha });
-    var w: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.Value{ .object = object }, .{}, &w.writer);
-    anchor.raw_resolved = w.written();
+    try anchor.changeResolved("profile_sha256", .{ .string = other_sha });
     try anchor.expectState(.malformed);
     var image = try v617(&fx);
-    try image.seal();
-    const doc2 = try std.json.parseFromSliceLeaky(std.json.Value, a, image.artifacts.items[9].content, .{});
-    var object2 = doc2.object;
-    try object2.put(a, "build_id", .{ .string = other_build_id });
-    var w2: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.Value{ .object = object2 }, .{}, &w2.writer);
-    image.raw_resolved = w2.written();
+    try image.changeResolved("build_id", .{ .string = other_build_id });
     try image.expectState(.malformed);
     var disassembly = try v617(&fx);
     disassembly.profile.review.instruction_sha256 = other_sha;
     try disassembly.expectState(.malformed);
     // The candidate's own version and its digest grammar.
     var version = try v617(&fx);
-    try version.seal();
-    const doc3 = try std.json.parseFromSliceLeaky(std.json.Value, a, version.artifacts.items[9].content, .{});
-    var object3 = doc3.object;
-    try object3.put(a, "version", .{ .integer = 2 });
-    var w3: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.Value{ .object = object3 }, .{}, &w3.writer);
-    version.raw_resolved = w3.written();
+    try version.changeResolved("version", .{ .integer = 2 });
     try version.expectState(.malformed);
     var image_digest = try v617(&fx);
-    try image_digest.seal();
-    const doc4 = try std.json.parseFromSliceLeaky(std.json.Value, a, image_digest.artifacts.items[9].content, .{});
-    var object4 = doc4.object;
-    try object4.put(a, "image_sha256", .{ .string = "ZZ" });
-    var w4: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.Value{ .object = object4 }, .{}, &w4.writer);
-    image_digest.raw_resolved = w4.written();
+    try image_digest.changeResolved("image_sha256", .{ .string = "ZZ" });
     try image_digest.expectState(.malformed);
     // attempt.run_selftest_attempt writes the separate normalization v2
     // digest here, not the reviewed source profile v1 digest.

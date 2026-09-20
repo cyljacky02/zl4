@@ -2876,6 +2876,7 @@ test "every gap a production verifier can refuse with carries the class the cont
         // B7's `audited_tags` is a table in this analyzer, exactly as A1's
         // opcode table is: a tag it does not hold is a limit of the reader.
         .{ .gap = b7.unaudited_tag_gap, .class = .analyzer_limit },
+        .{ .gap = b7.anchor_tag_gap, .class = .analyzer_limit },
         .{ .gap = context_gap, .class = .analyzer_limit },
         .{ .gap = unimplemented_positive_gap, .class = .analyzer_limit },
         // §8's "incomplete required metric": the producer's own record says the
@@ -2929,14 +2930,14 @@ test "every gap a production verifier can refuse with carries the class the cont
             }
         }
     }
-    try t.expectEqual(@as(usize, 45), declared);
+    try t.expectEqual(@as(usize, 46), declared);
     try t.expectEqual(@as(usize, 27), counts.get(.unestablished));
-    try t.expectEqual(@as(usize, 15), counts.get(.analyzer_limit));
+    try t.expectEqual(@as(usize, 16), counts.get(.analyzer_limit));
     try t.expectEqual(@as(usize, 2), counts.get(.retained_incomplete));
     try t.expectEqual(@as(usize, 3), counts.get(.row_spec_incoherent));
-    // 45 gap constants declared across the seven verifiers, plus the two this
+    // 46 gap constants declared across the seven verifiers, plus the two this
     // module owns and every verifier shares.
-    try t.expectEqual(@as(usize, 47), cases.len);
+    try t.expectEqual(@as(usize, 48), cases.len);
     // Only `unestablished` may lower a row out of `invalid`; the other three
     // stay invalid, so no reclassification here can soften a defective row.
     try t.expectEqual(ReasonCode.evidence_admission_refused, refusalCode(.unestablished));

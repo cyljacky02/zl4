@@ -168,6 +168,7 @@ pub const mapping_name = "runtime-mapping.json";
 pub const source_bound_gap: m.AdmissionGap = .{ .text = "a source the descriptor names exceeds the bounded window this verifier reads it through", .class = .analyzer_limit };
 pub const attach_name_bound_gap: m.AdmissionGap = .{ .text = "a probe attach name exceeds this analyzer's fixed name window; the retained evidence is not judged over a truncated name", .class = .analyzer_limit };
 pub const unaudited_tag_gap: m.AdmissionGap = .{ .text = "the row's declared kernel cell names an upstream tag the companion kernel note did not audit, so this analyzer holds no contract assumption to judge the accounting site against", .class = .analyzer_limit };
+pub const anchor_tag_gap: m.AdmissionGap = .{ .text = "the analyzer's reviewed-kernel registry names an upstream tag absent from this analyzer's audited-tag table", .class = .analyzer_limit };
 pub const undeclared_cell_gap: m.AdmissionGap = .{ .text = "the row names a kernel cell the run does not declare exactly once, so there is no declared tag or accounting assumption to judge the kernel against", .class = .row_spec_incoherent };
 pub const cell_assumption_gap: m.AdmissionGap = .{ .text = "the row's kernel cell declares a SENDMSG_ZC charging assumption that contradicts the companion kernel note's audit of the tag it declares", .class = .row_spec_incoherent };
 pub const boot_scope_gap: m.AdmissionGap = .{ .text = "the kernel attempt that observed the running kernel was retained on a boot that is not the arming record's host boot, so it identifies some other kernel instance than the one that ran the row", .class = .unestablished };
@@ -942,7 +943,7 @@ pub fn verifyWith(input: m.VerifyInput, registry: []const ReviewedKernel) m.Veri
     const anchor = anchored(registry, profile_sha256) orelse return .{ .state = .unverifiable, .admission_gap = profile_unreviewed_gap };
     // A registry entry naming a tag nobody audited is an analyzer defect, and
     // the row is not the thing that is wrong.
-    if (auditedTag(anchor.audited_upstream_tag) == null) return .{ .state = .unverifiable, .admission_gap = unaudited_tag_gap };
+    if (auditedTag(anchor.audited_upstream_tag) == null) return .{ .state = .unverifiable, .admission_gap = anchor_tag_gap };
     if (!std.mem.eql(u8, anchor.audited_upstream_tag, cell.declared_upstream_tag)) return .{ .state = .unverifiable, .admission_gap = cell_mismatch_gap };
 
     // 4. The accounting code actually running, against the contract's
