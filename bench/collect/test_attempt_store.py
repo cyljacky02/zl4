@@ -365,9 +365,19 @@ class RealStoreCliTests(unittest.TestCase):
             self.assertEqual(outcomes[0]["classification"], "pass")
             self.assertEqual(outcomes[0]["reasons"], [])
             self.assertEqual(outcomes[0]["evidence"][0]["state"], "present")
+            # a4.transition_refcount has a registered typed verifier, so its
+            # refusal is reported as that verifier's own stated gap. Under
+            # registry version 1 it shared `evidence.no_typed_verifier` with
+            # the genuinely-unregistered case, and the text was false for it.
+            # The refusal here is the missing validated attempt context, an
+            # analyzer limit that keeps the row invalid; that is pinned on
+            # portable analyzer logic by validation_trace_test.zig and
+            # validation_manifest.zig, because this test runs only on Linux
+            # with a built CLI and was not executed when the repair was made.
             self.assertEqual(outcomes[1]["classification"], "invalid")
             codes = {r["code"] for r in outcomes[1]["reasons"]}
-            self.assertIn("zl4.issue77.evidence.no_typed_verifier", codes)
+            self.assertNotIn("zl4.issue77.evidence.no_typed_verifier", codes)
+            self.assertIn("zl4.issue77.evidence.analyzer_limit", codes)
             states = {e["key"]: e["state"] for e in outcomes[1]["evidence"]}
             self.assertEqual(states["a4.transition_refcount"], "unverifiable")
             # an aborted attempt on a fresh row of the same run classifies by cause

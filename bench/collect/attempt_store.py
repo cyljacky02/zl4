@@ -28,7 +28,7 @@ SCHEMA_ARMING = "zl4-validation-attempt-arming"
 SCHEMA_MILESTONE = "zl4-validation-attempt-milestone"
 SCHEMA_RESULT = "zl4-validation-attempt-result"
 SCHEMA_VERSION = 1
-REASON_REGISTRY_VERSION = 1
+REASON_REGISTRY_VERSION = 2
 PRODUCT_DECISION = "not-derived-by-a7"
 MILESTONES = ("declared", "armed", "started", "stopped", "collected", "aborted")
 EVIDENCE_KEYS = ("a8.payload_verification", "a1.opcode_identity", "a2.charged_pages", "a3.fin_eof",
@@ -46,6 +46,13 @@ DETAIL_FIELDS = ("path", "evidence_key", "field", "collector", "actor_id", "arti
 # Registry texts a harness may cite as an abort cause. The store rejects any
 # code whose class is not invalid/unestablished; this list only spares a
 # round trip for typos.
+# Registry version 2's three additions -- evidence.admission_refused,
+# evidence.analyzer_limit and evidence.retained_incomplete -- are deliberately
+# absent. All three are verdicts the offline analyzer reaches by running a
+# verifier over the frozen raw set, which happens after the harness has
+# finished; a harness aborting a live attempt cannot have observed one, so
+# citing one as its abort cause would be a claim it is not in a position to
+# make.
 ABORT_CODES = ("zl4.issue77.harness.preflight_failed", "zl4.issue77.harness.collector_not_armed",
                "zl4.issue77.harness.evidence_not_armed", "zl4.issue77.harness.verifier_not_armed",
                "zl4.issue77.harness.affinity_failed", "zl4.issue77.harness.insufficient_exclusive_cpus",

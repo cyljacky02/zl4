@@ -19,7 +19,14 @@ pub const SCHEMA_ARMING = "zl4-validation-attempt-arming";
 pub const SCHEMA_MILESTONE = "zl4-validation-attempt-milestone";
 pub const SCHEMA_RESULT = "zl4-validation-attempt-result";
 pub const SCHEMA_VERSION: u32 = 1;
-pub const REASON_REGISTRY_VERSION: u32 = 1;
+/// Version 2 adds `evidence.admission_refused`, `evidence.analyzer_limit` and
+/// `evidence.retained_incomplete`, and narrows `evidence.no_typed_verifier` to
+/// the case it names. Under version 1 every registered verifier's refusal was
+/// also reported as `evidence.no_typed_verifier`, so a version 1 result's use
+/// of that code does not distinguish the two conditions. Results already
+/// published under version 1 are not retroactively corrected; the version is
+/// how a reader tells which meaning applies.
+pub const REASON_REGISTRY_VERSION: u32 = 2;
 /// Domain separator of the authoritative row-spec digest. Readers recompute
 /// `SHA-256(ROW_SPEC_DOMAIN || canonical_json(row_spec))`.
 pub const ROW_SPEC_DOMAIN = "zl4.issue77.row-spec.v1\x00";
@@ -1003,7 +1010,10 @@ pub const ReasonCode = enum {
     arming_probe_unavailable,
     arming_no_positive_refusal_constrained_cell,
     arming_no_charge_by_design_v612_sendmsg_zc,
+    evidence_admission_refused,
     evidence_no_typed_verifier,
+    evidence_analyzer_limit,
+    evidence_retained_incomplete,
     provenance_actor_identity_mismatch,
     provenance_cohort_mismatch,
     provenance_row_spec_digest_mismatch,
@@ -1088,7 +1098,10 @@ pub const registry = [_]RegistryEntry{
     entry(.arming_probe_unavailable, "arming.probe_unavailable", .unestablished, "§3/A2 required environment probe unavailable"),
     entry(.arming_no_positive_refusal_constrained_cell, "arming.no_positive_refusal_constrained_cell", .unestablished, "§6"),
     entry(.arming_no_charge_by_design_v612_sendmsg_zc, "arming.no_charge_by_design_v612_sendmsg_zc", .unestablished, "§8 refusal gate only"),
-    entry(.evidence_no_typed_verifier, "evidence.no_typed_verifier", .invalid, "A7 analyzer defect: artifact offered for a key without a typed verifier (detail.evidence_key)"),
+    entry(.evidence_admission_refused, "evidence.admission_refused", .unestablished, "§8: a registered typed verifier validated what it could and the evidence establishes nothing for the requirement; its stated gap is detail.actual (detail.evidence_key)"),
+    entry(.evidence_no_typed_verifier, "evidence.no_typed_verifier", .invalid, "A7 analyzer defect: artifact offered for a key with no verifier registered at all (detail.evidence_key)"),
+    entry(.evidence_analyzer_limit, "evidence.analyzer_limit", .invalid, "A7 analyzer defect: the artifact exceeds a bounded window, table or encoding this verifier reads it through, or the verifier was not given what it declares it requires; the producer is not accused (detail.actual)"),
+    entry(.evidence_retained_incomplete, "evidence.retained_incomplete", .invalid, "§8 incomplete required metric: the producer's own record says the retained evidence is not whole; the evidence still parses and is not `evidence.malformed` (detail.actual)"),
     entry(.provenance_actor_identity_mismatch, "provenance.actor_identity_mismatch", .invalid, "contradictory identity (detail.actor_id)"),
     entry(.provenance_cohort_mismatch, "provenance.cohort_mismatch", .invalid, "A7 one run, one cohort (detail.field)"),
     entry(.provenance_row_spec_digest_mismatch, "provenance.row_spec_digest_mismatch", .invalid, "A7 row identity"),
@@ -1298,10 +1311,80 @@ pub const VerifyInput = struct {
     context: ?*const AttemptContext = null,
 };
 
+/// What a registered verifier's refusal asserts. The verifier that refused is
+/// the only party that knows whether its gap accuses the evidence, this
+/// analyzer, or the row specification it was handed, so the class travels with
+/// the gap text rather than being guessed from it downstream.
+pub const GapClass = enum {
+    /// The evidence establishes nothing for the requirement: the scenario was
+    /// not armed, or nothing of the required kind was observed. §8's
+    /// `unestablished`, and what §3, §6 and ADR-0027 name for their own gaps.
+    unestablished,
+    /// This analyzer cannot consume the artifact -- a bounded window, table or
+    /// encoding it reads through, or a declared input it was not given. An A7
+    /// defect; the producer is not accused of anything.
+    analyzer_limit,
+    /// The producer's own record says the retained evidence is not whole.
+    retained_incomplete,
+    /// The row specification the analyzer was handed contradicts itself.
+    row_spec_incoherent,
+};
+
+/// A precise admission gap and the class of refusal it states. There is no
+/// default class: a gap cannot be written without choosing one.
+pub const AdmissionGap = struct { text: []const u8, class: GapClass };
+
+/// The refusal every verifier that requires a validated attempt context and
+/// was not given one reports. Shared so the six verifiers cannot drift apart
+/// on the same sentence.
+pub const context_gap: AdmissionGap = .{
+    .text = "validated attempt context unavailable",
+    .class = .analyzer_limit,
+};
+
+/// A verifier registered `admits_present = false` reached `present`. The
+/// evidence is not accused: this analyzer is refusing to authorize an
+/// admission it has recorded it cannot make.
+pub const unimplemented_positive_gap: AdmissionGap = .{
+    .text = "positive verifier not implemented",
+    .class = .analyzer_limit,
+};
+
+/// Test-only: a refusal must match a gap in full -- its text *and* the class
+/// that decides what the refusal reports. A test comparing only the text would
+/// pass unchanged if a gap were reclassified, which is precisely the property
+/// these verifiers are now trusted for.
+pub fn expectAdmissionGap(expected: AdmissionGap, actual: ?AdmissionGap) !void {
+    comptime if (!builtin.is_test) @compileError("expectAdmissionGap is test-only");
+    const seen = actual orelse return error.TestExpectedAdmissionGap;
+    try std.testing.expectEqualStrings(expected.text, seen.text);
+    try std.testing.expectEqual(expected.class, seen.class);
+}
+
+/// The reason code a refusal of each class records. Exhaustive with no `else`,
+/// so adding a `GapClass` without deciding what it reports is a compile error.
+pub fn refusalCode(class: GapClass) ReasonCode {
+    return switch (class) {
+        .unestablished => .evidence_admission_refused,
+        .analyzer_limit => .evidence_analyzer_limit,
+        .retained_incomplete => .evidence_retained_incomplete,
+        .row_spec_incoherent => .harness_required_config_wrong,
+    };
+}
+
+comptime {
+    for (std.enums.values(GapClass)) |class| {
+        const asserted: StatusClass = if (class == .unestablished) .unestablished else .invalid;
+        if (refusalCode(class).statusClass() != asserted) {
+            @compileError("a gap class must report a code of the status class it asserts");
+        }
+    }
+}
+
 pub const VerifyOutcome = struct {
     state: EvidenceState,
     /// A precise admission gap, not a target-supplied verdict.
-    admission_gap: ?[]const u8 = null,
+    admission_gap: ?AdmissionGap = null,
     fin_failures: u64 = 0,
     /// Producer-level failures the evidence reports about itself (an aborted
     /// generator run, a worker that failed its own initialization), as
@@ -1685,10 +1768,10 @@ fn assessWith(
             continue;
         };
         var outcome: VerifyOutcome = if (verifier.requires_context and context == null)
-            .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" }
+            .{ .state = .unverifiable, .admission_gap = context_gap }
         else
             verifier.verify(.{ .key = key, .subject_actor_id = subject, .artifact = artifact, .assigned_identity = if (key == .a8_payload_verification) assignedFor(manifest, subject, .payload_run_id) else null, .context = context });
-        if (outcome.state == .present and !verifier.admits_present) outcome = .{ .state = .unverifiable, .admission_gap = "positive verifier not implemented" };
+        if (outcome.state == .present and !verifier.admits_present) outcome = .{ .state = .unverifiable, .admission_gap = unimplemented_positive_gap };
         try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = outcome.state, .verifier = verifier.name, .verifier_version = verifier.version, .artifact = artifact.ref.path });
         switch (outcome.state) {
             .present => {
@@ -1731,7 +1814,20 @@ fn assessWith(
             .ambiguous => try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
             .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
             .mismatched => try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
-            .unverifiable => try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .actual = outcome.admission_gap })),
+            // A registered verifier refused. Its own class decides what the
+            // refusal reports: `evidence.no_typed_verifier` would name
+            // something this verifier did not measure, and would class §3's
+            // unarmed probe, §6's broken attestation chain and ADR-0027's
+            // uncovered health `invalid` where all three say `unestablished`.
+            // A refusal that states no gap is the analyzer failing to say what
+            // it refused, which stays the analyzer-defect code.
+            .unverifiable => {
+                const gap = outcome.admission_gap orelse {
+                    try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path }));
+                    continue;
+                };
+                try reasons.append(allocator, reason(refusalCode(gap.class), .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .actual = gap.text, .field = if (gap.class == .row_spec_incoherent) "row_spec.required_evidence" else null }));
+            },
         }
     }
     return .{ .entries = try entries.toOwnedSlice(allocator), .reasons = try reasons.toOwnedSlice(allocator) };
@@ -2643,6 +2739,170 @@ test "evidence keys have fixed dotted external names that round-trip through JSO
     try t.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(EvidenceKey, arena.allocator(), "\"a3_fin_eof\"", .{}));
 }
 
+test "every gap class reports its own code through the analyzer, not merely a code of the right status class" {
+    // The comptime check beside `refusalCode` only proves each class reports
+    // *a* code of the status class it asserts, so two invalid classes could be
+    // swapped and stay comptime-legal. `retained_incomplete` and
+    // `row_spec_incoherent` have no production fixture that reaches
+    // `assessWith`, so without this they would be mapped but never exercised.
+    var slugs: [128]u8 = undefined;
+    const rows = try singleRow(t.allocator, .zc4, &slugs);
+    defer t.allocator.free(rows);
+    var man = fixtures.manifest(rows[0]);
+    const one = [_]EvidenceRequirement{.{ .key = .b7_kernel_source_identity, .subject_actor_id = "kernel", .producer_actor_id = "collector" }};
+    man.row_spec.required_evidence = &one;
+    const b7 = [_]EvidenceKey{.b7_kernel_source_identity};
+    const kernel = fixtures.artifactFrom("raw/kernel.txt", "collector", &fixtures.subject_kernel, "present: true\n", &b7, .none);
+    inline for (.{
+        .{ GapClass.unestablished, ReasonCode.evidence_admission_refused, Classification.unestablished },
+        .{ GapClass.analyzer_limit, ReasonCode.evidence_analyzer_limit, Classification.invalid },
+        .{ GapClass.retained_incomplete, ReasonCode.evidence_retained_incomplete, Classification.invalid },
+        .{ GapClass.row_spec_incoherent, ReasonCode.harness_required_config_wrong, Classification.invalid },
+    }) |case| {
+        const Mock = struct {
+            fn verify(_: VerifyInput) VerifyOutcome {
+                return .{ .state = .unverifiable, .admission_gap = .{ .text = "a mock verifier's stated gap", .class = case[0] } };
+            }
+        };
+        const mock = [_]Verifier{.{ .key = .b7_kernel_source_identity, .name = "test.mock_class", .version = 0, .verify = &Mock.verify }};
+        const seen = try assessForTest(t.allocator, man, &.{kernel}, &mock);
+        defer seen.deinit(t.allocator);
+        try t.expectEqual(EvidenceState.unverifiable, seen.entries[0].state);
+        try t.expectEqual(@as(usize, 1), seen.reasons.len);
+        try t.expectEqual(case[1], seen.reasons[0].code);
+        try t.expectEqualStrings("a mock verifier's stated gap", seen.reasons[0].detail.actual.?);
+        // only the unestablished class may move a row out of invalid
+        try t.expectEqual(case[2], classify(seen.reasons));
+    }
+}
+
+test "every gap a production verifier can refuse with carries the class the contract gives it" {
+    // The class decides what a refusal reports, so a classification stated only
+    // in a declaration is an assertion no test makes. Every gap the production
+    // verifiers can return is enumerated here with the source that settles it,
+    // and the enumeration is checked against the verifiers' own declarations
+    // below, so a gap added without an entry fails here rather than passing.
+    const fin = @import("validation_fin.zig");
+    const trace = @import("validation_trace.zig");
+    const live = @import("validation_live.zig");
+    const a5 = @import("validation_a5.zig");
+    const a2 = @import("validation_a2.zig");
+    const b6 = @import("validation_b6.zig");
+    const Case = struct { gap: AdmissionGap, class: GapClass };
+    const cases = [_]Case{
+        // §8: "the required scenario was not armed or could not be observed".
+        // No retained actor-to-observed-binary binding means the arming record
+        // establishes no subject to judge, for any of the five subjects.
+        .{ .gap = fin.binary_binding_gap, .class = .unestablished },
+        .{ .gap = trace.binary_binding_gap, .class = .unestablished },
+        .{ .gap = live.binary_binding_gap, .class = .unestablished },
+        .{ .gap = a5.binary_binding_gap, .class = .unestablished },
+        .{ .gap = a2.binary_binding_gap, .class = .unestablished },
+        .{ .gap = b6.binary_binding_gap, .class = .unestablished },
+        // Nothing of the required kind was recorded, so nothing is observable.
+        .{ .gap = trace.no_send_gap, .class = .unestablished },
+        .{ .gap = trace.no_zero_copy_send_gap, .class = .unestablished },
+        .{ .gap = trace.no_connection_gap, .class = .unestablished },
+        .{ .gap = live.no_history_gap, .class = .unestablished },
+        // ADR-0027: "a component the roster declares and no producer covers is
+        // uncovered, which is a blocking gap and `unestablished`".
+        .{ .gap = a5.health_uncovered_gap, .class = .unestablished },
+        // A roster that declares the actor no component at all is a different
+        // condition from the sentence above, and is settled by the more general
+        // ADR-0027 ruling that missing component-health evidence stays
+        // `unestablished`: no health obligation is stated for the actor, so its
+        // health is missing rather than defective.
+        .{ .gap = a5.no_component_gap, .class = .unestablished },
+        // §3: "If the version-matched account/release probe cannot be armed,
+        // charged pages are missing", and §8 names that probe by example.
+        .{ .gap = a2.qualification_gap, .class = .unestablished },
+        .{ .gap = a2.attempt_incomplete_gap, .class = .unestablished },
+        .{ .gap = a2.subject_scope_gap, .class = .unestablished },
+        // §6 as amended: "A break anywhere in the chain [...] makes every cell
+        // whose meaning depends on the accounting bypass `unestablished`".
+        .{ .gap = b6.authentication_gap, .class = .unestablished },
+        .{ .gap = b6.attestation_binding_gap, .class = .unestablished },
+        .{ .gap = b6.handle_correlation_gap, .class = .unestablished },
+        .{ .gap = b6.namespace_unmatched_gap, .class = .unestablished },
+        .{ .gap = b6.subject_unarmed_gap, .class = .unestablished },
+        .{ .gap = b6.subject_scope_gap, .class = .unestablished },
+        // A fixed bound, table or encoding in this analyzer. The evidence may
+        // be perfect; what is defective is the reader, so the repo's own
+        // precedent for an A7 analyzer defect applies and the class is invalid.
+        .{ .gap = fin.flow_bound_gap, .class = .analyzer_limit },
+        .{ .gap = trace.table_gap, .class = .analyzer_limit },
+        .{ .gap = live.obligation_bound_gap, .class = .analyzer_limit },
+        .{ .gap = live.connection_bound_gap, .class = .analyzer_limit },
+        .{ .gap = live.scope_text_gap, .class = .analyzer_limit },
+        .{ .gap = a5.thread_bound_gap, .class = .analyzer_limit },
+        .{ .gap = a5.component_bound_gap, .class = .analyzer_limit },
+        .{ .gap = a5.extent_bound_gap, .class = .analyzer_limit },
+        .{ .gap = a2.source_bound_gap, .class = .analyzer_limit },
+        .{ .gap = b6.source_bound_gap, .class = .analyzer_limit },
+        .{ .gap = context_gap, .class = .analyzer_limit },
+        .{ .gap = unimplemented_positive_gap, .class = .analyzer_limit },
+        // §8's "incomplete required metric": the producer's own record says the
+        // retained evidence is not whole. This one does accuse the producer.
+        .{ .gap = live.history_incomplete_gap, .class = .retained_incomplete },
+        .{ .gap = live.producer_loss_gap, .class = .retained_incomplete },
+        // Neither the evidence nor the reader: the row specification the
+        // analyzer was handed contradicts itself, which is §8's defective
+        // harness. It reuses `harness.required_config_wrong` rather than
+        // minting a fourth code because that code already reports exactly this
+        // defect from the other direction -- `outcome.opcode_violations` uses
+        // it when the row *ran* without the opcode configuration it declared,
+        // and this is the same row declaring no opcode to run under. One
+        // condition, stated before or after the fact, keeps one code.
+        .{ .gap = trace.undeclared_opcode_gap, .class = .row_spec_incoherent },
+    };
+    var counts = std.enums.EnumArray(GapClass, usize).initFill(0);
+    for (cases) |case| {
+        try t.expectEqual(case.class, case.gap.class);
+        try t.expect(case.gap.text.len != 0);
+        // the refusal a gap reports must be the class it asserts
+        const asserted: StatusClass = if (case.class == .unestablished) .unestablished else .invalid;
+        try t.expectEqual(asserted, refusalCode(case.class).statusClass());
+        counts.set(case.class, counts.get(case.class) + 1);
+    }
+    // Reflective completeness: every `AdmissionGap` the six production
+    // verifiers declare must be listed above. This is what makes the list a
+    // check rather than a comment -- a hand-maintained table that nothing
+    // compares against the source would stay green for a gap nobody classified.
+    var declared: usize = 0;
+    inline for (.{ fin, trace, live, a5, a2, b6 }) |module| {
+        inline for (@typeInfo(module).@"struct".decls) |decl| {
+            if (comptime std.mem.endsWith(u8, decl.name, "_gap") and
+                @TypeOf(@field(module, decl.name)) == AdmissionGap)
+            {
+                declared += 1;
+                var listed = false;
+                for (cases) |case| {
+                    if (std.mem.eql(u8, case.gap.text, @field(module, decl.name).text)) listed = true;
+                }
+                if (!listed) {
+                    std.debug.print("gap declared but never classified: {s}\n", .{decl.name});
+                    return error.GapNotClassified;
+                }
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 34), declared);
+    try t.expectEqual(@as(usize, 21), counts.get(.unestablished));
+    try t.expectEqual(@as(usize, 12), counts.get(.analyzer_limit));
+    try t.expectEqual(@as(usize, 2), counts.get(.retained_incomplete));
+    try t.expectEqual(@as(usize, 1), counts.get(.row_spec_incoherent));
+    // 34 gap constants declared across the six verifiers, plus the two this
+    // module owns and every verifier shares.
+    try t.expectEqual(@as(usize, 36), cases.len);
+    // Only `unestablished` may lower a row out of `invalid`; the other three
+    // stay invalid, so no reclassification here can soften a defective row.
+    try t.expectEqual(ReasonCode.evidence_admission_refused, refusalCode(.unestablished));
+    try t.expectEqual(ReasonCode.harness_required_config_wrong, refusalCode(.row_spec_incoherent));
+    try t.expectEqual(StatusClass.invalid, ReasonCode.evidence_analyzer_limit.statusClass());
+    try t.expectEqual(StatusClass.invalid, ReasonCode.evidence_retained_incomplete.statusClass());
+    try t.expectEqual(StatusClass.unestablished, ReasonCode.evidence_admission_refused.statusClass());
+}
+
 test "reason registry: fixed class per code, namespace, precedence, no comparison-level codes" {
     try t.expectEqualStrings("zl4.issue77.harness.required_config_wrong", ReasonCode.harness_required_config_wrong.text());
     try t.expectEqual(StatusClass.invalid, ReasonCode.harness_required_config_wrong.statusClass());
@@ -3067,7 +3327,11 @@ test "completeness: a key can be present only through a registered production ve
     try t.expectEqual(ReasonCode.provenance_creator_attestation_unavailable, none.reasons[7].code);
     try t.expectEqual(ReasonCode.provenance_kernel_source_identity_unavailable, none.reasons[8].code);
     try t.expectEqual(Classification.invalid, classify(none.reasons));
-    // a hand-authored file claiming presence under reserved keys is unverifiable (analyzer defect: invalid), never present
+    // a hand-authored file claiming presence under these keys is unverifiable, never present. The two
+    // causes report differently and that is the whole point of the gap classes: B7 has no verifier
+    // registered at all, while A1/A3/A4 each have one that ran and refused for want of the validated
+    // attempt context `assess` does not supply. Both are invalid here, so the row's classification is
+    // unchanged -- what changed is that the reason no longer tells a reader B7's story about A3.
     const marker = "present: true\n";
     const a3 = [_]EvidenceKey{.a3_fin_eof};
     const fin = fixtures.artifactFrom("raw/gen0.fin", "gen0", &fixtures.subject_gen0, marker, &a3, .monotonic);
@@ -3086,7 +3350,15 @@ test "completeness: a key can be present only through a registered production ve
     try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a1_opcode_identity, "proxy").?.artifact.?);
     try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a4_transition_refcount, "proxy").?.artifact.?);
     try t.expectEqualStrings("a3.fin_eof", entryFor(with_files.entries, .a3_fin_eof, "gen0").?.verifier.?);
-    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_files.reasons[0].code);
+    try t.expectEqual(ReasonCode.evidence_analyzer_limit, with_files.reasons[0].code);
+    try t.expectEqualStrings(context_gap.text, with_files.reasons[0].detail.actual.?);
+    try t.expectEqual(ReasonCode.evidence_analyzer_limit, with_files.reasons[2].code);
+    try t.expectEqual(EvidenceKey.a3_fin_eof, with_files.reasons[2].detail.evidence_key.?);
+    // B7 is the one key with no registered verifier, and the only one that may
+    // still say so. It carries no gap, because nothing ran to state one.
+    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_files.reasons[8].code);
+    try t.expectEqual(EvidenceKey.b7_kernel_source_identity, with_files.reasons[8].detail.evidence_key.?);
+    try t.expectEqual(@as(?[]const u8, null), with_files.reasons[8].detail.actual);
     try t.expectEqual(Classification.invalid, classify(with_files.reasons));
     // timing-dependent key with a non-monotonic producer is unverifiable and invalid
     const a5 = [_]EvidenceKey{.a5_cpu_attribution};
@@ -3133,12 +3405,32 @@ test "completeness: a key can be present only through a registered production ve
     const held = entryFor(withheld.entries, .b7_kernel_source_identity, "kernel").?;
     try t.expectEqual(EvidenceState.unverifiable, held.state);
     try t.expectEqualStrings("test.mock_b7", held.verifier.?);
-    try t.expect(hasCode(withheld.reasons, .evidence_no_typed_verifier));
+    // The demotion is this analyzer withholding an admission it has recorded
+    // it cannot make, so it reports an analyzer limit and stays invalid. It is
+    // not `no_typed_verifier`: a verifier is registered and did run.
+    try t.expect(hasCode(withheld.reasons, .evidence_analyzer_limit));
+    try t.expect(!hasCode(withheld.reasons, .evidence_no_typed_verifier));
     const gap = for (withheld.reasons) |r| {
-        if (r.code == .evidence_no_typed_verifier and r.detail.actual != null) break r.detail.actual.?;
+        if (r.code == .evidence_analyzer_limit and r.detail.actual != null) break r.detail.actual.?;
     } else return error.TestUnexpectedResult;
-    try t.expectEqualStrings("positive verifier not implemented", gap);
+    try t.expectEqualStrings(unimplemented_positive_gap.text, gap);
     try t.expectEqual(Classification.invalid, classify(withheld.reasons));
+    // A verifier that refuses without stating a gap has told the analyzer
+    // nothing it can report, so the refusal falls back to the analyzer-defect
+    // code and its invalid class rather than to the softest one available.
+    // Nothing may reach `unestablished` by omission.
+    const Silent = struct {
+        fn verify(_: VerifyInput) VerifyOutcome {
+            return .{ .state = .unverifiable };
+        }
+    };
+    const silent = [_]Verifier{.{ .key = .b7_kernel_source_identity, .name = "test.mock_silent", .version = 0, .verify = &Silent.verify }};
+    const unstated = try assessForTest(t.allocator, m, &.{kernel}, &silent);
+    defer unstated.deinit(t.allocator);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(unstated.entries, .b7_kernel_source_identity, "kernel").?.state);
+    try t.expect(hasCode(unstated.reasons, .evidence_no_typed_verifier));
+    try t.expect(!hasCode(unstated.reasons, .evidence_admission_refused));
+    try t.expectEqual(Classification.invalid, classify(unstated.reasons));
 }
 
 const Scenario = struct {

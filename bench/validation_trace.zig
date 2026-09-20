@@ -86,12 +86,12 @@ pub const setup_attempt_limit = 2;
 pub const schema = "zl4-evidence";
 pub const schema_version: u32 = 1;
 
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged worker-trace producer (arming.actors.executable absent, unresolved or contradicted)";
-pub const table_gap = "worker trace uses a connection index outside the bounded admission table";
-pub const no_send_gap = "the worker trace records no send selection, so no opcode identity is observable";
-pub const no_zero_copy_send_gap = "the row enabled zero-copy but the worker trace records no zero-copy submission, so the declared opcode case was never armed";
-pub const no_connection_gap = "the worker trace records no connection reference transition, so no lifecycle history is observable";
-pub const undeclared_opcode_gap = "the row specification declares no zero-copy opcode for this zero-copy row";
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged worker-trace producer (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
+pub const table_gap: m.AdmissionGap = .{ .text = "worker trace uses a connection index outside the bounded admission table", .class = .analyzer_limit };
+pub const no_send_gap: m.AdmissionGap = .{ .text = "the worker trace records no send selection, so no opcode identity is observable", .class = .unestablished };
+pub const no_zero_copy_send_gap: m.AdmissionGap = .{ .text = "the row enabled zero-copy but the worker trace records no zero-copy submission, so the declared opcode case was never armed", .class = .unestablished };
+pub const no_connection_gap: m.AdmissionGap = .{ .text = "the worker trace records no connection reference transition, so no lifecycle history is observable", .class = .unestablished };
+pub const undeclared_opcode_gap: m.AdmissionGap = .{ .text = "the row specification declares no zero-copy opcode for this zero-copy row", .class = .row_spec_incoherent };
 
 const Error = error{Malformed};
 
@@ -186,7 +186,7 @@ const Bound = struct { context: *const m.AttemptContext, proxy: m.Actor, run_id:
 /// is taken from the artifact: the actor, its observed image and its observed
 /// process identity all come from the arming record.
 fn bind(input: m.VerifyInput) union(enum) { ok: Bound, refused: m.VerifyOutcome } {
-    const context = input.context orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" } };
+    const context = input.context orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = m.context_gap } };
     const proxy = actor(context.arming, input.subject_actor_id, "proxy") orelse return .{ .refused = .{ .state = .mismatched } };
     if (!sourceRole(input.artifact.ref, input.subject_actor_id)) return .{ .refused = .{ .state = .mismatched } };
     // What actually executed is the collector's hash of this actor's own live

@@ -372,8 +372,8 @@ test "each bounded table reports the bound it actually reached" {
     try s.seal();
     const outcome = try s.healthOutcome();
     try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-    try t.expectEqualStrings(a5.component_bound_gap, outcome.admission_gap.?);
-    try t.expect(!std.mem.eql(u8, a5.component_bound_gap, a5.extent_bound_gap));
+    try m.expectAdmissionGap(a5.component_bound_gap, outcome.admission_gap);
+    try t.expect(!std.mem.eql(u8, a5.component_bound_gap.text, a5.extent_bound_gap.text));
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +745,7 @@ test "a subject with no declared component discharges no health obligation" {
     try s.seal();
     const outcome = try s.healthOutcome();
     try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-    try t.expectEqualStrings(a5.no_component_gap, outcome.admission_gap.?);
+    try m.expectAdmissionGap(a5.no_component_gap, outcome.admission_gap);
     try t.expectEqual(m.EvidenceState.present, (try s.cpuOutcome()).state);
 }
 
@@ -770,7 +770,7 @@ test "an uncovered span of the row leaves that component's health unestablished"
     try s.seal();
     const outcome = try s.healthOutcome();
     try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-    try t.expectEqualStrings(a5.health_uncovered_gap, outcome.admission_gap.?);
+    try m.expectAdmissionGap(a5.health_uncovered_gap, outcome.admission_gap);
 }
 
 test "an observed error is a counted complete negative, not a refusal" {
@@ -1024,7 +1024,7 @@ test "a subject running a cohort binary needs its retained binding" {
     s.arming.actors = actors;
     const outcome = try s.cpuOutcome();
     try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-    try t.expectEqualStrings(a5.binary_binding_gap, outcome.admission_gap.?);
+    try m.expectAdmissionGap(a5.binary_binding_gap, outcome.admission_gap);
 }
 
 test "both keys are registered and neither inherits the other's admission" {

@@ -250,7 +250,7 @@ test "A3 refuses every unbound or contradicted executable claim" {
         }
         if (case.code) |_| {
             try std.testing.expect(named);
-            try std.testing.expectEqualStrings("validated attempt context unavailable", c.result.reasons[c.result.reasons.len - 1].detail.actual.?);
+            try std.testing.expectEqualStrings(m.context_gap.text, c.result.reasons[c.result.reasons.len - 1].detail.actual.?);
         } else {
             // A binding that resolves cleanly but names the wrong image for
             // this role reaches the verifier, which refuses it there.

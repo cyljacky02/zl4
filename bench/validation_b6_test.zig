@@ -413,10 +413,10 @@ const Scenario = struct {
         return self.outcome();
     }
 
-    fn expectGap(self: *Scenario, gap: []const u8) !void {
+    fn expectGap(self: *Scenario, gap: m.AdmissionGap) !void {
         const seen = try self.judge();
         try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-        try t.expectEqualStrings(gap, seen.admission_gap.?);
+        try m.expectAdmissionGap(gap, seen.admission_gap);
     }
 
     fn expectState(self: *Scenario, state: m.EvidenceState) !void {
@@ -484,7 +484,7 @@ test "without a validated attempt context the verifier establishes nothing" {
     in.context = null;
     const seen = b6.verify(in);
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings("validated attempt context unavailable", seen.admission_gap.?);
+    try m.expectAdmissionGap(m.context_gap, seen.admission_gap);
 }
 
 test "the replacement incarnation's startup document carries the same capture" {
@@ -1258,7 +1258,7 @@ test "an authenticated reference attests one task incarnation and no other" {
         s.topology.target.tgid = s.binding.subject.tgid;
         s.topology.target.tid = s.binding.subject.tid;
         s.topology.target.start_ticks = s.binding.subject.start_ticks;
-        t.expectEqualStrings(b6.attestation_binding_gap, (try s.judge()).admission_gap.?) catch |err| {
+        m.expectAdmissionGap(b6.attestation_binding_gap, (try s.judge()).admission_gap) catch |err| {
             std.debug.print("binding mutation not refused: {s}\n", .{case.name});
             return err;
         };
@@ -1321,7 +1321,7 @@ test "a subject the arming record does not attribute has no armed identity to sc
     s.subject_actor_id = "proxy-replacement";
     const seen = try s.judge();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(b6.subject_unarmed_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(b6.subject_unarmed_gap, seen.admission_gap);
 }
 
 test "a subject with no resolvable observed executable is refused with the binding gap" {
@@ -1394,7 +1394,7 @@ test "a creator thread the subject actor never had establishes nothing for it" {
         s.capture.interventions = rows;
         try s.expectGap(b6.authentication_gap);
         case.apply(&s, rows);
-        t.expectEqualStrings(b6.subject_scope_gap, (try s.judge()).admission_gap.?) catch |err| {
+        m.expectAdmissionGap(b6.subject_scope_gap, (try s.judge()).admission_gap) catch |err| {
             std.debug.print("scope mutation not refused: {s}\n", .{case.name});
             return err;
         };
@@ -1440,7 +1440,7 @@ test "each bounded window reports the bound it reached rather than judging a pre
     try wide.expectGap(b6.source_bound_gap);
 
     // The gap a bound reports is not the gap an unauthenticated chain reports.
-    try t.expect(!std.mem.eql(u8, b6.source_bound_gap, b6.authentication_gap));
+    try t.expect(!std.mem.eql(u8, b6.source_bound_gap.text, b6.authentication_gap.text));
 }
 
 test "the capture window covers the measured 64-worker startup" {
@@ -1460,7 +1460,7 @@ test "the capture window covers the measured 64-worker startup" {
     const bytes = s.artifacts[Scenario.capture_index].ref.bytes;
     try t.expect(bytes > b6.measured_capture_bytes_64);
     try t.expect(bytes < b6.capture_limit);
-    try t.expectEqualStrings(b6.authentication_gap, (try s.outcome()).admission_gap.?);
+    try m.expectAdmissionGap(b6.authentication_gap, (try s.outcome()).admission_gap);
 }
 
 test "a source that changes under the verifier is an evidence failure, not a pass" {
@@ -1485,7 +1485,7 @@ test "a source that changes under the verifier is an evidence failure, not a pas
         s.artifacts[index].content = &.{};
         try t.expectEqual(m.EvidenceState.malformed, (try s.outcome()).state);
         holder.fail_close = false;
-        try t.expectEqualStrings(b6.authentication_gap, (try s.outcome()).admission_gap.?);
+        try m.expectAdmissionGap(b6.authentication_gap, (try s.outcome()).admission_gap);
         try t.expectEqual(holder.opens, holder.closes);
     }
 }
@@ -1504,6 +1504,6 @@ test "the verifier reads past the diagnostics it does not judge" {
     s.capture.startup_inventory = &.{};
     const seen = try s.judge();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(b6.authentication_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(b6.authentication_gap, seen.admission_gap);
     try t.expectEqual(@as(u64, 0), seen.dropped + seen.outstanding);
 }

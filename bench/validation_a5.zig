@@ -139,12 +139,12 @@ pub const schema = "zl4-a5-coverage";
 pub const cpu_kind = "cpu-interval";
 pub const health_kind = "health-interval";
 
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged A5 subject (arming.actors.executable absent, unresolved or contradicted)";
-pub const thread_bound_gap = "the subject actor declares more threads than the bounded coverage table covers";
-pub const component_bound_gap = "the subject actor declares more components than the bounded coverage table covers";
-pub const extent_bound_gap = "a declared component publishes more health extents than the bounded coverage table covers";
-pub const health_uncovered_gap = "a declared component's health statements do not cover the whole declared row, so its health over the uncovered span is unestablished";
-pub const no_component_gap = "the declared component roster gives the subject actor no component, so no health obligation is stated for it";
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged A5 subject (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
+pub const thread_bound_gap: m.AdmissionGap = .{ .text = "the subject actor declares more threads than the bounded coverage table covers", .class = .analyzer_limit };
+pub const component_bound_gap: m.AdmissionGap = .{ .text = "the subject actor declares more components than the bounded coverage table covers", .class = .analyzer_limit };
+pub const extent_bound_gap: m.AdmissionGap = .{ .text = "a declared component publishes more health extents than the bounded coverage table covers", .class = .analyzer_limit };
+pub const health_uncovered_gap: m.AdmissionGap = .{ .text = "a declared component's health statements do not cover the whole declared row, so its health over the uncovered span is unestablished", .class = .unestablished };
+pub const no_component_gap: m.AdmissionGap = .{ .text = "the declared component roster gives the subject actor no component, so no health obligation is stated for it", .class = .unestablished };
 
 /// The collector's A5 descriptor. It asserts nothing about coverage; the two
 /// journals it names are replayed and the coverage re-derived.
@@ -542,7 +542,7 @@ const Opened = struct {
 /// the subject actor. Shared by both keys: neither inherits the other's
 /// admission, but both stand on exactly the same provenance.
 fn open(input: m.VerifyInput, arena: std.mem.Allocator) union(enum) { refused: m.VerifyOutcome, opened: Opened } {
-    const context = input.context orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" } };
+    const context = input.context orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = m.context_gap } };
     var reader = input.artifact.open() catch return .{ .refused = .{ .state = .malformed } };
     var buffer: [descriptor_limit]u8 = undefined;
     const bytes = blk: {

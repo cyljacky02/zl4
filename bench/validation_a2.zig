@@ -155,11 +155,11 @@ pub const ledger_name = "child-ledger-result.json";
 pub const material_name = "attempt-material.json";
 pub const terminal_name = "terminal.json";
 
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged A2 subject (arming.actors.executable absent, unresolved or contradicted)";
-pub const source_bound_gap = "a source the descriptor names exceeds the bounded window this verifier reads it through";
-pub const attempt_incomplete_gap = "the kernel accounting attempt did not complete: its own terminal records typed causes, so it established no charged-page accounting to judge";
-pub const subject_scope_gap = "the reconciled charged-page accounting is scoped to a process the arming record does not attribute to the judged subject actor, so it establishes no charged pages for this actor";
-pub const qualification_gap = "the kernel accounting attempt publishes no live qualification (live_qualified false, acceptance not-established), so §3's version-matched account/release probe is unestablished and the retained totals are not charged-page evidence";
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged A2 subject (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
+pub const source_bound_gap: m.AdmissionGap = .{ .text = "a source the descriptor names exceeds the bounded window this verifier reads it through", .class = .analyzer_limit };
+pub const attempt_incomplete_gap: m.AdmissionGap = .{ .text = "the kernel accounting attempt did not complete: its own terminal records typed causes, so it established no charged-page accounting to judge", .class = .unestablished };
+pub const subject_scope_gap: m.AdmissionGap = .{ .text = "the reconciled charged-page accounting is scoped to a process the arming record does not attribute to the judged subject actor, so it establishes no charged pages for this actor", .class = .unestablished };
+pub const qualification_gap: m.AdmissionGap = .{ .text = "the kernel accounting attempt publishes no live qualification (live_qualified false, acceptance not-established), so §3's version-matched account/release probe is unestablished and the retained totals are not charged-page evidence", .class = .unestablished };
 
 /// The collector's A2 descriptor. It asserts nothing about accounting; the
 /// three files it names carry the producer's own terminal authority.
@@ -471,7 +471,7 @@ fn scopedToSubject(arming: m.Arming, subject: m.Actor, image: m.ObservedBinary, 
 
 /// §3: notification pages charged and released by the kernel.
 pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
-    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" };
+    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = m.context_gap };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();

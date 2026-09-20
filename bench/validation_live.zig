@@ -113,13 +113,13 @@ pub const archive_version: u32 = 3;
 pub const stream_wire_version: u32 = 2;
 pub const stream_magic = "ZL4STRM2";
 
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged hard-stop producer (arming.actors.executable absent, unresolved or contradicted)";
-pub const obligation_bound_gap = "the retained history holds more concurrent notification obligations than the bounded replay covers";
-pub const connection_bound_gap = "the retained history uses a connection index outside the bounded admission table";
-pub const history_incomplete_gap = "the retained archive holds fewer operation records than the producer's own last published record sequence, so the hard-stop history is short of the publication";
-pub const producer_loss_gap = "the producer's own sticky flags record a publication or recorder failure, so the retained history is not whole";
-pub const no_history_gap = "the retained archive holds no proxy operation record, so no lifecycle history is observable";
-pub const scope_text_gap = "the producer-scope receipt carries text outside the printable-ASCII encoding this verifier reproduces";
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged hard-stop producer (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
+pub const obligation_bound_gap: m.AdmissionGap = .{ .text = "the retained history holds more concurrent notification obligations than the bounded replay covers", .class = .analyzer_limit };
+pub const connection_bound_gap: m.AdmissionGap = .{ .text = "the retained history uses a connection index outside the bounded admission table", .class = .analyzer_limit };
+pub const history_incomplete_gap: m.AdmissionGap = .{ .text = "the retained archive holds fewer operation records than the producer's own last published record sequence, so the hard-stop history is short of the publication", .class = .retained_incomplete };
+pub const producer_loss_gap: m.AdmissionGap = .{ .text = "the producer's own sticky flags record a publication or recorder failure, so the retained history is not whole", .class = .retained_incomplete };
+pub const no_history_gap: m.AdmissionGap = .{ .text = "the retained archive holds no proxy operation record, so no lifecycle history is observable", .class = .unestablished };
+pub const scope_text_gap: m.AdmissionGap = .{ .text = "the producer-scope receipt carries text outside the printable-ASCII encoding this verifier reproduces", .class = .analyzer_limit };
 
 /// The collector's A6 descriptor over the archive it owns and the witness it
 /// retained. It asserts nothing about the history; the replay reads the bytes.
@@ -702,7 +702,7 @@ fn declaresHardStop(spec: m.RowSpec) bool {
 }
 
 pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
-    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" };
+    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = m.context_gap };
     var reader = input.artifact.open() catch return .{ .state = .malformed };
     defer reader.close() catch {};
     var buffer: [descriptor_limit]u8 = undefined;

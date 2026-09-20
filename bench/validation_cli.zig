@@ -752,14 +752,23 @@ test "cli: the typed lifecycle publishes through the store and only the producti
     try t.expectError(error.RunIdMismatch, declareAttempt(gpa, root.fd, fx.run_id.slice(), other_run));
     // complete armed byte-verified attempt: pass
     try t.expectEqual(vm.Classification.pass, try driveAttempt(&root, rows, 0, null));
-    // a hand-written artifact offered for a reserved key is unverifiable: invalid, never present
+    // A hand-written artifact claiming presence is unverifiable and never
+    // present. A4 has a registered typed verifier, so what is recorded is that
+    // verifier's own stated refusal; registry version 1 reported it under
+    // `evidence.no_typed_verifier`, whose text was false for exactly this
+    // case. The refusal is the missing validated attempt context, which is an
+    // analyzer limit and keeps the row invalid -- pinned natively, on portable
+    // analyzer logic, by `validation_trace_test.zig`'s round-trip fixture test
+    // and `validation_manifest.zig`'s completeness test, because this suite
+    // runs only on Linux and was not executed when the repair was written.
     const a4 = [_]vm.EvidenceKey{.a4_transition_refcount};
     try t.expectEqual(vm.Classification.invalid, try driveAttempt(&root, rows, 1, .{ .name = "worker.jsonl", .content = "{\"boot_id\":\"" ++ fx.boot_id ++ "\",\"present\":true,\"classification\":\"pass\"}\n", .ref_keys = &a4 }));
     const opened = try openAttempt(root.fd, fx.run_id.slice(), rows[1].row_id.slice(), "1");
     defer opened.close();
     const read_back = try readJson(gpa, opened.attempt);
     defer gpa.free(read_back);
-    try t.expect(std.mem.indexOf(u8, read_back, "zl4.issue77.evidence.no_typed_verifier") != null);
+    try t.expect(std.mem.indexOf(u8, read_back, "zl4.issue77.evidence.no_typed_verifier") == null);
+    try t.expect(std.mem.indexOf(u8, read_back, "zl4.issue77.evidence.analyzer_limit") != null);
     try t.expect(std.mem.indexOf(u8, read_back, "\"state\":\"unverifiable\"") != null);
     try t.expect(std.mem.indexOf(u8, read_back, "\"classification\":\"invalid\"") != null);
     // an attempt that never reached collected cannot be classified

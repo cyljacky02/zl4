@@ -668,7 +668,7 @@ test "the producer's own declared loss is reported as itself, not as corruption"
     try s.setWitness(&.{"source_flags"}, .{ .integer = 2 });
     const outcome = try s.verify();
     try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-    try t.expectEqualStrings(a6.producer_loss_gap, outcome.admission_gap.?);
+    try m.expectAdmissionGap(a6.producer_loss_gap, outcome.admission_gap);
 }
 
 test "a history with holes, and a history with nothing in it, each say so" {
@@ -685,7 +685,7 @@ test "a history with holes, and a history with nothing in it, each say so" {
         try s.setWitness(&.{"record_sequence"}, .{ .integer = 6 });
         const outcome = try s.verify();
         try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-        try t.expectEqualStrings(a6.history_incomplete_gap, outcome.admission_gap.?);
+        try m.expectAdmissionGap(a6.history_incomplete_gap, outcome.admission_gap);
     }
     {
         // The other direction is the witness and the archive contradicting
@@ -700,7 +700,7 @@ test "a history with holes, and a history with nothing in it, each say so" {
         try s.wire(frames, try split(a, frames), 0);
         const outcome = try s.verify();
         try t.expectEqual(m.EvidenceState.unverifiable, outcome.state);
-        try t.expectEqualStrings(a6.no_history_gap, outcome.admission_gap.?);
+        try m.expectAdmissionGap(a6.no_history_gap, outcome.admission_gap);
     }
 }
 
