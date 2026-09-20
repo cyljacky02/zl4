@@ -476,9 +476,11 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. B7 remains reserved. A2 and B6 now have
-registered verifiers that admit nothing (below), so neither can become
-`present` in production.
+`present` under version 1 is rejected. A2 and B6 have registered verifiers
+that admit nothing (below), so neither can become `present` in production. B7
+has a registered verifier that admits `present` only through an anchor in the
+analyzer's reviewed-kernel registry, which is empty (below), so it cannot
+become `present` in production today either -- by data, not by construction.
 
 ### A6: the history that survives the stop, replayed out of the archive
 
@@ -973,6 +975,190 @@ no replacement-specific reference has been acquired on a host; the chain,
 grammar and correlation passes are covered by fixtures built in the producers'
 own document shapes. §6's chain remains unestablished in practice under §8, and
 no cell whose meaning depends on the accounting bypass is promoted by this key.
+
+### B7: the running kernel's source identity is bound, and admitted only through a reviewed anchor
+
+`b7.kernel_source_identity` has a typed verifier, `bench/validation_b7.zig`,
+registered **`admits_present = true`**, and the reason is the mirror image of
+A2's and B6's. Section 6's B7 amendment and the review's B7 ruling say what a
+kernel cell must record -- kernel release, the source commit or tag the
+running kernel was built from, its config, the identity of the `io_uring/net.c`
+accounting code actually running (the notification account site and its
+opcode coverage), and every probe attach site -- and they say how a cell is
+judged: an exact upstream or source-identifiable kernel is admissible
+directly, a vendor kernel only with its source package and a backport/source
+audit showing the accounting site matches the contract's assumption for that
+tag, and otherwise the cell is `unestablished`. **`uname` is not source
+semantics.** A positive is therefore honestly reachable through evidence, and
+nothing structural stands in the way as it does for A2 (no version-matched
+probe by the producer's own statement) and B6 (an authentication key that is
+deliberately never retained).
+
+**Where the evidence comes from.** The producer is `bench/kernel`, the same
+accounting attempt A2 replays. Its `resolve.py` binds a *reviewed profile* --
+GNU build ID, `source_mode` (`upstream` or `vendor`), exact `source_identity`,
+hash-bound `config`, `source_binding`, `accounting_audit` and (vendor only)
+`vendor_audit` files, hash-bound source files, and one reviewed
+`function:relative-line` site per accounting role with a `human-reviewed-kernel`
+review record -- to a boot image and its DWARF; its `collect.py` refuses to
+attach unless the running kernel's build ID read off `/sys/kernel/notes` is the
+profile's, installs exactly the reviewed definitions under owned event names,
+and archives each with the tracefs format the kernel created for it; and
+`attempt.finalize` digests every archive file into `attempt-material.json`. A
+row requiring the key publishes one collector descriptor,
+`b7-kernel-identity.json`, naming eleven of those archive files as frozen
+(`attempt-material.json`, `profile.json`, `runtime-notes`, `boot-id`, `config`,
+`source_binding`, `accounting_audit`, `vendor_audit` when retained,
+`input-resolved.json`, `ownership.json`, `runtime-mapping.json`) plus the
+collector's own read of `/proc/sys/kernel/osrelease`, `kernel-osrelease`. All
+of them stay keyless raw evidence; only the descriptor claims the key.
+
+**Where the trust comes from.** `bench/kernel/README.md` states the tool's own
+model: *"The caller supplies the SHA256 of a profile approved outside this
+tool: a self-authored hash is not independent review."* The analyzer is that
+caller when it reads the frozen inventory, and its outside is its own reviewed
+source: `validation_b7.zig::reviewed_kernels` is the registry of profile
+digests a review has anchored, each with the upstream tag whose audited
+accounting semantics that kernel carries. A profile is anchored by the digest
+the inventory computed over its exact bytes at `collected`, never by a digest
+any artifact states about itself, and the profile's own `review.kind` is
+checked for grammar only. **The registry is empty.** No kernel has been built,
+reviewed and profiled for Task 4, so every real artifact is refused with
+`profile_unreviewed_gap` after everything else has passed, and
+`bench/validation_b7_test.zig` asserts both that the production registry is
+empty and that the production `verify` refuses a complete, self-consistent
+fixture for exactly that reason -- the same fixture the test admits through a
+fixture anchor, so the only difference between refusal and admission is the
+anchor. Adding an entry is that kernel's qualification decision and is
+reviewed as one; a registry entry naming a tag `audited_tags` does not hold is
+refused as an analyzer limit. Registering the verifier `false` instead would
+have reported `positive verifier not implemented` for a verifier that is
+implemented, which is the untrue reason the C1 repair exists to prevent.
+
+**What is bound, in order.** Descriptor shape and provenance (this attempt,
+the collector's, distinct keyless sources, the material monotonic and every
+copied file `none`, no empty audit file) -> the material's own digest map over
+every offered file at the collected digest, and no self-entry -> the profile's
+grammar (`profile_inputs`, `check_review` and `reviewed_roles` restated: mode,
+identity, both opcodes once, all five coverage-review texts, the review
+record, the seven required roles, hash-bound source files, explicit
+locations, one reviewed digest per site) -> the profile's `config`,
+`source_binding`, `accounting_audit` and `vendor_audit` digests equal to the
+collected digests, with `vendor_audit` present exactly for `source_mode:
+vendor` -> the resolver's candidate over this profile's digest, this build ID
+and the reviewed disassembly digest -> every probe attach site (below) -> the
+row's cell from the run's `kernel_cells`, its tag in `audited_tags`, and its
+`expected_sendmsg_zc_charged` agreeing with the note -> the archived `boot-id`
+equal to the arming host's boot (`boot_scope_gap`) -> the GNU build ID parsed
+out of the archived note stream equal to the profile's (`build_identity_gap`)
+-> the anchor (`profile_unreviewed_gap`) -> the anchor's tag equal to the
+row's cell (`cell_mismatch_gap`) -> the accounting site (`accounting_site_gap`)
+-> `present`, with `vendor_kernel_audited` counted for a vendor kernel so
+`note.vendor_kernel_audited` is reported beside the admission. Evidence facts
+are settled before the anchor is consulted, so an unanchored profile for the
+wrong image reports the image.
+
+**The accounting site is checked against the note, not read off the audit.**
+`audited_tags` holds the companion kernel note's audited facts per tag -- at
+v6.12 the non-fixed `SEND_ZC` charge is in `io_send_zc_import` and `SENDMSG_ZC`
+does not reach the helper; at v6.17 both charge once in `io_send_zc_prep`; both
+release in `io_notif_tw_complete`; the helper is `io_notif_account_mem` in
+`io_uring/notif.h`. A profile's `account_entry`, `account_outcome` and
+`commit` sites must sit in the tag's caller or the helper, in the file that
+defines each; its `unaccount_loop` and `retirement_loop` sites in
+`io_notif_tw_complete` in `io_uring/notif.c`; and a cell at which `SENDMSG_ZC`
+does not charge must have a reviewed `no_charge` site in `io_uring/net.c`,
+because for that cell the opcode coverage *is* the no-charge path. The
+verifier never reads an audit's "matches" statement; the audit files are
+required to be present, non-empty and hash-bound, and are not parsed, scored
+or believed. The run's `KernelCell.expected_sendmsg_zc_charged` is the
+contract's declared assumption and is checked against the same table
+(`cell_assumption_gap`, row-specification class); a fixture test asserts the
+fixture cells agree with it.
+
+**Every probe attach site.** `ownership.json` lists the owned events
+`collect.capture` installed; `runtime-mapping.json` maps each, under its
+tracefs `group:event` spelling, to the reviewed site it instantiates and the
+definition the resolver generated; `input-resolved.json` carries those
+definitions per reviewed site. The verifier requires the resolver's sites to
+be exactly the profile's, every generated definition to be installed exactly
+once, the installed line to differ from the reviewed line only in its event
+name, the owned name to be `<group>/<group>_<site>_<index>` for that
+definition's index in the resolver's list, and the kernel's own
+`<event>.format` to be in the material's digest map -- the kernel accepted the
+attach. Hit counts, samples and the ledger are A2's chain, not this one's.
+
+**What is not established, stated.** The audit's truth: that tag T with config
+C yields build ID B, and that a vendor backport's site matches upstream, are
+the reviewer's findings and the registry entry is where that trust is spent;
+nothing here reads kernel source. Charged pages: A2 refuses on its own gap and
+B7 does not soften it -- B7 is what would let a version-matched probe be
+called version-matched, not that probe. The release string: recorded because
+section 6 says a cell records it, required to be one bounded line, compared
+with nothing. A live attach beyond the format the kernel created.
+
+**The seventh instance of the restated-producer-grammar drift class**, with
+its differences enumerated as the standing rule requires. Against
+`collect.note_build_id`: the ELF note walk is restated in full (12-byte
+header, 4-byte-aligned name and descriptor, exactly one `GNU` note of type 3),
+rendered lowercase. Against `resolve.profile_inputs` / `check_review` /
+`reviewed_roles`: the structural half is restated -- version, mode, identity,
+opcode set, coverage-review texts, hash-bound file shapes, source-file
+relativity, site names, known roles, bound source files, explicit locations,
+operand grammar, review kind and reviewer, one definition digest per site, all
+seven required roles -- and the following are deliberately **not**: the
+`readelf`/`objdump` invocations, the source-directory reads and the
+recomputation of each `definition_sha256` over `resolve.encoded`, all of which
+are collection steps over files the inventory does not hold (the analyzer
+holds the profile's *statement* of those digests, and the resolver's
+`disassembly_sha256` is bound to `review.instruction_sha256`), and
+`reviewed_operands`' per-role operand sets, which are the ledger's schema and
+A2's concern. Against `collect.capture`: owned-group and event naming, the
+installed-definition construction, the bijection between installed events and
+reviewed sites, and the per-event format retention are restated; the
+tracefs absence checks before each append, the `installed_lines ==
+[definition]` re-read and the cleanup are live-archive steps with no frozen
+counterpart. Against `attempt.finalize`: the bare-name digest map and its
+exclusion of the material itself are restated, as A2 already restates them.
+Same standing rule: consolidate only on a concrete correctness defect.
+
+**Mutation-run.** Every `if (...) return <refusal>` guard in
+`bench/validation_b7.zig` was disabled one at a time (`(cond) and false`) and
+every returned gap swapped for another, each mutation required to fail at
+least one test: 124 mutations, 118 killed, three uninformative (an
+optional-capture `if` cannot be and-ed), and three survivors recorded in the
+source as second barriers with no natural input -- the duplicate-actor test in
+`actor`, which the arming record's own validation precedes; the
+descriptor-names-itself test, which the source-role rule already refuses; and
+the duplicate-resolved-definition test, whose second instance the owned-name
+index rule cannot name. The first two rounds surfaced 29 and 14 survivors that
+were test defects of the kind the B6 record names -- fixtures refused by an
+earlier rule than the one they named (a mutated ref refused by
+`AttemptContext.resolve` before the role rule; an out-of-set role refused as a
+missing required role; a duplicated event refused by the count rule) -- and
+each gained a fixture that reaches the rule it names, or the redundant rule was
+removed and its coverage stated at the rule that remains.
+
+**The collector half refuses to invent a kernel attempt.** A row that requires
+B7 and has no retained `kernel-attempt/` archive gets no descriptor and the key
+stays `absent` with `provenance.kernel_source_identity_unavailable`, exactly as
+A2's and B6's collector halves treat their external trust roots. A
+**partially** retained identity chain raises, because an attempt that archived
+its profile but no owned events never reached the attach it would identify, or
+was half-copied. The `vendor_audit` file is offered when the tool retained one
+and stated `null` otherwise; the collector does not read the profile to
+decide, and the verifier refuses a mismatch in either direction. The kernel
+release is written once with `open("xb")`: a second descriptor build over the
+same output is a defect, not a refresh. Nothing in the descriptor copies a
+release string, tag, build ID or source mode.
+
+**Nothing here has executed on Linux, and no kernel has been profiled,
+reviewed or anchored.** No `bench/kernel` attempt has run against a Task 4
+host, so no `profile.json`, `runtime-notes` or `ownership.json` exists
+anywhere but in fixtures built in the producer's own document shapes. B7
+stays `unestablished` in practice under section 8 for every cell until a
+reviewed commit anchors a kernel; the software knows how to consume that
+evidence and either admit it or fail closed, and nothing else is claimed.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -1632,8 +1818,15 @@ traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
 A2, B6 and B7
-cannot become `present` in production -- B7 because it has no verifier, A2 and
-B6 because the ones they have are registered with `admits_present = false`.
+cannot become `present` in production -- A2 and B6 because their verifiers are
+registered with `admits_present = false`, B7 because its verifier admits only
+through `reviewed_kernels`, which anchors no kernel yet. **A seventh instance**
+of the restated-producer-grammar class was added with B7:
+`bench/validation_b7.zig` restates `collect.note_build_id`'s ELF note walk, the
+structural half of `resolve.profile_inputs` / `check_review` /
+`reviewed_roles`, `collect.capture`'s owned-event naming and
+installed-definition construction, and `attempt.finalize`'s digest map; its
+differences are enumerated in the B7 section above.
 Offering a key for which no verifier is registered at
 all is the invalid analyzer code `evidence.no_typed_verifier`, and that is now
 the only thing it means; environment-side unavailability retains its specific
@@ -1728,7 +1921,11 @@ reaches the bytes at all: the missing validated attempt context, an
 `analyzer_limit` that keeps the row `invalid`. `validation_manifest.zig`'s
 completeness test pins that path directly, and in the same fixture shows the
 discrimination the repair buys -- `evidence.analyzer_limit` for A1/A3 against
-`evidence.no_typed_verifier` for B7, the one key with no verifier at all.
+`evidence.no_typed_verifier` for a key with no verifier registered at all.
+When that test was written B7 was that key; since the B7 tranche registered
+one, the genuine no-verifier path is reached in the same test through an
+empty test registry, and B7 from the completeness pass reports the shared
+context gap exactly as A3 does.
 
 The deduction is recorded because it is a deduction. If a Linux run ever
 contradicts it, those two tests fail loudly, which is the point of asserting
@@ -2966,7 +3163,9 @@ verifiers, as do A1, A4, A5 (both keys) and A6; A2 and B6 have ones that admit
 nothing -- A2 while §3's account/release probe is unqualified, B6 because §6's
 authenticated host reference is signed by an operator key that is deliberately
 never retained with the row, so no analyzer can authenticate it offline. B7
-remains the only key with no verifier at all. Registration is not capability. The strict FIN/EOF admission and its
+has one that admits only a kernel profile anchored in the analyzer's reviewed
+registry, and that registry is empty until a Task 4 kernel is reviewed. Every
+key now has a verifier. Registration is not capability. The strict FIN/EOF admission and its
 collector descriptor exist but have never run against a live FIN row, so A3 is
 `unestablished` in practice under §8, and A3 admits each side from that
 producer's own export rather than from an independent observation of the wire.

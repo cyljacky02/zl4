@@ -14,7 +14,9 @@ from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
                     await_readiness, live_history_descriptor, a5_coverage_descriptor,
                     a2_accounting_descriptor, row_required_evidence, A5_SOURCES,
                     A2_ARCHIVE, A2_SOURCES, Blocker, b6_attestation_descriptor,
-                    b6_chain_files, B6_REPLACEMENT_DIR, B6_SOURCES, B6_CAPTURES)
+                    b6_chain_files, B6_REPLACEMENT_DIR, B6_SOURCES, B6_CAPTURES,
+                    b7_kernel_identity_descriptor, B7_SOURCES, B7_VENDOR_AUDIT, B7_RELEASE,
+                    retain_kernel_attempt, KERNEL_ATTEMPT_LOCK, KERNEL_ATTEMPT_PENDING)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -789,6 +791,136 @@ class RunnerContractTests(unittest.TestCase):
             self.assertEqual(artifact_metadata(A2_ARCHIVE + "/events.jsonl", plan, {}),
                              ("collector", ["collector"], "monotonic", "evidence", []))
 
+
+    def test_b7_descriptor_names_the_kernel_attempt_s_identity_chain_and_records_the_release(self):
+        attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw).resolve()
+            osrelease = output.parent / (output.name + "-osrelease")
+            osrelease.write_bytes(b"6.17.0-zl4\n")
+            # A row that requires no B7 key gets no descriptor at all.
+            self.assertIsNone(b7_kernel_identity_descriptor(output, base(), attempt, [], osrelease))
+            plan = base()
+            spec = plan["validation"]["row_specs"][0]
+            spec["required_evidence"] = spec["required_evidence"] + [
+                {"key": "b7.kernel_source_identity", "subject_actor_id": "kernel", "producer_actor_id": "collector"}]
+            required = row_required_evidence(plan)
+            # A required B7 with no retained kernel attempt is NOT a blocker:
+            # the kernel tool is separately armed, and the analyzer already
+            # answers the absent key with
+            # `provenance.kernel_source_identity_unavailable`.
+            self.assertIsNone(b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease))
+            self.assertFalse((output / B7_RELEASE).exists())
+            archive = output / A2_ARCHIVE
+            archive.mkdir()
+            self.assertIsNone(b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease))
+            # A half-retained identity chain is a collector defect and does raise.
+            names = [name for _, name in B7_SOURCES]
+            for present in range(len(names) - 1):
+                (archive / names[present]).write_bytes(b"{}\n")
+                with self.assertRaises(Blocker) as partial:
+                    b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease)
+                self.assertEqual(partial.exception.code, "zl4.issue77.harness.collector_not_armed")
+                self.assertIn(names[-1], str(partial.exception))
+                self.assertEqual(partial.exception.detail["collector"], "b7.kernel_identity")
+            (archive / names[-1]).write_bytes(b"{}\n")
+            descriptor = b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease)
+            self.assertEqual(descriptor["schema"], "zl4-b7-kernel-identity")
+            self.assertEqual(descriptor["attempt"], attempt.as_dict())
+            # The release is this collector's own read, retained once.
+            self.assertEqual((output / B7_RELEASE).read_bytes(), b"6.17.0-zl4\n")
+            self.assertEqual(descriptor["kernel_release"]["path"], "raw/" + B7_RELEASE)
+            self.assertEqual(descriptor["kernel_release"]["clock_domain"], "none")
+            fields = [field for field, _ in B7_SOURCES]
+            self.assertEqual([descriptor[field]["path"] for field in fields],
+                             ["raw/" + A2_ARCHIVE + "__" + name for name in names])
+            # The material carries CLOCK_MONOTONIC observation times; every
+            # other source is a copied file with no observation of its own.
+            self.assertEqual([descriptor[field]["clock_domain"] for field in fields],
+                             ["monotonic"] + ["none"] * (len(fields) - 1))
+            for field in fields + ["kernel_release"]:
+                self.assertEqual(descriptor[field]["evidence_keys"], [])
+                self.assertEqual(descriptor[field]["producer_actor_id"], "collector")
+                self.assertEqual(descriptor[field]["subject_actor_ids"], ["collector"])
+            # No vendor audit was retained, and the descriptor says so rather
+            # than omitting the field: the verifier decides whether the
+            # profile's own source mode required one.
+            self.assertIsNone(descriptor[B7_VENDOR_AUDIT[0]])
+            self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"},
+                             set(fields) | {"kernel_release", B7_VENDOR_AUDIT[0]})
+            # Nothing about the kernel is asserted by the file itself: no
+            # release string, tag, build ID or source mode is copied into it.
+            for derived in ("uname", "build_id", "source_identity", "source_mode", "tag", "6.17"):
+                self.assertNotIn(derived, json.dumps(descriptor))
+            # A second build over the same output does not silently replace
+            # the retained release.
+            with self.assertRaises(FileExistsError):
+                b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease)
+            # With the vendor audit retained, it is offered.
+            (output / B7_RELEASE).unlink()
+            (archive / B7_VENDOR_AUDIT[1]).write_bytes(b"backport audit\n")
+            vendor = b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease)
+            self.assertEqual(vendor[B7_VENDOR_AUDIT[0]]["path"], "raw/" + A2_ARCHIVE + "__" + B7_VENDOR_AUDIT[1])
+            self.assertEqual(vendor[B7_VENDOR_AUDIT[0]]["clock_domain"], "none")
+            # Only the descriptor claims the key, for exactly the subject the
+            # row named, with no clock domain forced on a provenance identity.
+            self.assertEqual(artifact_metadata("b7-kernel-identity.json", plan, {}),
+                             ("collector", ["kernel"], "none", "evidence", ["b7.kernel_source_identity"]))
+            self.assertEqual(artifact_metadata(B7_RELEASE, plan, {}),
+                             ("collector", ["collector"], "none", "evidence", []))
+            # The archive files carry the domains stated above wherever they
+            # are read from.
+            self.assertEqual([artifact_metadata(A2_ARCHIVE + "/" + name, plan, {})[2] for name in names],
+                             ["monotonic"] + ["none"] * (len(names) - 1))
+
+    def test_a_plan_may_name_a_retained_kernel_attempt_and_the_runner_copies_only_its_frozen_files(self):
+        plan = base()
+        validate(plan)
+        for bad in ("", "relative/dir", 7, ["/abs"]):
+            plan["kernel_attempt"] = bad
+            with self.assertRaises(ValueError):
+                validate(plan)
+        plan["kernel_attempt"] = "/abs/kernel-attempt"
+        validate(plan)
+        plan["kernel_attempt"] = None
+        validate(plan)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            source = root / "archive"
+            destination = root / "out" / A2_ARCHIVE
+            (root / "out").mkdir()
+            # Not a directory, then empty, then pending: each refused.
+            with self.assertRaises(Blocker):
+                retain_kernel_attempt(source, destination)
+            source.mkdir()
+            with self.assertRaises(Blocker):
+                retain_kernel_attempt(source, destination)
+            (source / KERNEL_ATTEMPT_LOCK).write_bytes(b"")
+            with self.assertRaises(Blocker) as lock_only:
+                retain_kernel_attempt(source, destination)
+            self.assertIn("no files", str(lock_only.exception))
+            for name in ("terminal.json", "attempt-material.json", "profile.json", "runtime-notes"):
+                (source / name).write_bytes(name.encode() + b"\x00\x90\n")
+            (source / KERNEL_ATTEMPT_PENDING).write_bytes(b"{}")
+            with self.assertRaises(Blocker) as pending:
+                retain_kernel_attempt(source, destination)
+            self.assertIn("pending", str(pending.exception))
+            (source / KERNEL_ATTEMPT_PENDING).unlink()
+            # A subdirectory is not a shape the tool writes.
+            (source / "nested").mkdir()
+            with self.assertRaises(Blocker):
+                retain_kernel_attempt(source, destination)
+            (source / "nested").rmdir()
+            self.assertFalse(destination.exists())
+            copied = retain_kernel_attempt(source, destination)
+            self.assertEqual(copied, ["attempt-material.json", "profile.json", "runtime-notes", "terminal.json"])
+            self.assertEqual(sorted(p.name for p in destination.iterdir()), copied)
+            for name in copied:
+                self.assertEqual((destination / name).read_bytes(), (source / name).read_bytes())
+            self.assertFalse((destination / KERNEL_ATTEMPT_LOCK).exists())
+            # Never into an existing directory: a second retention is a defect.
+            with self.assertRaises(FileExistsError):
+                retain_kernel_attempt(source, destination)
 
     def test_b6_descriptor_names_each_subject_s_own_attestation_chain(self):
         attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
