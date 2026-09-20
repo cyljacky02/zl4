@@ -1573,6 +1573,18 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// false` and `acceptance: "not-established"` on every terminal it can write,
 /// so the verifier can never reach `present`. Recording that here is what
 /// stops a forged result from citing its name and version to authorize one.
+///
+/// B6 is registered the same way and for a parallel reason.
+/// `validation_b6.zig` replays the creator-thread attestation chain: the
+/// owned-startup transcript, the live user-namespace handle read inside the
+/// setup stop, the signed reference's own structure and its binding to that
+/// exact task incarnation, and the topology digest the reference hashes. But
+/// §6's third leg is an *independently authenticated* host reference, and
+/// `host_reference.py` never retains the operator-provisioned key -- retaining
+/// it would let any holder of the row forge the attestation -- so no analyzer
+/// re-reading the frozen inventory has a trust path to the signature. The
+/// chain is therefore refused with `authentication_gap` after everything else
+/// has passed, and `present` is unreachable.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
@@ -1582,6 +1594,7 @@ pub const production_verifiers = [_]Verifier{
     .{ .key = .a5_cpu_attribution, .name = "a5.cpu_attribution", .version = 1, .verify = &@import("validation_a5.zig").verifyCpuAttribution, .requires_context = true },
     .{ .key = .a5_component_health, .name = "a5.component_health", .version = 1, .verify = &@import("validation_a5.zig").verifyComponentHealth, .requires_context = true },
     .{ .key = .a2_charged_pages, .name = "a2.charged_pages", .version = 1, .verify = &@import("validation_a2.zig").verify, .requires_context = true, .admits_present = false },
+    .{ .key = .b6_creator_attestation, .name = "b6.creator_attestation", .version = 1, .verify = &@import("validation_b6.zig").verify, .requires_context = true, .admits_present = false },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -3016,12 +3029,13 @@ test "completeness: every predeclared A8 generator is required and verified on i
     try t.expectError(error.DuplicateRequirement, assess(t.allocator, m, &.{gen0}));
 }
 
-// A1, A3 and A4 are no longer reserved: each has a replaying verifier. None of
-// them can be admitted from the completeness pass alone, which has no validated
-// attempt context, so they belong in this matrix as unverifiable keys. A2 also
-// has a registered verifier now, but one that admits nothing while §3's probe
-// is unqualified. The keys with no verifier at all here are A5 (both), A6, B6
-// and B7.
+// A1, A3, A4, A5 (both keys) and A6 are no longer reserved: each has a
+// replaying verifier. None of them can be admitted from the completeness pass
+// alone, which has no validated attempt context, so they belong in this matrix
+// as unverifiable keys. A2 and B6 also have registered verifiers now, but ones
+// that admit nothing -- A2 while §3's account/release probe is unqualified, B6
+// because §6's host reference is authenticated by an operator key that is never
+// retained with the row. **B7 is the only key here with no verifier at all.**
 test "completeness: a key can be present only through a registered production verifier; reserved keys reach present only via a test-only mock" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);

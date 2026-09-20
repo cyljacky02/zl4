@@ -94,7 +94,8 @@ RESERVED_ACTOR_IDS = {"collector", "archive", "recovery-broker", "perf", "recove
                       "collector-health-source", "health-source", "creator-source", "request-source",
                       "cpu-intervals", "health-intervals", "creator-joins", "gaps", "request-joins",
                       "host-topology", "host-reference-request", "host-reference-response",
-                      "reference-context", "host-reference", "attestor"}
+                      "reference-context", "host-reference", "attestor",
+                      "replacement-startup", "replacement-release", "replacement-reference"}
 RESERVED_ACTOR_PREFIXES = ("worker-", "rr-source-", "live-", "stream-")
 HEX = set("0123456789abcdef")
 # Runner-side timeline artifacts carry CLOCK_MONOTONIC nanoseconds.
@@ -886,6 +887,28 @@ A2_SOURCES = ("terminal.json", "attempt-material.json", "child-ledger-result.jso
 # CLOCK_MONOTONIC observation times. Stated here rather than taken from the
 # `.json` suffix, as the A5 descriptor's domain is.
 A2_SOURCE_DOMAINS = ("none", "monotonic", "monotonic")
+B6_DESCRIPTOR = "b6-attestation.json"
+B6_SCHEMA = "zl4-b6-attestation"
+B6_KEY = "b6.creator_attestation"
+# The directory a replacement incarnation's own attestation session writes
+# into. `reference_session.prepare` and `request_attestation` fix the file
+# names, so a second session needs a second directory rather than a second set
+# of names; the original proxy's session writes the same names at the output
+# root. Nothing here copies the original's reference: §6's binding is to one
+# task incarnation, and a replacement is a different one.
+B6_REPLACEMENT_DIR = "replacement-reference"
+# The creator capture, the signed reference, the retained collection context
+# and the unsigned topology the reference's provenance hashes. The first is
+# the startup observation itself for an original proxy and the replacement's
+# startup document for a replacement incarnation; both carry the same
+# `zl4-owned-creator-ptrace` capture, and the verifier reads which is which
+# off the producer's own schema tag.
+B6_SOURCES = ("host-reference.json", "reference-context.json", "host-topology.json")
+B6_CAPTURES = {"original": "creator-observation.json", "replacement": "replacement-startup.json"}
+# Every file the B6 descriptor may name at the output root. All of them are
+# bracketed CLOCK_MONOTONIC observations, which the `.json` suffix rule cannot
+# say, so their domain is stated beside the descriptor rather than inferred.
+B6_MONOTONIC = frozenset(B6_SOURCES) | frozenset(B6_CAPTURES.values())
 
 
 def fin_pair(plan):
@@ -1094,6 +1117,106 @@ def a2_accounting_descriptor(output, plan, attempt, required_evidence):
             "child_ledger": refs[2]}
 
 
+def b6_subjects(required_evidence):
+    """The actors a required B6 row names, in the order the row names them."""
+    subjects = []
+    for row in required_evidence:
+        if row["key"] == B6_KEY and row["subject_actor_id"] not in subjects:
+            subjects.append(row["subject_actor_id"])
+    return subjects
+
+
+def b6_chain_files(plan, subject):
+    """The four files of one subject's attestation chain, or None for an actor with none.
+
+    The original proxy's creator thread is observed by `creator-observation.json`
+    and attested by the session at the output root; a replacement incarnation's
+    by `replacement-startup.json` and the session under `replacement-reference/`,
+    acquired inside that incarnation's own gated startup window. No other actor
+    creates a ring, so no other actor has a creator thread to attest.
+
+    The two sessions never share a file. §6 binds an authenticated reference to
+    one task incarnation, so a replacement cannot be attested by the original's
+    reference and is not offered it here.
+    """
+    proxy = next(a for a in plan["actors"] if a["role"] == "proxy")
+    if subject == proxy["actor_id"]:
+        capture_name, directory = B6_CAPTURES["original"], Path(".")
+    elif subject == proxy["actor_id"] + REPLACEMENT_SUFFIX:
+        capture_name, directory = B6_CAPTURES["replacement"], Path(B6_REPLACEMENT_DIR)
+    else:
+        return None
+    return [Path(capture_name)] + [directory / name for name in B6_SOURCES]
+
+
+def b6_attestation_descriptor(output, plan, attempt, required_evidence):
+    """The collector's B6 descriptor over each subject's own attestation chain.
+
+    It names four files per subject exactly as they were frozen, so the
+    analyzer resolves them inside the collected inventory instead of trusting
+    this file. It asserts nothing about namespace membership: the typed
+    verifier replays the owned-startup transcript, the live handle read inside
+    the setup stop, the signed reference's own structure and its binding to
+    that exact task incarnation, and then refuses, because the reference is
+    authenticated only by an operator-provisioned key that is deliberately
+    never retained with the row. The four files stay keyless raw evidence.
+
+    A row that requires no B6 key gets no descriptor. **A row that requires
+    one and retained no attestation session at all also gets no descriptor,
+    and that is not a blocker**, for the same reason A2's missing kernel
+    attempt is not: the trust root is an operator-provisioned signer supplied
+    from outside this harness, and an acquisition run without one is a
+    documented environment condition that
+    `validation_manifest.zig::absentReason` already answers with
+    `provenance.creator_attestation_unavailable`, an unestablished-class code.
+    Raising here would convert that into an aborted attempt.
+
+    A partial retention does raise, in either of its two forms: a subject
+    whose chain is half-written, or one subject attested while another
+    required subject was not. Both are a collector that started a session it
+    did not finish, which is a different thing from never having one.
+    """
+    subjects = b6_subjects(required_evidence)
+    if not subjects:
+        return None
+    chains, unattested = [], []
+    for subject in subjects:
+        files = b6_chain_files(plan, subject)
+        if files is None:
+            raise Blocker("zl4.issue77.provenance.creator_attestation_unavailable",
+                          "the row requires b6.creator_attestation for an actor that creates no ring",
+                          evidence_key=B6_KEY, actor_id=subject)
+        present = [f for f in files if (output / f).is_file()]
+        if not present:
+            unattested.append(subject)
+        elif len(present) != len(files):
+            missing = [str(f).replace("\\", "/") for f in files if f not in present]
+            raise Blocker("zl4.issue77.harness.collector_not_armed",
+                          "a retained creator attestation chain is incomplete: " + ", ".join(missing),
+                          collector="b6.creator_attestation", actor_id=subject)
+        else:
+            chains.append((subject, files))
+    if not chains:
+        return None
+    if unattested:
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "a required B6 subject was not attested while another was: " + ", ".join(unattested),
+                      collector="b6.creator_attestation", actor_id=unattested[0])
+    entries = []
+    for subject, files in chains:
+        refs = []
+        for relative in files:
+            path = output / relative
+            producer, subject_ids, domain, role, keys = artifact_metadata(relative, plan, {})
+            refs.append(attempt_store.artifact_ref("raw/" + attempt_store.raw_name(relative),
+                                                   path.stat().st_size, digest(path),
+                                                   producer, subject_ids, domain, role, keys))
+        entries.append({"subject_actor_id": subject, "creator_capture": refs[0],
+                        "reference": refs[1], "collection_context": refs[2], "topology": refs[3]})
+    return {"schema": B6_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+            "attempt": attempt.as_dict(), "subjects": entries}
+
+
 def artifact_metadata(relative, plan, rr_evidence):
     """Producer, subjects, clock domain, role and keys for one runner output.
 
@@ -1150,6 +1273,29 @@ def artifact_metadata(relative, plan, rr_evidence):
         # is timing-dependent, and a `none` domain would refuse it on
         # `provenance.clock_domain_mismatch` before any verifier ran.
         return "collector", a2_subjects(row_required_evidence(plan)), "monotonic", "evidence", [A2_KEY]
+    if text == B6_DESCRIPTOR:
+        # The collector's B6 descriptor over each subject's attestation chain.
+        # `b6.creator_attestation` is not timing-dependent, so no clock domain
+        # is forced on it and none is claimed: the descriptor carries no
+        # observation of its own, only references to four that do.
+        return "collector", b6_subjects(row_required_evidence(plan)), "none", "evidence", [B6_KEY]
+    if text in B6_MONOTONIC:
+        # The original proxy's creator capture and its attestation session.
+        # The collector wrote all four and is their subject; which thread they
+        # describe is inside them, and the verifier reads it there rather than
+        # inferring it from a file name. The domain is stated rather than taken
+        # from the `.json` suffix: every one of these documents is a bracketed
+        # CLOCK_MONOTONIC observation, and `none` would be untrue of it.
+        return "collector", ["collector"], "monotonic", "evidence", []
+    if first == B6_REPLACEMENT_DIR:
+        # A replacement incarnation's own attestation session. Files beyond the
+        # three the descriptor names -- the request, the offered response, the
+        # operator adapter's streams -- stay keyless raw evidence under the
+        # same provenance, with whatever domain the suffix rule can honestly
+        # say about them.
+        entry = text.split("/")[1] if "/" in text else ""
+        stated = "monotonic" if entry in B6_SOURCES else monotonic
+        return "collector", ["collector"], stated, "evidence", []
     if first == A2_ARCHIVE:
         # The retained attempt's own files. The collector retained them; it did
         # not author them, and this record says nothing about who did --
@@ -1540,7 +1686,10 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     proxy_identity = {}
     recovery = {"thread": None, "result": None, "error": None, "spec": None, "precheck": None,
                 'triggered': False, 'go': threading.Event(), 'cancel': threading.Event(),
-                'ready': threading.Event(), 'launcher': None, 'ledger': None, 'ledger_observed': False}
+                'ready': threading.Event(), 'launcher': None, 'ledger': None, 'ledger_observed': False,
+                # The replacement incarnation's own authenticated reference and
+                # the collection context it was taken in. Never the original's.
+                'reference': None, 'context': None}
     warmup = bytes.fromhex(plan["warmup_hex"])
     warmup_verified = {"value": False}
     root = str(Path(validation["root"]).resolve())
@@ -1654,6 +1803,27 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                              {"operation": operation, "precheck": precheck, "old_run_id": proxy_identity["run_id"].hex(),
                               "replacement_argv": recovery["argv"], "deadlines": deadlines.__dict__})
 
+    def acquire_replacement_reference(pid, observation):
+        """Run a fresh attestation session against the replacement's creator thread.
+
+        Same producer path as the original proxy's, in its own directory so
+        the two sessions' fixed file names cannot collide and neither can be
+        read as the other. Errors propagate: a session that cannot complete
+        leaves the key absent, and nothing here converts that into a chain.
+        """
+        if attestor is None or verifier is None:
+            raise ValueError("operator attestation adapter and verifier required with namespace FD")
+        tids = {a['identity']['tid'] for a in observation['attempts']}
+        if len(tids) != 1:
+            raise ValueError('replacement creator attestation needs exactly one observed creator')
+        directory = output / B6_REPLACEMENT_DIR
+        directory.mkdir(mode=0o700)
+        request = prepare(directory, host_reference_fd=host_reference_fd, target_pid=pid,
+                          target_tid=next(iter(tids)), run_id=session.attempt.run_id,
+                          attempt_id=session.attempt.render())
+        recovery['reference'], recovery['context'] = request_attestation(directory, request, attestor, verifier)
+        capture.sync_directory(output)
+
     def prearm_recovery():
         def body():
             recovery['ready'].set()
@@ -1694,6 +1864,18 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                         recovery['ledger'].observed(report_path, proof, identities)
                         recovery['ledger_observed'] = True
                         recovery['startup_proof'] = proof
+                        # The replacement's own authenticated reference, taken
+                        # inside its own gated startup window and before the
+                        # release below. The window is the only time this
+                        # incarnation's creator thread is both alive and
+                        # stopped, which is what section 6's leg 2 requires,
+                        # and the original proxy's reference cannot stand in:
+                        # an authenticated binding names one task incarnation.
+                        # An acquisition run without an operator attestation
+                        # adapter simply has no session, and the key stays
+                        # absent rather than borrowing one.
+                        if host_reference_fd is not None:
+                            acquire_replacement_reference(remote.pid, observation)
                         remote.release()
                         released = remote.wait_gate_released(timeout=max(0,
                             min(5, (envelope.deadline_ns - time.monotonic_ns()) / 1e9)))
@@ -2056,6 +2238,9 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         accounting_descriptor = a2_accounting_descriptor(output, plan, session.attempt, required)
         if accounting_descriptor is not None:
             capture.durable_json(output / A2_DESCRIPTOR, accounting_descriptor)
+        attestation_descriptor = b6_attestation_descriptor(output, plan, session.attempt, required)
+        if attestation_descriptor is not None:
+            capture.durable_json(output / B6_DESCRIPTOR, attestation_descriptor)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)

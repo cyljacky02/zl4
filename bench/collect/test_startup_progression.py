@@ -1,4 +1,5 @@
 """Portable owned-startup protocol fixtures through the public OS seam."""
+import json
 import unittest
 
 from creator_observer import (StartupObservation, StartupOS, StartupWait, Session,
@@ -243,6 +244,127 @@ class StartupProgressionTests(unittest.TestCase):
         startup = self.begin(os)
         self.assert_failed(startup, os, 'inventory disagrees')
         self.assertFalse(any(c[:2] == ('ptrace', DETACH) for c in os.calls))
+
+
+class CreatorCaptureSize(unittest.TestCase):
+    """The bytes a retained creator capture actually occupies.
+
+    `bench/validation_b6.zig` reads `creator-observation.json` through a
+    bounded window and refuses anything larger rather than judging a prefix.
+    Its `measured_capture_bytes` and `measured_capture_bytes_64` constants are
+    the two figures asserted below, produced here by the producer's own
+    `StartupObservation` orchestration driven through its public `StartupOS`
+    seam and serialized exactly as `capture.durable_json` writes it. They are
+    measurements of that orchestration and not of a live host: the procfs
+    texts come from this seam at plausible Linux sizes rather than from a
+    running kernel, which is why the window is sized against the producer's
+    own structural bounds as well as against these two numbers.
+    """
+
+    # /proc/<pid>/status on 6.x is roughly 1.3 KiB and /proc/<pid>/stat about
+    # 330 bytes. `creator_observer._startup_text` bounds each at 8192.
+    STATUS = '\n'.join('Field%02d:\t%s' % (i, '0' * 20) for i in range(45)) + '\n'
+    STAT = '1234 (zl4) S 1 1234 1234 0 -1 4194560 ' + ' '.join(str(i) for i in range(45)) + '\n'
+
+    class Seam(StartupOS):
+        """One main thread, `workers` cloned worker threads, `setups` each."""
+
+        def __init__(self, outer, workers, setups):
+            self.outer, self.now, self.current, self.ack = outer, 100, None, b'R'
+            self.tids = [10] + [11 + i for i in range(workers)]
+            self.events = [(10, StartupWait(10, 'stop', STARTUP_STOP), None),
+                           (10, StartupWait(10, 'stop', SIGTRAP, 4), None)]
+            for index in range(workers):
+                tid = 11 + index
+                self.events.append((10, StartupWait(10, 'stop', SIGTRAP, 3), None))
+                self.events.append((tid, StartupWait(tid, 'stop', STARTUP_STOP), None))
+            for index in range(workers):
+                tid = 11 + index
+                for _ in range(setups):
+                    self.events.append((tid, StartupWait(tid, 'stop', SIGTRAP | 0x80), (1, 425, [0] * 6)))
+                    self.events.append((tid, StartupWait(tid, 'stop', SIGTRAP | 0x80), (2, 7, None)))
+            # The gate acknowledgement, and then the group stop every thread
+            # delivers before the parked inventory is taken. These are held
+            # back until every setup has been observed, which is the order the
+            # protocol itself enforces.
+            self.later = [(10, StartupWait(10, 'stop', SIGTRAP | 0x80), (1, 1, [20, 0, 1, 0, 0, 0])),
+                          (10, StartupWait(10, 'stop', SIGTRAP | 0x80), (2, 1, None))]
+            self.later.extend((11 + i, StartupWait(11 + i, 'stop', STARTUP_STOP), None)
+                              for i in range(workers))
+            self.children = [11 + i for i in range(workers)]
+
+        def event_child(self, tid):
+            return self.children.pop(0)
+
+        def monotonic_ns(self):
+            self.now += 1
+            return self.now
+
+        def spawn(self, argv, fds, capture, evidence_dir, before_exec, stdout_fd, stderr_fd):
+            return Session(10, 21, fds, capture, evidence_dir), 20
+
+        def wait_status(self, tid):
+            if self.events:
+                for index, (owner, status, current) in enumerate(self.events):
+                    if owner == tid:
+                        self.events.pop(index)
+                        self.current = current
+                        return status
+                return None
+            if not self.later or self.later[0][0] != tid:
+                return None
+            _, status, self.current = self.later.pop(0)
+            return status
+
+        def syscall(self, tid):
+            return self.current
+
+        def ptrace(self, request, tid, address=0, data=0):
+            pass
+
+        def signal(self, tid, sig):
+            pass
+
+        def task_ids(self, pid):
+            return self.tids
+
+        def observe(self, pid, tid, fds):
+            return {'identity': {'boot_id': '5f1b6c2e-0000-4000-8000-000000000001',
+                                 'procfs_ns': {'device': 4, 'inode': 4026531836},
+                                 'tgid': pid, 'tid': tid, 'start_ticks': 5551234},
+                    'before_ns': self.monotonic_ns(), 'after_ns': self.monotonic_ns(),
+                    'user_ns': {'device': 4, 'inode': 4026531837, 'retained_handle': True},
+                    'status': self.outer.STATUS, 'stat_before': self.outer.STAT,
+                    'stat_after': self.outer.STAT}
+
+        def read_ack(self, gate):
+            return self.ack
+
+        def close(self, session):
+            session.close()
+
+    def retained_bytes(self, workers, setups):
+        seam = self.Seam(self, workers, setups)
+        startup = StartupObservation.begin(['fixture'], expected_setups=workers * setups,
+                                           adapter=seam)
+        self.addCleanup(startup.close)
+        startup.permit_exec()
+        for _ in range(40000):
+            if startup.advance() == 'ready':
+                break
+        self.assertEqual(startup.state, 'ready')
+        capture = startup.take_session().capture
+        self.assertTrue(capture['inventory_complete'])
+        # Exactly the bytes `capture.durable_json` writes for this document.
+        return len((json.dumps(capture, sort_keys=True, indent=2) + '\n').encode('utf-8'))
+
+    def test_the_two_figures_validation_b6_zig_sizes_its_window_against(self):
+        # `measured_capture_bytes`: the one-worker proxy the contract's fixed
+        # validation profile declares.
+        self.assertEqual(self.retained_bytes(1, 1), 15667)
+        # `measured_capture_bytes_64`: the same shape at 64 workers, still an
+        # order of magnitude inside the verifier's 1 MiB window.
+        self.assertEqual(self.retained_bytes(64, 1), 592923)
 
 
 if __name__ == '__main__':

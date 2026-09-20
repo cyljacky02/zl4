@@ -476,8 +476,8 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. B6 and B7 remain reserved. A2 now has a
-registered verifier that admits nothing (below), so it too cannot become
+`present` under version 1 is rejected. B7 remains reserved. A2 and B6 now have
+registered verifiers that admit nothing (below), so neither can become
 `present` in production.
 
 ### A6: the history that survives the stop, replayed out of the archive
@@ -812,6 +812,168 @@ this key establish different things and neither substitutes for the other. The
 non-applicability is recorded here because independent review asked for it to
 be stated rather than inferred from silence.
 
+### B6: the creator thread's chain is replayed, and then refused for its authentication
+
+`b6.creator_attestation` has a typed verifier, `bench/validation_b6.zig`, and
+it is registered with **`admits_present = false`**. As with A2, that flag is a
+statement about the evidence rather than about the verifier, but the reason is
+different and it is structural. §6's amended chain has three legs -- the
+creator-thread setup snapshot with its TID, that thread's user-namespace
+handle read live by the external collector and correlated to the snapshot, and
+an **independently authenticated** reference for the host's initial user
+namespace. The third leg's authentication comes only from an
+operator-provisioned signer/verifier adapter, and
+`bench/collect/host_reference.py` is explicit that the key is never copied
+into the artifact and that anyone holding it can attest. Retaining it with the
+row would let any holder of the row forge the attestation, so it is
+deliberately not retained -- and an analyzer re-reading the frozen inventory
+therefore has **no trust path to the signature at all**. The collector's own
+statement that it authenticated the reference is a verdict the producer
+derived, and reading it would be reading a self-reported aggregate. Leg 3 is
+unestablished offline for every artifact this verifier can be handed, so
+`present` is unreachable, and recording that in the registry is what stops a
+forged result from citing its name and version to authorize one.
+
+**It is not a scaffold.** A row requiring the key publishes one collector
+descriptor, `b6-attestation.json`, carrying one chain per subject over four
+files that subject's own attestation session retained: the creator capture
+(`creator-observation.json`, or `replacement-startup.json` for a replacement
+incarnation, whose `creator_observation` member is the same document), the
+signed `host-reference.json`, the retained `reference-context.json` and the
+unsigned `host-topology.json`. Those four stay keyless raw evidence, as the
+FIN exports do under A3, the archive files under A6, the interval journals
+under A5 and the accounting attempt's three files under A2; only the
+descriptor claims the key. The verifier then restates
+`creator_observer.matched_observation`'s transcript grammar over the capture,
+`host_reference._payload`'s and `reference_matches`'s rules over the signed
+reference and the independently retained context, and
+`reference_session.authenticate_response`'s namespace equality between the
+signed reference and the handle the collector actually held; and it checks the
+producer's own hash chain, `provenance.topology_sha256` against the topology
+reference's collected digest. A capture whose bracket, ordering, owner or
+namespace-read record contradicts the producer's own grammar, a reference
+whose validity window is empty or longer than the 120 seconds the producer
+bounds it to, a context whose binding is not the signed one, or a topology
+that does not decompose to the device pair the reference names, is `malformed`
+on its own evidence. Every rule was mutation-run: the verifier was mutated one
+rule at a time and each mutation required to fail at least one test. Two rules
+survive that and are recorded in the source as second barriers with no natural
+input -- the empty-validity test, which no observation can reach past the
+ordering rule after it and which also guards the window subtraction from
+underflow, and the descriptor-names-itself test, which the source-role rule
+already covers.
+
+**The binding that is the standing gap, in its exact form.** The reference's
+`binding.subject` is a five-field task incarnation, and it must be the creator
+thread this capture observed -- boot, procfs view, TGID, TID and start ticks.
+A reference acquired for one incarnation therefore cannot attest another, and
+**the original proxy's reference cannot attest a replacement**: that is
+`attestation_binding_gap`, refused rather than credited, and it is covered by
+a mutation on each of the three identity fields that can differ. The collector
+half now closes the other side of that gap: a replacement incarnation runs its
+**own** attestation session, inside its own gated startup window -- the only
+interval in which that incarnation's creator thread is both alive and stopped,
+which is what leg 2 requires -- writing into `replacement-reference/` so the
+two sessions' fixed file names cannot collide. The descriptor pairs each
+subject with its own four files, and the verifier refuses any descriptor in
+which two subjects share one, so a copied reference cannot be routed at all.
+
+**Whose creator thread this is.** A2's rule generalises and B6 sharpens it:
+evidence scoped to a process that is not the judged subject establishes
+nothing for that subject, **and for B6 the subject is the thread**. The
+capture's owned process must be the subject actor's armed PID, the creator TID
+must be one the arming record attributes to that actor, the boot must be this
+host's, and the actor's observed executable must resolve
+(`resolveExecutable`); otherwise `subject_scope_gap` or `binary_binding_gap`.
+**An actor the arming record does not attribute at all is
+`subject_unarmed_gap`**, and today that is the standing case for a replacement
+incarnation: §2 does not rewrite arming after the swap, and the concrete
+replacement binding is appended to the incarnation ledger instead. Reading
+that ledger here is **the first work owed on this key**, and it is deliberately
+not done inside this tranche: it would add a seventh copy of the
+restated-producer-grammar drift class to reach the same terminal refusal,
+which is cost without verdict value -- the same reasoning, and the same
+standing rule, as A2's untouched event algebra. The refusal is reached only
+after the replacement's whole chain has been validated, so the replacement
+session's evidence is exercised rather than skipped.
+
+The refusals are ordered and each is precise: provenance and descriptor shape,
+then the transcript and document grammar, then the producer's hash chain, then
+this attempt's identity, then `attestation_binding_gap`, then
+`handle_correlation_gap` when the collector's two live reads of the same
+thread's handle disagree, then `subject_unarmed_gap` / `binary_binding_gap` /
+`subject_scope_gap`, then `namespace_unmatched_gap` when the creator's handle
+is not the namespace the reference names, and finally `authentication_gap`,
+which is the honest terminal outcome for a complete, correlated,
+subject-scoped chain and is reached only after everything above it passed.
+`namespace_unmatched_gap` is **not** reported as an established negative:
+without an authenticated reference, neither a match nor a mismatch establishes
+anything about initial-namespace membership, and the two are distinguished
+only because a chain that does not correlate is a different condition from one
+that does.
+
+**ADR-0025 is directly load-bearing here**, unlike for A2. It rules that there
+is no accounting-bypass Boolean, that a refused namespace-parent query is a
+*resolved* observation and **not** membership, and that the thread which
+created the ring is the load-bearing subject at the setup seam. This verifier
+reads no parent chain, derives no bypass Boolean, observes no
+`ns_capable_noaudit()` result or security-hook outcome, and reports nothing
+about membership in either direction -- which is also what §6 says a *positive*
+chain would be: conditional capability evidence.
+
+**What a refusal does not do is believe a narrative.** The reference's three
+`observation` texts and six `provenance` fields are §6's required retained
+record of why the collector's procfs view is the host's. They are required to
+be present and bounded; they are not parsed, scored or believed. PID 1 as seen
+from the collector's procfs identifies that view and nothing else, which is
+why the reference namespace is an operator-supplied handle rather than
+anything this chain discovers. The binding's `challenge` is checked for the
+producer's format and for equality across the documents that carry it;
+`host_reference.py` states that challenge uniqueness across captures is the
+caller's responsibility, and no retained field can settle freshness, so it is
+checked because an unchecked declaration is worse and not because it
+authenticates anything.
+
+**Windows and bounds.** Five bounded windows -- 16 KiB descriptor, 1 MiB
+capture, 256 KiB reference, 64 KiB context, 256 KiB topology -- each reporting
+`source_bound_gap` rather than judging a truncated prefix. The capture window
+is sized against captures produced by the producer's own `StartupObservation`
+orchestration driven through its public `StartupOS` seam: 15,667 bytes for the
+one-worker proxy the contract's fixed profile declares, and 592,923 bytes at
+64 workers. **Both figures are reproduced and asserted by that orchestration**
+in `bench/collect/test_startup_progression.py::CreatorCaptureSize`, which
+drives `StartupObservation` through the seam and serializes the capture the
+way `capture.durable_json` writes it, so neither is a number a future reader
+must take on trust. Those procfs texts are the seam's rather than a live
+host's, so the window is also sized against the producer's own structural bounds -- at
+most 1025 parked threads, 65,536 transcript rows, 60,000 bytes per row, 8,192
+bytes per retained procfs text and 64 declared setups. The 64-worker figure is
+exercised against the window by a fixture built past it rather than only
+stated. **The topology window is the consumer's bound and not the
+producer's**: `observe_host_reference` bounds neither `status` nor
+`mountinfo`, so a host with a large mount table can exceed it and is then
+reported rather than judged.
+
+**The collector half refuses to invent a trust root.** A row that requires B6
+and ran without an operator attestation adapter retained no session at all, so
+no descriptor is published and the key stays `absent` with
+`provenance.creator_attestation_unavailable`, the unestablished-class code
+`absentReason` already carries for exactly this condition. That is the same
+choice A2's collector half makes about §3's external probe and for the same
+reason: raising would convert a documented environment condition into an
+aborted attempt. A **partially** retained session raises, in either of its two
+forms -- a subject whose four files are incomplete, or one required subject
+attested while another was not. A row that requires the key for an actor that
+creates no ring raises too: that is evidence which cannot exist, not evidence
+that is missing.
+
+**Nothing here has executed on Linux, and no creator thread has been attested
+by anything.** No acquisition has run with an operator attestation adapter, and
+no replacement-specific reference has been acquired on a host; the chain,
+grammar and correlation passes are covered by fixtures built in the producers'
+own document shapes. §6's chain remains unestablished in practice under §8, and
+no cell whose meaning depends on the accounting bypass is promoted by this key.
+
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
 attempt froze them, and both exports are registered as their own producer's
@@ -866,8 +1028,12 @@ before releasing the replacement gate. Actual release publication is separate.
 These operations do not renew the attempt envelope. Creator source routing now
 re-reads bounded startup prefixes through each final archive receipt and scopes
 snapshot IDs by actual stream; a replacement cannot reuse the original creator's
-authenticated host-reference binding. Native startup/terminal CPU edges and
-replacement-specific authenticated reference acquisition remain unestablished.
+authenticated host-reference binding. **Replacement-specific authenticated
+reference acquisition now exists**: a replacement incarnation runs its own
+attestation session inside its own gated startup window, into
+`replacement-reference/`, and the B6 section above records what that chain
+establishes and what it does not. It has never run on a host. Native
+startup/terminal CPU edges remain unestablished.
 
 This continuation is not overall offline-gate clearance. The review that was
 owed here -- startup, creator routing and their integration, after the creator
@@ -1421,8 +1587,36 @@ version-matched account/release probe that `bench/kernel` states it does not
 have. Adding a sixth copy of this drift class to compute totals that cannot be
 admitted would be cost without verdict value. **It is the first work owed on
 this key when a live-qualified probe exists**, and until then no aggregate the
-producer derived is read at all -- not even to report it. Same standing rule:
-consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
+producer derived is read at all -- not even to report it. **A sixth instance**
+was added with B6: `bench/validation_b6.zig` restates
+`creator_observer.matched_observation`'s transcript grammar,
+`host_reference._payload`'s and `reference_matches`'s structural and context
+rules, and `reference_session.authenticate_response`'s namespace equality.
+Those are the producer's own consumers, run before the inventory was frozen
+and not published in it. **It restates less of each, and the differences are
+these.** Against `matched_observation`: the Zig side checks the capture's
+completion flags, the dense non-decreasing transcript, the terminal
+`detach-complete`, the per-attempt four-row bracket with its kinds, owners and
+ordering, the single intervening syscall-exit stop, the namespace read's exact
+key set and its bracketing inside the stop, the read-to-attempt identity
+equality, the owned-process rule and the per-thread attempt numbering; it does
+**not** re-derive the attempt's syscall result against a caller-supplied
+native `perf` pair, because that join is `creator.py`'s against a separate
+capture and §6's leg 1 is the snapshot and its TID rather than the ring the
+setup returned. Against `_payload` and `validate_binding`: the restatement is
+complete for every field the chain rests on -- the bounded narratives, the
+challenge format, the five-field identities, the collector/subject boot and
+procfs agreement, the bounded validity window and the observation inside it --
+and `reference_matches`'s time rule is restated against the independently
+retained collection context. Against `authenticate_response`: the Zig side
+restates the `native_device` decomposition and the inode equality between the
+signed reference and the handle the collector held, and does **not** restate
+the response's own read bound or the adapter invocation, which are collection
+steps with no frozen counterpart. **`host_reference.verify`'s signature check
+is not restated at all**, and that is the key's whole verdict rather than an
+omission: the operator-provisioned key is deliberately never retained, so the
+analyzer cannot perform that check for any artifact and refuses instead. Same
+standing rule: consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
 restated: the analyzer also drives `evidence.OccupancyTracker` over every
 record and requires no invalid ownership event and an empty final buffer set.
 That census is §2's arena headroom obligation, it allocates, and it is neither
@@ -1438,9 +1632,9 @@ traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
 A2, B6 and B7
-cannot become `present` in production -- B6 and B7 because they have no
-verifier, A2 because the one it has is registered with `admits_present =
-false`. Offering any key without a typed A7
+cannot become `present` in production -- B7 because it has no verifier, A2 and
+B6 because the ones they have are registered with `admits_present = false`.
+Offering any key without a typed A7
 verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
 also how a verifier that cannot establish its contract reports its precise
 admission gap; environment-side unavailability retains its specific
@@ -1461,8 +1655,12 @@ per-flow join raised it. A6 added five more gap strings that land there
 (`history_incomplete_gap`, `producer_loss_gap`, `obligation_bound_gap`,
 `connection_bound_gap`, `scope_text_gap`), A5 four more
 (`health_uncovered_gap`, `no_component_gap`, `thread_bound_gap`,
-`extent_bound_gap`) and A2 four more (`qualification_gap`,
-`attempt_incomplete_gap`, `subject_scope_gap`, `source_bound_gap`), so the
+`extent_bound_gap`), A2 four more (`qualification_gap`,
+`attempt_incomplete_gap`, `subject_scope_gap`, `source_bound_gap`) and B6
+seven more (`authentication_gap`, `attestation_binding_gap`,
+`handle_correlation_gap`, `namespace_unmatched_gap`, `subject_unarmed_gap`,
+`subject_scope_gap` and its own `binary_binding_gap`, whose text names the B6
+subject and so is a different string from A2's), so the
 repair is worth more than when it was first
 recorded. **A5's case is the sharpest yet**: ADR-0027 states that missing
 component-health evidence is `unestablished`, and the mapping classes its
@@ -1472,7 +1670,10 @@ text, for every verifier at once. A2 lands in the same place from a different
 direction: §3 says plainly that charged pages which cannot be armed are
 missing, which is unestablished, and every one of its four refusals is classed
 `invalid` by this mapping. It is the same one repair, still owed, and still not
-made inside one key's tranche.
+made inside one key's tranche. **B6 is the sharpest case of all**, because §6
+says in terms that a break in the attestation chain makes the dependent cells
+`unestablished`, and the offline authentication refusal is precisely such a
+break; the mapping classes it `invalid`. Same one repair, still owed.
 
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
@@ -2699,8 +2900,11 @@ mode-wide generator/deadline records,
 and complete per-row lifecycle reconciliation remain unimplemented;
 manifest/milestone capture and per-attempt verdict classification now run
 through the A7 store (above). A8 and A3 have registered typed production
-verifiers, as do A1, A4, A5 (both keys) and A6; A2 has one that admits nothing
-while §3's account/release probe is unqualified. Registration is not capability. The strict FIN/EOF admission and its
+verifiers, as do A1, A4, A5 (both keys) and A6; A2 and B6 have ones that admit
+nothing -- A2 while §3's account/release probe is unqualified, B6 because §6's
+authenticated host reference is signed by an operator key that is deliberately
+never retained with the row, so no analyzer can authenticate it offline. B7
+remains the only key with no verifier at all. Registration is not capability. The strict FIN/EOF admission and its
 collector descriptor exist but have never run against a live FIN row, so A3 is
 `unestablished` in practice under §8, and A3 admits each side from that
 producer's own export rather than from an independent observation of the wire.

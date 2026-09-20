@@ -13,7 +13,8 @@ from attempt_store import AttemptId
 from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
                     await_readiness, live_history_descriptor, a5_coverage_descriptor,
                     a2_accounting_descriptor, row_required_evidence, A5_SOURCES,
-                    A2_ARCHIVE, A2_SOURCES, Blocker)
+                    A2_ARCHIVE, A2_SOURCES, Blocker, b6_attestation_descriptor,
+                    b6_chain_files, B6_REPLACEMENT_DIR, B6_SOURCES, B6_CAPTURES)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -787,6 +788,97 @@ class RunnerContractTests(unittest.TestCase):
                              ("collector", ["collector"], "none", "evidence", []))
             self.assertEqual(artifact_metadata(A2_ARCHIVE + "/events.jsonl", plan, {}),
                              ("collector", ["collector"], "monotonic", "evidence", []))
+
+
+    def test_b6_descriptor_names_each_subject_s_own_attestation_chain(self):
+        attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw).resolve()
+            # A row that requires no B6 key gets no descriptor at all.
+            self.assertIsNone(b6_attestation_descriptor(output, base(), attempt, []))
+            plan = base("silent-peer")
+            spec = plan["validation"]["row_specs"][0]
+            spec["required_evidence"] = spec["required_evidence"] + [
+                {"key": "b6.creator_attestation", "subject_actor_id": "p", "producer_actor_id": "collector"},
+                {"key": "b6.creator_attestation", "subject_actor_id": "p-replacement", "producer_actor_id": "collector"}]
+            required = row_required_evidence(plan)
+            # An operator attestation adapter is provisioned from outside this
+            # harness. A row that required B6 and ran without one retained no
+            # session, which is an environment condition the absent key
+            # already carries -- not an aborted attempt.
+            self.assertIsNone(b6_attestation_descriptor(output, plan, attempt, required))
+            original = b6_chain_files(plan, "p")
+            replacement = b6_chain_files(plan, "p-replacement")
+            # The two chains never share a file: an authenticated binding names
+            # one task incarnation, so the replacement is offered none of the
+            # original's session.
+            self.assertEqual(set(original) & set(replacement), set())
+            self.assertEqual([str(f).replace("\\", "/") for f in replacement],
+                             [B6_CAPTURES["replacement"]] + [B6_REPLACEMENT_DIR + "/" + n for n in B6_SOURCES])
+            self.assertIsNone(b6_chain_files(plan, "b1"))
+            # An actor that creates no ring has no creator thread to attest,
+            # and a row that asks for one is asking for evidence that cannot
+            # exist rather than evidence that is merely missing.
+            with self.assertRaises(Blocker) as ringless:
+                b6_attestation_descriptor(output, plan, attempt,
+                                          [{"key": "b6.creator_attestation", "subject_actor_id": "b1",
+                                            "producer_actor_id": "collector"}])
+            self.assertEqual(ringless.exception.code,
+                             "zl4.issue77.provenance.creator_attestation_unavailable")
+            # A half-written session is a collector that started something it
+            # did not finish, and does raise.
+            (output / B6_REPLACEMENT_DIR).mkdir()
+            for present in range(len(original) - 1):
+                (output / original[present]).write_bytes(b"{}\n")
+                with self.assertRaises(Blocker) as partial:
+                    b6_attestation_descriptor(output, plan, attempt, required)
+                self.assertEqual(partial.exception.code, "zl4.issue77.harness.collector_not_armed")
+            (output / original[-1]).write_bytes(b"{}\n")
+            # So is one subject attested while another required subject is not.
+            with self.assertRaises(Blocker) as lopsided:
+                b6_attestation_descriptor(output, plan, attempt, required)
+            self.assertEqual(lopsided.exception.code, "zl4.issue77.harness.collector_not_armed")
+            for path in replacement:
+                (output / path).write_bytes(b"{}\n")
+            descriptor = b6_attestation_descriptor(output, plan, attempt, required)
+            self.assertEqual(descriptor["schema"], "zl4-b6-attestation")
+            self.assertEqual(descriptor["attempt"], attempt.as_dict())
+            self.assertEqual([e["subject_actor_id"] for e in descriptor["subjects"]], ["p", "p-replacement"])
+            names = ("creator_capture", "reference", "collection_context", "topology")
+            self.assertEqual([descriptor["subjects"][0][n]["path"] for n in names],
+                             ["raw/creator-observation.json", "raw/host-reference.json",
+                              "raw/reference-context.json", "raw/host-topology.json"])
+            self.assertEqual([descriptor["subjects"][1][n]["path"] for n in names],
+                             ["raw/replacement-startup.json",
+                              "raw/" + B6_REPLACEMENT_DIR + "__host-reference.json",
+                              "raw/" + B6_REPLACEMENT_DIR + "__reference-context.json",
+                              "raw/" + B6_REPLACEMENT_DIR + "__host-topology.json"])
+            # Every named source is a bracketed CLOCK_MONOTONIC observation and
+            # claims no key: only the descriptor claims one.
+            for entry in descriptor["subjects"]:
+                for name in names:
+                    self.assertEqual(entry[name]["clock_domain"], "monotonic")
+                    self.assertEqual(entry[name]["evidence_keys"], [])
+                    self.assertEqual(entry[name]["producer_actor_id"], "collector")
+                    self.assertEqual(entry[name]["subject_actor_ids"], ["collector"])
+                self.assertEqual(set(entry) - {"subject_actor_id"}, set(names))
+            # Nothing about membership, capability or authentication is
+            # asserted by the file itself.
+            for derived in ("authenticated", "initial_user_namespace", "capability",
+                            "conditional_namespace_match", "signature", "challenge"):
+                self.assertNotIn(derived, json.dumps(descriptor))
+            # The descriptor claims exactly the subjects the row named, and no
+            # clock domain: B6 is not timing-dependent, so none is forced, and
+            # the descriptor carries no observation of its own.
+            self.assertEqual(artifact_metadata("b6-attestation.json", plan, {}),
+                             ("collector", ["p", "p-replacement"], "none", "evidence",
+                              ["b6.creator_attestation"]))
+            # Session files the descriptor does not name keep the same keyless
+            # collector provenance rather than falling to the catch-all.
+            self.assertEqual(artifact_metadata(B6_REPLACEMENT_DIR + "/host-reference-request.json", plan, {}),
+                             ("collector", ["collector"], "none", "evidence", []))
+            self.assertEqual(artifact_metadata(B6_REPLACEMENT_DIR + "/attestor.stdout", plan, {}),
+                             ("collector", ["collector"], "none", "evidence", []))
 
 
 if __name__ == "__main__":
