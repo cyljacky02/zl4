@@ -5,8 +5,13 @@ file or verdict is involved.
 import copy
 import unittest
 
+import json
+from pathlib import Path
+import tempfile
+
+from attempt_store import AttemptId
 from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
-                    await_readiness)
+                    await_readiness, live_history_descriptor, Blocker)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -604,9 +609,65 @@ class RunnerContractTests(unittest.TestCase):
                          ("p-replacement", ["p", "p-replacement"], "none", "evidence", []))
         self.assertEqual(artifact_metadata("perf.data", plan, rr), ("collector", ["collector"], "none", "evidence", []))
         self.assertEqual(artifact_metadata("live-journal.jsonl", plan, rr), ("collector", ["p"], "monotonic", "evidence", []))
+        # A6's descriptor is the collector's and claims the key; the archived
+        # files it names stay keyless raw evidence, and `archive.json` carries
+        # no observation so it carries no clock either.
+        self.assertEqual(artifact_metadata("live-history.json", plan, rr),
+                         ("collector", ["p"], "monotonic", "evidence", ["a6.hardstop_history"]))
+        self.assertEqual(artifact_metadata("stream-archives/p.final.json", plan, rr),
+                         ("collector", ["p"], "monotonic", "evidence", []))
+        self.assertEqual(artifact_metadata("stream-archives/p/archive.json", plan, rr),
+                         ("collector", ["p"], "none", "evidence", []))
+        for relative in ("stream-archives/p/data.bin", "stream-archives/p/checkpoints.bin"):
+            with self.subTest(relative):
+                self.assertEqual(artifact_metadata(relative, plan, rr),
+                                 ("collector", ["p"], "monotonic", "evidence", []))
         for relative in ("events.jsonl", "observations.jsonl", "cpu-intervals.jsonl", "v2.stdout"):
             with self.subTest(relative):
                 self.assertEqual(artifact_metadata(relative, plan, rr)[4], [])
+
+    def test_a6_descriptor_names_the_retained_archive_or_refuses_to_exist(self):
+        attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw).resolve()
+            directory = output / "stream-archives" / "p"
+            directory.mkdir(parents=True)
+            witness = {"archive_directory": str(directory)}
+            # A row that does not require A6 gets no descriptor at all.
+            self.assertIsNone(live_history_descriptor(output, base(), attempt, [], witness))
+            plan = base("silent-peer")
+            required = plan["validation"]["row_specs"][0]["required_evidence"]
+            # A required A6 whose stream was never finalized is a collector
+            # blocker, not a descriptor over an archive with no witness.
+            with self.assertRaises(Blocker) as unfinalized:
+                live_history_descriptor(output, plan, attempt, required, None)
+            self.assertEqual(unfinalized.exception.code, "zl4.issue77.harness.collector_not_armed")
+            # Nor may it name an archive that was never completely retained.
+            (directory / "archive.json").write_bytes(b"{}\n")
+            with self.assertRaises(Blocker):
+                live_history_descriptor(output, plan, attempt, required, witness)
+            (directory / "checkpoints.bin").write_bytes(b"\x00" * 4096)
+            (directory / "data.bin").write_bytes(b"\x01" * 64)
+            directory.with_name("p.final.json").write_bytes(b"{\"schema\":\"zl4-final-prefix\"}\n")
+            descriptor = live_history_descriptor(output, plan, attempt, required, witness)
+            self.assertEqual(descriptor["schema"], "zl4-live-history")
+            self.assertEqual(descriptor["attempt"], attempt.as_dict())
+            self.assertEqual([descriptor[name]["path"] for name in
+                              ("final_prefix", "archive_manifest", "archive_checkpoints", "archive_data")],
+                             ["raw/stream-archives__p.final.json", "raw/stream-archives__p__archive.json",
+                              "raw/stream-archives__p__checkpoints.bin", "raw/stream-archives__p__data.bin"])
+            self.assertEqual([descriptor[name]["clock_domain"] for name in
+                              ("final_prefix", "archive_manifest", "archive_checkpoints", "archive_data")],
+                             ["monotonic", "none", "monotonic", "monotonic"])
+            self.assertEqual(descriptor["archive_data"]["bytes"], 64)
+            for name in ("final_prefix", "archive_manifest", "archive_checkpoints", "archive_data"):
+                self.assertEqual(descriptor[name]["evidence_keys"], [])
+                self.assertEqual(descriptor[name]["producer_actor_id"], "collector")
+                self.assertEqual(descriptor[name]["subject_actor_ids"], ["p"])
+            # Nothing about the archive's contents is asserted by the file.
+            self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"},
+                             {"final_prefix", "archive_manifest", "archive_checkpoints", "archive_data"})
+            self.assertNotIn("complete", json.dumps(descriptor))
 
 
 if __name__ == "__main__":

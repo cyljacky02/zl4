@@ -1548,12 +1548,15 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// scaffold and admitted nothing, so the two are never conflated. A1 and A4
 /// replay the proxy's own worker trace behind the same binding
 /// (`validation_trace.zig`); one artifact serves both under separate
-/// verifiers, neither of which inherits the other's admission.
+/// verifiers, neither of which inherits the other's admission. A6 replays the
+/// collector's durable archive of the same producer's publication, which is
+/// the history that survives a hard stop (`validation_live.zig`).
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
     .{ .key = .a1_opcode_identity, .name = "a1.opcode_identity", .version = 1, .verify = &@import("validation_trace.zig").verifyOpcodeIdentity, .requires_context = true },
     .{ .key = .a4_transition_refcount, .name = "a4.transition_refcount", .version = 1, .verify = &@import("validation_trace.zig").verifyTransitionRefcount, .requires_context = true },
+    .{ .key = .a6_hardstop_history, .name = "a6.hardstop_history", .version = 1, .verify = &@import("validation_live.zig").verify, .requires_context = true },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {

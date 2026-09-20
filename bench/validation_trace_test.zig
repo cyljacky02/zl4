@@ -2,7 +2,7 @@ const std = @import("std");
 const m = @import("validation_manifest.zig");
 const f = m.fixtures;
 const trace = @import("validation_trace.zig");
-const ev = @import("evidence");
+const ev = @import("evidence").evidence;
 
 fn json(a: std.mem.Allocator, value: anytype) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
