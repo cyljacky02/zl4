@@ -453,8 +453,8 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. A1/A2/A4-A6 remain reserved and cannot
-become `present` in production.
+`present` under version 1 is rejected. A2, A5 (both keys), A6, B6 and B7
+remain reserved and cannot become `present` in production.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -885,8 +885,7 @@ provided.
 `bench/validation_manifest.zig` (portable) and `bench/validation_store.zig`
 (Linux durability) are the Issue 77 Step 2B A7 foundation. They record and
 classify one attempt at a time. They contain no runner/supervisor, medians,
-ratios, effective-attempt selection or comparison verdicts, and no A1–A6
-producer/verifier. Every result has
+ratios, effective-attempt selection or comparison verdicts. Every result has
 `product_decision: "not-derived-by-a7"`; a reader rejects anything else.
 Nothing here has run a validation row.
 
@@ -935,7 +934,56 @@ reasons rather than becoming parser corruption; mismatch/truncation/excess
 retain `gate.corrupt_bytes`. Request identity fields are checked, but the A7
 parser does not claim per-connection sequence continuity.
 `a3.fin_eof` has a typed verifier (version 2) that requires the validated
-attempt context and the retained executable binding; A1, A2, A4–A6, B6 and B7
+attempt context and the retained executable binding.
+
+`a1.opcode_identity` and `a4.transition_refcount` have typed verifiers
+(version 1, `bench/validation_trace.zig`), both requiring the validated attempt
+context and the retained actor-to-observed-binary binding for the proxy, whose
+observed image must also carry the row contender's compiled slot layout. Both
+replay one artifact — the proxy's own retained `worker-<n>.jsonl` history, the
+export `src/evidence.zig::Recorder.serialize` writes — a line at a time under a
+fixed line bound, parsing each line into the producer's own `evidence.Record`
+type. Neither inherits the other's admission. The trace header's `run_id` must
+equal the proxy's observed `proxy_process_run_id`, so an export from another
+process is `mismatched` rather than parsed as this attempt's.
+
+A1 reads the submitted opcode from each `send_selected` record and compares it
+against the row specification's declared `memlock.opcode`; a zero-copy
+submission is exactly one that took a notification slot, and a record claiming
+one without the other is `malformed`. A row that submitted the wrong opcode, or
+submitted zero-copy with zero-copy disabled, stays `present` and carries
+`harness.required_config_wrong` with field `opcode-identity`. A trace with no
+send selection at all establishes nothing and returns `unverifiable` with a
+stated gap rather than a vacuous pass. A4 re-derives the per-connection
+reference tally from the producer's own post-mutation counts, refuses a free at
+a nonzero count or any event for a generation already freed, and counts
+connections still holding references at worker stop under `gate.cleanup_5s`
+with field `connection-references-at-producer-stop` — that field names the
+end-of-history live set, not a measurement of the five-second bound itself.
+Neither verifier observes the kernel: both replay the proxy's own record of
+what it submitted and what it believed its own reference count to be, so a
+uniformly wrong producer is not caught, only a self-contradicting one.
+
+The structural stream rules in `bench/validation_trace.zig` (header placement,
+per-worker sequence continuity, MONOTONIC non-regression, snapshot pairing,
+terminal summary reconciliation) restate the rules `bench/evidence.zig`'s
+offline analyzer applies to the same export. That analyzer reads the whole file
+into memory and is an operator diagnostic; a verifier may not materialize an
+artifact, so the rules are reimplemented under a bound rather than shared. This
+is a retained drift risk, recorded here alongside the five-field task-identity
+duplication; consolidate only if review identifies a concrete correctness
+defect. The verifier's bounded connection table covers indices below 4096; a
+trace using a higher index is `unverifiable` with a stated gap and is never
+truncated to the covered prefix.
+
+`bench/collect/runner.py::artifact_metadata` claims `a1.opcode_identity` and
+`a4.transition_refcount` on the proxy's top-level `worker-<n>.jsonl` only. The
+`.live` and `.stream` siblings are different wires with no typed verifier and
+stay keyless provenance. A row whose proxy ran more than one worker offers two
+traces for one requirement and is `evidence.ambiguous_artifacts`, never
+first-match.
+
+A2, A5 (both keys), A6, B6 and B7
 cannot become `present` in production. Offering any key without a typed A7
 verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
 also how a verifier that cannot establish its contract reports its precise
@@ -2027,15 +2075,17 @@ second evidence-only schema by the same reasoning, with `startup_config.py`
 and the runner as its only consumers), publishes `declared`/`armed`/`started`/`stopped`, freezes
 every retained runner output as raw and lets the classifier decide. Only a
 generator's own armed version-3 RR export (sliced verbatim from its stdout into
-`<actor>.rr-evidence`) claims a key, A8; every other artifact is retained
-without a key because offering it under a reserved key would be an analyzer
-defect. The plan is bound to the row before anything starts: the measurement
+`<actor>.rr-evidence`) claims A8, the collector's FIN descriptor claims A3 and
+the proxy's retained `worker-<n>.jsonl` claims A1 and A4; every other artifact
+is retained without a key because offering one under a reserved key would be an
+analyzer defect. The plan is bound to the row before anything starts: the measurement
 window equals the row's `duration_s`, trace brackets and, for recovery rows,
 the swap plus its recovery window fit `harness_deadline_s`, and each RR
 generator's own `rr <port> <conns> <size> <secs>` arguments must give the
 row's duration and payload size on the plan port with connections summing to
 the row's; a generator run of another length is a different measurement and
-is refused, not published. Missing A1–A6, A2 probe or B6 proof therefore classify as the store's
+is refused, not published. A missing worker trace, A2 probe, A5 collector, A6
+collector or B6 proof therefore classifies as the store's
 own `harness.*_not_armed`, `arming.probe_unavailable` or
 `provenance.*_unavailable` reasons, and a harness failure before `collected`
 aborts the attempt with a causal code (`harness.preflight_failed`,

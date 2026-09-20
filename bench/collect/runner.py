@@ -896,10 +896,12 @@ def fin_descriptor(output, plan, attempt, required_evidence):
 def artifact_metadata(relative, plan, rr_evidence):
     """Producer, subjects, clock domain, role and keys for one runner output.
 
-    Only the producer's own armed RR export claims a key (A8, which has the
-    production verifier). Every other file is retained for provenance and
-    later verifiers without a key: offering it under a reserved key would be an
-    analyzer defect, and omitting it would hide raw evidence.
+    A file claims a key only when that key has a production verifier in
+    `bench/validation_manifest.zig`: the armed RR export (A8), the collector's
+    FIN descriptor (A3) and the proxy's retained worker trace (A1 and A4).
+    Every other file is retained for provenance and later verifiers without a
+    key: offering one under a reserved key would be an analyzer defect, and
+    omitting the file would hide raw evidence.
     """
     text = str(relative).replace("\\", "/")
     proxy = next(a for a in plan["actors"] if a["role"] == "proxy")
@@ -919,7 +921,16 @@ def artifact_metadata(relative, plan, rr_evidence):
             return stem, [stem], "monotonic", "evidence", []
         if text == FIN_DESCRIPTOR:
             return "collector", [pair[0]], "monotonic", "evidence", ["a3.fin_eof"]
-    if text in ("effective-config.json", "creator-gate.jsonl") or first.startswith("worker-"):
+    if first.startswith("worker-"):
+        # The proxy's own retained JSONL trace is the artifact A1 and A4
+        # replay, and it is its own producer and subject. Its `.live` and
+        # `.stream` siblings are different wires with no typed verifier, so
+        # they stay keyless provenance rather than claiming a key the
+        # analyzer would then have to refuse.
+        trace = text == first and text.endswith(".jsonl")
+        keys = ["a1.opcode_identity", "a4.transition_refcount"] if trace else []
+        return proxy["actor_id"], [proxy["actor_id"]], monotonic, "evidence", keys
+    if text in ("effective-config.json", "creator-gate.jsonl"):
         return proxy["actor_id"], [proxy["actor_id"]], monotonic, "evidence", []
     if first.startswith("live-journal."):
         return "collector", [proxy["actor_id"]], monotonic, "evidence", []

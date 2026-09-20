@@ -580,9 +580,17 @@ class RunnerContractTests(unittest.TestCase):
             self.assertEqual([e["actor"] for e in owned.late], ["p-replacement"])
             self.assertEqual(owned.close(), [])
 
-    def test_artifact_metadata_claims_only_the_producer_export_under_a8(self):
+    def test_artifact_metadata_claims_a_key_only_where_a_verifier_exists(self):
         plan = base()
         rr = {"v1.rr-evidence": "v1"}
+        # The proxy's retained JSONL trace is A1's and A4's artifact; the live
+        # and stream wires beside it have no typed verifier and claim nothing.
+        self.assertEqual(artifact_metadata("worker-0.jsonl", plan, rr),
+                         ("p", ["p"], "monotonic", "evidence",
+                          ["a1.opcode_identity", "a4.transition_refcount"]))
+        for relative in ("worker-0.live", "worker-0.stream", "replacement-evidence/worker-0.jsonl"):
+            with self.subTest(relative):
+                self.assertEqual(artifact_metadata(relative, plan, rr)[4], [])
         self.assertEqual(artifact_metadata("v1.rr-evidence", plan, rr),
                          ("v1", ["v1"], "monotonic", "evidence", ["a8.payload_verification"]))
         self.assertEqual(artifact_metadata("process.json", plan, rr), ("p", ["p"], "none", "proxy_process_provenance", []))
