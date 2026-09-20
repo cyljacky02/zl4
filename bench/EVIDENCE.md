@@ -476,8 +476,98 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. A2, A5 (both keys), A6, B6 and B7
+`present` under version 1 is rejected. A2, A5 (both keys), B6 and B7
 remain reserved and cannot become `present` in production.
+
+### A6: the history that survives the stop, replayed out of the archive
+
+`a6.hardstop_history` has a typed verifier, `bench/validation_live.zig`. A row
+whose specification declares a hard stop (`silent_peer` or `rollback`) and
+requires the key publishes one collector descriptor, `live-history.json`, over
+four files the attempt already retains: the `zl4-final-prefix` witness
+`stream-archives/<proxy>.final.json`, and the version-3 archive's
+`archive.json`, `checkpoints.bin` and `data.bin`. Those four stay keyless raw
+evidence; only the descriptor claims the key. **Nothing is projected.** The
+collector's own derived `connections`, `complete` and `summary_observed` fields
+in `live-journal.jsonl` are not what A6 reads: they are a consumer's summary of
+the same bytes, and admitting them would be reading a self-reported aggregate
+instead of verifying one.
+
+The verifier replays the archive itself. It re-derives the checkpoint chain
+(numbering, first sequence, logical extent, each slot's hash as the next slot's
+`previous`), hashes every segment and compares it to that segment's own
+`segment_hash`, decodes each frame through `src/evidence_transport.zig` and
+requires frame sequence and logical-offset continuity, stopping at exactly the
+checkpoint the witness names and checking that checkpoint's sequence, extent and
+hash against the witness. The archive's first frame must be the producer's own
+stream header, field for field the header the witness retained. Operation
+records are decoded through the producer's own `src/evidence_codec.zig`. Neither
+`data.bin` nor `checkpoints.bin` is materialized: both stream, with one frame
+window (16,448 bytes), one obligation table (6,144 bytes) and one connection
+table (16,384 bytes) of borrowed storage. Those three figures are asserted in
+`bench/validation_live_test.zig`, not estimated.
+
+Over the replayed records it reconstructs the notification lifetime the trace
+declares: a zero-copy `send_selected` opens an obligation on its slot, `F_MORE`
+on the byte completion establishes that a notification is owed, and only
+`notification_released` -- with the slot's bit clear in `zc_pending`,
+`zc_failed` and `zc_pin` -- closes it. **This is where §3's "no slot may be
+reused while its notification is owed" is actually checked**; A1 and A4 do not
+check it and their key names do not imply they do. A connection freed or a
+generation reused while an obligation is open is the producer contradicting its
+own lifetime rule and is `malformed`. Cancellation completions carrying no
+target `user_data` are counted and raise `evidence.malformed`.
+
+**What it establishes and what it does not.** It establishes that a
+hash-chained, externally owned archive of this attempt's proxy reconstructs to a
+self-consistent lifecycle history, at an extent an external owner fixed after it
+observed the producer scope empty. It does **not** establish any kernel
+reference release: `kernel_reference_release` is always `not-derived` and is
+read only as the literal it must be, and process exit, scope emptiness, archive
+existence and a missing summary frame are none of them a release. An obligation
+still open where the history ends is admitted as exactly that and raises no
+gate -- ADR-0006 records that a connection with parked zero-copy chains
+legitimately waits for the kernel, so a `failed`-class teardown reason there
+would convert an expected condition into a non-supersedable product failure. It
+does not establish §4's hard-stop *timing* milestones: the signal times and the
+replacement milestones are the recovery supervisor's own observations against a
+clock, are not in this artifact, and `gate.hardstop_15s` and
+`gate.replacement_30s` are therefore not this verifier's to raise. It is not an
+independent observation of the proxy: every replayed field is the proxy's own
+record, and what the archive adds is survival, not corroboration.
+
+The history must also be whole, and that is **two separate questions kept
+apart**. Whether the producer lost anything before publication is the
+producer's own sticky flags: `src/evidence_linux.zig::publishStaging` sets flag
+2 the moment its recorder's summary stops being loss-free -- a dropped record, a
+clock regression or fault, an uncorrelated cancel -- and then stops publishing.
+The witness must carry those flags as zero, which the Zig grammar re-derives
+from the retained bytes; a set flag is reported as `producer_loss_gap`, because
+an exhausted ring is an expected capacity outcome and not a corrupt record.
+That is the condition the measured run-7 figures below predict at the
+contract's offered load. Whether the *archive* holds the whole publication is a
+separate reconciliation: the replay requires dense record numbering from one,
+so the records it read must reach the producer's own last published record
+sequence, which the witness carries. Fewer is a retained prefix short of the
+publication (`history_incomplete_gap`); more is the archive and the witness
+contradicting each other (`malformed`). The two bounded tables report their own
+limits as `obligation_bound_gap` and `connection_bound_gap` rather than judging
+a truncated history, and an archive with no operation record at all says so
+(`no_history_gap`) instead of passing vacuously.
+
+The producer-scope receipt's hash is re-derived in Zig from the receipt's own
+fields, reproducing `bench/collect/acquisition_evidence.py::_json` -- sorted
+keys, no separators, **no** trailing newline, which is where that helper differs
+from the same-named one in `evidence_archive.py` that the checkpoint slots use.
+The reproduction is checked against bytes that encoder actually produced, pinned
+in the test with their hash, so a divergence fails rather than agreeing with
+itself. A receipt carrying text outside printable ASCII, where the two encoders
+would disagree on escaping, is reported as `scope_text_gap` rather than hashed
+optimistically.
+
+**Neither half has executed on Linux.** No FIN row, no recovery row and no
+archive of a real hard stop exists; the replay is covered by fixtures built from
+the producers' own encoders.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -1040,7 +1130,7 @@ stay keyless provenance. A row whose proxy ran more than one worker offers two
 traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
-A2, A5 (both keys), A6, B6 and B7
+A2, A5 (both keys), B6 and B7
 cannot become `present` in production. Offering any key without a typed A7
 verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
 also how a verifier that cannot establish its contract reports its precise
@@ -2145,10 +2235,10 @@ second evidence-only schema by the same reasoning, with `startup_config.py`
 and the runner as its only consumers), publishes `declared`/`armed`/`started`/`stopped`, freezes
 every retained runner output as raw and lets the classifier decide. Only a
 generator's own armed version-3 RR export (sliced verbatim from its stdout into
-`<actor>.rr-evidence`) claims A8, the collector's FIN descriptor claims A3 and
-the proxy's retained `worker-<n>.jsonl` claims A1 and A4; every other artifact
-is retained without a key because offering one under a reserved key would be an
-analyzer defect. The plan is bound to the row before anything starts: the measurement
+`<actor>.rr-evidence`) claims A8, the collector's FIN descriptor claims A3, the
+collector's `live-history.json` descriptor claims A6 and the proxy's retained
+`worker-<n>.jsonl` claims A1 and A4; every other artifact is retained without a
+key because offering one under a reserved key would be an analyzer defect. The plan is bound to the row before anything starts: the measurement
 window equals the row's `duration_s`, trace brackets and, for recovery rows,
 the swap plus its recovery window fit `harness_deadline_s`, and each RR
 generator's own `rr <port> <conns> <size> <secs>` arguments must give the
@@ -2162,10 +2252,12 @@ aborts the attempt with a causal code (`harness.preflight_failed`,
 `harness.collector_not_armed`, `harness.affinity_failed`,
 `harness.insufficient_exclusive_cpus`, `harness.required_config_wrong`,
 `harness.wide_stall`, `provenance.missing_field`), which the store classifies.
-A recovery row must require `a6.hardstop_history` for the proxy (§4); since no
-typed A6 verifier exists, every such attempt classifies `invalid` in this
-slice, and the runner's separate recovery report is an observation, not a
-verdict. Files the replacement proxy wrote (its evidence directory, its captured
+A recovery row must require `a6.hardstop_history` for the proxy (§4), and the
+row's A6 descriptor is published from the proxy's own finalized stream witness;
+a required A6 whose stream was never finalized, or whose archive is not
+completely retained, is `harness.collector_not_armed` rather than a descriptor
+over an archive with no witness. The runner's separate recovery report remains
+an observation, not a verdict. Files the replacement proxy wrote (its evidence directory, its captured
 streams) name `<proxy>-replacement` as producer; arming predates the swap, so
 the store records that producer as unknown to the roster
 (`provenance.actor_identity_mismatch`, invalid). The current typed reader still reports that reason; it must instead consume the
@@ -2324,14 +2416,16 @@ probing; production validation of the directional split and the
 reconciliation identity; and a source-backed notification snapshot producer for full hard-stop live
 notification history. The A6 publication and conservative verifier are now
 implemented and tested, but no io_uring or kernel snapshot adapter has been
-run, so A6 remains unestablished. The validation contract requires the
+run, so A6 remains unestablished in practice. The validation contract requires the
 per-row records above (sections 2 and 6), and issue #77 lists
 unprivileged `RLIMIT_MEMLOCK` behaviour among its required decision evidence,
 so every row whose meaning depends on refusal-path or memlock provenance stays
 unestablished until those runs happen. Recording an observation does not
 establish a row. (The "A6 publication and conservative verifier" above are the
-producer and the runner-side live-journal reader/replay; there is no typed A7
-verifier for `a6.hardstop_history`, so no attempt can hold it `present`.)
+producer and the runner-side live-journal reader/replay. A typed A7 verifier for
+`a6.hardstop_history` now exists -- `bench/validation_live.zig`, described
+above -- but it has never been offered an archive produced by a real hard stop,
+so no attempt has held the key `present`.)
 Neither current artifacts nor passing recorder tests can substitute for these
 measurements.
 

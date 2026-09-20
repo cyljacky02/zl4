@@ -64,7 +64,7 @@
 //! done so.
 const std = @import("std");
 const m = @import("validation_manifest.zig");
-const ev = @import("evidence");
+const ev = @import("evidence").evidence;
 
 /// One exported line. Snapshot payloads are the largest; they carry the
 /// creator-thread provenance whose subject is B6, not A1 or A4.

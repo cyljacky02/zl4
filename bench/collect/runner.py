@@ -854,6 +854,9 @@ class OwnedActors:
 
 FIN_DESCRIPTOR = "fin.json"
 FIN_SCHEMA = "zl4-fin-bundle"
+LIVE_DESCRIPTOR = "live-history.json"
+LIVE_SCHEMA = "zl4-live-history"
+ARCHIVE_FILES = ("archive.json", "checkpoints.bin", "data.bin")
 
 
 def fin_pair(plan):
@@ -893,6 +896,51 @@ def fin_descriptor(output, plan, attempt, required_evidence):
             "attempt": attempt.as_dict(), "client_stdout": refs[0], "backend_stdout": refs[1]}
 
 
+def live_history_descriptor(output, plan, attempt, required_evidence, witness):
+    """The collector's A6 descriptor over the archive it owns for the proxy.
+
+    It names the retained `zl4-final-prefix` witness and the three files of the
+    version-3 archive exactly as they are frozen, so the analyzer resolves them
+    inside the collected inventory instead of trusting this file. It asserts
+    nothing about the history: the typed replay reads the archive's own
+    hash-chained segments and reconstructs the lifecycle from the producer's
+    own records. The full archive stays raw evidence; nothing is projected.
+
+    A row that does not require A6 gets no descriptor, and a required A6 whose
+    stream was never finalized raises rather than publishing a descriptor over
+    an archive with no witness.
+    """
+    proxy = next(a for a in plan["actors"] if a["role"] == "proxy")
+    if not any(r["key"] == "a6.hardstop_history" and r["subject_actor_id"] == proxy["actor_id"]
+               for r in required_evidence):
+        return None
+    if witness is None:
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "the row requires a6.hardstop_history and the proxy stream was never finalized",
+                      collector="a6.live_capture", actor_id=proxy["actor_id"])
+    directory = Path(witness["archive_directory"])
+    sources = [directory.with_name(directory.name + ".final.json")]
+    sources.extend(directory / name for name in ARCHIVE_FILES)
+    refs = []
+    for path in sources:
+        try:
+            relative = path.resolve().relative_to(output)
+        except ValueError as exc:
+            raise Blocker("zl4.issue77.harness.collector_not_armed",
+                          "the proxy archive lies outside the acquisition output",
+                          collector="a6.live_capture", path=str(path)) from exc
+        if not path.is_file():
+            raise Blocker("zl4.issue77.harness.collector_not_armed",
+                          "the retained proxy archive is incomplete",
+                          collector="a6.live_capture", path=str(relative))
+        producer, subjects, domain, role, keys = artifact_metadata(relative, plan, {})
+        refs.append(attempt_store.artifact_ref("raw/" + attempt_store.raw_name(relative), path.stat().st_size,
+                                               digest(path), producer, subjects, domain, role, keys))
+    return {"schema": LIVE_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+            "attempt": attempt.as_dict(), "final_prefix": refs[0], "archive_manifest": refs[1],
+            "archive_checkpoints": refs[2], "archive_data": refs[3]}
+
+
 def artifact_metadata(relative, plan, rr_evidence):
     """Producer, subjects, clock domain, role and keys for one runner output.
 
@@ -921,6 +969,11 @@ def artifact_metadata(relative, plan, rr_evidence):
             return stem, [stem], "monotonic", "evidence", []
         if text == FIN_DESCRIPTOR:
             return "collector", [pair[0]], "monotonic", "evidence", ["a3.fin_eof"]
+    if text == LIVE_DESCRIPTOR:
+        # The collector's A6 descriptor over the proxy archive it owns. The
+        # archived files it names stay keyless raw evidence, exactly as the
+        # FIN exports do under A3.
+        return "collector", [proxy["actor_id"]], "monotonic", "evidence", ["a6.hardstop_history"]
     if first.startswith("worker-"):
         # The proxy's own retained JSONL trace is the artifact A1 and A4
         # replay, and it is its own producer and subject. Its `.live` and
@@ -1802,10 +1855,14 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     def collect_and_classify(rr_evidence):
         if not finalized or deferred_wait_owners():
             raise RuntimeError('producer/publisher finalization required before raw freeze')
-        descriptor = fin_descriptor(output, plan, session.attempt,
-                                    validation["row_specs"][validation["row_ordinal"]]["required_evidence"])
+        required = validation["row_specs"][validation["row_ordinal"]]["required_evidence"]
+        descriptor = fin_descriptor(output, plan, session.attempt, required)
         if descriptor is not None:
             capture.durable_json(output / FIN_DESCRIPTOR, descriptor)
+        history = live_history_descriptor(output, plan, session.attempt, required,
+                                          final_streams.get(proxy_spec["actor_id"]))
+        if history is not None:
+            capture.durable_json(output / LIVE_DESCRIPTOR, history)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)

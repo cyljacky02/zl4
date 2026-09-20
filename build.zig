@@ -93,8 +93,11 @@ pub fn build(b: *std.Build) void {
     // `src/evidence.zig` produces the worker trace A1 and A4 admit, so every
     // module that compiles the validation manifest resolves it as `evidence`
     // under that module's own target. It is portable and std-only.
+    // A6 additionally replays the frame and record wires, which import
+    // `src/evidence.zig` by path; `src/evidence_wires.zig` is therefore the
+    // single root that owns all three, so no file lands in two modules.
     const evidence_for_target = b.createModule(.{
-        .root_source_file = b.path("src/evidence.zig"),
+        .root_source_file = b.path("src/evidence_wires.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -298,7 +301,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
-    validation_manifest_module.addImport("evidence", evidence_tests.root_module);
+    validation_manifest_module.addImport("evidence", b.createModule(.{
+        .root_source_file = b.path("src/evidence_wires.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }));
     const validation_manifest_tests = b.addTest(.{ .root_module = validation_manifest_module });
     evidence_test_step.dependOn(&b.addRunArtifact(validation_manifest_tests).step);
     const external_observation_tests = b.addTest(.{ .root_module = b.createModule(.{
