@@ -1,7 +1,7 @@
 """Durable joins of actual capture decode files; no A7 admission or live claims."""
 import json
 from intervals import Lifetimes, cpu_intervals, health_intervals, join_request, gap
-from creator import pair_setups, join_creators
+from creator import pair_setups, join_creators, join_creator_incarnations
 from validation import Component
 
 # The one producer each kind of component may name as the authority on its
@@ -122,7 +122,7 @@ def load_rows(path):
                 for number, line in enumerate(stream, 1) if line.strip()]
 
 
-def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), host_reference=None, authenticate=None, reference_context=None, creator_observation=None):
+def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), host_reference=None, authenticate=None, reference_context=None, creator_observation=None, live_journal=None, coverage=None, creator_sources=None):
     """Health/snapshot adapters may pass raw rows; persist before deriving.
 
     No production health producer or authenticated host-reference adapter is
@@ -147,17 +147,26 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
     if plan is not None:
         validate_plan(plan)
         begin, end = plan["begin_ns"], plan["end_ns"]
+        if coverage is not None:
+            coverage.check_plan(plan)
     else:
+        if coverage is not None:
+            raise ValueError("incarnation coverage requires immutable plan")
         begin, end = None, None
-    pairs, gaps = pair_setups(events, lifetimes, window=(begin, end))
-    creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes,
-                                            reference=host_reference, authenticate=authenticate,
-                                            reference_context=reference_context,
-                                            creator_observation=creator_observation)
-    gaps.extend(creator_gaps)
-    unjoined = [{**pair, "kind": "unjoined-native-setup", "reason": "creator-snapshot-missing"}
-                for pair in pairs if not any(pair in join["native_pairs"] for join in creators)]
-    creators.extend(unjoined)
+    if creator_sources is not None:
+        creators, gaps = join_creator_incarnations(events, observations, lifetimes, creator_sources,
+            window=(begin, end), reference=host_reference, authenticate=authenticate,
+            reference_context=reference_context)
+    else:
+        pairs, gaps = pair_setups(events, lifetimes, window=(begin, end))
+        creators, creator_gaps = join_creators(pairs, snapshots, observations, lifetimes,
+                                                reference=host_reference, authenticate=authenticate,
+                                                reference_context=reference_context,
+                                                creator_observation=creator_observation)
+        gaps.extend(creator_gaps)
+        unjoined = [{**pair, "kind": "unjoined-native-setup", "reason": "creator-snapshot-missing"}
+                    for pair in pairs if not any(pair in join["native_pairs"] for join in creators)]
+        creators.extend(unjoined)
     intervals = []
     if plan is None:
         gaps.append(gap("measurement-and-assignments-not-predeclared", None, None))
@@ -167,12 +176,30 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
         captured = json.loads((out / "capture.json").read_text()) if (out / "capture.json").exists() else {}
         intervals, cpu_gaps = cpu_intervals(events, lifetimes, plan["assignments"], begin, end,
                                            decoded["loss_free_observed"] and captured.get("complete", False),
-                                           bounds if len(bounds) == 2 and all(bounds) else None)
+                                           bounds if len(bounds) == 2 and all(bounds) else None,
+                                           coverage=coverage)
         gaps.extend(cpu_gaps)
     # These blockers are implementation omissions, never host unavailability.
     if not health:
         gaps.append(gap("health-source-implementation_missing", begin, end))
-    gaps.append(gap("live-proxy-publication-adapter-implementation_missing", begin, end))
+    if live_journal is None:
+        gaps.append(gap("live-proxy-publication-adapter-implementation_missing", begin, end))
+    else:
+        for row in live_journal:
+            if row.get("kind") == "live-journal-incomplete":
+                gaps.append(gap("live-journal-incomplete", begin, end, source_refs=row.get("source_refs", [])))
+            # A history that replayed is not thereby a whole one. `complete`
+            # is the producer's own sticky-flag verdict -- capacity or
+            # encoding failure, recorder drop, export failure -- and a wire
+            # that fills its preallocation mid-row simply stops appending,
+            # leaving a committed prefix that still validates and still
+            # replays. Only `live-journal-incomplete` was blocking, so that
+            # wire could reach an empty blocker set while covering part of the
+            # row. Loss is fail-closed here for the same reason it is on the
+            # perf transport: a prefix cannot establish what the row asked for.
+            elif row.get("kind") == "live-journal-history" and not row.get("complete"):
+                gaps.append(gap("live-journal-not-loss-free", begin, end,
+                                source_refs=row.get("source_refs", [])[:1]))
     normalized_health = health_intervals(health)
     request_joins = []
     if not requests:
@@ -180,11 +207,14 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
     if requests and plan is None:
         raise ValueError("request input requires a join plan")
     if plan is not None:
-        assignments = plan["assignments"]
+        assignments = plan["assignments"] if coverage is None else coverage.assignments
         components = plan["components"]
+        if coverage is not None:
+            coverage.check_health(normalized_health)
         by_component = {c["component_id"]: c for c in components}
         by_thread = {a["thread_id"]: a for a in assignments}
-        for row in normalized_health:
+        for row in (() if coverage is not None else normalized_health):
+            # IncarnationCoverage already checked the resolved path above.
             # A health row must name a component the plan declared and a thread
             # that component owns. An unrecognised row is a fault, never an
             # ignored one: silently dropping it would leave the component
@@ -193,13 +223,14 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
             thread = by_thread.get(row["thread_id"])
             if (component is None or component["component"] != row["component"]
                     or component["actor_id"] != row["actor_id"] or thread is None
+                    or thread["actor_id"] != row["actor_id"]
                     or thread["component_id"] != row["component_id"]
                     or thread["identity"] != row["identity"]
                     or row["begin_ns"] < begin or row["end_ns"] > end):
                 raise ValueError("health outside plan interval or unknown component/actor lifetime")
-        coverage = join_request({"begin_ns": begin, "end_ns": end}, assignments, components,
-                                intervals, normalized_health, [])
-        gaps.extend(g for g in coverage["gaps"] if g["reason"] == "health-coverage-missing")
+        row_coverage = join_request({"begin_ns": begin, "end_ns": end}, assignments, components,
+                                    intervals, normalized_health, [], coverage=coverage)
+        gaps.extend(g for g in row_coverage["gaps"] if g["reason"] == "health-coverage-missing")
         for request in requests:
             if (any(type(request.get(k)) is not int for k in ("begin_ns", "end_ns"))
                     or not begin <= request["begin_ns"] < request["end_ns"] <= end):
@@ -208,15 +239,17 @@ def emit_joins(out, decoded, plan=None, health=(), snapshots=(), requests=(), ho
             # may not narrow either and thereby hide a helper thread's missing
             # CPU coverage or a peer component's missing health. No role or
             # group inference from names.
-            for key, declared in (("thread_ids", set(by_thread)), ("component_ids", set(by_component))):
+            if coverage is not None:
+                coverage.check_request(request, required=True)
+            for key, declared in (() if coverage is not None else
+                                  (("thread_ids", set(by_thread)), ("component_ids", set(by_component)))):
                 named = request.get(key)
-                if (not isinstance(named, list) or not named or len(set(named)) != len(named)
-                        or any(item not in declared for item in named)):
+                if not isinstance(named, list) or not named or len(set(named)) != len(named):
                     raise ValueError("request requires declared " + key)
                 if set(named) != declared:
                     raise ValueError("request requires the complete declared roster: " + key)
             request_joins.append(join_request(request, assignments, components, intervals,
-                                              normalized_health, gaps))
+                                              normalized_health, gaps, coverage=coverage))
     for filename, rows in (("cpu-intervals.jsonl", intervals), ("health-intervals.jsonl", normalized_health),
                            ("creator-joins.jsonl", creators), ("gaps.jsonl", gaps),
                            ("request-joins.jsonl", request_joins)):

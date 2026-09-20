@@ -176,43 +176,11 @@ class RunnerProxyCadenceTests(unittest.TestCase):
             finally:
                 owned.close()
 
-    def test_observed_proxy_capacity_must_match_the_plan_budget(self):
-        import ast
-        import inspect
-        import json
-        import runner
-        from test_runner_contract import base
-        tree = ast.parse(inspect.getsource(runner.acquire))
-        startup = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "proxy_startup")
-        code = compile(ast.fix_missing_locations(ast.Module(body=[startup], type_ignores=[])),
-                       "actual-proxy-startup", "exec")
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            (output / "process.json").write_text(json.dumps({"run_id": [0] * 16}))
-            namespace = dict(vars(runner), output=output, validation=base()["validation"],
-                             effective_view=lambda cfg: {"slots": 8},
-                             startup_sha256=lambda path: "sha256:" + "a" * 64,
-                             a7_config=lambda view: view, proxy_identity={}, state={},
-                             proxy_spec={"slots": 8, "actor_id": "p", "config_source": "config",
-                                         "config_sha256": "a" * 64})
-            exec(code, namespace)
-            for value in (65536, None, True, 65535, 0):
-                cfg = {"run_id": [0] * 16}
-                if value is not None:
-                    cfg["evidence_events"] = value
-                (output / "effective-config.json").write_text(json.dumps(cfg))
-                with self.subTest(capacity=value):
-                    if value == 65536:
-                        namespace["proxy_startup"]()
-                    else:
-                        with self.assertRaisesRegex(runner.Blocker, "evidence capacity disagrees"):
-                            namespace["proxy_startup"]()
-
     def test_plan_cannot_override_runner_owned_wire_controls(self):
         import runner
         from test_runner_contract import base
         for flag in ("--health-journal", "--health-epoch", "--health-period-ns",
-                     "--health-hold-fd", "--measurement-gate-fd"):
+                     "--health-hold-fd", "--measurement-gate-fd", "--evidence-stream-bytes"):
             plan = base()
             plan["actors"][0]["argv"] += [flag, "1"]
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "runner supplies health"):

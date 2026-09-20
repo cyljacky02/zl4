@@ -7,6 +7,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
+
+import attempt_runtime
 
 from attempt_runtime import parse_observation, run_contained
 
@@ -37,6 +41,140 @@ class ObservationTests(unittest.TestCase):
             parse_observation(b'{"version":1,"version":1}\n', 2)
         with self.assertRaises(ValueError):
             parse_observation(b" " * 513 + b"\n", 2)
+
+
+class BoundedLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        directory = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.helper = Path(directory) / 'helper'
+        self.helper.write_bytes(b'\x7fELF')
+        self.now = 0
+        self.process = Mock()
+        self.process.poll.return_value = None
+        self.process.stdout.fileno.return_value = 42
+        self.process.stdout.read.side_effect = AssertionError('blocking read forbidden')
+        self.process.wait.side_effect = AssertionError('wait forbidden')
+        self.process.__enter__ = Mock(return_value=self.process)
+        self.process.__exit__ = Mock(side_effect=AssertionError('implicit wait forbidden'))
+        self.selector = Mock()
+        self.selector.__enter__ = Mock(return_value=self.selector)
+        self.selector.__exit__ = Mock(return_value=False)
+        self.selector.select.side_effect = self.advance
+        self.stack.enter_context(patch.object(attempt_runtime.sys, 'platform', 'linux'))
+        self.stack.enter_context(patch.object(attempt_runtime.os, 'access', return_value=True))
+        self.stack.enter_context(patch.object(attempt_runtime.subprocess, 'Popen', return_value=self.process))
+        self.stack.enter_context(patch.object(attempt_runtime.time, 'monotonic_ns', side_effect=lambda: self.now))
+        self.stack.enter_context(patch('selectors.DefaultSelector', return_value=self.selector))
+        self.stack.enter_context(patch.object(attempt_runtime.os, 'set_blocking'))
+        self.read = self.stack.enter_context(patch.object(attempt_runtime.os, 'read'))
+
+    def advance(self, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 1)
+        self.now += round(timeout * 1_000_000_000)
+        return []
+
+    def launch(self, budget=250_000_000):
+        return run_contained(self.helper, self.helper.parent, budget, [str(self.helper)])
+
+    def ready(self, timeout):
+        self.advance(timeout)
+        return [(None, 1)]
+
+    def natural(self, budget=250_000_000):
+        return json.dumps(dict(version=1, start_ns=10, deadline_ns=10 + budget,
+                               outcome='natural', kill_attempted=False, kill_requested=False,
+                               kill_failed=False, subtree_empty=True, target_status=0)).encode() + b'\n'
+
+    def test_fragmented_final_observation_preserves_native_schema(self):
+        data = self.natural()
+        self.selector.select.side_effect = self.ready
+        self.read.side_effect = [data[:20], BlockingIOError(), data[20:], b'']
+        self.process.poll.side_effect = [None, None, None, None, 0]
+        result = self.launch()
+        self.assertEqual(result.deadline_ns - result.start_ns, 250_000_000)
+        self.assertFalse(result.durable_final_witness)
+        self.process.kill.assert_not_called()
+        self.process.wait.assert_not_called()
+
+    def test_eof_with_live_primary_does_not_enter_wait(self):
+        self.selector.select.side_effect = self.ready
+        self.read.return_value = b''
+        with self.assertRaisesRegex(ValueError, 'final authority observation'):
+            self.launch()
+        self.assertEqual(self.now, 1_250_000_000)
+        self.process.kill.assert_called_once()
+
+    def test_exited_primary_with_held_open_pipe_has_no_final_observation(self):
+        self.process.poll.return_value = 0
+        with self.assertRaisesRegex(ValueError, 'final authority observation'):
+            self.launch()
+        self.assertEqual(self.now, 1_250_000_000)
+
+    def test_oversize_output_is_bounded_even_without_eof(self):
+        self.selector.select.side_effect = self.ready
+        self.read.side_effect = [b'x' * 512, b'x']
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            self.launch()
+        self.assertEqual([call.args[1] for call in self.read.call_args_list], [513, 1])
+        self.process.kill.assert_called_once()
+
+    def test_malformed_and_changed_budget_request_cleanup(self):
+        for data in (b'not json\n', self.natural(250_000_001)):
+            with self.subTest(data=data):
+                self.process.kill.reset_mock()
+                self.selector.select.side_effect = self.ready
+                self.read.side_effect = [data, b'']
+                self.process.poll.return_value = 0
+                with self.assertRaises(ValueError):
+                    self.launch()
+                self.process.kill.assert_called_once()
+
+    def test_interrupts_never_renew_cutoff(self):
+        def interrupted(timeout):
+            self.advance(timeout)
+            raise InterruptedError()
+        self.selector.select.side_effect = interrupted
+        with self.assertRaisesRegex(ValueError, 'final authority observation'):
+            self.launch()
+        self.assertEqual(self.now, 1_250_000_000)
+
+    def test_keyboard_interrupt_and_io_failure_cleanup_never_wait(self):
+        for error in (KeyboardInterrupt(), OSError('pipe failed')):
+            with self.subTest(error=error):
+                self.process.kill.reset_mock()
+                self.selector.select.side_effect = error
+                with self.assertRaises(type(error)):
+                    self.launch()
+                self.process.kill.assert_called_once()
+                self.process.wait.assert_not_called()
+
+    def test_launch_delay_is_charged_before_first_observation(self):
+        def spawn(*args, **kwargs):
+            self.now = 1_250_000_000
+            return self.process
+        with patch.object(attempt_runtime.subprocess, 'Popen', side_effect=spawn):
+            with self.assertRaisesRegex(ValueError, 'final authority observation'):
+                self.launch()
+        self.selector.select.assert_not_called()
+
+    def test_u64_budget_does_not_overflow_selector_timeout(self):
+        def stop(timeout):
+            self.advance(timeout)
+            raise KeyboardInterrupt()
+        self.selector.select.side_effect = stop
+        with self.assertRaises(KeyboardInterrupt):
+            self.launch(2**64 - 1)
+
+    def test_stopped_primary_returns_without_wait_or_invented_observation(self):
+        with self.assertRaisesRegex(ValueError, 'final authority observation'):
+            self.launch()
+        self.assertEqual(self.now, 1_250_000_000)
+        self.process.kill.assert_called_once()
+        self.process.wait.assert_not_called()
+        self.process.stdout.close.assert_called_once()
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.environ.get("ZL4_CONTAINMENT_CGROUP") and os.environ.get("ZL4_CONTAINMENT_HELPER"), "requires Linux and explicitly authorized existing ZL4_CONTAINMENT_CGROUP and built ZL4_CONTAINMENT_HELPER; not executed")
@@ -246,6 +384,51 @@ else:
             self.skipTest("native containment capability unavailable; target not admitted")
         self.assertEqual(result.outcome, "deadline")
         self.assertTrue(result.kill_requested)
+
+    def test_stopped_primary_cannot_block_synchronous_caller(self):
+        # Establish ordinary containment first: absence is a skip, never a
+        # successful stopped-primary result. The entire regression invocation
+        # is guarded externally, including that prerequisite.
+        import signal
+        module_dir = str(Path(__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'stopped'
+            target = f"import os,signal,pathlib,time; os.kill(os.getppid(),signal.SIGSTOP); pathlib.Path({str(marker)!r}).write_text('stopped'); time.sleep(30)"
+            script = f'''
+import os, pathlib, sys, time
+sys.path.insert(0, {module_dir!r})
+from attempt_runtime import run_contained, AuthorityObservationUnavailable
+helper = pathlib.Path(os.environ['ZL4_CONTAINMENT_HELPER'])
+cgroup = pathlib.Path(os.environ['ZL4_CONTAINMENT_CGROUP'])
+ordinary = run_contained(helper, cgroup, 2_000_000_000, [sys.executable, '-c', 'pass'])
+if ordinary.outcome == 'bootstrap':
+    sys.exit(77)
+assert ordinary.outcome == 'natural'
+start = time.monotonic()
+try:
+    run_contained(helper, cgroup, 500_000_000, [sys.executable, '-c', {target!r}])
+except AuthorityObservationUnavailable:
+    assert pathlib.Path({str(marker)!r}).read_text() == 'stopped'
+    assert time.monotonic() - start < 3
+else:
+    raise AssertionError('missing authority observation accepted')
+'''
+            child = subprocess.Popen([sys.executable, '-B', '-c', script],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     start_new_session=True)
+            try:
+                _, stderr = child.communicate(timeout=7)
+                if child.returncode == 77:
+                    self.skipTest('ordinary native containment unavailable; not executed')
+                self.assertEqual(child.returncode, 0, stderr.decode(errors='replace'))
+            finally:
+                # External fixture cleanup only, never containment evidence.
+                # Covers old code stuck reading from its stopped primary too.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.communicate(timeout=3)
 
     def test_primary_death_cannot_leave_publishing_target(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -14,7 +14,7 @@ from test_runner_contract import base
 class AcquisitionEntryTests(unittest.TestCase):
     def test_plan_precommits_complete_attempt_budget(self):
         plan = base()
-        plan['version'] = 6
+        plan['version'] = 7
         plan['attempt_budget_ns'] = 120_000_000_000
         self.assertIs(validate(plan), plan)
         for bad in (None, True, 0, -1, 2**64, 5_000_000_000):

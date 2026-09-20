@@ -49,7 +49,7 @@ class LogicalSource:
         return bytes(self.data[offset:offset + length])
 
     def source(self):
-        return stream.BoundedSource(None, ordered_read=self.read, identity_check=lambda: ('simulation', 1, len(self.data)))
+        return stream.BoundedSource(None, ordered_read=self.read, identity_check=lambda: (0xf17e, 1, len(self.data)))
 
 
 class SourceTests(unittest.TestCase):
@@ -529,7 +529,7 @@ class OwnerTests(unittest.TestCase):
                     observed = row['source']
                     self.assertEqual(observed['header_read_hex'], expected_header)
                     self.assertEqual(observed['end_read_hex'], expected_end)
-                    self.assertEqual((observed['device'], observed['inode'], observed['size']), ('simulation', 1, 65600))
+                    self.assertEqual((observed['device'], observed['inode'], observed['size']), (0xf17e, 1, 65600))
                     self.assertLessEqual(observed['read_begin_ns'], observed['read_end_ns'])
                     self.assertLessEqual(len(json.dumps(row).encode()), 4096)
                 self.assertEqual(rows[-1]['checkpoint']['checkpoint_hash'], ack.checkpoint_hash)

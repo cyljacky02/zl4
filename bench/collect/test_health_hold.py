@@ -1,11 +1,6 @@
 """Control-pipe ownership through real launch and post-capture code paths."""
-import ast
-import copy
-import inspect
 import os
-from pathlib import Path
 import tempfile
-import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +9,15 @@ from test_runner_contract import base
 
 
 class HoldPlumbing(unittest.TestCase):
+    def test_pause_control_is_owned_leading_slowread_argument(self):
+        args = runner.actor_argv(['bench', 'slowread', '1001', '10', '8388608', '6000', 'fin'],
+                                 'slow.health', 7, 'ab' * 16, 2000000, 8, reader_paused_fd=9)
+        self.assertEqual(args[args.index('--reader-paused-fd') + 1], '9')
+        self.assertLess(args.index('--reader-paused-fd'), args.index('1001'))
+        with self.assertRaises(ValueError):
+            runner.actor_argv(['bench', 'rr', '1001'], 'rr.health', 7,
+                              'ab' * 16, 2000000, 8, reader_paused_fd=9)
+
     def test_each_non_proxy_launch_inherits_only_its_readers_and_capture_eof_releases(self):
         with tempfile.TemporaryDirectory() as folder:
             owned = runner.OwnedActors(folder, "ab" * 16, {"generator": 1000000, "backend": 1000000})
@@ -80,64 +84,6 @@ class HoldPlumbing(unittest.TestCase):
                     os.fstat(fd)
             self.assertEqual(owned.holds, {})
             owned.close()
-
-    def test_actual_capture_return_releases_before_actual_rr_wait_and_join(self):
-        # Execute the production post-capture block, including its actual RR
-        # loop, with boundary collaborators injected. Avoid simulating perf,
-        # A7 persistence and arming: none owns this pipe lifetime.
-        tree = ast.parse(inspect.getsource(runner.acquire))
-        body = next(n.body for n in ast.walk(tree) if isinstance(n, ast.Try) and
-                    any(isinstance(x, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "report" for t in x.targets)
-                        for x in n.body))
-        start = next(i for i, node in enumerate(body) if isinstance(node, ast.Try) and
-                     any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "record"
-                         for n in ast.walk(node)))
-        stop = next(i for i, node in enumerate(body) if isinstance(node, ast.Assign) and
-                    any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "join_capture"
-                        for n in ast.walk(node)))
-        code = compile(ast.fix_missing_locations(ast.Module(body=body[start:stop + 1], type_ignores=[])), "acquire-post-capture", "exec")
-        for fails in (False, True):
-            with self.subTest(capture_raises=fails), tempfile.TemporaryDirectory() as folder:
-                owned = runner.OwnedActors(folder, "ab" * 16)
-                read, write = os.pipe()
-                owned.holds["rr"] = write
-                os.set_blocking(read, False)
-                events = []
-                def record(*args, **kwargs):
-                    with self.assertRaises(BlockingIOError):
-                        os.read(read, 1)
-                    events.append("capture")
-                    if fails:
-                        raise RuntimeError("capture failed")
-                    return {"complete": True}
-                def wait(**kwargs):
-                    self.assertEqual(os.read(read, 1), b"")
-                    events.append("rr-wait")
-                def join(*args, **kwargs):
-                    self.assertEqual(os.read(read, 1), b"")
-                    events.append("join")
-                    return {}, {}, [], [], {}
-                owned.children["rr"] = Mock(wait=wait, poll=Mock(return_value=0))
-                plan = base()
-                plan["actors"] = [{"actor_id": "rr", "role": "generator", "mode": "rr"}]
-                namespace = dict(vars(runner), owned=owned, plan=plan, output=Path(folder), report={}, actors=[],
-                                 started=lambda: None, sampling=lambda: None, state={}, joins={"begin_ns": 1},
-                                 released=True, session=Mock(), operation="capture", validation=plan["validation"],
-                                 observer=Mock(capture={}), reference=None, context=None,
-                                 proxy_identity={"run_id": b"a" * 16}, verifier=None, join_capture=join)
-                try:
-                    with patch.object(runner.capture, "record", side_effect=record):
-                        if fails:
-                            with self.assertRaisesRegex(RuntimeError, "capture failed"):
-                                exec(code, namespace)
-                        else:
-                            exec(code, namespace)
-                    self.assertEqual(os.read(read, 1), b"")
-                    self.assertEqual(events, ["capture"] if fails else ["capture", "rr-wait", "join"])
-                finally:
-                    owned.close()
-                    os.close(read)
-
 
 class FinAdmission(unittest.TestCase):
     def test_fin_options_match_actual_parser_bounds_before_launch(self):

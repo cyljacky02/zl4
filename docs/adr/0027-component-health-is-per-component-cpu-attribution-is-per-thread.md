@@ -167,15 +167,22 @@ rule that a row must pass before its bound can change. What the measurement
 establishes is that neither run supports the number, not what it should become. See `bench/EVIDENCE.md`, "What run 7 measured, and
 what it refutes", and `acq-evidence-run67.tgz`.)*
 
-## The proxy's health comes from the A6 archive, not a second read of the wire
+## The proxy's health is to come from the A6 archive, not a second read of the wire
 
-`decode_proxy` existed with no production caller. It is now called, on
-`live-journal.bin` — the exact frozen bytes `live_journal.read` already
-archived for A6 — rather than on a second independent freeze of
-`worker-N.live`. The live wire is still being appended to while the joins run,
-so two freezes would be two different prefixes, and A5 and A6 would be
-describing different evidence. One freeze, two consumers, and the source
-references in the health rows name the archive that A6 also cites.
+At the time of this decision, `decode_proxy` had existed with no production
+caller and was wired to the legacy `live-journal.bin` — the exact frozen bytes
+`live_journal.read` already archived for A6 — rather than to a second
+independent freeze of `worker-N.live`. That live wire was still being appended
+to while the joins ran, so two freezes could describe different prefixes.
+One freeze, two consumers was the same-source rule.
+
+The current acquisition candidate instead selects the same final archive
+receipt for A5 health and A6 history. `decode_proxy_archive` reads bounded
+archive passes and retains archive references; it does not make a second
+legacy journal. This preserves the same-source rule, not whole-gate
+establishment. `bench/EVIDENCE.md`, "Acquisition-owned stream lifecycle
+candidate", records the implementation and remaining review, admission and
+exact-HEAD Linux correctness gaps.
 
 It also settles which thread the wire belongs to. `runner.py` had been
 selecting a producer's assignment with `startswith(actor_id + ":")` — the
@@ -193,14 +200,15 @@ this "for its own change"; this is it.
   `a5.component_health` — there is still no typed verifier for that key, and
   offering a file under it would be `evidence.no_typed_verifier`. Issue #77 is
   unchanged.
-- **No component has been observed healthy on a real run.** Every acquisition
-  so far aborted before the joins. That a representative fixture reaches
+- **At this decision, no component had been observed healthy on a real run.**
+  Every acquisition then available aborted before the joins. That a representative fixture reaches
   complete component health is demonstrated in the suite, over a plan whose
   every bound the acquisition gate would admit; that a real host does is not,
   and the collector evidence above says the unmodified sampler would not have.
-- **The actor deadline has no measurement behind it.** No acquisition has
-  retained an actor `.health` journal, so the interval between an actor's
-  publications has never been measured. The plan must state the value and the
+- **At this decision, the actor deadline had no measurement behind it.** No
+  acquisition then available had retained an actor `.health` journal, so the
+  publication interval had not been measured. The run-7 amendment above and
+  ADR-0028 record later observations; they approve no replacement bound. The plan must state the value and the
   harness refuses to run without it; nothing in this repo infers one. The proxy
   value has one data point — run-5's wire, maximum gap 263.6 ms, p99 250.1 ms,
   against a 250 ms ring wait timeout — and one data point on one host is not a
@@ -222,9 +230,11 @@ this "for its own change"; this is it.
   enrolled only its own main thread, which left a thread owing §2's whole-row
   CPU evidence outside the roster that demands it; it now enrols every thread
   it has when the row is armed, as it does for every other actor. A thread
-  created *after* arming — the recovery supervisor is the only one — is still
-  outside the roster, and is caught as `unplanned-actor-thread` because the
-  collector's process is traced. That is a report, not coverage.
+  created *after* arming — then the recovery supervisor — was still outside
+  the roster and caught as `unplanned-actor-thread`: a report, not coverage.
+  The current lifecycle candidate prestarts recovery supervision and rosters
+  the archive and recovery-broker threads before arming; this is implementation,
+  not whole-row CPU establishment (`bench/EVIDENCE.md`).
 - **The collector's lifetime is not externally bracketed.** Every other
   producer's identity must be bracketed across the whole row by observations
   the sampler wrote (ADR-0026 rule 1). The collector cannot be held to that,
@@ -270,36 +280,37 @@ commit, as `docs/adr/README.md` requires.
 The split: `bench/collect/validation.py:34-46` (`Request` carries both
 rosters), `:52` (`CpuObservation.thread_id`), `:64`
 (`HealthInterval.component_id`), `:92-116` (`_cover`, keyed on component id
-and kind), `:145-155` (CPU completeness per declared thread) and `:26-30` (the
+and kind), `:152-168` (CPU completeness per declared thread/applicable extent) and `:26-30` (the
 `Component` enum, which the join now keys on rather than bypassing).
-`bench/collect/intervals.py:569` (`join_request(request, threads, components,
-...)`), `:588-600` (the shared `cover` helper), `:608-613` (CPU per thread),
-`:614-620` (health per component), `:540-566` (`relevant_gap` over both
+`bench/collect/intervals.py:831` (`join_request(request, threads, components,
+...)`), `:856-872` (the shared `cover` helper), `:880-886` (CPU per thread),
+`:887-893` (health per component), `:802-828` (`relevant_gap` over both
 populations).
 
 The declaration: `bench/collect/joins.py:18-25` defines the producer mapping
 and the cadenced kinds; `:28-114` validates both rosters, the producer/deadline
 at `:82-90`, cadence at `:96-103`, and total thread ownership at `:104-114`.
 The collector alone has no plan-supplied cadence. Health rows are checked
-against declared components and their threads at `:205-216`; the row coverage
-gaps propagate at `:219`, and requests may narrow neither roster at `:228-234`.
+against declared components and their threads at `:212-230`; the row coverage
+gaps propagate at `:233`, and requests may narrow neither roster at `:242-252`.
 `bench/collect/rr_source.py:84-85` emits both rosters.
 
-`bench/collect/runner.py:66-73` binds kinds to sources. The plan checks deadlines
-at `:188-199` and cadences at `:200-212`; `:280-292` computes the capacity
+`bench/collect/runner.py:76-79` binds kinds to sources. The plan checks deadlines
+at `:202-213` and cadences at `:220-226`; `:294-306` computes the capacity
 reservation using the proxy's actual shared allocation separately from the
 actor journal. Before collector-bootstrap integration, that estimate lacked a
 complete publication envelope (ADR-0028). Current bootstrap coverage and its
-kernel-latency, noncadenced-capacity and unresolved producer-quiescence/final-
-witnessing limits are recorded in `bench/EVIDENCE.md`, "Contained collector
-bootstrap". Arming builds actor rosters at `:1195-1212`, collector rosters
-at `:1235-1245`, and the declared row at `:1263-1266` before publishing it.
+kernel-latency and noncadenced-capacity limits, plus the current producer-
+quiescence/final-witnessing candidate, are recorded in `bench/EVIDENCE.md`,
+"Contained collector bootstrap" and "Acquisition-owned stream lifecycle
+candidate". Arming builds actor rosters at `:1578-1596`, collector and auxiliary
+rosters at `:1629-1650`, and the declared row at `:1672-1675` before publishing it.
 
 The positive claim: `bench/collect/actor_health.py:232-293` (`ProducerBinding`,
 including the row constructor at `:283`); `:424-466` intersects observations
 with the declared domain, binds each interval, and judges punctuality on the
 raw publication pair. Sticky producer flags deny a positive claim; observed
-errors remain unhealthy. `bench/collect/intervals.py:496-536` checks that a
+errors remain unhealthy. `bench/collect/intervals.py:758-798` checks that a
 healthy statement names its component and carries the raw pair its admitted
 extent lies inside.
 
@@ -311,12 +322,18 @@ re-anchor. `bench/collect/capture.py:522` configures the sampler period and
 poll loop at `:575`.
 
 The producer-to-component mapping: `bench/collect/actor_health.py:469-489`
-reads producer identity; `bench/collect/runner.py:811-840` binds it to a
-thread of the declared component, and `:843-870` dispatches its producer.
-The proxy consumes `live-journal.bin` at `:864`, the archive written by the A6
-read at `:899`. Missing/retracted sources and coverage notes remain in
-`:922-960`. `bench/collect/actor_health.py:530` checks the actor's role;
-`:588-591` admits only a proxy with a declared cadence, and `:622-630` checks
+reads legacy producer identity; `bench/collect/runner.py:1002-1032` binds a
+producer to a thread of the declared component, and `:1035-1069` dispatches it.
+The current archive path binds metadata identity and selects the final receipt
+at `:1053-1059`; the nonreplacement A6 path selects that same receipt at
+`:1121-1125`. Replacement dispatch uses each actual receipt in
+`bench/collect/incarnation_join.py`.
+`bench/collect/actor_health.py:658-742` (`decode_proxy_archive`) checks and
+reads the archive in bounded passes. The legacy path still consumes
+`live-journal.bin` at `bench/collect/runner.py:1060-1068`, frozen by the A6 read
+at `:1119`. Missing/retracted sources and coverage notes remain in
+`:1146-1186`. `bench/collect/actor_health.py:530` checks the actor's role;
+`:595-598` admits only a proxy with a declared cadence, and `:629-638` checks
 the version-2 echo, self-describing wait and bounded health frame.
 
 Evidence: run-5's `join-plan.json`, `worker-0.live` header and

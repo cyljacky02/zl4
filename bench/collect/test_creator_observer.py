@@ -95,6 +95,58 @@ class LinuxOwnedFixtureTests(unittest.TestCase):
         finally:
             session.close()
 
+    def test_management_descriptors_do_not_escape_target_exec(self):
+        import os
+        import sys
+        from creator_observer import launch
+        self.test_real_owned_child_null_setup()
+        management = os.open('/dev/null', os.O_RDONLY)
+        os.set_inheritable(management, True)
+        try:
+            code = ("import os,ctypes; fd=int(os.environ['ZL4_CREATOR_MEASUREMENT_GATE_FD']); "
+                    "fds=os.listdir('/proc/self/fd'); "
+                    "extra=[int(n) for n in fds if int(n)>2 and int(n)!=fd and os.path.exists('/proc/self/fd/'+n)]; "
+                    "assert not extra, extra; "
+                    "ctypes.CDLL(None,use_errno=True).syscall(425,0,0,0,0,0,0); "
+                    "os.write(fd,b'R'); assert os.read(fd,1)==b'G'")
+            def before_exec():
+                another = os.open('/dev/null', os.O_RDONLY)
+                os.set_inheritable(another, True)
+            with launch([sys.executable, '-c', code], expected_setups=1,
+                        before_exec=before_exec) as session:
+                session.release()
+                self.assertEqual(session.wait(timeout=2), 0)
+            os.fstat(management)  # child cleanup did not close the parent's FD
+        finally:
+            os.close(management)
+
+    def test_owned_launch_enters_scope_and_registers_before_exec(self):
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from creator_observer import launch
+        # Establish ordinary ptrace first. A hook-specific regression after it
+        # succeeds is a failure, never a capability skip.
+        self.test_real_owned_child_null_setup()
+        with tempfile.TemporaryDirectory() as tmp:
+            entered, registered = Path(tmp) / 'entered', Path(tmp) / 'registered'
+            code = (f"from pathlib import Path; assert Path({str(entered)!r}).read_text() == 'scope'; "
+                    f"assert Path({str(registered)!r}).read_text() == 'archive'; "
+                    "import os,ctypes; fd=int(os.environ['ZL4_CREATOR_MEASUREMENT_GATE_FD']); "
+                    "ctypes.CDLL(None,use_errno=True).syscall(425,0,0,0,0,0,0); "
+                    "os.write(fd,b'R'); os.read(fd,1)")
+            def before_exec():
+                entered.write_text('scope')
+            def on_spawn(pid):
+                self.assertNotEqual(pid, os.getpid())
+                registered.write_text('archive')
+            with launch([sys.executable, '-c', code], expected_setups=1, timeout_s=5,
+                        before_exec=before_exec, on_spawn=on_spawn) as session:
+                self.assertTrue(session.capture['complete'])
+                session.release()
+                self.assertEqual(session.wait(timeout=2), 0)
+
 
 class RealProxyGateTests(unittest.TestCase):
     """Opt-in correctness on the actual evidence binary, never a Task 4 row.
@@ -125,6 +177,12 @@ class RealProxyGateTests(unittest.TestCase):
             with launch(self.command(root), expected_setups=2, evidence_dir=root) as session:
                 self.assertTrue(session.capture["gate"]["proxy_bound"])
                 self.assertEqual(len(session.capture["gate"]["worker_exports"]), 2)
+                self.assertTrue(session.capture["inventory_complete"])
+                inventory = session.capture["startup_inventory"]
+                worker_tids = {export["frames"][0]["tid"] for export in session.capture["gate"]["worker_exports"]}
+                self.assertEqual({o["identity"]["tid"] for o in inventory}, worker_tids | {session.pid})
+                for observation in inventory:
+                    self.assertLessEqual(observation["before_ns"], observation["after_ns"])
                 time.sleep(.05)
                 for worker in range(2):
                     frames = read(root / f"worker-{worker}.live")["frames"]

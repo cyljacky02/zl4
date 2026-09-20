@@ -196,8 +196,11 @@ same error as converting absence into a pass, pointed the other way.
   the actors this path decodes and not the object under test itself. That
   predated this change and was not narrowed or widened by it.
   **ADR-0027 gives the proxy a component and a producer**: `decode_proxy` now
-  runs, over `live-journal.bin` — the frozen bytes the A6 read already
-  archived — so A5 and A6 describe the same wire.
+  ran at that decision over the legacy `live-journal.bin` — the frozen
+  bytes the A6 read already archived — so A5 and A6 described the same wire.
+  The current acquisition candidate uses the same final archive receipt for
+  A5 and A6 instead (ADR-0027; `bench/EVIDENCE.md`); this preserves the
+  same-source rule, not whole-gate establishment.
   *(Amended 2026-09-15 by ADR-0027.)*
 - **Cost is per admitted extent, and lower only above two frames.** Each
   `classify` or `contradictions` call walks the observations and events, so
@@ -264,23 +267,23 @@ spawn), `:579` (the in-loop `sample()`), `:597` (the `sample()` in
 `finally`); `:291-302` (`ProcSampler`, "Poll observations, not continuous
 coverage") and `:304` (`sample`).
 
-`bench/collect/runner.py:1263-1266` (the row window is `monotonic_ns() +
-lead_s`, width `measure_s`) and `:792` (requests are admitted only when
+`bench/collect/runner.py:1672-1675` (the row window is `monotonic_ns() +
+lead_s`, width `measure_s`) and `:983` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
-`bench/collect/intervals.py:153` (`classify`), `:220` (`resolve`, now the
-wrapper), `:227` (`contradictions`). The pre-change `resolve` this replaced —
+`bench/collect/intervals.py:155` (`classify`), `:222` (`resolve`, now the
+wrapper), `:229` (`contradictions`). The pre-change `resolve` this replaced —
 bracketing pair, barrier scan over the widened window, conflicting-observation
 scan, single-candidate rule — is `bench/collect/intervals.py:71-96` **at
 `58fb8da`**, not at this commit.
 
 `bench/collect/validation.py:92-116` (`_cover`: `covered == end - start` and
-all-known status, else `unestablished`). `bench/collect/intervals.py:596` and
-`:599` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
-a shortfall at the row's end, by the `cover` helper at `:588-600`) with
-`:614-620` (the call that asks it per **component** rather than per
-assignment, which is ADR-0027's change), `bench/collect/joins.py:219` (its
-forwarding) and `bench/collect/runner.py:1389`
+all-known status, else `unestablished`). `bench/collect/intervals.py:867` and
+`:871` (the `health-coverage-missing` gap, emitted for a sub-span gap and for
+a shortfall at the row's end, by the `cover` helper at `:856-872`) with
+`:887-893` (the call that asks it per **component** rather than per
+assignment, which is ADR-0027's change), `bench/collect/joins.py:233` (its
+forwarding) and `bench/collect/runner.py:1902`
 (`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive

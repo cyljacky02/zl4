@@ -122,7 +122,27 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     }) });
+    const reader_pause_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/reader_pause.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const reader_pause_bench = b.addExecutable(.{ .name = "reader-pause-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/bench.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux }),
+        .optimize = optimize,
+    }) });
+    const reader_pause_interop = b.addSystemCommand(&.{ python, "-B" });
+    reader_pause_interop.addFileArg(b.path("bench/collect/test_reader_barrier.py"));
+    reader_pause_interop.addArtifactArg(reader_pause_bench);
+    reader_pause_interop.has_side_effects = true;
+    const reader_pause_step = b.step("test-reader-barrier", "Run actual FIN pause/reader interoperability (Linux native fixtures skip elsewhere)");
+    reader_pause_step.dependOn(&b.addRunArtifact(reader_pause_tests).step);
+    reader_pause_step.dependOn(&reader_pause_interop.step);
+    test_step.dependOn(reader_pause_step);
+    test_compile_step.dependOn(&reader_pause_bench.step);
     const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
+    evidence_test_step.dependOn(&b.addRunArtifact(reader_pause_tests).step);
     test_step.dependOn(evidence_test_step);
     evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
     const stream_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -246,6 +266,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(payload_tests).step);
+    const rr_rotation_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/rr_rotation.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const rr_rotation_cli = b.addSystemCommand(&.{ python, "-B" });
+    rr_rotation_cli.addFileArg(b.path("bench/collect/test_rr_rotation.py"));
+    rr_rotation_cli.addArtifactArg(reader_pause_bench);
+    rr_rotation_cli.has_side_effects = true;
+    const rr_rotation_step = b.step("test-rr-rotation", "Run portable RR schedule and actual Linux CLI fixtures (native CLI skips off Linux)");
+    rr_rotation_step.dependOn(&b.addRunArtifact(rr_rotation_tests).step);
+    rr_rotation_step.dependOn(&rr_rotation_cli.step);
+    evidence_test_step.dependOn(rr_rotation_step);
     // Issue 77 A7 foundation: identity, schemas, reason registry, classifier (portable).
     const validation_manifest_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_manifest.zig"),

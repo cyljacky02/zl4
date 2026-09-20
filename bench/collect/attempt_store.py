@@ -252,7 +252,21 @@ def identity(actor_id, role, kind, origin, value):
             "kind": kind, "origin": origin, "value": _text(value, "identity value")}
 
 
-def actor_record(actor_id, role, pid, tids, affinity_effective, argv, actor_identity):
+def observed_executable(pid, binary_role, kind, sha256):
+    """The image an actor was observed running, hashed from its own live process.
+
+    `observed_from` is derived from the pid the collector hashed, so a record
+    can only ever claim that actor's own process image. An argv pathname, a
+    role naming convention or a declared build record is not this evidence.
+    """
+    if kind not in BINARY_KINDS:
+        raise ValueError("unknown binary kind")
+    return {"binary_role": _text(binary_role, "binary_role"), "kind": kind,
+            "sha256": _text(sha256, "sha256", HEX64),
+            "observed_from": "/proc/%d/exe" % _int(pid, "pid", minimum=1)}
+
+
+def actor_record(actor_id, role, pid, tids, affinity_effective, argv, actor_identity, executable=None):
     tids = list(tids)
     if pid is not None:
         _int(pid, "pid", minimum=1)
@@ -262,9 +276,14 @@ def actor_record(actor_id, role, pid, tids, affinity_effective, argv, actor_iden
         raise ValueError("actor argv required")
     if affinity_effective is not None:
         _text(affinity_effective, "affinity")
+    if executable is not None:
+        if set(executable) != {"binary_role", "kind", "sha256", "observed_from"}:
+            raise ValueError("observed executable must carry exactly its fields")
+        if executable["observed_from"] != "/proc/%s/exe" % pid:
+            raise ValueError("observed executable must come from this actor's own process image")
     return {"actor_id": _text(actor_id, "actor_id"), "role": _text(role, "role"), "pid": pid,
             "tids": tids, "affinity_effective": affinity_effective, "argv": list(argv),
-            "identity": actor_identity}
+            "identity": actor_identity, "executable": executable}
 
 
 def affinity_text(cpus):

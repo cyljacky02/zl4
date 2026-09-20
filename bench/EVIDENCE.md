@@ -167,10 +167,10 @@ are portable correctness checks, not Linux or offered-load evidence.
 array.** The explicit stream option below now uses this codec in the actual
 Trace producer. Its implementation does not establish whole-history survival,
 final-prefix durability, independent attempt-lifetime enforcement, or a capacity
-admission decision. The acquisition runner still uses the default path; the
-offline gate remains NOT CLEAN.
+admission decision. The canonical acquisition now selects the stream path through the owned
+lifecycle integration below. The offline gate remains NOT CLEAN.
 
-### Bounded transport/archive implementation (acquisition integration incomplete)
+### Bounded transport/archive implementation (acquisition integration candidate)
 
 `src/evidence_transport.zig` supplies a caller-owned bounded byte ring with
 absolute frame sequences and logical byte positions. A cumulative ACK must end
@@ -242,9 +242,9 @@ consumer and archive pump. It durably retains source-header observations in a
 sibling journal before ACK, retains valid unhealthy measurements separately from
 structural failures, and drains committed frames after ACK-channel closure while
 permanently disabling reclamation. Neither channel EOF nor producer seal proves
-writer quiescence. The canonical acquisition path does not start this pump or provide arming for
-the stream option; owned continuous archival and final witnessing remain
-integration work.
+writer quiescence. The canonical acquisition now prestarts a separate archive process before
+producer exec and commissions this stream option. The lifecycle integration
+and its remaining qualifications are recorded below.
 
 `zig build test-live-stream` builds a Linux fixture using the actual Trace and
 Worker cancellation-word encoder, paired with the Python archive pump. It covers
@@ -261,13 +261,12 @@ unavailable ring as successful proxy startup or workload execution. They replace
 the private stream-option parser test and also remain unexecuted on Windows.
 
 The default live journal and retained recorder still have the limits documented
-above. Collector bootstrap now uses the independent native attempt authority
-below; producer-scope quiescence, final witnessing and complete
-archive/replay/consumer integration remain owed. This is neither an
-A6 completion claim nor permission to recycle the current live journal. The
-whole offline gate remains NOT CLEAN.
+above. Canonical acquisition uses the independent native envelope and the
+stream lifecycle candidate below, rather than recycling the legacy journal.
+This is not an A6 completion claim: whole-gate review, typed admission and
+executable Linux correctness remain outstanding. The offline gate is NOT CLEAN.
 
-### Contained collector bootstrap (archive integration still incomplete)
+### Contained collector bootstrap (independent attempt envelope)
 
 `bench/attempt_containment.zig` accepts an explicitly supplied fresh, empty,
 delegated cgroup-v2 domain. It checks the kernel filesystem and domain, arms
@@ -282,7 +281,7 @@ notification/reference release or a durable final-prefix witness.
 The canonical runner now requires `--containment-helper` and `--attempt-cgroup`.
 Its outer invocation reads inputs only and launches the collector itself through
 this helper, before the collector creates any acquisition or store output.
-Plan version 6 precommits `attempt_budget_ns`; the native origin is fixed before
+Plan version 7 precommits `attempt_budget_ns` and replacement applicability; the native origin is fixed before
 collector launch, and both authority timers remain active through startup,
 warmup, descendants, store classification and final collector output. Direct
 `acquire` calls without the inherited envelope are refused before publication.
@@ -302,20 +301,257 @@ sufficient archive service. Startup checks and cooperative waits cannot renew
 the native deadline. Rollback execution is refused pending a reviewed amendment;
 structural config compatibility remains inspectable without accepting +15/+30.
 
-This is bootstrap integration only: the acquisition still commissions the
-legacy producer and does not own continuous stream archival. Producer-only
-scopes, writer quiescence and durable final-prefix witnessing remain owed.
 Neither whole-attempt emptiness after collector exit nor the collector's own
-summary supplies a witness to a living archiver. The adapter may still wait
-for a stopped primary after the guardian requests subtree killing; there is
-no bounded authority-return claim. The real-collector exceptional-publication
-fixture and native FD handoff fixtures are Linux-only and unexecuted locally;
-portable CLI refusal tests establish no native containment behavior. Exclusive domain ownership and
+summary supplies a witness to a living archiver. `run_contained` now reads the
+bounded observation nonblocking and polls exit against a caller-side cutoff:
+pre-launch time plus the declared budget plus a named one-second observation
+grace. That grace extends no native producer deadline. Missing observation
+requests primary termination and raises, without a blocking wait or an inferred
+kill/quiescence result. The stopped-primary regression fixture is Linux-only
+and unexecuted locally. The real-collector exceptional-publication and native
+FD handoff fixtures are also unexecuted locally; portable CLI refusal tests
+establish no native containment behavior. Exclusive domain ownership and
 trusted targets that cannot escape or attack the authorities are prerequisites.
 Simultaneous authority loss, host failure and hard real-time termination are
 not covered. Native fixtures require an explicitly authorized existing domain;
 absence is reported as not executed. Cross-compilation does not establish
 `clone3`, pidfd, cgroup fork/kill race or quiescence behavior on any host.
+
+### Acquisition-owned stream lifecycle candidate
+
+The canonical runner now creates a producer-only child domain inside its
+already-contained attempt, starts `AcquisitionEvidence` as a separate process
+outside that child domain, and waits for its initialization before producer
+exec. Fork children enter the held producer domain before executing producer
+code; launch failure remains inside the native umbrella. The archive process
+avoids violating the creator observer's single-threaded launcher requirement.
+A parked proxy PID is registered before ptrace permits exec. Startup binding
+consumes the archiver's bounded durable setup prefix, not recyclable source
+bytes or a legacy `.live` file. The proxy and recovery replacement receive
+`--evidence-stream-bytes`; the default standalone evidence CLI is unchanged.
+
+The rest of this section describes the candidate **as implemented and
+unexecuted on Linux**; every sentence below is a property of the code, not an
+observed run. The section-level qualification is repeated here rather than only
+at the end, because these paragraphs read as operating facts when quoted alone.
+Contract §4's +15/+30 recovery language is also bounded by review §D1: the
+5-second cleanup gate is a validation acceptance tolerance, never a kernel
+lifetime guarantee, and §D2 keeps loopback pin-release timing separate from
+NIC-backed timing.
+
+Producer admission closes irreversibly before shutdown. Archival continues
+through shutdown and observed producer-domain emptiness. The living archiver
+independently corroborates the scope identity/empty observation, drains the
+final committed end, and rejects changed headers, nonzero flags, interrupted
+intent, semantic failure, or a mismatched durable ACK. Its exclusive fsynced
+`.final.json` binds the stream, source header/identity, scope receipt/hash and
+archive checkpoint/hash. Summary, seal, EOF and signal delivery never supply
+this proof. The witness explicitly says kernel-reference release is not
+derived. Archive exit must be observed before joins/raw import; scope removal
+is terminal, identity-checked, and cannot recreate launch admission. Removal
+is not proof that the kernel's dying-descendant count has already reached zero.
+
+The runner applies that ordering on exceptions before causal abort publication,
+and does not retry a failed finalization into success. Proxy health and A6
+select the same receipt. Health reads bounded archive passes, preserves the
+ADR-0026 retraction-before-coverage rule, and retains stable archive references
+rather than copying operation history into a second legacy journal. The
+archive's disk history still grows; no arrival/drain-service capacity has been
+qualified on a host.
+
+Recovery supervision is started and rostered before arming. A prestarted
+single-threaded broker owns replacement fork/exec/reaping and a preopened old
+pidfd. Its bounded nonblocking loop services the declared hard-stop action
+independently of parent archive/journal I/O; replacement registration precedes
+exec permission and shares the original attempt deadline. Recovery snapshots
+replace bounded current state while retaining the fixed arming interruption
+identities. Process exit never empties pending notification/cancellation state.
+
+**A new timing qualification remains unresolved.** An observed late hard-stop
+request, or first exit observation after +15 without an on-time request, cannot
+be rescued by service recovery before +30. The timing gate now retains those
+facts as unestablished and withholds favourable recovery observation. No
+poll-period, first-serviced-loop or guessed scheduling allowance is accepted.
+Any such allowance needs a separately reviewed acceptance-timing amendment;
+ordinary Linux scheduling is not an unconditional real-time guarantee.
+Rollback execution remains rejected under its separate existing policy boundary.
+
+The FIN producer now supplies an exact, bounded all-readers-paused packet after
+actual verified initial reads. The runner starts slow readers separately,
+retains the packet, and rechecks the common pause immediately before releasing
+victims. It neither extends the six-second pause nor conflates it with the
+post-work health hold. RR now receives a deterministic first-cohort target
+from the canonical row, with full-generation first-only rotations before steady
+traffic. Failed slots are not retried to satisfy that target. Portable schedule
+checks and Linux-only CLI fixtures exist; no acquisition sample count is
+established on this host.
+
+An append-only incarnation ledger now records the replacement declaration
+before arming, the externally observed parked identity before exec, the retained
+startup proof/report reference, and the final stream reference. Original arming
+is never rewritten. Its bounded reader checks ordering, hashes and identity
+bindings, but is not canonical A7 admission. Typed A7 A1, A2 and A4-A6
+verification against the complete hash-bound attempt context remains
+outstanding. A3's admission path now exists; **no FIN row has been run through
+it**, so A3 remains unestablished in practice, exactly as §8 treats an unarmed
+scenario.
+
+**A3 (§4 FIN/EOF) is admitted only behind a retained actor-to-observed-binary
+binding.** Each arming actor record now carries the executable the collector
+hashed from that actor's own live process image (`/proc/<pid>/exe`), naming the
+`binaries` entry the hash must equal. The classifier checks every actor's
+binding against the observed cohort images; a missing, ambiguous, foreign-path
+or contradicted binding withholds the validated attempt context, so no verifier
+runs. The collector's own process claims no cohort image. An actor whose running
+image disagrees with its declared binary is already refused at launch, so no
+arming record exists for it. This binding is **attempt-wide provenance, not an
+A3-scoped addition**: §2 requires complete per-actor provenance and rules that a
+missing provenance field makes the affected row unestablished rather than clean,
+so every classified attempt now carries it. Rows other than FIN gain the
+requirement for the same reason; the runner emits it for every actor it
+launches.
+
+A3 verifier version 2 replays both producers' own exports through the public FIN
+seams: the client header/per-connection/summary lines and the backend
+header/per-connection/summary lines, streamed under a fixed line bound and never
+materialized. Every declared parameter is taken from the row specification, not
+from the artifact. A stream is admitted as clean only with the whole request
+sent, the half-close, a pause at least as long as the declared pause, the
+resumed read, every byte verified, EOF and a clean close, in that order and
+inside the run's own deadline window; the backend side requires the echoed
+request, observed EOF and its own half-close. The client export carries its
+recorded pause boundary (`pause-consumed`, wire version 2), so the stall point
+is read from the producer's own record instead of being assumed from that
+producer's read-limiting logic; wire version 1 could not show even this. Both
+remain self-reports: `pause-consumed` and `verified` are counters the producing
+process kept about itself, never re-derived from an independently observed byte
+stream. They are not guarded equally. `verified` is cross-checked against the
+other counters in the same record: a stream may not claim to have consumed more
+bytes than it verified, nor more than it observed, and a clean stream requires
+`sent`, `received`, `consumed` and `verified` all to equal the declared byte
+count. `pause-consumed` has no peer counter to contradict it: it
+is checked for presence-consistency with the pause timestamp and for equality
+with the row specification's declared initial read, and that is the whole of
+it. Neither side of A3 is an external observation of the wire. Cross-side
+ordering (no backend EOF before some client half-close, and the converse) and
+run-window overlap are checked in the shared monotonic domain.
+
+**Scope limit, stated as such:** A3 does not establish that client stream `i`
+and backend stream `j` are the same TCP connection. Neither producer exports a
+connection identity the other can see, so the contract behaviour is admitted per
+side and only aggregate ordering is checked across them. That aggregate check is
+a necessary condition, not a per-stream causal pairing: it cannot exclude one
+stream's backend EOF preceding that same stream's client half-close while some
+other stream half-closed earlier. A per-stream join would need a producer
+carrying a shared connection identity; deriving one from ids, order or timing
+would be fabricated.
+
+Complete negative observations stay `present` and carry counts: stream contract
+failures raise `gate.fin_streams_not_byte_perfect` (failed), producer-level
+aborts raise `evidence.generator_failure` (invalid). Evidence that contradicts its own
+producer -- summary against rows, verified against consumed, a clean row with no
+terminal observation, a timestamp before the run began, rows out of order,
+trailing content -- is `malformed`. The version-1 descriptor-only scaffold
+admitted nothing and is not conflated with version 2: a result claiming
+`present` under version 1 is rejected. A1/A2/A4-A6 remain reserved and cannot
+become `present` in production.
+
+The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
+collector descriptor over both producers' exports, carrying them exactly as the
+attempt froze them, and both exports are registered as their own producer's
+monotonic evidence carrying no key. Only the descriptor claims the key.
+**Neither half has executed on Linux**: the descriptor path is covered by the
+portable acquisition fixture with empty producer exports, and the replay is
+covered by the producers' own serializers, not by a live FIN row. The A7 CLI now
+uses borrowed, reopenable file sources, streaming SHA-256/length checks and
+bounded A8 line parsing instead of eagerly materializing every raw artifact
+under a 1 GiB cap. Its Linux large-file and identity fixtures have only
+cross-compiled here. Fresh independent Standards/Spec reviews completed in the
+continuation: Spec reported no bounded-reader findings; Standards found a boot-ID
+probe returning a slice into expired stack storage. The probe now returns an
+allocator-owned identity, with a reproduced failing public-source regression
+and passing Debug/ReleaseFast checks. The ownership fix received an independent read-only recheck with no remaining
+ownership defect. Raw-name validation is now shared with the store, and its
+arena-owned input allocator is explicitly named `artifactInputsLeaky`. Whole-gate
+review remains owed; the earlier interrupted review was not a clean result.
+
+Replacement applicability is authorized by the continuation ruling: the armed
+plan declares the logical component, role and applicability rules; concrete
+identities are appended after launch, never by rewriting arming. Plan version 7
+requires `replacement.component` to bind the original proxy component, proxy
+role, assigned CPU and `external-unique-ownership-v1` policy; the ledger retains
+that declaration before concrete registration. This declaration is not evidence
+of applicability. Exact identity, lifetime and unique logical ownership must be
+externally established for each contributing interval. Overlapping candidates
+without unique ownership are ambiguous, and interruption remains explicitly
+unknown. Neither health nor CPU evidence crosses incarnations, and continuous
+row-coverage gates remain fail-closed across gaps. Replacement cannot renew the
+immutable attempt envelope.
+
+The acquisition candidate now joins each actual incarnation against its own
+identity, run ID and final receipt. External procfs brackets and externally
+observed ownership floors/exit upper bounds resolve applicability; missing old
+brackets never establish relinquishment. The original armed rosters are retained
+unchanged, and derived per-thread domains/unknown or ambiguous logical-component
+intervals are persisted separately. Neither an empty health source nor missing
+startup binding reduces the row obligation. Scheduler reconstruction checks
+contradictions across the original transition pair before attributing a clipped
+extent; independent review reproduced cross-incarnation running/sleeping
+attribution without that check, and public regressions now reject both.
+Unobserved replacement prefixes remain incomplete history, even when a final
+witness exists; review found and corrected a bypass that called unread archives
+complete. The scoped Spec recheck found both repairs resolved.
+
+Canonical replacement launch now uses the owned ptrace/setup/all-worker-gate
+protocol through bounded broker progression and chunked capture transfer. The
+parent binds the durable startup export, verifies the actual executable/config,
+retains the parked main/worker inventory and appends the observed ledger entry
+before releasing the replacement gate. Actual release publication is separate.
+These operations do not renew the attempt envelope. Creator source routing now
+re-reads bounded startup prefixes through each final archive receipt and scopes
+snapshot IDs by actual stream; a replacement cannot reuse the original creator's
+authenticated host-reference binding. Native startup/terminal CPU edges and
+replacement-specific authenticated reference acquisition remain unestablished.
+
+This continuation is not overall offline-gate clearance. The review that was
+owed here -- startup, creator routing and their integration, after the creator
+agent hit a service usage limit and the witness-validator agent stopped on
+service unavailability, neither of which is a passing review -- has since been
+run as five independent whole-candidate reviews over the integrated candidate:
+Standards and Spec across the Zig half and the Python half, a documented-claims
+audit, and a second Spec pass over the files the first left uncleared. Their
+substantive findings were repaired and the suites rerun. The repairs were:
+an ADR-0027 naming violation (a negative error screen passed as `healthy`);
+an A3 docstring and EVIDENCE.md wording that let a producer self-report read as
+an observation of the wire; an untested fail-closed barrier (`admits_present`);
+a timing-fragile archive-recovery test that failed under host load; a
+`check_still_paused` name that promised a re-observation it never makes; and a
+`binding_established` default under which a replacement candidate omitting its
+binding provenance read as clean rather than unestablished, against §2.
+The ledger is not typed A7 admission and does not narrow whole-row obligations.
+One reviewer finding is recorded and deliberately not repaired: the five-field
+task identity is validated independently in six modules, which is a drift risk
+rather than a present admission defect, and consolidating it across modules
+outside this candidate was judged worse risk than the drift at this point in the
+cycle. These reviews are software/design findings only; none of them, and no
+repair above, establishes Linux execution or host qualification.
+
+These are implementation candidates and portable correctness observations, not
+whole-gate clearance or a validation row. **Exact-HEAD Linux correctness remains
+NOT EXECUTED.** No host was provisioned, no correctness job was dispatched, no
+production default changed and no Issue 77 state change was made.
+
+Latest continuation checks: Python discovery ran 776 tests with 59 explicit
+skips; all executed tests passed, and the discovery was rerun repeatedly under
+load to confirm the archive-recovery flake is gone. Portable manifest tests
+passed 68/68 in both Debug and ReleaseFast. The new skip is the native observed-startup FD fixture. The benchmark module ran 59 passed/15 skipped in
+both Debug and ReleaseFast. `test-evidence` passed in both modes, and Linux
+`test-compile`, benchmark-test and validation-CLI cross-builds passed. These
+results do not complete the outstanding independent whole-candidate review or
+establish Linux execution. A pre-existing Windows ReleaseFast request-admission crash was
+reproduced at the checkpoint revision: it called Linux `getcpu` on Windows.
+The adapter now returns the documented unavailable value `-1` off Linux; the
+original isolated reproduction and complete benchmark suite then passed.
 
 ## Ownership Semantics
 
@@ -491,9 +727,18 @@ already-admitted requests until completion, failure, or each request's own
 deadline. Each epoll batch handles ready outcomes before a sweep expires
 unresolved requests and closes their sockets. Expiration also applies before
 the admission cutoff: a connection that exceeds its request deadline is closed,
-not silently kept in the load schedule. No reconnect or replacement request is
-added by this slice. Connecting sockets still unresolved at cutoff count as
-setup-outstanding, separately from first exchanges.
+not silently kept in the load schedule. Without an explicit first-cohort option,
+the original one-lifetime socket schedule is unchanged. The armed-only
+`--first-exchanges N` option precommits `ceil(N / slots)` full generations:
+each nonfinal generation completes one verified first exchange, then reconnects;
+the final generation supplies steady traffic. Payload backing is reused but
+request sequence and generation remain distinct, with checked generational epoll
+tags preventing an old event from touching a recycled socket. First-sample
+storage covers the checked planned count. No failed slot is retried and no
+rotation starts after the admission cutoff. The `rr-first-schedule` line retains
+the target and rounded plan; it is not proof that the required samples arrived.
+Connecting sockets still unresolved at cutoff count as setup-outstanding,
+separately from first exchanges.
 
 Evidence waits are bounded by the earliest pending deadline or admission
 cutoff, capped at 200 ms and rounded down to whole milliseconds (nonblocking
@@ -689,10 +934,13 @@ deadline/outstanding/clipped and recorder-loss observations retain explicit
 reasons rather than becoming parser corruption; mismatch/truncation/excess
 retain `gate.corrupt_bytes`. Request identity fields are checked, but the A7
 parser does not claim per-connection sequence continuity.
-A3 is reserved as `a3.fin_eof`; A1–A6, B6 and B7 cannot become `present` in
-production. Offering one without a typed A7 verifier is the invalid analyzer
-code `evidence.no_typed_verifier`; environment-side unavailability retains
-its specific unestablished code. Mock verifiers are test-only.
+`a3.fin_eof` has a typed verifier (version 2) that requires the validated
+attempt context and the retained executable binding; A1, A2, A4–A6, B6 and B7
+cannot become `present` in production. Offering any key without a typed A7
+verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
+also how a verifier that cannot establish its contract reports its precise
+admission gap; environment-side unavailability retains its specific
+unestablished code. Mock verifiers are test-only.
 
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
@@ -790,8 +1038,15 @@ non-timeout-row setting is failed.
 Tested. Portable tests (`zig build test-evidence`, Debug and ReleaseFast)
 cover typed row-schedule identity perturbations, dotted key round-trips,
 exact RR generator-key/A8 cardinality (including mixed victims), per-subject
-ambiguity, multi-key artifacts, A3/reserved-key non-presence, causal aborts and
-supersession, full build-fingerprint drift,
+ambiguity, multi-key artifacts, reserved-key non-presence, causal aborts and
+supersession, full build-fingerprint drift, per-actor executable bindings
+(absent, wrong hash, foreign process path, unknown or duplicated binary role,
+wrong kind, a collector claiming a cohort image, and a resolving binding that
+names the wrong image for the role), the complete A3 pair (clean admission,
+corrupt stream, short pause, missing EOF, a backend that never half-closed, a
+declared stream never accepted, a producer-level abort with clean streams,
+a stall away from the declared initial read, thirteen producer
+self-contradictions and two exports that were never the same exchange),
 non-proxy slot handling, A8 and proxy-process identity reconciliation, clocks,
 registry precedence and strict artifact round-trips. Producer-generated v3
 fixtures retain explicit invalid reasons for non-integrity read failure,
@@ -1663,7 +1918,7 @@ that capacity's allocation formula. The former estimated 65-second span fitted
 an actor cadence of 1 ms and a proxy cadence of 2 ms within each allocation's
 half-journal reservation, but omitted startup/readiness/warmup and publication
 during offline joins. Adversarial review reproduced arbitrarily many warmups
-under that estimate. The version-6 plan instead budgets the complete native
+under that estimate. The version-7 plan instead budgets the complete native
 attempt envelope described above. This bounds granted time, not Linux kill
 latency, non-cadenced frame volume or archive service; it is not a favourable
 whole-history capacity decision.
@@ -1698,8 +1953,10 @@ Real actor/collector responsiveness bounds remain refuted and unestablished;
 no replacements are selected offline. The harness retains the raw-interval
 calibration path and its declarations remain exploratory, not qualified bounds.
 
-**A6 bounded history remains unresolved for acquisition.** Its default
-65,536-record recorder still retains all events and mirrors JSON. The opt-in
+**Historical pre-integration A6 blocker.** The default standalone
+65,536-record recorder still retains all events and mirrors JSON. Canonical
+acquisition now selects the owned stream lifecycle candidate documented above;
+the following describes the prerequisite checkpoint before that integration. The opt-in
 stream producer and paired archive pump described above now implement lossless
 compact transport and incremental raw retention, but are not wired into owned
 acquisition or external final-prefix witnessing. They do not establish a
@@ -1758,7 +2015,7 @@ an aborted attempt classifies by its causal code with no raw set.
 
 `bench/collect/attempt_store.py` assembles the typed values with exactly the
 canonical field names and drives the fingerprinted CLI; `bench/collect/runner.py`
-is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 6)
+is one attempt per acquisition. The plan (`zl4-acquisition-plan` version 7)
 carries the run cohort and typed row specifications verbatim, and declares each
 binary's build fingerprint; the runner replaces each declared hash with the hash
 of the running image, records the proxy's observed run identity from its own
@@ -1791,9 +2048,10 @@ slice, and the runner's separate recovery report is an observation, not a
 verdict. Files the replacement proxy wrote (its evidence directory, its captured
 streams) name `<proxy>-replacement` as producer; arming predates the swap, so
 the store records that producer as unknown to the roster
-(`provenance.actor_identity_mismatch`, invalid). That reason is truthful, and
-how post-swap actors should be represented in arming is an open A7 decision
-that must be settled before any Task 4 recovery row. Files the recovery
+(`provenance.actor_identity_mismatch`, invalid). The current typed reader still reports that reason; it must instead consume the
+authorized predeclared logical-slot policy plus append-only concrete ledger,
+without rewriting original arming. This is outstanding A7 implementation, not
+a pending replacement-applicability authorization. Files the recovery
 supervisor wrote are the collector's.
 
 Two runner defects this integration corrected: the runner looked for
@@ -1901,10 +2159,15 @@ and zero-copy state fields beyond the
 selection/notification snapshots, TCP state snapshots, deterministic opcode
 forcing, pause/receive attribution beyond
 these transition snapshots, complete
-mode-wide generator/deadline records, strict FIN/EOF fixtures,
+mode-wide generator/deadline records,
 and complete per-row lifecycle reconciliation remain unimplemented;
 manifest/milestone capture and per-attempt verdict classification now run
-through the A7 store (above), with only A8 verifiable in production.
+through the A7 store (above). A8 and A3 have registered typed production
+verifiers; registration is not capability. The strict FIN/EOF admission and its
+collector descriptor exist but have never run against a live FIN row, so A3 is
+`unestablished` in practice under §8, and A3 admits each side from that
+producer's own export rather than from an independent observation of the wire
+(scope limits above).
 The `rr` request trace covers generator-side request attribution; A5's
 portable collector join now defines the external proxy/backend/generator/
 collector CPU and health semantics. Runtime collection for other generator

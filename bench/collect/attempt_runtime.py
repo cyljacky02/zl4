@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import selectors
 import sys
 import stat
 import time
@@ -21,6 +22,13 @@ from typing import Sequence
 
 ENVELOPE_FD = 198
 NAMESPACE_FD = 199
+# Caller-side return protection only; never extends the native attempt deadline.
+AUTHORITY_OBSERVATION_GRACE_NS = 1_000_000_000
+AUTHORITY_POLL_INTERVAL_NS = 50_000_000
+
+
+class AuthorityObservationUnavailable(ValueError):
+    """No final authority observation; no kill, quiescence or witness inferred."""
 
 
 @dataclass(frozen=True, init=False)
@@ -244,12 +252,61 @@ def run_contained(helper: Path, cgroup: Path, budget_ns: int, argv: Sequence[str
     if namespace_fd is not None:
         command.extend(['--namespace-fd', str(namespace_fd)])
     command.extend(['--', *argv])
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          close_fds=True, pass_fds=() if namespace_fd is None else (namespace_fd,)) as process:
+    # Charge launch time too. This is not the native CLOCK_MONOTONIC origin,
+    # nor a replacement for either independent authority's attempt deadline.
+    cutoff = time.monotonic_ns() + budget_ns + AUTHORITY_OBSERVATION_GRACE_NS
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
+                               pass_fds=() if namespace_fd is None else (namespace_fd,))
+    try:
         assert process.stdout is not None
-        data = process.stdout.read(513)
-        code = process.wait()
-    observation = parse_observation(data, code)
-    if observation.outcome != "bootstrap" and observation.deadline_ns - observation.start_ns != budget_ns:
-        raise ValueError("helper changed the immutable attempt envelope")
-    return observation
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        data = bytearray()
+        eof = False
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = cutoff - time.monotonic_ns()
+                if remaining <= 0:
+                    raise AuthorityObservationUnavailable('absent final authority observation at caller cutoff')
+                code = process.poll()
+                if eof and code is not None:
+                    break
+                # A small cap also avoids selector timeout overflow for u64 budgets.
+                try:
+                    ready = selector.select(min(remaining, AUTHORITY_POLL_INTERVAL_NS) / 1_000_000_000)
+                    if ready and not eof:
+                        chunk = os.read(fd, 513 - len(data))
+                        if chunk:
+                            data.extend(chunk)
+                            if len(data) > 512:
+                                raise ValueError('oversized native observation')
+                        else:
+                            eof = True
+                            selector.unregister(fd)
+                except (BlockingIOError, InterruptedError):
+                    continue  # always recheck the same absolute cutoff
+        if not data:
+            raise AuthorityObservationUnavailable('absent final authority observation at primary exit')
+        observation = parse_observation(bytes(data), code)
+        if observation.outcome != "bootstrap" and observation.deadline_ns - observation.start_ns != budget_ns:
+            raise ValueError("helper changed the immutable attempt envelope")
+        return observation
+    except BaseException:
+        # Request primary death only. The independent guardian still owns target
+        # subtree killing. Neither a signal request nor poll certifies cleanup.
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.poll()
+        except OSError:
+            pass
+        raise
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        # Deliberately no wait(), communicate(), or Popen context-manager exit:
+        # even SIGKILL cannot promise synchronous process termination.

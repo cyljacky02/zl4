@@ -146,6 +146,27 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(affinity_text({0}), "0")
         self.assertEqual(affinity_text({3, 1, 2, 5, 7, 8}), "1-3,5,7-8")
 
+    def test_observed_executable_can_only_name_its_own_actor_process_image(self):
+        image = attempt_store.observed_executable(200, "bench", "bench", "b" * 64)
+        self.assertEqual(image, {"binary_role": "bench", "kind": "bench", "sha256": "b" * 64,
+                                 "observed_from": "/proc/200/exe"})
+        record = attempt_store.actor_record("gen0", "generator", 200, [200], "2", ["bench"], None, image)
+        self.assertEqual(list(record)[-1], "executable")
+        self.assertEqual(record["executable"], image)
+        # An actor record carries the image of its own process or none at all.
+        with self.assertRaises(ValueError):
+            attempt_store.actor_record("gen0", "generator", 201, [201], "2", ["bench"], None, image)
+        with self.assertRaises(ValueError):
+            attempt_store.actor_record("gen0", "generator", 200, [200], "2", ["bench"], None,
+                                       dict(image, source="argv"))
+        with self.assertRaises(ValueError):
+            attempt_store.observed_executable(200, "bench", "bench", "not-a-digest")
+        with self.assertRaises(ValueError):
+            attempt_store.observed_executable(200, "bench", "unknown-kind", "b" * 64)
+        with self.assertRaises(ValueError):
+            attempt_store.observed_executable(0, "bench", "bench", "b" * 64)
+        self.assertIsNone(attempt_store.actor_record("collector", "collector", 1, [1], None, ["python"], None)["executable"])
+
     def test_manifest_requires_a_declared_row_and_run_document_fixes_the_build_delta(self):
         row = {"row_ordinal": 0, "row_id": "r000000-0123456789abcdef", "row_spec_sha256": "0" * 64,
                "row_slug": "perf.rr.zc4.v6.17.r0", "row_spec": SPEC}
@@ -303,8 +324,10 @@ class RealStoreCliTests(unittest.TestCase):
                 session.declared(detail="python round trip")
                 actors = [
                     attempt_store.actor_record("proxy", "proxy", 100, [100, 101], "0", ["zl4"],
-                                               identity("proxy", "proxy", "proxy_process_run_id", "observed", PROXY_RUN_ID)),
-                    attempt_store.actor_record("gen0", "generator", 200, [200], "2", ["bench"], assigned[0]),
+                                               identity("proxy", "proxy", "proxy_process_run_id", "observed", PROXY_RUN_ID),
+                                               attempt_store.observed_executable(100, "proxy", "proxy", "4" * 64)),
+                    attempt_store.actor_record("gen0", "generator", 200, [200], "2", ["bench"], assigned[0],
+                                               attempt_store.observed_executable(200, "bench", "bench", "b" * 64)),
                 ]
                 session.armed(arming(attempt, [observed_binary(DECLARED_PROXY, "4" * 64), observed_binary(DECLARED_BENCH, "b" * 64)],
                                      HOST, actors, CONFIG, True, 5, attempt_store.clock_anchor))

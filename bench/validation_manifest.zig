@@ -27,7 +27,7 @@ pub const ROW_SPEC_DOMAIN = "zl4.issue77.row-spec.v1\x00";
 pub const PRODUCT_DECISION = "not-derived-by-a7";
 pub const SCOPE = [_][]const u8{ "local", "loopback" };
 pub const ANALYZER_NAME = "zl4-validation-classifier";
-pub const ANALYZER_VERSION: u32 = 1;
+pub const ANALYZER_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // fixed-width lowercase hex text
@@ -833,6 +833,19 @@ pub const Host = struct {
     isolation_flags: ?[]const u8,
 };
 
+/// The executable an actor was observed running: the collector hashed the
+/// live process image through `observed_from` while that actor was alive, and
+/// `binary_role` names the `Arming.binaries` entry the hash must equal. This
+/// is the retained actor-to-observed-binary association. An argv pathname, a
+/// role naming convention or a hash chosen by the artifact being judged is
+/// not an executable fingerprint and never substitutes for it.
+pub const ObservedExecutable = struct {
+    binary_role: []const u8,
+    kind: BinaryKind,
+    sha256: Sha256Hex,
+    observed_from: []const u8,
+};
+
 pub const Actor = struct {
     actor_id: []const u8,
     role: []const u8,
@@ -841,7 +854,34 @@ pub const Actor = struct {
     affinity_effective: ?[]const u8,
     argv: []const []const u8,
     identity: ?ActorIdentity,
+    /// Required for every actor that runs a cohort binary. The collector's own
+    /// process is not a cohort binary and carries none.
+    executable: ?ObservedExecutable,
 };
+
+/// The procfs path whose hash is admissible for `actor`: the live image of
+/// that actor's own process. A path derived any other way is not this actor's
+/// executable, whatever it hashes to.
+pub fn observedExecutablePath(buffer: []u8, pid: u32) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "/proc/{d}/exe", .{pid});
+}
+
+/// The single arming binary an actor's observed executable resolves to, or
+/// null when the binding is missing, ambiguous, contradicted by the recorded
+/// hash or kind, or not read from that actor's own live process image.
+pub fn resolveExecutable(arming: Arming, actor: Actor) ?ObservedBinary {
+    const observed = actor.executable orelse return null;
+    const pid = actor.pid orelse return null;
+    var path_buffer: [32]u8 = undefined;
+    const expected = observedExecutablePath(&path_buffer, pid) catch return null;
+    if (!std.mem.eql(u8, observed.observed_from, expected)) return null;
+    var found: ?ObservedBinary = null;
+    for (arming.binaries) |b| if (std.mem.eql(u8, b.role, observed.binary_role)) {
+        if (found != null or b.kind != observed.kind or !b.sha256.eql(observed.sha256)) return null;
+        found = b;
+    };
+    return found;
+}
 
 /// Realtime and boottime are recorded for provenance only; monotonic on one
 /// boot is the join domain and the two are not interchangeable.
@@ -1212,11 +1252,41 @@ pub const EvidenceEntry = struct {
 };
 
 /// A raw artifact plus its collected content, offered to the classifier.
+pub const artifact_reader = @import("artifact_reader.zig");
 pub const ArtifactInput = struct {
     ref: ArtifactRef,
-    content: []const u8,
+    content: []const u8 = &.{},
+    source: ?artifact_reader.Source = null,
     /// Boot identity the producer wrote into the artifact, when it does.
     boot_id: ?[]const u8 = null,
+    pub fn open(self: ArtifactInput) !artifact_reader.Reader {
+        if (self.source) |source| return source.open();
+        return .{ .content = self.content };
+    }
+};
+
+/// Borrowed, immutable classification context. Created only after canonical
+/// typed-byte, lifecycle, cohort and complete-inventory checks have succeeded.
+/// Source resolution never accepts paths outside the exact collected inventory.
+pub const AttemptContext = struct {
+    run: Run,
+    manifest: Manifest,
+    arming: Arming,
+    milestones: []const Milestone,
+    collected: []const ArtifactRef,
+    artifacts: []const ArtifactInput,
+
+    pub fn resolve(self: AttemptContext, ref: ArtifactRef) !ArtifactInput {
+        if (!std.mem.startsWith(u8, ref.path, "raw/") or ref.path.len <= 4 or
+            std.mem.indexOfAny(u8, ref.path[4..], "/\\") != null or
+            std.mem.eql(u8, ref.path[4..], ".") or std.mem.eql(u8, ref.path[4..], "..")) return error.InvalidSourcePath;
+        var found: ?ArtifactInput = null;
+        for (self.artifacts) |a| if (std.mem.eql(u8, a.ref.path, ref.path)) {
+            if (found != null or !artifactRefEqual(a.ref, ref)) return error.SourceMismatch;
+            found = a;
+        };
+        return found orelse error.SourceMissing;
+    }
 };
 
 pub const VerifyInput = struct {
@@ -1225,10 +1295,17 @@ pub const VerifyInput = struct {
     artifact: ArtifactInput,
     /// The identity the manifest assigned to the subject actor, if any.
     assigned_identity: ?[]const u8,
+    context: ?*const AttemptContext = null,
 };
 
 pub const VerifyOutcome = struct {
     state: EvidenceState,
+    /// A precise admission gap, not a target-supplied verdict.
+    admission_gap: ?[]const u8 = null,
+    fin_failures: u64 = 0,
+    /// Producer-level failures the evidence reports about itself (an aborted
+    /// generator run), as distinct from a stream that failed its contract.
+    generator_failures: u64 = 0,
     /// A8 only: the exact `integrity-failures` count read from the footer.
     integrity_failures: ?u64 = null,
     dropped: u64 = 0,
@@ -1249,9 +1326,12 @@ pub const Verifier = struct {
     name: []const u8,
     version: u32,
     verify: *const fn (VerifyInput) VerifyOutcome,
+    requires_context: bool = false,
+    /// A registered diagnostic scaffold is not yet a positive verifier.
+    admits_present: bool = true,
 };
 
-fn tokenValue(line: []const u8, key: []const u8) ?[]const u8 {
+pub fn tokenValue(line: []const u8, key: []const u8) ?[]const u8 {
     var found: ?[]const u8 = null;
     var it = std.mem.tokenizeScalar(u8, line, ' ');
     while (it.next()) |tok| {
@@ -1263,7 +1343,7 @@ fn tokenValue(line: []const u8, key: []const u8) ?[]const u8 {
     return found;
 }
 
-fn tokenInt(line: []const u8, key: []const u8) ?u64 {
+pub fn tokenInt(line: []const u8, key: []const u8) ?u64 {
     return std.fmt.parseInt(u64, tokenValue(line, key) orelse return null, 10) catch null;
 }
 
@@ -1284,9 +1364,17 @@ fn tokenBool(line: []const u8, key: []const u8) ?bool {
 /// continuity or uniqueness, or validate the full timestamp/CPU/health trace.
 /// Version 2 is absent; contradictory or missing checked fields are malformed.
 pub fn verifyA8(input: VerifyInput) VerifyOutcome {
-    const text = input.artifact.content;
-    const header_end = std.mem.indexOfScalar(u8, text, '\n') orelse return .{ .state = .malformed };
-    const header = text[0..header_end];
+    var reader = input.artifact.open() catch return .{ .state = .malformed };
+    defer reader.close() catch {};
+    const outcome = verifyA8Reader(input, &reader);
+    reader.close() catch return .{ .state = .malformed };
+    return outcome;
+}
+
+fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOutcome {
+    var lines: artifact_reader.Lines = .{ .reader = reader };
+    var header_buffer: [65536]u8 = undefined;
+    const header = (lines.next(&header_buffer) catch return .{ .state = .malformed }) orelse return .{ .state = .malformed };
     if (!std.mem.startsWith(u8, header, "rr-request-evidence version:")) return .{ .state = .malformed };
     const version = tokenValue(header, "version") orelse return .{ .state = .malformed };
     if (std.mem.eql(u8, version, "2")) return .{ .state = .absent };
@@ -1301,12 +1389,17 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     if (run_id.len != 32 or !isLowerHex(run_id)) return .{ .state = .malformed };
     const assigned = input.assigned_identity orelse return .{ .state = .mismatched };
     if (!std.mem.eql(u8, run_id, assigned)) return .{ .state = .mismatched };
-    const footer_at = std.mem.lastIndexOf(u8, text, "rr-request-summary ") orelse return .{ .state = .malformed };
-    if (footer_at != 0 and text[footer_at - 1] != '\n') return .{ .state = .malformed };
-    const footer_line = text[footer_at..];
-    const footer_end = std.mem.indexOfScalar(u8, footer_line, '\n') orelse return .{ .state = .malformed };
-    if (footer_end + 1 != footer_line.len) return .{ .state = .malformed };
-    const footer = footer_line[0..footer_end];
+    var footer_buffer: [65536]u8 = undefined;
+    var footer: []const u8 = &.{};
+    while (true) {
+        const line = (lines.next(&footer_buffer) catch return .{ .state = .malformed }) orelse break;
+        if (footer.len != 0) return .{ .state = .malformed };
+        if (std.mem.startsWith(u8, line, "rr-request-summary ")) footer = line;
+    }
+    if (footer.len == 0) return .{ .state = .malformed };
+    reader.close() catch return .{ .state = .malformed };
+    reader.* = input.artifact.open() catch return .{ .state = .malformed };
+    lines = .{ .reader = reader };
     const footer_armed = tokenValue(footer, "verification-armed") orelse return .{ .state = .malformed };
     if (!std.mem.eql(u8, footer_armed, "1")) return .{ .state = .malformed };
 
@@ -1354,8 +1447,16 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     var incomplete_rows: u64 = 0;
     var clipped_rows: u64 = 0;
     var deadline_violations: u64 = 0;
-    var lines = std.mem.splitScalar(u8, text[header_end + 1 .. footer_at], '\n');
-    while (lines.next()) |line| {
+    var line_buffer: [65536]u8 = undefined;
+    const repeated_header = (lines.next(&line_buffer) catch return .{ .state = .malformed }) orelse return .{ .state = .malformed };
+    if (!std.mem.eql(u8, repeated_header, header)) return .{ .state = .malformed };
+    while (true) {
+        const line = (lines.next(&line_buffer) catch return .{ .state = .malformed }) orelse return .{ .state = .malformed };
+        if (std.mem.startsWith(u8, line, "rr-request-summary ")) {
+            if (!std.mem.eql(u8, line, footer)) return .{ .state = .malformed };
+            if ((lines.next(&line_buffer) catch return .{ .state = .malformed }) != null) return .{ .state = .malformed };
+            break;
+        }
         if (line.len == 0) continue;
         if (!std.mem.startsWith(u8, line, "rr-request ")) return .{ .state = .malformed };
         // Require the exported identity and timing fields without claiming
@@ -1430,15 +1531,15 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     return .{ .state = .present, .integrity_failures = failures, .dropped = dropped, .nonintegrity_failures = failed - failures, .outstanding = outstanding, .setup_failed = setup_failed, .setup_outstanding = setup_outstanding, .deadline_incomplete = deadline_incomplete, .clipped = clipped_rows, .deadline_violations = deadline_violations };
 }
 
-/// Production registry: exactly A8. Reserved keys have no verifier here and
-/// therefore can never become `present` in production classification.
+/// Fixed production registry. Registration alone is not admission: a verifier
+/// that cannot establish its contract returns `unverifiable` with its gap.
+/// A3 version 2 replays the paired FIN/EOF wire behind the retained
+/// actor-to-observed-binary binding; version 1 was the descriptor-only
+/// scaffold and admitted nothing, so the two are never conflated.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
+    .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
 };
-
-comptime {
-    for (production_verifiers) |v| if (v.key != .a8_payload_verification) @compileError("only A8 has a production verifier in this slice");
-}
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
     for (verifiers) |v| if (v.key == key) return v;
@@ -1480,6 +1581,7 @@ fn assessWith(
     manifest: Manifest,
     artifacts: []const ArtifactInput,
     verifiers: []const Verifier,
+    context: ?*const AttemptContext,
 ) !Completeness {
     var entries: std.ArrayList(EvidenceEntry) = .empty;
     errdefer entries.deinit(allocator);
@@ -1523,10 +1625,15 @@ fn assessWith(
             try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path }));
             continue;
         };
-        const outcome = verifier.verify(.{ .key = key, .subject_actor_id = subject, .artifact = artifact, .assigned_identity = if (key == .a8_payload_verification) assignedFor(manifest, subject, .payload_run_id) else null });
+        var outcome: VerifyOutcome = if (verifier.requires_context and context == null)
+            .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" }
+        else
+            verifier.verify(.{ .key = key, .subject_actor_id = subject, .artifact = artifact, .assigned_identity = if (key == .a8_payload_verification) assignedFor(manifest, subject, .payload_run_id) else null, .context = context });
+        if (outcome.state == .present and !verifier.admits_present) outcome = .{ .state = .unverifiable, .admission_gap = "positive verifier not implemented" };
         try entries.append(allocator, .{ .key = key, .subject_actor_id = subject, .producer_actor_id = producer, .state = outcome.state, .verifier = verifier.name, .verifier_version = verifier.version, .artifact = artifact.ref.path });
         switch (outcome.state) {
             .present => {
+                if (outcome.fin_failures != 0) try reasons.append(allocator, reason(.gate_fin_streams_not_byte_perfect, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .count = outcome.fin_failures }));
                 if (outcome.integrity_failures) |n| if (n != 0) try reasons.append(allocator, reason(.gate_corrupt_bytes, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .count = n }));
                 const observations = .{
                     .{ outcome.dropped, ReasonCode.evidence_dropped_samples, "dropped" },
@@ -1540,6 +1647,7 @@ fn assessWith(
                     // A8 has no interval attribution verifier. A late outcome
                     // alone cannot establish an attributed product failure.
                     .{ outcome.deadline_violations, ReasonCode.evidence_cpu_attribution_missing, "deadline-violation" },
+                    .{ outcome.generator_failures, ReasonCode.evidence_generator_failure, "producer-failure" },
                 };
                 inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
             },
@@ -1547,7 +1655,7 @@ fn assessWith(
             .ambiguous => try reasons.append(allocator, reason(.evidence_ambiguous_artifacts, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
             .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
             .mismatched => try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
-            .unverifiable => try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path })),
+            .unverifiable => try reasons.append(allocator, reason(.evidence_no_typed_verifier, .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .actual = outcome.admission_gap })),
         }
     }
     return .{ .entries = try entries.toOwnedSlice(allocator), .reasons = try reasons.toOwnedSlice(allocator) };
@@ -1555,14 +1663,14 @@ fn assessWith(
 
 /// Production completeness: the fixed `production_verifiers` only.
 pub fn assess(allocator: std.mem.Allocator, manifest: Manifest, artifacts: []const ArtifactInput) !Completeness {
-    return assessWith(allocator, manifest, artifacts, &production_verifiers);
+    return assessWith(allocator, manifest, artifacts, &production_verifiers, null);
 }
 
 /// Test-only injection of mock verifiers to exercise the generic machinery
 /// for reserved keys. Referencing it outside a test build is a compile error.
 pub fn assessForTest(allocator: std.mem.Allocator, manifest: Manifest, artifacts: []const ArtifactInput, verifiers: []const Verifier) !Completeness {
     comptime if (!builtin.is_test) @compileError("assessForTest is test-only");
-    return assessWith(allocator, manifest, artifacts, verifiers);
+    return assessWith(allocator, manifest, artifacts, verifiers, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,8 +1724,9 @@ pub fn verifyResult(result: Result) !void {
     for (result.reasons) |r| if (r.status_class != r.code.statusClass()) return error.ReasonClassForged;
     if (result.classification != classify(result.reasons)) return error.ClassificationInconsistent;
     for (result.evidence) |e| if (e.state == .present) {
-        if (e.key != .a8_payload_verification) return error.ReservedEvidenceMarkedPresent;
-        if (e.verifier == null or !std.mem.eql(u8, e.verifier.?, production_verifiers[0].name) or e.verifier_version != production_verifiers[0].version) return error.PresentWithoutProductionVerifier;
+        const verifier = findVerifier(&production_verifiers, e.key) orelse return error.ReservedEvidenceMarkedPresent;
+        if (e.verifier == null or !std.mem.eql(u8, e.verifier.?, verifier.name) or e.verifier_version != verifier.version) return error.PresentWithoutProductionVerifier;
+        if (!verifier.admits_present) return error.ReservedEvidenceMarkedPresent;
     };
 }
 
@@ -1710,7 +1819,14 @@ fn appendProxyIdentityChecks(allocator: std.mem.Allocator, reasons: *std.ArrayLi
             try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "process.json" }));
             continue;
         };
-        switch (parseProcessIdentity(allocator, a.content)) {
+        var buffer: [65536]u8 = undefined;
+        const identity_result = blk: {
+            var reader = a.open() catch break :blk ProcessIdentityOutcome.malformed;
+            defer reader.close() catch {};
+            const bytes = artifact_reader.bounded(&reader, &buffer) catch break :blk ProcessIdentityOutcome.malformed;
+            break :blk parseProcessIdentity(allocator, bytes);
+        };
+        switch (identity_result) {
             .malformed => try reasons.append(allocator, reason(.evidence_malformed, .{ .actor_id = actor.actor_id, .artifact = a.ref.path })),
             .unavailable => try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "process.json.run_id", .artifact = a.ref.path })),
             .observed => |hex| if (!std.mem.eql(u8, hex.slice(), identity.value))
@@ -1775,6 +1891,44 @@ fn appendCohortChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reas
         if (!std.mem.eql(u8, identity.actor_id, actor.actor_id)) try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id }));
         if (identity.kind == .proxy_process_run_id and identity.origin != .observed) try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .field = "identity.origin" }));
     };
+    try appendExecutableChecks(allocator, reasons, arming);
+}
+
+/// The cohort says which images were accepted; only the per-actor binding says
+/// which actor ran which. Missing, ambiguous or contradicted bindings are
+/// recorded as such and never repaired from argv, role names or the count of
+/// accepted binaries.
+fn appendExecutableChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reason), arming: Arming) !void {
+    for (arming.actors) |actor| {
+        const collector = std.mem.eql(u8, actor.role, "collector");
+        const observed = actor.executable orelse {
+            // The collector runs the harness itself, which is not a cohort
+            // binary: absence there is the truthful record, not a gap.
+            if (!collector) try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "arming.actors.executable" }));
+            continue;
+        };
+        if (collector) {
+            try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .actor_id = actor.actor_id, .field = "executable.collector_claims_cohort_binary" }));
+            continue;
+        }
+        const pid = actor.pid orelse {
+            try reasons.append(allocator, reason(.provenance_missing_field, .{ .actor_id = actor.actor_id, .path = "arming.actors.pid" }));
+            continue;
+        };
+        var path_buffer: [32]u8 = undefined;
+        const expected = observedExecutablePath(&path_buffer, pid) catch "";
+        if (!std.mem.eql(u8, observed.observed_from, expected)) {
+            try reasons.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .field = "executable.observed_from", .actual = observed.observed_from }));
+            continue;
+        }
+        var matches: u64 = 0;
+        for (arming.binaries) |b| if (std.mem.eql(u8, b.role, observed.binary_role)) {
+            matches += 1;
+            if (b.kind != observed.kind) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .actor_id = actor.actor_id, .field = "executable.kind" }));
+            if (!b.sha256.eql(observed.sha256)) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .actor_id = actor.actor_id, .field = "executable.sha256", .expected = b.sha256.slice(), .actual = observed.sha256.slice() }));
+        };
+        if (matches != 1) try reasons.append(allocator, reason(.provenance_cohort_mismatch, .{ .actor_id = actor.actor_id, .field = "executable.binary_role", .count = matches }));
+    }
 }
 
 fn artifactRefEqual(a: ArtifactRef, b: ArtifactRef) bool {
@@ -1788,7 +1942,10 @@ fn artifactRefEqual(a: ArtifactRef, b: ArtifactRef) bool {
 }
 
 fn appendArtifactChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reason), input: ClassifyInput, collected: []const ArtifactRef) !void {
-    for (input.artifacts) |a| {
+    for (input.artifacts, 0..) |a, i| {
+        for (input.artifacts[0..i]) |prior| if (std.mem.eql(u8, prior.ref.path, a.ref.path)) {
+            try reasons.append(allocator, reason(.evidence_malformed, .{ .artifact = a.ref.path, .actual = "duplicate offered artifact" }));
+        };
         var listed: ?ArtifactRef = null;
         for (collected) |ref| if (std.mem.eql(u8, ref.path, a.ref.path)) {
             listed = ref;
@@ -1798,8 +1955,11 @@ fn appendArtifactChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Re
             try reasons.append(allocator, reason(.provenance_artifact_hash_mismatch, .{ .artifact = a.ref.path, .actual = "not listed at collected" }));
             continue;
         };
-        const actual = sha256Hex(a.content);
-        if (!actual.eql(ref.sha256) or !actual.eql(a.ref.sha256) or a.content.len != ref.bytes)
+        var reader = try a.open();
+        defer reader.close() catch {};
+        const measured = try artifact_reader.digest(&reader);
+        const actual = Sha256Hex.fromBytes(&measured.hash);
+        if (!actual.eql(ref.sha256) or !actual.eql(a.ref.sha256) or measured.bytes != ref.bytes)
             try reasons.append(allocator, reason(.provenance_artifact_hash_mismatch, .{ .artifact = a.ref.path }));
         if (!artifactRefEqual(a.ref, ref))
             try reasons.append(allocator, reason(.evidence_malformed, .{ .artifact = a.ref.path, .actual = "artifact association differs from collected metadata" }));
@@ -1845,6 +2005,7 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
     if ((input.arming == null) != (input.arming_bytes == null)) return error.TypedBytesMismatch;
     if (input.arming) |arming| if (!try typedObjectMatchesBytes(allocator, arming, input.arming_bytes.?)) return error.TypedBytesMismatch;
     if (!try typedMilestonesMatchBytes(allocator, input.milestones, input.milestones_bytes)) return error.TypedBytesMismatch;
+    try verifyRun(input.run);
     const terminal = milestonesTerminal(input.milestones) orelse return error.AttemptNotTerminal;
     var extra: std.ArrayList(Reason) = .empty;
     errdefer extra.deinit(allocator);
@@ -1868,6 +2029,13 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
     var reached_armed = false;
     for (input.milestones) |m| reached_armed = reached_armed or m.milestone == .armed;
     if (input.arming) |arming| {
+        if (!std.mem.eql(u8, arming.schema, SCHEMA_ARMING) or arming.schema_version != SCHEMA_VERSION)
+            try extra.append(allocator, reason(.evidence_malformed, .{ .path = "arming.schema" }));
+        for (arming.actors, 0..) |actor, i| {
+            for (arming.actors[0..i]) |prior| if (std.mem.eql(u8, prior.actor_id, actor.actor_id)) {
+                try extra.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .actor_id = actor.actor_id, .field = "duplicate actor" }));
+            };
+        }
         if (!arming.attempt.eql(input.manifest.attempt)) try extra.append(allocator, reason(.provenance_actor_identity_mismatch, .{ .field = "arming.attempt" }));
         try appendCohortChecks(allocator, &extra, input.run, input.manifest, arming);
         if (terminal == .collected) try appendProxyIdentityChecks(allocator, &extra, arming, input.artifacts);
@@ -1878,7 +2046,19 @@ pub fn classifyAttempt(allocator: std.mem.Allocator, input: ClassifyInput) !Clas
 
     var completeness: Completeness = .{ .entries = &.{}, .reasons = &.{} };
     if (terminal == .collected) {
-        completeness = try assess(allocator, input.manifest, input.artifacts);
+        var context_ok = input.arming != null and reached_armed;
+        for (extra.items) |r| if (r.status_class != .note) {
+            context_ok = false;
+        };
+        const context: ?AttemptContext = if (context_ok) .{
+            .run = input.run,
+            .manifest = input.manifest,
+            .arming = input.arming.?,
+            .milestones = input.milestones,
+            .collected = collected,
+            .artifacts = input.artifacts,
+        } else null;
+        completeness = try assessWith(allocator, input.manifest, input.artifacts, &production_verifiers, if (context) |*c| c else null);
     } else {
         completeness.entries = try allocator.alloc(EvidenceEntry, 0);
         completeness.reasons = try allocator.alloc(Reason, 0);
@@ -1969,6 +2149,10 @@ pub fn parseMilestonesLeaky(arena: std.mem.Allocator, bytes: []const u8) ![]Mile
 pub fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
     try std.json.Stringify.value(value, .{}, writer);
     try writer.writeByte('\n');
+}
+
+test {
+    _ = @import("validation_fin_test.zig");
 }
 
 // ---------------------------------------------------------------------------
@@ -2107,10 +2291,16 @@ pub const fixtures = struct {
 
     pub const argv = [_][]const u8{"zl4"};
     pub const proxy_identity: ActorIdentity = .{ .actor_id = "proxy", .role = "proxy", .kind = .proxy_process_run_id, .origin = .observed, .value = proxy_run_id };
+    /// The four-slot contender's observed image; an eight-slot fixture binds
+    /// its proxy actor explicitly rather than inheriting this one.
+    pub const proxy_executable: ObservedExecutable = .{ .binary_role = "proxy", .kind = .proxy, .sha256 = proxy4_sha, .observed_from = "/proc/100/exe" };
+    pub fn benchExecutable(comptime pid: u32) ObservedExecutable {
+        return .{ .binary_role = "bench", .kind = .bench, .sha256 = bench_sha, .observed_from = std.fmt.comptimePrint("/proc/{d}/exe", .{pid}) };
+    }
     pub const actors = [_]Actor{
-        .{ .actor_id = "proxy", .role = "proxy", .pid = 100, .tids = &.{ 100, 101 }, .affinity_effective = "0", .argv = &argv, .identity = proxy_identity },
-        .{ .actor_id = "gen0", .role = "generator", .pid = 200, .tids = &.{200}, .affinity_effective = "2", .argv = &argv, .identity = assigned[0] },
-        .{ .actor_id = "gen1", .role = "generator", .pid = 201, .tids = &.{201}, .affinity_effective = "2", .argv = &argv, .identity = assigned[1] },
+        .{ .actor_id = "proxy", .role = "proxy", .pid = 100, .tids = &.{ 100, 101 }, .affinity_effective = "0", .argv = &argv, .identity = proxy_identity, .executable = proxy_executable },
+        .{ .actor_id = "gen0", .role = "generator", .pid = 200, .tids = &.{200}, .affinity_effective = "2", .argv = &argv, .identity = assigned[0], .executable = benchExecutable(200) },
+        .{ .actor_id = "gen1", .role = "generator", .pid = 201, .tids = &.{201}, .affinity_effective = "2", .argv = &argv, .identity = assigned[1], .executable = benchExecutable(201) },
     };
 
     /// A proxy contender binary plus a bench binary that carries no slot layout.
@@ -2761,7 +2951,10 @@ test "completeness: every predeclared A8 generator is required and verified on i
     try t.expectError(error.DuplicateRequirement, assess(t.allocator, m, &.{gen0}));
 }
 
-test "completeness: reserved keys (A1-A6, B6, B7) can never be present in production, only via a test-only mock" {
+// A3 is no longer reserved: it has a replaying verifier. It still cannot be
+// admitted from the completeness pass alone, which has no validated attempt
+// context, so it belongs in this matrix as an unverifiable key.
+test "completeness: keys without a positive verifier (A1, A2, A4-A6, B6, B7) can never be present in production, only via a test-only mock" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);
     defer t.allocator.free(rows);
@@ -2810,7 +3003,7 @@ test "completeness: reserved keys (A1-A6, B6, B7) can never be present in produc
     try t.expectEqual(EvidenceState.unverifiable, entryFor(with_files.entries, .a4_transition_refcount, "proxy").?.state);
     try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a1_opcode_identity, "proxy").?.artifact.?);
     try t.expectEqualStrings("raw/worker.jsonl", entryFor(with_files.entries, .a4_transition_refcount, "proxy").?.artifact.?);
-    try t.expect(entryFor(with_files.entries, .a3_fin_eof, "gen0").?.verifier == null);
+    try t.expectEqualStrings("a3.fin_eof", entryFor(with_files.entries, .a3_fin_eof, "gen0").?.verifier.?);
     try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_files.reasons[0].code);
     try t.expectEqual(Classification.invalid, classify(with_files.reasons));
     // timing-dependent key with a non-monotonic producer is unverifiable and invalid
@@ -2846,6 +3039,24 @@ test "completeness: reserved keys (A1-A6, B6, B7) can never be present in produc
     defer mocked_bad.deinit(t.allocator);
     try t.expectEqual(EvidenceState.malformed, entryFor(mocked_bad.entries, .b7_kernel_source_identity, "kernel").?.state);
     try t.expect(hasCode(mocked_bad.reasons, .evidence_malformed));
+    // A registered verifier that does not yet admit a positive result cannot
+    // produce one: its `present` is demoted to `unverifiable`, whatever the
+    // verifier body returned. This is the barrier the reserved keys inherit
+    // when they are registered before they can actually establish anything.
+    const reserved_mock = [_]Verifier{
+        .{ .key = .b7_kernel_source_identity, .name = "test.mock_b7", .version = 0, .verify = &Mock.verify, .admits_present = false },
+    };
+    const withheld = try assessForTest(t.allocator, m, &.{kernel}, &reserved_mock);
+    defer withheld.deinit(t.allocator);
+    const held = entryFor(withheld.entries, .b7_kernel_source_identity, "kernel").?;
+    try t.expectEqual(EvidenceState.unverifiable, held.state);
+    try t.expectEqualStrings("test.mock_b7", held.verifier.?);
+    try t.expect(hasCode(withheld.reasons, .evidence_no_typed_verifier));
+    const gap = for (withheld.reasons) |r| {
+        if (r.code == .evidence_no_typed_verifier and r.detail.actual != null) break r.detail.actual.?;
+    } else return error.TestUnexpectedResult;
+    try t.expectEqualStrings("positive verifier not implemented", gap);
+    try t.expectEqual(Classification.invalid, classify(withheld.reasons));
 }
 
 const Scenario = struct {
@@ -2909,6 +3120,72 @@ const Scenario = struct {
     }
 };
 
+test "A8 memory and fragmented source parity for clean corrupt short trailing and oversized lines" {
+    const good = fixtures.a8Text("0");
+    const trailing = try std.mem.concat(t.allocator, u8, &.{ good, "extra\n" });
+    defer t.allocator.free(trailing);
+    const huge = try t.allocator.alloc(u8, 65538);
+    defer t.allocator.free(huge);
+    @memset(huge, 'x');
+    huge[huge.len - 1] = '\n';
+    const cases = [_][]const u8{ good, fixtures.a8Text("1"), good[0 .. good.len - 1], trailing, huge, "rr-request-evidence version:2\n" };
+    for (cases) |text| {
+        const memory = a8Input(text, fixtures.payload_run_id);
+        var streamed = memory;
+        var source: artifact_reader.TestSource = .{ .content = text, .max_read = 31 };
+        streamed.artifact.content = &.{};
+        streamed.artifact.source = source.source();
+        try t.expectEqualDeep(verifyA8(memory), verifyA8(streamed));
+        try t.expectEqual(source.opens, source.closes);
+        try t.expect(source.largest_request <= 65536);
+    }
+}
+
+test "streamed classifier and A8 preserve memory outcomes and reject read/final identity errors" {
+    var slugs: [128]u8 = undefined;
+    const bins = fixtures.binaries(4);
+    var s = try Scenario.init(t.allocator, &slugs, &bins, fixtures.a8Text("0"));
+    defer s.deinit(t.allocator);
+    const memory = try classifyAttempt(t.allocator, s.input());
+    defer memory.deinit(t.allocator);
+    var sources = [_]artifact_reader.TestSource{
+        .{ .content = s.buffers.artifacts[0].content },
+        .{ .content = s.buffers.artifacts[1].content },
+    };
+    for (&s.buffers.artifacts, &sources) |*a, *source| {
+        a.content = &.{};
+        a.source = source.source();
+    }
+    const streamed = try classifyAttempt(t.allocator, s.input());
+    defer streamed.deinit(t.allocator);
+    try t.expectEqual(memory.result.classification, streamed.result.classification);
+    try t.expectEqual(memory.result.reasons.len, streamed.result.reasons.len);
+    for (sources) |source| {
+        try t.expect(source.opens > 0 and source.opens == source.closes);
+        try t.expect(source.largest_request <= artifact_reader.chunk_size);
+    }
+    const input: VerifyInput = .{ .key = .a8_payload_verification, .subject_actor_id = "gen0", .artifact = s.buffers.artifacts[0], .assigned_identity = fixtures.payload_run_id };
+    sources[0].fail_read = true;
+    try t.expectEqual(EvidenceState.malformed, verifyA8(input).state);
+    try t.expectError(error.InjectedReadFailure, classifyAttempt(t.allocator, s.input()));
+    sources[0].fail_read = false;
+    sources[0].fail_close = true;
+    try t.expectEqual(EvidenceState.malformed, verifyA8(input).state);
+    try t.expectError(error.ArtifactChanged, classifyAttempt(t.allocator, s.input()));
+    sources[0].fail_close = false;
+    sources[0].content = "short\n";
+    const short = try classifyAttempt(t.allocator, s.input());
+    defer short.deinit(t.allocator);
+    try t.expectEqual(Classification.invalid, short.result.classification);
+    // A declared archive beyond the former 1 GiB limit must still be read,
+    // never admitted on its size or hash label alone (fast portable fixture).
+    s.buffers.artifacts[0].ref.bytes = (1 << 30) + 1;
+    const large = try classifyAttempt(t.allocator, s.input());
+    defer large.deinit(t.allocator);
+    try t.expectEqual(Classification.invalid, large.result.classification);
+    try t.expectEqual(sources[0].opens, sources[0].closes);
+}
+
 test "classifier: a complete, armed, byte-verified attempt passes and the result round-trips strictly" {
     var slugs: [128]u8 = undefined;
     const bins = fixtures.binaries(4);
@@ -2939,8 +3216,20 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\"key\":\"a8.payload_verification\"") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "a8_payload_verification") == null);
     var forged_present = c.result;
-    const fake_a3 = [_]EvidenceEntry{.{ .key = .a3_fin_eof, .subject_actor_id = "gen0", .producer_actor_id = "gen0", .state = .present, .verifier = "fake", .verifier_version = 1, .artifact = "raw/gen0.fin" }};
+    const fake_a3 = [_]EvidenceEntry{.{ .key = .a3_fin_eof, .subject_actor_id = "gen0", .producer_actor_id = "gen0", .state = .present, .verifier = "fake", .verifier_version = 2, .artifact = "raw/gen0.fin" }};
     forged_present.evidence = &fake_a3;
+    try t.expectError(error.PresentWithoutProductionVerifier, verifyResult(forged_present));
+    // The descriptor-only A3 scaffold was version 1 and admitted nothing; a
+    // result claiming presence under it is not the replaying verifier.
+    var stale_a3 = fake_a3;
+    stale_a3[0].verifier = "a3.fin_eof";
+    stale_a3[0].verifier_version = 1;
+    forged_present.evidence = &stale_a3;
+    try t.expectError(error.PresentWithoutProductionVerifier, verifyResult(forged_present));
+    // A key with no positive verifier at all cannot be marked present by any
+    // name or version.
+    var reserved_present = [_]EvidenceEntry{.{ .key = .a5_cpu_attribution, .subject_actor_id = "proxy", .producer_actor_id = "collector", .state = .present, .verifier = "a5.attributed_collector", .verifier_version = 1, .artifact = "raw/cpu.jsonl" }};
+    forged_present.evidence = &reserved_present;
     try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged_present));
 
     const json = w.buffered();
