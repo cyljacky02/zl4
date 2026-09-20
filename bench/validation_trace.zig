@@ -1,0 +1,441 @@
+//! A1 and A4: admission over the proxy's own worker trace (§3, the slot and
+//! buffer lifetime trace).
+//!
+//! Both keys are established from one artifact: the JSONL history
+//! `src/evidence.zig`'s `Recorder.serialize` writes. The replay below streams
+//! that export a line at a time under a fixed line bound and parses each line
+//! into the producer's own `evidence.Record` type, so the admitted fields are
+//! exactly the fields the producer declares and the version-1 codec guards.
+//! The artifact is never materialized.
+//!
+//! A1 (`a1.opcode_identity`) admits which send opcode the row actually
+//! submitted. `src/tcp.zig:kick` selects `SEND_ZC` or `SENDMSG_ZC` from the
+//! chain shape, which is precisely why §6 refuses a configuration label as
+//! proof: the opcode is read from the producer's per-send record and compared
+//! against the row specification's declared `memlock.opcode`.
+//!
+//! A4 (`a4.transition_refcount`) admits the per-event connection reference
+//! history: every reference acquisition and release carries the post-mutation
+//! count, so the replay re-derives the tally and requires the producer's own
+//! numbers to agree with it, requires a connection to be freed only at zero
+//! references, and refuses any event for a connection generation the producer
+//! already freed.
+//!
+//! What this does NOT establish, first: an independent observation of the
+//! kernel. Every field replayed here is the proxy's own record of what it
+//! submitted and what it believed its own reference count to be. A producer
+//! whose accounting was uniformly wrong is not caught here; what is caught is
+//! a producer that contradicts itself, one whose opcode disagrees with the
+//! declared row, and one that leaves references outstanding at worker stop.
+//!
+//! What this does NOT establish, second: notification-to-slot lifetime, page
+//! charging, or buffer-ownership headroom. Those are separate contract
+//! obligations (§2 arena headroom, §3 charged pages, A2, A6) with their own
+//! evidence; a positive A1 or A4 says nothing about them.
+//!
+//! Retained duplication, deliberate: the structural stream rules below
+//! (header placement, per-worker sequence continuity, CLOCK_MONOTONIC
+//! non-regression, snapshot pairing, terminal summary reconciliation) restate
+//! the rules `bench/evidence.zig`'s offline analyzer applies to the same
+//! export. That analyzer reads the whole file into memory and is an operator
+//! diagnostic; a verifier may not materialize an artifact, so the rules are
+//! reimplemented here under a bound rather than shared. This is a drift risk
+//! and is recorded as one in `bench/EVIDENCE.md`.
+const std = @import("std");
+const m = @import("validation_manifest.zig");
+const ev = @import("evidence");
+
+/// One exported line. Snapshot payloads are the largest; they carry the
+/// creator-thread provenance whose subject is B6, not A1 or A4.
+pub const line_limit = 8192;
+/// Borrowed scratch for one line's typed parse. Bounded, never heap.
+pub const parse_scratch = 16384;
+/// Connection indices the bounded admission table covers. A trace that
+/// allocates an index at or above this is refused with a stated gap; it is
+/// never silently truncated to the covered prefix.
+pub const connection_table = 4096;
+
+pub const schema = "zl4-evidence";
+pub const schema_version: u32 = 1;
+
+pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged worker-trace producer (arming.actors.executable absent, unresolved or contradicted)";
+pub const table_gap = "worker trace uses a connection index outside the bounded admission table";
+pub const no_send_gap = "the worker trace records no send selection, so no opcode identity is observable";
+pub const undeclared_opcode_gap = "the row specification declares no zero-copy opcode for this zero-copy row";
+
+const Error = error{Malformed};
+
+// ---------------------------------------------------------------------------
+// line shapes
+// ---------------------------------------------------------------------------
+
+const Envelope = struct { kind: []const u8 };
+const Header = struct { kind: []const u8, schema: []const u8, version: u32, run_id: ?ev.RunId = null };
+const EventRow = struct { kind: []const u8, record: ev.Record };
+const SummaryRow = struct { kind: []const u8, summary: ev.Summary };
+/// Only the snapshot's placement identity is read here. Its contents are the
+/// creator-attestation subject (B6) and are deliberately not interpreted.
+const SnapshotRow = struct { kind: []const u8, snapshot: struct { worker: u32, id: u8 } };
+
+fn parseLine(comptime T: type, scratch: []u8, line: []const u8) Error!T {
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    return std.json.parseFromSliceLeaky(T, fba.allocator(), line, .{ .ignore_unknown_fields = T == SnapshotRow or T == Envelope }) catch return error.Malformed;
+}
+
+// ---------------------------------------------------------------------------
+// observations
+// ---------------------------------------------------------------------------
+
+const Connection = struct {
+    generation: u16 = 0,
+    refs: u16 = 0,
+    /// A generation is bound once its first event is seen; `refs` before that
+    /// is not a tally, it is unknown.
+    bound: bool = false,
+    freed: bool = false,
+};
+
+const Observed = struct {
+    /// Zero-copy submissions whose opcode was not the declared one, plus every
+    /// submission that contradicts the row's zero-copy setting.
+    opcode_violations: u64 = 0,
+    /// Zero-copy submissions observed at all. Zero means nothing to admit.
+    zc_sends: u64 = 0,
+    /// Every send selection, zero-copy or copying.
+    sends: u64 = 0,
+    /// Connection generations that still held references when the worker
+    /// stopped, or that the worker never freed.
+    unretired: u64 = 0,
+    dropped: u64 = 0,
+    uncorrelated_cancels: u64 = 0,
+    /// The worker reported its own initialization failure; the row was never
+    /// carried to a runtime observation.
+    init_failed: bool = false,
+};
+
+const Replay = union(enum) {
+    mismatched,
+    /// A bound the verifier cannot cover, reported rather than truncated.
+    unbounded,
+    observed: Observed,
+};
+
+// ---------------------------------------------------------------------------
+// provenance
+// ---------------------------------------------------------------------------
+
+fn actor(arming: m.Arming, id: []const u8, role: []const u8) ?m.Actor {
+    var found: ?m.Actor = null;
+    for (arming.actors) |a| if (std.mem.eql(u8, a.actor_id, id)) {
+        if (found != null or !std.mem.eql(u8, a.role, role)) return null;
+        found = a;
+    };
+    return found;
+}
+
+/// The proxy writes its own trace: the subject, the producer and the artifact's
+/// single declared subject are one actor. A trace offered on behalf of another
+/// actor is not that actor's evidence, whatever it contains.
+fn sourceRole(ref: m.ArtifactRef, subject: []const u8) bool {
+    return ref.role == .evidence and ref.clock_domain == .monotonic and
+        ref.subject_actor_ids.len == 1 and
+        std.mem.eql(u8, ref.subject_actor_ids[0], subject) and
+        std.mem.eql(u8, ref.producer_actor_id, subject);
+}
+
+const Bound = struct { context: *const m.AttemptContext, proxy: m.Actor, run_id: m.RunIdHex };
+
+/// Resolve the judged producer, or the outcome that refuses it. Nothing below
+/// is taken from the artifact: the actor, its observed image and its observed
+/// process identity all come from the arming record.
+fn bind(input: m.VerifyInput) union(enum) { ok: Bound, refused: m.VerifyOutcome } {
+    const context = input.context orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" } };
+    const proxy = actor(context.arming, input.subject_actor_id, "proxy") orelse return .{ .refused = .{ .state = .mismatched } };
+    if (!sourceRole(input.artifact.ref, input.subject_actor_id)) return .{ .refused = .{ .state = .mismatched } };
+    // What actually executed is the collector's hash of this actor's own live
+    // process image, resolved against the cohort binaries observed at arming.
+    const image = m.resolveExecutable(context.arming, proxy) orelse return .{ .refused = .{ .state = .unverifiable, .admission_gap = binary_binding_gap } };
+    if (image.kind != .proxy) return .{ .refused = .{ .state = .mismatched } };
+    const slots = image.experimental_zc_slots orelse return .{ .refused = .{ .state = .mismatched } };
+    if (slots != context.manifest.row_spec.contender.slots()) return .{ .refused = .{ .state = .mismatched } };
+    // The trace must be this attempt's proxy process, not another run's export
+    // that happens to parse. The identity is the observed one in the arming
+    // record, which `appendProxyIdentityChecks` has already reconciled against
+    // the proxy's own `process.json`.
+    const identity = proxy.identity orelse return .{ .refused = .{ .state = .mismatched } };
+    if (identity.kind != .proxy_process_run_id or identity.origin != .observed) return .{ .refused = .{ .state = .mismatched } };
+    const run_id = m.RunIdHex.parse(identity.value) catch return .{ .refused = .{ .state = .mismatched } };
+    return .{ .ok = .{ .context = context, .proxy = proxy, .run_id = run_id } };
+}
+
+// ---------------------------------------------------------------------------
+// replay
+// ---------------------------------------------------------------------------
+
+/// The declared zero-copy opcode for this row, or null when the row declares
+/// none. `config.zerocopy` decides whether one is owed at all.
+fn declaredOpcode(spec: m.RowSpec) ?ev.Opcode {
+    return switch (spec.memlock.opcode) {
+        .none => null,
+        .send_zc => .send_zc,
+        .sendmsg_zc => .sendmsg_zc,
+    };
+}
+
+fn isZeroCopy(opcode: ev.Opcode) bool {
+    return opcode == .send_zc or opcode == .sendmsg_zc;
+}
+
+fn replay(bound: Bound, artifact: m.ArtifactInput) Error!Replay {
+    const spec = bound.context.manifest.row_spec;
+    const declared = declaredOpcode(spec);
+    const slots = spec.contender.slots();
+    var reader = artifact.open() catch return error.Malformed;
+    errdefer reader.close() catch {};
+    var lines: m.artifact_reader.Lines = .{ .reader = &reader };
+    var buffer: [line_limit]u8 = undefined;
+    var scratch: [parse_scratch]u8 = undefined;
+
+    const header_line = (lines.next(&buffer) catch return error.Malformed) orelse return error.Malformed;
+    const header = try parseLine(Header, &scratch, header_line);
+    if (!std.mem.eql(u8, header.kind, "header") or !std.mem.eql(u8, header.schema, schema) or header.version != schema_version) return error.Malformed;
+    // A trace that does not name its own process cannot be bound to this
+    // attempt's proxy; a trace that names another process is not this one's.
+    const recorded_run = header.run_id orelse return .mismatched;
+    if (!m.RunIdHex.fromBytes(&recorded_run).eql(bound.run_id)) return .mismatched;
+
+    var table: [connection_table]Connection = @splat(.{});
+    var seen = Observed{};
+    var events: u64 = 0;
+    var worker: ?u32 = null;
+    var last_ns: ?u64 = null;
+    var pending_snapshot: ?struct { worker: u32, id: u8 } = null;
+    var saw_ready = false;
+    var saw_stopped = false;
+    var setup_attempts: u8 = 0;
+    var summary: ?ev.Summary = null;
+    var unbounded = false;
+
+    while (true) {
+        const line = (lines.next(&buffer) catch return error.Malformed) orelse break;
+        if (summary != null) return error.Malformed; // nothing follows the terminal summary
+        const envelope = try parseLine(Envelope, &scratch, line);
+        if (pending_snapshot != null and !std.mem.eql(u8, envelope.kind, "event")) return error.Malformed;
+        if (std.mem.eql(u8, envelope.kind, "snapshot")) {
+            if (saw_stopped) return error.Malformed;
+            const row = try parseLine(SnapshotRow, &scratch, line);
+            if (row.snapshot.id >= 3) return error.Malformed;
+            pending_snapshot = .{ .worker = row.snapshot.worker, .id = row.snapshot.id };
+            continue;
+        }
+        if (std.mem.eql(u8, envelope.kind, "summary")) {
+            summary = (try parseLine(SummaryRow, &scratch, line)).summary;
+            continue;
+        }
+        if (!std.mem.eql(u8, envelope.kind, "event")) return error.Malformed;
+        const record = (try parseLine(EventRow, &scratch, line)).record;
+        const event = record.event;
+
+        // The producer numbers its own records from one and never reorders
+        // them; a gap or repeat is a defective export, not a late record.
+        if (record.sequence != events + 1) return error.Malformed;
+        if (worker) |id| {
+            if (record.worker != id) return error.Malformed;
+        } else worker = record.worker;
+        const ns = record.monotonic_ns orelse return error.Malformed;
+        if (last_ns) |last| {
+            if (ns < last) return error.Malformed;
+        }
+        last_ns = ns;
+        if (saw_stopped) return error.Malformed;
+        if (event.snapshot_id) |id| {
+            const snapshot = pending_snapshot orelse return error.Malformed;
+            if (snapshot.id != id or snapshot.worker != record.worker) return error.Malformed;
+            switch (event.kind) {
+                .ring_setup_attempt, .worker_stopped, .worker_init_failed => {},
+                else => return error.Malformed,
+            }
+        } else if (pending_snapshot != null) return error.Malformed;
+        pending_snapshot = null;
+        switch (event.kind) {
+            .worker_ready => {
+                if (saw_ready) return error.Malformed;
+                saw_ready = true;
+            },
+            .ring_setup_attempt => {
+                if (saw_ready or setup_attempts == 2 or event.snapshot_id == null) return error.Malformed;
+                setup_attempts += 1;
+            },
+            .worker_stopped => {
+                if (!saw_ready) return error.Malformed;
+                saw_stopped = true;
+            },
+            .worker_init_failed => {
+                if (saw_ready) return error.Malformed;
+                seen.init_failed = true;
+                saw_stopped = true;
+            },
+            else => if (!saw_ready) return error.Malformed,
+        }
+        events += 1;
+
+        // ---- A1: the opcode this send actually carried -------------------
+        if (event.kind == .send_selected) {
+            const opcode = event.opcode orelse return error.Malformed;
+            const zero_copy = isZeroCopy(opcode);
+            // A zero-copy submission is exactly a submission that took a
+            // notification slot. A record claiming one without the other
+            // contradicts the producer's own selection path.
+            if (zero_copy != (event.slot != null)) return error.Malformed;
+            if (event.slot) |slot| if (slot >= slots) return error.Malformed;
+            seen.sends += 1;
+            if (zero_copy) {
+                seen.zc_sends += 1;
+                // A row that disabled zero-copy and still submitted a
+                // zero-copy opcode did not run the configuration it declared.
+                if (!spec.config.zerocopy or declared == null or opcode != declared.?) seen.opcode_violations += 1;
+            }
+        }
+
+        // ---- A4: the connection reference history ------------------------
+        if (event.connection) |index| {
+            const generation = event.generation orelse return error.Malformed;
+            if (index >= connection_table) {
+                unbounded = true;
+            } else {
+                const slot = &table[index];
+                var first = false;
+                if (!slot.bound or slot.generation != generation) {
+                    // The pool reuses an index under a fresh generation. The
+                    // outgoing generation is closed out here: one that never
+                    // reached `connection_free` is counted, not forgotten.
+                    if (slot.bound and !slot.freed) seen.unretired += 1;
+                    slot.* = .{ .generation = generation, .bound = true };
+                    first = true;
+                } else if (slot.freed) {
+                    // A generation the producer already freed cannot record
+                    // another event; that is a use after free, not a reuse.
+                    return error.Malformed;
+                }
+                if (event.refs) |refs| {
+                    if (first) {
+                        // The first event of a generation has no predecessor
+                        // to differ from: it seeds the tally, it is not
+                        // checked against one.
+                        slot.refs = refs;
+                    } else {
+                        // Acquire and release carry the post-mutation count;
+                        // every other event restates the current tally.
+                        const expected: u16 = switch (event.kind) {
+                            .reference_acquired => std.math.add(u16, slot.refs, 1) catch return error.Malformed,
+                            .reference_released => if (slot.refs == 0) return error.Malformed else slot.refs - 1,
+                            else => slot.refs,
+                        };
+                        if (refs != expected) return error.Malformed;
+                        slot.refs = refs;
+                    }
+                } else if (event.kind == .reference_acquired or event.kind == .reference_released or event.kind == .connection_free) {
+                    // The producer always states the count on the events that
+                    // change or close the lifetime; a silent one is defective.
+                    return error.Malformed;
+                }
+                if (event.kind == .connection_free) {
+                    // A connection released while it still owes references is
+                    // the producer contradicting its own lifetime rule.
+                    if (slot.refs != 0) return error.Malformed;
+                    slot.freed = true;
+                }
+            }
+        } else if (event.generation != null) return error.Malformed;
+    }
+
+    if (pending_snapshot != null) return error.Malformed;
+    const terminal = summary orelse return error.Malformed;
+    if (!saw_ready and !seen.init_failed) return error.Malformed;
+    if (!saw_stopped) return error.Malformed;
+    if (worker) |id| {
+        if (terminal.worker != id) return error.Malformed;
+    } else if (events != 0) return error.Malformed;
+    if (!terminal.enabled) return error.Malformed;
+    if (terminal.recorded != events) return error.Malformed;
+    if (terminal.attempted != events + terminal.dropped) return error.Malformed;
+    if (terminal.capacity < terminal.recorded) return error.Malformed;
+    // The producer's own completeness flag must equal what its own counters
+    // say; a record that disagrees with itself is defective evidence.
+    const loss_free = terminal.enabled and terminal.dropped == 0 and
+        terminal.clock_regressions == 0 and terminal.clock_failures == 0 and terminal.uncorrelated_cancels == 0;
+    if (terminal.loss_free != loss_free) return error.Malformed;
+    // Replay already refuses a regressed or missing clock line by line, so a
+    // retained summary claiming either contradicts the retained history.
+    if (terminal.clock_regressions != 0 or terminal.clock_failures != 0) return error.Malformed;
+    seen.dropped = terminal.dropped;
+    seen.uncorrelated_cancels = terminal.uncorrelated_cancels;
+    for (&table) |slot| {
+        if (slot.bound and !slot.freed) seen.unretired += 1;
+    }
+    if ((lines.next(&buffer) catch return error.Malformed) != null) return error.Malformed;
+    reader.close() catch return error.Malformed;
+    if (unbounded) return .unbounded;
+    return .{ .observed = seen };
+}
+
+const Run = union(enum) { refused: m.VerifyOutcome, observed: Observed };
+
+fn run(input: m.VerifyInput) Run {
+    const bound = switch (bind(input)) {
+        .refused => |outcome| return .{ .refused = outcome },
+        .ok => |value| value,
+    };
+    const result = replay(bound, input.artifact) catch |err| switch (err) {
+        error.Malformed => return .{ .refused = .{ .state = .malformed } },
+    };
+    return switch (result) {
+        .mismatched => .{ .refused = .{ .state = .mismatched } },
+        .unbounded => .{ .refused = .{ .state = .unverifiable, .admission_gap = table_gap } },
+        .observed => |seen| .{ .observed = seen },
+    };
+}
+
+/// A1. A zero-copy row must have submitted exactly the opcode it declared; a
+/// copy-path row must have submitted no zero-copy opcode at all. A complete
+/// negative — every send observed, the wrong opcode used — stays `present`
+/// with its count; a trace with no send at all establishes nothing and says so.
+pub fn verifyOpcodeIdentity(input: m.VerifyInput) m.VerifyOutcome {
+    const spec = (input.context orelse return .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" }).manifest.row_spec;
+    if (spec.config.zerocopy and declaredOpcode(spec) == null) return .{ .state = .unverifiable, .admission_gap = undeclared_opcode_gap };
+    const seen = switch (run(input)) {
+        .refused => |outcome| return outcome,
+        .observed => |value| value,
+    };
+    if (seen.sends == 0) return .{ .state = .unverifiable, .admission_gap = no_send_gap };
+    if (spec.config.zerocopy and seen.zc_sends == 0) return .{ .state = .unverifiable, .admission_gap = no_send_gap };
+    return .{
+        .state = .present,
+        .opcode_violations = seen.opcode_violations,
+        .dropped = seen.dropped,
+        .uncorrelated_cancels = seen.uncorrelated_cancels,
+        .generator_failures = @intFromBool(seen.init_failed),
+    };
+}
+
+/// A4. Every reference transition reconciles with the producer's own running
+/// count, every freed connection was released at zero references, and any
+/// connection still holding references when the worker stopped is counted
+/// rather than forgiven.
+pub fn verifyTransitionRefcount(input: m.VerifyInput) m.VerifyOutcome {
+    const seen = switch (run(input)) {
+        .refused => |outcome| return outcome,
+        .observed => |value| value,
+    };
+    return .{
+        .state = .present,
+        .unretired_connections = seen.unretired,
+        .dropped = seen.dropped,
+        .uncorrelated_cancels = seen.uncorrelated_cancels,
+        .generator_failures = @intFromBool(seen.init_failed),
+    };
+}
+
+test {
+    _ = @import("validation_trace_test.zig");
+}

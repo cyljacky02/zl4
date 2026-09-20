@@ -90,12 +90,22 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(benchmark_tests).step);
     test_step.dependOn(benchmark_test_step);
     test_compile_step.dependOn(&benchmark_tests.step);
+    // `src/evidence.zig` produces the worker trace A1 and A4 admit, so every
+    // module that compiles the validation manifest resolves it as `evidence`
+    // under that module's own target. It is portable and std-only.
+    const evidence_for_target = b.createModule(.{
+        .root_source_file = b.path("src/evidence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     // Issue 77 A7 store durability fixtures: Linux-only, skipped elsewhere.
-    const validation_store_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const validation_store_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_store.zig"),
         .target = target,
         .optimize = optimize,
-    }) });
+    });
+    validation_store_module.addImport("evidence", evidence_for_target);
+    const validation_store_tests = b.addTest(.{ .root_module = validation_store_module });
     if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
     test_compile_step.dependOn(&validation_store_tests.step);
     // Issue 77 A7 bridge: the typed CLI the acquisition runner drives. Its
@@ -106,14 +116,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    validation_cli_module.addImport("evidence", evidence_for_target);
     const validation_cli = b.addExecutable(.{ .name = "zl4-validation", .root_module = validation_cli_module });
     const validation_cli_step = b.step("validation-cli", "Build the Issue 77 A7 store CLI (Linux runtime)");
     validation_cli_step.dependOn(&b.addInstallArtifact(validation_cli, .{}).step);
-    const validation_cli_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const validation_cli_test_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_cli.zig"),
         .target = target,
         .optimize = optimize,
-    }) });
+    });
+    validation_cli_test_module.addImport("evidence", evidence_for_target);
+    const validation_cli_tests = b.addTest(.{ .root_module = validation_cli_test_module });
     if (target.result.os.tag == .linux) benchmark_test_step.dependOn(&b.addRunArtifact(validation_cli_tests).step);
     test_compile_step.dependOn(&validation_cli_tests.step);
     test_compile_step.dependOn(&validation_cli.step);
@@ -280,11 +293,13 @@ pub fn build(b: *std.Build) void {
     rr_rotation_step.dependOn(&rr_rotation_cli.step);
     evidence_test_step.dependOn(rr_rotation_step);
     // Issue 77 A7 foundation: identity, schemas, reason registry, classifier (portable).
-    const validation_manifest_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const validation_manifest_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_manifest.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-    }) });
+    });
+    validation_manifest_module.addImport("evidence", evidence_tests.root_module);
+    const validation_manifest_tests = b.addTest(.{ .root_module = validation_manifest_module });
     evidence_test_step.dependOn(&b.addRunArtifact(validation_manifest_tests).step);
     const external_observation_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("bench/external_observation.zig"),

@@ -6,9 +6,9 @@
 //! files; `validation_store.zig` owns durability. It records attempts and
 //! their supersession provenance only: it never chooses an effective attempt,
 //! computes a median or a comparison, and it cannot express a product
-//! decision. Only A8 payload verification has a production verifier here;
-//! every other required-evidence key is reserved and can only be absent or
-//! unverifiable until a typed verifier lands with its producer.
+//! decision. A required-evidence key can be admitted only by a typed verifier
+//! registered in `production_verifiers` beside its producer; every key without
+//! one can be absent or unverifiable and never `present`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -271,8 +271,8 @@ pub const Shape = struct {
 
 pub const ToolConstraint = struct { role: []const u8, name: []const u8, version_constraint: []const u8 };
 
-/// Required-evidence keys. Only `a8_payload_verification` has a production
-/// verifier in this slice; the others are reserved. The external schema
+/// Required-evidence keys. Which of them have a production verifier is stated
+/// by `production_verifiers` alone; the rest are reserved. The external schema
 /// identity is the fixed dotted string, never the Zig tag name.
 pub const EvidenceKey = enum {
     a8_payload_verification,
@@ -1318,6 +1318,15 @@ pub const VerifyOutcome = struct {
     /// Completed requests with a deadline violation; integrity failures retain
     /// the corrupt-bytes gate independently of their non-completion flag.
     deadline_violations: u64 = 0,
+    /// A1 only: zero-copy submissions whose opcode was not the row's declared
+    /// opcode, plus submissions that contradict the row's zero-copy setting.
+    opcode_violations: u64 = 0,
+    /// A4 only: connection generations that still held references when the
+    /// producer stopped, or that it never freed.
+    unretired_connections: u64 = 0,
+    /// A1/A4: cancellation completions the producer could not correlate to a
+    /// target (§3). The retained history is defective, not merely late.
+    uncorrelated_cancels: u64 = 0,
 };
 
 /// A typed verifier is the only thing that can mark a key `present`.
@@ -1535,10 +1544,15 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// that cannot establish its contract returns `unverifiable` with its gap.
 /// A3 version 2 replays the paired FIN/EOF wire behind the retained
 /// actor-to-observed-binary binding; version 1 was the descriptor-only
-/// scaffold and admitted nothing, so the two are never conflated.
+/// scaffold and admitted nothing, so the two are never conflated. A1 and A4
+/// replay the proxy's own worker trace behind the same binding
+/// (`validation_trace.zig`); one artifact serves both under separate
+/// verifiers, neither of which inherits the other's admission.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
+    .{ .key = .a1_opcode_identity, .name = "a1.opcode_identity", .version = 1, .verify = &@import("validation_trace.zig").verifyOpcodeIdentity, .requires_context = true },
+    .{ .key = .a4_transition_refcount, .name = "a4.transition_refcount", .version = 1, .verify = &@import("validation_trace.zig").verifyTransitionRefcount, .requires_context = true },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -1555,6 +1569,9 @@ fn absentReason(req: EvidenceRequirement) Reason {
         .a5_cpu_attribution => reason(.harness_collector_not_armed, .{ .collector = "a5.attributed_collector", .evidence_key = key, .actor_id = subject }),
         .a5_component_health => reason(.harness_collector_not_armed, .{ .collector = "a5.component_health", .evidence_key = key, .actor_id = subject }),
         .a6_hardstop_history => reason(.harness_collector_not_armed, .{ .collector = "a6.live_capture", .evidence_key = key, .actor_id = subject }),
+        // A1 and A4 have typed verifiers; their artifact is still absent when
+        // the proxy was not built with the bounded evidence fixture, which is
+        // a different cause from an unimplemented verifier.
         .a1_opcode_identity, .a4_transition_refcount => reason(.harness_evidence_not_armed, .{ .evidence_key = key, .actor_id = subject }),
         .a2_charged_pages => reason(.arming_probe_unavailable, .{ .evidence_key = key, .actor_id = subject }),
         .b6_creator_attestation => reason(.provenance_creator_attestation_unavailable, .{ .evidence_key = key, .actor_id = subject }),
@@ -1648,6 +1665,12 @@ fn assessWith(
                     // alone cannot establish an attributed product failure.
                     .{ outcome.deadline_violations, ReasonCode.evidence_cpu_attribution_missing, "deadline-violation" },
                     .{ outcome.generator_failures, ReasonCode.evidence_generator_failure, "producer-failure" },
+                    .{ outcome.opcode_violations, ReasonCode.harness_required_config_wrong, "opcode-identity" },
+                    .{ outcome.uncorrelated_cancels, ReasonCode.evidence_malformed, "uncorrelated-cancels" },
+                    // §8 teardown: references still owed by a connection when
+                    // the producer stopped. This is the end-of-history live
+                    // set, not a measurement of the five-second bound itself.
+                    .{ outcome.unretired_connections, ReasonCode.gate_cleanup_5s, "connection-references-at-producer-stop" },
                 };
                 inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
             },
@@ -2153,6 +2176,7 @@ pub fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
 
 test {
     _ = @import("validation_fin_test.zig");
+    _ = @import("validation_trace.zig");
 }
 
 // ---------------------------------------------------------------------------
@@ -2951,10 +2975,11 @@ test "completeness: every predeclared A8 generator is required and verified on i
     try t.expectError(error.DuplicateRequirement, assess(t.allocator, m, &.{gen0}));
 }
 
-// A3 is no longer reserved: it has a replaying verifier. It still cannot be
-// admitted from the completeness pass alone, which has no validated attempt
-// context, so it belongs in this matrix as an unverifiable key.
-test "completeness: keys without a positive verifier (A1, A2, A4-A6, B6, B7) can never be present in production, only via a test-only mock" {
+// A1, A3 and A4 are no longer reserved: each has a replaying verifier. None of
+// them can be admitted from the completeness pass alone, which has no validated
+// attempt context, so they belong in this matrix as unverifiable keys. The
+// reserved keys here are A2, A5 (both), A6, B6 and B7.
+test "completeness: a key can be present only through a registered production verifier; reserved keys reach present only via a test-only mock" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);
     defer t.allocator.free(rows);

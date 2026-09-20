@@ -1,0 +1,447 @@
+const std = @import("std");
+const m = @import("validation_manifest.zig");
+const f = m.fixtures;
+const trace = @import("validation_trace.zig");
+const ev = @import("evidence");
+
+fn json(a: std.mem.Allocator, value: anytype) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(a);
+    try m.writeJson(value, &w.writer);
+    return w.written();
+}
+
+/// The 16 identity bytes the proxy fixture's `process.json` carries, which
+/// `fixtures.proxy_run_id` renders as hex. The trace header must carry the
+/// same process identity or it is not this attempt's proxy.
+const proxy_run_id: ev.RunId = .{ 0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255 };
+const other_run_id: ev.RunId = .{ 1, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255 };
+
+/// One complete hash-bound attempt whose proxy exported a worker trace. Each
+/// case below is this scenario with one mutation, so a refusal is attributable
+/// to that mutation alone.
+const Scenario = struct {
+    arena: std.mem.Allocator,
+    manifest: m.Manifest,
+    run: m.Run,
+    arming: m.Arming,
+    actors: []m.Actor,
+    artifacts: []m.ArtifactInput,
+
+    const process = 0;
+    const gen = 1;
+    const worker = 2;
+
+    fn init(arena: std.mem.Allocator, slugs: []u8, contender: m.Contender, content: []const u8) !Scenario {
+        var spec = f.spec(contender, 0);
+        spec.required_evidence = try arena.dupe(m.EvidenceRequirement, &.{
+            f.required_a8[0],
+            .{ .key = .a1_opcode_identity, .subject_actor_id = "proxy", .producer_actor_id = "proxy" },
+            .{ .key = .a4_transition_refcount, .subject_actor_id = "proxy", .producer_actor_id = "proxy" },
+        });
+        const rows = try m.declareRows(arena, &.{spec}, slugs);
+        const manifest = f.manifest(rows[0]);
+        const bins = try arena.dupe(m.ObservedBinary, &f.binaries(contender.slots()));
+        var arming = f.arming(manifest, bins);
+        const actors = try arena.dupe(m.Actor, &f.actors);
+        if (contender.slots() != 4) actors[0].executable = .{ .binary_role = "proxy", .kind = .proxy, .sha256 = f.proxy8_sha, .observed_from = "/proc/100/exe" };
+        arming.actors = actors;
+        var self: Scenario = .{
+            .arena = arena,
+            .manifest = manifest,
+            .run = f.run(rows),
+            .arming = arming,
+            .actors = actors,
+            .artifacts = try arena.alloc(m.ArtifactInput, 3),
+        };
+        self.artifacts[process] = f.processArtifact(f.process_json);
+        self.artifacts[gen] = f.artifactFrom("raw/gen0.rr", "gen0", &f.subject_gen0, f.a8Text("0"), &f.a8_keys, .monotonic);
+        self.wire(content);
+        return self;
+    }
+
+    fn wire(self: *Scenario, content: []const u8) void {
+        self.artifacts[worker] = f.artifactFrom("raw/worker.jsonl", "proxy", &f.subject_proxy, content, &keys, .monotonic);
+        for (self.artifacts) |*artifact| artifact.boot_id = f.boot_id;
+    }
+
+    fn classify(self: *Scenario) !m.Classified {
+        const refs = try self.arena.alloc(m.ArtifactRef, self.artifacts.len);
+        for (self.artifacts, refs) |artifact, *ref| ref.* = artifact.ref;
+        const history_milestones = f.lifecycle(self.manifest.attempt, refs);
+        const milestones = try self.arena.dupe(m.Milestone, &history_milestones);
+        var history: std.Io.Writer.Allocating = .init(self.arena);
+        for (milestones) |milestone| try m.writeJson(milestone, &history.writer);
+        return m.classifyAttempt(self.arena, .{
+            .run = self.run,
+            .run_bytes = try json(self.arena, self.run),
+            .manifest = self.manifest,
+            .manifest_bytes = try json(self.arena, self.manifest),
+            .arming = self.arming,
+            .arming_bytes = try json(self.arena, self.arming),
+            .milestones = milestones,
+            .milestones_bytes = history.written(),
+            .artifacts = self.artifacts,
+            .classified = self.arming.clock,
+            .analyzer_source_commit = f.commit,
+        });
+    }
+};
+
+const keys = [_]m.EvidenceKey{ .a1_opcode_identity, .a4_transition_refcount };
+
+fn entryFor(result: m.Result, key: m.EvidenceKey) m.EvidenceEntry {
+    for (result.evidence) |e| if (e.key == key) return e;
+    unreachable;
+}
+
+fn countFor(result: m.Result, code: m.ReasonCode, field: []const u8) ?u64 {
+    for (result.reasons) |r| {
+        if (r.code != code) continue;
+        const named = r.detail.field orelse continue;
+        if (std.mem.eql(u8, named, field)) return r.detail.count orelse 0;
+    }
+    return null;
+}
+
+/// Build one export through the producer's own serializer. `capacity` below
+/// the event count is how the real recorder reports overflow.
+fn export_(arena: std.mem.Allocator, events: []const ev.Event, run_id: ?ev.RunId, capacity: usize) ![]const u8 {
+    const storage = try arena.alloc(ev.Record, capacity);
+    var recorder = ev.Recorder.init(0, storage);
+    recorder.run_id = run_id;
+    for (events, 0..) |event, i| _ = recorder.record(1_000 + @as(u64, i), event);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try recorder.serialize(&w.writer);
+    return w.written();
+}
+
+/// One connection opened, one zero-copy send carried to its notification
+/// release, the connection freed at zero references and the worker stopped.
+fn clean(arena: std.mem.Allocator, opcode: ev.Opcode, slot: ?u8) ![]const u8 {
+    return export_(arena, &sendLifecycle(opcode, slot), proxy_run_id, 16);
+}
+
+fn sendLifecycle(opcode: ev.Opcode, slot: ?u8) [10]ev.Event {
+    return .{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 2 },
+        .{ .kind = .send_selected, .opcode = opcode, .connection = 0, .generation = 1, .direction = 0, .slot = slot, .refs = 2, .payload_bytes = 65536 },
+        .{ .kind = .notification_completed, .connection = 0, .generation = 1, .direction = 0, .slot = slot, .refs = 2 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .notification_released, .connection = 0, .generation = 1, .direction = 0, .slot = slot, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .worker_stopped },
+    };
+}
+
+fn replaceOnce(arena: std.mem.Allocator, text: []const u8, needle: []const u8, value: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, text, needle) orelse return error.NeedleMissing;
+    return std.mem.concat(arena, u8, &.{ text[0..at], value, text[at + needle.len ..] });
+}
+
+test "A1 and A4 admit the proxy's own worker trace behind the retained executable binding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send_zc, 0));
+
+    const c = try s.classify();
+    const a1 = entryFor(c.result, .a1_opcode_identity);
+    const a4 = entryFor(c.result, .a4_transition_refcount);
+    try std.testing.expectEqual(m.EvidenceState.present, a1.state);
+    try std.testing.expectEqual(m.EvidenceState.present, a4.state);
+    try std.testing.expectEqualStrings("a1.opcode_identity", a1.verifier.?);
+    try std.testing.expectEqualStrings("a4.transition_refcount", a4.verifier.?);
+    try std.testing.expectEqual(@as(u32, 1), a1.verifier_version.?);
+    try std.testing.expectEqualStrings("raw/worker.jsonl", a1.artifact.?);
+    try std.testing.expectEqualStrings("raw/worker.jsonl", a4.artifact.?);
+    try std.testing.expectEqual(m.Classification.pass, c.result.classification);
+    try std.testing.expectEqual(@as(usize, 0), c.result.reasons.len);
+    try m.verifyResult(c.result);
+
+    // Without the validated attempt context neither key can be admitted.
+    const standalone = try m.assess(arena, s.manifest, s.artifacts);
+    defer standalone.deinit(arena);
+    for (standalone.entries) |e| if (e.key != .a8_payload_verification) try std.testing.expectEqual(m.EvidenceState.unverifiable, e.state);
+}
+
+test "A1 reads the submitted opcode, never the row's label" {
+    const Case = struct {
+        name: []const u8,
+        contender: m.Contender,
+        opcode: ev.Opcode,
+        slot: ?u8,
+        violations: u64,
+        classification: m.Classification,
+    };
+    const cases = [_]Case{
+        .{ .name = "declared send_zc, submitted send_zc", .contender = .zc4, .opcode = .send_zc, .slot = 0, .violations = 0, .classification = .pass },
+        .{ .name = "declared send_zc, submitted sendmsg_zc", .contender = .zc4, .opcode = .sendmsg_zc, .slot = 0, .violations = 1, .classification = .invalid },
+        .{ .name = "zero-copy off, copied send", .contender = .off4, .opcode = .send, .slot = null, .violations = 0, .classification = .pass },
+        .{ .name = "zero-copy off, zero-copy submitted anyway", .contender = .off4, .opcode = .send_zc, .slot = 0, .violations = 1, .classification = .invalid },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, case.contender, try clean(arena, case.opcode, case.slot));
+        const c = try s.classify();
+        errdefer std.debug.print("opcode case: {s}\n", .{case.name});
+        // A complete negative is still an observation: it stays present and
+        // carries its count rather than disappearing.
+        try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
+        try std.testing.expectEqual(case.violations, countFor(c.result, .harness_required_config_wrong, "opcode-identity") orelse 0);
+        try std.testing.expectEqual(case.classification, c.result.classification);
+    }
+}
+
+test "A1 refuses a trace that observed no send it could read an opcode from" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    const quiet = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .worker_stopped },
+    };
+    var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, &quiet, proxy_run_id, 16));
+    const c = try s.classify();
+    // A1 has nothing to admit; A4's lifecycle is complete and stays present.
+    try std.testing.expectEqual(m.EvidenceState.unverifiable, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+    var named = false;
+    for (c.result.reasons) |r| if (r.detail.actual) |gap| {
+        named = named or std.mem.eql(u8, gap, trace.no_send_gap);
+    };
+    try std.testing.expect(named);
+}
+
+test "A4 counts connections that still owed references when the worker stopped" {
+    const Case = struct { name: []const u8, events: []const ev.Event, unretired: u64 };
+    const never_freed = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const reused_index = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        // The pool hands index 0 out again without the prior generation ever
+        // reaching `connection_free`.
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 2, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 2, .refs = 0 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 2, .refs = 0 },
+        .{ .kind = .worker_stopped },
+    };
+    const cases = [_]Case{
+        .{ .name = "never freed", .events = &never_freed, .unretired = 1 },
+        .{ .name = "index reused before release", .events = &reused_index, .unretired = 1 },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, case.events, proxy_run_id, 16));
+        const c = try s.classify();
+        errdefer std.debug.print("lifecycle case: {s}\n", .{case.name});
+        try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
+        try std.testing.expectEqual(case.unretired, countFor(c.result, .gate_cleanup_5s, "connection-references-at-producer-stop") orelse 0);
+        try std.testing.expectEqual(m.Classification.failed, c.result.classification);
+    }
+}
+
+test "A1 and A4 reject a trace that contradicts its own producer" {
+    const Case = struct { name: []const u8, events: []const ev.Event };
+    const zc_without_slot = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const copy_holding_slot = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .opcode = .send, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const slot_above_layout = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 4, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const opcode_missing = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .connection = 0, .generation = 1, .direction = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const refcount_jump = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 3 },
+        .{ .kind = .worker_stopped },
+    };
+    const restated_wrong = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .notification_completed, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 2 },
+        .{ .kind = .worker_stopped },
+    };
+    const free_while_owed = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const after_free = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const silent_release = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const generation_without_connection = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_state_settled, .generation = 1, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    const runtime_before_ready = [_]ev.Event{
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .worker_ready },
+        .{ .kind = .worker_stopped },
+    };
+    const cases = [_]Case{
+        .{ .name = "zero-copy opcode with no notification slot", .events = &zc_without_slot },
+        .{ .name = "copying opcode holding a notification slot", .events = &copy_holding_slot },
+        .{ .name = "slot index above the compiled layout", .events = &slot_above_layout },
+        .{ .name = "send with no opcode at all", .events = &opcode_missing },
+        .{ .name = "reference acquired by more than one", .events = &refcount_jump },
+        .{ .name = "a restated count that is not the current one", .events = &restated_wrong },
+        .{ .name = "connection freed while it still owed a reference", .events = &free_while_owed },
+        .{ .name = "an event for a generation already freed", .events = &after_free },
+        .{ .name = "a release that states no count", .events = &silent_release },
+        .{ .name = "a generation with no connection", .events = &generation_without_connection },
+        .{ .name = "runtime before the worker was ready", .events = &runtime_before_ready },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, case.events, proxy_run_id, 16));
+        const c = try s.classify();
+        errdefer std.debug.print("contradiction: {s}\n", .{case.name});
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
+        try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+    }
+}
+
+test "A1 and A4 reject a stream mutated after its producer wrote it" {
+    const Mutation = struct { name: []const u8, needle: []const u8, value: []const u8 };
+    const mutations = [_]Mutation{
+        .{ .name = "sequence repeat", .needle = "\"sequence\":3", .value = "\"sequence\":2" },
+        .{ .name = "clock regression", .needle = "\"monotonic_ns\":1003", .value = "\"monotonic_ns\":1001" },
+        .{ .name = "summary recorded disagrees with the rows", .needle = "\"recorded\":10", .value = "\"recorded\":9" },
+        .{ .name = "loss-free claimed over a drop", .needle = "\"dropped\":0", .value = "\"dropped\":1" },
+        .{ .name = "another worker's record", .needle = "\"worker\":0,\"sequence\":4", .value = "\"worker\":1,\"sequence\":4" },
+        .{ .name = "another schema", .needle = "zl4-evidence", .value = "zl4-evidenceX" },
+        .{ .name = "another schema version", .needle = "\"version\":1", .value = "\"version\":2" },
+    };
+    for (mutations) |mutation| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send_zc, 0));
+        s.wire(try replaceOnce(arena, s.artifacts[Scenario.worker].content, mutation.needle, mutation.value));
+        const c = try s.classify();
+        errdefer std.debug.print("mutation: {s}\n", .{mutation.name});
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
+        try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+    }
+}
+
+test "the worker trace must be this attempt's own proxy process and image" {
+    const Case = struct { name: []const u8, mutate: *const fn (*Scenario) void, state: m.EvidenceState };
+    const cases = [_]Case{
+        .{ .name = "no retained executable binding", .state = .unverifiable, .mutate = &struct {
+            fn go(s: *Scenario) void {
+                s.actors[0].executable = null;
+            }
+        }.go },
+        .{ .name = "the proxy ran a bench image", .state = .mismatched, .mutate = &struct {
+            fn go(s: *Scenario) void {
+                s.actors[0].executable = f.benchExecutable(100);
+            }
+        }.go },
+        .{ .name = "the trace is another actor's evidence", .state = .mismatched, .mutate = &struct {
+            fn go(s: *Scenario) void {
+                s.artifacts[Scenario.worker].ref.subject_actor_ids = &f.subject_gen0;
+            }
+        }.go },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send_zc, 0));
+        case.mutate(&s);
+        const c = try s.classify();
+        errdefer std.debug.print("provenance case: {s}\n", .{case.name});
+        try std.testing.expect(entryFor(c.result, .a1_opcode_identity).state != .present);
+        try std.testing.expect(entryFor(c.result, .a4_transition_refcount).state != .present);
+        try std.testing.expect(c.result.classification != .pass);
+    }
+}
+
+test "a trace naming another process is not this attempt's proxy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, &sendLifecycle(.send_zc, 0), other_run_id, 16));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.mismatched, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+
+    // A trace that names no process at all cannot be bound either.
+    var anonymous = try Scenario.init(arena, &slugs, .zc4, try export_(arena, &sendLifecycle(.send_zc, 0), null, 16));
+    const unnamed = try anonymous.classify();
+    try std.testing.expectEqual(m.EvidenceState.mismatched, entryFor(unnamed.result, .a4_transition_refcount).state);
+}
+
+test "an overflowing recorder stays present and reports its own loss" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    // Capacity below the event count is exactly how the bounded recorder
+    // reports overflow; the retained prefix is still a real observation.
+    const overflowing = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+        .{ .kind = .worker_stopped },
+    };
+    var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, &overflowing, proxy_run_id, 3));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(@as(u64, 1), countFor(c.result, .evidence_dropped_samples, "dropped") orelse 0);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+}
