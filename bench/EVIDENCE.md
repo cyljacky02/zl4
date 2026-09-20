@@ -1047,6 +1047,19 @@ also how a verifier that cannot establish its contract reports its precise
 admission gap; environment-side unavailability retains its specific
 unestablished code. Mock verifiers are test-only.
 
+**Recorded defect, systemic and pre-existing:** that second use is an imprecise
+reason code. `assessWith` maps every `.unverifiable` outcome to
+`evidence.no_typed_verifier`, whose registry text reads "artifact offered for a
+key without a typed verifier" -- untrue whenever the key *does* have a
+registered typed verifier that is refusing to admit, which is exactly A3's
+`flow_bound_gap`, A1/A4's `table_gap` and every `binary_binding_gap`. The gap
+string carried in `detail.actual` is true; the code around it names something
+the verifier did not measure. A registered verifier's stated refusal needs its
+own code. The repair changes the mapping for every verifier at once and is
+deliberately not made inside a single key's tranche; it is recorded here rather
+than left implicit in an admitting comment. Independent Spec review of the A3
+per-flow join raised it.
+
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
 join/gate domain, while the others are provenance. `collected` freezes and

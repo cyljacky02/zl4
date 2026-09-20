@@ -365,26 +365,21 @@ test "A3 joins the two exports only through the identity the wire carried" {
     // shared flow identity or a fact the join now cross-checks. A positive
     // case runs first so every rejection below is attributable to its own
     // mutation rather than to an earlier, unrelated rule.
-    const Edit = struct { needle: []const u8, value: []const u8 };
+    const Edit = struct { needle: []const u8, value: []const u8, client_side: bool = false };
     const Case = struct {
         name: []const u8,
         edits: []const Edit,
         state: m.EvidenceState,
-        /// Streams the backend side is expected to count as failures.
+        /// Streams the pair is expected to count as failures.
         fin_failures: u64 = 0,
     };
     const flow0 = "flow-run:" ++ run_hex ++ " flow-id:0";
     const flow1 = "flow-run:" ++ run_hex ++ " flow-id:1";
-    const flow9 = "flow-run:" ++ run_hex ++ " flow-id:9";
     const cases = [_]Case{
-        // Positive control: accept order and flow identity are different
-        // things, so a backend that accepted this client's streams in another
-        // order still joins every one of them and nothing fails.
-        .{ .name = "flow identity is not accept order", .state = .present, .edits = &.{
-            .{ .needle = flow0, .value = "flow-run:" ++ run_hex ++ " flow-id:pending" },
-            .{ .needle = flow9, .value = flow0 },
-            .{ .needle = "flow-run:" ++ run_hex ++ " flow-id:pending", .value = flow9 },
-        } },
+        // Positive control: the clean pair, unmutated, joins every declared
+        // stream and fails none. Every rejection below is therefore
+        // attributable to its own mutation and not to an earlier rule.
+        .{ .name = "clean pair joins the whole roster", .state = .present, .edits = &.{} },
         .{ .name = "a connection that carried no identity joins nothing", .state = .present, .fin_failures = 1, .edits = &.{
             .{ .needle = flow0, .value = "flow-run:none flow-id:none" },
         } },
@@ -400,8 +395,16 @@ test "A3 joins the two exports only through the identity the wire carried" {
         .{ .name = "half an identity", .state = .malformed, .edits = &.{
             .{ .needle = flow0, .value = "flow-run:none flow-id:0" },
         } },
+        // Both directions of the per-flow byte bound. Each mutation stays
+        // inside every rule that runs before the join -- the backend row keeps
+        // `received <= request_bytes` and `sent <= received`, and the client
+        // row keeps `sent <= request_bytes` -- so only the joined comparison
+        // can reject it.
         .{ .name = "this flow's backend received more than this flow's client sent", .state = .malformed, .edits = &.{
-            .{ .needle = "id:0 received:8388608", .value = "id:0 received:8388609" },
+            .{ .needle = "id:0 sent:8388608", .value = "id:0 sent:8388607", .client_side = true },
+        } },
+        .{ .name = "this flow's client observed more than this flow's backend sent", .state = .malformed, .edits = &.{
+            .{ .needle = "received:8388608 sent:8388608", .value = "received:8388608 sent:8388607" },
         } },
     };
     for (cases) |case| {
@@ -411,8 +414,15 @@ test "A3 joins the two exports only through the identity the wire carried" {
         var slugs: [128]u8 = undefined;
         var s = try Scenario.init(arena, &slugs);
         var backend = try cleanBackend(arena, readers, null);
-        for (case.edits) |edit| backend = try replaceOnce(arena, backend, edit.needle, edit.value);
-        try s.wire(try cleanClient(arena), backend);
+        var client = try cleanClient(arena);
+        for (case.edits) |edit| {
+            if (edit.client_side) {
+                client = try replaceOnce(arena, client, edit.needle, edit.value);
+            } else {
+                backend = try replaceOnce(arena, backend, edit.needle, edit.value);
+            }
+        }
+        try s.wire(client, backend);
         const c = try s.classify();
         errdefer std.debug.print("flow case: {s}\n", .{case.name});
         try std.testing.expectEqual(case.state, entry(c.result).state);
@@ -424,6 +434,57 @@ test "A3 joins the two exports only through the identity the wire carried" {
             try std.testing.expectEqual(case.fin_failures, fin_failures);
         }
     }
+}
+
+test "A3 joins by the identity and not by the backend's accept order" {
+    // The roster is deliberately not uniform: one client stream is a byte
+    // short, and the backend record that carries *that stream's identity* is
+    // the first one this backend accepted. Joining by the shared identity
+    // reconciles both rows; joining by accept order instead would compare the
+    // short backend row against the whole client row and reject the pair. A
+    // uniform roster could not tell the two join keys apart at all.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    var s = try Scenario.init(arena, &slugs);
+    const short = request_bytes - 1;
+    const short_flow: u32 = readers - 1;
+
+    var states: [readers]finmod.State = undefined;
+    state(&states);
+    states[short_flow] = .{ .sent = short, .received = short, .observed_bytes = short, .verified = short, .shutdown_ns = 10, .pause_ns = 20, .pause_consumed = initial_read, .resume_ns = 6000000020, .eof_ns = 6000000030, .close_ns = 6000000040 };
+    const client = try clientFrom(arena, &states, null);
+
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try finmod.backendHeader(&w.writer, .{}, 1, 6000000050);
+    var accepted: u32 = 0;
+    while (accepted < readers) : (accepted += 1) {
+        // Accept order 0 served the short flow; accept order `short_flow`
+        // served flow 0. Every other connection's order and identity coincide.
+        const flow: u32 = if (accepted == 0) short_flow else if (accepted == short_flow) 0 else accepted;
+        const bytes: usize = if (flow == short_flow) short else request_bytes;
+        try finmod.backendRecord(&w.writer, accepted, .{
+            .received = bytes,
+            .sent = bytes,
+            .eof_ns = 6000000000,
+            .shutdown_ns = 6000000010,
+            .flow = .{ .run_id = run_id, .connection = flow },
+        });
+    }
+    try finmod.backendSummary(&w.writer, readers, readers, null);
+    try s.wire(client, w.written());
+
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.present, entry(c.result).state);
+    // The short stream fails the contract on both sides and is counted; the
+    // other nine join and pass. A pair rejected as `malformed` here would mean
+    // the join had followed accept order.
+    var fin_failures: u64 = 0;
+    for (c.result.reasons) |r| if (r.code == .gate_fin_streams_not_byte_perfect) {
+        fin_failures = r.detail.count.?;
+    };
+    try std.testing.expectEqual(@as(u64, 2), fin_failures);
 }
 
 test "A3 refuses a client export with no flow identity at all" {
