@@ -946,10 +946,11 @@ def artifact_metadata(relative, plan, rr_evidence):
 
     A file claims a key only when that key has a production verifier in
     `bench/validation_manifest.zig`: the armed RR export (A8), the collector's
-    FIN descriptor (A3) and the proxy's retained worker trace (A1 and A4).
-    Every other file is retained for provenance and later verifiers without a
-    key: offering one under a reserved key would be an analyzer defect, and
-    omitting the file would hide raw evidence.
+    FIN descriptor (A3), the collector's live-history descriptor (A6) and the
+    proxy's retained worker trace (A1 and A4). Every other file is retained for
+    provenance and later verifiers without a key: offering one under a reserved
+    key would be an analyzer defect, and omitting the file would hide raw
+    evidence.
     """
     text = str(relative).replace("\\", "/")
     proxy = next(a for a in plan["actors"] if a["role"] == "proxy")

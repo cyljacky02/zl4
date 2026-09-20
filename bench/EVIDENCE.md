@@ -495,8 +495,8 @@ instead of verifying one.
 
 The verifier replays the archive itself. It re-derives the checkpoint chain
 (numbering, first sequence, logical extent, each slot's hash as the next slot's
-`previous`), hashes every segment and compares it to that segment's own
-`segment_hash`, decodes each frame through `src/evidence_transport.zig` and
+`previous`, and each slot as the canonical encoding of its own content), hashes
+every segment and compares it to that segment's own `segment_hash`, decodes each frame through `src/evidence_transport.zig` and
 requires frame sequence and logical-offset continuity, stopping at exactly the
 checkpoint the witness names and checking that checkpoint's sequence, extent and
 hash against the witness. The archive's first frame must be the producer's own
@@ -548,7 +548,13 @@ That is the condition the measured run-7 figures below predict at the
 contract's offered load. Whether the *archive* holds the whole publication is a
 separate reconciliation: the replay requires dense record numbering from one,
 so the records it read must reach the producer's own last published record
-sequence, which the witness carries. Fewer is a retained prefix short of the
+sequence, which the witness carries. That figure is the collector's own online
+reading of the highest `sequence` the producer wrote into a record of this same
+archive, not a second counter the producer transmitted separately -- a
+hard-stopped worker publishes no terminal summary frame, so no such counter
+exists. The reconciliation therefore catches a retained prefix short of the
+publication; it cannot catch a producer whose own numbering was uniformly
+wrong, and the module comment says so. Fewer is a retained prefix short of the
 publication (`history_incomplete_gap`); more is the archive and the witness
 contradicting each other (`malformed`). The two bounded tables report their own
 limits as `obligation_bound_gap` and `connection_bound_gap` rather than judging
@@ -1115,7 +1121,16 @@ analyzer reads the whole file into memory and is an operator diagnostic; a
 verifier may not materialize an artifact, so the rules are reimplemented under
 a bound rather than shared. This is a retained drift risk, recorded here
 alongside the five-field task-identity duplication; consolidate only if review
-identifies a concrete correctness defect. One analyzer rule is deliberately not
+identifies a concrete correctness defect. **A third instance of the same class**
+was added with A6: `bench/validation_live.zig`'s `apply` restates part of the
+notification-obligation grammar that `bench/collect/bounded_replay.py`'s
+`LifecycleReplay` applies to the same records on the collector side, and
+restates less of it -- that owner also tracks buffer ownership, cancel
+incarnations and pool generations, and its terminal set is stricter. The
+collector's replay is a consumer's state, computed before the archive was
+frozen and not published in it, so a verifier that read its conclusions would
+be reading a self-reported aggregate rather than verifying one. Same standing
+rule: consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
 restated: the analyzer also drives `evidence.OccupancyTracker` over every
 record and requires no invalid ownership event and an empty final buffer set.
 That census is §2's arena headroom obligation, it allocates, and it is neither
