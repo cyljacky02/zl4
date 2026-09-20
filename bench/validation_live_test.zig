@@ -72,16 +72,20 @@ const Archive = struct {
     sequence: u64,
     logical_end: u64,
     last_hash: m.Sha256Hex,
+    slots: u64,
 
     const archive_id = m.RunIdHex{ .bytes = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".* };
 
     /// `segments` gives the number of frames in each segment, in order.
     fn build(arena: std.mem.Allocator, frames: []const Frame, segments: []const usize) !Archive {
+        // Both documents carry their keys in the sorted order
+        // `evidence_archive.py::_json` writes, and each checkpoint slot gets
+        // that encoder's trailing newline.
         const manifest_json = try json(arena, .{
-            .version = @as(u32, 3),
             .archive_id = archive_id,
-            .stream = .{ .run_id = m.RunIdHex.fromBytes(&run_bytes), .worker = worker },
             .max_batch_bytes = @as(u64, 16 << 20),
+            .stream = .{ .run_id = m.RunIdHex.fromBytes(&run_bytes), .worker = worker },
+            .version = @as(u32, 3),
         });
         var data: std.ArrayList(u8) = .empty;
         var checkpoints: std.ArrayList(u8) = .empty;
@@ -103,19 +107,21 @@ const Archive = struct {
             next += count;
             const segment = data.items[segment_start..];
             const checkpoint_json = try json(arena, .{
-                .version = @as(u32, 3),
                 .archive_id = archive_id,
-                .stream = .{ .run_id = m.RunIdHex.fromBytes(&run_bytes), .worker = worker },
-                .number = @as(u64, i + 1),
-                .first_sequence = first_sequence,
-                .sequence = sequence,
-                .logical_start = logical_start,
-                .logical_end = logical_end,
                 .bytes = @as(u64, segment.len),
-                .segment_hash = m.sha256Hex(segment),
+                .first_sequence = first_sequence,
+                .logical_end = logical_end,
+                .logical_start = logical_start,
+                .number = @as(u64, i + 1),
                 .previous = previous,
+                .segment_hash = m.sha256Hex(segment),
+                .sequence = sequence,
+                .stream = .{ .run_id = m.RunIdHex.fromBytes(&run_bytes), .worker = worker },
+                .version = @as(u32, 3),
             });
-            const raw = try std.fmt.allocPrint(arena, "{s}\n", .{checkpoint_json});
+            // `json` already ends the document with the newline
+            // `evidence_archive.py::_json` writes; the slot is those bytes.
+            const raw = checkpoint_json;
             previous = m.sha256Hex(raw);
             try appendSlot(arena, &checkpoints, raw);
         }
@@ -126,6 +132,7 @@ const Archive = struct {
             .sequence = sequence,
             .logical_end = logical_end,
             .last_hash = previous,
+            .slots = segments.len,
         };
     }
 
@@ -238,6 +245,13 @@ const Scenario = struct {
     /// descriptor over both.
     fn wire(self: *Scenario, frames: []const Frame, segments: []const usize, attempted: u64) !void {
         self.archive = try Archive.build(self.arena, frames, segments);
+        try self.wireWitness(attempted);
+    }
+
+    /// Rebuild the witness over the current archive, and the descriptor over
+    /// both. Separate from `wire` so a case may mutate the archive's bytes and
+    /// still present a witness that agrees with them.
+    fn wireWitness(self: *Scenario, attempted: u64) !void {
         const a = self.archive;
         self.witness = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, try json(self.arena, .{
             .schema = "zl4-final-prefix",
@@ -246,7 +260,7 @@ const Scenario = struct {
             .checkpoint = .{
                 .archive_id = Archive.archive_id,
                 .stream = .{ .run_id = m.RunIdHex.fromBytes(&run_bytes), .worker = worker },
-                .checkpoint = @as(u64, segments.len),
+                .checkpoint = a.slots,
                 .checkpoint_hash = a.last_hash,
                 .sequence = a.sequence,
                 .logical_end = a.logical_end,
@@ -616,6 +630,32 @@ test "a history that is not this attempt's proxy is refused as such" {
         try s.reseal();
         try t.expectEqual(m.EvidenceState.mismatched, (try s.verify()).state);
     }
+}
+
+test "a checkpoint slot that is not its own canonical encoding is refused" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var slugs: [1024]u8 = undefined;
+    var s = try scenario(a, &slugs);
+    // One segment, so the slot the encoding is mutated in is both the first
+    // (its `previous` is the zero hash) and the receipt's. Its own hash is
+    // then re-derived into the witness, so the chain check and the receipt
+    // check both pass and only the canonical re-encoding rejects it: the
+    // content is byte-identical, the encoding is not the container's.
+    const frames = try cleanFrames(a, try cleanRecords(a));
+    try s.wire(frames, &.{frames.len}, 5);
+    try t.expectEqual(m.EvidenceState.present, (try s.verify()).state);
+    const length = std.mem.readInt(u32, s.archive.checkpoints[0..4], .little);
+    const spaced = try std.fmt.allocPrint(a, " {s}", .{s.archive.checkpoints[4 .. 4 + length]});
+    const checkpoints = try a.alloc(u8, a6.slot_bytes);
+    @memset(checkpoints, 0);
+    std.mem.writeInt(u32, checkpoints[0..4], @intCast(spaced.len), .little);
+    @memcpy(checkpoints[4..][0..spaced.len], spaced);
+    s.archive.checkpoints = checkpoints;
+    s.archive.last_hash = m.sha256Hex(spaced);
+    try s.wireWitness(5);
+    try t.expectEqual(m.EvidenceState.malformed, (try s.verify()).state);
 }
 
 test "the producer's own declared loss is reported as itself, not as corruption" {

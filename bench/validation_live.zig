@@ -36,6 +36,25 @@
 //! producer that contradicts itself and an archive whose chain, segment hashes
 //! or frame continuity do not reconstruct.
 //!
+//! The same limit applies to the record reconciliation below. The witness's
+//! `record_sequence` is the collector's own online reading of the highest
+//! `sequence` the producer wrote into a record of this same archive
+//! (`stream_archive.Interpretation`), not a second counter the producer
+//! transmitted separately. A hard-stopped worker publishes no terminal summary
+//! frame, so no such counter exists. The reconciliation therefore catches a
+//! retained prefix shorter than the publication; it cannot catch a producer
+//! whose own numbering was uniformly wrong.
+//!
+//! Retained duplication, deliberate: `apply` below restates part of the
+//! notification-obligation grammar that `bench/collect/bounded_replay.py`'s
+//! `LifecycleReplay` applies to the same records on the collector side -- and
+//! restates less of it, since that owner also tracks buffer ownership, cancel
+//! incarnations and pool generations. The collector's replay is a consumer's
+//! state, computed before this artifact was frozen and not published in it; a
+//! verifier that read its conclusions would be reading a self-reported
+//! aggregate. So the rules are reimplemented here under a bound. This is a
+//! drift risk and is recorded as one in `bench/EVIDENCE.md`.
+//!
 //! What this does NOT establish, third: §4's hard-stop *timing* milestones
 //! (SIGTERM at the declared hold point, hard stop at +15 s, replacement within
 //! +30 s). Those are the recovery supervisor's own observations against a
@@ -220,18 +239,20 @@ const ArchiveManifest = struct {
     max_batch_bytes: u64,
 };
 
+/// Fields in the sorted order `evidence_archive.py::_json` serializes them in,
+/// so the canonical re-encoding in `replay` reproduces the retained slot.
 const Checkpoint = struct {
-    version: u32,
     archive_id: m.RunIdHex,
-    stream: StreamId,
-    number: u64,
-    first_sequence: u64,
-    sequence: u64,
-    logical_start: u64,
-    logical_end: u64,
     bytes: u64,
-    segment_hash: m.Sha256Hex,
+    first_sequence: u64,
+    logical_end: u64,
+    logical_start: u64,
+    number: u64,
     previous: m.Sha256Hex,
+    segment_hash: m.Sha256Hex,
+    sequence: u64,
+    stream: StreamId,
+    version: u32,
 };
 
 fn parseJson(comptime T: type, arena: std.mem.Allocator, bytes: []const u8) Error!T {
@@ -266,7 +287,9 @@ fn scopeDigest(scope: ScopeReceipt, buffer: []u8) WitnessError!m.Sha256Hex {
 /// that function also re-reads the retained file and compares it to a witness
 /// the caller supplies (there is only one copy here, so there is nothing to
 /// compare), and it returns a typed receipt for further Python consumers.
-/// Every field check below is the same check.
+/// Every field check below is the same check, including that function's own
+/// `_text` bound on the two retained texts and its 32-bit bound on the
+/// collector's pid.
 fn checkWitness(witness: Witness, scratch: []u8) WitnessError!void {
     if (!std.mem.eql(u8, witness.schema, witness_schema) or witness.version != 1 or
         !std.mem.eql(u8, witness.kernel_reference_release, "not-derived")) return error.Malformed;
@@ -274,13 +297,13 @@ fn checkWitness(witness: Witness, scratch: []u8) WitnessError!void {
     // recorder failure, which is an expected capacity outcome rather than a
     // defective record, so it is reported as its own refusal.
     if (witness.source_flags != 0) return error.ProducerLoss;
-    if (witness.name.len == 0 or witness.name.len > 4096 or
-        witness.archive_directory.len == 0 or witness.archive_directory.len > 4096) return error.Malformed;
-    for ([_][]const u8{ witness.name, witness.archive_directory }) |text| {
-        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.Malformed;
-    }
     const scope = witness.scope_receipt;
-    if (scope.version != 1 or scope.collector_pid == 0 or !scope.admission_closed or
+    // `_text`: non-empty, at most 4096 bytes, no NUL. The scope's cgroup is
+    // one of these texts on the producer's side and is bounded with them.
+    for ([_][]const u8{ witness.name, witness.archive_directory, scope.cgroup }) |text| {
+        if (text.len == 0 or text.len > 4096 or std.mem.indexOfScalar(u8, text, 0) != null) return error.Malformed;
+    }
+    if (scope.version != 1 or scope.collector_pid == 0 or scope.collector_pid > std.math.maxInt(u32) or !scope.admission_closed or
         scope.kill_attempted != (scope.kill_requested or scope.kill_failed) or
         !(scope.start_ns <= scope.observed_empty_ns and scope.observed_empty_ns < scope.deadline_ns)) return error.Malformed;
     const digest = try scopeDigest(scope, scratch);
@@ -554,6 +577,16 @@ fn replay(
         const raw = slot[4 .. 4 + length];
         const digest = m.sha256Hex(raw);
         const checkpoint = try parseJson(Checkpoint, arena, raw);
+        // `evidence_archive.py::_checkpoint` requires each slot to be the
+        // canonical encoding of its own content -- sorted keys, no separators,
+        // one trailing newline. `Checkpoint`'s fields are declared in that
+        // sorted order so the re-encoding below reproduces it. The chain hash
+        // is over the bytes on disk either way; this is the container's own
+        // rule that those bytes are the only encoding of that content.
+        var canonical: [slot_bytes]u8 = undefined;
+        const encoded = m.canonicalJson(checkpoint, &canonical) catch return error.Malformed;
+        if (raw.len != encoded.len + 1 or raw[encoded.len] != '\n' or
+            !std.mem.eql(u8, raw[0..encoded.len], encoded)) return error.Malformed;
         if (checkpoint.version != archive_version or
             !checkpoint.archive_id.eql(archive.archive_id) or
             !checkpoint.stream.run_id.eql(archive.stream.run_id) or

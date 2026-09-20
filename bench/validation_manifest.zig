@@ -2182,6 +2182,7 @@ pub fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
 test {
     _ = @import("validation_fin_test.zig");
     _ = @import("validation_trace.zig");
+    _ = @import("validation_live.zig");
 }
 
 // ---------------------------------------------------------------------------
