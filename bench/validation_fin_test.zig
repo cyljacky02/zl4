@@ -13,6 +13,11 @@ fn json(a: std.mem.Allocator, value: anytype) ![]const u8 {
 const request_bytes: usize = 8388608;
 const initial_read: usize = 131072;
 const readers: u32 = 10;
+/// The flow run identifier the scenario's client minted, and its rendering on
+/// the wire. Both exports below carry it, so the backend records join this
+/// client's streams and no other run's.
+const run_id: finmod.RunId = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00 };
+const run_hex = "112233445566778899aabbccddeeff00";
 
 /// One complete, hash-bound FIN attempt: the row, the arming record with its
 /// retained actor-to-observed-binary bindings, both producers' own exports and
@@ -119,7 +124,7 @@ fn cleanClient(arena: std.mem.Allocator) ![]const u8 {
 
 fn clientFrom(arena: std.mem.Allocator, states: []const finmod.State, failure: ?[]const u8) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(arena);
-    try finmod.serialize(&w.writer, .{}, states, 1, 6000000050, failure);
+    try finmod.serialize(&w.writer, .{}, run_id, states, 1, 6000000050, failure);
     return w.written();
 }
 
@@ -138,6 +143,10 @@ fn cleanBackend(arena: std.mem.Allocator, accepted: u64, open: ?u64) ![]const u8
             .sent = request_bytes,
             .eof_ns = 6000000000,
             .shutdown_ns = if (half_closed) 6000000010 else null,
+            // Accept order and flow identity coincide in a clean run; the
+            // join below is the identity, and the mutation cases separate
+            // the two deliberately.
+            .flow = .{ .run_id = run_id, .connection = @intCast(id) },
         });
     }
     try finmod.backendSummary(&w.writer, @intCast(accepted), completed, null);
@@ -349,6 +358,88 @@ test "A3 replays both producers and keeps negative observations as counted evide
         const expected: m.Classification = if (case.generator_failures != 0) .invalid else if (case.fin_failures != 0) .failed else .pass;
         try std.testing.expectEqual(expected, c.result.classification);
     }
+}
+
+test "A3 joins the two exports only through the identity the wire carried" {
+    // Each case keeps both producers internally clean and mutates only the
+    // shared flow identity or a fact the join now cross-checks. A positive
+    // case runs first so every rejection below is attributable to its own
+    // mutation rather than to an earlier, unrelated rule.
+    const Edit = struct { needle: []const u8, value: []const u8 };
+    const Case = struct {
+        name: []const u8,
+        edits: []const Edit,
+        state: m.EvidenceState,
+        /// Streams the backend side is expected to count as failures.
+        fin_failures: u64 = 0,
+    };
+    const flow0 = "flow-run:" ++ run_hex ++ " flow-id:0";
+    const flow1 = "flow-run:" ++ run_hex ++ " flow-id:1";
+    const flow9 = "flow-run:" ++ run_hex ++ " flow-id:9";
+    const cases = [_]Case{
+        // Positive control: accept order and flow identity are different
+        // things, so a backend that accepted this client's streams in another
+        // order still joins every one of them and nothing fails.
+        .{ .name = "flow identity is not accept order", .state = .present, .edits = &.{
+            .{ .needle = flow0, .value = "flow-run:" ++ run_hex ++ " flow-id:pending" },
+            .{ .needle = flow9, .value = flow0 },
+            .{ .needle = "flow-run:" ++ run_hex ++ " flow-id:pending", .value = flow9 },
+        } },
+        .{ .name = "a connection that carried no identity joins nothing", .state = .present, .fin_failures = 1, .edits = &.{
+            .{ .needle = flow0, .value = "flow-run:none flow-id:none" },
+        } },
+        .{ .name = "another run's flow space", .state = .malformed, .edits = &.{
+            .{ .needle = flow0, .value = "flow-run:00000000000000000000000000000000 flow-id:0" },
+        } },
+        .{ .name = "a stream the row never declared", .state = .malformed, .edits = &.{
+            .{ .needle = flow0, .value = "flow-run:" ++ run_hex ++ " flow-id:10" },
+        } },
+        .{ .name = "two connections claiming one flow", .state = .malformed, .edits = &.{
+            .{ .needle = flow1, .value = flow0 },
+        } },
+        .{ .name = "half an identity", .state = .malformed, .edits = &.{
+            .{ .needle = flow0, .value = "flow-run:none flow-id:0" },
+        } },
+        .{ .name = "this flow's backend received more than this flow's client sent", .state = .malformed, .edits = &.{
+            .{ .needle = "id:0 received:8388608", .value = "id:0 received:8388609" },
+        } },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs);
+        var backend = try cleanBackend(arena, readers, null);
+        for (case.edits) |edit| backend = try replaceOnce(arena, backend, edit.needle, edit.value);
+        try s.wire(try cleanClient(arena), backend);
+        const c = try s.classify();
+        errdefer std.debug.print("flow case: {s}\n", .{case.name});
+        try std.testing.expectEqual(case.state, entry(c.result).state);
+        if (case.state == .present) {
+            var fin_failures: u64 = 0;
+            for (c.result.reasons) |r| if (r.code == .gate_fin_streams_not_byte_perfect) {
+                fin_failures = r.detail.count.?;
+            };
+            try std.testing.expectEqual(case.fin_failures, fin_failures);
+        }
+    }
+}
+
+test "A3 refuses a client export with no flow identity at all" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    var s = try Scenario.init(arena, &slugs);
+    // A version-2 client header carried no flow space, so nothing on the
+    // backend side could be joined to it. The replay refuses it rather than
+    // falling back to the aggregate ordering it replaced.
+    const client = try replaceOnce(arena, try cleanClient(arena), " flow-run:" ++ run_hex, "");
+    try s.wire(client, try cleanBackend(arena, readers, null));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.malformed, entry(c.result).state);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
 }
 
 test "A3 rejects evidence that contradicts its own producer" {

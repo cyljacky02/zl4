@@ -27,7 +27,7 @@ pub fn run(address: std.posix.sockaddr.in, options: fin.Options, allocator: std.
     var completed: usize = 0;
     for (backends[0..accepted], 0..) |b, id| {
         if (b.shutdown_ns != null) completed += 1;
-        try fin.backendRecord(writer, id, .{ .received = b.received, .sent = b.sent, .eof_ns = b.eof_ns, .shutdown_ns = b.shutdown_ns });
+        try fin.backendRecord(writer, id, .{ .received = b.received, .sent = b.sent, .eof_ns = b.eof_ns, .shutdown_ns = b.shutdown_ns, .flow = b.flow() });
     }
     try fin.backendSummary(writer, accepted, completed, failure);
     if (failure != null) return error.FinBackendFailed;
@@ -63,6 +63,7 @@ pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.
     errdefer health.failure("workload");
     health.event("state", "strict_fin_client");
     health.pending(o.connections);
+    const run_id = try transport.mintRunId();
     const started = try transport.now();
     const deadline = try std.math.add(u64, started, o.deadline_ms * 1_000_000);
     const states = try allocator.alloc(fin.State, o.connections);
@@ -73,14 +74,14 @@ pub fn runClient(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.
     @memset(clients, .{});
     defer for (clients) |c| { if (c.fd >= 0) _ = l.close(c.fd); };
     var failure: ?[]const u8 = null;
-    clientPump(address, o, clients, states, deadline, if (publisher) |*p| p else null) catch |err| {
+    clientPump(address, o, run_id, clients, states, deadline, if (publisher) |*p| p else null) catch |err| {
         failure = @errorName(err);
         for (states) |*s| if (!s.complete() and s.failure == null) { s.failure = "AbortedWithoutTerminalObservation"; };
     };
-    try fin.serialize(writer, o, states, started, try transport.now(), failure);
+    try fin.serialize(writer, o, run_id, states, started, try transport.now(), failure);
     if (failure != null) return error.FinFailed;
 }
-fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transport.Client, states: []fin.State, deadline: u64, publisher: ?*reader_pause.Publisher) !void {
+fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, run_id: fin.RunId, clients: []transport.Client, states: []fin.State, deadline: u64, publisher: ?*reader_pause.Publisher) !void {
     var barrier_failure: ?anyerror = null;
     var sa = address;
     for (clients) |*c| {
@@ -102,7 +103,7 @@ fn clientPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []transpo
                 const sent = s.sent;
                 const received = s.received;
                 defer observePump(c.fd, s.sent - sent, s.received - received, s.eof_ns, s.shutdown_ns);
-                c.pump(s, o, id, deadline) catch |err| { s.failure = @errorName(err); return err; };
+                c.pump(s, o, .{ .run_id = run_id, .connection = @intCast(id) }, deadline) catch |err| { s.failure = @errorName(err); return err; };
             }
             if (s.complete()) {
                 if (c.fd >= 0) {
