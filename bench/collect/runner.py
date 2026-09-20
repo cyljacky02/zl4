@@ -25,7 +25,7 @@ from functools import partial
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import threading
@@ -234,6 +234,12 @@ def validate(plan):
     operation = plan.get("operation", "capture")
     if operation not in OPERATIONS:
         raise ValueError("unsupported operation")
+    kernel_attempt = plan.get("kernel_attempt")
+    # A Linux path: acquisition runs nowhere else, and this check must read the
+    # same on the portable test host.
+    if kernel_attempt is not None and (not isinstance(kernel_attempt, str)
+                                       or not PurePosixPath(kernel_attempt).is_absolute()):
+        raise ValueError("kernel_attempt must be an absolute path to a retained bench/kernel archive")
 
     validation = plan.get("validation")
     if not isinstance(validation, dict):
@@ -872,10 +878,17 @@ A2_DESCRIPTOR = "a2-accounting.json"
 A2_SCHEMA = "zl4-a2-accounting"
 A2_KEY = "a2.charged_pages"
 # The directory a `bench/kernel` accounting attempt is retained under when one
-# was run for this row. Nothing in this runner writes it: `bench/kernel` is a
-# separately invoked tool with its own arming, and §3's version-matched
-# account/release probe has no consume path into an acquisition yet.
+# was run for this row. `bench/kernel` is a separately invoked tool with its
+# own arming; this runner never runs it. When the plan names a retained archive
+# (`plan["kernel_attempt"]`, an absolute path), `retain_kernel_attempt` copies
+# its files here before any actor starts, so the row's raw freeze carries the
+# attempt's own frozen files and the A2 and B7 descriptors can name them.
 A2_ARCHIVE = "kernel-attempt"
+# `bench/kernel`'s live-archive files: the publication lock is an OS lock inode
+# with no evidentiary content, and a pending marker means the terminal was
+# never durably published, which is an archive this runner will not retain.
+KERNEL_ATTEMPT_LOCK = "terminal.lock"
+KERNEL_ATTEMPT_PENDING = "terminal.pending"
 # The terminal authority over that attempt, the record it binds, and the
 # correlated child/kernel reconciliation the record binds in turn. The names
 # are `attempt.py`'s own. Its remaining archive files stay retained raw
@@ -887,6 +900,34 @@ A2_SOURCES = ("terminal.json", "attempt-material.json", "child-ledger-result.jso
 # CLOCK_MONOTONIC observation times. Stated here rather than taken from the
 # `.json` suffix, as the A5 descriptor's domain is.
 A2_SOURCE_DOMAINS = ("none", "monotonic", "monotonic")
+B7_DESCRIPTOR = "b7-kernel-identity.json"
+B7_SCHEMA = "zl4-b7-kernel-identity"
+B7_KEY = "b7.kernel_source_identity"
+# The collector's own read of `/proc/sys/kernel/osrelease` on the row's host,
+# retained at the output root when a row requires B7. Section 6's B7 amendment
+# says a cell records the kernel release; it is recorded, and the verifier
+# compares it with nothing, because a release string is not source semantics.
+B7_RELEASE = "kernel-osrelease"
+B7_OSRELEASE = Path("/proc/sys/kernel/osrelease")
+# The kernel attempt's identity chain, by the archive-local names `bench/kernel`
+# fixes, paired with the descriptor field each is offered under. The material
+# digests every other file; the profile is the reviewed identity the analyzer
+# anchors by its collected digest; `runtime-notes` is the raw `/sys/kernel/notes`
+# the running build ID is parsed out of; `boot-id` binds the attempt to the
+# arming host's boot; the three hash-bound files are the profile's own; the
+# resolver's candidate, the owned events and the runtime mapping are every
+# probe attach site. `terminal.json` and the ledger are A2's and are not
+# repeated here: B7 is established by an attempt whether or not its accounting
+# phase completed, and its own terminal already says which.
+B7_SOURCES = (("material", "attempt-material.json"), ("profile", "profile.json"),
+              ("runtime_notes", "runtime-notes"), ("boot_id", "boot-id"), ("config", "config"),
+              ("source_binding", "source_binding"), ("accounting_audit", "accounting_audit"),
+              ("resolved", "input-resolved.json"), ("ownership", "ownership.json"),
+              ("runtime_mapping", "runtime-mapping.json"))
+# Retained only for a vendor kernel; the verifier reads which off the profile's
+# own `source_mode` and refuses a mismatch either way. This collector does not
+# read the profile to decide: it offers the file when the tool retained one.
+B7_VENDOR_AUDIT = ("vendor_audit", "vendor_audit")
 B6_DESCRIPTOR = "b6-attestation.json"
 B6_SCHEMA = "zl4-b6-attestation"
 B6_KEY = "b6.creator_attestation"
@@ -1117,6 +1158,116 @@ def a2_accounting_descriptor(output, plan, attempt, required_evidence):
             "child_ledger": refs[2]}
 
 
+def retain_kernel_attempt(source, destination):
+    """Copy a `bench/kernel` archive's frozen files under the acquisition output.
+
+    The archive is flat and already published by its own tool; this copies its
+    regular files byte for byte and nothing else. A `terminal.pending` marker
+    is an archive whose terminal was never durably published, and a
+    subdirectory or symlink is not a shape `attempt.finalize` writes, so each
+    is refused rather than retained as if it were the attempt's evidence. The
+    publication lock inode carries nothing and is not copied.
+    """
+    source = Path(source)
+    if not source.is_dir():
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "the plan names a kernel attempt that is not a directory", path=str(source))
+    if (source / KERNEL_ATTEMPT_PENDING).exists():
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "the named kernel attempt's terminal publication is pending", path=str(source))
+    entries = sorted(source.iterdir(), key=lambda p: p.name)
+    files = [p for p in entries if p.name != KERNEL_ATTEMPT_LOCK]
+    if not files:
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "the named kernel attempt retained no files", path=str(source))
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            raise Blocker("zl4.issue77.harness.collector_not_armed",
+                          "a kernel attempt archive holds only regular files", path=str(path))
+    destination = Path(destination)
+    destination.mkdir(mode=0o700, exist_ok=False)
+    for path in files:
+        with path.open("rb") as reader, (destination / path.name).open("xb") as writer:
+            while True:
+                block = reader.read(1 << 20)
+                if not block:
+                    break
+                writer.write(block)
+            writer.flush()
+            os.fsync(writer.fileno())
+    capture.sync_directory(destination)
+    return [p.name for p in files]
+
+
+def b7_subjects(required_evidence):
+    """The subjects a required B7 row names, in the order the row names them."""
+    subjects = []
+    for row in required_evidence:
+        if row["key"] == B7_KEY and row["subject_actor_id"] not in subjects:
+            subjects.append(row["subject_actor_id"])
+    return subjects
+
+
+def b7_kernel_identity_descriptor(output, plan, attempt, required_evidence, osrelease=B7_OSRELEASE):
+    """The collector's B7 descriptor over a retained kernel attempt's identity chain.
+
+    It names the attempt's own files exactly as they are frozen, plus this
+    collector's read of the kernel release, so the analyzer resolves every one
+    inside the collected inventory instead of trusting this file. It asserts
+    nothing about the kernel: the typed verifier parses the running build ID
+    out of the archived note stream, binds the profile's hash-bound files and
+    every installed probe to the reviewed definitions, and anchors the profile
+    by its collected digest in the analyzer's own reviewed-kernel registry.
+    `uname` is deliberately not this descriptor's evidence of identity.
+
+    A row that requires no B7 key gets no descriptor. **A row that requires
+    one and has no retained kernel attempt also gets no descriptor, and that
+    is not a blocker**, for the same reason A2's missing attempt is not:
+    `bench/kernel` is a separately armed external tool, and the analyzer
+    already answers the absent key with
+    `provenance.kernel_source_identity_unavailable`, an unestablished-class
+    code. Raising here would convert that into an aborted attempt.
+
+    A partially retained identity chain does raise: an attempt that archived
+    its profile but no owned events never reached the attach it claims to
+    identify, or was half-copied, and either is a different thing from an
+    attempt that was never run.
+    """
+    if not b7_subjects(required_evidence):
+        return None
+    archive = output / A2_ARCHIVE
+    names = [name for _, name in B7_SOURCES]
+    present = [name for name in names if (archive / name).is_file()]
+    if not present:
+        return None
+    if len(present) != len(names):
+        missing = [name for name in names if name not in present]
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "a retained kernel attempt's identity chain is incomplete: " + ", ".join(missing),
+                      collector="b7.kernel_identity", path=A2_ARCHIVE)
+    release_path = output / B7_RELEASE
+    # Written once, never replaced: a second descriptor build over the same
+    # output is a collector defect, not a refresh.
+    with release_path.open("xb") as stream:
+        stream.write(Path(osrelease).read_bytes())
+        stream.flush()
+        os.fsync(stream.fileno())
+
+    def ref(relative):
+        path = output / relative
+        producer, subjects, domain, role, keys = artifact_metadata(relative, plan, {})
+        return attempt_store.artifact_ref("raw/" + attempt_store.raw_name(relative), path.stat().st_size,
+                                          digest(path), producer, subjects, domain, role, keys)
+
+    descriptor = {"schema": B7_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+                  "attempt": attempt.as_dict(), "kernel_release": ref(Path(B7_RELEASE))}
+    for field, name in B7_SOURCES:
+        descriptor[field] = ref(Path(A2_ARCHIVE) / name)
+    field, name = B7_VENDOR_AUDIT
+    descriptor[field] = ref(Path(A2_ARCHIVE) / name) if (archive / name).is_file() else None
+    return descriptor
+
+
 def b6_subjects(required_evidence):
     """The actors a required B6 row names, in the order the row names them."""
     subjects = []
@@ -1273,6 +1424,16 @@ def artifact_metadata(relative, plan, rr_evidence):
         # is timing-dependent, and a `none` domain would refuse it on
         # `provenance.clock_domain_mismatch` before any verifier ran.
         return "collector", a2_subjects(row_required_evidence(plan)), "monotonic", "evidence", [A2_KEY]
+    if text == B7_DESCRIPTOR:
+        # The collector's B7 descriptor over a retained kernel attempt's
+        # identity chain. `b7.kernel_source_identity` is not timing-dependent
+        # -- it is a provenance identity, not a timeline -- so no clock domain
+        # is forced on it and none is claimed.
+        return "collector", b7_subjects(row_required_evidence(plan)), "none", "evidence", [B7_KEY]
+    if text == B7_RELEASE:
+        # This collector's read of the kernel release. It observes nothing
+        # timed and claims no key: the descriptor names it.
+        return "collector", ["collector"], "none", "evidence", []
     if text == B6_DESCRIPTOR:
         # The collector's B6 descriptor over each subject's attestation chain.
         # `b6.creator_attestation` is not timing-dependent, so no clock domain
@@ -1662,6 +1823,10 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     capture.sync_directory(output.parent)
     capture.durable_json(output / "acquisition-plan.json", plan)
     capture.durable_json(output / "attempt-envelope.json", envelope.observation())
+    if plan.get("kernel_attempt") is not None:
+        # Before any actor exists: the archive is already frozen by its own
+        # tool, and retaining it first means the raw freeze cannot race it.
+        retain_kernel_attempt(plan["kernel_attempt"], output / A2_ARCHIVE)
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
@@ -2241,6 +2406,9 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         attestation_descriptor = b6_attestation_descriptor(output, plan, session.attempt, required)
         if attestation_descriptor is not None:
             capture.durable_json(output / B6_DESCRIPTOR, attestation_descriptor)
+        identity_descriptor = b7_kernel_identity_descriptor(output, plan, session.attempt, required)
+        if identity_descriptor is not None:
+            capture.durable_json(output / B7_DESCRIPTOR, identity_descriptor)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)

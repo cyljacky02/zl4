@@ -1335,7 +1335,7 @@ pub const GapClass = enum {
 pub const AdmissionGap = struct { text: []const u8, class: GapClass };
 
 /// The refusal every verifier that requires a validated attempt context and
-/// was not given one reports. Shared so the six verifiers cannot drift apart
+/// was not given one reports. Shared so the seven verifiers cannot drift apart
 /// on the same sentence.
 pub const context_gap: AdmissionGap = .{
     .text = "validated attempt context unavailable",
@@ -1423,6 +1423,11 @@ pub const VerifyOutcome = struct {
     /// observed an unexpected error. Absence of observed errors is not health
     /// and is not counted here either way (ADR-0027).
     health_unhealthy: u64 = 0,
+    /// B7 only: 1 when the admitted kernel is a vendor kernel that reached
+    /// `present` through its reviewed backport/source audit rather than as an
+    /// exact upstream build (section 6, B7). A note beside the admission, not
+    /// a change to it.
+    vendor_kernel_audited: u64 = 0,
 };
 
 /// A typed verifier is the only thing that can mark a key `present`.
@@ -1668,6 +1673,24 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// re-reading the frozen inventory has a trust path to the signature. The
 /// chain is therefore refused with `authentication_gap` after everything else
 /// has passed, and `present` is unreachable.
+///
+/// B7 is registered `admits_present = true`, and that too is a statement
+/// about the evidence. `validation_b7.zig` replays the kernel accounting
+/// attempt's own identity chain -- the reviewed profile, the running kernel's
+/// GNU build ID parsed out of the archived `/sys/kernel/notes`, the archived
+/// boot ID against the arming host, the hash-bound config and audits, every
+/// installed probe against the reviewed definition it was generated from and
+/// the tracefs format the kernel created for it -- and then anchors the
+/// profile's digest in its own reviewed registry, `reviewed_kernels`. Section
+/// 6's B7 ruling admits an exact upstream or source-identifiable kernel
+/// directly and a vendor kernel through its audit, so a positive is honestly
+/// reachable through evidence and the registry records that. **The registry
+/// is empty**: no kernel has been reviewed for Task 4, so every real artifact
+/// is refused with `profile_unreviewed_gap` today, and
+/// `validation_b7_test.zig` asserts that the production `verify` does so.
+/// Registering it `false` instead would report `positive verifier not
+/// implemented` for a verifier that is implemented, which is the untrue
+/// reason the C1 repair exists to prevent.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
@@ -1678,6 +1701,7 @@ pub const production_verifiers = [_]Verifier{
     .{ .key = .a5_component_health, .name = "a5.component_health", .version = 1, .verify = &@import("validation_a5.zig").verifyComponentHealth, .requires_context = true },
     .{ .key = .a2_charged_pages, .name = "a2.charged_pages", .version = 1, .verify = &@import("validation_a2.zig").verify, .requires_context = true, .admits_present = false },
     .{ .key = .b6_creator_attestation, .name = "b6.creator_attestation", .version = 1, .verify = &@import("validation_b6.zig").verify, .requires_context = true, .admits_present = false },
+    .{ .key = .b7_kernel_source_identity, .name = "b7.kernel_source_identity", .version = 1, .verify = &@import("validation_b7.zig").verify, .requires_context = true },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -1807,6 +1831,10 @@ fn assessWith(
                     .{ outcome.cpu_uncovered, ReasonCode.evidence_cpu_attribution_missing, "cpu-coverage-missing" },
                     .{ outcome.cpu_violations, ReasonCode.evidence_cpu_migration, "row-cpu-violation" },
                     .{ outcome.health_unhealthy, ReasonCode.evidence_health_counter_failure, "component-unhealthy" },
+                    // Section 6, B7: a vendor kernel admitted through its
+                    // reviewed audit is admitted, and the note says how. It is
+                    // note-class and moves no verdict.
+                    .{ outcome.vendor_kernel_audited, ReasonCode.note_vendor_kernel_audited, "source_mode" },
                 };
                 inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
             },
@@ -2788,6 +2816,7 @@ test "every gap a production verifier can refuse with carries the class the cont
     const a5 = @import("validation_a5.zig");
     const a2 = @import("validation_a2.zig");
     const b6 = @import("validation_b6.zig");
+    const b7 = @import("validation_b7.zig");
     const Case = struct { gap: AdmissionGap, class: GapClass };
     const cases = [_]Case{
         // §8: "the required scenario was not armed or could not be observed".
@@ -2826,6 +2855,19 @@ test "every gap a production verifier can refuse with carries the class the cont
         .{ .gap = b6.namespace_unmatched_gap, .class = .unestablished },
         .{ .gap = b6.subject_unarmed_gap, .class = .unestablished },
         .{ .gap = b6.subject_scope_gap, .class = .unestablished },
+        // Section 6 as amended, B7: "without that audit the cell is
+        // `unestablished`", and the review ruling: "a vendor kernel is
+        // admissible only with its source package and a backport/source audit
+        // showing the accounting site matches the contract's assumption;
+        // otherwise that cell is `unestablished`". A profile nobody anchored,
+        // an image or boot that is not the one profiled, a cell of the wrong
+        // tag and an accounting site the note did not audit are each that
+        // condition from a different side.
+        .{ .gap = b7.profile_unreviewed_gap, .class = .unestablished },
+        .{ .gap = b7.build_identity_gap, .class = .unestablished },
+        .{ .gap = b7.boot_scope_gap, .class = .unestablished },
+        .{ .gap = b7.cell_mismatch_gap, .class = .unestablished },
+        .{ .gap = b7.accounting_site_gap, .class = .unestablished },
         // A fixed bound, table or encoding in this analyzer. The evidence may
         // be perfect; what is defective is the reader, so the repo's own
         // precedent for an A7 analyzer defect applies and the class is invalid.
@@ -2839,6 +2881,10 @@ test "every gap a production verifier can refuse with carries the class the cont
         .{ .gap = a5.extent_bound_gap, .class = .analyzer_limit },
         .{ .gap = a2.source_bound_gap, .class = .analyzer_limit },
         .{ .gap = b6.source_bound_gap, .class = .analyzer_limit },
+        .{ .gap = b7.source_bound_gap, .class = .analyzer_limit },
+        // B7's `audited_tags` is a table in this analyzer, exactly as A1's
+        // opcode table is: a tag it does not hold is a limit of the reader.
+        .{ .gap = b7.unaudited_tag_gap, .class = .analyzer_limit },
         .{ .gap = context_gap, .class = .analyzer_limit },
         .{ .gap = unimplemented_positive_gap, .class = .analyzer_limit },
         // §8's "incomplete required metric": the producer's own record says the
@@ -2854,6 +2900,12 @@ test "every gap a production verifier can refuse with carries the class the cont
         // and this is the same row declaring no opcode to run under. One
         // condition, stated before or after the fact, keeps one code.
         .{ .gap = trace.undeclared_opcode_gap, .class = .row_spec_incoherent },
+        // The run declares a kernel cell whose SENDMSG_ZC assumption the
+        // companion note's audit of its own tag contradicts, or the row names
+        // a cell the run never declared. Neither the evidence nor the reader
+        // is wrong; the specification is, and the same code reports it.
+        .{ .gap = b7.cell_assumption_gap, .class = .row_spec_incoherent },
+        .{ .gap = b7.undeclared_cell_gap, .class = .row_spec_incoherent },
     };
     var counts = std.enums.EnumArray(GapClass, usize).initFill(0);
     for (cases) |case| {
@@ -2864,12 +2916,12 @@ test "every gap a production verifier can refuse with carries the class the cont
         try t.expectEqual(asserted, refusalCode(case.class).statusClass());
         counts.set(case.class, counts.get(case.class) + 1);
     }
-    // Reflective completeness: every `AdmissionGap` the six production
+    // Reflective completeness: every `AdmissionGap` the seven production
     // verifiers declare must be listed above. This is what makes the list a
     // check rather than a comment -- a hand-maintained table that nothing
     // compares against the source would stay green for a gap nobody classified.
     var declared: usize = 0;
-    inline for (.{ fin, trace, live, a5, a2, b6 }) |module| {
+    inline for (.{ fin, trace, live, a5, a2, b6, b7 }) |module| {
         inline for (@typeInfo(module).@"struct".decls) |decl| {
             if (comptime std.mem.endsWith(u8, decl.name, "_gap") and
                 @TypeOf(@field(module, decl.name)) == AdmissionGap)
@@ -2886,14 +2938,14 @@ test "every gap a production verifier can refuse with carries the class the cont
             }
         }
     }
-    try t.expectEqual(@as(usize, 34), declared);
-    try t.expectEqual(@as(usize, 21), counts.get(.unestablished));
-    try t.expectEqual(@as(usize, 12), counts.get(.analyzer_limit));
+    try t.expectEqual(@as(usize, 43), declared);
+    try t.expectEqual(@as(usize, 26), counts.get(.unestablished));
+    try t.expectEqual(@as(usize, 14), counts.get(.analyzer_limit));
     try t.expectEqual(@as(usize, 2), counts.get(.retained_incomplete));
-    try t.expectEqual(@as(usize, 1), counts.get(.row_spec_incoherent));
-    // 34 gap constants declared across the six verifiers, plus the two this
+    try t.expectEqual(@as(usize, 3), counts.get(.row_spec_incoherent));
+    // 43 gap constants declared across the seven verifiers, plus the two this
     // module owns and every verifier shares.
-    try t.expectEqual(@as(usize, 36), cases.len);
+    try t.expectEqual(@as(usize, 45), cases.len);
     // Only `unestablished` may lower a row out of `invalid`; the other three
     // stay invalid, so no reclassification here can soften a defective row.
     try t.expectEqual(ReasonCode.evidence_admission_refused, refusalCode(.unestablished));
@@ -3289,13 +3341,14 @@ test "completeness: every predeclared A8 generator is required and verified on i
     try t.expectError(error.DuplicateRequirement, assess(t.allocator, m, &.{gen0}));
 }
 
-// A1, A3, A4, A5 (both keys) and A6 are no longer reserved: each has a
+// A1, A3, A4, A5 (both keys), A6 and B7 are no longer reserved: each has a
 // replaying verifier. None of them can be admitted from the completeness pass
 // alone, which has no validated attempt context, so they belong in this matrix
 // as unverifiable keys. A2 and B6 also have registered verifiers now, but ones
 // that admit nothing -- A2 while §3's account/release probe is unqualified, B6
 // because §6's host reference is authenticated by an operator key that is never
-// retained with the row. **B7 is the only key here with no verifier at all.**
+// retained with the row. **Every key now has a verifier**, so the genuine
+// no-verifier path is reached below only through an empty test registry.
 test "completeness: a key can be present only through a registered production verifier; reserved keys reach present only via a test-only mock" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);
@@ -3328,10 +3381,11 @@ test "completeness: a key can be present only through a registered production ve
     try t.expectEqual(ReasonCode.provenance_kernel_source_identity_unavailable, none.reasons[8].code);
     try t.expectEqual(Classification.invalid, classify(none.reasons));
     // a hand-authored file claiming presence under these keys is unverifiable, never present. The two
-    // causes report differently and that is the whole point of the gap classes: B7 has no verifier
-    // registered at all, while A1/A3/A4 each have one that ran and refused for want of the validated
-    // attempt context `assess` does not supply. Both are invalid here, so the row's classification is
-    // unchanged -- what changed is that the reason no longer tells a reader B7's story about A3.
+    // causes report differently and that is the whole point of the gap classes: a key with no verifier
+    // registered at all (below, through an empty registry) reports `no_typed_verifier`, while A1/A3/A4/B7
+    // each have one that ran and refused for want of the validated attempt context `assess` does not
+    // supply. Both are invalid here, so the row's classification is unchanged -- what changed is that
+    // the reason no longer tells a reader one key's story about another.
     const marker = "present: true\n";
     const a3 = [_]EvidenceKey{.a3_fin_eof};
     const fin = fixtures.artifactFrom("raw/gen0.fin", "gen0", &fixtures.subject_gen0, marker, &a3, .monotonic);
@@ -3354,12 +3408,24 @@ test "completeness: a key can be present only through a registered production ve
     try t.expectEqualStrings(context_gap.text, with_files.reasons[0].detail.actual.?);
     try t.expectEqual(ReasonCode.evidence_analyzer_limit, with_files.reasons[2].code);
     try t.expectEqual(EvidenceKey.a3_fin_eof, with_files.reasons[2].detail.evidence_key.?);
-    // B7 is the one key with no registered verifier, and the only one that may
-    // still say so. It carries no gap, because nothing ran to state one.
-    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, with_files.reasons[8].code);
+    // B7 now has a registered verifier that requires the validated attempt
+    // context, so from the completeness pass it refuses with the shared
+    // context gap exactly as A3 does -- and never with `no_typed_verifier`.
+    try t.expectEqual(ReasonCode.evidence_analyzer_limit, with_files.reasons[8].code);
     try t.expectEqual(EvidenceKey.b7_kernel_source_identity, with_files.reasons[8].detail.evidence_key.?);
-    try t.expectEqual(@as(?[]const u8, null), with_files.reasons[8].detail.actual);
+    try t.expectEqualStrings(context_gap.text, with_files.reasons[8].detail.actual.?);
+    try t.expectEqualStrings("b7.kernel_source_identity", entryFor(with_files.entries, .b7_kernel_source_identity, "kernel").?.verifier.?);
+    try t.expect(!hasCode(with_files.reasons, .evidence_no_typed_verifier));
     try t.expectEqual(Classification.invalid, classify(with_files.reasons));
+    // The genuine no-verifier condition still has exactly one meaning and
+    // still carries no gap, because nothing ran to state one. With every key
+    // registered in production it is reachable only through an empty registry.
+    const unregistered = try assessForTest(t.allocator, m, &.{kernel}, &.{});
+    defer unregistered.deinit(t.allocator);
+    try t.expectEqual(EvidenceState.unverifiable, entryFor(unregistered.entries, .b7_kernel_source_identity, "kernel").?.state);
+    try t.expectEqual(@as(?[]const u8, null), entryFor(unregistered.entries, .b7_kernel_source_identity, "kernel").?.verifier);
+    try t.expectEqual(ReasonCode.evidence_no_typed_verifier, unregistered.reasons[8].code);
+    try t.expectEqual(@as(?[]const u8, null), unregistered.reasons[8].detail.actual);
     // timing-dependent key with a non-monotonic producer is unverifiable and invalid
     const a5 = [_]EvidenceKey{.a5_cpu_attribution};
     const timed = fixtures.artifactFrom("raw/cpu.jsonl", "collector", &fixtures.subject_proxy, marker, &a5, .boottime);
