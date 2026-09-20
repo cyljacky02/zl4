@@ -867,6 +867,25 @@ A5_KEYS = ("a5.cpu_attribution", "a5.component_health")
 # here: its `row_coverage` is a verdict this collector already derived, and
 # admitting it would be reading a self-reported aggregate.
 A5_SOURCES = ("join-plan.json", "cpu-intervals.jsonl", "health-intervals.jsonl")
+A2_DESCRIPTOR = "a2-accounting.json"
+A2_SCHEMA = "zl4-a2-accounting"
+A2_KEY = "a2.charged_pages"
+# The directory a `bench/kernel` accounting attempt is retained under when one
+# was run for this row. Nothing in this runner writes it: `bench/kernel` is a
+# separately invoked tool with its own arming, and §3's version-matched
+# account/release probe has no consume path into an acquisition yet.
+A2_ARCHIVE = "kernel-attempt"
+# The terminal authority over that attempt, the record it binds, and the
+# correlated child/kernel reconciliation the record binds in turn. The names
+# are `attempt.py`'s own. Its remaining archive files stay retained raw
+# evidence and are not named here: the material's `artifacts` map already
+# binds each of their digests, so naming them would add references without
+# adding a binding.
+A2_SOURCES = ("terminal.json", "attempt-material.json", "child-ledger-result.json")
+# `terminal.json` carries no timestamp at all; the other two carry
+# CLOCK_MONOTONIC observation times. Stated here rather than taken from the
+# `.json` suffix, as the A5 descriptor's domain is.
+A2_SOURCE_DOMAINS = ("none", "monotonic", "monotonic")
 
 
 def fin_pair(plan):
@@ -1015,6 +1034,66 @@ def a5_coverage_descriptor(output, plan, attempt, required_evidence):
             "health_intervals": refs[2]}
 
 
+def a2_subjects(required_evidence):
+    """The actors a required A2 row names, in the order the row names them."""
+    subjects = []
+    for row in required_evidence:
+        if row["key"] == A2_KEY and row["subject_actor_id"] not in subjects:
+            subjects.append(row["subject_actor_id"])
+    return subjects
+
+
+def a2_accounting_descriptor(output, plan, attempt, required_evidence):
+    """The collector's A2 descriptor over a retained kernel accounting attempt.
+
+    It names three files exactly as the attempt froze them, so the analyzer
+    resolves them inside the collected inventory instead of trusting this
+    file. It asserts nothing about accounting: the typed verifier replays
+    `attempt.read_terminal`'s hash chain and classification and
+    `reconcile_child`'s correlation classes, and then refuses, because
+    `bench/kernel` publishes no live qualification.
+
+    A row that requires no A2 key gets no descriptor. **A row that requires
+    one and has no retained attempt also gets no descriptor, and that is not a
+    blocker.** It is the difference between this and its A5 sibling: A5's
+    sources are this collector's own joins, so their absence is a collector
+    defect, while §3's account/release probe is a separately armed external
+    tool whose unavailability is a documented environment condition. The
+    analyzer already carries that condition exactly:
+    `validation_manifest.zig::absentReason` answers an absent
+    `a2.charged_pages` with `arming.probe_unavailable`, which is
+    unestablished-class. Raising here would convert that into an aborted
+    attempt and would stop the rest of the row's evidence being collected,
+    which is a favourable reading of neither the probe nor the row.
+
+    A partially retained attempt is a different thing again and does raise: a
+    terminal without its material, or a material without the reconciliation it
+    binds, is an archive this collector half-copied, not a probe that was
+    never armed.
+    """
+    if not a2_subjects(required_evidence):
+        return None
+    present = [name for name in A2_SOURCES if (output / A2_ARCHIVE / name).is_file()]
+    if not present:
+        return None
+    if len(present) != len(A2_SOURCES):
+        missing = [name for name in A2_SOURCES if name not in present]
+        raise Blocker("zl4.issue77.harness.collector_not_armed",
+                      "a retained kernel accounting attempt is incomplete: " + ", ".join(missing),
+                      collector="a2.accounting", path=A2_ARCHIVE)
+    refs = []
+    for name in A2_SOURCES:
+        relative = Path(A2_ARCHIVE) / name
+        path = output / relative
+        producer, subjects, domain, role, keys = artifact_metadata(relative, plan, {})
+        refs.append(attempt_store.artifact_ref("raw/" + attempt_store.raw_name(relative),
+                                               path.stat().st_size, digest(path),
+                                               producer, subjects, domain, role, keys))
+    return {"schema": A2_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+            "attempt": attempt.as_dict(), "terminal": refs[0], "material": refs[1],
+            "child_ledger": refs[2]}
+
+
 def artifact_metadata(relative, plan, rr_evidence):
     """Producer, subjects, clock domain, role and keys for one runner output.
 
@@ -1064,6 +1143,24 @@ def artifact_metadata(relative, plan, rr_evidence):
         # here rather than left to the catch-all so the A5 descriptor's
         # references cannot drift from the collected inventory.
         return "collector", ["collector"], monotonic, "evidence", []
+    if text == A2_DESCRIPTOR:
+        # The collector's A2 descriptor over a retained kernel accounting
+        # attempt. The clock domain is stated here rather than taken from the
+        # `.json` suffix, for the same reason the A5 descriptor's is: the key
+        # is timing-dependent, and a `none` domain would refuse it on
+        # `provenance.clock_domain_mismatch` before any verifier ran.
+        return "collector", a2_subjects(row_required_evidence(plan)), "monotonic", "evidence", [A2_KEY]
+    if first == A2_ARCHIVE:
+        # The retained attempt's own files. The collector retained them; it did
+        # not author them, and this record says nothing about who did --
+        # authorship is what the terminal's own hash chain establishes, and the
+        # verifier reads it there. Which process the accounting describes is
+        # inside the reconciliation, which the verifier reads rather than
+        # infers. Files beyond the three the descriptor names stay keyless raw
+        # evidence under the same provenance.
+        entry = text.split("/")[1] if "/" in text else ""
+        stated = dict(zip(A2_SOURCES, A2_SOURCE_DOMAINS)).get(entry, monotonic)
+        return "collector", ["collector"], stated, "evidence", []
     if first.startswith("worker-"):
         # The proxy's own retained JSONL trace is the artifact A1 and A4
         # replay, and it is its own producer and subject. Its `.live` and
@@ -1956,6 +2053,9 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         coverage_descriptor = a5_coverage_descriptor(output, plan, session.attempt, required)
         if coverage_descriptor is not None:
             capture.durable_json(output / A5_DESCRIPTOR, coverage_descriptor)
+        accounting_descriptor = a2_accounting_descriptor(output, plan, session.attempt, required)
+        if accounting_descriptor is not None:
+            capture.durable_json(output / A2_DESCRIPTOR, accounting_descriptor)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)

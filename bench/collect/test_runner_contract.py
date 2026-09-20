@@ -12,7 +12,8 @@ import tempfile
 from attempt_store import AttemptId
 from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
                     await_readiness, live_history_descriptor, a5_coverage_descriptor,
-                    row_required_evidence, A5_SOURCES, Blocker)
+                    a2_accounting_descriptor, row_required_evidence, A5_SOURCES,
+                    A2_ARCHIVE, A2_SOURCES, Blocker)
 
 COMMIT = "0ec60cace7729bf49dee97026b9da101f8fcf40f"
 TOOLCHAIN = {"zig_version": "0.16.0", "zig_binary_sha256": "c0ffee00" * 8, "target": "x86_64-linux-gnu",
@@ -719,6 +720,73 @@ class RunnerContractTests(unittest.TestCase):
             spec["required_evidence"] = [r for r in spec["required_evidence"]
                                          if r["key"] != "a5.component_health"]
             self.assertEqual(artifact_metadata("a5-coverage.json", plan, {})[4], ["a5.cpu_attribution"])
+
+
+    def test_a2_descriptor_exists_only_over_a_retained_accounting_attempt(self):
+        attempt = AttemptId("0123456789abcdef0123456789abcdef", "r000000-0123456789abcdef", 1)
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw).resolve()
+            # A row that requires no A2 key gets no descriptor at all.
+            self.assertIsNone(a2_accounting_descriptor(output, base(), attempt, []))
+            plan = base()
+            spec = plan["validation"]["row_specs"][0]
+            spec["required_evidence"] = spec["required_evidence"] + [
+                {"key": "a2.charged_pages", "subject_actor_id": "p", "producer_actor_id": "collector"}]
+            required = row_required_evidence(plan)
+            # A required A2 with no retained attempt is NOT a blocker: §3's
+            # probe is a separately armed external tool, and an unavailable
+            # probe is already `arming.probe_unavailable` on the absent key.
+            # Converting it into an aborted attempt would be a different, and
+            # untrue, verdict about the row.
+            self.assertIsNone(a2_accounting_descriptor(output, plan, attempt, required))
+            archive = output / A2_ARCHIVE
+            archive.mkdir()
+            self.assertIsNone(a2_accounting_descriptor(output, plan, attempt, required))
+            # A half-copied archive is a collector defect and does raise.
+            for present in range(len(A2_SOURCES) - 1):
+                (archive / A2_SOURCES[present]).write_bytes(b"{}\n")
+                with self.assertRaises(Blocker) as partial:
+                    a2_accounting_descriptor(output, plan, attempt, required)
+                self.assertEqual(partial.exception.code, "zl4.issue77.harness.collector_not_armed")
+            (archive / A2_SOURCES[-1]).write_bytes(b"{}\n")
+            descriptor = a2_accounting_descriptor(output, plan, attempt, required)
+            self.assertEqual(descriptor["schema"], "zl4-a2-accounting")
+            self.assertEqual(descriptor["attempt"], attempt.as_dict())
+            names = ("terminal", "material", "child_ledger")
+            self.assertEqual([descriptor[name]["path"] for name in names],
+                             ["raw/" + A2_ARCHIVE + "__" + source for source in A2_SOURCES])
+            # The terminal marker carries no timestamp; the record it binds and
+            # the reconciliation carry CLOCK_MONOTONIC observation times.
+            self.assertEqual([descriptor[name]["clock_domain"] for name in names],
+                             ["none", "monotonic", "monotonic"])
+            for name in names:
+                self.assertEqual(descriptor[name]["evidence_keys"], [])
+                self.assertEqual(descriptor[name]["producer_actor_id"], "collector")
+                self.assertEqual(descriptor[name]["subject_actor_ids"], ["collector"])
+            # Nothing about accounting is asserted by the file itself.
+            self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"}, set(names))
+            for derived in ("charged_pages", "released_pages", "refusal_count", "live_qualified",
+                            "status", "acceptance"):
+                self.assertNotIn(derived, json.dumps(descriptor))
+            # Only the descriptor claims the key, for exactly the subjects the
+            # row named, and it is stated monotonic rather than inherited from
+            # the `.json` suffix, which would refuse the key on a clock-domain
+            # mismatch before any verifier ran.
+            self.assertEqual(artifact_metadata("a2-accounting.json", plan, {}),
+                             ("collector", ["p"], "monotonic", "evidence", ["a2.charged_pages"]))
+            # The three named sources carry the domains stated above wherever
+            # they are read from.
+            self.assertEqual([artifact_metadata(A2_ARCHIVE + "/" + source, plan, {})[2]
+                              for source in A2_SOURCES], ["none", "monotonic", "monotonic"])
+            # Retained archive files the descriptor does not name keep the same
+            # keyless collector provenance rather than falling to the catch-all,
+            # and their clock domain stays whatever the suffix rule can honestly
+            # say: `perf.data` carries monotonic times inside, and no rule here
+            # observes that, so it is not claimed.
+            self.assertEqual(artifact_metadata(A2_ARCHIVE + "/perf.data", plan, {}),
+                             ("collector", ["collector"], "none", "evidence", []))
+            self.assertEqual(artifact_metadata(A2_ARCHIVE + "/events.jsonl", plan, {}),
+                             ("collector", ["collector"], "monotonic", "evidence", []))
 
 
 if __name__ == "__main__":
