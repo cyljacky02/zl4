@@ -192,14 +192,14 @@ const syscall_trap = 133;
 /// `__NR_io_uring_setup` on x86-64, the only syscall this observation brackets.
 const setup_syscall = 425;
 
-pub const source_bound_gap = "a source the descriptor names exceeds the bounded window this verifier reads it through";
-pub const subject_unarmed_gap = "the judged B6 subject is not an actor the arming record attributes, so no armed identity or observed binary exists to scope the creator thread to; a replacement incarnation's concrete binding is appended to the incarnation ledger, which this verifier does not read";
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged B6 subject (arming.actors.executable absent, unresolved or contradicted)";
-pub const subject_scope_gap = "the observed creator thread is not a thread the arming record attributes to the judged subject actor on this host's boot, so it establishes nothing for this actor";
-pub const attestation_binding_gap = "the retained reference's authenticated binding names a task incarnation that is not the creator thread this capture observed, so it attests some other thread and not this one";
-pub const handle_correlation_gap = "the collector's two live reads of the creator thread's user-namespace handle disagree, so leg 2 of the chain is not correlated to leg 1";
-pub const namespace_unmatched_gap = "the creator thread's retained user-namespace handle is not the namespace the retained reference names, so the chain correlates no initial-user-namespace membership for the creator thread";
-pub const authentication_gap = "the retained reference is authenticated only by an operator-provisioned key that is deliberately never retained with the row, so this analyzer has no trust path to it and §6's independently authenticated host reference is unestablished offline";
+pub const source_bound_gap: m.AdmissionGap = .{ .text = "a source the descriptor names exceeds the bounded window this verifier reads it through", .class = .analyzer_limit };
+pub const subject_unarmed_gap: m.AdmissionGap = .{ .text = "the judged B6 subject is not an actor the arming record attributes, so no armed identity or observed binary exists to scope the creator thread to; a replacement incarnation's concrete binding is appended to the incarnation ledger, which this verifier does not read", .class = .unestablished };
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged B6 subject (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
+pub const subject_scope_gap: m.AdmissionGap = .{ .text = "the observed creator thread is not a thread the arming record attributes to the judged subject actor on this host's boot, so it establishes nothing for this actor", .class = .unestablished };
+pub const attestation_binding_gap: m.AdmissionGap = .{ .text = "the retained reference's authenticated binding names a task incarnation that is not the creator thread this capture observed, so it attests some other thread and not this one", .class = .unestablished };
+pub const handle_correlation_gap: m.AdmissionGap = .{ .text = "the collector's two live reads of the creator thread's user-namespace handle disagree, so leg 2 of the chain is not correlated to leg 1", .class = .unestablished };
+pub const namespace_unmatched_gap: m.AdmissionGap = .{ .text = "the creator thread's retained user-namespace handle is not the namespace the retained reference names, so the chain correlates no initial-user-namespace membership for the creator thread", .class = .unestablished };
+pub const authentication_gap: m.AdmissionGap = .{ .text = "the retained reference is authenticated only by an operator-provisioned key that is deliberately never retained with the row, so this analyzer has no trust path to it and §6's independently authenticated host reference is unestablished offline", .class = .unestablished };
 
 /// One subject's chain, as the collector paired it. It asserts nothing: the
 /// four files it names carry the producer's own observations.
@@ -739,7 +739,7 @@ fn readBounded(source: m.ArtifactInput, buffer: []u8) BoundedError![]const u8 {
 
 /// §6: the creator thread's initial-user-namespace attestation chain.
 pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
-    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" };
+    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = m.context_gap };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();

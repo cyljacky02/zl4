@@ -299,10 +299,10 @@ const Scenario = struct {
         return self.outcome();
     }
 
-    fn expectGap(self: *Scenario, gap: []const u8) !void {
+    fn expectGap(self: *Scenario, gap: m.AdmissionGap) !void {
         const seen = try self.judge();
         try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-        try t.expectEqualStrings(gap, seen.admission_gap.?);
+        try m.expectAdmissionGap(gap, seen.admission_gap);
     }
 
     fn expectState(self: *Scenario, state: m.EvidenceState) !void {
@@ -345,7 +345,7 @@ test "borrowed storage is exactly what the module comment states" {
     try t.expect(s.artifacts[Scenario.material_index].content.len < a2.material_limit);
     const seen = try s.outcome();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(a2.qualification_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(a2.qualification_gap, seen.admission_gap);
 }
 
 test "a complete, self-consistent, subject-scoped attempt is still refused, and for the qualification it does not have" {
@@ -354,7 +354,7 @@ test "a complete, self-consistent, subject-scoped attempt is still refused, and 
     var s = try scenario(fx.arena.allocator(), &fx.slugs);
     const seen = try s.outcome();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(a2.qualification_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(a2.qualification_gap, seen.admission_gap);
     // No aggregate the producer derived is reported, in either direction: the
     // fixture's ledger carries `charged_pages: 3` and nothing carries it out.
     try t.expectEqual(@as(u64, 0), seen.dropped);
@@ -380,7 +380,7 @@ test "without a validated attempt context the verifier establishes nothing" {
     without.context = null;
     const seen = a2.verify(without);
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings("validated attempt context unavailable", seen.admission_gap.?);
+    try m.expectAdmissionGap(m.context_gap, seen.admission_gap);
 }
 
 // ---------------------------------------------------------------------------
@@ -663,7 +663,7 @@ test "the terminal marker is a fixed document and an unknown field in it is not 
     try s.seal();
     const seen = try s.outcome();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(a2.qualification_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(a2.qualification_gap, seen.admission_gap);
 }
 
 test "the two constants the kernel tool can never publish otherwise" {
@@ -974,7 +974,7 @@ test "accounting scoped to another process establishes nothing for the judged su
     // Changing only the process identity flips the verdict, which is what
     // makes the check above a discrimination rather than a constant.
     try s.expectGap(a2.qualification_gap);
-    try t.expect(!std.mem.eql(u8, a2.subject_scope_gap, a2.qualification_gap));
+    try t.expect(!std.mem.eql(u8, a2.subject_scope_gap.text, a2.qualification_gap.text));
 }
 
 test "a thread the subject actor never had is not the subject's process" {
@@ -1041,12 +1041,12 @@ test "each bounded window reports the bound it reached rather than judging a pre
     try s.reseal();
     const seen = try s.outcome();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(a2.source_bound_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(a2.source_bound_gap, seen.admission_gap);
     s.raw_descriptor = null;
 
     try s.expectGap(a2.qualification_gap);
     // The gap a bound reports is not the gap an unqualified probe reports.
-    try t.expect(!std.mem.eql(u8, a2.source_bound_gap, a2.qualification_gap));
+    try t.expect(!std.mem.eql(u8, a2.source_bound_gap.text, a2.qualification_gap.text));
 }
 
 test "a source that changes under the verifier is an evidence failure, not a pass" {
@@ -1068,7 +1068,7 @@ test "a source that changes under the verifier is an evidence failure, not a pas
         holder.fail_close = false;
         const seen = try s2.outcome();
         try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-        try t.expectEqualStrings(a2.qualification_gap, seen.admission_gap.?);
+        try m.expectAdmissionGap(a2.qualification_gap, seen.admission_gap);
         try t.expectEqual(holder.opens, holder.closes);
     }
 }
@@ -1087,7 +1087,7 @@ test "the verifier reads past the event algebra it does not judge" {
     s.ledger.operations.gate_violations = &.{ 1, 2 };
     const seen = try s.judge();
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
-    try t.expectEqualStrings(a2.qualification_gap, seen.admission_gap.?);
+    try m.expectAdmissionGap(a2.qualification_gap, seen.admission_gap);
     try t.expectEqual(@as(u64, 0), seen.nonintegrity_failures);
     try t.expectEqual(@as(u64, 0), seen.outstanding);
 }

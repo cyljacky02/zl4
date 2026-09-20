@@ -1634,46 +1634,105 @@ first-match.
 A2, B6 and B7
 cannot become `present` in production -- B7 because it has no verifier, A2 and
 B6 because the ones they have are registered with `admits_present = false`.
-Offering any key without a typed A7
-verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
-also how a verifier that cannot establish its contract reports its precise
-admission gap; environment-side unavailability retains its specific
+Offering a key for which no verifier is registered at
+all is the invalid analyzer code `evidence.no_typed_verifier`, and that is now
+the only thing it means; environment-side unavailability retains its specific
 unestablished code. Mock verifiers are test-only.
 
-**Recorded defect, systemic and pre-existing:** that second use is an imprecise
-reason code. `assessWith` maps every `.unverifiable` outcome to
-`evidence.no_typed_verifier`, whose registry text reads "artifact offered for a
-key without a typed verifier" -- untrue whenever the key *does* have a
-registered typed verifier that is refusing to admit, which is exactly A3's
-`flow_bound_gap`, A1/A4's `table_gap` and every `binary_binding_gap`. The gap
-string carried in `detail.actual` is true; the code around it names something
-the verifier did not measure. A registered verifier's stated refusal needs its
-own code. The repair changes the mapping for every verifier at once and is
-deliberately not made inside a single key's tranche; it is recorded here rather
-than left implicit in an admitting comment. Independent Spec review of the A3
-per-flow join raised it. A6 added five more gap strings that land there
-(`history_incomplete_gap`, `producer_loss_gap`, `obligation_bound_gap`,
-`connection_bound_gap`, `scope_text_gap`), A5 four more
-(`health_uncovered_gap`, `no_component_gap`, `thread_bound_gap`,
-`extent_bound_gap`), A2 four more (`qualification_gap`,
-`attempt_incomplete_gap`, `subject_scope_gap`, `source_bound_gap`) and B6
-seven more (`authentication_gap`, `attestation_binding_gap`,
-`handle_correlation_gap`, `namespace_unmatched_gap`, `subject_unarmed_gap`,
-`subject_scope_gap` and its own `binary_binding_gap`, whose text names the B6
-subject and so is a different string from A2's), so the
-repair is worth more than when it was first
-recorded. **A5's case is the sharpest yet**: ADR-0027 states that missing
-component-health evidence is `unestablished`, and the mapping classes its
-refusal `invalid`. The gap string stays true and the verdict stays fail-closed,
-so nothing is admitted that should not be; what is wrong is the class and the
-text, for every verifier at once. A2 lands in the same place from a different
-direction: §3 says plainly that charged pages which cannot be armed are
-missing, which is unestablished, and every one of its four refusals is classed
-`invalid` by this mapping. It is the same one repair, still owed, and still not
-made inside one key's tranche. **B6 is the sharpest case of all**, because §6
-says in terms that a break in the attestation chain makes the dependent cells
-`unestablished`, and the offline authentication refusal is precisely such a
-break; the mapping classes it `invalid`. Same one repair, still owed.
+**A registered verifier's refusal reports its own class, and the gap carries
+it.** `VerifyOutcome.admission_gap` is an `AdmissionGap` -- a text and a
+`GapClass` -- because only the verifier that refused knows whether its gap
+accuses the evidence, this analyzer, or the row specification it was handed.
+The class has no default, so a new gap cannot be written without choosing one,
+and `refusalCode` switches over `GapClass` with no `else`, so a new class
+without a decided code is a compile error. A comptime check requires each
+class to report a code of the status class it asserts. Four classes:
+`unestablished` reports `evidence.admission_refused` (§8 unestablished);
+`analyzer_limit` reports `evidence.analyzer_limit`; `retained_incomplete`
+reports `evidence.retained_incomplete`; `row_spec_incoherent` reports the
+existing `harness.required_config_wrong`, because that code already reports
+the same defect from the other direction -- a row that *ran* without the
+opcode configuration it declared -- and one condition keeps one code. The
+last three are invalid, so only `unestablished` can move a row's
+classification at all, and it moves it between two non-pass classes that §8
+treats identically for promotion, medians and same-run supersession.
+**Nothing is admitted that was not admitted before, and a refusal that states
+no gap falls back to the invalid analyzer-defect code rather than to the
+softest one available.**
+
+Two tests hold that together, and both were mutation-checked. All 36 gaps (34
+declared across the six verifiers, plus the two this module owns and every
+verifier shares) are enumerated with the source that settles each class, and
+that table is **checked reflectively against the verifiers' own declarations**,
+so a gap added without a class fails rather than passing silently -- a
+hand-maintained table nothing compares against the source would not. Separately,
+each of the four classes is driven through `assessWith` by a mock verifier and
+its **exact** reason code asserted, because the comptime check only proves a
+class reports *a* code of the right status class: two invalid classes could be
+swapped and stay comptime-legal. `retained_incomplete` and
+`row_spec_incoherent` have no production fixture that reaches `assessWith` at
+all, so that test is their only exercise.
+
+**Recorded defect, systemic and pre-existing -- now repaired.** `assessWith`
+used to map every `.unverifiable` outcome to `evidence.no_typed_verifier`,
+whose registry text reads "artifact offered for a key without a typed
+verifier" -- untrue whenever the key *does* have a registered typed verifier
+that is refusing to admit, which was A3's `flow_bound_gap`, A1/A4's `table_gap`
+and every `binary_binding_gap`. The gap string carried in `detail.actual` was
+true; the code around it named something the verifier did not measure.
+Independent Spec review of the A3 per-flow join raised it; A6, A5, A2 and B6
+each added more gap strings that landed there, and three of those cases were
+not merely imprecise but contradicted the contract outright: ADR-0027 states
+that missing component-health evidence is `unestablished`, §3 that charged
+pages which cannot be armed are missing, and §6 that a break in the attestation
+chain makes the dependent cells `unestablished` -- and the mapping classed all
+three `invalid`. The repair changes the mapping for every verifier at once,
+which is why it was deliberately kept out of every single key's tranche and
+recorded here instead.
+
+What landed is the gap-class mechanism described above. Three things about it
+are worth not re-deriving:
+
+- **It is a reporting repair, not an admission repair.** §8 makes `invalid` and
+  `unestablished` interchangeable everywhere a decision is taken -- neither is
+  a pass, may enter a median or supports promotion, and `checkDeclaration`
+  admits both for same-run supersession and refuses `failed`/`pass` for both.
+  The repair moves refusals between two non-pass classes. It was reviewed
+  specifically for a path where `unestablished` is treated more favourably than
+  `invalid`, in the Zig analyzer and the Python store, and none was found.
+- **`REASON_REGISTRY_VERSION` is 2**, in `validation_manifest.zig` and
+  `bench/collect/attempt_store.py` together. The bump is not only for the three
+  added codes: it narrows the truth condition of an existing one, so a version
+  1 result's `evidence.no_typed_verifier` does not distinguish the two
+  conditions and a version 2 result's does. **Results already published under
+  version 1 are not retroactively corrected**; the version is how a reader
+  tells which meaning applies.
+- **The three new codes are deliberately not in `attempt_store.ABORT_CODES`.**
+  All three are verdicts the offline analyzer reaches by running a verifier
+  over the frozen raw set, after the harness has finished. A harness aborting a
+  live attempt cannot have observed one.
+
+Two cross-language assertions -- `validation_cli.zig`'s store round trip and
+`test_attempt_store.py`'s `RealStoreCliTests` -- both offer a hand-written
+artifact for `a4.transition_refcount`, a key that **is** registered, so both
+were asserting the code the repair removes. Both run only on Linux and neither
+was executed when the repair was made: the CLI's store is Linux-only at
+runtime and crashes natively. **They still assert an exact code, because the
+refusal is decided by portable analyzer logic and was pinned natively rather
+than guessed.** `validation_trace_test.zig` drives the identical file through
+`classifyAttempt` over a complete arming record and shows it is `malformed` --
+the verifier reaches the bytes and they are not a worker trace. That branch
+cannot produce the `"state":"unverifiable"` those two round trips observe, so
+their refusal is the one remaining case where a registered verifier never
+reaches the bytes at all: the missing validated attempt context, an
+`analyzer_limit` that keeps the row `invalid`. `validation_manifest.zig`'s
+completeness test pins that path directly, and in the same fixture shows the
+discrimination the repair buys -- `evidence.analyzer_limit` for A1/A3 against
+`evidence.no_typed_verifier` for B7, the one key with no verifier at all.
+
+The deduction is recorded because it is a deduction. If a Linux run ever
+contradicts it, those two tests fail loudly, which is the point of asserting
+the code rather than accepting whichever one arrives.
 
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
@@ -2742,9 +2801,12 @@ disk, runs `classifyAttempt` with the production verifiers only and publishes
 the result chain link. There is no option that marks evidence present, picks a
 classification or skips a check. Its Linux fixtures (in `test-bench`) drive
 the whole lifecycle from fixture JSON, prove that a forged manifest field or a
-foreign run is refused, that a hand-written artifact offered under a reserved
-key classifies `evidence.no_typed_verifier` (invalid, never present), and that
-an aborted attempt classifies by its causal code with no raw set.
+foreign run is refused, that a hand-written artifact claiming presence is
+refused by the registered verifier it is offered to and never becomes present,
+and that an aborted attempt classifies by its causal code with no raw set. That
+fixture's key is `a4.transition_refcount`, which has a typed verifier, so what
+it asserts is that the refusal is reported as that verifier's own stated gap
+rather than as `evidence.no_typed_verifier`.
 
 `bench/collect/attempt_store.py` assembles the typed values with exactly the
 canonical field names and drives the fingerprinted CLI; `bench/collect/runner.py`

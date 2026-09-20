@@ -246,7 +246,7 @@ test "a zero-copy row whose trace holds no zero-copy submission never armed the 
     try std.testing.expectEqual(m.EvidenceState.unverifiable, entryFor(c.result, .a1_opcode_identity).state);
     var named = false;
     for (c.result.reasons) |r| if (r.detail.actual) |g| {
-        named = named or std.mem.eql(u8, g, trace.no_zero_copy_send_gap);
+        named = named or std.mem.eql(u8, g, trace.no_zero_copy_send_gap.text);
     };
     try std.testing.expect(named);
     // The lifecycle beside it is complete, so A4 is unaffected.
@@ -270,7 +270,7 @@ test "A4 refuses a trace that records no reference transition" {
     try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
     var named = false;
     for (c.result.reasons) |r| if (r.detail.actual) |g| {
-        named = named or std.mem.eql(u8, g, trace.no_connection_gap);
+        named = named or std.mem.eql(u8, g, trace.no_connection_gap.text);
     };
     try std.testing.expect(named);
 }
@@ -320,12 +320,51 @@ test "A1 refuses a trace that observed no send it could read an opcode from" {
     // A1 has nothing to admit; A4's lifecycle is complete and stays present.
     try std.testing.expectEqual(m.EvidenceState.unverifiable, entryFor(c.result, .a1_opcode_identity).state);
     try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
-    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+    // A trace that records no send is a scenario that was never observed, not a
+    // defective harness: §8 puts "could not be observed" in `unestablished`.
+    // Before the gap classes this row was reported `invalid` under a code
+    // claiming A1 had no typed verifier, which was false in both halves.
+    try std.testing.expectEqual(m.Classification.unestablished, c.result.classification);
     var named = false;
     for (c.result.reasons) |r| if (r.detail.actual) |gap| {
-        named = named or std.mem.eql(u8, gap, trace.no_send_gap);
+        named = named or (r.code == .evidence_admission_refused and
+            std.mem.eql(u8, gap, trace.no_send_gap.text));
     };
     try std.testing.expect(named);
+}
+
+test "the hand-written artifact the store round trip offers is refused by the verifier it is offered to, under a code that names a refusal and not a missing verifier" {
+    // This is the fixture `validation_cli.zig`'s store round trip and
+    // `test_attempt_store.py`'s RealStoreCliTests publish: a file that simply
+    // claims presence, offered for keys that DO have registered verifiers.
+    // Both of those run only on Linux. The refusal they record is decided
+    // here, in portable analyzer logic over the same complete arming record,
+    // so the exact code is pinned natively rather than left to a host that
+    // cannot run them.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    const claimed = "{\"boot_id\":\"" ++ f.boot_id ++ "\",\"present\":true,\"classification\":\"pass\"}\n";
+    var s = try Scenario.init(arena, &slugs, .zc4, claimed);
+    const c = try s.classify();
+    // With a validated attempt context the verifier reaches the bytes and the
+    // file is simply not a worker trace, so it is `malformed` -- a state, not
+    // a gap, and `evidence.malformed` has always been the right code for it.
+    try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+    // Whatever else it records, it never records the code that says no
+    // verifier is registered for a key that has one.
+    for (c.result.reasons) |r| try std.testing.expect(r.code != .evidence_no_typed_verifier);
+    // This is what settles the two Linux-only store round trips. They offer
+    // this same file and observe `"state":"unverifiable"`, which the branch
+    // above cannot produce; the only refusal left for a registered verifier
+    // whose bytes are never reached is the missing validated attempt context,
+    // which is an analyzer limit and stays invalid. `validation_manifest.zig`'s
+    // completeness test pins that path directly.
+    try std.testing.expectEqual(m.ReasonCode.evidence_analyzer_limit, m.refusalCode(m.context_gap.class));
+    try std.testing.expectEqual(m.StatusClass.invalid, m.ReasonCode.evidence_analyzer_limit.statusClass());
 }
 
 test "A4 admits an open connection history without judging teardown" {

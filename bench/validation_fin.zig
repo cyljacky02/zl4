@@ -72,7 +72,7 @@ pub const line_limit = 2048;
 /// (1024 entries, 57384 bytes) plus the backend's 1024-byte claim bitmap,
 /// borrowed for one replay: 58408 bytes, just under 57 KiB.
 pub const flow_table = 1024;
-pub const flow_bound_gap = "the row declares more slow-reader streams than the bounded per-flow join covers";
+pub const flow_bound_gap: m.AdmissionGap = .{ .text = "the row declares more slow-reader streams than the bounded per-flow join covers", .class = .analyzer_limit };
 pub const schema = "zl4-fin-bundle";
 pub const Bundle = struct {
     schema: []const u8,
@@ -81,12 +81,12 @@ pub const Bundle = struct {
     client_stdout: m.ArtifactRef,
     backend_stdout: m.ArtifactRef,
 };
-pub const binary_binding_gap = "no retained actor-to-observed-binary binding for the judged FIN producer (arming.actors.executable absent, unresolved or contradicted)";
+pub const binary_binding_gap: m.AdmissionGap = .{ .text = "no retained actor-to-observed-binary binding for the judged FIN producer (arming.actors.executable absent, unresolved or contradicted)", .class = .unestablished };
 
 const Error = error{Malformed};
 
 pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
-    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = "validated attempt context unavailable" };
+    const context = input.context orelse return .{ .state = .unverifiable, .admission_gap = m.context_gap };
     var reader = input.artifact.open() catch return .{ .state = .malformed };
     defer reader.close() catch {};
     var buffer: [descriptor_limit]u8 = undefined;
