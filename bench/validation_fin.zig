@@ -33,19 +33,41 @@
 //! descriptor's self-description` above is a statement about the collector's
 //! descriptor, not about the producers.
 //!
-//! What this does NOT establish, second: that client stream `i` and backend
-//! stream `j` are the same TCP connection. Neither producer exports a connection identity
-//! the other can see, so the two id spaces stay independent and the contract
-//! behaviour is admitted per side, with only aggregate ordering checked across
-//! them. A per-stream causal pairing would need a producer that carries a
-//! shared connection identity; inventing one from ids, order or timing would
-//! be a fabricated join.
+//! What this does establish across the two sides, and how: the client writes
+//! its own run identifier and connection index into the first
+//! `fin.flow_prefix_bytes` of every request, and the backend exports the
+//! identity it actually read off each connection (`fin` wire version 3). The
+//! join below is that identity and nothing else -- never record order, accept
+//! order, the backend's own `id`, or timing, each of which would be a
+//! fabricated pairing. A backend record whose connection never delivered a
+//! whole prefix carries no identity, joins no client stream, and is counted as
+//! a failure rather than quietly matched to one.
+//!
+//! What this does NOT establish: that the bytes on the joined flow travelled
+//! directly between these two processes. The identity is payload the client
+//! wrote and the backend read; a relay that forwarded those bytes would carry
+//! it too. It proves the two records describe one judged flow, not the absence
+//! of an intermediary, and it authenticates nothing.
+//!
+//! What this also does NOT establish: per-flow byte-level agreement. The
+//! cross-side checks below are bounds the two independent accountings must not
+//! contradict (a backend cannot have received more than the client sent on its
+//! own flow, a client cannot have observed more than that backend sent), plus
+//! the two causal orderings where both sides recorded them. Neither side's
+//! counters are an observation of the other's, and a half-close one side never
+//! recorded is that flow's contract failure rather than a contradiction: a
+//! peer can reach EOF through a close on a failure path.
 const std = @import("std");
 const m = @import("validation_manifest.zig");
 const fin = @import("fin.zig");
 
 pub const descriptor_limit = 16384;
 pub const line_limit = 2048;
+/// Declared slow-reader streams the bounded per-flow join covers. A row
+/// declaring more is reported with a stated gap rather than judged over a
+/// silently truncated prefix of its own roster.
+pub const flow_table = 1024;
+pub const flow_bound_gap = "the row declares more slow-reader streams than the bounded per-flow join covers";
 pub const schema = "zl4-fin-bundle";
 pub const Bundle = struct {
     schema: []const u8,
@@ -91,6 +113,7 @@ pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
         else => return .{ .state = .mismatched },
     };
     if (params.slow_reader_generators != 1 or !params.shutdown_write_required or !params.require_eof or !params.backend_half_close) return .{ .state = .mismatched };
+    if (params.slow_readers > flow_table) return .{ .state = .unverifiable, .admission_gap = flow_bound_gap };
     const deadline_ms = @as(u64, context.manifest.row_spec.shape.harness_deadline_s) * 1000;
     const co = command(ca.argv, false) catch return .{ .state = .mismatched };
     const bo = command(ba.argv, true) catch return .{ .state = .mismatched };
@@ -122,19 +145,35 @@ pub fn verify(input: m.VerifyInput) m.VerifyOutcome {
 const Observed = struct { fin_failures: u64, generator_failures: u64 };
 const Replay = union(enum) { mismatched, observed: Observed };
 
-/// Both sides' own exports, replayed and then cross-checked. CLOCK_MONOTONIC
-/// on one boot is the join domain; per-connection identity is deliberately
-/// not paired across the two sides, because the two id spaces are independent.
+/// One client stream's terminal facts, retained for the per-flow join with the
+/// backend record that carries the same identity. Nothing here is a verdict;
+/// the strict per-side contract was already judged where the row was read.
+const ClientFlow = struct {
+    present: bool = false,
+    sent: u64 = 0,
+    observed: u64 = 0,
+    shutdown: ?u64 = null,
+    eof: ?u64 = null,
+};
+
+const Flows = struct {
+    entries: [flow_table]ClientFlow = @splat(.{}),
+    /// Client run identifier from the client header: the flow space this
+    /// attempt's backend records must name. Compared as the exported text, so
+    /// no second decoding of the identity exists to disagree with the first.
+    run: m.RunIdHex = undefined,
+};
+
+/// Both sides' own exports, replayed and then joined per flow. CLOCK_MONOTONIC
+/// on one boot is the join domain; the flow identity the client wrote into its
+/// payload and the backend read off the wire is the connection join.
 fn replay(client: m.ArtifactInput, backend: m.ArtifactInput, params: m.FinSlowReaderParams, deadline_ms: u64) Error!Replay {
-    const c = try replayClient(client, params, deadline_ms);
-    const b = try replayBackend(backend, params, deadline_ms);
+    var flows: Flows = .{};
+    const c = try replayClient(client, params, deadline_ms, &flows);
+    const b = try replayBackend(backend, params, deadline_ms, &flows);
     // Two runs that never overlapped are not one exchange, whatever the
     // descriptor paired.
     if (c.started >= b.stopped or b.started >= c.stopped) return .mismatched;
-    // A backend cannot observe EOF before some client half-closed, and a
-    // client cannot observe EOF before some backend half-closed.
-    if (b.min_eof) |eof| if (c.min_shutdown == null or eof < c.min_shutdown.?) return error.Malformed;
-    if (c.min_eof) |eof| if (b.min_shutdown == null or eof < b.min_shutdown.?) return error.Malformed;
     return .{ .observed = .{
         .fin_failures = c.failures + b.failures,
         .generator_failures = (if (c.run_failure) @as(u64, 1) else 0) + (if (b.run_failure) @as(u64, 1) else 0),
@@ -149,9 +188,12 @@ const Side = struct {
     /// Declared streams that did not meet the strict contract on this side.
     failures: u64 = 0,
     run_failure: bool = false,
-    min_shutdown: ?u64 = null,
-    min_eof: ?u64 = null,
 };
+
+/// The 32-hex client run identifier the header declares.
+fn runId(line: []const u8) Error!m.RunIdHex {
+    return m.RunIdHex.parse(try text(line, "flow-run")) catch error.Malformed;
+}
 
 /// The prologue both exports share: schema line, producer role and the run
 /// window. The cutoff is computed from the row's declared deadline, which the
@@ -198,13 +240,24 @@ fn atOrAfter(start: u64, ts: Optional) Error!?u64 {
     };
 }
 
-fn earliest(current: *?u64, ts: ?u64) void {
-    if (ts) |v| {
-        if (current.* == null or v < current.*.?) current.* = v;
-    }
+/// The client stream a backend record names, or null when that connection
+/// carried no identity at all. A record naming another run's flow space, or a
+/// stream the row never declared, is a defective pairing rather than an
+/// unidentified connection: it says something false about this attempt.
+fn flowOf(line: []const u8, run: m.RunIdHex, declared: u32) Error!?usize {
+    const run_text = try text(line, "flow-run");
+    const id_text = try text(line, "flow-id");
+    const none = std.mem.eql(u8, run_text, "none");
+    if (none != std.mem.eql(u8, id_text, "none")) return error.Malformed;
+    if (none) return null;
+    const observed = m.RunIdHex.parse(run_text) catch return error.Malformed;
+    if (!observed.eql(run)) return error.Malformed;
+    const id = std.fmt.parseInt(u32, id_text, 10) catch return error.Malformed;
+    if (id >= declared) return error.Malformed;
+    return id;
 }
 
-fn replayClient(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadline_ms: u64) Error!Side {
+fn replayClient(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadline_ms: u64, flows: *Flows) Error!Side {
     var reader = artifact.open() catch return error.Malformed;
     errdefer reader.close() catch {};
     var lines: m.artifact_reader.Lines = .{ .reader = &reader };
@@ -214,6 +267,9 @@ fn replayClient(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadli
     // The client exports its own side only: it never claims to have witnessed
     // the backend, so a combined record would not be this producer's evidence.
     try expect(header, "backend-observation", "separate");
+    // The flow space this client minted. Every backend record joined below
+    // must name it; a record from another run names another.
+    flows.run = try runId(header);
     const bytes = params.request_bytes;
     if (try required(header, "connections") != params.slow_readers or
         try required(header, "bytes") != bytes or
@@ -259,8 +315,9 @@ fn replayClient(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadli
         const producer_complete = clean_record and shutdown != null and resumed != null and eof != null;
         if (clean_record and (mismatch != null or !producer_complete)) return error.Malformed;
         if (producer_complete) complete_rows += 1;
-        earliest(&side.min_shutdown, shutdown);
-        earliest(&side.min_eof, eof);
+        // The producer numbers its rows from zero and the loop above requires
+        // exactly that order, so `id` indexes its own declared stream.
+        flows.entries[@intCast(id)] = .{ .present = true, .sent = sent, .observed = observed, .shutdown = shutdown, .eof = eof };
         const strict = producer_complete and closed != null and paused != null and
             pause_consumed.? == params.initial_read_bytes and
             sent == bytes and observed == bytes and consumed == bytes and verified == bytes and
@@ -279,7 +336,7 @@ fn replayClient(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadli
     return side;
 }
 
-fn replayBackend(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadline_ms: u64) Error!Side {
+fn replayBackend(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadline_ms: u64, flows: *Flows) Error!Side {
     var reader = artifact.open() catch return error.Malformed;
     errdefer reader.close() catch {};
     var lines: m.artifact_reader.Lines = .{ .reader = &reader };
@@ -295,6 +352,7 @@ fn replayBackend(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadl
     const cutoff = side.cutoff;
     var accepted: u64 = 0;
     var half_closed: u64 = 0;
+    var joined: [flow_table]bool = @splat(false);
     var summary: []const u8 = &.{};
     while (true) {
         const line = (lines.next(&buffer) catch return error.Malformed) orelse return error.Malformed;
@@ -311,9 +369,35 @@ fn replayBackend(artifact: m.ArtifactInput, params: m.FinSlowReaderParams, deadl
         const shutdown = try atOrAfter(started, optional(line, "shutdown"));
         accepted += 1;
         if (shutdown != null) half_closed += 1;
-        earliest(&side.min_eof, eof);
-        earliest(&side.min_shutdown, shutdown);
-        const strict = received == bytes and sent == bytes and eof != null and shutdown != null and
+        // ---- the shared flow identity, and only it, joins the two sides ----
+        const flow = try flowOf(line, flows.run, params.slow_readers);
+        var paired = false;
+        if (flow) |index| {
+            // One TCP flow cannot be two of this backend's connections.
+            if (joined[index]) return error.Malformed;
+            joined[index] = true;
+            const c = flows.entries[index];
+            // The client row for a flow the backend served must exist: the
+            // client's own export declares every stream it opened.
+            if (!c.present) return error.Malformed;
+            // Neither side observed the other, but the two accountings of one
+            // flow cannot contradict each other in these directions.
+            if (received > c.sent or c.observed > sent) return error.Malformed;
+            // Where both sides recorded the pair, this backend cannot have
+            // seen EOF on this flow before this client half-closed it, nor
+            // this client before this backend. A *missing* half-close is not
+            // a contradiction: either peer can reach EOF through a close on a
+            // failure path without recording a `shutdown`. That flow simply
+            // fails its contract below, which is where it belongs.
+            if (eof) |v| if (c.shutdown) |half| {
+                if (v < half) return error.Malformed;
+            };
+            if (c.eof) |v| if (shutdown) |half| {
+                if (v < half) return error.Malformed;
+            };
+            paired = true;
+        }
+        const strict = paired and received == bytes and sent == bytes and eof != null and shutdown != null and
             eof.? < cutoff and shutdown.? < cutoff and eof.? <= shutdown.?;
         if (!strict) side.failures += 1;
     }

@@ -432,19 +432,42 @@ bytes than it verified, nor more than it observed, and a clean stream requires
 count. `pause-consumed` has no peer counter to contradict it: it
 is checked for presence-consistency with the pause timestamp and for equality
 with the row specification's declared initial read, and that is the whole of
-it. Neither side of A3 is an external observation of the wire. Cross-side
-ordering (no backend EOF before some client half-close, and the converse) and
-run-window overlap are checked in the shared monotonic domain.
+it. Neither side of A3 is an external observation of the wire. Run-window
+overlap is checked in the shared monotonic domain.
 
-**Scope limit, stated as such:** A3 does not establish that client stream `i`
-and backend stream `j` are the same TCP connection. Neither producer exports a
-connection identity the other can see, so the contract behaviour is admitted per
-side and only aggregate ordering is checked across them. That aggregate check is
-a necessary condition, not a per-stream causal pairing: it cannot exclude one
-stream's backend EOF preceding that same stream's client half-close while some
-other stream half-closed earlier. A per-stream join would need a producer
-carrying a shared connection identity; deriving one from ids, order or timing
-would be fabricated.
+**The two sides are joined per stream, through an identity the wire carried.**
+FIN wire version 3 adds it: the client writes `ZL4FINV1`, its own 16-byte run
+identifier and its connection index into the first 28 bytes of every request
+(`fin.Flow`, `fin.flow_prefix_bytes`), declares that run identifier on its
+header (`flow-run`), and the backend exports the identity it actually read off
+each connection (`flow-run`/`flow-id` on every `fin-backend` row). The verifier
+joins on that identity and on nothing else: never the backend's own `id`, which
+remains accept order and pairs nothing, and never record order or timing. Per
+joined flow it requires that this backend did not receive more than this client
+sent, that this client did not observe more than this backend sent, and that
+where both sides recorded them, neither peer's EOF precedes the other's
+half-close. A backend connection that never delivered a whole prefix carries
+`flow-run:none flow-id:none`, joins no client stream and is counted as a failed
+stream rather than quietly matched to one; a record naming another run's flow
+space, an undeclared stream, or a flow another record already claimed is
+`malformed`. `Options.validate` refuses a request too short to carry the prefix,
+so a row cannot run without the identity. The client verifies the echoed prefix
+byte for byte like the rest of the payload, so an echo of a different
+connection's stream is a mismatch at the first differing offset.
+
+**Scope limits, stated as such:** the flow identity is payload the client wrote
+and the backend read back. It establishes that the two records describe one
+judged flow; it does not establish that no intermediary relayed those bytes, and
+it authenticates nothing -- a relay forwarding the payload would carry it too.
+The per-flow cross-checks are bounds two independent self-accountings must not
+contradict, not an observation of one side by the other. A half-close one side
+never recorded is that flow's contract failure, not a contradiction: either peer
+can reach EOF through a close on a failure path. The bounded join covers
+`validation_fin.flow_table` (1024) declared streams; a row declaring more is
+reported `unverifiable` with `flow_bound_gap` rather than judged over a
+silently truncated roster. Wire versions 1 and 2 carried no flow space at all
+and a client header without `flow-run` is `malformed`, so the aggregate
+ordering check version 2 used is not reachable as a fallback.
 
 Complete negative observations stay `present` and carry counts: stream contract
 failures raise `gate.fin_streams_not_byte_perfect` (failed), producer-level
@@ -2250,8 +2273,10 @@ through the A7 store (above). A8 and A3 have registered typed production
 verifiers; registration is not capability. The strict FIN/EOF admission and its
 collector descriptor exist but have never run against a live FIN row, so A3 is
 `unestablished` in practice under §8, and A3 admits each side from that
-producer's own export rather than from an independent observation of the wire
-(scope limits above).
+producer's own export rather than from an independent observation of the wire.
+The two sides are joined per stream through the flow identity the payload
+carried (wire version 3), which is an identity, not an authentication (scope
+limits above).
 The `rr` request trace covers generator-side request attribution; A5's
 portable collector join now defines the external proxy/backend/generator/
 collector CPU and health semantics. Runtime collection for other generator

@@ -7,6 +7,26 @@ pub fn now() !u64 {
     if (l.errno(l.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS or ts.sec < 0 or ts.nsec < 0 or ts.nsec >= 1_000_000_000) return error.Clock;
     return std.math.add(u64, try std.math.mul(u64, @intCast(ts.sec), 1_000_000_000), @intCast(ts.nsec));
 }
+/// One client invocation's own flow run identifier, from the kernel entropy
+/// source. A run that cannot obtain one does not fall back to a predictable
+/// identity: it fails, because a shared flow identity that two runs could
+/// repeat would not distinguish their exports.
+pub fn mintRunId() !fin.RunId {
+    var id: fin.RunId = undefined;
+    var filled: usize = 0;
+    while (filled < id.len) {
+        const rc = l.getrandom(id[filled..].ptr, id.len - filled, 0);
+        switch (l.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.Entropy;
+                filled += rc;
+            },
+            .INTR => {},
+            else => return error.Entropy,
+        }
+    }
+    return id;
+}
 pub fn socket() !i32 {
     const rc = l.socket(l.AF.INET, l.SOCK.STREAM | l.SOCK.NONBLOCK | l.SOCK.CLOEXEC, 0);
     if (l.errno(rc) != .SUCCESS) return error.Socket;
@@ -27,7 +47,7 @@ fn send(fd: i32, bytes: []const u8) !usize {
 pub const Client = struct {
     fd: i32 = -1,
     connecting: bool = false,
-    pub fn pump(c: *Client, s: *fin.State, o: fin.Options, id: usize, deadline: u64) !void {
+    pub fn pump(c: *Client, s: *fin.State, o: fin.Options, flow: fin.Flow, deadline: u64) !void {
         const t = try now();
         if (t >= deadline) return s.expired(o);
         if (c.connecting) {
@@ -44,7 +64,7 @@ pub const Client = struct {
         var bytes: [16384]u8 = undefined;
         if (s.sent < o.bytes) {
             const n = @min(bytes.len, o.bytes - s.sent);
-            fin.fill(bytes[0..n], id, s.sent);
+            fin.fill(bytes[0..n], flow, s.sent);
             s.sent += try send(c.fd, bytes[0..n]);
             try fin.observedDeadline(try now(), deadline);
         }
@@ -61,7 +81,7 @@ pub const Client = struct {
         switch (l.errno(rc)) {
             .SUCCESS => {
                 const observed = try now();
-                try s.receive(o, id, bytes[0..rc], observed);
+                try s.receive(o, flow, bytes[0..rc], observed);
                 try fin.observedDeadline(observed, deadline);
             },
             .AGAIN, .INTR => {},
@@ -78,6 +98,22 @@ pub const Backend = struct {
     sent: usize = 0,
     eof_ns: ?u64 = null,
     shutdown_ns: ?u64 = null,
+    /// The request prefix as actually delivered on this connection, retained
+    /// across reads because a stream may fragment anywhere. Nothing else is
+    /// interpreted from the payload: the backend echoes, it does not verify.
+    prefix: [fin.flow_prefix_bytes]u8 = undefined,
+    prefix_len: usize = 0,
+
+    /// The flow identity this connection actually carried, or null when it
+    /// never delivered a whole prefix.
+    pub fn flow(b: Backend) ?fin.Flow {
+        return if (b.prefix_len == b.prefix.len) fin.Flow.parse(&b.prefix) else null;
+    }
+    fn observePrefix(b: *Backend, bytes: []const u8) void {
+        const n = @min(bytes.len, b.prefix.len - b.prefix_len);
+        @memcpy(b.prefix[b.prefix_len..][0..n], bytes[0..n]);
+        b.prefix_len += n;
+    }
     pub fn pump(b: *Backend, deadline: u64) !void {
         try fin.observedDeadline(try now(), deadline);
         if (b.start < b.end) {
@@ -97,6 +133,7 @@ pub const Backend = struct {
                     if (rc == 0) b.eof_ns = observed else {
                         b.end = rc;
                         b.received += rc;
+                        b.observePrefix(b.bytes[0..rc]);
                     }
                     try fin.observedDeadline(observed, deadline);
                 },
@@ -121,6 +158,7 @@ pub fn wait() !void {
 pub fn run(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.mem.Allocator, w: *std.Io.Writer) !void {
     try o.validate();
     if (address.port == 0) return error.InvalidPort;
+    const run_id = try mintRunId();
     const started = try now(); // Deadline includes allocation and every connect.
     const deadline = try std.math.add(u64, started, o.deadline_ms * 1_000_000);
     const states = try allocator.alloc(fin.State, o.connections);
@@ -133,16 +171,16 @@ pub fn run(address: std.posix.sockaddr.in, o: fin.Options, allocator: std.mem.Al
         if (c.fd >= 0) _ = l.close(c.fd);
     };
     var failure: ?[]const u8 = null;
-    setupAndPump(address, o, clients, states, deadline) catch |err| {
+    setupAndPump(address, o, run_id, clients, states, deadline) catch |err| {
         failure = @errorName(err);
         for (states) |*s| if (!s.complete() and s.failure == null) {
             s.failure = "AbortedWithoutTerminalObservation";
         };
     };
-    try fin.serialize(w, o, states, started, try now(), failure);
+    try fin.serialize(w, o, run_id, states, started, try now(), failure);
     if (failure != null) return error.FinFailed;
 }
-fn setupAndPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []Client, states: []fin.State, deadline: u64) !void {
+fn setupAndPump(address: std.posix.sockaddr.in, o: fin.Options, run_id: fin.RunId, clients: []Client, states: []fin.State, deadline: u64) !void {
     var sa = address;
     for (clients) |*c| {
         if (try now() >= deadline) return error.Deadline;
@@ -157,7 +195,7 @@ fn setupAndPump(address: std.posix.sockaddr.in, o: fin.Options, clients: []Clien
     while (true) {
         var complete: usize = 0;
         for (clients, states, 0..) |*c, *s, id| {
-            if (!s.complete()) c.pump(s, o, id, deadline) catch |err| {
+            if (!s.complete()) c.pump(s, o, .{ .run_id = run_id, .connection = @intCast(id) }, deadline) catch |err| {
                 s.failure = @errorName(err);
                 return err;
             };
@@ -214,6 +252,7 @@ pub fn fixture(tcp: bool, peer: Peer) !void {
         _ = l.close(fd);
     };
     const o = fin.Options{ .connections = 1, .bytes = 262144, .initial_read = 1024, .pause_ms = 20, .deadline_ms = 1000 };
+    const flow = fin.Flow{ .run_id = try mintRunId(), .connection = 0 };
     var c = Client{ .fd = fds[0], .connecting = tcp };
     var s = fin.State{};
     var b = Backend{ .fd = fds[1] };
@@ -224,7 +263,7 @@ pub fn fixture(tcp: bool, peer: Peer) !void {
     while (!s.complete()) {
         const sent_before = s.sent;
         const paused_before = s.pause_ns != null and s.resume_ns == null;
-        c.pump(&s, o, 0, deadline) catch |err| {
+        c.pump(&s, o, flow, deadline) catch |err| {
             observed = err;
             break;
         };
@@ -277,6 +316,9 @@ pub fn fixture(tcp: bool, peer: Peer) !void {
         try std.testing.expect(sent_while_paused);
         try std.testing.expect(b.eof_ns != null and b.shutdown_ns != null);
         try std.testing.expectEqual(o.bytes, b.sent);
+        // The backend read this client's own prefix off the wire, so the two
+        // independent records name one flow.
+        try std.testing.expect(b.flow() != null and b.flow().?.eql(flow));
         try std.testing.expect(s.resume_ns.? - s.pause_ns.? >= 20_000_000);
     }
 }
