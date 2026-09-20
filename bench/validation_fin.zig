@@ -68,8 +68,9 @@ pub const line_limit = 2048;
 /// `fin.Options.validate`'s 65536 connections, whose table would be megabytes
 /// of borrowed storage, and the contract's FIN rows declare ten. A row
 /// declaring more than this is reported with a stated gap rather than judged
-/// over a silently truncated prefix of its own roster. The cost is the ~58 KiB
-/// of `Flows` plus the backend's claim bitmap, borrowed for one replay.
+/// over a silently truncated prefix of its own roster. The cost is `Flows`
+/// (1024 entries, 57384 bytes) plus the backend's 1024-byte claim bitmap,
+/// borrowed for one replay: 58408 bytes, just under 57 KiB.
 pub const flow_table = 1024;
 pub const flow_bound_gap = "the row declares more slow-reader streams than the bounded per-flow join covers";
 pub const schema = "zl4-fin-bundle";
