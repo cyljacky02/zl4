@@ -995,14 +995,18 @@ Page charging and buffer-ownership headroom (§2, §3, A2) are separate
 obligations with their own evidence.
 
 The structural stream rules in `bench/validation_trace.zig` (header placement,
-per-worker sequence continuity, MONOTONIC non-regression, snapshot pairing,
-terminal summary reconciliation) restate the rules `bench/evidence.zig`'s
-offline analyzer applies to the same export. That analyzer reads the whole file
-into memory and is an operator diagnostic; a verifier may not materialize an
-artifact, so the rules are reimplemented under a bound rather than shared. This
-is a retained drift risk, recorded here alongside the five-field task-identity
-duplication; consolidate only if review identifies a concrete correctness
-defect. The verifier's bounded connection table covers indices below 4096; a
+per-worker sequence continuity, MONOTONIC non-regression, snapshot placement
+and pairing, terminal summary reconciliation) restate the rules
+`bench/evidence.zig`'s offline analyzer applies to the same export. That
+analyzer reads the whole file into memory and is an operator diagnostic; a
+verifier may not materialize an artifact, so the rules are reimplemented under
+a bound rather than shared. This is a retained drift risk, recorded here
+alongside the five-field task-identity duplication; consolidate only if review
+identifies a concrete correctness defect. One analyzer rule is deliberately not
+restated: the analyzer also drives `evidence.OccupancyTracker` over every
+record and requires no invalid ownership event and an empty final buffer set.
+That census is §2's arena headroom obligation, it allocates, and it is neither
+A1's nor A4's subject, so neither verifier establishes it. The verifier's bounded connection table covers indices below 4096; a
 trace using a higher index is `unverifiable` with a stated gap and is never
 truncated to the covered prefix.
 

@@ -369,37 +369,99 @@ test "A4 admits an open connection history without judging teardown" {
     }
 }
 
+/// Snapshot slots as the producer declares them: two setup attempts and the
+/// worker-thread exit. Each case below alters exactly one of the three and is
+/// otherwise the producer's own serialization, so the rule it reaches is the
+/// rule it names.
+fn snapshots(purposes: [3]SnapshotPurpose) [3]ev.Snapshot {
+    var slots: [3]ev.Snapshot = undefined;
+    for (&slots, purposes, 0..) |*slot, purpose, id| slot.* = .{ .worker = 0, .id = @intCast(id), .purpose = switch (purpose) {
+        .setup => .setup,
+        .exit => .exit,
+    } };
+    return slots;
+}
+const SnapshotPurpose = enum { setup, exit };
+
+fn exportWithSnapshots(arena: std.mem.Allocator, events: []const ev.Event, slots: []const ev.Snapshot) ![]const u8 {
+    const storage = try arena.alloc(ev.Record, 16);
+    var recorder = ev.Recorder.init(0, storage);
+    recorder.run_id = proxy_run_id;
+    recorder.snapshots = slots;
+    for (events, 0..) |event, i| _ = recorder.record(1_000 + @as(u64, i), event);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try recorder.serialize(&w.writer);
+    return w.written();
+}
+
 test "the snapshot topology is the producer's own" {
-    const Case = struct { name: []const u8, text: []const u8 };
-    // `src/evidence.zig` publishes a snapshot immediately before the event
-    // that references it, a setup snapshot only for a setup attempt and the
-    // exit snapshot only in the last slot, each at most once.
-    const setup_for_exit = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":2,\"purpose\":\"setup\"}}\n";
-    const exit_in_setup_slot = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":0,\"purpose\":\"exit\"}}\n";
-    const exit_snapshot = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":2,\"purpose\":\"exit\"}}\n";
+    const Case = struct { name: []const u8, events: []const ev.Event, purposes: [3]SnapshotPurpose, duplicate: bool = false };
+    // An exit snapshot is legal only in the last slot, so pairing that legal
+    // exit snapshot with a setup attempt is the only way to reach the
+    // purpose-versus-event-kind rule without tripping a slot rule first.
+    const exit_for_setup = [_]ev.Event{
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 2 },
+        .{ .kind = .worker_ready },
+        .{ .kind = .worker_stopped },
+    };
+    const first_slot = [_]ev.Event{
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 0 },
+        .{ .kind = .worker_ready },
+        .{ .kind = .worker_stopped },
+    };
+    const two_attempts = [_]ev.Event{
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 0 },
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 1 },
+        .{ .kind = .worker_ready },
+        .{ .kind = .worker_stopped },
+    };
     const cases = [_]Case{
-        .{ .name = "a setup snapshot answering a terminal event", .text = setup_for_exit },
-        .{ .name = "an exit snapshot in a setup slot", .text = exit_in_setup_slot },
-        .{ .name = "the same slot published twice", .text = exit_snapshot ++ exit_snapshot },
+        .{ .name = "an exit snapshot answering a setup attempt", .events = &exit_for_setup, .purposes = .{ .setup, .setup, .exit } },
+        .{ .name = "an exit snapshot in a setup slot", .events = &first_slot, .purposes = .{ .exit, .setup, .exit } },
+        // Republishing slot zero for the second attempt breaks both the
+        // once-per-slot rule and the slot-follows-attempt rule; the first is
+        // the one the replay reaches.
+        .{ .name = "a setup slot republished for a second attempt", .events = &two_attempts, .purposes = .{ .setup, .setup, .exit }, .duplicate = true },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var slugs: [128]u8 = undefined;
-        var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send_zc, 0));
-        // Attach the snapshot to the terminal `worker_stopped` record, which
-        // is the only event in this fixture that may reference one.
-        const stopped = "{\"kind\":\"event\",\"record\":{\"worker\":0,\"sequence\":10,\"monotonic_ns\":1009,\"event\":{\"kind\":\"worker_stopped\",\"snapshot_id\":null";
-        const text = try replaceOnce(arena, s.artifacts[Scenario.worker].content, stopped,
-            try std.mem.concat(arena, u8, &.{ case.text, stopped[0 .. stopped.len - 4], "2" }));
-        s.wire(text);
+        const slots = snapshots(case.purposes);
+        var text = try exportWithSnapshots(arena, case.events, &slots);
+        if (case.duplicate) text = try replaceOnce(arena, text, "\"id\":1,\"purpose\":\"setup\"", "\"id\":0,\"purpose\":\"setup\"");
+        var s = try Scenario.init(arena, &slugs, .zc4, text);
         const c = try s.classify();
         errdefer std.debug.print("snapshot case: {s}\n", .{case.name});
         try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
         try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
         try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
     }
+
+    // The same topology, published as the producer actually would, is read
+    // without complaint: the cases above fail on their mutation, not on the
+    // presence of snapshots.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    const slots = snapshots(.{ .setup, .setup, .exit });
+    const legal = [_]ev.Event{
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 0 },
+        .{ .kind = .ring_setup_attempt, .snapshot_id = 1 },
+        .{ .kind = .worker_ready },
+        .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        .{ .kind = .reference_released, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .connection_free, .connection = 0, .generation = 1, .refs = 0 },
+        .{ .kind = .worker_stopped, .snapshot_id = 2 },
+    };
+    var s = try Scenario.init(arena, &slugs, .zc4, try exportWithSnapshots(arena, &legal, &slots));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
+    try std.testing.expectEqual(m.Classification.pass, c.result.classification);
 }
 
 test "A1 and A4 reject a trace that contradicts its own producer" {
