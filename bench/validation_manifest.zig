@@ -1563,6 +1563,16 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// verifiers, neither of which inherits the other's admission. A6 replays the
 /// collector's durable archive of the same producer's publication, which is
 /// the history that survives a hard stop (`validation_live.zig`).
+///
+/// A2 is registered with `admits_present = false`, and that is a statement
+/// about the evidence rather than about the verifier. `validation_a2.zig` is
+/// not a scaffold: it replays the kernel accounting attempt's own hash chain
+/// and classification and rejects a contradictory one on its own evidence.
+/// But §3 makes every charged-page total conditional on a version-matched
+/// account/release probe, and `bench/kernel/` publishes `live_qualified:
+/// false` and `acceptance: "not-established"` on every terminal it can write,
+/// so the verifier can never reach `present`. Recording that here is what
+/// stops a forged result from citing its name and version to authorize one.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
@@ -1571,6 +1581,7 @@ pub const production_verifiers = [_]Verifier{
     .{ .key = .a6_hardstop_history, .name = "a6.hardstop_history", .version = 1, .verify = &@import("validation_live.zig").verify, .requires_context = true },
     .{ .key = .a5_cpu_attribution, .name = "a5.cpu_attribution", .version = 1, .verify = &@import("validation_a5.zig").verifyCpuAttribution, .requires_context = true },
     .{ .key = .a5_component_health, .name = "a5.component_health", .version = 1, .verify = &@import("validation_a5.zig").verifyComponentHealth, .requires_context = true },
+    .{ .key = .a2_charged_pages, .name = "a2.charged_pages", .version = 1, .verify = &@import("validation_a2.zig").verify, .requires_context = true, .admits_present = false },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -3007,8 +3018,10 @@ test "completeness: every predeclared A8 generator is required and verified on i
 
 // A1, A3 and A4 are no longer reserved: each has a replaying verifier. None of
 // them can be admitted from the completeness pass alone, which has no validated
-// attempt context, so they belong in this matrix as unverifiable keys. The
-// reserved keys here are A2, A5 (both), A6, B6 and B7.
+// attempt context, so they belong in this matrix as unverifiable keys. A2 also
+// has a registered verifier now, but one that admits nothing while §3's probe
+// is unqualified. The keys with no verifier at all here are A5 (both), A6, B6
+// and B7.
 test "completeness: a key can be present only through a registered production verifier; reserved keys reach present only via a test-only mock" {
     var slugs: [128]u8 = undefined;
     const rows = try singleRow(t.allocator, .zc4, &slugs);
@@ -3281,11 +3294,12 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     stale_a3[0].verifier_version = 1;
     forged_present.evidence = &stale_a3;
     try t.expectError(error.PresentWithoutProductionVerifier, verifyResult(forged_present));
-    // A key with no positive verifier at all cannot be marked present by any
-    // name or version.
-    // A2 stands in for the reserved set: it is the remaining key whose probe
-    // has no consume path into the attempt at all. A5 was this case until its
-    // two verifiers were registered.
+    // A key no verifier may mark present cannot be marked present by any name
+    // or version. A2 stands in for that set from the other side: it is the one
+    // key that *has* a registered production verifier and still admits
+    // nothing, because §3's probe is unqualified. Its own name and version are
+    // exactly what a forged result would reach for, so this is the case that
+    // proves `admits_present` and not only the missing-verifier path.
     var reserved_present = [_]EvidenceEntry{.{ .key = .a2_charged_pages, .subject_actor_id = "proxy", .producer_actor_id = "collector", .state = .present, .verifier = "a2.charged_pages", .verifier_version = 1, .artifact = "raw/terminal.json" }};
     forged_present.evidence = &reserved_present;
     try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged_present));

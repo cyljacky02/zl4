@@ -390,9 +390,9 @@ An append-only incarnation ledger now records the replacement declaration
 before arming, the externally observed parked identity before exec, the retained
 startup proof/report reference, and the final stream reference. Original arming
 is never rewritten. Its bounded reader checks ordering, hashes and identity
-bindings, but is not canonical A7 admission. Typed A7 A1, A2 and A4-A6
-verification against the complete hash-bound attempt context remains
-outstanding. A3's admission path now exists; **no FIN row has been run through
+bindings, but is not canonical A7 admission. Typed A7 A1 and A4-A6
+verification against the complete hash-bound attempt context now exists;
+A2's exists as well and refuses by design, because §3's probe is unqualified. A3's admission path now exists; **no FIN row has been run through
 it**, so A3 remains unestablished in practice, exactly as §8 treats an unarmed
 scenario.
 
@@ -476,8 +476,9 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. A2, B6 and B7
-remain reserved and cannot become `present` in production.
+`present` under version 1 is rejected. B6 and B7 remain reserved. A2 now has a
+registered verifier that admits nothing (below), so it too cannot become
+`present` in production.
 
 ### A6: the history that survives the stop, replayed out of the archive
 
@@ -686,6 +687,130 @@ estimated.
 complete joined row on a host; the coverage passes are covered by fixtures
 built in the collector's own record shapes, including the per-producer
 diagnostic fields the two health decoders each carry.
+
+### A2: the accounting chain is replayed, and then refused for its qualification
+
+`a2.charged_pages` has a typed verifier, `bench/validation_a2.zig`, and it is
+registered with **`admits_present = false`**. That flag is a statement about
+the evidence, not about the verifier. §3 makes every charged-page total
+conditional on a version-matched kernel trace or BPF probe over the
+notification account and final unaccount paths, validated with a known-length
+synthetic send; `bench/kernel/README.md` states that no live-qualified
+source/site profile is supplied and that these tools never publish contract
+`pass`, and `attempt.finalize` writes `live_qualified: false` and
+`acceptance: "not-established"` on every terminal it can produce. So the
+verifier can never reach `present`, and recording that in the registry is what
+stops a forged result from citing its name and version to authorize one --
+the same hole an earlier review found and closed for the A3 scaffold.
+
+**It is not a scaffold.** A row requiring the key and retaining a
+`bench/kernel` accounting attempt publishes one collector descriptor,
+`a2-accounting.json`, over three files of that attempt: `terminal.json`, the
+hash-bound terminal marker; `attempt-material.json`, the record it binds; and
+`child-ledger-result.json`, the correlated child/kernel reconciliation. Those
+three stay keyless raw evidence, as the FIN exports do under A3, the archive
+files under A6 and the interval journals under A5, and only the descriptor
+claims the key. The verifier then checks the producer's own hash chain end to
+end -- `terminal.material_sha256` against the material reference's collected
+digest, and `material.artifacts["child-ledger-result.json"]` against the
+ledger reference's -- restates `attempt.read_terminal` and `attempt.classify`
+over the two documents, and restates `reconcile_child`'s correlation classes
+over the third. A terminal that disagrees with its own material's causes, a
+status that is not the classification its causes produce, a completion its
+causes contradict, an artifact map naming the material or the terminal that
+`finalize` excludes, a reconciliation carrying `reconcile_operations`'s
+`unbound-algebra-only` class, or a release-context flag that contradicts the
+contexts retained beside it, is `malformed` on its own evidence. Every one of
+those rules is covered by a mutation that reaches it and by a positive control
+on the same fixture.
+
+**Whose notifications, before what is said about them.** The kernel tool's
+ledger is correlated to one child process -- its `--selftest-child`, which is
+the known-length synthetic send §3 asks for -- and `reconcile_child` binds
+every synchronous event to that child's verified PID/TID lifetime. A row whose
+A2 subject is the proxy is asking about the proxy's notifications, so the
+correlated identity must be a process the arming record attributes to the
+judged subject, on this host's boot, running the image the collector observed
+off that actor's own live process (`resolveExecutable`). Evidence scoped to
+any other process is `subject_scope_gap`, never quietly credited to the
+subject. **For the kernel tool as it exists today that is the standing case**:
+its self-test child is not the judged proxy.
+
+**One binding is an obligation this consumer states**, and it is named as one
+rather than left implicit. The kernel tool has no rule about what
+`--attempt-id` must contain, and nothing else in its archive ties an
+accounting attempt to a validation row. The verifier requires that value, in
+both the material and the reconciliation's correlation, to be this attempt's
+rendered `<run_id>/<row_id>/<attempt_no>`: an accounting attempt run for a row
+must be given that row's identity, or its ledger is not that row's. It is a
+declaration, not an observation, and it authenticates nothing; it is checked
+because an unchecked declaration is worse.
+
+The refusals are ordered and each is precise: provenance, then the observed
+binary binding (`binary_binding_gap`), then the chain and classification, then
+`attempt_incomplete_gap` for an attempt that recorded a typed cause, then
+`subject_scope_gap`, then `qualification_gap`. The last is the honest terminal
+outcome for a complete, self-consistent, subject-scoped attempt, and it is
+reached only after everything above it passed. A source larger than the window
+it is read through is `source_bound_gap` and is never judged over a truncated
+prefix; the three windows are 4 KiB, 256 KiB and 1 MiB against a real archive
+measuring 298, 9,017 and 260,162 bytes over 73 retained archive files,
+produced by the producer's own
+pipeline over the fixed seven-recipe program in `attempt.RECIPES`, and
+asserted in `bench/validation_a2_test.zig` rather than estimated. The fixture's
+own material map is built at that measured 73-entry scale, so the artifact-map
+grammar is walked at the size a real attempt retains and the figure is
+exercised rather than taken on trust.
+
+**The refusal stays fail-closed if the producer's posture ever changes.** A
+terminal claiming `live_qualified: true`, or an acceptance other than
+`not-established`, is `malformed` here rather than admitted: this verifier has
+no rules for judging a live-qualified accounting attempt, so the honest answer
+to one is that it cannot read it. Reaching `present` on this key needs three
+things that do not exist, in this order: a version-matched account/release
+probe archived to §3's standard; `ledger.reconcile`'s event grammar restated
+here so the totals are re-derived rather than read; and a decision about which
+of those totals are complete negatives carried as counts. No branch here
+prepares for any of them, deliberately -- a half-written admission path is the
+defect class this project's own review record names.
+
+**What a refusal does not do is read a total.** `charged_pages`,
+`released_pages` and `refusal_count` are not read, not re-derived and not
+reported, in either direction. `ledger.reconcile`'s event grammar is
+deliberately not restated, with the reasons and the enumerated differences
+recorded under the drift-risk entry below; re-deriving those totals is the
+first work owed on this key when a live-qualified probe exists.
+
+**The collector half is routing, and it refuses to invent a probe.** Nothing
+in `runner.py` writes a `kernel-attempt/` archive: `bench/kernel` is a
+separately invoked tool with its own arming, and §3's probe has no consume path
+into an acquisition. A row that requires A2 and has no retained attempt
+therefore publishes no descriptor and the key stays `absent` with
+`arming.probe_unavailable`, which is the unestablished-class code
+`absentReason` already carries for exactly this condition. This is the one
+place the A2 collector half differs from its A5 sibling, deliberately: A5's
+sources are this collector's own joins, so their absence is a collector defect
+and raises, while an unavailable external probe is a documented environment
+condition and raising would convert it into an aborted attempt -- a different,
+and untrue, verdict about the row. A **partially** retained archive does raise,
+because that is a collector that half-copied an attempt.
+
+**Nothing here has executed on Linux, and no charged page has been observed by
+anything.** No acquisition has retained a kernel accounting attempt; the chain,
+classification and correlation passes are covered by fixtures built in the
+producer's own document shapes, taken from a real archive rather than invented,
+including the per-phase diagnostic fields the verifier must read past. §3's
+probe remains unarmed, so charged pages remain missing and no row carrying this
+key is promotion evidence.
+
+ADR-0025 does not bear on this key and is not cited as supporting it: its
+subject is the physical-occupancy census at batch intake, which is §2's arena
+headroom obligation and a different measurement from the kernel's notification
+page charge. §3 says so directly -- charged-page data may not be replaced by
+`recv_high`, `zc_held`, a unique buffer count or `VmLck` -- so the census and
+this key establish different things and neither substitutes for the other. The
+non-applicability is recorded here because independent review asked for it to
+be stated rather than inferred from silence.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -1265,6 +1390,38 @@ here. Against `emit_joins`'s per-row gate: the Zig side applies the same
 declared-component, owned-thread, assigned-identity and in-window rules to a
 health statement, and does not apply the request-roster-narrowing rules, which
 are about request input this verifier never reads. Same standing rule:
+consolidate only on a concrete correctness defect. **A fifth instance** was
+added with A2: `bench/validation_a2.zig` restates `attempt.read_terminal` and
+`attempt.classify` (`bench/kernel/attempt.py:768` and `:740`), and part of
+`ledger.reconcile_child`'s correlation classes. Those are the producer's own
+consumers, run before the archive was frozen and not published in it.
+**It restates less of each, and the differences are these.** Against
+`read_terminal`: the Zig side resolves the material and the ledger digests
+through the frozen inventory rather than reopening the archive directory and
+rehashing, so it has no counterpart to the publication lock, the
+`terminal.pending` poison or the whole-directory artifact rehash -- those are
+live-archive states, and an attempt whose terminal was never published has no
+terminal artifact to collect. It does check the material binding, the ledger
+binding, the artifact-map key and digest grammar, the classification
+agreement, the completion rule and the two published constants, because each
+of those is a statement the collected documents can contradict. Against
+`classify`: the restatement is complete, including the closed cause-kind set
+and the invalid-over-unestablished-over-gate precedence. Against
+`reconcile_child`: the Zig side reads only the published result's correlation
+classes -- the expected nonce, the reconciliation status and named binding
+class, the kernel context identity, the child incarnation and lifetime rules,
+and the synchronous/asynchronous release split -- and does **not** restate the
+per-event joins, the raw-sample accounting, the operation provenance stripping
+or `reconcile_operations`'s recipe algebra. **`ledger.reconcile`'s event
+grammar is not restated at all**, and that is a deliberate scope decision
+rather than an omission: re-deriving `charged_pages`, `released_pages` and
+`refusal_count` from the retained events is the only way those totals could
+ever be admitted, and §3 makes the whole class conditional on a
+version-matched account/release probe that `bench/kernel` states it does not
+have. Adding a sixth copy of this drift class to compute totals that cannot be
+admitted would be cost without verdict value. **It is the first work owed on
+this key when a live-qualified probe exists**, and until then no aggregate the
+producer derived is read at all -- not even to report it. Same standing rule:
 consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
 restated: the analyzer also drives `evidence.OccupancyTracker` over every
 record and requires no invalid ownership event and an empty final buffer set.
@@ -1281,7 +1438,9 @@ traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
 A2, B6 and B7
-cannot become `present` in production. Offering any key without a typed A7
+cannot become `present` in production -- B6 and B7 because they have no
+verifier, A2 because the one it has is registered with `admits_present =
+false`. Offering any key without a typed A7
 verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
 also how a verifier that cannot establish its contract reports its precise
 admission gap; environment-side unavailability retains its specific
@@ -1300,14 +1459,20 @@ deliberately not made inside a single key's tranche; it is recorded here rather
 than left implicit in an admitting comment. Independent Spec review of the A3
 per-flow join raised it. A6 added five more gap strings that land there
 (`history_incomplete_gap`, `producer_loss_gap`, `obligation_bound_gap`,
-`connection_bound_gap`, `scope_text_gap`) and A5 four more
+`connection_bound_gap`, `scope_text_gap`), A5 four more
 (`health_uncovered_gap`, `no_component_gap`, `thread_bound_gap`,
-`extent_bound_gap`), so the repair is worth more than when it was first
+`extent_bound_gap`) and A2 four more (`qualification_gap`,
+`attempt_incomplete_gap`, `subject_scope_gap`, `source_bound_gap`), so the
+repair is worth more than when it was first
 recorded. **A5's case is the sharpest yet**: ADR-0027 states that missing
 component-health evidence is `unestablished`, and the mapping classes its
 refusal `invalid`. The gap string stays true and the verdict stays fail-closed,
 so nothing is admitted that should not be; what is wrong is the class and the
-text, for every verifier at once.
+text, for every verifier at once. A2 lands in the same place from a different
+direction: §3 says plainly that charged pages which cannot be armed are
+missing, which is unestablished, and every one of its four refusals is classed
+`invalid` by this mapping. It is the same one repair, still owed, and still not
+made inside one key's tranche.
 
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
@@ -2534,7 +2699,8 @@ mode-wide generator/deadline records,
 and complete per-row lifecycle reconciliation remain unimplemented;
 manifest/milestone capture and per-attempt verdict classification now run
 through the A7 store (above). A8 and A3 have registered typed production
-verifiers; registration is not capability. The strict FIN/EOF admission and its
+verifiers, as do A1, A4, A5 (both keys) and A6; A2 has one that admits nothing
+while §3's account/release probe is unqualified. Registration is not capability. The strict FIN/EOF admission and its
 collector descriptor exist but have never run against a live FIN row, so A3 is
 `unestablished` in practice under §8, and A3 admits each side from that
 producer's own export rather than from an independent observation of the wire.
