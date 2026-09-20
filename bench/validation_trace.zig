@@ -49,12 +49,19 @@
 //!
 //! Retained duplication, deliberate: the structural stream rules below
 //! (header placement, per-worker sequence continuity, CLOCK_MONOTONIC
-//! non-regression, snapshot pairing, terminal summary reconciliation) restate
-//! the rules `bench/evidence.zig`'s offline analyzer applies to the same
-//! export. That analyzer reads the whole file into memory and is an operator
-//! diagnostic; a verifier may not materialize an artifact, so the rules are
-//! reimplemented here under a bound rather than shared. This is a drift risk
-//! and is recorded as one in `bench/EVIDENCE.md`.
+//! non-regression, snapshot placement and pairing, terminal summary
+//! reconciliation) restate the rules `bench/evidence.zig`'s offline analyzer
+//! applies to the same export. That analyzer reads the whole file into memory
+//! and is an operator diagnostic; a verifier may not materialize an artifact,
+//! so the rules are reimplemented here under a bound rather than shared. This
+//! is a drift risk and is recorded as one in `bench/EVIDENCE.md`.
+//!
+//! One analyzer rule is deliberately not restated: the analyzer also drives
+//! `evidence.OccupancyTracker` over every record and requires no invalid
+//! ownership event and an empty final buffer set. That census is §2's arena
+//! headroom obligation, it allocates, and it is neither A1's nor A4's subject,
+//! so nothing here establishes it and nothing here should be read as having
+//! done so.
 const std = @import("std");
 const m = @import("validation_manifest.zig");
 const ev = @import("evidence");
