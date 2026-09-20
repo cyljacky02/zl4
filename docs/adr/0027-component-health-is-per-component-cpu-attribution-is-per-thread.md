@@ -303,8 +303,8 @@ complete publication envelope (ADR-0028). Current bootstrap coverage and its
 kernel-latency and noncadenced-capacity limits, plus the current producer-
 quiescence/final-witnessing candidate, are recorded in `bench/EVIDENCE.md`,
 "Contained collector bootstrap" and "Acquisition-owned stream lifecycle
-candidate". Arming builds actor rosters at `:1578-1596`, collector and auxiliary
-rosters at `:1629-1650`, and the declared row at `:1672-1675` before publishing it.
+candidate". Arming builds actor rosters at `:1589-1607`, collector and auxiliary
+rosters at `:1640-1661`, and the declared row at `:1683-1686` before publishing it.
 
 The positive claim: `bench/collect/actor_health.py:232-293` (`ProducerBinding`,
 including the row constructor at `:283`); `:424-466` intersects observations
@@ -322,17 +322,17 @@ re-anchor. `bench/collect/capture.py:522` configures the sampler period and
 poll loop at `:575`.
 
 The producer-to-component mapping: `bench/collect/actor_health.py:469-489`
-reads legacy producer identity; `bench/collect/runner.py:1002-1032` binds a
-producer to a thread of the declared component, and `:1035-1069` dispatches it.
+reads legacy producer identity; `bench/collect/runner.py:1013-1043` binds a
+producer to a thread of the declared component, and `:1046-1080` dispatches it.
 The current archive path binds metadata identity and selects the final receipt
-at `:1053-1059`; the nonreplacement A6 path selects that same receipt at
-`:1121-1125`. Replacement dispatch uses each actual receipt in
+at `:1064-1070`; the nonreplacement A6 path selects that same receipt at
+`:1132-1136`. Replacement dispatch uses each actual receipt in
 `bench/collect/incarnation_join.py`.
 `bench/collect/actor_health.py:658-742` (`decode_proxy_archive`) checks and
 reads the archive in bounded passes. The legacy path still consumes
-`live-journal.bin` at `bench/collect/runner.py:1060-1068`, frozen by the A6 read
-at `:1119`. Missing/retracted sources and coverage notes remain in
-`:1146-1186`. `bench/collect/actor_health.py:530` checks the actor's role;
+`live-journal.bin` at `bench/collect/runner.py:1071-1079`, frozen by the A6 read
+at `:1130`. Missing/retracted sources and coverage notes remain in
+`:1157-1197`. `bench/collect/actor_health.py:530` checks the actor's role;
 `:595-598` admits only a proxy with a declared cadence, and `:629-638` checks
 the version-2 echo, self-describing wait and bounded health frame.
 

@@ -267,8 +267,8 @@ spawn), `:579` (the in-loop `sample()`), `:597` (the `sample()` in
 `finally`); `:291-302` (`ProcSampler`, "Poll observations, not continuous
 coverage") and `:304` (`sample`).
 
-`bench/collect/runner.py:1672-1675` (the row window is `monotonic_ns() +
-lead_s`, width `measure_s`) and `:983` (requests are admitted only when
+`bench/collect/runner.py:1683-1686` (the row window is `monotonic_ns() +
+lead_s`, width `measure_s`) and `:994` (requests are admitted only when
 `begin_ns <= r["begin_ns"] < r["end_ns"] <= end_ns`).
 
 `bench/collect/intervals.py:155` (`classify`), `:222` (`resolve`, now the
@@ -283,7 +283,7 @@ all-known status, else `unestablished`). `bench/collect/intervals.py:867` and
 a shortfall at the row's end, by the `cover` helper at `:856-872`) with
 `:887-893` (the call that asks it per **component** rather than per
 assignment, which is ADR-0027's change), `bench/collect/joins.py:233` (its
-forwarding) and `bench/collect/runner.py:1902`
+forwarding) and `bench/collect/runner.py:1913`
 (`blockers = joined["gaps"] + runner_gaps`).
 
 `docs/research/2026-09-05-zero-copy-validation-contract.md` §2 (exclusive

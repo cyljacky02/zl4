@@ -234,7 +234,7 @@ mapping; `:96-103` validates the latter. `bench/collect/actor_health.py:35-67`
 contains the capacity constants/arithmetic, including `proxy_journal_bytes`.
 `bench/collect/runner.py:220-226` checks periods; `:294-306` budgets the actor
 and proxy allocations separately. `actor_argv` at `:580-612` passes actor
-controls. Arming carries cadence at `:1596` and collector absence at `:1654`.
+controls. Arming carries cadence at `:1607` and collector absence at `:1665`.
 The live header's actual capacity must also agree with the observed startup
 configuration and the plan's cohort before arming; the runner's
 `proxy_startup` performs that check.

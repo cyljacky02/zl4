@@ -950,19 +950,49 @@ process is `mismatched` rather than parsed as this attempt's.
 A1 reads the submitted opcode from each `send_selected` record and compares it
 against the row specification's declared `memlock.opcode`; a zero-copy
 submission is exactly one that took a notification slot, and a record claiming
-one without the other is `malformed`. A row that submitted the wrong opcode, or
-submitted zero-copy with zero-copy disabled, stays `present` and carries
-`harness.required_config_wrong` with field `opcode-identity`. A trace with no
-send selection at all establishes nothing and returns `unverifiable` with a
-stated gap rather than a vacuous pass. A4 re-derives the per-connection
-reference tally from the producer's own post-mutation counts, refuses a free at
-a nonzero count or any event for a generation already freed, and counts
-connections still holding references at worker stop under `gate.cleanup_5s`
-with field `connection-references-at-producer-stop` — that field names the
-end-of-history live set, not a measurement of the five-second bound itself.
+one without the other, or a slot index above the compiled layout, is
+`malformed`. Two complete negatives stay `present` and carry separate counts,
+both under `harness.required_config_wrong`: field `opcode-identity` when the
+row measured a different opcode cell than it declares, and field
+`config.zerocopy` when zero-copy was submitted on a row whose effective
+configuration disabled it. Both are `invalid` for the reason §4's B4 amendment
+gives: a precommitted value that was not in effect makes the row invalid. A
+trace with no send selection, and a zero-copy row whose trace holds no
+zero-copy submission, each return `unverifiable` with their own stated gap —
+the second case never armed the declared opcode cell and does not borrow the
+first's wording.
+
+A4 re-derives the per-connection reference tally from the producer's own
+post-mutation counts, refuses a free at a nonzero count, refuses any event for
+a generation already freed, and refuses a release or free that states no count.
+A trace holding no reference transition at all returns `unverifiable` with its
+own gap rather than passing vacuously. A4 does **not** judge teardown: a
+connection generation the trace never carries to `connection_free` is admitted
+evidence, not a gate violation. §8's teardown gate is stated against peer death
+and a five-second window, neither of which this artifact contains, and ADR-0006
+records that a connection with parked zero-copy chains legitimately waits for
+the kernel to release its pages; calling the end-of-history live set a
+violation would convert an expected condition into a non-supersedable product
+failure. Teardown is judged from the collector's own teardown evidence (§4, A6).
+
+Both verifiers check §3's rule that a cancellation completion names its exact
+target: a `cancel_completed` record carrying no `target_user_data` or no
+cause sequence is counted by the replay itself, and that count is reconciled
+against the producer's own `uncorrelated_cancels` tally — equal when nothing
+was dropped, a lower bound otherwise. A retained summary claiming fewer than
+the retained history shows is `malformed`; a genuine uncorrelated cancel stays
+`present` and carries `evidence.malformed` with field `uncorrelated-cancels`.
+
 Neither verifier observes the kernel: both replay the proxy's own record of
 what it submitted and what it believed its own reference count to be, so a
-uniformly wrong producer is not caught, only a self-contradicting one.
+uniformly wrong producer is not caught, only a self-contradicting one. Neither
+establishes §3's rule that a notification owed by a completed zero-copy
+submission is observed and released before its slot or buffer is reused — the
+replay reads the reference tally and the opcode and never pairs a notification
+with the slot or buffer it owed — and neither establishes §3's separate
+obligation to prove that slots above index 3 were used in an eight-slot row.
+Page charging and buffer-ownership headroom (§2, §3, A2) are separate
+obligations with their own evidence.
 
 The structural stream rules in `bench/validation_trace.zig` (header placement,
 per-worker sequence continuity, MONOTONIC non-regression, snapshot pairing,

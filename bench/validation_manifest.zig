@@ -1304,7 +1304,8 @@ pub const VerifyOutcome = struct {
     admission_gap: ?[]const u8 = null,
     fin_failures: u64 = 0,
     /// Producer-level failures the evidence reports about itself (an aborted
-    /// generator run), as distinct from a stream that failed its contract.
+    /// generator run, a worker that failed its own initialization), as
+    /// distinct from a stream or connection that failed its contract.
     generator_failures: u64 = 0,
     /// A8 only: the exact `integrity-failures` count read from the footer.
     integrity_failures: ?u64 = null,
@@ -1319,13 +1320,13 @@ pub const VerifyOutcome = struct {
     /// the corrupt-bytes gate independently of their non-completion flag.
     deadline_violations: u64 = 0,
     /// A1 only: zero-copy submissions whose opcode was not the row's declared
-    /// opcode, plus submissions that contradict the row's zero-copy setting.
+    /// opcode, so the row measured a different opcode cell than it declares.
     opcode_violations: u64 = 0,
-    /// A4 only: connection generations that still held references when the
-    /// producer stopped, or that it never freed.
-    unretired_connections: u64 = 0,
-    /// A1/A4: cancellation completions the producer could not correlate to a
-    /// target (§3). The retained history is defective, not merely late.
+    /// A1 only: submissions that contradict the row's zero-copy setting, so
+    /// the row's required configuration was not in effect (§4, B4).
+    config_violations: u64 = 0,
+    /// A1/A4: cancellation completions carrying no target `user_data` (§3).
+    /// The retained history is defective, not merely late.
     uncorrelated_cancels: u64 = 0,
 };
 
@@ -1665,12 +1666,13 @@ fn assessWith(
                     // alone cannot establish an attributed product failure.
                     .{ outcome.deadline_violations, ReasonCode.evidence_cpu_attribution_missing, "deadline-violation" },
                     .{ outcome.generator_failures, ReasonCode.evidence_generator_failure, "producer-failure" },
+                    // The row measured a different opcode cell than the one
+                    // its specification declares, or ran without the
+                    // configuration it required: §4's B4 amendment classes a
+                    // precommitted value that was not in effect `invalid`.
                     .{ outcome.opcode_violations, ReasonCode.harness_required_config_wrong, "opcode-identity" },
+                    .{ outcome.config_violations, ReasonCode.harness_required_config_wrong, "config.zerocopy" },
                     .{ outcome.uncorrelated_cancels, ReasonCode.evidence_malformed, "uncorrelated-cancels" },
-                    // §8 teardown: references still owed by a connection when
-                    // the producer stopped. This is the end-of-history live
-                    // set, not a measurement of the five-second bound itself.
-                    .{ outcome.unretired_connections, ReasonCode.gate_cleanup_5s, "connection-references-at-producer-stop" },
                 };
                 inline for (observations) |observation| if (observation[0] != 0) try reasons.append(allocator, reason(observation[1], .{ .evidence_key = key, .actor_id = subject, .artifact = artifact.ref.path, .field = observation[2], .count = observation[0] }));
             },

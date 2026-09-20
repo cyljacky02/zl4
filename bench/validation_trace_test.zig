@@ -104,12 +104,31 @@ fn countFor(result: m.Result, code: m.ReasonCode, field: []const u8) ?u64 {
 }
 
 /// Build one export through the producer's own serializer. `capacity` below
-/// the event count is how the real recorder reports overflow.
+/// the event count is how the real recorder reports overflow. `cancel_at`
+/// routes one record through `cancelCompleted`, the producer's own
+/// correlation seam, so the retained tally is the recorder's and not the
+/// fixture's.
+const Cancel = struct { index: usize, correlated: bool };
+
 fn export_(arena: std.mem.Allocator, events: []const ev.Event, run_id: ?ev.RunId, capacity: usize) ![]const u8 {
+    return exportWithCancel(arena, events, run_id, capacity, null);
+}
+
+fn exportWithCancel(arena: std.mem.Allocator, events: []const ev.Event, run_id: ?ev.RunId, capacity: usize, cancel: ?Cancel) ![]const u8 {
     const storage = try arena.alloc(ev.Record, capacity);
     var recorder = ev.Recorder.init(0, storage);
     recorder.run_id = run_id;
-    for (events, 0..) |event, i| _ = recorder.record(1_000 + @as(u64, i), event);
+    for (events, 0..) |event, i| {
+        const ns = 1_000 + @as(u64, i);
+        if (cancel != null and cancel.?.index == i) {
+            _ = recorder.cancelCompleted(ns, if (cancel.?.correlated)
+                .{ .submission_sequence = @as(u64, i), .target = .{ .target_user_data = 77, .connection = 0, .generation = 1, .direction = 0, .slot = 0 } }
+            else
+                null, 0, 0);
+            continue;
+        }
+        _ = recorder.record(ns, event);
+    }
     var w: std.Io.Writer.Allocating = .init(arena);
     try recorder.serialize(&w.writer);
     return w.written();
@@ -181,7 +200,6 @@ test "A1 reads the submitted opcode, never the row's label" {
         .{ .name = "declared send_zc, submitted send_zc", .contender = .zc4, .opcode = .send_zc, .slot = 0, .violations = 0, .classification = .pass },
         .{ .name = "declared send_zc, submitted sendmsg_zc", .contender = .zc4, .opcode = .sendmsg_zc, .slot = 0, .violations = 1, .classification = .invalid },
         .{ .name = "zero-copy off, copied send", .contender = .off4, .opcode = .send, .slot = null, .violations = 0, .classification = .pass },
-        .{ .name = "zero-copy off, zero-copy submitted anyway", .contender = .off4, .opcode = .send_zc, .slot = 0, .violations = 1, .classification = .invalid },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -195,8 +213,94 @@ test "A1 reads the submitted opcode, never the row's label" {
         // carries its count rather than disappearing.
         try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
         try std.testing.expectEqual(case.violations, countFor(c.result, .harness_required_config_wrong, "opcode-identity") orelse 0);
+        try std.testing.expectEqual(@as(?u64, null), countFor(c.result, .harness_required_config_wrong, "config.zerocopy"));
         try std.testing.expectEqual(case.classification, c.result.classification);
     }
+}
+
+test "A1 separates a mislabelled opcode cell from a configuration that was not in effect" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    // The row disabled zero-copy and the proxy submitted it anyway: the
+    // required configuration was not in effect, which is a different finding
+    // from measuring the wrong opcode cell.
+    var s = try Scenario.init(arena, &slugs, .off4, try clean(arena, .send_zc, 0));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
+    try std.testing.expectEqual(@as(u64, 1), countFor(c.result, .harness_required_config_wrong, "config.zerocopy") orelse 0);
+    try std.testing.expectEqual(@as(?u64, null), countFor(c.result, .harness_required_config_wrong, "opcode-identity"));
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+}
+
+test "a zero-copy row whose trace holds no zero-copy submission never armed the case" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    // Every send copied on a row that enabled zero-copy. Saying "no send
+    // selection" here would be factually false, so the gap is its own.
+    var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send, null));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.unverifiable, entryFor(c.result, .a1_opcode_identity).state);
+    var named = false;
+    for (c.result.reasons) |r| if (r.detail.actual) |g| {
+        named = named or std.mem.eql(u8, g, trace.no_zero_copy_send_gap);
+    };
+    try std.testing.expect(named);
+    // The lifecycle beside it is complete, so A4 is unaffected.
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
+}
+
+test "A4 refuses a trace that records no reference transition" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    const silent = [_]ev.Event{
+        .{ .kind = .worker_ready },
+        .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
+        .{ .kind = .worker_stopped },
+    };
+    var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, &silent, proxy_run_id, 16));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.unverifiable, entryFor(c.result, .a4_transition_refcount).state);
+    // A1 read a real submission from the same trace and is unaffected.
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a1_opcode_identity).state);
+    var named = false;
+    for (c.result.reasons) |r| if (r.detail.actual) |g| {
+        named = named or std.mem.eql(u8, g, trace.no_connection_gap);
+    };
+    try std.testing.expect(named);
+}
+
+test "a cancellation completion must name the exact target it cancelled" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slugs: [128]u8 = undefined;
+    // The producer's own recorder tallies this when it cannot correlate a
+    // cancel completion; the replay finds the same record and the two must
+    // agree. Read from the history, not only from the summary.
+    const events = sendLifecycle(.send_zc, 0);
+    var s = try Scenario.init(arena, &slugs, .zc4, try exportWithCancel(arena, &events, proxy_run_id, 16, .{ .index = 4, .correlated = false }));
+    const c = try s.classify();
+    try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
+    try std.testing.expectEqual(@as(u64, 1), countFor(c.result, .evidence_malformed, "uncorrelated-cancels") orelse 0);
+    try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
+
+    // A correlated completion names its target and the submission it answers.
+    var ok = try Scenario.init(arena, &slugs, .zc4, try exportWithCancel(arena, &events, proxy_run_id, 16, .{ .index = 4, .correlated = true }));
+    const clear = try ok.classify();
+    try std.testing.expectEqual(m.Classification.pass, clear.result.classification);
+
+    // A summary that understates what the retained history shows is a record
+    // disagreeing with itself.
+    var forged = try Scenario.init(arena, &slugs, .zc4, try exportWithCancel(arena, &events, proxy_run_id, 16, .{ .index = 4, .correlated = false }));
+    forged.wire(try replaceOnce(arena, forged.artifacts[Scenario.worker].content, "\"uncorrelated_cancels\":1,\"loss_free\":false", "\"uncorrelated_cancels\":0,\"loss_free\":true"));
+    const lying = try forged.classify();
+    try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(lying.result, .a4_transition_refcount).state);
 }
 
 test "A1 refuses a trace that observed no send it could read an opcode from" {
@@ -224,8 +328,13 @@ test "A1 refuses a trace that observed no send it could read an opcode from" {
     try std.testing.expect(named);
 }
 
-test "A4 counts connections that still owed references when the worker stopped" {
-    const Case = struct { name: []const u8, events: []const ev.Event, unretired: u64 };
+test "A4 admits an open connection history without judging teardown" {
+    // ADR-0006: a connection with parked zero-copy chains legitimately waits
+    // for the kernel to release its pages, and this artifact contains neither
+    // a peer death nor the five-second window §8's teardown gate is stated
+    // against. An end-of-history live set is therefore admitted evidence, not
+    // a product failure; teardown is judged from the collector's own evidence.
+    const Case = struct { name: []const u8, events: []const ev.Event };
     const never_freed = [_]ev.Event{
         .{ .kind = .worker_ready },
         .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
@@ -236,16 +345,15 @@ test "A4 counts connections that still owed references when the worker stopped" 
         .{ .kind = .worker_ready },
         .{ .kind = .reference_acquired, .connection = 0, .generation = 1, .refs = 1 },
         .{ .kind = .send_selected, .opcode = .send_zc, .connection = 0, .generation = 1, .direction = 0, .slot = 0, .refs = 1 },
-        // The pool hands index 0 out again without the prior generation ever
-        // reaching `connection_free`.
+        // The pool hands index 0 out again under a fresh generation.
         .{ .kind = .reference_acquired, .connection = 0, .generation = 2, .refs = 1 },
         .{ .kind = .reference_released, .connection = 0, .generation = 2, .refs = 0 },
         .{ .kind = .connection_free, .connection = 0, .generation = 2, .refs = 0 },
         .{ .kind = .worker_stopped },
     };
     const cases = [_]Case{
-        .{ .name = "never freed", .events = &never_freed, .unretired = 1 },
-        .{ .name = "index reused before release", .events = &reused_index, .unretired = 1 },
+        .{ .name = "never freed", .events = &never_freed },
+        .{ .name = "index reused under a fresh generation", .events = &reused_index },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -256,8 +364,41 @@ test "A4 counts connections that still owed references when the worker stopped" 
         const c = try s.classify();
         errdefer std.debug.print("lifecycle case: {s}\n", .{case.name});
         try std.testing.expectEqual(m.EvidenceState.present, entryFor(c.result, .a4_transition_refcount).state);
-        try std.testing.expectEqual(case.unretired, countFor(c.result, .gate_cleanup_5s, "connection-references-at-producer-stop") orelse 0);
-        try std.testing.expectEqual(m.Classification.failed, c.result.classification);
+        try std.testing.expectEqual(m.Classification.pass, c.result.classification);
+        for (c.result.reasons) |r| try std.testing.expect(r.code != .gate_cleanup_5s);
+    }
+}
+
+test "the snapshot topology is the producer's own" {
+    const Case = struct { name: []const u8, text: []const u8 };
+    // `src/evidence.zig` publishes a snapshot immediately before the event
+    // that references it, a setup snapshot only for a setup attempt and the
+    // exit snapshot only in the last slot, each at most once.
+    const setup_for_exit = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":2,\"purpose\":\"setup\"}}\n";
+    const exit_in_setup_slot = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":0,\"purpose\":\"exit\"}}\n";
+    const exit_snapshot = "{\"kind\":\"snapshot\",\"snapshot\":{\"worker\":0,\"id\":2,\"purpose\":\"exit\"}}\n";
+    const cases = [_]Case{
+        .{ .name = "a setup snapshot answering a terminal event", .text = setup_for_exit },
+        .{ .name = "an exit snapshot in a setup slot", .text = exit_in_setup_slot },
+        .{ .name = "the same slot published twice", .text = exit_snapshot ++ exit_snapshot },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var slugs: [128]u8 = undefined;
+        var s = try Scenario.init(arena, &slugs, .zc4, try clean(arena, .send_zc, 0));
+        // Attach the snapshot to the terminal `worker_stopped` record, which
+        // is the only event in this fixture that may reference one.
+        const stopped = "{\"kind\":\"event\",\"record\":{\"worker\":0,\"sequence\":10,\"monotonic_ns\":1009,\"event\":{\"kind\":\"worker_stopped\",\"snapshot_id\":null";
+        const text = try replaceOnce(arena, s.artifacts[Scenario.worker].content, stopped,
+            try std.mem.concat(arena, u8, &.{ case.text, stopped[0 .. stopped.len - 4], "2" }));
+        s.wire(text);
+        const c = try s.classify();
+        errdefer std.debug.print("snapshot case: {s}\n", .{case.name});
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
+        try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
     }
 }
 
@@ -346,7 +487,10 @@ test "A1 and A4 reject a trace that contradicts its own producer" {
         var s = try Scenario.init(arena, &slugs, .zc4, try export_(arena, case.events, proxy_run_id, 16));
         const c = try s.classify();
         errdefer std.debug.print("contradiction: {s}\n", .{case.name});
+        // Both keys replay the same history, so a contradiction in it refuses
+        // both; neither may admit what the other rejected.
         try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
         try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
     }
 }
@@ -372,6 +516,7 @@ test "A1 and A4 reject a stream mutated after its producer wrote it" {
         const c = try s.classify();
         errdefer std.debug.print("mutation: {s}\n", .{mutation.name});
         try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a1_opcode_identity).state);
+        try std.testing.expectEqual(m.EvidenceState.malformed, entryFor(c.result, .a4_transition_refcount).state);
         try std.testing.expectEqual(m.Classification.invalid, c.result.classification);
     }
 }
