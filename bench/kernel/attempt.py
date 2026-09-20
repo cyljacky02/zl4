@@ -8,6 +8,7 @@ https://github.com/torvalds/linux/blob/v6.17/tools/perf/util/evlist.h
 An ACK witnesses command processing, NOT successful kernel probe coverage.
 """
 import hashlib
+import copy
 import json
 import os
 from pathlib import Path
@@ -18,9 +19,7 @@ import time
 import secrets
 import re
 from dataclasses import dataclass, field
-from enum import Enum
-import copy
-from contextlib import contextmanager
+from kernel_snapshot import CauseKind, classify, publication_lock, read_terminal, export_snapshot
 
 import ledger
 import normalize
@@ -545,18 +544,6 @@ def supervise(archive, command, child_command, expected, record, budget,
     return record
 
 
-class CauseKind(str, Enum):
-    IMPLEMENTATION = 'implementation_defect'
-    OBSERVATION = 'observation_incomplete'
-    CLEANUP = 'cleanup_incomplete'
-    ENVIRONMENT = 'environment_blocked'
-    QUALIFICATION = 'qualification_missing'
-    CHILD_IMAGE = 'child_image_unavailable'
-    CHILD_QUALIFICATION = 'child_qualification_missing'
-    LAUNCH = 'child_launch_unavailable'
-    GATE = 'gate_violation'
-
-
 @dataclass(frozen=True)
 class AttemptIdentity:
     nonce: str
@@ -624,7 +611,7 @@ def run_selftest_attempt(archive, args, candidate, command, mapping, planned):
               child_binding='fresh-nonce-required',
               input=candidate['_child'],
               collector_sources={name: file_identity(Path(__file__).parent / name)['sha256']
-                  for name in ('attempt.py', 'collect.py', 'normalize.py', 'ledger.py', 'processes.py')},
+                  for name in ('attempt.py', 'kernel_snapshot.py', 'collect.py', 'normalize.py', 'ledger.py', 'processes.py')},
               runtime_build_id=candidate['build_id'])
     supervise(archive, command, [args.selftest_child, '--selftest', '--wait-start',
                                   '--attempt-nonce', nonce],
@@ -728,66 +715,6 @@ def sync_directory(root):
             os.fsync(fd)
         finally:
             os.close(fd)
-
-
-def classify(causes):
-    invalid = {CauseKind.IMPLEMENTATION.value, CauseKind.OBSERVATION.value, CauseKind.CLEANUP.value}
-    kinds = {c['kind'] for c in causes}
-    require(kinds <= {k.value for k in CauseKind}, 'unknown typed attempt cause', OBS)
-    unestablished = {CauseKind.ENVIRONMENT.value, CauseKind.QUALIFICATION.value,
-                     CauseKind.CHILD_IMAGE.value, CauseKind.CHILD_QUALIFICATION.value,
-                     CauseKind.LAUNCH.value}
-    return ('invalid' if kinds & invalid else 'unestablished' if kinds & unestablished else 'failed' if
-        CauseKind.GATE.value in kinds else 'unestablished')
-
-
-@contextmanager
-def publication_lock(root, create=False):
-    """Stable OS lock inode; never unlink it. Readers fail closed without waiting.
-
-    Separate opens also conflict within a process. Windows uses the same exclusive
-    byte lock for readers and writers; POSIX uses flock, not process-owned lockf.
-    """
-    flags = os.O_RDWR | (os.O_CREAT if create else 0)
-    fd = os.open(root / 'terminal.lock', flags, 0o600)
-    try:
-        if os.name == 'posix':
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        elif os.name == 'nt':
-            import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            raise OSError('terminal publication locking unavailable')
-        # Closing the descriptor releases either OS lock, even on exceptions.
-        yield
-    finally:
-        os.close(fd)
-
-
-def read_terminal(root):
-    """Hash-bound terminal authority, excluding pending or in-flight publication."""
-    root = Path(root)
-    try:
-        with publication_lock(root):
-            require(not (root / 'terminal.pending').exists(), 'publication pending', OBS)
-            terminal = json.loads((root / 'terminal.json').read_bytes())
-            material = (root / 'attempt-material.json').read_bytes()
-            require(sha(material) == terminal['material_sha256'], 'terminal material changed', OBS)
-            evidence = json.loads(material)
-            require(evidence['attempt_nonce'] == terminal['attempt_nonce'], 'terminal identity mismatch', OBS)
-            require(terminal['version'] == 1 and terminal['status'] == classify(evidence['causes']) and
-                    terminal['causes'] == evidence['causes'] and terminal['live_qualified'] is False and
-                    terminal['acceptance'] == 'not-established' and
-                    terminal['attempt_complete'] is (not evidence['causes'] and
-                                                      evidence.get('child_reconciled') is True),
-                    'terminal classification contradicts evidence', OBS)
-            for name, digest in evidence['artifacts'].items():
-                require(Path(name).name == name and sha((root / name).read_bytes()) == digest,
-                        'terminal evidence changed: ' + name, OBS)
-            return terminal
-    except (OSError, ValueError, TypeError, KeyError, Blocked):
-        return {'status': 'incomplete', 'attempt_complete': False}
 
 
 def finalize(archive, context, cleanup_errors):

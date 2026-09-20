@@ -8,6 +8,8 @@ import unittest
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 
 from attempt_store import AttemptId
 from runner import (validate, artifact_metadata, rr_generator_ids, actor_argv,
@@ -824,7 +826,19 @@ class RunnerContractTests(unittest.TestCase):
                 self.assertIn(names[-1], str(partial.exception))
                 self.assertEqual(partial.exception.detail["collector"], "b7.kernel_identity")
             (archive / names[-1]).write_bytes(b"{}\n")
+            formats = ['owned_a.format', 'owned_z.format']
+            for name in reversed(formats):
+                (archive / name).write_bytes(b'kernel format\n')
+            (archive / 'not-a-format').write_bytes(b'ignored')
             descriptor = b7_kernel_identity_descriptor(output, plan, attempt, required, osrelease)
+            self.assertEqual([ref['path'] for ref in descriptor['formats']],
+                             ['raw/' + A2_ARCHIVE + '__' + name for name in formats])
+            for ref in descriptor['formats']:
+                self.assertEqual(ref['evidence_keys'], [])
+                self.assertEqual(ref['producer_actor_id'], 'collector')
+                self.assertEqual(ref['subject_actor_ids'], ['collector'])
+                self.assertEqual(ref['clock_domain'], 'none')
+                self.assertEqual(ref['bytes'], len(b'kernel format\n'))
             self.assertEqual(descriptor["schema"], "zl4-b7-kernel-identity")
             self.assertEqual(descriptor["attempt"], attempt.as_dict())
             # The release is this collector's own read, retained once.
@@ -847,7 +861,7 @@ class RunnerContractTests(unittest.TestCase):
             # profile's own source mode required one.
             self.assertIsNone(descriptor[B7_VENDOR_AUDIT[0]])
             self.assertEqual(set(descriptor) - {"schema", "schema_version", "attempt"},
-                             set(fields) | {"kernel_release", B7_VENDOR_AUDIT[0]})
+                             set(fields) | {"kernel_release", B7_VENDOR_AUDIT[0], "formats"})
             # Nothing about the kernel is asserted by the file itself: no
             # release string, tag, build ID or source mode is copied into it.
             for derived in ("uname", "build_id", "source_identity", "source_mode", "tag", "6.17"):
@@ -895,12 +909,17 @@ class RunnerContractTests(unittest.TestCase):
             source.mkdir()
             with self.assertRaises(Blocker):
                 retain_kernel_attempt(source, destination)
+            # A lock alone supplies no terminal authority.
             (source / KERNEL_ATTEMPT_LOCK).write_bytes(b"")
-            with self.assertRaises(Blocker) as lock_only:
+            with self.assertRaises(Blocker):
                 retain_kernel_attempt(source, destination)
-            self.assertIn("no files", str(lock_only.exception))
-            for name in ("terminal.json", "attempt-material.json", "profile.json", "runtime-notes"):
-                (source / name).write_bytes(name.encode() + b"\x00\x90\n")
+            source = root / "published"
+            # The producer owns its import namespace: kernel/collect.py and
+            # collect/ must never alias each other.
+            subprocess.run([sys.executable, '-B', '-c',
+                "from pathlib import Path; import sys,attempt; from test_snapshot import published; "
+                "published(Path(sys.argv[1]), attempt.CauseKind.GATE)", str(source)],
+                cwd=Path(__file__).parents[1] / 'kernel', check=True, timeout=10)
             (source / KERNEL_ATTEMPT_PENDING).write_bytes(b"{}")
             with self.assertRaises(Blocker) as pending:
                 retain_kernel_attempt(source, destination)
@@ -913,13 +932,13 @@ class RunnerContractTests(unittest.TestCase):
             (source / "nested").rmdir()
             self.assertFalse(destination.exists())
             copied = retain_kernel_attempt(source, destination)
-            self.assertEqual(copied, ["attempt-material.json", "profile.json", "runtime-notes", "terminal.json"])
+            self.assertEqual(copied, ["attempt-envelope.json", "attempt-material.json", "payload", "terminal.json"])
             self.assertEqual(sorted(p.name for p in destination.iterdir()), copied)
             for name in copied:
                 self.assertEqual((destination / name).read_bytes(), (source / name).read_bytes())
             self.assertFalse((destination / KERNEL_ATTEMPT_LOCK).exists())
             # Never into an existing directory: a second retention is a defect.
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(Blocker):
                 retain_kernel_attempt(source, destination)
 
     def test_b6_descriptor_names_each_subject_s_own_attestation_chain(self):

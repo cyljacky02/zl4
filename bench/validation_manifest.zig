@@ -1674,23 +1674,12 @@ fn verifyA8Reader(input: VerifyInput, reader: *artifact_reader.Reader) VerifyOut
 /// chain is therefore refused with `authentication_gap` after everything else
 /// has passed, and `present` is unreachable.
 ///
-/// B7 is registered `admits_present = true`, and that too is a statement
-/// about the evidence. `validation_b7.zig` replays the kernel accounting
-/// attempt's own identity chain -- the reviewed profile, the running kernel's
-/// GNU build ID parsed out of the archived `/sys/kernel/notes`, the archived
-/// boot ID against the arming host, the hash-bound config and audits, every
-/// installed probe against the reviewed definition it was generated from and
-/// the tracefs format the kernel created for it -- and then anchors the
-/// profile's digest in its own reviewed registry, `reviewed_kernels`. Section
-/// 6's B7 ruling admits an exact upstream or source-identifiable kernel
-/// directly and a vendor kernel through its audit, so a positive is honestly
-/// reachable through evidence and the registry records that. **The registry
-/// is empty**: no kernel has been reviewed for Task 4, so every real artifact
-/// is refused with `profile_unreviewed_gap` today, and
-/// `validation_b7_test.zig` asserts that the production `verify` does so.
-/// Registering it `false` instead would report `positive verifier not
-/// implemented` for a verifier that is implemented, which is the untrue
-/// reason the C1 repair exists to prevent.
+/// B7 has no reviewed production kernel anchor yet. Its verifier still runs
+/// and reports its specific refusal, but persisted results must not claim
+/// `present` merely by naming it: verifyResult does not replay artifacts.
+/// Keep this independent guard false until kernel qualification is reviewed.
+/// assessWith only replaces a returned positive when this flag is false;
+/// existing refusals and their gap classes are preserved.
 pub const production_verifiers = [_]Verifier{
     .{ .key = .a8_payload_verification, .name = "a8.payload_verification", .version = 1, .verify = &verifyA8 },
     .{ .key = .a3_fin_eof, .name = "a3.fin_eof", .version = 2, .verify = &@import("validation_fin.zig").verify, .requires_context = true },
@@ -1701,7 +1690,7 @@ pub const production_verifiers = [_]Verifier{
     .{ .key = .a5_component_health, .name = "a5.component_health", .version = 1, .verify = &@import("validation_a5.zig").verifyComponentHealth, .requires_context = true },
     .{ .key = .a2_charged_pages, .name = "a2.charged_pages", .version = 1, .verify = &@import("validation_a2.zig").verify, .requires_context = true, .admits_present = false },
     .{ .key = .b6_creator_attestation, .name = "b6.creator_attestation", .version = 1, .verify = &@import("validation_b6.zig").verify, .requires_context = true, .admits_present = false },
-    .{ .key = .b7_kernel_source_identity, .name = "b7.kernel_source_identity", .version = 1, .verify = &@import("validation_b7.zig").verify, .requires_context = true },
+    .{ .key = .b7_kernel_source_identity, .name = "b7.kernel_source_identity", .version = 1, .verify = &@import("validation_b7.zig").verify, .requires_context = true, .admits_present = false },
 };
 
 fn findVerifier(verifiers: []const Verifier, key: EvidenceKey) ?Verifier {
@@ -2867,6 +2856,8 @@ test "every gap a production verifier can refuse with carries the class the cont
         .{ .gap = b7.build_identity_gap, .class = .unestablished },
         .{ .gap = b7.boot_scope_gap, .class = .unestablished },
         .{ .gap = b7.cell_mismatch_gap, .class = .unestablished },
+        .{ .gap = b7.attach_name_bound_gap, .class = .analyzer_limit },
+        .{ .gap = b7.vendor_audit_gap, .class = .unestablished },
         .{ .gap = b7.accounting_site_gap, .class = .unestablished },
         // A fixed bound, table or encoding in this analyzer. The evidence may
         // be perfect; what is defective is the reader, so the repo's own
@@ -2938,14 +2929,14 @@ test "every gap a production verifier can refuse with carries the class the cont
             }
         }
     }
-    try t.expectEqual(@as(usize, 43), declared);
-    try t.expectEqual(@as(usize, 26), counts.get(.unestablished));
-    try t.expectEqual(@as(usize, 14), counts.get(.analyzer_limit));
+    try t.expectEqual(@as(usize, 45), declared);
+    try t.expectEqual(@as(usize, 27), counts.get(.unestablished));
+    try t.expectEqual(@as(usize, 15), counts.get(.analyzer_limit));
     try t.expectEqual(@as(usize, 2), counts.get(.retained_incomplete));
     try t.expectEqual(@as(usize, 3), counts.get(.row_spec_incoherent));
-    // 43 gap constants declared across the seven verifiers, plus the two this
+    // 45 gap constants declared across the seven verifiers, plus the two this
     // module owns and every verifier shares.
-    try t.expectEqual(@as(usize, 45), cases.len);
+    try t.expectEqual(@as(usize, 47), cases.len);
     // Only `unestablished` may lower a row out of `invalid`; the other three
     // stay invalid, so no reclassification here can soften a defective row.
     try t.expectEqual(ReasonCode.evidence_admission_refused, refusalCode(.unestablished));
@@ -3705,6 +3696,35 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     try t.expectEqual(@as(usize, 2), milestones[4].raw_artifacts.?.len);
     try t.expectEqual(@as(u64, 2_004), milestones[4].boottime_ns);
     try t.expectError(error.MalformedArtifact, parseMilestonesLeaky(arena.allocator(), s.milestones_bytes[0 .. s.milestones_bytes.len - 1]));
+}
+
+test "B7 persisted presence is refused without a reviewed production anchor" {
+    var slugs: [128]u8 = undefined;
+    const bins = fixtures.binaries(4);
+    var s = try Scenario.init(t.allocator, &slugs, &bins, fixtures.a8Text("0"));
+    defer s.deinit(t.allocator);
+    const classified = try classifyAttempt(t.allocator, s.input());
+    defer classified.deinit(t.allocator);
+    try verifyResult(classified.result);
+
+    var forged = classified.result;
+    const entries = [_]EvidenceEntry{.{
+        .key = .b7_kernel_source_identity,
+        .subject_actor_id = "proxy",
+        .producer_actor_id = "collector",
+        .state = .present,
+        .verifier = "b7.kernel_source_identity",
+        .verifier_version = 1,
+        .artifact = "raw/b7-kernel-identity.json",
+    }};
+    forged.evidence = &entries;
+    try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged));
+    var buffer: [32768]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeJson(forged, &writer);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectError(error.ReservedEvidenceMarkedPresent, parseResultLeaky(arena.allocator(), writer.buffered()));
 }
 
 test "result corrections require nonblank defect and correction and survive classification and JSON" {

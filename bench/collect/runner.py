@@ -23,6 +23,7 @@ configuration) and say nothing about production defaults or pending pins.
 import argparse
 from functools import partial
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -56,6 +57,13 @@ from live_journal import read as read_live, lifecycle as live_lifecycle
 from host_reference import HmacSigner, verify as verify_reference, _unique_object
 from reference_session import prepare, request_attestation
 from rr_source import rr_requests
+
+# Load the producer's dependency-free boundary by file identity, not sys.path:
+# kernel/collect.py must never alias the collector's collect package (or vice versa).
+_kernel_spec = importlib.util.spec_from_file_location(
+    'zl4_kernel_snapshot', Path(__file__).parents[1] / 'kernel' / 'kernel_snapshot.py')
+_kernel_snapshot = importlib.util.module_from_spec(_kernel_spec)
+_kernel_spec.loader.exec_module(_kernel_snapshot)
 
 PLAN_SCHEMA = "zl4-acquisition-plan"
 PLAN_VERSION = 7
@@ -1159,44 +1167,13 @@ def a2_accounting_descriptor(output, plan, attempt, required_evidence):
 
 
 def retain_kernel_attempt(source, destination):
-    """Copy a `bench/kernel` archive's frozen files under the acquisition output.
-
-    The archive is flat and already published by its own tool; this copies its
-    regular files byte for byte and nothing else. A `terminal.pending` marker
-    is an archive whose terminal was never durably published, and a
-    subdirectory or symlink is not a shape `attempt.finalize` writes, so each
-    is refused rather than retained as if it were the attempt's evidence. The
-    publication lock inode carries nothing and is not copied.
-    """
-    source = Path(source)
-    if not source.is_dir():
+    """Retain only a producer-validated snapshot under its publication lease."""
+    try:
+        return _kernel_snapshot.export_snapshot(source, destination)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         raise Blocker("zl4.issue77.harness.collector_not_armed",
-                      "the plan names a kernel attempt that is not a directory", path=str(source))
-    if (source / KERNEL_ATTEMPT_PENDING).exists():
-        raise Blocker("zl4.issue77.harness.collector_not_armed",
-                      "the named kernel attempt's terminal publication is pending", path=str(source))
-    entries = sorted(source.iterdir(), key=lambda p: p.name)
-    files = [p for p in entries if p.name != KERNEL_ATTEMPT_LOCK]
-    if not files:
-        raise Blocker("zl4.issue77.harness.collector_not_armed",
-                      "the named kernel attempt retained no files", path=str(source))
-    for path in files:
-        if path.is_symlink() or not path.is_file():
-            raise Blocker("zl4.issue77.harness.collector_not_armed",
-                          "a kernel attempt archive holds only regular files", path=str(path))
-    destination = Path(destination)
-    destination.mkdir(mode=0o700, exist_ok=False)
-    for path in files:
-        with path.open("rb") as reader, (destination / path.name).open("xb") as writer:
-            while True:
-                block = reader.read(1 << 20)
-                if not block:
-                    break
-                writer.write(block)
-            writer.flush()
-            os.fsync(writer.fileno())
-    capture.sync_directory(destination)
-    return [p.name for p in files]
+                      "kernel attempt snapshot unavailable: " + str(exc),
+                      collector="kernel.attempt", path=str(source)) from exc
 
 
 def b7_subjects(required_evidence):
@@ -1265,6 +1242,9 @@ def b7_kernel_identity_descriptor(output, plan, attempt, required_evidence, osre
         descriptor[field] = ref(Path(A2_ARCHIVE) / name)
     field, name = B7_VENDOR_AUDIT
     descriptor[field] = ref(Path(A2_ARCHIVE) / name) if (archive / name).is_file() else None
+    descriptor['formats'] = [ref(Path(A2_ARCHIVE) / path.name)
+                             for path in sorted(archive.glob('*.format'))
+                             if path.is_file() and not path.is_symlink()]
     return descriptor
 
 
@@ -1823,10 +1803,6 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
     capture.sync_directory(output.parent)
     capture.durable_json(output / "acquisition-plan.json", plan)
     capture.durable_json(output / "attempt-envelope.json", envelope.observation())
-    if plan.get("kernel_attempt") is not None:
-        # Before any actor exists: the archive is already frozen by its own
-        # tool, and retaining it first means the raw freeze cannot race it.
-        retain_kernel_attempt(plan["kernel_attempt"], output / A2_ARCHIVE)
     validation = plan["validation"]
     operation = plan.get("operation", "capture")
     original_affinity = os.sched_getaffinity(0)
@@ -2447,6 +2423,10 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
         actors.append(evidence_owner.pid)
         declare()
         try:
+            if plan.get("kernel_attempt") is not None:
+                # A failed import belongs to this declared attempt: abort and
+                # classify it before affinity changes or workload launch.
+                retain_kernel_attempt(plan["kernel_attempt"], output / A2_ARCHIVE)
             if not {0, 1, 2, 3}.issubset(original_affinity):
                 raise Blocker("zl4.issue77.harness.insufficient_exclusive_cpus", "four contract CPUs unavailable to collector",
                               expected="0-3", actual=attempt_store.affinity_text(original_affinity))

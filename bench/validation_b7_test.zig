@@ -166,9 +166,9 @@ const prefix = "raw/kernel-attempt__";
 const descriptor_path = "raw/b7-kernel-identity.json";
 const release_path = "raw/kernel-osrelease";
 
-/// A complete kernel accounting attempt's identity chain, retained by the
-/// collector and described by the collector's descriptor. Everything below
-/// mutates one part of it and reseals the rest the way the producer would.
+/// Synthetic identity-chain mutation fixture. It exercises individual rules;
+/// the separately producer-validated shared control establishes compatibility.
+/// Resealing follows the producer's dependency order, not a live acquisition.
 const Scenario = struct {
     arena: std.mem.Allocator,
     manifest: m.Manifest,
@@ -208,7 +208,7 @@ const Scenario = struct {
     ghost_site: bool = false,
     empty_resolved_site: ?[]const u8 = null,
     mapping_installed_suffix: []const u8 = "",
-    mapping_sha: []const u8 = other_sha,
+    mapping_sha: ?[]const u8 = null,
     mapping_kind_blank: bool = false,
     /// The producer every source and the descriptor name.
     producer: []const u8 = "collector",
@@ -236,6 +236,7 @@ const Scenario = struct {
     fn init(arena: std.mem.Allocator, slugs: []u8, cell: []const u8, recipes: []const Recipe) !Scenario {
         var spec = f.spec(.zc4, 0);
         spec.kernel_cell = cell;
+        spec.shape.workload = .{ .bulk = .{ .size_bytes = 65536, .connections = 1, .direction = .bidirectional, .bytes_per_connection = 1048576 } };
         spec.required_evidence = try arena.dupe(m.EvidenceRequirement, &.{
             .{ .key = .b7_kernel_source_identity, .subject_actor_id = "kernel", .producer_actor_id = "collector" },
         });
@@ -302,7 +303,13 @@ const Scenario = struct {
                 try operands.map.put(self.arena, operand[0..eq], operand[eq + 1 ..]);
             }
             try sites.map.put(self.arena, recipe.name, .{ .role = recipe.role, .source_file = recipe.file, .location = recipe.location, .operands = operands });
-            try digests.map.put(self.arena, recipe.name, other_sha);
+            var definitions: std.ArrayList([]const u8) = .empty;
+            for (recipe.bodies, 0..) |body, index| try definitions.append(self.arena, try self.definition(recipe, body, index));
+            var encoded: std.Io.Writer.Allocating = .init(self.arena);
+            try std.json.Stringify.value(definitions.items, .{ .whitespace = .indent_2, .escape_unicode = true }, &encoded.writer);
+            try encoded.writer.writeByte('\n');
+            const digest = m.sha256Hex(encoded.written());
+            try digests.map.put(self.arena, recipe.name, try self.arena.dupe(u8, digest.slice()));
         }
         return .{
             .source_binding = .{ .path = "/review/source-binding.txt", .sha256 = "" },
@@ -313,9 +320,9 @@ const Scenario = struct {
         };
     }
 
-    fn definition(self: *Scenario, recipe: Recipe, body: []const u8) ![]const u8 {
+    fn definition(self: *Scenario, recipe: Recipe, body: []const u8, index: usize) ![]const u8 {
         var text: std.ArrayList(u8) = .empty;
-        try text.print(self.arena, "{s}zl4/{s} {s}{s}", .{ self.original_prefix, recipe.name, body, if (self.tab_in_body) "\t" else "" });
+        try text.print(self.arena, "{s}zl4/{s}_{d} {s}{s}", .{ self.original_prefix, recipe.name, index, body, if (self.tab_in_body) "\t" else "" });
         if (!self.no_operands) for (recipe.operands) |operand| try text.print(self.arena, " {s}", .{operand});
         if (self.bad_operand) try text.appendSlice(self.arena, " bare=");
         return text.items;
@@ -373,14 +380,14 @@ const Scenario = struct {
                 continue;
             }
             for (recipe.bodies, 0..) |body, i| {
-                const original = try self.definition(recipe, body);
+                const original = try self.definition(recipe, body, i);
                 try list.append(self.arena, original);
                 if (self.skip_last_event and r + 1 == recipes.items.len and i + 1 == recipe.bodies.len) continue;
                 // A wrong index that is still unique, so that only the naming
                 // rule and not the duplicate-name rule refuses it.
                 const index = if (self.wrong_event_index and i == 0 and recipe.bodies.len > 1) i + 7 else i;
                 const name = try std.fmt.allocPrint(self.arena, "{s}/{s}_{s}_{d}", .{ owned_group, owned_group, recipe.name, index });
-                const body_start = self.original_prefix.len + "zl4/".len + recipe.name.len + 1;
+                const body_start = std.mem.indexOfScalar(u8, original, ' ').? + 1;
                 const installed_name = if (self.installed_name_mismatch and r == 0) try std.fmt.allocPrint(self.arena, "{s}/{s}_{s}_9", .{ owned_group, owned_group, recipe.name }) else name;
                 const installed = try std.fmt.allocPrint(self.arena, "{s}{s} {s}{s}", .{ self.installed_prefix orelse self.original_prefix, installed_name, original[body_start..], self.installed_body_suffix });
                 if (self.duplicate_replacing_last and r + 1 == recipes.items.len and i + 1 == recipe.bodies.len) {
@@ -389,9 +396,11 @@ const Scenario = struct {
                 if (self.duplicate_event and r == 0) try events.append(self.arena, .{ name, installed });
                 const key = try self.arena.dupe(u8, name);
                 if (!self.mapping_key_slash) std.mem.replaceScalar(u8, key, '/', ':');
-                const original_site = try std.fmt.allocPrint(self.arena, "zl4{c}{s}", .{ @as(u8, if (self.original_site_wrong) '/' else ':'), recipe.name });
+                const original_site = try std.fmt.allocPrint(self.arena, "zl4{c}{s}_{d}", .{ @as(u8, if (self.original_site_wrong) '/' else ':'), recipe.name, i });
                 const mapped_installed = try std.fmt.allocPrint(self.arena, "{s}{s}", .{ installed, self.mapping_installed_suffix });
-                try mapping.map.put(self.arena, key, .{ .original_site = original_site, .original_definition = original, .installed_definition = mapped_installed, .named_recipe = recipe.name, .kind = if (self.mapping_kind_blank) " " else recipe.role, .original_definition_sha256 = self.mapping_sha, .installed_definition_sha256 = self.mapping_sha });
+                const original_digest = m.sha256Hex(original);
+                const installed_digest = m.sha256Hex(mapped_installed);
+                try mapping.map.put(self.arena, key, .{ .original_site = original_site, .original_definition = original, .installed_definition = mapped_installed, .named_recipe = recipe.name, .kind = if (self.mapping_kind_blank) " " else recipe.role, .original_definition_sha256 = self.mapping_sha orelse try self.arena.dupe(u8, original_digest.slice()), .installed_definition_sha256 = self.mapping_sha orelse try self.arena.dupe(u8, installed_digest.slice()) });
                 try formats.append(self.arena, try std.fmt.allocPrint(self.arena, "{s}_{s}_{d}.format", .{ owned_group, recipe.name, index }));
             }
             try definitions.map.put(self.arena, recipe.name, list.items);
@@ -420,7 +429,15 @@ const Scenario = struct {
         if (vendor) |v| try artifacts.map.put(self.arena, b7.vendor_audit_name, try self.hex(v));
         if (self.material_extra) |extra| try artifacts.map.put(self.arena, extra[0], extra[1]);
         if (self.material_wrong_digest) |name| try artifacts.map.put(self.arena, name, other_sha);
-        for (formats.items) |format| if (self.drop_format == null or !std.mem.eql(u8, self.drop_format.?, format)) try artifacts.map.put(self.arena, format, other_sha);
+        var format_refs: std.ArrayList(m.ArtifactRef) = .empty;
+        var format_inputs: std.ArrayList(m.ArtifactInput) = .empty;
+        for (formats.items) |format| {
+            const bytes = try std.fmt.allocPrint(self.arena, "name: {s}\nID: 42\nformat:\n", .{format});
+            const source = try self.raw(format, bytes, .none);
+            try format_inputs.append(self.arena, source);
+            try format_refs.append(self.arena, source.ref);
+            if (self.drop_format == null or !std.mem.eql(u8, self.drop_format.?, format)) try artifacts.map.put(self.arena, format, try self.hex(source));
+        }
         // The rest of a real archive: commands, perf data, the ledger.
         for ([_][]const u8{ "attempt.json", "terminal.json", "child-ledger-result.json", "perf.data", "perf.script", "capture-start.json", "kprobe-profile-before", "kprobe-profile-after" }) |name| {
             if (!std.mem.eql(u8, name, "terminal.json")) try artifacts.map.put(self.arena, name, other_sha);
@@ -433,6 +450,7 @@ const Scenario = struct {
 
         for ([_]m.ArtifactInput{ release, material, profile, notes, boot, config, binding, audit, resolved, ownership, mapped }) |source| try self.artifacts.append(self.arena, source);
         if (vendor) |v| try self.artifacts.append(self.arena, v);
+        try self.artifacts.appendSlice(self.arena, format_inputs.items);
 
         self.bundle = .{
             .schema = b7.schema,
@@ -450,6 +468,7 @@ const Scenario = struct {
             .resolved = resolved.ref,
             .ownership = ownership.ref,
             .runtime_mapping = mapped.ref,
+            .formats = format_refs.items,
         };
         self.registry = .{.{ .profile_sha256 = profile_sha, .audited_upstream_tag = self.anchor_tag }};
         try self.reseal();
@@ -512,6 +531,30 @@ const Scenario = struct {
         try t.expectEqual(@as(u64, @intFromBool(vendor)), seen.vendor_kernel_audited);
     }
 
+    fn classify(self: *Scenario) !m.Classified {
+        try self.seal();
+        return self.classifySealed();
+    }
+
+    fn classifySealed(self: *Scenario) !m.Classified {
+        const ctx = try self.context();
+        var journal: std.Io.Writer.Allocating = .init(self.arena);
+        for (ctx.milestones) |milestone| try m.writeJson(milestone, &journal.writer);
+        return m.classifyAttempt(t.allocator, .{
+            .run = self.run,
+            .run_bytes = try json(self.arena, self.run),
+            .manifest = self.manifest,
+            .manifest_bytes = try json(self.arena, self.manifest),
+            .arming = self.arming,
+            .arming_bytes = try json(self.arena, self.arming),
+            .milestones = ctx.milestones,
+            .milestones_bytes = journal.written(),
+            .artifacts = self.artifacts.items,
+            .classified = .{ .realtime_ns = 10000, .monotonic_ns = 10000, .boottime_ns = 10000 },
+            .analyzer_source_commit = f.commit,
+        });
+    }
+
     /// The reviewed profile with one site's field replaced.
     fn site(self: *Scenario, name: []const u8) *Site {
         return self.profile.sites.map.getPtr(name).?;
@@ -538,11 +581,81 @@ fn v612(fx: *Fixture) !Scenario {
     return s;
 }
 
+fn producerControl(fx: *Fixture) !Scenario {
+    const a = fx.arena.allocator();
+    const Container = struct {
+        files: std.json.ArrayHashMap([]const u8),
+        hex_files: std.json.ArrayHashMap([]const u8),
+    };
+    const container = try std.json.parseFromSliceLeaky(Container, a, @embedFile("kernel/fixtures/b7-v617.json"), .{ .ignore_unknown_fields = true });
+    var s = try v617(fx);
+    s.artifacts = .empty;
+    try s.artifacts.append(a, f.processArtifact(f.process_json));
+    var refs: std.StringHashMap(m.ArtifactRef) = .init(a);
+    var files = container.files.map.iterator();
+    while (files.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (std.mem.eql(u8, name, "terminal.lock") or std.mem.eql(u8, name, "kernel-osrelease")) continue;
+        const source = try s.raw(name, entry.value_ptr.*, if (std.mem.eql(u8, name, b7.material_name)) .monotonic else .none);
+        try s.artifacts.append(a, source);
+        try refs.put(name, source.ref);
+    }
+    const notes_hex = container.hex_files.map.get("runtime-notes").?;
+    const notes = try std.fmt.hexToBytes(try a.alloc(u8, notes_hex.len / 2), notes_hex);
+    const source = try s.raw(b7.notes_name, notes, .none);
+    try s.artifacts.append(a, source);
+    try refs.put(b7.notes_name, source.ref);
+    const release = f.artifactFrom(release_path, "collector", &.{"collector"}, container.files.map.get("kernel-osrelease").?, &.{}, .none);
+    try s.artifacts.append(a, release);
+    var formats: std.ArrayList(m.ArtifactRef) = .empty;
+    var ref_it = refs.iterator();
+    while (ref_it.next()) |entry| if (std.mem.endsWith(u8, entry.key_ptr.*, ".format")) try formats.append(a, entry.value_ptr.*);
+    s.bundle = .{
+        .schema = b7.schema,
+        .schema_version = 1,
+        .attempt = s.manifest.attempt,
+        .kernel_release = release.ref,
+        .material = refs.get(b7.material_name).?,
+        .profile = refs.get(b7.profile_name).?,
+        .runtime_notes = source.ref,
+        .boot_id = refs.get(b7.boot_id_name).?,
+        .config = refs.get(b7.config_name).?,
+        .source_binding = refs.get(b7.source_binding_name).?,
+        .accounting_audit = refs.get(b7.accounting_audit_name).?,
+        .vendor_audit = null,
+        .resolved = refs.get(b7.resolved_name).?,
+        .ownership = refs.get(b7.ownership_name).?,
+        .runtime_mapping = refs.get(b7.mapping_name).?,
+        .formats = formats.items,
+    };
+    // Independently pinned by the Python producer control, never a production
+    // qualification. Do not derive this anchor from the artifact under test.
+    s.registry = .{.{ .profile_sha256 = "f0dbe9aaf19023200986bac2c189503d96c7dfb3390187c9a61afadced59a0ce", .audited_upstream_tag = "v6.17" }};
+    s.arming.host.boot_id = std.mem.trimEnd(u8, container.files.map.get("boot-id").?, "\n");
+    try s.reseal();
+    for (s.artifacts.items) |*artifact| artifact.boot_id = s.arming.host.boot_id;
+    return s;
+}
+
+test "producer-generated archive reaches conditional B7 admission and the production refusal" {
+    var fx: Fixture = .{ .arena = .init(t.allocator) };
+    defer fx.deinit();
+    var s = try producerControl(&fx);
+    try t.expectEqual(@as(usize, 14), s.bundle.formats.len);
+    try t.expectEqual(m.EvidenceState.present, b7.verifyWith(try s.input(), &s.registry).state);
+    const production = try s.classifySealed();
+    defer production.deinit(t.allocator);
+    try t.expectEqual(m.Classification.unestablished, production.result.classification);
+    try t.expectEqual(@as(usize, 1), production.result.reasons.len);
+    try t.expectEqual(m.ReasonCode.evidence_admission_refused, production.result.reasons[0].code);
+    try t.expectEqualStrings(b7.profile_unreviewed_gap.text, production.result.reasons[0].detail.actual.?);
+}
+
 // ---------------------------------------------------------------------------
 // what the verifier can and cannot reach
 // ---------------------------------------------------------------------------
 
-test "borrowed storage is exactly what the module comment states" {
+test "consumer window sizes remain explicit" {
     try t.expectEqual(@as(usize, 16384), b7.descriptor_limit);
     try t.expectEqual(@as(usize, 262144), b7.material_limit);
     try t.expectEqual(@as(usize, 262144), b7.profile_limit);
@@ -571,14 +684,14 @@ test "the production registry anchors no kernel, and production verify refuses a
     try s.expectPresent(false);
 }
 
-test "the registry is the production verifier's, registered admitting present, and requires the validated context" {
+test "B7 production registration refuses presence and requires the validated context" {
     var found = false;
     for (m.production_verifiers) |v| if (v.key == .b7_kernel_source_identity) {
         found = true;
         try t.expectEqualStrings("b7.kernel_source_identity", v.name);
         try t.expectEqual(@as(u32, 1), v.version);
         try t.expect(v.requires_context);
-        try t.expect(v.admits_present);
+        try t.expect(!v.admits_present);
         try t.expectEqual(&b7.verify, v.verify);
     };
     try t.expect(found);
@@ -591,6 +704,88 @@ test "the registry is the production verifier's, registered admitting present, a
     const seen = b7.verify(input);
     try t.expectEqual(m.EvidenceState.unverifiable, seen.state);
     try m.expectAdmissionGap(m.context_gap, seen.admission_gap);
+}
+
+test "production classification preserves the unreviewed profile and absent vendor audit refusals" {
+    var fx: Fixture = .{ .arena = .init(t.allocator) };
+    defer fx.deinit();
+    var s = try v617(&fx);
+    const unreviewed = try s.classify();
+    defer unreviewed.deinit(t.allocator);
+    try t.expectEqual(m.Classification.unestablished, unreviewed.result.classification);
+    try t.expectEqual(@as(usize, 1), unreviewed.result.reasons.len);
+    try t.expectEqual(m.ReasonCode.evidence_admission_refused, unreviewed.result.reasons[0].code);
+    try t.expectEqualStrings(b7.profile_unreviewed_gap.text, unreviewed.result.reasons[0].detail.actual.?);
+    try m.verifyResult(unreviewed.result);
+    s.profile.source_mode = "vendor";
+    const absent = try s.classify();
+    defer absent.deinit(t.allocator);
+    try t.expectEqual(m.Classification.unestablished, absent.result.classification);
+    try m.verifyResult(absent.result);
+    try t.expectEqual(@as(usize, 1), absent.result.reasons.len);
+    try t.expectEqual(m.ReasonCode.evidence_admission_refused, absent.result.reasons[0].code);
+    try t.expectEqualStrings(b7.vendor_audit_gap.text, absent.result.reasons[0].detail.actual.?);
+}
+
+test "coherent probe rewrites cannot use an unchanged reviewed profile anchor" {
+    var fx: Fixture = .{ .arena = .init(t.allocator) };
+    defer fx.deinit();
+    var s = try v617(&fx);
+    try s.expectPresent(false);
+    const anchor = s.registry;
+    const recipes = try fx.arena.allocator().dupe(Recipe, s.recipes);
+    recipes[0].bodies = &.{"io_send_zc_prep+0xff"};
+    s.recipes = recipes;
+    try s.seal();
+    try t.expectEqualStrings(anchor[0].profile_sha256, s.registry[0].profile_sha256);
+    try t.expectEqual(m.EvidenceState.malformed, b7.verifyWith(try s.input(), &anchor).state);
+}
+
+test "format map entries cannot substitute for retained matching bytes" {
+    var fx: Fixture = .{ .arena = .init(t.allocator) };
+    defer fx.deinit();
+    var s = try v617(&fx);
+    try s.expectPresent(false);
+    const path = s.bundle.formats[0].path;
+    for (s.artifacts.items) |*artifact| if (std.mem.eql(u8, artifact.ref.path, path)) {
+        artifact.content = "changed tracefs format";
+    };
+    try t.expectEqual(m.EvidenceState.malformed, b7.verifyWith(try s.input(), &s.registry).state);
+    try s.seal();
+    for (s.artifacts.items, 0..) |artifact, i| if (std.mem.eql(u8, artifact.ref.path, s.bundle.formats[0].path)) {
+        _ = s.artifacts.orderedRemove(i);
+        s.descriptor_index -= 1;
+        break;
+    };
+    try t.expectEqual(m.EvidenceState.malformed, b7.verifyWith(try s.input(), &s.registry).state);
+    try s.seal();
+    var sources = try fx.arena.allocator().alloc(m.artifact_reader.TestSource, 1);
+    for (s.artifacts.items) |*artifact| if (std.mem.eql(u8, artifact.ref.path, s.bundle.formats[0].path)) {
+        sources[0] = .{ .content = artifact.content, .fail_close = true };
+        artifact.source = sources[0].source();
+        break;
+    };
+    try t.expectEqual(m.EvidenceState.malformed, b7.verifyWith(try s.input(), &s.registry).state);
+}
+
+test "mapping definition digests must match the retained definition bytes" {
+    var fx: Fixture = .{ .arena = .init(t.allocator) };
+    defer fx.deinit();
+    var s = try v617(&fx);
+    try s.expectPresent(false);
+    s.mapping_sha = other_sha;
+    try s.expectState(.malformed);
+    // Each digest must be checked independently; a combined mutation would
+    // let either missing comparison hide behind the other.
+    const a = fx.arena.allocator();
+    for ([_][]const u8{ "original_definition_sha256", "installed_definition_sha256" }) |field| {
+        var separate = try v617(&fx);
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, separate.artifacts.items[11].content, .{});
+        var entries = doc.object.iterator();
+        try entries.next().?.value_ptr.object.put(a, field, .{ .string = other_sha });
+        separate.raw_mapping = try json(a, doc);
+        try separate.expectState(.malformed);
+    }
 }
 
 test "the audited-tag table is the kernel note's, and every registry entry must name a tag in it" {
@@ -628,11 +823,15 @@ test "a v6.12 cell is admitted only with its reviewed no-charge site, and a vend
     vendor.profile.source_identity = "linux-source-6.12 (6.12.30-1)";
     vendor.vendor_audit = "backport audit: io_send_zc_import unchanged from v6.12; SENDMSG_ZC path does not call io_notif_account_mem\n";
     try vendor.expectPresent(true);
-    // The same profile without the audit file is not a shape the tool would
-    // have hash-bound.
+    // Missing audit evidence is unestablished under the B7 ruling, distinct
+    // from a retained audit whose bytes contradict the profile's digest.
     vendor.vendor_audit = null;
     vendor.profile.vendor_audit = null;
-    try vendor.expectState(.malformed);
+    try vendor.expectGap(b7.vendor_audit_gap);
+    // A profile may still declare the expected audit digest even when its
+    // file was not retained. Absence is not digest contradiction.
+    vendor.profile.vendor_audit = .{ .path = "/review/vendor-audit", .sha256 = other_sha };
+    try vendor.expectGap(b7.vendor_audit_gap);
     // An upstream profile that carries a vendor audit is not either.
     var upstream = try v612(&fx);
     upstream.vendor_audit = "stray audit\n";
@@ -1031,11 +1230,11 @@ test "the resolver's candidate must be over this profile, this image and this di
     try std.json.Stringify.value(std.json.Value{ .object = object4 }, .{}, &w4.writer);
     image_digest.raw_resolved = w4.written();
     try image_digest.expectState(.malformed);
-    // The material's own profile binding, when the attempt phase wrote it,
-    // must agree too.
+    // attempt.run_selftest_attempt writes the separate normalization v2
+    // digest here, not the reviewed source profile v1 digest.
     var material = try v617(&fx);
     material.material.profile_sha256 = other_sha;
-    try material.expectState(.malformed);
+    try material.expectPresent(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,22 +1475,29 @@ test "attach sites: definition grammar, resolver-site bijection, mapping fields 
     // Definitions that are not tracefs `p:`/`r:` lines.
     var prefix_x = try v617(&fx);
     prefix_x.original_prefix = "x:";
+    prefix_x.profile = try prefix_x.buildProfile();
     try prefix_x.expectState(.malformed);
     var retprobe = try v617(&fx);
     retprobe.original_prefix = "r:";
+    retprobe.profile = try retprobe.buildProfile(); // separately reviewed return-probe definitions
     try retprobe.expectPresent(false);
     var mixed = try v617(&fx);
     mixed.original_prefix = "r:";
+    mixed.profile = try mixed.buildProfile();
+    try mixed.expectPresent(false);
     mixed.installed_prefix = "p:";
     try mixed.expectState(.malformed);
     var operandless = try v617(&fx);
     operandless.no_operands = true;
+    operandless.profile = try operandless.buildProfile();
     try operandless.expectState(.malformed);
     var tabbed = try v617(&fx);
     tabbed.tab_in_body = true;
+    tabbed.profile = try tabbed.buildProfile();
     try tabbed.expectState(.malformed);
     var bare = try v617(&fx);
     bare.bad_operand = true;
+    bare.profile = try bare.buildProfile();
     try bare.expectState(.malformed);
     // An installed line whose event is not the name it was installed under,
     // a last event that repeats the first while every count still agrees,
@@ -1348,7 +1554,13 @@ test "attach sites: definition grammar, resolver-site bijection, mapping fields 
     long_recipes[1].name = long_name;
     long.recipes = long_recipes;
     long.profile = try long.buildProfile();
-    try long.expectState(.malformed);
+    try long.expectGap(b7.attach_name_bound_gap);
+    const classified = try long.classify();
+    defer classified.deinit(t.allocator);
+    try t.expectEqual(m.Classification.invalid, classified.result.classification);
+    try t.expectEqual(@as(usize, 1), classified.result.reasons.len);
+    try t.expectEqual(m.ReasonCode.evidence_analyzer_limit, classified.result.reasons[0].code);
+    try t.expectEqualStrings(b7.attach_name_bound_gap.text, classified.result.reasons[0].detail.actual.?);
 }
 
 test "the descriptor's producer must be an armed collector, for the descriptor and every source alike" {
