@@ -63,9 +63,13 @@ const fin = @import("fin.zig");
 
 pub const descriptor_limit = 16384;
 pub const line_limit = 2048;
-/// Declared slow-reader streams the bounded per-flow join covers. A row
-/// declaring more is reported with a stated gap rather than judged over a
-/// silently truncated prefix of its own roster.
+/// Declared slow-reader streams the bounded per-flow join covers. This is the
+/// verifier's own bound and is stated as one: the producer's limit is
+/// `fin.Options.validate`'s 65536 connections, whose table would be megabytes
+/// of borrowed storage, and the contract's FIN rows declare ten. A row
+/// declaring more than this is reported with a stated gap rather than judged
+/// over a silently truncated prefix of its own roster. The cost is the ~58 KiB
+/// of `Flows` plus the backend's claim bitmap, borrowed for one replay.
 pub const flow_table = 1024;
 pub const flow_bound_gap = "the row declares more slow-reader streams than the bounded per-flow join covers";
 pub const schema = "zl4-fin-bundle";
@@ -161,7 +165,9 @@ const Flows = struct {
     /// Client run identifier from the client header: the flow space this
     /// attempt's backend records must name. Compared as the exported text, so
     /// no second decoding of the identity exists to disagree with the first.
-    run: m.RunIdHex = undefined,
+    /// Null until the client's own header supplies it, so a backend record can
+    /// never be joined against an unread flow space whatever the call order.
+    run: ?m.RunIdHex = null,
 };
 
 /// Both sides' own exports, replayed and then joined per flow. CLOCK_MONOTONIC
@@ -244,14 +250,14 @@ fn atOrAfter(start: u64, ts: Optional) Error!?u64 {
 /// carried no identity at all. A record naming another run's flow space, or a
 /// stream the row never declared, is a defective pairing rather than an
 /// unidentified connection: it says something false about this attempt.
-fn flowOf(line: []const u8, run: m.RunIdHex, declared: u32) Error!?usize {
+fn flowOf(line: []const u8, run: ?m.RunIdHex, declared: u32) Error!?usize {
     const run_text = try text(line, "flow-run");
     const id_text = try text(line, "flow-id");
     const none = std.mem.eql(u8, run_text, "none");
     if (none != std.mem.eql(u8, id_text, "none")) return error.Malformed;
     if (none) return null;
     const observed = m.RunIdHex.parse(run_text) catch return error.Malformed;
-    if (!observed.eql(run)) return error.Malformed;
+    if (!observed.eql(run orelse return error.Malformed)) return error.Malformed;
     const id = std.fmt.parseInt(u32, id_text, 10) catch return error.Malformed;
     if (id >= declared) return error.Malformed;
     return id;

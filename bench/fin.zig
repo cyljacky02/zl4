@@ -13,16 +13,19 @@
 //! identity carried in the payload, exactly like `rr-identity-v1`'s block
 //! header, and it is exact-match evidence of identity, not authentication.
 const std = @import("std");
+const payload_identity = @import("request_payload.zig");
 
 /// The flow identity both FIN producers carry. `run_id` is minted once per
 /// client invocation, so a backend export from another run cannot join this
 /// one; `connection` is the client's own stream index.
 ///
-/// This is deliberately a separate wire from `rr-identity-v1`, not a reuse of
-/// it: that scheme's blocks exist to verify every byte of an RR response and
-/// carry generator, generation and sequence fields FIN has no use for. The two
-/// stay independent so neither producer's format can drift into the other's.
-pub const RunId = [16]u8;
+/// The 16-byte run identifier and its 32-hex rendering are the ones
+/// `request_payload` already defines, so exactly one implementation of that
+/// primitive exists. The *wire layout* below is deliberately not
+/// `rr-identity-v1`: that scheme's 64-byte blocks exist to verify every byte
+/// of an RR response and carry generator, generation and sequence fields FIN
+/// has no use for. Sharing the identity codec is not sharing the format.
+pub const RunId = payload_identity.RunId;
 pub const flow_magic = "ZL4FINV1";
 pub const flow_prefix_bytes: usize = 28;
 pub const Flow = struct {
@@ -184,12 +187,7 @@ pub const wire_version = "3";
 pub const BackendRecord = struct { received: usize, sent: usize, eof_ns: ?u64, shutdown_ns: ?u64, flow: ?Flow };
 /// The run identifier in display order: 32 lowercase hexadecimal digits.
 fn hex(id: RunId, out: *[32]u8) []const u8 {
-    const digits = "0123456789abcdef";
-    for (id, 0..) |byte, i| {
-        out[i * 2] = digits[byte >> 4];
-        out[i * 2 + 1] = digits[byte & 0xf];
-    }
-    return out;
+    return payload_identity.formatRunId(id, out);
 }
 pub fn backendHeader(w: *std.Io.Writer, o: Options, started: u64, stopped: u64) !void {
     try w.print("fin-evidence version:" ++ wire_version ++ " role:backend connections:{d} deadline-ms:{d} started:{d} stopped:{d} buffer-bytes:16384\n", .{ o.connections, o.deadline_ms, started, stopped });
