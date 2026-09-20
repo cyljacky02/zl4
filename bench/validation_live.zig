@@ -288,8 +288,8 @@ fn scopeDigest(scope: ScopeReceipt, buffer: []u8) WitnessError!m.Sha256Hex {
 /// the caller supplies (there is only one copy here, so there is nothing to
 /// compare), and it returns a typed receipt for further Python consumers.
 /// Every field check below is the same check, including that function's own
-/// `_text` bound on the two retained texts and its 32-bit bound on the
-/// collector's pid.
+/// `_text` bound on each of the three retained texts and its 32-bit bound on
+/// the collector's pid.
 fn checkWitness(witness: Witness, scratch: []u8) WitnessError!void {
     if (!std.mem.eql(u8, witness.schema, witness_schema) or witness.version != 1 or
         !std.mem.eql(u8, witness.kernel_reference_release, "not-derived")) return error.Malformed;

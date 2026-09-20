@@ -496,8 +496,9 @@ instead of verifying one.
 The verifier replays the archive itself. It re-derives the checkpoint chain
 (numbering, first sequence, logical extent, each slot's hash as the next slot's
 `previous`, and each slot as the canonical encoding of its own content), hashes
-every segment and compares it to that segment's own `segment_hash`, decodes each frame through `src/evidence_transport.zig` and
-requires frame sequence and logical-offset continuity, stopping at exactly the
+every segment and compares it to that segment's own `segment_hash`, decodes
+each frame through `src/evidence_transport.zig` and requires frame sequence and
+logical-offset continuity, stopping at exactly the
 checkpoint the witness names and checking that checkpoint's sequence, extent and
 hash against the witness. The archive's first frame must be the producer's own
 stream header, field for field the header the witness retained. Operation
