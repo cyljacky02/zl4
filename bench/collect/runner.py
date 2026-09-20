@@ -857,6 +857,16 @@ FIN_SCHEMA = "zl4-fin-bundle"
 LIVE_DESCRIPTOR = "live-history.json"
 LIVE_SCHEMA = "zl4-live-history"
 ARCHIVE_FILES = ("archive.json", "checkpoints.bin", "data.bin")
+A5_DESCRIPTOR = "a5-coverage.json"
+A5_SCHEMA = "zl4-a5-coverage"
+A5_KEYS = ("a5.cpu_attribution", "a5.component_health")
+# The declared row and the two interval journals joined over it. The row
+# window and both rosters are in the first; the second and third carry the
+# per-thread scheduling records and the per-component health statements a
+# verifier re-derives coverage from. `request-joins.jsonl` is deliberately not
+# here: its `row_coverage` is a verdict this collector already derived, and
+# admitting it would be reading a self-reported aggregate.
+A5_SOURCES = ("join-plan.json", "cpu-intervals.jsonl", "health-intervals.jsonl")
 
 
 def fin_pair(plan):
@@ -941,6 +951,70 @@ def live_history_descriptor(output, plan, attempt, required_evidence, witness):
             "archive_checkpoints": refs[2], "archive_data": refs[3]}
 
 
+def row_required_evidence(plan):
+    """The required evidence of the row this plan declares an attempt of.
+
+    `artifact_metadata` receives only the plan, so the A5 subject and key
+    lists it must reproduce are read from there. The descriptor takes the
+    caller's already-computed list instead, as its A3 and A6 siblings do, and
+    the runner test pins that the two agree.
+    """
+    validation = plan["validation"]
+    return validation["row_specs"][validation["row_ordinal"]]["required_evidence"]
+
+
+def a5_subjects(required_evidence):
+    """The actors a required A5 row names, in the order the row names them.
+
+    The descriptor supports exactly those subjects and never a superset: an
+    artifact naming an actor no row requires would offer an admission the row
+    never asked for.
+    """
+    subjects = []
+    for row in required_evidence:
+        if row["key"] in A5_KEYS and row["subject_actor_id"] not in subjects:
+            subjects.append(row["subject_actor_id"])
+    return subjects
+
+
+def a5_keys(required_evidence):
+    """The A5 keys the row actually requires, in the registry's own order."""
+    return [key for key in A5_KEYS if any(row["key"] == key for row in required_evidence)]
+
+
+def a5_coverage_descriptor(output, plan, attempt, required_evidence):
+    """The collector's A5 descriptor over the row it declared and the intervals it joined.
+
+    It names three files the attempt already retains, exactly as they were
+    frozen, so the analyzer resolves them inside the collected inventory
+    instead of trusting this file. It asserts nothing about coverage: the
+    typed verifiers re-derive whole-row CPU coverage per declared thread and
+    whole-row health coverage per declared component from the interval records
+    themselves. The three files stay keyless raw evidence, exactly as the two
+    FIN exports do under A3 and the archive's three files under A6.
+
+    A row that requires neither A5 key gets no descriptor; a required A5 whose
+    joins never ran raises rather than publishing a descriptor over files that
+    are not there.
+    """
+    if not a5_subjects(required_evidence):
+        return None
+    refs = []
+    for name in A5_SOURCES:
+        path = output / name
+        if not path.is_file():
+            raise Blocker("zl4.issue77.harness.collector_not_armed",
+                          "the row requires A5 and the collector retained no " + name,
+                          collector="a5.coverage", path=name)
+        producer, subjects, domain, role, keys = artifact_metadata(Path(name), plan, {})
+        refs.append(attempt_store.artifact_ref("raw/" + attempt_store.raw_name(Path(name)),
+                                               path.stat().st_size, digest(path),
+                                               producer, subjects, domain, role, keys))
+    return {"schema": A5_SCHEMA, "schema_version": attempt_store.SCHEMA_VERSION,
+            "attempt": attempt.as_dict(), "join_plan": refs[0], "cpu_intervals": refs[1],
+            "health_intervals": refs[2]}
+
+
 def artifact_metadata(relative, plan, rr_evidence):
     """Producer, subjects, clock domain, role and keys for one runner output.
 
@@ -975,6 +1049,21 @@ def artifact_metadata(relative, plan, rr_evidence):
         # archived files it names stay keyless raw evidence, exactly as the
         # FIN exports do under A3.
         return "collector", [proxy["actor_id"]], "monotonic", "evidence", ["a6.hardstop_history"]
+    if text == A5_DESCRIPTOR:
+        # The collector's A5 descriptor over its own declared row and joined
+        # intervals. The clock domain is stated here rather than taken from
+        # the `.json` suffix: both A5 keys are timing-dependent, and the
+        # window and every interval it governs are CLOCK_MONOTONIC.
+        required = row_required_evidence(plan)
+        return "collector", a5_subjects(required), "monotonic", "evidence", a5_keys(required)
+    if text in A5_SOURCES:
+        # The collector's own declared row and the intervals it joined over
+        # it. They are the collector's records and the collector is their
+        # subject; which actors they *describe* is the roster inside
+        # `join-plan.json`, which the verifier reads rather than infers. Stated
+        # here rather than left to the catch-all so the A5 descriptor's
+        # references cannot drift from the collected inventory.
+        return "collector", ["collector"], monotonic, "evidence", []
     if first.startswith("worker-"):
         # The proxy's own retained JSONL trace is the artifact A1 and A4
         # replay, and it is its own producer and subject. Its `.live` and
@@ -1864,6 +1953,9 @@ def acquire(plan, output, *, envelope=None, host_reference_fd=None, attestor=Non
                                           final_streams.get(proxy_spec["actor_id"]))
         if history is not None:
             capture.durable_json(output / LIVE_DESCRIPTOR, history)
+        coverage_descriptor = a5_coverage_descriptor(output, plan, session.attempt, required)
+        if coverage_descriptor is not None:
+            capture.durable_json(output / A5_DESCRIPTOR, coverage_descriptor)
         imported = {}
         for relative, path in output_files(output):
             name = attempt_store.raw_name(relative)

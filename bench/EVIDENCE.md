@@ -476,7 +476,7 @@ producer -- summary against rows, verified against consumed, a clean row with no
 terminal observation, a timestamp before the run began, rows out of order,
 trailing content -- is `malformed`. The version-1 descriptor-only scaffold
 admitted nothing and is not conflated with version 2: a result claiming
-`present` under version 1 is rejected. A2, A5 (both keys), B6 and B7
+`present` under version 1 is rejected. A2, B6 and B7
 remain reserved and cannot become `present` in production.
 
 ### A6: the history that survives the stop, replayed out of the archive
@@ -575,6 +575,117 @@ optimistically.
 **Neither half has executed on Linux.** No FIN row, no recovery row and no
 archive of a real hard stop exists; the replay is covered by fixtures built from
 the producers' own encoders.
+
+### A5: whole-row coverage re-derived from the records, not read off a verdict
+
+`a5.cpu_attribution` and `a5.component_health` have typed verifiers, both in
+`bench/validation_a5.zig` and registered separately, so neither inherits the
+other's admission. A row requiring either key publishes one collector
+descriptor, `a5-coverage.json`, over three files the attempt already retains:
+the row the collector declared before the measurement began
+(`join-plan.json`), and the two interval journals it joined over that window
+(`cpu-intervals.jsonl`, `health-intervals.jsonl`). Those three stay keyless raw
+evidence; only the descriptor claims a key, and it claims exactly the keys and
+subjects the row's `required_evidence` names. **Nothing is projected.**
+`bench/collect/intervals.py::join_request` already computes whole-row coverage
+and `emit_joins` discards the row-wide result after forwarding its health gaps;
+persisting that `row_coverage` and admitting it would be reading a
+self-reported aggregate. `request-joins.jsonl` is deliberately not named by the
+descriptor for the same reason.
+
+The verifiers re-derive the coverage. Both journals stream a line at a time
+under an 8,192-byte line window and a 32,768-byte parse scratch; neither is
+materialized. The row window and both rosters are taken from the plan, never
+from the journals being judged. CPU coverage is tiled per declared **actor
+thread** of the subject, in one forward pass, because `cpu_intervals` sorts its
+whole output by `begin_ns` before writing it -- a journal that is not
+non-decreasing is `malformed` rather than judged under an assumption it does
+not meet. Health coverage is merged per declared **component** of the subject
+into a bounded extent table instead, because `health_intervals` preserves its
+input order and does not sort, so no ordering may be assumed there. Attribution
+is by the full five-field task identity, not by the thread label, and a record
+whose own label disagrees with the plan's label for the identity it resolved to
+is `malformed`.
+
+The rosters are bound to the arming record: every declared thread of the
+subject must be a thread that actor actually had when the attempt was armed,
+and every thread it had must be declared exactly once. A roster that silently
+narrows -- dropping a thread and with it the obligation that thread owed -- is
+`mismatched`, not credited with covering what remains. Every declared identity
+must carry the host's own `boot_id` and one procfs view. ADR-0026 and ADR-0027
+still govern the two rosters: two obligations, neither derived from the other
+and neither from the evidence.
+
+**The declared CPU assignment is bound there too**, and independent Spec
+review is why. §2 requires the effective affinity to be recorded before the
+row and a thread that ran outside its assignment to invalidate it, so the set
+a violation is judged against may not be read off the same artifact whose
+per-record CPU is being judged. `runner.py` pins each actor to its declared
+CPU and then records the affinity it read back off the live process
+(`attempt_store.affinity_text`); each declared thread's `cpus` must now be
+exactly that recorded set, by set equality in both directions. A plan that
+widened an assignment to cover a CPU the actor was never permitted to run on
+would otherwise excuse the very record this key exists to catch, and one that
+narrowed it would judge the row against an isolation the host never enforced.
+An actor whose effective affinity was never recorded is refused rather than
+excused.
+
+**The two keys take different verdicts on absence, and that is ADR-0027's
+ruling, not a choice made here.** Incomplete per-thread CPU attribution and a
+migration are `invalid`: both are complete negatives, so the key is admitted
+`present` with counts, which `assessWith` maps to
+`evidence.cpu_attribution_missing` and `evidence.cpu_migration`. A CPU outside
+the thread's assignment is re-derived from the record's own CPU against the
+plan, and the producer's `outside_assignment` flag beside it must then agree; a
+flag that disagrees is the journal contradicting the row it was joined over and
+is `malformed`. Missing component-health evidence stays `unestablished`: an
+uncovered span leaves that component refused with `health_uncovered_gap`
+rather than admitted with a negative count. An observed error is a complete
+negative and is counted (`evidence.health_counter_failure`).
+
+**What `present` on `a5.component_health` does and does not say.** It says the
+declared components' statements cover the whole declared row, name only
+declared components and threads they own, carry the identity the plan assigned,
+lie inside the publication pair they were derived from, and report no observed
+error. A positive claim must also name the bound the plan precommitted --
+`deadline_ns` must equal its own `raw_begin_ns` plus the component's declared
+deadline -- and its raw pair must meet it; a statement that chose its own
+number is `malformed`. It does **not** say any component was *healthy*. An
+interval whose producer did not publish again inside its deadline is honestly
+`unknown`, and ADR-0027 records that a parked rr generator's interval
+straddling the row's first instant is `unknown` by construction and raises no
+gap. Counting `unknown` as a defect would convert a documented expected
+condition into an evidence failure; counting it as health would be the
+favourable reading pointed the other way. So it is neither, and §5's
+per-request cluster-health verdict is not this key's to raise. Nor are the
+per-request obligations: `validate_requests` enforces those separately, and the
+row window is the wider domain by construction (ADR-0026), so a positive
+reading here owes at least as much and still says nothing about any individual
+request. Nor does a complete tiling say no scheduler record was lost before the
+journal was written; that is `gaps.jsonl`, a different artifact with no typed
+verifier.
+
+The three bounded tables report their own limits rather than judging a
+truncated obligation, and each reports the bound it actually reached: a
+subject declaring more than 512 threads is `thread_bound_gap`, a subject
+declaring more than 8 components is `component_bound_gap`, and a single
+component publishing more than 1,024 merged extents is `extent_bound_gap`.
+The second and third shared one string until independent Standards review
+caught it -- a surplus of declared components was reported as an extent
+overflow that had not happened, which is the "a gap string must be true" rule
+exactly. The two passes now carry separate error sets, so the shape of that
+defect cannot recur silently: a variant raised from the wrong pass no longer
+has a dead branch to compile into. A subject the component roster gives no
+component is
+`no_component_gap` -- the roster, not the verifier, decides which actors are
+components, and a silent pass would be an admission over an obligation nobody
+stated. Borrowed storage is asserted in `bench/validation_a5_test.zig`, not
+estimated.
+
+**Neither key has executed on Linux.** No acquisition has yet produced a
+complete joined row on a host; the coverage passes are covered by fixtures
+built in the collector's own record shapes, including the per-producer
+diagnostic fields the two health decoders each carry.
 
 The harness half now exists: a FIN row that requires `a3.fin_eof` publishes a
 collector descriptor over both producers' exports, carrying them exactly as the
@@ -1131,7 +1242,30 @@ incarnations and pool generations, and its terminal set is stricter. The
 collector's replay is a consumer's state, computed before the archive was
 frozen and not published in it, so a verifier that read its conclusions would
 be reading a self-reported aggregate rather than verifying one. Same standing
-rule: consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
+rule: consolidate only on a concrete correctness defect. **A fourth instance**
+was added with A5: `bench/validation_a5.zig`'s two coverage passes restate the
+`cover` helper in `bench/collect/intervals.py::join_request`, and its
+`checkPlan` restates part of `joins.validate_plan`'s roster gate and part of
+`emit_joins`'s per-row health gate. Those are again the collector's own
+consumers, computed before the journals were frozen and not published in them.
+**It restates less of each, and the differences are these.** Against `cover`:
+the Zig side tiles only the declared row, never a per-request window, and so
+has no counterpart to `_intersections`, to the incarnation `coverage` domains
+or to the applicable-extent clipping that `cover` applies for a replaced
+proxy; it counts uncovered spans instead of emitting scoped `gap` rows; and it
+derives nothing equivalent to `CpuObservation`/`HealthInterval`, because it
+judges coverage rather than feeding a request verdict. Against
+`validate_plan`: the Zig side does not check the kind-to-producer table
+(`HEALTH_PRODUCERS`), the cadenced-kind split, the exact canonical identity
+key set, or the health `source` string, all of which are arming-time gates
+with no bearing on whether the frozen records tile the row; it does check the
+duplicate, ownership, deadline-ceiling and cadence-tightness rules, because
+each of those is load-bearing for a coverage or punctuality judgment made
+here. Against `emit_joins`'s per-row gate: the Zig side applies the same
+declared-component, owned-thread, assigned-identity and in-window rules to a
+health statement, and does not apply the request-roster-narrowing rules, which
+are about request input this verifier never reads. Same standing rule:
+consolidate only on a concrete correctness defect. One analyzer rule is deliberately not
 restated: the analyzer also drives `evidence.OccupancyTracker` over every
 record and requires no invalid ownership event and an empty final buffer set.
 That census is §2's arena headroom obligation, it allocates, and it is neither
@@ -1146,7 +1280,7 @@ stay keyless provenance. A row whose proxy ran more than one worker offers two
 traces for one requirement and is `evidence.ambiguous_artifacts`, never
 first-match.
 
-A2, A5 (both keys), B6 and B7
+A2, B6 and B7
 cannot become `present` in production. Offering any key without a typed A7
 verifier is the invalid analyzer code `evidence.no_typed_verifier`, which is
 also how a verifier that cannot establish its contract reports its precise
@@ -1164,7 +1298,16 @@ the verifier did not measure. A registered verifier's stated refusal needs its
 own code. The repair changes the mapping for every verifier at once and is
 deliberately not made inside a single key's tranche; it is recorded here rather
 than left implicit in an admitting comment. Independent Spec review of the A3
-per-flow join raised it.
+per-flow join raised it. A6 added five more gap strings that land there
+(`history_incomplete_gap`, `producer_loss_gap`, `obligation_bound_gap`,
+`connection_bound_gap`, `scope_text_gap`) and A5 four more
+(`health_uncovered_gap`, `no_component_gap`, `thread_bound_gap`,
+`extent_bound_gap`), so the repair is worth more than when it was first
+recorded. **A5's case is the sharpest yet**: ADR-0027 states that missing
+component-health evidence is `unestablished`, and the mapping classes its
+refusal `invalid`. The gap string stays true and the verdict stays fail-closed,
+so nothing is admitted that should not be; what is wrong is the class and the
+text, for every verifier at once.
 
 Lifecycle and supersession. Milestones are append-only and carry realtime,
 MONOTONIC and BOOTTIME at accepted anchors; MONOTONIC on one boot is the only
@@ -2290,9 +2433,9 @@ unconditional. Requests that begin or complete outside the declared measurement 
 are excluded from the A5 request join and counted under `notes` in
 `runner-gaps.json` (not `gaps`: every closed-loop connection produces a
 straddling request, so blocking on them would be wrong); the complete export
-is retained raw and is what A8 judges, including its deadline violations. A
-future typed A5 verifier must decide how straddling requests are attributed;
-nothing here decides it. RR generators may run until the row's precommitted
+is retained raw and is what A8 judges, including its deadline violations. The
+typed A5 verifiers judge the declared row and not individual requests, so how a
+straddling request is attributed is still undecided; nothing here decides it. RR generators may run until the row's precommitted
 `harness_deadline_s` from measurement start; one still running then is a
 recorded gap.
 
