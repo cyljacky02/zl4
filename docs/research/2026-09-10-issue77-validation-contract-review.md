@@ -19,6 +19,12 @@ This note authorizes nothing. Four notification slots, `zerocopy_min off`,
 `recv_bundle off` for the validation scope, and the README's 64 KiB guidance
 remain the production defaults; issue #77 remains open.
 
+*(Annotated 2026-10-29: the
+[payoff-first amendment](2026-10-29-issue77-nic-payoff-first.md) reorders §9
+so the NIC payoff runs before the rest of Step 2B and Task 4. D3's "deferred
+to §9 step 4" and the order in the execution-decisions diagram below no longer
+describe the plan; D3's outcome branches are unchanged.)*
+
 ## Verdict
 
 The contract is consistent with #77, ADR-0010, the lifetime/accounting ADRs
