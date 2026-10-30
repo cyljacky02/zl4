@@ -97,10 +97,11 @@ ADR-0024's mechanism, and this sitting's E4. It failed the second.
      bind by the 0.25 floor.
    - **No coalescing.** The 2026-09-10 review's D4 does not admit it; it would
      need its own research issue.
-6. **Issue 77 can be closed.** Validation contract §9 step 5 and the
-   payoff-first review's resolution, item 5, keep Issue 77 open until a later,
-   separately reviewed decision. This ADR is that decision. Once it is
-   accepted, Issue 77 can be closed by hand, as completed with four retained.
+6. **Issue 77 can be closed.** Validation contract §9 step 5 keeps Issue 77
+   open until a later, separately reviewed decision says otherwise. The
+   payoff-first review's resolution, item 5, restated that it remains open.
+   This ADR is that later decision. Once it is accepted, Issue 77 can be
+   closed by hand, as completed with four retained.
 
 ## Scope
 
@@ -115,10 +116,10 @@ ADR-0024's mechanism, and this sitting's E4. It failed the second.
   - **Spread.** The per-round ratios ran from 0.992 to 1.064 and from 0.977
     to 1.052. Each comparison had one round above 1.05 and one at or below
     1.00.
-  - **Per-core drift.** The per-core figure drifted more than the gate. The
-    same-binary bracket moved 1.123 in round 1, and the `zl4zc` baseline
-    ranged 1.099x across rounds. The contract bounds drift on throughput
-    only.
+  - **Per-core drift.** In round 1 the per-core figure drifted more than
+    the gate: the same-binary bracket moved 1.123. Rounds 2 and 3 stayed
+    within 5%. The `zl4zc` baseline ranged 1.099x across rounds. The
+    contract bounds drift on throughput only.
 - **Load.** Throughput was flat at 879-892 MB/s across contenders. That is
   consistent with a link or rate cap, though capacity was not measured. The
   zl4 process used 10-14% of its eight worker cores (25.5-31.3% busy counting
@@ -150,22 +151,19 @@ ADR-0024's mechanism, and this sitting's E4. It failed the second.
 - **Remove the experimental option.** Rejected: both NIC records reproduce
   with it.
 
-**Revalidated on writing (2026-10-30).**
+**Revalidated on writing (2026-10-30):** every figure is quoted from
+`docs/research/data/2026-10-30-linode/derive.out`. `python derive.py --check`
+in that directory reproduces it from the archived logs, whose input hashes it
+pins, and refuses a rerun or appended row. The README there records each row,
+the descriptive drift and CPU figures, and the E/F tally.
 
-Every figure comes from `docs/research/data/2026-10-30-linode/derive.out`.
-Running `python derive.py --check` in that directory reproduces it from the
-archived logs; it also refuses a rerun, replaced or appended row. The README
-there records each row, the descriptive drift and CPU figures, and the E/F
-tally.
-
-The source agrees with the account above:
-- `src/tcp.zig:908-910` is the copying fallback: an eligible chain with every
-  slot owed goes out copying and is counted in `zc_no_slot`.
-- `ZC_SLOTS` (`src/tcp.zig:47`) comes from `build.zig`'s
-  `experimental-zc-slots` option (default 4, lines 22-26).
-- The mask bit is set at `src/tcp.zig:1137`, and only for a positive data
-  completion that still owes a notification. `src/metrics.zig:51` defines the
-  per-worker `SlotUseMask`; `/metrics` ORs it across workers.
+The source agrees with the account above. `src/tcp.zig:908-910` is the
+copying fallback: an eligible chain with every slot owed goes out copying and
+is counted in `zc_no_slot`. `ZC_SLOTS` (`src/tcp.zig:47`) comes from
+`build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
+22-26). The mask bit is set at `src/tcp.zig:1137`, and only for a positive
+data completion that still owes a notification. `src/metrics.zig:51` defines
+the per-worker `SlotUseMask`, which `/metrics` ORs across workers.
 
 The branch follows contract §8 as merged at `3cadb40`. §8 is unchanged on
 `main`; #92 clarified only §3 and §4.
