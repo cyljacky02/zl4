@@ -183,3 +183,49 @@ tcpdelta() {
     { seen[$1] = 1; k = $1; sub(/^TcpExt/, "", k); printf "%s=%s ", k, (($1 in b) ? $2 - b[$1] : "?") }
     END { for (key in b) if (!(key in seen)) { k = key; sub(/^TcpExt/, "", k); printf "%s=? ", k } }' "$1" "$2"
 }
+
+# --- Issue 77 NIC payoff contract, section 3 part 4 ---------------------------
+# Pure checks, so bench/test/payoff-rig.sh can drive them without a host;
+# threeway.sh applies them to every run of a payoff sitting.
+
+# slot_mask_check MODE VALUE — a row's `zc_slot_used_mask` (contract section
+# 5) against MODE's compiled layout. Prints the mask (0xNN) and succeeds, or
+# prints why and fails: missing or malformed evidence is invalid, never a
+# zero. Zero-copy-off rows must be zero, four-slot rows may set bits 0-3 only,
+# eight-slot rows any of bits 0-7.
+slot_mask_check() {
+  local mode=$1 value=$2 layout
+  case "$mode" in
+    zl4|zl4last|zl4b) layout=0 ;;
+    zl4zc|zl4zcb|zl4zc16|zl4zc32) layout=15 ;;
+    zl4zc32s8|zl4zcs8) layout=255 ;;
+    *) echo "no slot layout is known for $mode"; return 1 ;;
+  esac
+  case "$value" in
+    0x[0-9a-f][0-9a-f]) ;;
+    ''|missing) echo "zc_slot_used_mask missing"; return 1 ;;
+    *) echo "zc_slot_used_mask malformed ($value)"; return 1 ;;
+  esac
+  if (( value & ~layout )); then
+    echo "zc_slot_used_mask $value sets a bit outside the $mode layout"
+    return 1
+  fi
+  echo "$value"
+}
+
+# slot_mask_high MASK — an added slot (4-7) carried a send (contract E4).
+slot_mask_high() { (( ($1) & 0xf0 )); }
+
+# boot_check EXPECT_LOAD EXPECT_PROXY OBSERVED_LOAD OBSERVED_PROXY — both
+# observed boot IDs well-formed and equal to the preconditions'. Otherwise
+# BOOT_REASON says why and the check fails. The expectation never moves, so
+# after a reboot every later check fails too: there is no rebaseline.
+boot_check() {
+  local re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  BOOT_REASON=
+  if ! [[ "${3:-}" =~ $re ]]; then BOOT_REASON="load boot ID '${3:-}' is missing or malformed"; return 1; fi
+  if ! [[ "${4:-}" =~ $re ]]; then BOOT_REASON="proxy boot ID '${4:-}' is missing or malformed"; return 1; fi
+  if [ "$3" != "$1" ]; then BOOT_REASON="load boot ID changed from $1 to $3"; return 1; fi
+  if [ "$4" != "$2" ]; then BOOT_REASON="proxy boot ID changed from $2 to $4"; return 1; fi
+  return 0
+}

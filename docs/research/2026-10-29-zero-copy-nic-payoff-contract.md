@@ -82,9 +82,11 @@ The rig, workload and procedure of the 2026-09-05 sitting
 
 One source revision and toolchain (Zig 0.16.0) produce two proxy artifacts
 that differ only in `-Dexperimental-zc-slots` (4 and 8), plus the `bench`
-generator. Local and deployed SHA-256 hashes must match, as the preconditions
-record; the two proxy hashes must differ, which `bench/threeway.sh` already
-enforces for slot rows.
+generator. *(Clarified 2026-10-30 for part 4.)* Both proxy artifacts are
+built with `-Dzc-slot-used-mask=true`; the payoff rig refuses to start a zl4
+row whose startup log lacks that build's line. Local and deployed SHA-256
+hashes must match, as the preconditions record; the two proxy hashes must
+differ, which `bench/threeway.sh` already enforces for slot rows.
 
 | Contender | Artifact | Configuration | Role |
 |---|---|---|---|
@@ -153,6 +155,14 @@ Neither the contract's smoke nor its measured rows may run until part 4,
 its separate review and required checks are complete and a new metered `go`
 is given. Mock shell fixtures are not producer evidence or a sitting pass.
 
+*(Annotated 2026-10-30: part 4 is implemented for Issue #91 and replaces the
+slice-1 guard with the observations themselves. `bench/EVIDENCE.md`, "NIC
+Payoff Slot-Use and Boot Observations", records the build option, the rig
+checks and both fixture sets. Its producer fixtures count only from an
+exact-HEAD Linux `test.yml` run, whose new required step executes them in the
+sitting's own build. Until that run, the PR's review, its merge and a new
+metered `go`, no smoke or measured row may run.)*
+
 ## 4. Schedule
 
 1. **Preconditions**, recorded as in the 2026-09-05 `preconditions.log`, plus
@@ -164,14 +174,18 @@ is given. Mock shell fixtures are not producer evidence or a sitting pass.
    `ORDER="zl4zc zl4zcs8 zl4zc32s8"`. Every contender proves its threshold and
    slot count, produces a complete `ops` scrape with a valid slot-use mask,
    satisfies both histogram identities, keeps `zc_enomem=0`, completes every
-   generator and passes the per-run boot checks. Higher-slot use in this short
-   smoke is reported, not substituted for the measured rows' E4 evidence.
+   generator and passes the per-run boot checks against the preconditions'
+   boot IDs (step 3). Higher-slot use in this short smoke is reported, not
+   substituted for the measured rows' E4 evidence.
 3. **Measured rows**:
    `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" PAIRS="zl4zc:zl4zcs8 zl4zc:zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`,
    with `PROXY`, `SOURCE_REV`, `ZL4_S4` and `ZL4_S8` exported as in the
    2026-09-05 `sit.sh`. The patched rig refuses this set without the `PAIRS`
-   declaration. That is three fresh invocations inside the `zl4` bracket, each
-   candidate leading the rotated set once:
+   declaration. *(Clarified 2026-10-30 for part 4.)* The smoke and the measured
+   rows also export `BOOT_LOAD` and `BOOT_PROXY`. Those are the boot IDs
+   recorded in step 1's preconditions, never re-read at launch: re-reading
+   would rebaseline after a reboot. That is three fresh invocations inside the
+   `zl4` bracket, each candidate leading the rotated set once:
    - round 1: `zl4 zl4zc zl4zcs8 zl4zc32s8 zl4last`
    - round 2: `zl4 zl4zcs8 zl4zc32s8 zl4zc zl4last`
    - round 3: `zl4 zl4zc32s8 zl4zc zl4zcs8 zl4last`

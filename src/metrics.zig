@@ -7,6 +7,15 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const linux = sys.linux;
+const build_options = @import("build_options");
+
+/// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
+/// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
+/// the option (test.yml writes its own) builds the normal proxy.
+pub const SLOT_USED_MASK: bool = if (@hasDecl(build_options, "zc_slot_used_mask"))
+    build_options.zc_slot_used_mask
+else
+    false;
 
 pub const Counter = struct {
     raw: u64 = 0,
@@ -30,6 +39,23 @@ pub const Gauge = struct {
     }
     pub inline fn get(self: *const Gauge) i64 {
         return @atomicLoad(i64, &self.raw, .unordered);
+    }
+};
+
+/// One bit per zero-copy slot that carried a send: bit `n` is set when a
+/// positive-byte data completion of a SEND_ZC/SENDMSG_ZC submission in slot
+/// `n` still owes its notification (F_MORE). It proves use, not copy
+/// avoidance, simultaneous occupancy, notification release or lifecycle
+/// safety. Written only by the owning worker, like `Counter`; never reset
+/// during a process's life, so a fresh proxy starts at zero.
+pub const SlotUseMask = struct {
+    raw: u64 = 0,
+
+    pub inline fn set(self: *SlotUseMask, slot: u6) void {
+        @atomicStore(u64, &self.raw, @atomicLoad(u64, &self.raw, .unordered) | (@as(u64, 1) << slot), .unordered);
+    }
+    pub inline fn get(self: *const SlotUseMask) u64 {
+        return @atomicLoad(u64, &self.raw, .unordered);
     }
 };
 
@@ -224,11 +250,16 @@ pub const Stats = struct {
     /// because RSS spreads each worker's connections over all of them.
     napi_ids_tracked: Counter = .{},
 
+    /// Evidence-only, `void` in a normal build; see `SlotUseMask`. Neither a
+    /// Counter nor a Gauge, so the summed series below never include it.
+    zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
+
     // 41 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 472 bytes. The count is by hand because the
-    // struct cannot introspect itself mid-definition; the size test below is
-    // the guard against a missed update.
-    _pad: [(64 - ((59 * 8) % 64)) % 64]u8 = undefined,
+    // this pad excluded — occupy 472 bytes, and the evidence-only slot-use
+    // mask 8 more when compiled in. The count is by hand because the struct
+    // cannot introspect itself mid-definition; the size tests below are the
+    // guard against a missed update.
+    _pad: [(64 - ((59 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
@@ -350,6 +381,14 @@ fn emitZcSendSizeHistogram(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     return true;
 }
 
+/// The scrape's single slot-use value: every worker's bits ORed, never
+/// summed — two workers using slot 0 is still bit 0.
+fn slotUsedMask(reg: *const Registry) u64 {
+    var mask: u64 = 0;
+    for (reg.workers) |*w| mask |= w.zc_slot_used.get();
+    return mask;
+}
+
 fn renderZcSendSizeHistogram(reg: *const Registry, buf: []u8) ?usize {
     var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
     if (!emitZcSendSizeHistogram(reg, &out)) return null;
@@ -377,6 +416,11 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
+    if (SLOT_USED_MASK) {
+        n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
+            slotUsedMask(reg),
+        }) catch return buf[0..n]).len;
+    }
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -411,6 +455,10 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
     }
     logZcSendSizeHistogramTo(reg, fd);
+    if (SLOT_USED_MASK) {
+        sys.infoTo(fd, "# TYPE zl4_zc_slot_used_mask gauge", .{});
+        sys.infoTo(fd, "zl4_zc_slot_used_mask {d}", .{slotUsedMask(reg)});
+    }
 
     sys.infoTo(fd, "# TYPE zl4_worker_conns_active gauge", .{});
     for (reg.workers, 0..) |*w, i| {
@@ -476,6 +524,36 @@ test "Stats stays a whole number of cache lines" {
     // exists to prevent. Fail here instead.
     try std.testing.expectEqual(@as(usize, 0), @sizeOf(Stats) % 64);
     try std.testing.expectEqual(@as(usize, 0), @alignOf(Stats) % 8);
+}
+
+test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
+    // Checked at compile time, so a cross-compile already catches a slip.
+    comptime {
+        if (@sizeOf(Stats) != 512) @compileError("Stats is no longer eight cache lines");
+        if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
+            @compileError("a normal build carries the slot-use mask");
+    }
+    var workers = [_]Stats{.{}};
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    try std.testing.expectEqual(SLOT_USED_MASK, std.mem.indexOf(u8, out, "zc_slot_used_mask") != null);
+}
+
+test "slot-use mask scrapes the bitwise OR of every worker, never a sum" {
+    if (!SLOT_USED_MASK) return error.SkipZigTest;
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].zc_slot_used.set(0);
+    workers[1].zc_slot_used.set(0);
+    workers[1].zc_slot_used.set(7);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    // 0x81: bit 0 from both workers counted once, bit 7 from one.
+    try std.testing.expect(std.mem.indexOf(u8, out, "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask 129\n") != null);
+    var fresh = [_]Stats{.{}};
+    const empty = Registry{ .workers = &fresh, .start_ms = sys.nowMs() };
+    try std.testing.expect(std.mem.indexOf(u8, render(&empty, &buf), "zl4_zc_slot_used_mask 0\n") != null);
 }
 
 test "peer aborts are counted apart from io_errors" {

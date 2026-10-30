@@ -2111,3 +2111,101 @@ test "reserving two entries with one slot free submits before handing out either
         return error.TestUnexpectedResult;
     }
 }
+
+// Issue 77 NIC payoff contract §3 part 4 and §5: the slot-use mask in the
+// sitting's own build (event recorder off, mask on), in both layouts. Every
+// completion goes through `dispatch`, the path a real CQE takes.
+fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) void {
+    const c = w.conns.at(ci);
+    c.refs = 1;
+    c.dirs[dir].flags.send_busy = true;
+    c.dirs[dir].send_aux = slot;
+    var cqe = std.mem.zeroes(linux.io_uring_cqe);
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot }).pack();
+    cqe.res = res;
+    cqe.flags = flags;
+    w.dispatch(cqe);
+}
+
+// Both run their dispatches in every Linux build. A mask build checks the
+// bits and a normal build that no mask exists; both check the bytes the
+// zero-copy path counted, so neither passes without the dispatches. Neither
+// skips, so test.yml's skip-rejecting worker step holds in both builds.
+test "slot-use mask records each zero-copy slot whose data completion owes a notification" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 1 };
+
+    const last: u16 = tcp.ZC_SLOTS - 1;
+    if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
+    // The layout's last slot, as SENDMSG_ZC or SEND_ZC would complete it.
+    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
+    // The other direction ORs into the same worker mask.
+    dispatchSlotMaskSend(&w, ci, 0, 0, 4096, linux.IORING_CQE_F_MORE);
+    if (metrics.SLOT_USED_MASK) try std.testing.expectEqual((@as(u64, 1) << @intCast(last)) | 1, stats.zc_slot_used.get());
+    // Every compiled slot used: exactly the layout's bits, none beyond.
+    var slot: u16 = 0;
+    while (slot < tcp.ZC_SLOTS) : (slot += 1) dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
+    try std.testing.expectEqual(@as(u64, 64 + 4096) + tcp.ZC_SLOTS, stats.zc_bytes.get());
+    if (metrics.SLOT_USED_MASK) {
+        const layout: u64 = (@as(u64, 1) << tcp.ZC_SLOTS) - 1;
+        try std.testing.expectEqual(layout, stats.zc_slot_used.get());
+        // Only the eight-slot layout can show the added slots the
+        // contract's E4 reads as `(mask & 0xf0) != 0`.
+        try std.testing.expectEqual(tcp.ZC_SLOTS > 4, stats.zc_slot_used.get() & 0xf0 != 0);
+    } else {
+        // A normal build carries no mask: nothing above could set one.
+        comptime std.debug.assert(@sizeOf(@FieldType(metrics.Stats, "zc_slot_used")) == 0);
+    }
+}
+
+test "slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var stats = metrics.Stats{};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
+    w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    try w.conns.init(1);
+    defer w.conns.deinit();
+    var lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
+    w.listeners = &listeners;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 43, .lid = 0, .state = .active, .refs = 1 };
+    const last: u16 = tcp.ZC_SLOTS - 1;
+
+    // A copying send (no slot) moved bytes but used no slot.
+    dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
+    // A zero-copy completion without F_MORE owes no notification.
+    dispatchSlotMaskSend(&w, ci, 0, last, 4096, 0);
+    // Zero bytes prove nothing, notification owed or not.
+    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
+    // An error that still owes its notification is not a send.
+    dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@intFromEnum(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
+    try std.testing.expect(c.dirs[1].zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
+    // The notification itself releases the slot without marking it.
+    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
+    try std.testing.expectEqual(@as(u8, 0), c.dirs[1].zc_pending);
+    // Of those, only the zero-copy completion without F_MORE counted bytes.
+    try std.testing.expectEqual(@as(u64, 4096), stats.zc_bytes.get());
+    if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
+    // Sanity: the same harness does record a real use.
+    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    try std.testing.expectEqual(@as(u64, 4096 + 64), stats.zc_bytes.get());
+    if (metrics.SLOT_USED_MASK) {
+        try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
+    } else {
+        comptime std.debug.assert(@sizeOf(@FieldType(metrics.Stats, "zc_slot_used")) == 0);
+    }
+}

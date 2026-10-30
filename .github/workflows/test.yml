@@ -70,6 +70,38 @@ jobs:
           done
           exit "$status"
 
+      # The Issue 77 NIC payoff sitting's own build: event recorder off,
+      # slot-use mask on (contract section 3 part 4). Its producer fixtures
+      # must execute in both layouts; a skip or an absent count fails.
+      - name: Required slot-use mask fixtures in both layouts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          for slots in 4 8; do
+            options="$RUNNER_TEMP/correctness/options-mask-$slots.zig"
+            printf 'pub const experimental_zc_slots: u8 = %s;\npub const evidence_events: u24 = 0;\npub const zc_slot_used_mask: bool = true;\n' "$slots" > "$options"
+            log="$RUNNER_TEMP/correctness/slot-mask-$slots.log"
+            zig test -O${{ matrix.optimize }} --dep build_options \
+              -Mroot=src/main.zig -Mbuild_options="$options" \
+              --test-filter 'slot-use mask' 2>&1 | tee "$log" || status=1
+            # Exactly these four fixtures, each reporting OK: a renamed, lost
+            # or swapped one fails here, not only a wrong count.
+            named=1
+            for t in 'metrics.test.the slot-use mask costs a normal build nothing' \
+                     'metrics.test.slot-use mask scrapes the bitwise OR of every worker' \
+                     'worker.test.slot-use mask records each zero-copy slot' \
+                     'worker.test.slot-use mask ignores copying sends'; do
+              grep -F "$t" "$log" | grep -q 'OK$' || named=0
+            done
+            if grep -q 'SKIP' "$log" || ! grep -Fxq 'All 4 tests passed.' "$log" || [ "$named" = 0 ]; then
+              echo "::error::Required slot-use mask coverage failed, skipped, or absent for $slots slots"
+              status=1
+            fi
+          done
+          exit "$status"
+
       - name: Required Linux benchmark fixtures
         if: ${{ !cancelled() }}
         shell: bash

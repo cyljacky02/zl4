@@ -31,9 +31,20 @@ pub fn build(b: *std.Build) void {
         "Bounded events per worker for off-rental instrumentation (0 disables; requires --evidence-dir)",
     ) orelse 0;
 
+    // Evidence-only, for the Issue 77 NIC payoff sitting (contract §3 part 4):
+    // compiled in, `/metrics` gains `zl4_zc_slot_used_mask`; off, the build is
+    // the normal one. Independent of `evidence-events`, so the sitting's
+    // artifacts carry the mask without the event recorder's cost.
+    const zc_slot_used_mask = b.option(
+        bool,
+        "zc-slot-used-mask",
+        "Evidence-only: export the zero-copy slot-use mask on /metrics (Issue 77 NIC payoff)",
+    ) orelse false;
+
     const exe_options = b.addOptions();
     exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
     exe_options.addOption(u24, "evidence_events", evidence_events);
+    exe_options.addOption(bool, "zc_slot_used_mask", zc_slot_used_mask);
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -120,6 +131,7 @@ pub fn build(b: *std.Build) void {
             const test_options = b.addOptions();
             test_options.addOption(u8, "experimental_zc_slots", zc_slots);
             test_options.addOption(u24, "evidence_events", capacity);
+            test_options.addOption(bool, "zc_slot_used_mask", false);
             const test_module = b.createModule(.{
                 .root_source_file = b.path("src/main.zig"),
                 .target = target,
@@ -135,5 +147,25 @@ pub fn build(b: *std.Build) void {
             test_compile_step.dependOn(&tests.step);
             test_step.dependOn(&b.addRunArtifact(tests).step);
         }
+        // The NIC payoff sitting's own configuration: event recorder off,
+        // slot-use mask on, in both layouts.
+        const mask_options = b.addOptions();
+        mask_options.addOption(u8, "experimental_zc_slots", zc_slots);
+        mask_options.addOption(u24, "evidence_events", 0);
+        mask_options.addOption(bool, "zc_slot_used_mask", true);
+        const mask_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != debug,
+            .single_threaded = false,
+        });
+        mask_module.addOptions("build_options", mask_options);
+        const mask_tests = b.addTest(.{
+            .name = b.fmt("test-zc-slots-{d}-slot-mask", .{zc_slots}),
+            .root_module = mask_module,
+        });
+        test_compile_step.dependOn(&mask_tests.step);
+        test_step.dependOn(&b.addRunArtifact(mask_tests).step);
     }
 }

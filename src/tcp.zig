@@ -1129,6 +1129,13 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     // Its bytes still went out on a zero-copy submission and are counted
     // as such: `zc_bytes` measures what the knob was asked to carry.
     if (slot < ZC_SLOTS) w.stats.zc_bytes.add(@intCast(cqe.res));
+    // Evidence-only (Issue 77 NIC payoff contract §5): bytes that left on a
+    // zero-copy submission still owing its notification prove this slot
+    // carried a send. Selection, copying sends, errors and notifications
+    // never reach here; a zero-byte completion proves nothing.
+    if (metrics.SLOT_USED_MASK) {
+        if (slot < ZC_SLOTS and more and cqe.res > 0) w.stats.zc_slot_used.set(@intCast(slot));
+    }
     const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
     zcHeld(w, dir).add(consume(w, ci, dir, d, @intCast(cqe.res), hold));
     c.last_ms = w.now;

@@ -521,6 +521,82 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
+## NIC Payoff Slot-Use and Boot Observations
+
+This is the Issue 77 NIC payoff contract's section 3 part 4 (issue #91). It is
+evidence for one bounded sitting, not lifecycle evidence.
+
+**The proxy.** `-Dzc-slot-used-mask` (bool, default off) compiles in a
+per-worker `SlotUseMask` (`src/metrics.zig`). Bit `n` is set only at the
+data completion of a SEND_ZC/SENDMSG_ZC submission in slot `n` that moved
+bytes (`res > 0`) and still owes its notification (F_MORE). The hook sits
+beside `zc_bytes` in `src/tcp.zig`. Selection, copying sends, errors,
+zero-byte completions and notifications never set a bit.
+
+`/metrics` renders `zl4_zc_slot_used_mask` as the bitwise OR of every worker,
+never a sum. The `ops` scrape prints it as `zc_slot_used_mask=0xNN`, or as
+`missing`/`malformed`, never as a zero. A mask build also says so at startup:
+`zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask`.
+
+The option is independent of `-Devidence-events`. The sitting's artifacts
+therefore carry the mask without the event recorder's cost. Off, the field is
+`void`: the Linux ReleaseFast normal builds are byte-identical to `main`'s in
+both layouts (four-slot `5cf2027b...`, eight-slot `39e2a1f7...`), and
+`Stats` stays 512 bytes either way (a compile-time check).
+
+The mask proves that an added slot carried a send. It says nothing about copy
+avoidance, simultaneous occupancy, notification release or lifecycle safety.
+
+**The rig.** An invocation whose `ORDER` includes `zl4zcs8` is a payoff
+sitting.
+
+- **Boot IDs.** It requires `BOOT_LOAD` and `BOOT_PROXY` before any host
+  operation. These are the boot IDs recorded in the preconditions, never
+  re-read at launch.
+  - Both hosts are read immediately before every run, smoke and bracket rows
+    included.
+  - They are read again after every run that passed that check, however the
+    run ended, so a reboot that broke a run mid-way is recorded on that row.
+  - A failed or malformed read drops that run. A changed ID drops the
+    spanning run and, since the expectation never moves, every later one.
+    There is no rebaseline.
+- **Mask build.** A payoff zl4 row must also show the mask build's startup
+  line. A binary built without the mask fails at start, not after the run.
+- **Masks.** Every zl4 row's mask is checked against its layout: zero for
+  zero-copy-off rows, bits 0-3 for four-slot rows, bits 0-7 for eight-slot
+  rows. Missing, malformed or out-of-layout masks drop the row (E2).
+- **No added-slot use.** A valid eight-slot mask without one is kept, and the
+  row says it leaves the candidate unarmed (E4). The note is printed only for
+  a row that survives every check.
+- **Output.** `RESULTMASK <mode> <mask>...` lists one mask per surviving run,
+  never merged.
+
+**Fixtures.** Producer fixtures (`slot-use mask ...` in `src/worker.zig` and
+`src/metrics.zig`) run in the sitting's own build (recorder off, mask on), in
+both layouts, and `test.yml` requires them to execute without a skip. The
+`worker.zig` pair also runs, without skipping, in every other Linux build:
+there it checks the bytes its dispatches count, and that no mask field
+exists.
+`bench/test/payoff-rig.sh` drives the real `threeway-rounds.sh`, `threeway.sh`
+and `nic-proxy.sh ops` against a mocked proxy host. It runs 50 checks:
+- the pure checks;
+- a clean sitting;
+- no added-slot use, kept with its E4 note, and the note withheld once that row is dropped;
+- missing, malformed and out-of-layout masks;
+- binaries built without the mask;
+- a reboot inside the final round, both clean and breaking the sitting's
+  last run mid-way;
+- a load-host reboot;
+- a failed boot read;
+- a missing preconditions ID;
+- issue #65's program unchanged.
+
+Mutants were each killed: dropping the after-run read (5 failures), reading
+a missing mask as `0x00` (3), after-reads on successful runs only (2),
+and no mask-build startup proof (2).
+
+Neither part has run on a NIC, and no sitting is authorized by them.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real
