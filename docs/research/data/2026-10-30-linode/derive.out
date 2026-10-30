@@ -62,6 +62,7 @@ E1: held
 == measured rows (tw-bulk-full.log; E2/E3 per row)
 sit.out ends SIT-ALL-DONE with status 0: ok
 round orders match contract section 4 step 3: ok
+measured blocks 15; each round's block sequence equals contract section 4 step 3, nothing rerun, replaced or appended: ok
 round mode      RESULT  EFF CPU      BP  zerocopy no_slot  slot_loss share mask gens buf_exh mean_zc_KiB checks
     1 zl4          880  802  14   39383         0       0          - 0.000 0x00   16       0           - clean
     1 zl4zc        887 1065  10   39256    173511   96228      0.357 0.518 0x0f   16       0         461 clean
@@ -79,6 +80,7 @@ round mode      RESULT  EFF CPU      BP  zerocopy no_slot  slot_loss share mask 
     3 zl4zcs8      887 1052  11   40176    273868    1767      0.006 0.795 0xff   16       0         447 clean
     3 zl4last      884  818  14   40907         0       0          - 0.000 0x00   16       0           - clean
 rows clean: 15/15; generators 240 with 0 errors; boot observations 30; backpressure 0.966-1.019x opening zl4
+descriptive (15/15/15/15 rows): throughput 879-892 MB/s; zl4 process 10.2%-13.7% of its 8 worker cores; those cores busy incl. softirq 25.5%-31.3%; proxy TCP retransmissions 6460617-7444573 per row
 
 == per-round values (contract section 5; three decimals as in the README)
 round   e_r   t_r  e'_r  t'_r   d_r | loss zc  s8 c32s8 | share zc  s8 c32s8 | masks zc s8 c32s8 | clean P S | rig PAIRMATCH P S
@@ -87,6 +89,7 @@ round   e_r   t_r  e'_r  t'_r   d_r | loss zc  s8 c32s8 | share zc  s8 c32s8 | m
     3 1.016 0.994 0.977 0.990 1.002 | 0.347 0.006 0.045 | 0.535 0.795 0.800 | 0x0f 0xff 0xff | y y | y y
 median 1.016 0.994 1.013 0.992 1.002 | 0.347 0.006 0.045 | 0.535 0.786 0.800
 rig PAIRMATCH agrees with the derived clean rounds: ok
+per-core drift, descriptive and not a contract gate (E3 bounds d_r on throughput): bracket zl4last/zl4 RESULTEFF 1.123, 0.981, 0.999; zl4zc RESULTEFF 969-1065 (1.099x across rounds)
 
 == gates (contract section 6; medians over each comparison's clean rounds)
 clean rounds: primary [1, 2, 3], secondary [1, 2, 3]

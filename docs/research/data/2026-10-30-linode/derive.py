@@ -49,6 +49,7 @@ ROUND_ORDERS = {  # contract section 4 step 3
     3: ["zl4", "zl4zc32s8", "zl4zc", "zl4zcs8", "zl4last"],
 }
 SKEW = 5  # seconds tolerated between the load host's `started` clock and the proxy's log names
+W = 8  # contract section 2: eight workers masked to proxy cores 0-7; the rig's CPU ceiling is W cores
 
 out = []
 
@@ -87,7 +88,7 @@ def parse_blocks(text):
         m = re.match(r"^  contender (\S+) \(bulk\)$", line)
         if m:
             cur = {"round": rnd, "mode": m.group(1), "gens": [], "boot": {}, "ops": None,
-                   "res": {}, "started": None, "bangs": []}
+                   "res": {}, "started": None, "bangs": [], "cpu": None, "host": None, "retrans": None}
             blocks.append(cur)
             continue
         if cur is None:
@@ -109,6 +110,18 @@ def parse_blocks(text):
         m = re.match(r"^\s+ops\s+(.*)$", line)
         if m:
             cur["ops"] = dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv)
+            continue
+        m = re.match(r"^\s+proxy\s+(\d+)/(\d+) jiffies \(\d+% of its cores\) over ([\d.]+)s$", line)
+        if m:
+            cur["cpu"] = (int(m.group(1)), int(m.group(2)), float(m.group(3)))
+            continue
+        m = re.match(r"^\s+hostcpu\s+worker_cores=(\d+) other_cores=(\d+) jiffies over ([\d.]+)s$", line)
+        if m:
+            cur["host"] = (int(m.group(1)), int(m.group(2)), float(m.group(3)))
+            continue
+        m = re.match(r"^\s+tcp_proxy TcpRetransSegs=(\d+) ", line)
+        if m:
+            cur["retrans"] = int(m.group(1))
             continue
         m = re.match(r"^(RESULT|RESULTEFF|RESULTCPU|RESULTBP|RESULTMASK) (\S+) (.+)$", line)
         if m and m.group(2) == cur["mode"]:
@@ -300,6 +313,14 @@ for line in read("tw-bulk.log").split("\n"):
     m = re.match(r"^\s+matched pair (\S+)$", line)
     if m:
         pairmatch[rnd].add(m.group(1))
+seq = {}
+for b in measured_blocks:
+    seq.setdefault(b["round"], []).append(b["mode"])
+round_ok = {r: seq.get(r) == ROUND_ORDERS[r] for r in ROUND_ORDERS}
+extra = sorted(set(seq) - set(ROUND_ORDERS))
+blocks_ok = all(round_ok.values()) and not extra
+say(f"measured blocks {len(measured_blocks)}; each round's block sequence equals contract section 4 step 3, "
+    f"nothing rerun, replaced or appended: {ok(blocks_ok)}")
 rows = {}
 for b in measured_blocks:
     rows.setdefault(b["round"], {})[b["mode"]] = b
@@ -329,8 +350,11 @@ for r in sorted(ROUND_ORDERS):
     def val(mode, key):
         return float(rd[mode]["res"][key])
     d = val("zl4last", "RESULT") / val("zl4", "RESULT")
-    bracket = not row_bad[(r, "zl4")] and not row_bad[(r, "zl4last")] and 0.90 <= d <= 1.10
+    bracket = (round_ok[r] and not extra and not row_bad[(r, "zl4")] and not row_bad[(r, "zl4last")]
+               and 0.90 <= d <= 1.10)
     entry = {"r": r, "d": d,
+             "dc": val("zl4last", "RESULTEFF") / val("zl4", "RESULTEFF"),
+             "eff_zc": int(val("zl4zc", "RESULTEFF")),
              "clean_p": bracket and not row_bad[(r, "zl4zc")] and not row_bad[(r, "zl4zcs8")],
              "clean_s": bracket and not row_bad[(r, "zl4zc")] and not row_bad[(r, "zl4zc32s8")],
              "e": val("zl4zcs8", "RESULTEFF") / val("zl4zc", "RESULTEFF"),
@@ -346,12 +370,20 @@ for r in sorted(ROUND_ORDERS):
     entry["rig_s"] = "zl4zc:zl4zc32s8" in pairmatch.get(r, set())
     table.append(entry)
 
-E2E3 = all(not v for v in row_bad.values())
+E2E3 = blocks_ok and all(not v for v in row_bad.values())
 bps = [x for e in table for x in e["bp"]]
 say(f"rows clean: {sum(not v for v in row_bad.values())}/{len(row_bad)}; "
     f"generators {sum(len(b['gens']) for b in measured_blocks)} with {sum(sum(b['gens']) for b in measured_blocks)} errors; "
     f"boot observations {sum(len(b['boot']) for b in measured_blocks)}; "
     f"backpressure {min(bps):.3f}-{max(bps):.3f}x opening zl4")
+thr = [int(b["res"]["RESULT"]) for b in measured_blocks if "RESULT" in b["res"]]
+cpu = [b["cpu"][0] / b["cpu"][1] for b in measured_blocks if b["cpu"]]
+host = [b["host"][0] / (W * b["host"][2] * 100) for b in measured_blocks if b["host"]]
+retr = [b["retrans"] for b in measured_blocks if b["retrans"] is not None]
+if thr and cpu and host and retr:
+    say(f"descriptive ({len(thr)}/{len(cpu)}/{len(host)}/{len(retr)} rows): throughput {min(thr)}-{max(thr)} MB/s; "
+        f"zl4 process {min(cpu):.1%}-{max(cpu):.1%} of its {W} worker cores; those cores busy incl. softirq "
+        f"{min(host):.1%}-{max(host):.1%}; proxy TCP retransmissions {min(retr)}-{max(retr)} per row")
 
 # --- per-round values ------------------------------------------------------------
 
@@ -379,6 +411,10 @@ if P and S:
         f"{m_(P, 'share_zl4zc'):.3f} {m_(P, 'share_zl4zcs8'):.3f} {m_(S, 'share_zl4zc32s8'):.3f}")
 say(f"rig PAIRMATCH agrees with the derived clean rounds: "
     f"{ok(all(e['rig_p'] == e['clean_p'] and e['rig_s'] == e['clean_s'] for e in table))}")
+effs = [e["eff_zc"] for e in table]
+say(f"per-core drift, descriptive and not a contract gate (E3 bounds d_r on throughput): "
+    f"bracket zl4last/zl4 RESULTEFF {fl([e['dc'] for e in table], 3)}; "
+    f"zl4zc RESULTEFF {min(effs)}-{max(effs)} ({max(effs) / min(effs):.3f}x across rounds)")
 
 # --- gates -----------------------------------------------------------------------
 
@@ -398,7 +434,7 @@ G["E5"] = len(P) >= 3 and m_(P, "e") >= 1.05 and all(e["e"] > 1.0 for e in P) an
 G["E6"] = len(S) >= 3 and m_(S, "e2") >= 1.05 and all(e["e2"] > 1.0 for e in S) and m_(S, "t2") >= 0.98
 say(f"clean rounds: primary {[e['r'] for e in P]}, secondary {[e['r'] for e in S]}")
 say(f"E1 {'held' if G['E1'] else 'FAILED'}")
-say(f"E2/E3 {'held' if G['E2/E3'] else 'FAILED'} in every measured row")
+say(f"E2/E3 {'held in every measured row' if G['E2/E3'] else 'FAILED: not every measured row is clean'}")
 if P and S:
     say(f"E4a {'held' if G['E4a'] else 'FAILED'}: median slot_loss(zl4zc) {m_(P, 'loss_zl4zc'):.4f} (floor 0.25)")
     say(f"E4b {'held' if G['E4b'] else 'FAILED'}: per-round loss differences {fl(dl_p)}, "
@@ -422,8 +458,8 @@ if P and S:
         f"median {med(sh_p):.3f} (0.20-0.35)")
     say(f"F3 {'held' if 1.02 <= m_(P, 'e') <= 1.11 else 'failed'}: median e_r {m_(P, 'e'):.4f} "
         f"(about 1.06, plausibly 1.02-1.11)")
-    f4 = m_(S, "e2") >= 1.05 and m_(S, "e2") >= 1.016
-    say(f"F4 {'not refuted' if f4 else 'failed'}: median e'_r {m_(S, 'e2'):.4f} against 'about 1.10' "
+    f4_failed = m_(S, "e2") < 1.05 and m_(S, "e2") < 1.016
+    say(f"F4 {'failed' if f4_failed else 'not refuted'}: median e'_r {m_(S, 'e2'):.4f} against 'about 1.10' "
         f"(no tolerance stated; failed when below both the 1.05 gate and the lowest 2026-09-05 "
         f"descriptive ratio the forecast cites, 1.016)")
     f5 = abs(m_(S, "share_zl4zc32s8") - 0.795) <= 0.05 and m_(S, "loss_zl4zc32s8") <= 0.10

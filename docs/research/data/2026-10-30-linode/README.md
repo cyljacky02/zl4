@@ -35,9 +35,14 @@ deployed SHA-256 hashes matched. No default `zl4` binary existed on the proxy.
 every smoke and measured run, and every read matched.
 
 **Timing and cost.** The meter ran from `rig.sh create` at 03:18:55Z to the
-last instance deletion at 04:06:46Z: about 48 minutes, approximately $1.03 at
-$1.296/hour. That is inside the 3 h / USD 5 ceiling. The measured rows ran
-from 03:23:56Z to 04:05:26Z.
+last instance deletion at 04:06:46Z, about 48 minutes. The create time is
+`rig.sh create`'s console output; the first API event is the VPC creation at
+03:19:05Z (`teardown.log`). The measured rows ran from 03:23:56Z to
+04:05:26Z.
+
+Pro rata at $1.296/hour, that is about $1.03. Linode rounds usage up to the
+nearest hour, so the billed charge is about $1.30: one hour for each of the
+two instances. Both figures are inside the 3 h / USD 5 ceiling.
 
 **Teardown.** It restored the three-instance protected keep-list and an empty
 VPC list. No public address or credential is retained.
@@ -53,7 +58,7 @@ VPC list. No public address or credential is retained.
 | `proxy-tmp.tgz` | Eight generated configs, 17 archived proxy logs and the final live proxy log: three smoke starts plus all 15 measured starts, in run order. Every log proves its row's compiled slot count, threshold (none for `zl4`/`zl4last`) and mask build. `ss-archive/` is empty because `SS_SAMPLES=0`. |
 | `smoke.sh`, `sit.sh`, `sit.out` | The exact load-host drivers, byte-identical to the stamped copies, and the sitting timestamps. |
 | `rig.sh` | The operator's rental driver; see the next section. |
-| `derive.py`, `derive.out` | Added after review on 2026-10-30. `derive.py` (standard-library Python 3) re-derives every value in this README from the files above. `derive.out` is its fixed output: the input hashes, E1 with the smoke, the 18 startup proofs checked in run order and time window, each row's E2/E3 checks, the per-round ratios, the gates, the forecasts and the branch. `python derive.py --check` reproduces it byte for byte. |
+| `derive.py`, `derive.out` | Added after review on 2026-10-30. `derive.py` (standard-library Python 3) re-derives every value in this README from the files above. `derive.out` is its fixed output: the input hashes, E1 with the smoke, the 18 startup proofs checked in run order and time window, the 15-row sequence (nothing rerun, replaced or appended), each row's E2/E3 checks, the per-round ratios with the descriptive drift and CPU figures, the gates, the forecasts and the branch. `python derive.py --check` reproduces it byte for byte. |
 | `teardown.log` | Lifecycle evidence. It records the protected-ID set hash before creation and after teardown, the fetch receipts (the proxy archive last, at 04:06:20Z) before deletion began at 04:06:45Z, and the creation and deletion events. Protected IDs are omitted. |
 
 ## The rental driver
@@ -130,9 +135,14 @@ The `zl4` and `zl4last` rows reported `0x00`, `zc_no_slot=0` and share
 0.000 in every round.
 
 Descriptive figures, which decide nothing:
-- **Throughput.** It stayed between 879 and 892 MB/s in every row.
-- **Proxy CPU.** It was 10-11% of the proxy's cores for zero-copy rows and
-  12-14% for plain rows.
+- **Throughput.** It stayed between 879 and 892 MB/s in every row. The proxy
+  logged 6.46-7.44 million TCP retransmissions per row.
+- **Proxy CPU.** This is the rig's `RESULTCPU`, which counts the zl4 process
+  against its eight worker cores (W=8, cores 0-7), not all 16 host cores.
+  - zl4 used 10-11% of those cores in zero-copy rows and 12-14% in plain
+    rows.
+  - Counting softirq, those cores were 25.5-31.3% busy (`hostcpu`).
+  - `RESULTEFF` divides by the process's CPU only.
 - **Mean zero-copy payloads.** They were 461-463 KiB for `zl4zc`, 446-447 KiB
   for `zl4zcs8` and 331-351 KiB for `zl4zc32s8`.
 - **`buf_exhausted`.** It was nonzero in three rows (5, 14 and 4). It is not
@@ -210,7 +220,9 @@ candidates armed and both payoff gates failed.
 **What the masks show.** A `0xff` mask shows that each of slots 4-7 carried
 at least one successful zero-copy submission during the row (contract §5).
 It does not show eight sends in flight at once, copy avoidance or
-notification release.
+notification release. The scrape ORs the masks of every worker and both
+directions. So `0xff` means each slot index was used by some worker in some
+direction, not by every worker.
 
 Branch 5 also asks whether eight bound too. It did not bind by the
 contract's 0.25 floor. The pressure did not vanish, though: residual median
@@ -223,11 +235,24 @@ gate. It is not a statistical demonstration that eight slots can never gain
 5% per core.
 - **Spread.** The per-round ratios ranged from 0.992 to 1.064 (primary) and
   from 0.977 to 1.052 (secondary). In each comparison one round was above
-  1.05 and one at or below 1.00. The medians, 1.016 and 1.013, sit well
-  below the gate, but the spread is wide relative to it.
-- **Load.** The relay was link-bound at 879-892 MB/s, with the proxy at
-  10-14% of its cores. The comparison is therefore per-core efficiency at a
-  fixed, unsaturated load; a CPU-bound workload was not measured.
+  1.05 and one at or below 1.00. The medians, 1.016 and 1.013, sit below
+  the gate, but the spread is wide relative to it.
+- **Per-core drift.** The per-core figure itself drifted more than the gate.
+  - The same-binary bracket, `zl4last` against `zl4` on `RESULTEFF`, moved
+    1.123 in round 1, then 0.981 and 0.999.
+  - The `zl4zc` baseline ranged from 969 to 1065 MB/s per core across
+    rounds, 1.099x.
+
+  The contract's E3 bounds drift on throughput (`d_r`), which this load
+  barely moves, so per-core drift was not gated. Branch 5 therefore means
+  that the predeclared payoff was not shown. It does not show that no
+  payoff exists.
+- **Load.** Throughput was flat at 879-892 MB/s across all contenders, with
+  6.46-7.44 million proxy TCP retransmissions per row. That is consistent
+  with a link or provider rate cap, but link capacity was not measured. The
+  zl4 process used 10-14% of its eight worker cores. The comparison is
+  therefore per-core efficiency at a fixed, unsaturated load; a CPU-bound
+  workload was not measured.
 
 Under [validation contract](../../2026-09-05-zero-copy-validation-contract.md)
 §9 step N, the next step is the separately reviewed product decision. The
