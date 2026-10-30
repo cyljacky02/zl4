@@ -103,6 +103,11 @@ fn exists(dir: fd_t, name: [:0]const u8) bool {
     return true;
 }
 
+fn createEmpty(dir: fd_t, name: [:0]const u8) !void {
+    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+    closeFd(fd);
+}
+
 var publish_nonce: std.atomic.Value(u64) = .init(0);
 
 fn monotonicNs() u64 {
@@ -527,9 +532,23 @@ fn appendMilestoneObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, mile
     defer closeFd(freeze_lease);
     if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
     try checkpoint(hook, .locked);
+    if (exists(attempt_dir, "result.json")) return error.AlreadyClassified;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const attempt = try storedAttempt(arena.allocator(), attempt_dir);
+    if (!milestone.attempt.eql(attempt)) return error.ForeignAttempt;
+    const existing = try loadMilestones(arena.allocator(), attempt_dir);
+    if (vm.milestonesTerminal(existing) != null) return error.LifecycleTerminal;
+    if (milestone.seq != existing.len) return error.MilestoneSequence;
+    var candidate = try arena.allocator().alloc(vm.Milestone, existing.len + 1);
+    @memcpy(candidate[0..existing.len], existing);
+    candidate[existing.len] = milestone;
+    try vm.verifyMilestones(attempt, candidate);
     // A durable poison marker closes the acknowledgement window: readers
     // reject collected state while publication is in progress, and after a
-    // crash or fsync failure if the marker could not be durably removed.
+    // crash or fsync failure if the marker could not be durably removed. It
+    // is created only after the checks above, so a rejected append never
+    // poisons an attempt that is already collected or classified.
     const collecting = milestone.milestone == .collected;
     if (collecting) {
         try createEmpty(attempt_dir, ".raw-freeze.pending");
@@ -544,18 +563,6 @@ fn appendMilestoneObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, mile
         _ = linux.unlinkat(attempt_dir, ".raw-freeze.pending", 0);
         _ = linux.fsync(attempt_dir);
     };
-    if (exists(attempt_dir, "result.json")) return error.AlreadyClassified;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const attempt = try storedAttempt(arena.allocator(), attempt_dir);
-    if (!milestone.attempt.eql(attempt)) return error.ForeignAttempt;
-    const existing = try loadMilestones(arena.allocator(), attempt_dir);
-    if (vm.milestonesTerminal(existing) != null) return error.LifecycleTerminal;
-    if (milestone.seq != existing.len) return error.MilestoneSequence;
-    var candidate = try arena.allocator().alloc(vm.Milestone, existing.len + 1);
-    @memcpy(candidate[0..existing.len], existing);
-    candidate[existing.len] = milestone;
-    try vm.verifyMilestones(attempt, candidate);
     if (milestone.milestone == .collected) {
         // the collected list must be exactly the frozen raw set
         const raw = try hashRawObserved(arena.allocator(), attempt_dir, true, hook);
@@ -966,11 +973,6 @@ fn tamper(dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
     try writeAll(fd, bytes);
 }
 
-fn createEmpty(dir: fd_t, name: [:0]const u8) !void {
-    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
-    closeFd(fd);
-}
-
 const Loaded = struct {
     arena: std.heap.ArenaAllocator,
     files: AttemptFiles,
@@ -1070,8 +1072,13 @@ const StoreFixture = struct {
         closeFd(self.run_dir);
         gpa.free(self.rows);
     }
+    fn milestone(self: StoreFixture, kind: vm.MilestoneKind, seq: u32) vm.Milestone {
+        return fx.milestone(fx.manifest(self.rows[0]).attempt, kind, seq, null);
+    }
     fn collected(self: StoreFixture, refs: []const vm.ArtifactRef) vm.Milestone {
-        return fx.milestone(fx.manifest(self.rows[0]).attempt, .collected, 4, refs);
+        var m = self.milestone(.collected, 4);
+        m.raw_artifacts = refs;
+        return m;
     }
 };
 
@@ -1096,10 +1103,9 @@ fn setupDeclared(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
 fn setupStopped(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
     const setup = try setupDeclared(gpa, root);
     errdefer setup.deinit(gpa);
-    const attempt = fx.manifest(setup.rows[0]).attempt;
-    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .armed, 1, null));
-    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .started, 2, null));
-    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .stopped, 3, null));
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.armed, 1));
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.started, 2));
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.stopped, 3));
     return setup;
 }
 
@@ -1312,18 +1318,14 @@ test "linux: freezer wins race and late writer rechecks terminal state after exc
     var late = try TestChild.spawn(setup.attempt_dir, struct {
         fn child(dir: fd_t, channel: TestChannel) !void {
             var observed = channel;
-            try t.expectError(error.RawFrozen, withRawWriterObserved(std.heap.page_allocator, dir, "late", {}, body, .{ .context = &observed, .call = call }));
+            try t.expectError(error.RawFrozen, withRawWriterObserved(std.heap.page_allocator, dir, "late", {}, body, observed.refusals()));
         }
         fn body(_: void, writer: *RawWriter) !void {
             try writer.write("bad");
         }
-        fn call(ptr: *anyopaque, phase: FreezePhase) !void {
-            const channel: *TestChannel = @ptrCast(@alignCast(ptr));
-            if (phase == .waiting) try channel.send('T');
-        }
     }.child);
     defer late.deinit();
-    try late.channel.expect('T');
+    try late.channel.expect('B');
     try late.channel.quiet();
     try expectExclusiveBlocked(setup.attempt_dir);
     try expectUncollected(setup.attempt_dir);
@@ -1398,7 +1400,7 @@ test "linux: two appenders of one sequence number serialize and only the first i
     defer root.deinit();
     const setup = try setupDeclared(t.allocator, root.fd);
     defer setup.deinit(t.allocator);
-    const armed = fx.milestone(fx.manifest(setup.rows[0]).attempt, .armed, 1, null);
+    const armed = setup.milestone(.armed, 1);
     var first = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = armed, .pause = .locked }, TestFreezer.child);
     defer first.deinit();
     try first.channel.expect('T');
@@ -1654,6 +1656,34 @@ test "linux: injected collection failures never become trusted collected state" 
             try expectUncollected(setup.attempt_dir);
         }
     }
+}
+
+test "linux: a rejected collected append leaves the attempt and its result readable" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupCollected(gpa, root.fd);
+    defer setup.deinit(gpa);
+    // Fail the marker's sync if a rejected append ever reaches it: the marker
+    // would stay, and every reader would refuse this attempt from then on.
+    const Fault = struct {
+        fn call(_: *anyopaque, phase: FreezePhase) !void {
+            if (phase == .pending_sync) return error.InjectedFault;
+        }
+    };
+    var context: u8 = 0;
+    const fault: FreezeHook = .{ .context = &context, .call = Fault.call };
+    try t.expectError(error.LifecycleTerminal, appendMilestoneObserved(gpa, setup.attempt_dir, setup.collected(&.{}), fault));
+    var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+    defer loaded.deinit(gpa);
+    const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+    defer classified.deinit(gpa);
+    try publishResult(gpa, setup.attempt_dir, classified.result);
+    try t.expectError(error.AlreadyClassified, appendMilestoneObserved(gpa, setup.attempt_dir, setup.collected(&.{}), fault));
+    var files = try readAttempt(gpa, setup.attempt_dir);
+    defer files.deinit(gpa);
+    try t.expect(files.classified());
 }
 
 test "linux: published collected remains frozen through exclusive lease release" {
