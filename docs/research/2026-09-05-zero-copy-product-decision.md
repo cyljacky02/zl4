@@ -276,6 +276,11 @@ not admitted instead of silently substituting eight or widening the cap.
 
 ## Ordered next steps and outcome
 
+*(Annotated 2026-10-29: the
+[payoff-first amendment](2026-10-29-issue77-nic-payoff-first.md) moves the NIC
+payoff ahead of steps 2-3, so step 4's "Only after those gates pass" no longer
+describes the order. Step 5's outcome rules are unchanged.)*
+
 1. Turn the agreed product inputs into a separately reviewed experiment
    contract, including the remaining measurement mechanics and severe-cluster
    acceptance details. These are product inputs, not tasks for a rental.

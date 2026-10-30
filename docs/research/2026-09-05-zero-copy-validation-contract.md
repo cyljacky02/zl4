@@ -1,11 +1,16 @@
 # Issue #77: bounded zero-copy validation contract
 
-Reviewed: 2026-09-10 (§9 step 1). Execution status: **BLOCKED pending the
-Step 2B instrumentation and tooling enumerated in the review.** Review record
-and decisions:
+Reviewed: 2026-09-10 (§9 step 1). Execution status *(Amended 2026-10-29,
+payoff-first)*: **the NIC payoff is measured first, under the
+[NIC payoff contract](2026-10-29-zero-copy-nic-payoff-contract.md); the Step 2B
+tooling and the local rows below are parked until it passes** (§9 step N).
+Amendment record:
+[`2026-10-29-issue77-nic-payoff-first.md`](2026-10-29-issue77-nic-payoff-first.md).
+Review record and decisions:
 [`2026-09-10-issue77-validation-contract-review.md`](2026-09-10-issue77-validation-contract-review.md).
 The amendments that review required (B1–B8) are applied inline below and
-marked *(Amended 2026-09-10, Bn)*. Precedence for conflicts: measured evidence /
+marked *(Amended 2026-09-10, Bn)*; the payoff-first amendment is marked
+*(Amended 2026-10-29, payoff-first)*. Precedence for conflicts: measured evidence /
 repo ADR > reviewed #77 product decision > Decision Baseline > future
 architecture hypothesis.
 
@@ -553,10 +558,13 @@ first and steady cohorts separately. Do not average quantiles across
 processes; retain per-generator distributions and apply the existing
 worst-generator/cohort convention.
 
-NIC efficiency is deferred. After the local safety, memory, fallback,
-teardown, rollback, and non-bulk rows pass review, write a separate,
-precommitted NIC contract and obtain explicit authorization for any paid
-sitting. That later contract must define the two-host image/kernel class,
+*(Amended 2026-10-29, payoff-first.)* NIC efficiency is measured first, not
+deferred: the separate, precommitted
+[NIC payoff contract](2026-10-29-zero-copy-nic-payoff-contract.md) runs under
+its own explicit authorization for one paid sitting, and the local safety,
+memory, fallback, teardown, rollback, and non-bulk rows run only if its
+payoff gate passes (§9 step N).
+That contract must define the two-host image/kernel class,
 proxy-worker, backend, generator, collector, NUMA, and NIC queue placement;
 four connections per generator; 16 pinned generators; 1 GiB in each direction
 per connection; full-transfer duration; named contenders; drift bracket; and
@@ -636,14 +644,22 @@ each be at most 1.05, with no valid round above 1.10 on any latency ratio.
 Apply the same limits to independent victims in mixed traffic, then apply the absolute
 64-byte rule or the larger-shape cluster rule as applicable.
 
-### Targeted NIC bulk (deferred, non-operative here)
+### Targeted NIC bulk (operative in the NIC payoff contract)
 
-No NIC efficiency gate is active in this contract. The later separately
-reviewed NIC contract must require median paired MB/s per proxy CPU core for
-eight slots to be at least 1.05 of four slots, with a positive efficiency
-gain in all three rotated rounds, and median paired throughput at least 0.98.
-Share and slot-loss metrics explain engagement but are not the product payoff
-and cannot replace the efficiency measurement.
+*(Amended 2026-10-29, payoff-first.)* No row of this contract evaluates a NIC
+efficiency gate. The gate is operative, with its numbers unchanged, in the
+separately reviewed
+[NIC payoff contract](2026-10-29-zero-copy-nic-payoff-contract.md), which runs
+before this contract's rows: median paired MB/s per proxy CPU core for eight
+slots at least 1.05 of four slots, with a positive efficiency gain in all three
+rotated rounds, and median paired throughput at least 0.98. That contract
+applies the same numbers to a secondary 32 KiB/eight configuration against
+64 KiB/four, so that a primary failure cannot retire eight while its 32 KiB
+configuration is unmeasured; that comparison is a joint threshold-and-slot
+change and is attributed to neither variable (§1). Share and slot-loss metrics
+explain engagement but are not the product payoff and cannot replace the
+efficiency measurement. The payoff outcome decides whether this contract's
+rows run at all (§9 step N).
 
 A missing metric, unarmed scenario, clipped sample, severe-cluster violation,
 generator failure, health-counter failure, or failed readiness/recovery
@@ -654,6 +670,33 @@ product decision and does not itself authorize shipping or closing #77.
 
 ## 9. Review and execution order
 
+*(Amended 2026-10-29, payoff-first.)* Steps keep their numbers, so references
+such as "§9 step 3" (Task 4) keep their meaning, but they no longer run in
+numeric order. Step 1 is complete. Step 2's first slice (PR #78) and two
+Step 2B lanes (A8 in PR #80, the A7 foundation in PR #81) are merged. What
+remains runs as **step N, then the rest of step 2, then steps 3 and 4**, with
+step 5 standing throughout. Step N decides whether anything after it runs.
+
+**Step N.** Review and precommit the
+[NIC payoff contract](2026-10-29-zero-copy-nic-payoff-contract.md), complete
+its off-rental rig patch, obtain explicit authorization for one paid sitting,
+run it, and review the result under §8's verdict algebra. The contract's
+ordered outcome rule decides the branch:
+
+- **Payoff failed.** This supports retaining four. Write the separately
+  reviewed product decision; the rest of step 2 and steps 3–4 do not run for
+  issue #77.
+- **Payoff pass.** The rest of step 2 resumes with 64 KiB/eight as the
+  candidate. Shipping eight still needs steps 3–4 to pass and a separately
+  reviewed product decision.
+- **Joint-only payoff.** Eight pays only with a 32 KiB threshold. There is no
+  verdict on slots alone; a reviewed amendment decides the next candidate.
+- **Invalid or unestablished.** No verdict in either direction. Another
+  sitting needs a reviewed amendment and a new authorization.
+
+Until step N passes, the remaining Step 2B lanes (PRs #82–#87) stay draft,
+unmerged and unchanged.
+
 1. Review this contract against issue #77, ADR-0010, the zero-copy lifetime and
    accounting ADRs, and the kernel-version qualifications in the companion
    research note.
@@ -663,8 +706,10 @@ product decision and does not itself authorize shipping or closing #77.
 3. Run the safety, memory, unprivileged, teardown, rollback, and local
    non-bulk rows on available Linux infrastructure. Record whether every
    scenario was actually armed.
-4. Review those results. Only then write a final bounded NIC contract and seek
-   explicit authorization for any paid sitting.
+4. Review those results. *(Amended 2026-10-29, payoff-first.)* Step N has
+   already measured the NIC payoff. A further NIC sitting is needed only if the
+   configuration under test changes, under its own reviewed contract and
+   explicit authorization.
 5. Keep issue #77 open, four slots as the interim default, zero-copy off by
    default, and the 64 KiB guidance unchanged unless a later separately
    reviewed decision says otherwise.
