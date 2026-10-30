@@ -62,7 +62,7 @@ E1: held
 == measured rows (tw-bulk-full.log; E2/E3 per row)
 sit.out ends SIT-ALL-DONE with status 0: ok
 round orders match contract section 4 step 3: ok
-measured blocks 15; each round's block sequence equals contract section 4 step 3, nothing rerun, replaced or appended: ok
+measured blocks 15; each round's block sequence equals contract section 4 step 3, nothing rerun or appended (the input hashes pin an in-place replacement): ok
 round mode      RESULT  EFF CPU      BP  zerocopy no_slot  slot_loss share mask gens buf_exh mean_zc_KiB checks
     1 zl4          880  802  14   39383         0       0          - 0.000 0x00   16       0           - clean
     1 zl4zc        887 1065  10   39256    173511   96228      0.357 0.518 0x0f   16       0         461 clean
@@ -79,8 +79,8 @@ round mode      RESULT  EFF CPU      BP  zerocopy no_slot  slot_loss share mask 
     3 zl4zc        892 1035  11   39865    181791   96773      0.347 0.535 0x0f   16       4         463 clean
     3 zl4zcs8      887 1052  11   40176    273868    1767      0.006 0.795 0xff   16       0         447 clean
     3 zl4last      884  818  14   40907         0       0          - 0.000 0x00   16       0           - clean
-rows clean: 15/15; generators 240 with 0 errors; boot observations 30; backpressure 0.966-1.019x opening zl4
-descriptive (15/15/15/15 rows): throughput 879-892 MB/s; zl4 process 10.2%-13.7% of its 8 worker cores; those cores busy incl. softirq 25.5%-31.3%; proxy TCP retransmissions 6460617-7444573 per row
+rows clean: 15/15, block sequence ok; generators 240 with 0 errors; boot observations 30; backpressure 0.966-1.019x opening zl4
+descriptive (15/15/15/15 rows): throughput 879-892 MB/s; zl4 process 10.2%-13.7% of its 8 worker cores; those cores busy incl. softirq 25.5%-31.3%; proxy TCP retransmitted segments 6460617-7444573 per row
 
 == per-round values (contract section 5; three decimals as in the README)
 round   e_r   t_r  e'_r  t'_r   d_r | loss zc  s8 c32s8 | share zc  s8 c32s8 | masks zc s8 c32s8 | clean P S | rig PAIRMATCH P S
@@ -105,7 +105,7 @@ E6 FAILED: e'_r 1.0131, 1.0516, 0.9768, median 1.0131 (gate 1.05, every round > 
 F1 held: median slot_loss(zl4zcs8) 0.0064 (at or below 0.10)
 F2 held: paired share gains 0.259, 0.231, 0.260, median 0.259 (0.20-0.35)
 F3 failed: median e_r 1.0164 (about 1.06, plausibly 1.02-1.11)
-F4 failed: median e'_r 1.0131 against 'about 1.10' (no tolerance stated; failed when below both the 1.05 gate and the lowest 2026-09-05 descriptive ratio the forecast cites, 1.016)
+F4 failed: median e'_r 1.0131 against 'about 1.10' (no tolerance stated, so this rule was set after the sitting: failed when below both the 1.05 gate and the lowest 2026-09-05 descriptive ratio the forecast cites, 1.016)
 F5 held: zl4zc32s8 median share 0.800 (within 0.05 of 0.795), median slot_loss 0.0451 (at or below 0.10)
 F6 held: median t_r 0.9944, median t'_r 0.9921 (0.98-1.02)
 

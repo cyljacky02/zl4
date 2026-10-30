@@ -320,7 +320,7 @@ round_ok = {r: seq.get(r) == ROUND_ORDERS[r] for r in ROUND_ORDERS}
 extra = sorted(set(seq) - set(ROUND_ORDERS))
 blocks_ok = all(round_ok.values()) and not extra
 say(f"measured blocks {len(measured_blocks)}; each round's block sequence equals contract section 4 step 3, "
-    f"nothing rerun, replaced or appended: {ok(blocks_ok)}")
+    f"nothing rerun or appended (the input hashes pin an in-place replacement): {ok(blocks_ok)}")
 rows = {}
 for b in measured_blocks:
     rows.setdefault(b["round"], {})[b["mode"]] = b
@@ -372,7 +372,7 @@ for r in sorted(ROUND_ORDERS):
 
 E2E3 = blocks_ok and all(not v for v in row_bad.values())
 bps = [x for e in table for x in e["bp"]]
-say(f"rows clean: {sum(not v for v in row_bad.values())}/{len(row_bad)}; "
+say(f"rows clean: {sum(not v for v in row_bad.values())}/{len(row_bad)}, block sequence {ok(blocks_ok)}; "
     f"generators {sum(len(b['gens']) for b in measured_blocks)} with {sum(sum(b['gens']) for b in measured_blocks)} errors; "
     f"boot observations {sum(len(b['boot']) for b in measured_blocks)}; "
     f"backpressure {min(bps):.3f}-{max(bps):.3f}x opening zl4")
@@ -383,7 +383,7 @@ retr = [b["retrans"] for b in measured_blocks if b["retrans"] is not None]
 if thr and cpu and host and retr:
     say(f"descriptive ({len(thr)}/{len(cpu)}/{len(host)}/{len(retr)} rows): throughput {min(thr)}-{max(thr)} MB/s; "
         f"zl4 process {min(cpu):.1%}-{max(cpu):.1%} of its {W} worker cores; those cores busy incl. softirq "
-        f"{min(host):.1%}-{max(host):.1%}; proxy TCP retransmissions {min(retr)}-{max(retr)} per row")
+        f"{min(host):.1%}-{max(host):.1%}; proxy TCP retransmitted segments {min(retr)}-{max(retr)} per row")
 
 # --- per-round values ------------------------------------------------------------
 
@@ -460,8 +460,8 @@ if P and S:
         f"(about 1.06, plausibly 1.02-1.11)")
     f4_failed = m_(S, "e2") < 1.05 and m_(S, "e2") < 1.016
     say(f"F4 {'failed' if f4_failed else 'not refuted'}: median e'_r {m_(S, 'e2'):.4f} against 'about 1.10' "
-        f"(no tolerance stated; failed when below both the 1.05 gate and the lowest 2026-09-05 "
-        f"descriptive ratio the forecast cites, 1.016)")
+        f"(no tolerance stated, so this rule was set after the sitting: failed when below both the 1.05 gate "
+        f"and the lowest 2026-09-05 descriptive ratio the forecast cites, 1.016)")
     f5 = abs(m_(S, "share_zl4zc32s8") - 0.795) <= 0.05 and m_(S, "loss_zl4zc32s8") <= 0.10
     say(f"F5 {'held' if f5 else 'failed'}: zl4zc32s8 median share {m_(S, 'share_zl4zc32s8'):.3f} "
         f"(within 0.05 of 0.795), median slot_loss {m_(S, 'loss_zl4zc32s8'):.4f} (at or below 0.10)")

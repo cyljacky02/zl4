@@ -58,7 +58,7 @@ VPC list. No public address or credential is retained.
 | `proxy-tmp.tgz` | Eight generated configs, 17 archived proxy logs and the final live proxy log: three smoke starts plus all 15 measured starts, in run order. Every log proves its row's compiled slot count, threshold (none for `zl4`/`zl4last`) and mask build. `ss-archive/` is empty because `SS_SAMPLES=0`. |
 | `smoke.sh`, `sit.sh`, `sit.out` | The exact load-host drivers, byte-identical to the stamped copies, and the sitting timestamps. |
 | `rig.sh` | The operator's rental driver; see the next section. |
-| `derive.py`, `derive.out` | Added after review on 2026-10-30. `derive.py` (standard-library Python 3) re-derives every value in this README from the files above. `derive.out` is its fixed output: the input hashes, E1 with the smoke, the 18 startup proofs checked in run order and time window, the 15-row sequence (nothing rerun, replaced or appended), each row's E2/E3 checks, the per-round ratios with the descriptive drift and CPU figures, the gates, the forecasts and the branch. `python derive.py --check` reproduces it byte for byte. |
+| `derive.py`, `derive.out` | Added after review on 2026-10-30. `derive.py` (standard-library Python 3) re-derives every value in this README from the files above. `derive.out` is its fixed output: the input hashes, E1 with the smoke, the 18 startup proofs checked in run order and time window, the 15-row sequence (nothing rerun or appended; the input hashes pin an in-place replacement), each row's E2/E3 checks, the per-round ratios with the descriptive drift and CPU figures, the gates, the forecasts and the branch. `python derive.py --check` reproduces it byte for byte. |
 | `teardown.log` | Lifecycle evidence. It records the protected-ID set hash before creation and after teardown, the fetch receipts (the proxy archive last, at 04:06:20Z) before deletion began at 04:06:45Z, and the creation and deletion events. Protected IDs are omitted. |
 
 ## The rental driver
@@ -136,7 +136,7 @@ The `zl4` and `zl4last` rows reported `0x00`, `zc_no_slot=0` and share
 
 Descriptive figures, which decide nothing:
 - **Throughput.** It stayed between 879 and 892 MB/s in every row. The proxy
-  logged 6.46-7.44 million TCP retransmissions per row.
+  logged 6.46-7.44 million retransmitted TCP segments per row.
 - **Proxy CPU.** This is the rig's `RESULTCPU`, which counts the zl4 process
   against its eight worker cores (W=8, cores 0-7), not all 16 host cores.
   - zl4 used 10-11% of those cores in zero-copy rows and 12-14% in plain
@@ -194,7 +194,9 @@ Forecasts never change the branch.
 - **F3 failed.** Median `e_r` was 1.016, below the forecast's plausible range
   of 1.02-1.11; the forecast was about 1.06.
 - **F4 failed.** Median `e'_r` was 1.013 against a forecast of about 1.10.
-  No tolerance was stated, but 1.013 is also below the 1.05 gate.
+  No tolerance was stated, so this call is a judgement made after the
+  sitting. 1.013 is below both the 1.05 gate and the lowest 2026-09-05
+  ratio the forecast cites, 1.016.
 - **F5 held.** `zl4zc32s8` had a median share of 0.800, within 0.05 of
   0.795, and a median slot loss of 0.045, at or below 0.10.
 - **F6 held.** Median `t_r` was 0.994 and median `t'_r` was 0.992, both within
@@ -237,9 +239,10 @@ gate. It is not a statistical demonstration that eight slots can never gain
   from 0.977 to 1.052 (secondary). In each comparison one round was above
   1.05 and one at or below 1.00. The medians, 1.016 and 1.013, sit below
   the gate, but the spread is wide relative to it.
-- **Per-core drift.** The per-core figure itself drifted more than the gate.
+- **Per-core drift.** In round 1 the per-core figure itself drifted more
+  than the gate.
   - The same-binary bracket, `zl4last` against `zl4` on `RESULTEFF`, moved
-    1.123 in round 1, then 0.981 and 0.999.
+    1.123 in round 1, then 0.981 and 0.999, both within 5%.
   - The `zl4zc` baseline ranged from 969 to 1065 MB/s per core across
     rounds, 1.099x.
 
@@ -248,7 +251,7 @@ gate. It is not a statistical demonstration that eight slots can never gain
   that the predeclared payoff was not shown. It does not show that no
   payoff exists.
 - **Load.** Throughput was flat at 879-892 MB/s across all contenders, with
-  6.46-7.44 million proxy TCP retransmissions per row. That is consistent
+  6.46-7.44 million retransmitted proxy TCP segments per row. That is consistent
   with a link or provider rate cap, but link capacity was not measured. The
   zl4 process used 10-14% of its eight worker cores. The comparison is
   therefore per-core efficiency at a fixed, unsaturated load; a CPU-bound
