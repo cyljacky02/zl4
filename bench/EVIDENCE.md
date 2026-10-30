@@ -566,7 +566,8 @@ sitting.
   zero-copy-off rows, bits 0-3 for four-slot rows, bits 0-7 for eight-slot
   rows. Missing, malformed or out-of-layout masks drop the row (E2).
 - **No added-slot use.** A valid eight-slot mask without one is kept, and the
-  row says it leaves the candidate unarmed (E4).
+  row says it leaves the candidate unarmed (E4). The note is printed only for
+  a row that survives every check.
 - **Output.** `RESULTMASK <mode> <mask>...` lists one mask per surviving run,
   never merged.
 
@@ -577,10 +578,10 @@ both layouts, and `test.yml` requires them to execute without a skip. The
 there it checks the bytes its dispatches count, and that no mask field
 exists.
 `bench/test/payoff-rig.sh` drives the real `threeway-rounds.sh`, `threeway.sh`
-and `nic-proxy.sh ops` against a mocked proxy host. It runs 48 checks:
+and `nic-proxy.sh ops` against a mocked proxy host. It runs 50 checks:
 - the pure checks;
 - a clean sitting;
-- no added-slot use;
+- no added-slot use, kept with its E4 note, and the note withheld once that row is dropped;
 - missing, malformed and out-of-layout masks;
 - binaries built without the mask;
 - a reboot inside the final round, both clean and breaking the sitting's

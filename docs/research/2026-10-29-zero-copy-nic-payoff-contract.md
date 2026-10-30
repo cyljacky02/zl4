@@ -174,8 +174,9 @@ metered `go`, no smoke or measured row may run.)*
    `ORDER="zl4zc zl4zcs8 zl4zc32s8"`. Every contender proves its threshold and
    slot count, produces a complete `ops` scrape with a valid slot-use mask,
    satisfies both histogram identities, keeps `zc_enomem=0`, completes every
-   generator and passes the per-run boot checks. Higher-slot use in this short
-   smoke is reported, not substituted for the measured rows' E4 evidence.
+   generator and passes the per-run boot checks against the preconditions'
+   boot IDs (step 3). Higher-slot use in this short smoke is reported, not
+   substituted for the measured rows' E4 evidence.
 3. **Measured rows**:
    `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" PAIRS="zl4zc:zl4zcs8 zl4zc:zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`,
    with `PROXY`, `SOURCE_REV`, `ZL4_S4` and `ZL4_S8` exported as in the

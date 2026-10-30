@@ -514,9 +514,11 @@ run_once() {
   echo "    ops      $OPS"
   if [ -n "$MASK" ]; then
     echo "    slot_mask $MASK"
+    # The E4 note belongs to a row that stands: run_case prints it only once
+    # the row has survived every check, its after-read included.
     case "$mode" in
       zl4zc32s8|zl4zcs8) slot_mask_high "$MASK" \
-        || echo "        !! $mode: slot mask $MASK shows no added-slot use: the row stands, but leaves the candidate unarmed (NIC payoff E4)" ;;
+        || LAST_NOTE="        !! $mode: slot mask $MASK shows no added-slot use: the row stands, but leaves the candidate unarmed (NIC payoff E4)" ;;
     esac
   fi
   echo "    tcp_proxy $TCPP"
@@ -577,7 +579,7 @@ run_case() {
   local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=() bps=() masks=()
   echo "  contender $mode ($WORKLOAD)"
   for r in $(seq 1 "$REPEATS"); do
-    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=; LAST_MASK=
+    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=; LAST_MASK=; LAST_NOTE=
     run_once "$mode" "$r"
     local status=$?
     # NIC payoff E3: every run that passed its before-read gets an after-read
@@ -590,7 +592,8 @@ run_case() {
       0) values+=("$LAST_VALUE"); effs+=("$LAST_EFF"); p50s+=("$LAST_P50")
          p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU")
          [ -n "$LAST_BP" ] && bps+=("$LAST_BP")
-         [ -n "$LAST_MASK" ] && masks+=("$LAST_MASK") ;;
+         [ -n "$LAST_MASK" ] && masks+=("$LAST_MASK")
+         [ -n "$LAST_NOTE" ] && echo "$LAST_NOTE" ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
       3) echo "!! $mode rep $r failed its boot identity check before running; dropped" >&2 ;;

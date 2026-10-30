@@ -210,6 +210,11 @@ check "no added slot: the row stands (exit 0)"          '[ "$(rc nohigh)" = 0 ] 
 check "no added slot: the row says it leaves the candidate unarmed" 'grep -q "zl4zcs8: slot mask 0x0f shows no added-slot use" "$WORK/nohigh/full.log"'
 check "no added slot: not dropped as invalid"           '! both nohigh | grep -q FINDING'
 
+echo "--- end to end: a no-added-slot row that is then dropped"
+sitting nohighdropped "mask 7 15" "fail_after 7 1"
+check "dropped row: its after-read failure drops it"   'grep -q "zl4zcs8 rep 1 failed its boot identity check after running" "$WORK/nohighdropped/full.log"'
+check "dropped row: no E4 note for a row that fell"    '! grep -q "shows no added-slot use" "$WORK/nohighdropped/full.log" && ! grep -q "shows no added-slot use" "$WORK/nohighdropped/out.log"'
+
 echo "--- end to end: missing, malformed and out-of-layout masks"
 sitting masks "mask 3 ABSENT" "mask 8 300" "mask 13 31" "mask 11 1"
 check "masks: a missing mask drops the row"             'grep -q "FINDING zl4zcs8: zc_slot_used_mask missing" "$WORK/masks/full.log"'
