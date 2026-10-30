@@ -565,7 +565,10 @@ sitting.
 
 **Fixtures.** Producer fixtures (`slot-use mask ...` in `src/worker.zig` and
 `src/metrics.zig`) run in the sitting's own build (recorder off, mask on), in
-both layouts. `test.yml` requires them to execute without a skip.
+both layouts, and `test.yml` requires them to execute without a skip. The
+`worker.zig` pair also runs, without skipping, in every other Linux build:
+there it checks the bytes its dispatches count, and that no mask field
+exists.
 `bench/test/payoff-rig.sh` drives the real `threeway-rounds.sh`, `threeway.sh`
 and `nic-proxy.sh ops` against a mocked proxy host. It runs 41 checks: the
 pure checks; a clean sitting; no added-slot use; missing, malformed and
