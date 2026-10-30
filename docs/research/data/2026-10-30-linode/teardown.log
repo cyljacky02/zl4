@@ -1,0 +1,40 @@
+=== pre-create account state (rig.sh preflight, before the 03:18:55Z create) ===
+protected_id_set_sha256=f1f1c5ff26734dac92163f2645773c5acf1ed5b7ca8caf73086c1cc1eceee38b
+vpcs=0
+preflight required the account's instance ID list to equal the keep-list
+exactly and the VPC list to be empty; both held. The hash above is of that
+keep-list string (sha256 of the space-joined IDs, no newline), the same
+method and value as the 2026-09-05 record.
+
+=== fetched before teardown ===
+load_host_logs_and_drivers_received=2026-10-30T04:06:14Z..04:06:18Z
+proxy_archive_received=2026-10-30T04:06:20Z
+proxy_archive_sha256=afad4a965cc4981e9d9de902b07ab532adf6f3fcd9f8e48e1f1f4715cf02044a
+The load-host logs and exact drivers were received before the proxy archive;
+the archive was the final remote fetch operation.
+
+=== rig.sh teardown (started 2026-10-30T04:06:35Z) ===
+instances=<protected instance IDs omitted> vpcs=0
+exit=0
+
+=== deletion events (Linode API, queried after teardown) ===
+2026-10-30T04:06:48 vpc_delete id=767021 label=zl4eph-vpc status=notification
+2026-10-30T04:06:46 linode_delete id=109638326 label=zl4eph-load status=finished
+2026-10-30T04:06:45 linode_delete id=109638325 label=zl4eph-proxy status=finished
+
+=== creation events (Linode API, queried after teardown) ===
+2026-10-30T03:19:11 linode_boot id=109638326 label=zl4eph-load status=finished
+2026-10-30T03:19:10 linode_create id=109638326 label=zl4eph-load status=finished
+2026-10-30T03:19:09 linode_boot id=109638325 label=zl4eph-proxy status=finished
+2026-10-30T03:19:08 linode_create id=109638325 label=zl4eph-proxy status=finished
+2026-10-30T03:19:05 vpc_create id=767021 label=zl4eph-vpc status=notification
+
+=== post-teardown account state (Linode API) ===
+protected_id_set_sha256=f1f1c5ff26734dac92163f2645773c5acf1ed5b7ca8caf73086c1cc1eceee38b
+sg2 ap-south g6-nanode-1 running
+sg3 ap-south g6-nanode-1 running
+gugu-geyser sg-sin-2 g6-nanode-1 running
+vpcs=[]
+
+The protected instance IDs are omitted. The identical hashes prove that the
+exact pre-create ID set was restored without publishing it.

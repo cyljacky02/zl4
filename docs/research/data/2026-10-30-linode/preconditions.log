@@ -1,0 +1,40 @@
+source c3881fffb5f08ee12eca715fba16e018d9e7cb70
+zig 0.16.0
+zl4-s4: zig build -Dtarget=x86_64-linux -Drelease=true -Dzc-slot-used-mask=true
+zl4-s8: zig build -Dtarget=x86_64-linux -Drelease=true -Dzc-slot-used-mask=true -Dexperimental-zc-slots=8
+bench:  (bench/) zig build-exe bench.zig -target x86_64-linux -OReleaseFast -fstrip
+local hashes
+70a7034218d5f54cade5e952bc4a7a6340c3c5e614010d1fb5c516cd1ec860ab *zl4-s4
+cef952975b9122de25a0e0b475372295b2adb8b894003c0e35929f0e88fe3a77 *zl4-s8
+41e4689d44aa5ef11b03dc9d1b46c6852e2c8759069fdd309187e942b424b777 *bench
+remote hashes
+70a7034218d5f54cade5e952bc4a7a6340c3c5e614010d1fb5c516cd1ec860ab  /root/zl4-bench/zl4-s4
+cef952975b9122de25a0e0b475372295b2adb8b894003c0e35929f0e88fe3a77  /root/zl4-bench/zl4-s8
+no default zl4 binary
+41e4689d44aa5ef11b03dc9d1b46c6852e2c8759069fdd309187e942b424b777  /root/zl4-bench/bench
+--- proxy
+6.12.113+deb13-amd64
+16
+8af5583f-e123-4b9a-b430-b077b4db1dfe
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-15
+nic_numa_node=-1 (pci0000:00/0000:00:04.0)
+--- load
+6.12.113+deb13-amd64
+32
+6a9a2d35-ec56-4a4d-889d-52492b0e9f25
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-31
+nic_numa_node=-1 (pci0000:00/0000:00:04.0)
+expected boot ids: load=6a9a2d35-ec56-4a4d-889d-52492b0e9f25 proxy=8af5583f-e123-4b9a-b430-b077b4db1dfe
+kernel: 6.12.113+deb13-amd64
+cores: 16
+iface: eth1
+  scatter-gather: on
+  	tx-scatter-gather: on
+  	tx-scatter-gather-fraglist: off [fixed]
+--- init_on_alloc / memlock ---
+  cmdline: init_on_alloc unset  config: CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+  memlock soft=8192 hard=8192 (KiB, or unlimited)  uid=0  cap_ipc_lock=1
+vpc-reachable
+load-to-proxy-ssh
