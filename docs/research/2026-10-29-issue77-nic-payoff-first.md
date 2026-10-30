@@ -7,6 +7,13 @@ reviewed on 2026-09-10
 Status: **reviewed 2026-10-30; accepted with the corrections below;
 operative only when merged.**
 
+*(Outcome, 2026-10-30.)* The sitting took the **FAILED** branch of the
+diagram below: both candidates engaged, and both payoff gates failed
+([record](data/2026-10-30-linode/README.md)). That is the sufficiency
+condition of review resolution item 2.
+[ADR-0026](../adr/0026-retain-four-zero-copy-notification-slots.md) is the
+separately reviewed retain-four decision.
+
 This note authorizes nothing: no paid sitting, CI dispatch, rig change,
 default or guidance change, and no change to issue 77's state. Four
 notification slots, `zerocopy_min off`, `recv_bundle off` for the validation

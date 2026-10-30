@@ -14,6 +14,13 @@ README's 64 KiB guidance remain the production defaults. Precedence for
 conflicts: measured evidence / repo ADR > reviewed #77 product decision >
 Decision Baseline > future architecture hypothesis.
 
+*(Outcome, 2026-10-30.)* The one authorized sitting ran on 2026-10-30 and
+took §8 branch 5, **payoff failed**: E1-E4c held, and E5 and E6 failed
+([record](data/2026-10-30-linode/README.md)).
+[ADR-0026](../adr/0026-retain-four-zero-copy-notification-slots.md) records
+the resulting decision to retain four slots. The precommitted gates and rule
+below stand as written.
+
 ## 1. Question
 
 > On the NIC bulk relay that motivated issue #77, do eight per-direction
