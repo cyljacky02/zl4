@@ -7,9 +7,11 @@
 # network, root or Linux kernel is needed; it runs wherever bash, GNU awk and
 # coreutils do. It covers what the contract requires before any `go`:
 # missing and malformed slot-use masks, no added-slot use, bits outside a
-# layout, a reboot inside the final round, a failed boot read, a missing
-# preconditions boot ID, the clean payoff sitting, and issue #65's program
-# unchanged. Usage: bash bench/test/payoff-rig.sh
+# layout, a binary built without the mask, a reboot inside the final round
+# (clean, and one that breaks the sitting's last run), a load-host reboot, a
+# failed boot read, a missing preconditions boot ID, the clean payoff
+# sitting, and issue #65's program unchanged.
+# Usage: bash bench/test/payoff-rig.sh
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -60,7 +62,11 @@ mkdir -p "$MOCK/bin"
 # `proxy-boot` the proxy's boot ID. `plan` lines are `<kind> <row> <value>`:
 #   mask <row> <metric value|ABSENT>  the slot-use mask that row's scrape shows
 #   reboot_at_stop <row> <uuid>       the proxy reboots during that row
+#   reboot_fail_at_report <row> <uuid> it reboots mid-run: that row's report
+#                                     ssh fails and the proxy comes back new
+#   load_reboot_at_stop <row> <uuid>  the load host reboots during that row
 #   fail_after <row> 1                that row's after-run boot read fails once
+#   nomask_build all 1                the deployed binaries lack the mask
 cat > "$MOCK/bin/ssh" <<'EOF'
 #!/bin/bash
 S=$MOCK_STATE
@@ -93,6 +99,7 @@ case "$cmd" in
       *"8 notification slots"*) [[ "$bin" == *-s8 ]] ;;
       *"coalesced sends of 65536+"*) [[ "$conf" == */threeway-zl4zc.conf ]] ;;
       *"coalesced sends of 32768+"*) [[ "$conf" == */threeway-zl4zc32.conf ]] ;;
+      *"slot-use mask exported"*) [ "$(plan nomask_build all)" != 1 ] ;;
       *) true ;;
     esac ;;
   *"nic-proxy.sh stop tw"*)
@@ -100,6 +107,8 @@ case "$cmd" in
       echo stopped > "$S/phase"
       r=$(plan reboot_at_stop "$row")
       [ -n "$r" ] && echo "$r" > "$S/proxy-boot"
+      r=$(plan load_reboot_at_stop "$row")
+      [ -n "$r" ] && echo "$r" > "$S/load-boot"
     fi ;;
   *"nic-proxy.sh ops "*)
     read -r conf bin < "$S/current"
@@ -129,7 +138,10 @@ case "$cmd" in
       [ "$mask" = ABSENT ] || echo "zl4_zc_slot_used_mask $mask"
     } > "$S/metrics.txt"
     CURL_BODY="$S/metrics.txt" bash "$MOCK_BENCH_DIR/nic-proxy.sh" ops 9700 ;;
-  *"nic-proxy.sh report "*) echo "PROXYCPU 800 8000 12 60" ;;
+  *"nic-proxy.sh report "*)
+    r=$(plan reboot_fail_at_report "$row")
+    if [ -n "$r" ]; then echo "$r" > "$S/proxy-boot"; exit 255; fi
+    echo "PROXYCPU 800 8000 12 60" ;;
   *"nic-proxy.sh tcpdelta"*) echo "RetransSegs=0" ;;
   *) : ;;
 esac
@@ -214,6 +226,22 @@ check "reboot: every later row fails before it runs"    'for m in zl4zc zl4zcs8 
 check "reboot: no rebaseline (4 findings, 12 starts)"   '[ "$(grep -c "FINDING.*proxy boot ID changed" "$WORK/reboot/full.log")" = 4 ] && [ "$(cat "$WORK/reboot/starts")" = 12 ]'
 check "reboot: rounds 1-2 keep their rows"              '[ "$(round_section reboot 1 | grep -c "^RESULTEFF ")" = 5 ] && [ "$(round_section reboot 2 | grep -c "^RESULTEFF ")" = 5 ]'
 check "reboot: aggregate withheld (exit 1)"             '[ "$(rc reboot)" = 1 ] && grep -q "slot aggregate withheld" "$WORK/reboot/err.log"'
+
+echo "--- end to end: a reboot that breaks the sitting's last run"
+sitting brokenrun "reboot_fail_at_report 15 $REBOOTED"
+check "broken run: the run fails mid-way"                'grep -q "zl4last rep 1 did not run to completion" "$WORK/brokenrun/full.log"'
+check "broken run: its after-read still records the reboot" 'grep -q "^    boot after load=$EXPECT_LOAD proxy=$REBOOTED" "$WORK/brokenrun/full.log" && grep -q "FINDING zl4last: boot identity after the run: proxy boot ID changed" "$WORK/brokenrun/full.log"'
+check "broken run: every run read both hosts after"     '[ "$(grep -c "^    boot after " "$WORK/brokenrun/full.log")" = 15 ]'
+
+echo "--- end to end: a load-host reboot"
+sitting loadreboot "load_reboot_at_stop 5 $REBOOTED"
+check "load reboot: the spanning row fails after"       'grep -q "FINDING zl4last: boot identity after the run: load boot ID changed from $EXPECT_LOAD to $REBOOTED" "$WORK/loadreboot/full.log" && grep -q "zl4last rep 1 failed its boot identity check after running" "$WORK/loadreboot/full.log"'
+check "load reboot: the next row fails before it runs"  'grep -q "FINDING zl4: boot identity before the run: load boot ID changed" "$WORK/loadreboot/full.log" && grep -q "zl4 rep 1 failed its boot identity check before running" "$WORK/loadreboot/full.log" && [ "$(cat "$WORK/loadreboot/starts")" = 5 ]'
+
+echo "--- end to end: binaries built without the mask"
+sitting nomask "nomask_build all 1"
+check "no mask build: every zl4 row fails at startup"   '[ "$(grep -c "did not report .zero-copy transmit: slot-use mask exported" "$WORK/nomask/full.log")" = 15 ] && ! grep -q "^RESULTMASK" "$WORK/nomask/out.log"'
+check "no mask build: nothing is measured (exit 1)"     '[ "$(rc nomask)" = 1 ] && ! grep -q "^      gen " "$WORK/nomask/full.log"'
 
 echo "--- end to end: one failed boot read"
 sitting readfail "fail_after 4 1"

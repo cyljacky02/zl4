@@ -270,6 +270,11 @@ stop_proxy() { $SSH "$PROXY_SSH" "bash $RPROXY stop tw" >/dev/null 2>&1; }
 start_zl4() { # MODE CONF [REQUIRED-LOG-LINE]...; ZL4_BIN overrides the binary
   local mode=$1 conf=$2 line start
   shift 2
+  # A payoff row must run a -Dzc-slot-used-mask build. Its startup line says
+  # so before the run, instead of a missing mask after it (NIC payoff E2).
+  if [ "$PAYOFF" = 1 ]; then
+    set -- "$@" 'zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask'
+  fi
   start="bash $RPROXY start tw /tmp/$conf $W"
   [ -n "${ZL4_BIN:-}" ] && start="$start $ZL4_BIN"
   $SSH "$PROXY_SSH" "$start" >/dev/null || return 1
@@ -305,7 +310,8 @@ boot_observe() { # MODE WHEN
 run_once() {
   local mode=$1 rep=$2
 
-  if [ "$PAYOFF" = 1 ]; then boot_observe "$mode" before || return 1; fi
+  # Status 3: dropped by the boot identity check before anything ran.
+  if [ "$PAYOFF" = 1 ]; then boot_observe "$mode" before || return 3; fi
 
   # Every run starts from the same NIC state, whoever ran before it.
   $SSH "$PROXY_SSH" "bash $RPROXY swreset $IFACE" >/dev/null 2>&1 \
@@ -405,7 +411,6 @@ run_once() {
   SSS=
   [ "$SS_SAMPLES" -gt 0 ] && { SSS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssummary tw" 2>/dev/null) || SSS="ss ?"; }
   stop_proxy
-  if [ "$PAYOFF" = 1 ]; then boot_observe "$mode" after || return 1; fi
 
   # The slot-intervention contract makes counter completeness, histogram
   # identities, and health zeros row-validity conditions. Enforce them before
@@ -574,13 +579,22 @@ run_case() {
   for r in $(seq 1 "$REPEATS"); do
     LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=; LAST_MASK=
     run_once "$mode" "$r"
-    case $? in
+    local status=$?
+    # NIC payoff E3: every run that passed its before-read gets an after-read
+    # however it ended, so a reboot that broke the run mid-way is recorded on
+    # the row it broke, even on a sitting's last row.
+    if [ "$PAYOFF" = 1 ] && [ "$status" != 3 ]; then
+      if ! boot_observe "$mode" after && [ "$status" = 0 ]; then status=4; fi
+    fi
+    case $status in
       0) values+=("$LAST_VALUE"); effs+=("$LAST_EFF"); p50s+=("$LAST_P50")
          p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU")
          [ -n "$LAST_BP" ] && bps+=("$LAST_BP")
          [ -n "$LAST_MASK" ] && masks+=("$LAST_MASK") ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
+      3) echo "!! $mode rep $r failed its boot identity check before running; dropped" >&2 ;;
+      4) echo "!! $mode rep $r failed its boot identity check after running; dropped" >&2 ;;
     esac
   done
   if [ ${#values[@]} -eq 0 ]; then

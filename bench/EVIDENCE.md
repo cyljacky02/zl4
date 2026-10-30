@@ -550,11 +550,18 @@ avoidance, simultaneous occupancy, notification release or lifecycle safety.
 **The rig.** An invocation whose `ORDER` includes `zl4zcs8` is a payoff
 sitting.
 
-- **Boot IDs.** It requires `BOOT_LOAD` and `BOOT_PROXY`, the preconditions'
-  boot IDs, before any host operation. Both hosts are read immediately before
-  and after every run, smoke and bracket rows included. A failed or malformed
-  read drops that run. A changed ID drops the spanning run and, since the
-  expectation never moves, every later one. There is no rebaseline.
+- **Boot IDs.** It requires `BOOT_LOAD` and `BOOT_PROXY` before any host
+  operation. These are the boot IDs recorded in the preconditions, never
+  re-read at launch.
+  - Both hosts are read immediately before every run, smoke and bracket rows
+    included.
+  - They are read again after every run that passed that check, however the
+    run ended, so a reboot that broke a run mid-way is recorded on that row.
+  - A failed or malformed read drops that run. A changed ID drops the
+    spanning run and, since the expectation never moves, every later one.
+    There is no rebaseline.
+- **Mask build.** A payoff zl4 row must also show the mask build's startup
+  line. A binary built without the mask fails at start, not after the run.
 - **Masks.** Every zl4 row's mask is checked against its layout: zero for
   zero-copy-off rows, bits 0-3 for four-slot rows, bits 0-7 for eight-slot
   rows. Missing, malformed or out-of-layout masks drop the row (E2).
@@ -570,12 +577,22 @@ both layouts, and `test.yml` requires them to execute without a skip. The
 there it checks the bytes its dispatches count, and that no mask field
 exists.
 `bench/test/payoff-rig.sh` drives the real `threeway-rounds.sh`, `threeway.sh`
-and `nic-proxy.sh ops` against a mocked proxy host. It runs 41 checks: the
-pure checks; a clean sitting; no added-slot use; missing, malformed and
-out-of-layout masks; a reboot inside the final round; a failed boot read; a
-missing preconditions ID; and issue #65's program unchanged. Two mutants were
-each killed: dropping the after-run read (5 failures), and reading a missing
-mask as `0x00` (3 failures).
+and `nic-proxy.sh ops` against a mocked proxy host. It runs 48 checks:
+- the pure checks;
+- a clean sitting;
+- no added-slot use;
+- missing, malformed and out-of-layout masks;
+- binaries built without the mask;
+- a reboot inside the final round, both clean and breaking the sitting's
+  last run mid-way;
+- a load-host reboot;
+- a failed boot read;
+- a missing preconditions ID;
+- issue #65's program unchanged.
+
+Mutants were each killed: dropping the after-run read (5 failures), reading
+a missing mask as `0x00` (3), after-reads on successful runs only (2),
+and no mask-build startup proof (2).
 
 Neither part has run on a NIC, and no sitting is authorized by them.
 

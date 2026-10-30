@@ -82,9 +82,11 @@ The rig, workload and procedure of the 2026-09-05 sitting
 
 One source revision and toolchain (Zig 0.16.0) produce two proxy artifacts
 that differ only in `-Dexperimental-zc-slots` (4 and 8), plus the `bench`
-generator. Local and deployed SHA-256 hashes must match, as the preconditions
-record; the two proxy hashes must differ, which `bench/threeway.sh` already
-enforces for slot rows.
+generator. *(Clarified 2026-10-30 for part 4.)* Both proxy artifacts are
+built with `-Dzc-slot-used-mask=true`; the payoff rig refuses to start a zl4
+row whose startup log lacks that build's line. Local and deployed SHA-256
+hashes must match, as the preconditions record; the two proxy hashes must
+differ, which `bench/threeway.sh` already enforces for slot rows.
 
 | Contender | Artifact | Configuration | Role |
 |---|---|---|---|
@@ -178,8 +180,11 @@ metered `go`, no smoke or measured row may run.)*
    `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" PAIRS="zl4zc:zl4zcs8 zl4zc:zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`,
    with `PROXY`, `SOURCE_REV`, `ZL4_S4` and `ZL4_S8` exported as in the
    2026-09-05 `sit.sh`. The patched rig refuses this set without the `PAIRS`
-   declaration. That is three fresh invocations inside the `zl4` bracket, each
-   candidate leading the rotated set once:
+   declaration. *(Clarified 2026-10-30 for part 4.)* The smoke and the measured
+   rows also export `BOOT_LOAD` and `BOOT_PROXY`. Those are the boot IDs
+   recorded in step 1's preconditions, never re-read at launch: re-reading
+   would rebaseline after a reboot. That is three fresh invocations inside the
+   `zl4` bracket, each candidate leading the rotated set once:
    - round 1: `zl4 zl4zc zl4zcs8 zl4zc32s8 zl4last`
    - round 2: `zl4 zl4zcs8 zl4zc32s8 zl4zc zl4last`
    - round 3: `zl4 zl4zc32s8 zl4zc zl4zcs8 zl4last`
