@@ -433,10 +433,12 @@ then held the threshold at 32 KiB and raised only the compiled slot count to
 eight. Median slot loss fell from 0.452 to 0.046 and median zero-copy share
 rose from 0.402 to 0.795, with the required sign in every matched round.
 That establishes that the four-slot cap materially contributes to the 32 KiB
-share loss. Eight slots remains experimental, not a production
-recommendation: it raises `Conn` from 152 to 184 bytes and still needs a
-separate decision covering unprivileged memlock, slow-reader isolation,
-teardown, and latency. What the knob costs on writes between those sizes —
+share loss. Eight slots remains an experimental build option, unsupported for
+production (ADR-0026). On the same NIC rig it relieved that pressure, but it
+missed the precommitted +5% per-core payoff at both 64 and 32 KiB, so four
+stays. It also raises `Conn` from 152 to 184 bytes, and its unprivileged
+memlock, slow-reader isolation, teardown and latency behaviour were never
+validated. What the knob costs on writes between those sizes —
 larger than a 64 B exchange, smaller than a saturated bulk stream — where
 page pinning is expected to cost more than the copy, is still unmeasured. Start at 64k for large objects; lower is measured not to
 help. Whether it is delivering: `zl4_zc_bytes` against `zl4_bytes_up` +

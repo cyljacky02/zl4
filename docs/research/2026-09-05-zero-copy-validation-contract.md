@@ -18,6 +18,13 @@ Status: **policy choices are accepted for this contract, but this is not
 authorization to dispatch, rent infrastructure, change production settings,
 promote eight slots, or change the state of issue 77**.
 
+*(Outcome, 2026-10-30.)* Step N ran once and took the NIC payoff contract's
+branch 5, **payoff failed**
+([record](data/2026-10-30-linode/README.md)).
+[ADR-0026](../adr/0026-retain-four-zero-copy-notification-slots.md) retains
+four slots. As step N specifies, the rest of step 2 and steps 3-4 do not run
+for issue #77. The gates below stand as written; none of them was evaluated.
+
 This contract turns the agreed product inputs from issue #77 into a bounded
 validation plan. It is deliberately narrower than a claim about arbitrary
 `max_conns`, WAN traffic, or all supported kernels. Four notification slots,
@@ -693,6 +700,10 @@ ordered outcome rule decides the branch:
   verdict on slots alone; a reviewed amendment decides the next candidate.
 - **Invalid or unestablished.** No verdict in either direction. Another
   sitting needs a reviewed amendment and a new authorization.
+
+*(Outcome, 2026-10-30.)* Step N's sitting took branch 5, payoff failed.
+ADR-0026 is the separately reviewed product decision, and the Step 2B lanes
+below are superseded.
 
 Until step N passes, the remaining Step 2B lanes (PRs #82–#87) stay draft,
 unmerged and unchanged.

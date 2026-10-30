@@ -599,6 +599,13 @@ Neither part has run on a NIC, and no sitting is authorized by them.
 
 ## Remaining Work
 
+*(Outcome, 2026-10-30.)* This work ended for Issue 77.
+[ADR-0026](../docs/adr/0026-retain-four-zero-copy-notification-slots.md)
+retains four slots and supersedes Step 2B (PRs #82-#87). The section below
+records where the instrumentation stopped. New validation work starts from a
+new issue with its own precommitted contract. The one store defect that also
+exists on `main` is tracked in #96.
+
 The current producer populates connection, generation, direction, and real
 zero-copy slot identity on TCP completion records, plus connection-free
 lifecycle identity. TCP ownership events now identify each buffer, its current

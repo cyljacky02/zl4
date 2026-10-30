@@ -46,6 +46,7 @@ loopback.
 | [0023](0023-zero-copy-transmit-measured-default-stays-off.md) | Zero-copy transmit measured on a NIC: +13% per core on bulk at 64 KiB with half the bytes still copying; the default stays 0 |
 | [0024](0024-zerocopy-threshold-below-64k-buys-nothing.md) | `zerocopy_min` below 64 KiB buys nothing per core; four slots cause the 32 KiB share loss, but the README keeps 64k |
 | [0025](0025-physical-occupancy-census-at-batch-intake.md) | Physical arena occupancy is a census sampled at batch intake, not a count of ownership events |
+| [0026](0026-retain-four-zero-copy-notification-slots.md) | Retain four zero-copy notification slots: eight relieved the NIC slot pressure but missed the +5% per-core payoff at both thresholds |
 
 ## Reading the numbers
 
