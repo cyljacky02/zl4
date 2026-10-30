@@ -7,7 +7,7 @@ default, and the README continues to recommend starting at 64 KiB. No new
 infrastructure, probe implementation, 16-slot variant, or coalescing policy is
 authorized by this note.
 
-*(Annotated 2026-10-30.)* The product decision this note prepared is
+*(Outcome, 2026-10-30.)* The product decision this note prepared is
 [ADR-0026](../adr/0026-retain-four-zero-copy-notification-slots.md): retain
 four slots. The NIC payoff sitting found that eight engaged but failed the
 value gate, the case step 5 below names.

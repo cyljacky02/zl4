@@ -8,11 +8,14 @@ Status: **reviewed 2026-10-30; accepted with the corrections below;
 operative only when merged.**
 
 *(Outcome, 2026-10-30.)* The sitting took the **FAILED** branch of the
-diagram below: both candidates engaged, and both payoff gates failed
-([record](data/2026-10-30-linode/README.md)). That is the sufficiency
-condition of review resolution item 2.
+diagram below, on three clean matched rounds: both candidates engaged, and
+both payoff gates failed ([record](data/2026-10-30-linode/README.md)). That
+is the sufficiency condition of review resolution item 2.
 [ADR-0026](../adr/0026-retain-four-zero-copy-notification-slots.md) is the
 separately reviewed retain-four decision.
+
+The ADR numbers 0026-0028 that this note cites for parked PR #87 were never
+merged. ADR-0026 on `main` is this decision.
 
 This note authorizes nothing: no paid sitting, CI dispatch, rig change,
 default or guidance change, and no change to issue 77's state. Four

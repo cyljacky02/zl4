@@ -66,7 +66,10 @@ the default 65,536-connection capacity and +32 MiB at one million.
 
 *(Annotated 2026-10-30, Issue 77.) ADR-0026 takes that decision: four slots
 are retained. On the same NIC rig, eight relieved the slot pressure at 64 and
-32 KiB, but missed the precommitted +5% per-core payoff at both thresholds.*
+32 KiB, but missed the precommitted +5% per-core payoff at both thresholds.
+It measured none of the costs listed above. The payoff-first review's
+resolution, item 2, made a failed payoff sufficient on its own, given three
+clean matched rounds with both candidates armed.*
 
 **Decision: the README's recommendation stays at 64k, by the rule as
 committed** (the lowest threshold with share ≥ 0.85, per-core ≥ +5% over
