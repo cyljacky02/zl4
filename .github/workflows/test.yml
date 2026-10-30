@@ -70,6 +70,29 @@ jobs:
           done
           exit "$status"
 
+      # The Issue 77 NIC payoff sitting's own build: event recorder off,
+      # slot-use mask on (contract section 3 part 4). Its producer fixtures
+      # must execute in both layouts; a skip or an absent count fails.
+      - name: Required slot-use mask fixtures in both layouts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          for slots in 4 8; do
+            options="$RUNNER_TEMP/correctness/options-mask-$slots.zig"
+            printf 'pub const experimental_zc_slots: u8 = %s;\npub const evidence_events: u24 = 0;\npub const zc_slot_used_mask: bool = true;\n' "$slots" > "$options"
+            log="$RUNNER_TEMP/correctness/slot-mask-$slots.log"
+            zig test -O${{ matrix.optimize }} --dep build_options \
+              -Mroot=src/main.zig -Mbuild_options="$options" \
+              --test-filter 'slot-use mask' 2>&1 | tee "$log" || status=1
+            if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+              echo "::error::Required slot-use mask coverage failed, skipped, or absent for $slots slots"
+              status=1
+            fi
+          done
+          exit "$status"
+
       - name: Required Linux benchmark fixtures
         if: ${{ !cancelled() }}
         shell: bash

@@ -659,12 +659,20 @@ ops)
       # partial). Issue #72 adds the eligible no-slot fallback and cumulative
       # send-size buckets for both outcomes.
       zb = v["zl4_zc_bytes"] + 0; rb = v["zl4_bytes_up"] + v["zl4_bytes_down"]
+      # Issue 77 NIC payoff contract section 5: the slot-use mask exists only
+      # in a -Dzc-slot-used-mask build. Its absence or a bad value is printed
+      # as such, never as 0x00; the rig decides what a row may lack.
+      if ("zl4_zc_slot_used_mask" in v) {
+        sm = v["zl4_zc_slot_used_mask"]
+        slot_mask = (sm ~ /^[0-9]+$/ && sm + 0 <= 255) ? sprintf("0x%02x", sm + 0) : "malformed"
+      } else slot_mask = "missing"
       printf "recv_bundles=%d bundle_bufs=%d span=%.1f bundle_desync=%d stale_gen=%d stale_free=%d bufs_held=%d buf_exhausted=%d backpressure=%d cq_overflow=%d sq_full=%d napi_ids_tracked=%d zerocopy_sends=%d zc_bytes=%d zc_share=%.3f zc_copied=%d zc_unreported=%d zc_enomem=%d zc_partial=%d zc_held=%d zc_no_slot=%d", \
         b, bb, (b ? bb / b : 0), v["zl4_bundle_desync"], v["zl4_stale_gen"], v["zl4_stale_free"], \
         v["zl4_bufs_held"], v["zl4_buf_exhausted"], v["zl4_backpressure"], v["zl4_cq_overflow"], \
         v["zl4_sq_full"], v["zl4_napi_ids_tracked"], \
         v["zl4_zerocopy_sends"], zb, (rb ? zb / rb : 0), v["zl4_zc_copied"], v["zl4_zc_unreported"], v["zl4_zc_enomem"], \
         v["zl4_zc_partial"], v["zl4_zc_held_up"] + v["zl4_zc_held_down"], v["zl4_zc_no_slot"]
+      printf " zc_slot_used_mask=%s", slot_mask
       printf " zc_size_zc_le16k=%d zc_size_zc_le32k=%d zc_size_zc_le64k=%d zc_size_zc_le128k=%d zc_size_zc_le256k=%d zc_size_zc_le512k=%d zc_size_zc_le1m=%d zc_size_zc_count=%d zc_size_zc_sum=%d", \
         zc_bucket("zerocopy", "16384"), zc_bucket("zerocopy", "32768"), zc_bucket("zerocopy", "65536"), \
         zc_bucket("zerocopy", "131072"), zc_bucket("zerocopy", "262144"), zc_bucket("zerocopy", "524288"), \

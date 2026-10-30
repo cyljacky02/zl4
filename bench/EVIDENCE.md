@@ -521,6 +521,61 @@ They still require a separately
 authorized recorded Linux correctness run before merge. These fixtures are
 not validation rows, Task 4 or product evidence.
 
+## NIC Payoff Slot-Use and Boot Observations
+
+This is the Issue 77 NIC payoff contract's section 3 part 4 (issue #91). It is
+evidence for one bounded sitting, not lifecycle evidence.
+
+**The proxy.** `-Dzc-slot-used-mask` (bool, default off) compiles in a
+per-worker `SlotUseMask` (`src/metrics.zig`). Bit `n` is set only at the
+data completion of a SEND_ZC/SENDMSG_ZC submission in slot `n` that moved
+bytes (`res > 0`) and still owes its notification (F_MORE). The hook sits
+beside `zc_bytes` in `src/tcp.zig`. Selection, copying sends, errors,
+zero-byte completions and notifications never set a bit.
+
+`/metrics` renders `zl4_zc_slot_used_mask` as the bitwise OR of every worker,
+never a sum. The `ops` scrape prints it as `zc_slot_used_mask=0xNN`, or as
+`missing`/`malformed`, never as a zero. A mask build also says so at startup:
+`zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask`.
+
+The option is independent of `-Devidence-events`. The sitting's artifacts
+therefore carry the mask without the event recorder's cost. Off, the field is
+`void`: the Linux ReleaseFast normal builds are byte-identical to `main`'s in
+both layouts (four-slot `5cf2027b...`, eight-slot `39e2a1f7...`), and
+`Stats` stays 512 bytes either way (a compile-time check).
+
+The mask proves that an added slot carried a send. It says nothing about copy
+avoidance, simultaneous occupancy, notification release or lifecycle safety.
+
+**The rig.** An invocation whose `ORDER` includes `zl4zcs8` is a payoff
+sitting.
+
+- **Boot IDs.** It requires `BOOT_LOAD` and `BOOT_PROXY`, the preconditions'
+  boot IDs, before any host operation. Both hosts are read immediately before
+  and after every run, smoke and bracket rows included. A failed or malformed
+  read drops that run. A changed ID drops the spanning run and, since the
+  expectation never moves, every later one. There is no rebaseline.
+- **Masks.** Every zl4 row's mask is checked against its layout: zero for
+  zero-copy-off rows, bits 0-3 for four-slot rows, bits 0-7 for eight-slot
+  rows. Missing, malformed or out-of-layout masks drop the row (E2).
+- **No added-slot use.** A valid eight-slot mask without one is kept, and the
+  row says it leaves the candidate unarmed (E4).
+- **Output.** `RESULTMASK <mode> <mask>...` lists one mask per surviving run,
+  never merged.
+
+**Fixtures.** Producer fixtures (`slot-use mask ...` in `src/worker.zig` and
+`src/metrics.zig`) run in the sitting's own build (recorder off, mask on), in
+both layouts. `test.yml` requires them to execute without a skip.
+`bench/test/payoff-rig.sh` drives the real `threeway-rounds.sh`, `threeway.sh`
+and `nic-proxy.sh ops` against a mocked proxy host. It runs 41 checks: the
+pure checks; a clean sitting; no added-slot use; missing, malformed and
+out-of-layout masks; a reboot inside the final round; a failed boot read; a
+missing preconditions ID; and issue #65's program unchanged. Two mutants were
+each killed: dropping the after-run read (5 failures), and reading a missing
+mask as `0x00` (3 failures).
+
+Neither part has run on a NIC, and no sitting is authorized by them.
+
 ## Remaining Work
 
 The current producer populates connection, generation, direction, and real

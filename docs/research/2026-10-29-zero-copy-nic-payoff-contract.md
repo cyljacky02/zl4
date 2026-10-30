@@ -153,6 +153,14 @@ Neither the contract's smoke nor its measured rows may run until part 4,
 its separate review and required checks are complete and a new metered `go`
 is given. Mock shell fixtures are not producer evidence or a sitting pass.
 
+*(Annotated 2026-10-30: part 4 is implemented for Issue #91 and replaces the
+slice-1 guard with the observations themselves. `bench/EVIDENCE.md`, "NIC
+Payoff Slot-Use and Boot Observations", records the build option, the rig
+checks and both fixture sets. Its producer fixtures count only from an
+exact-HEAD Linux `test.yml` run, whose new required step executes them in the
+sitting's own build. Until that run, the PR's review, its merge and a new
+metered `go`, no smoke or measured row may run.)*
+
 ## 4. Schedule
 
 1. **Preconditions**, recorded as in the 2026-09-05 `preconditions.log`, plus

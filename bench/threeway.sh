@@ -49,6 +49,12 @@
 #                             Every four-slot zl4 row runs ZL4_S4 and every
 #                             eight-slot row ZL4_S8, so the hashes a slot
 #                             sitting records name the binary each row ran
+#   BOOT_LOAD=<uuid> BOOT_PROXY=<uuid>
+#                             required when ORDER includes zl4zcs8 (Issue 77
+#                             NIC payoff): the hosts' boot IDs from the
+#                             sitting's preconditions. Both hosts are read
+#                             before and after every run, and every zl4 row's
+#                             zc_slot_used_mask is checked against its layout
 #
 # Issue #40 requires at least one past-the-knee load point: run one full set
 # of rotations at the standard CONNS and one at a CONNS known to sit past the
@@ -120,15 +126,18 @@ if [ "$SS_SAMPLES" -gt 0 ] && [ "$SS_INTERVAL" -lt 1 ]; then
   echo "SECS=$SECS is too short for $SS_SAMPLES ss samples (spacing would be 0 s); raise SECS or set SS_SAMPLES=0" >&2; exit 1
 fi
 
-# Slice 1 is not a runnable Issue 77 payoff contract. Remove this guard only
-# when Issue 91's direct slot-use/boot evidence and its review/checks land.
-# Check the whole order before any host setup or contender runs; no override.
-for mode in $ORDER; do
-  if [ "$mode" = zl4zcs8 ]; then
-    echo "!! NIC payoff mode zl4zcs8 is blocked pending Issue 91 part 4 observations and review/checks" >&2
-    exit 1
-  fi
-done
+# Issue 77 NIC payoff contract, section 3 part 4: an invocation that runs
+# zl4zcs8 reads both hosts' boot IDs before and after every run, against the
+# preconditions' (E3), and checks every zl4 row's slot-use mask (E2). The
+# expected IDs are checked here, before any host setup or contender runs.
+PAYOFF=0
+case " $ORDER " in *" zl4zcs8 "*) PAYOFF=1 ;; esac
+if [ "$PAYOFF" = 1 ]; then
+  for var in BOOT_LOAD BOOT_PROXY; do
+    [[ "${!var:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+      || { echo "!! NIC payoff sitting: set $var to that host's boot ID from the preconditions (got '${!var:-}')" >&2; exit 1; }
+  done
+fi
 
 # This host's VPC address: what every contender's backend list points at.
 # Taken from the route to the proxy rather than guessed, because these hosts
@@ -163,7 +172,7 @@ fi
 # on identical kernels reached 25-33% on the 2026-09-02 rental, so a table is
 # only comparable within one boot, and the id is what proves two logs share
 # one. The proxy's kernel is already in its `info` block above.
-echo "boot       load=$(cat /proc/sys/kernel/random/boot_id)  proxy=$($SSH "$PROXY_SSH" "cat /proc/sys/kernel/random/boot_id")"
+echo "boot       load=$(cat "${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}")  proxy=$($SSH "$PROXY_SSH" "cat /proc/sys/kernel/random/boot_id")"
 echo "layout (load host): backends ${BE_CORE0}-$(( GEN_CORE0 - 1 ))  generators ${GEN_CORE0}-$(( NEEDED - 1 ))  spare $(( NPROC - NEEDED ))"
 echo "load: $WORKLOAD, ${LOADGENS} generators x ${CONNS} conns, ${SECS}s, ${REPEATS} repeats per contender"
 layout_check "$NPROC" "$W" "$W"
@@ -278,9 +287,25 @@ ops_value() { # OPS-LINE KEY
 }
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
+# Both hosts' boot IDs, read now and checked against the preconditions' (NIC
+# payoff E3). Printed whatever they are, so the row keeps them. A failed read
+# drops this run only; a changed ID drops this run and, since the expectation
+# never moves, every later one.
+boot_observe() { # MODE WHEN
+  local load proxy
+  load=$(cat "${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null)
+  proxy=$(timeout 20 $SSH "$PROXY_SSH" "cat /proc/sys/kernel/random/boot_id" 2>/dev/null)
+  echo "    boot $2 load=${load:-missing} proxy=${proxy:-missing}"
+  boot_check "$BOOT_LOAD" "$BOOT_PROXY" "$load" "$proxy" && return 0
+  echo "    !! FINDING $1: boot identity $2 the run: $BOOT_REASON — run dropped" >&2
+  return 1
+}
+
 # --- one measurement ---------------------------------------------------------
 run_once() {
   local mode=$1 rep=$2
+
+  if [ "$PAYOFF" = 1 ]; then boot_observe "$mode" before || return 1; fi
 
   # Every run starts from the same NIC state, whoever ran before it.
   $SSH "$PROXY_SSH" "bash $RPROXY swreset $IFACE" >/dev/null 2>&1 \
@@ -380,6 +405,7 @@ run_once() {
   SSS=
   [ "$SS_SAMPLES" -gt 0 ] && { SSS=$(timeout 20 $SSH "$PROXY_SSH" "bash $RPROXY sssummary tw" 2>/dev/null) || SSS="ss ?"; }
   stop_proxy
+  if [ "$PAYOFF" = 1 ]; then boot_observe "$mode" after || return 1; fi
 
   # The slot-intervention contract makes counter completeness, histogram
   # identities, and health zeros row-validity conditions. Enforce them before
@@ -417,6 +443,21 @@ run_once() {
         [ "$ZCS" -gt 0 ] || { echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2; return 1; } ;;
     esac
     LAST_BP=$BP
+  fi
+
+  # NIC payoff E2: every zl4 row carries a valid slot-use mask for its layout.
+  # A valid eight-slot mask without an added slot is kept, not dropped: it
+  # leaves that candidate unarmed (E4), which is a finding about the row.
+  local MASK=
+  if [ "$PAYOFF" = 1 ] && is_zl4 "$mode"; then
+    if [ "$OPS" = "?" ] || [ "$OPS" = "n/a" ]; then
+      echo "    !! FINDING $mode: no ops scrape, so zc_slot_used_mask is missing — run dropped" >&2
+      return 1
+    fi
+    MASK=$(slot_mask_check "$mode" "$(ops_value "$OPS" zc_slot_used_mask)") || {
+      echo "    !! FINDING $mode: $MASK — run dropped" >&2
+      return 1
+    }
   fi
 
   # Every generator must have produced its result line; a timed-out or crashed
@@ -466,6 +507,13 @@ run_once() {
   sed 's/^/      gen /' /tmp/tw-gen-*.txt
   echo "    rep $rep  total=$VALUE $UNIT  worst p50=${P50}us p99=${P99}us p99.9=${P999}us  errors=$ERRS"
   echo "    ops      $OPS"
+  if [ -n "$MASK" ]; then
+    echo "    slot_mask $MASK"
+    case "$mode" in
+      zl4zc32s8|zl4zcs8) slot_mask_high "$MASK" \
+        || echo "        !! $mode: slot mask $MASK shows no added-slot use: the row stands, but leaves the candidate unarmed (NIC payoff E4)" ;;
+    esac
+  fi
   echo "    tcp_proxy $TCPP"
   echo "    tcp_load  $(tcpdelta /tmp/tw-tcp0 /tmp/tw-tcp1)"
   [ -n "$SSS" ] && echo "$SSS" | sed 's/^/    /'
@@ -505,6 +553,7 @@ run_once() {
   LAST_P99=$P99
   LAST_P999=$P999
   LAST_CPU=$PCPU
+  LAST_MASK=$MASK
   return 0
 }
 
@@ -520,15 +569,16 @@ median_of() {
 }
 
 run_case() {
-  local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=() bps=()
+  local mode=$1 r values=() effs=() p50s=() p99s=() p999s=() cpus=() bps=() masks=()
   echo "  contender $mode ($WORKLOAD)"
   for r in $(seq 1 "$REPEATS"); do
-    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=
+    LAST_VALUE=; LAST_EFF=; LAST_P50=; LAST_P99=; LAST_P999=; LAST_CPU=; LAST_BP=; LAST_MASK=
     run_once "$mode" "$r"
     case $? in
       0) values+=("$LAST_VALUE"); effs+=("$LAST_EFF"); p50s+=("$LAST_P50")
          p99s+=("$LAST_P99"); p999s+=("$LAST_P999"); cpus+=("$LAST_CPU")
-         [ -n "$LAST_BP" ] && bps+=("$LAST_BP") ;;
+         [ -n "$LAST_BP" ] && bps+=("$LAST_BP")
+         [ -n "$LAST_MASK" ] && masks+=("$LAST_MASK") ;;
       1) echo "!! $mode rep $r did not run to completion; dropped" >&2 ;;
       2) ;;  # a defect the run already explained on stdout
     esac
@@ -548,6 +598,9 @@ run_case() {
   fi
   echo "RESULTCPU $mode $(median_of "${cpus[@]}")"
   [ ${#bps[@]} -gt 0 ] && echo "RESULTBP $mode $(median_of "${bps[@]}")"
+  # One slot-use mask per surviving run, never merged: E4 asks it of every
+  # clean row, so a median or a union would hide a run without added slots.
+  [ ${#masks[@]} -gt 0 ] && echo "RESULTMASK $mode ${masks[*]}"
   echo
 }
 

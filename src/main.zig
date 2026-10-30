@@ -220,6 +220,8 @@ fn summarise(cfg: *const config.Config) void {
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
     sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{tcp.ZC_SLOTS});
+    if (metrics.SLOT_USED_MASK)
+        sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
         sys.info("listen {s} {s}  balance={s} servers={d}", .{
             @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len,
