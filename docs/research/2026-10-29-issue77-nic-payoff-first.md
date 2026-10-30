@@ -107,8 +107,10 @@ from instance creation to deletion, about $1.06 at $1.296/hour. The
 off-rental work is a four-part rig patch (NIC payoff contract, section 3):
 one new contender mode, hashed artifacts for every row, a generalized
 matched-pair gate, and bounded direct slot-use / per-run boot observations.
-The fourth part was added in the 2026-10-30 review; it is not implemented by
-the existing draft PR #90.
+The fourth part was added in the 2026-10-30 review; it was not implemented
+by draft PR #90 at `9b0ae36`. Its outstanding work is tracked by
+[Issue #91](https://github.com/cyljacky02/zl4/issues/91); the NIC contract's
+§3 records the subsequent partial-implementation merge boundary.
 
 **What is known, and what is not.** The 2026-09-05 sitting recorded, as
 descriptive and non-decision figures, eight slots at 32 KiB running 8.6% more
@@ -193,3 +195,8 @@ amendment.
    explicit `go` naming the meter ceiling. This merge authorizes no rig
    implementation, CI dispatch, validation run or rental. Issue 77 remains
    open, with four slots, zero-copy off and the 64 KiB guidance unchanged.
+
+*(Implementation staging, 2026-10-30.)* The later explicit request to land
+PR #90 on `main` accepts its parts 1-3 as off-rental slice 1, not the complete
+rig patch. The fourth part moves to Issue #91 with separate review/checks;
+all execution prerequisites and the requirement for a new metered `go` stand.

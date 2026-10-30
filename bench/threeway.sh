@@ -19,7 +19,7 @@
 # Usage: threeway.sh [workers]     PROXY=<vpc-ip> required.
 #   WORKLOAD=rr|churn|bulk   what the generators run (default rr)
 #   ORDER="zl4 nginx haproxy"  contenders, in the order run this invocation.
-#               Seven more are accepted: `zl4b` is zl4 with `recv_bundle on`
+#               Eight more are accepted: `zl4b` is zl4 with `recv_bundle on`
 #               (ADR-0020's rental row — everything else identical);
 #               `zl4zc` is zl4 with `zerocopy_min 65536` on the listener
 #               (issue #59's rows: the send copy) and `zl4zcb` is that plus
@@ -27,7 +27,9 @@
 #               zl4 with `zerocopy_min 16384` and `32768` (issue #65's
 #               threshold rows, read beside `zl4zc`); `zl4zc32s8` uses the
 #               same 32768 threshold with the experimental eight-slot binary
-#               for issue #65's amended mechanism program; and
+#               for issue #65's amended mechanism program; `zl4zcs8` is
+#               `zl4zc`'s 65536 threshold on that eight-slot binary (issue
+#               #77's NIC payoff contract); and
 #               `zl4last` is zl4 again under a second name, so that a
 #               rotation can run it first AND last and the two RESULTs
 #               bound the box's drift over the invocation (issue #45 H4)
@@ -40,9 +42,13 @@
 #   BULK_MB=n   bulk bytes per generator, in MB — size it so a run lasts
 #               about SECS at the throughput you expect
 #   SECS=n REPEATS=n BACKENDS=n LOADGENS=n   as in nic.sh
-#   SOURCE_REV=<40-hex>       required when ORDER includes zl4zc32s8
+#   SOURCE_REV=<40-hex>       required when ORDER includes an eight-slot
+#                             contender (zl4zc32s8, zl4zcs8)
 #   ZL4_S4=/remote/path ZL4_S8=/remote/path
-#                             paired artifact paths; defaults beside RPROXY
+#                             paired artifact paths; defaults beside RPROXY.
+#                             Every four-slot zl4 row runs ZL4_S4 and every
+#                             eight-slot row ZL4_S8, so the hashes a slot
+#                             sitting records name the binary each row ran
 #
 # Issue #40 requires at least one past-the-knee load point: run one full set
 # of rotations at the standard CONNS and one at a CONNS known to sit past the
@@ -91,15 +97,15 @@ BULK_MB=${BULK_MB:-256}
 REPEATS=${REPEATS:-3}
 ORDER=${ORDER:-"zl4 nginx haproxy"}
 # The zl4 family: one generated config per knob combination, told apart by
-# its directive(s) and startup proof. `zl4zc32s8` reuses the 32 KiB config
-# with the separately built experimental binary.
-ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4zc32s8 zl4last"
+# its directive(s) and startup proof. `zl4zc32s8` and `zl4zcs8` reuse the 32
+# and 64 KiB configs with the separately built experimental eight-slot binary.
+ZL4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4zc32s8 zl4zcs8 zl4last"
 is_zl4() { case " $ZL4_MODES " in *" $1 "*) return 0 ;; esac; return 1; }
 for m in $ORDER; do
   case "$m" in nginx|haproxy) ;; *) is_zl4 "$m" || { echo "unknown contender '$m' in ORDER" >&2; exit 1; } ;; esac
 done
 SLOT_INTERVENTION=0
-case " $ORDER " in *" zl4zc32s8 "*) SLOT_INTERVENTION=1 ;; esac
+case " $ORDER " in *" zl4zc32s8 "*|*" zl4zcs8 "*) SLOT_INTERVENTION=1 ;; esac
 if [ "$SLOT_INTERVENTION" = 1 ]; then
   : "${SOURCE_REV:?set SOURCE_REV to the exact 40-character source revision for the slot intervention}"
   [[ "$SOURCE_REV" =~ ^[0-9a-f]{40}$ ]] || { echo "SOURCE_REV must be a 40-character lowercase Git revision, got '$SOURCE_REV'" >&2; exit 1; }
@@ -113,6 +119,16 @@ SS_INTERVAL=$(( SECS / (SS_SAMPLES + 1) ))
 if [ "$SS_SAMPLES" -gt 0 ] && [ "$SS_INTERVAL" -lt 1 ]; then
   echo "SECS=$SECS is too short for $SS_SAMPLES ss samples (spacing would be 0 s); raise SECS or set SS_SAMPLES=0" >&2; exit 1
 fi
+
+# Slice 1 is not a runnable Issue 77 payoff contract. Remove this guard only
+# when Issue 91's direct slot-use/boot evidence and its review/checks land.
+# Check the whole order before any host setup or contender runs; no override.
+for mode in $ORDER; do
+  if [ "$mode" = zl4zcs8 ]; then
+    echo "!! NIC payoff mode zl4zcs8 is blocked pending Issue 91 part 4 observations and review/checks" >&2
+    exit 1
+  fi
+done
 
 # This host's VPC address: what every contender's backend list points at.
 # Taken from the route to the proxy rather than guessed, because these hosts
@@ -282,15 +298,20 @@ run_once() {
   echo "    started  $STARTED ($(date -u -d "@$STARTED" +%FT%TZ), the load host's clock)"
   case "$mode" in
     zl4|zl4last) ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4.conf || return 1 ;;
-    zl4b)    start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
+    zl4b)    ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4b.conf 'recv bundles:' || return 1 ;;
     # The required lines prove both treatment dimensions from the process's
     # own startup summary: threshold and compiled notification-slot count.
-    zl4zc)   start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
-    zl4zcb)  start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' 'recv bundles:' || return 1 ;;
-    zl4zc16) start_zl4 "$mode" threeway-zl4zc16.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 16384+' || return 1 ;;
-    zl4zc32) start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
+    # Every row names its artifact, so a slot sitting's hashes cover it
+    # (#89); ZL4_S4 defaults to nic-proxy.sh's own binary, so a sitting
+    # without slot rows runs exactly what it ran before.
+    zl4zc)   ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
+    zl4zcb)  ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4zcb.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' 'recv bundles:' || return 1 ;;
+    zl4zc16) ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4zc16.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 16384+' || return 1 ;;
+    zl4zc32) ZL4_BIN=$ZL4_S4 start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: 4 notification slots per direction' 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
     zl4zc32s8)
       ZL4_BIN=$ZL4_S8 start_zl4 "$mode" threeway-zl4zc32.conf 'zero-copy transmit: 8 notification slots per direction' 'zero-copy transmit: coalesced sends of 32768+' || return 1 ;;
+    zl4zcs8)
+      ZL4_BIN=$ZL4_S8 start_zl4 "$mode" threeway-zl4zc.conf 'zero-copy transmit: 8 notification slots per direction' 'zero-copy transmit: coalesced sends of 65536+' || return 1 ;;
     nginx)   $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W nginx -c /tmp/threeway-nginx.conf" >/dev/null || return 1 ;;
     haproxy) $SSH "$PROXY_SSH" "bash $RPROXY startproc tw $W haproxy -f /tmp/threeway-haproxy.cfg -db" >/dev/null || return 1 ;;
   esac
@@ -392,7 +413,7 @@ run_once() {
     case "$mode" in
       zl4|zl4last)
         [ "$ZNS" -eq 0 ] || { echo "    !! FINDING $mode/bulk: plain row reported zc_no_slot=$ZNS — run dropped" >&2; return 1; } ;;
-      zl4zc|zl4zcb|zl4zc16|zl4zc32|zl4zc32s8)
+      zl4zc|zl4zcb|zl4zc16|zl4zc32|zl4zc32s8|zl4zcs8)
         [ "$ZCS" -gt 0 ] || { echo "    !! FINDING $mode/bulk: zero-copy never engaged (ops: $OPS) — run dropped" >&2; return 1; } ;;
     esac
     LAST_BP=$BP

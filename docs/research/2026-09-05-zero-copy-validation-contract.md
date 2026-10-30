@@ -506,7 +506,7 @@ from candidate ratios but a drift failure invalidates the set.
 the baseline contender runs first and again last, under `<baseline>last`,
 around the rotated candidate set. Round drift is `last / first` on the
 workload's raw rate — the `RESULT`-equivalent line, in the unit
-`bench/threeway.sh` already assigns per mode (`:405-407`):
+`bench/threeway.sh` already assigns per mode (`:426-428`):
 
 | Workload | Drift metric |
 |---|---|

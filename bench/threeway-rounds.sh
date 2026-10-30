@@ -15,7 +15,8 @@
 #                                    ADR-0020's rental row; zl4zc and zl4zcb
 #                                    for issue #59's zero-copy rows; zl4zc16
 #                                    and zl4zc32 for issue #65's thresholds;
-#                                    zl4zc32s8 for its slot intervention)
+#                                    zl4zc32s8 for its slot intervention;
+#                                    zl4zcs8 for issue #77's NIC payoff)
 #   BRACKET=zl4    run this contender FIRST in every round and again LAST
 #                  under the name `<it>last`, around the rotated set. The two
 #                  RESULTs bound the drift over each invocation (issue #45
@@ -23,6 +24,16 @@
 #                  among the contenders inside the bracket, and the bracketed
 #                  contender's own position bias is the price — it is there
 #                  to be the drift gauge, not to be compared from that seat.
+#   PAIRS="a:b ..."  the matched <four-slot>:<eight-slot> pairs of a bulk
+#                  slot sitting, one that runs an eight-slot contender
+#                  (zl4zc32s8, zl4zcs8). Each pair is gated on its own: its
+#                  two rows enter the aggregates from a round only when both
+#                  passed every row gate, and a row shared by two pairs (a
+#                  four-slot baseline) still enters through whichever pair
+#                  survived. Every eight-slot contender must be in a pair, and
+#                  the aggregate is withheld unless each pair has three
+#                  matched rounds; the full log keeps every row either way.
+#                  Default: issue #65's "zl4zc32:zl4zc32s8".
 set -u
 
 B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -60,8 +71,40 @@ NORDERS=${#ORDERS[@]}
 # The table lists everything that ran, bracket included, in run order.
 TABLE=$CONTENDERS
 [ -n "$BRACKET" ] && TABLE="$BRACKET $CONTENDERS ${BRACKET}last"
+S8_MODES="zl4zc32s8 zl4zcs8"
+S4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4last"
 SLOT_INTERVENTION=0
-case " $CONTENDERS " in *" zl4zc32s8 "*) SLOT_INTERVENTION=1 ;; esac
+for m in "${CARR[@]}"; do
+  case " $S8_MODES " in *" $m "*) SLOT_INTERVENTION=1 ;; esac
+done
+PAIRS=${PAIRS:-}
+# Pairs are checked before anything runs: a malformed or incomplete
+# declaration would otherwise surface only after the meter has run.
+if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
+  [ "$BRACKET" = zl4 ] || { echo "bulk slot sittings require BRACKET=zl4 before any round runs" >&2; exit 1; }
+  # Issue #65's pair is the default, so its program runs unchanged.
+  PAIRS=${PAIRS:-"zl4zc32:zl4zc32s8"}
+  SEEN=" "
+  for p in $PAIRS; do
+    a=${p%%:*}; b=${p#*:}
+    if [ "$a" = "$p" ] || [ -z "$a" ] || [ -z "$b" ] || [ "${b#*:}" != "$b" ]; then
+      echo "PAIRS entry '$p' is not <four-slot>:<eight-slot>" >&2; exit 1
+    fi
+    case "$SEEN" in *" $p "*) echo "PAIRS lists '$p' twice" >&2; exit 1 ;; esac
+    SEEN="$SEEN$p "
+    case " $CONTENDERS " in *" $a "*) ;; *) echo "PAIRS entry '$p': $a is not in CONTENDERS; declare PAIRS for this sitting" >&2; exit 1 ;; esac
+    case " $CONTENDERS " in *" $b "*) ;; *) echo "PAIRS entry '$p': $b is not in CONTENDERS; declare PAIRS for this sitting" >&2; exit 1 ;; esac
+    case " $S4_MODES " in *" $a "*) ;; *) echo "PAIRS entry '$p': $a is not a four-slot zl4 contender ($S4_MODES)" >&2; exit 1 ;; esac
+    case " $S8_MODES " in *" $b "*) ;; *) echo "PAIRS entry '$p': $b is not an eight-slot contender ($S8_MODES)" >&2; exit 1 ;; esac
+  done
+  for m in $CONTENDERS; do
+    case " $S8_MODES " in
+      *" $m "*) case "$SEEN" in *":$m "*) ;; *) echo "eight-slot contender $m is in no PAIRS entry, so its rows would enter unmatched" >&2; exit 1 ;; esac ;;
+    esac
+  done
+elif [ -n "$PAIRS" ]; then
+  echo "PAIRS applies only to a bulk sitting with an eight-slot contender ($S8_MODES)" >&2; exit 1
+fi
 
 ROUNDS=${ROUNDS:-$NORDERS}
 if [ $(( ROUNDS % NORDERS )) -ne 0 ]; then
@@ -91,8 +134,14 @@ for r in $(seq 1 "$ROUNDS"); do
   echo "--- round $r/$ROUNDS   order: $O ---" >> "$FULL"
   ORDER="$O" REPEATS="$REPEATS" WORKLOAD="$WORKLOAD" bash "$B/threeway.sh" "$W" 2>&1 \
     | tee -a "$FULL" > "$ROUND"
+  ROUND_STATUS=${PIPESTATUS[0]}
+  if [ "$ROUND_STATUS" -ne 0 ]; then
+    echo "!! round $r: threeway.sh exited $ROUND_STATUS; stopping without aggregates (full detail in $FULL)" >&2
+    rm -f "$OUT" "$ROUND" "$VALID"
+    exit 1
+  fi
   if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
-    awk -v contenders="$CONTENDERS" -v round="$r" '
+    awk -v contenders="$CONTENDERS" -v pairs="$PAIRS" -v round="$r" '
       /^RESULT /   { throughput[$2] = $3 }
       /^RESULTBP / { bp[$2] = $3 }
       { line[NR] = $0 }
@@ -120,30 +169,38 @@ for r in $(seq 1 "$ROUNDS"); do
             bad[m] = 1
           }
         }
-        # The slot intervention is a matched comparison. If one treatment
-        # binary is absent or fails its row gate, neither treatment row from
-        # that round may enter the medians; otherwise the two medians could be
-        # built from different physical rounds and acquire a false sign.
-        pair_bad = 0
-        if (!("zl4zc32" in throughput) || !("zl4zc32s8" in throughput)) {
-          printf "!! round %d: intervention pair incomplete; both slot rows discarded\n", round
-          pair_bad = 1
-        } else if (("zl4zc32" in bad) || ("zl4zc32s8" in bad)) {
-          printf "!! round %d: intervention pair failed a validity gate; both slot rows discarded\n", round
-          pair_bad = 1
+        # Each declared slot pair is a matched comparison, gated on its own.
+        # If either member is absent or failed its row gate, neither row
+        # enters through that pair; otherwise the two medians could be built
+        # from different physical rounds and acquire a false sign. A row two
+        # pairs share (the four-slot baseline) still enters through a pair
+        # that survived, so one pair failing never costs another its round.
+        np = split(pairs, pair, " ")
+        for (k = 1; k <= np; k++) {
+          split(pair[k], member, ":")
+          a = member[1]; b = member[2]
+          paired[a] = 1; paired[b] = 1
+          if (!(a in throughput) || !(b in throughput)) {
+            printf "!! round %d: slot pair %s incomplete; neither row enters through it\n", round, pair[k]
+          } else if ((a in bad) || (b in bad)) {
+            printf "!! round %d: slot pair %s failed a validity gate; neither row enters through it\n", round, pair[k]
+          } else if (!bad_round) {
+            matched[a] = 1; matched[b] = 1
+            printf "PAIRMATCH %s\n", pair[k]
+          }
         }
         for (i = 1; i <= NR; i++) {
           if (line[i] ~ /^!!/ || line[i] ~ /^        !!/) print line[i]
           if (line[i] !~ /^RESULT/) continue
           split(line[i], field, " "); m = field[2]
-          if (!bad_round && !(m in bad) && !(pair_bad && (m == "zl4zc32" || m == "zl4zc32s8"))) print line[i]
+          if (!bad_round && !(m in bad) && (!(m in paired) || (m in matched))) print line[i]
         }
       }
     ' "$ROUND" > "$VALID"
   else
     grep -E '^RESULT|^        !!|^!!' "$ROUND" > "$VALID" || true
   fi
-  tee -a "$OUT" < "$VALID" | grep -v '^RESULTBP ' | sed 's/^RESULT /    /'
+  tee -a "$OUT" < "$VALID" | grep -v '^RESULTBP ' | sed -e 's/^RESULT /    /' -e 's/^PAIRMATCH /    matched pair /'
   rm -f "$ROUND" "$VALID"
 done
 echo "(full per-run detail in $FULL)"
@@ -156,13 +213,15 @@ esac
 
 echo
 if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
-  PAIR_COUNTS=$(awk '
-    /^RESULT / && ($2 == "zl4zc32" || $2 == "zl4zc32s8") { n[$2]++ }
-    END { print n["zl4zc32"] + 0, n["zl4zc32s8"] + 0 }
-  ' "$OUT")
-  read -r N4 N8 <<< "$PAIR_COUNTS"
-  if [ "${N4:-0}" -lt 3 ] || [ "${N8:-0}" -lt 3 ] || [ "$N4" -ne "$N8" ]; then
-    echo "!! intervention aggregate withheld: need at least 3 matched 4/8-slot rounds, got 4-slot=$N4 8-slot=$N8" >&2
+  WITHHELD=0
+  for p in $PAIRS; do
+    NM=$(awk -v p="$p" '$1 == "PAIRMATCH" && $2 == p { n++ } END { print n + 0 }' "$OUT")
+    if [ "$NM" -lt 3 ]; then
+      echo "!! slot aggregate withheld: pair $p has $NM matched rounds, needs at least 3" >&2
+      WITHHELD=1
+    fi
+  done
+  if [ "$WITHHELD" = 1 ]; then
     rm -f "$OUT"
     exit 1
   fi
