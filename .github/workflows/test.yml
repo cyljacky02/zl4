@@ -114,6 +114,24 @@ jobs:
             exit 1
           fi
 
+      # The attempt store's Linux fixtures, including the raw-freeze races of
+      # #96 that fork writers, collectors and appenders against attempt-local
+      # flock leases. Exactly this many store fixtures must report OK, so a
+      # lost fixture fails here, not only a skipped one.
+      - name: Required attempt-store fixtures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/correctness/attempt-store.log"
+          expected=21
+          zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
+          ok=$(grep -cE '^[0-9]+/[0-9]+ validation_store\.test\..*\.\.\.OK$' "$log" || true)
+          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log" || [ "$ok" != "$expected" ]; then
+            echo "::error::Required attempt-store coverage failed, skipped, or absent ($ok of $expected store fixtures OK)"
+            exit 1
+          fi
+
       - name: Retain correctness logs
         if: always()
         uses: actions/upload-artifact@v4

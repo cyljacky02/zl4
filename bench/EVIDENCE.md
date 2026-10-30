@@ -471,6 +471,99 @@ and its structured supersession restates the prior outcome, cites causes that
 result actually recorded, and states the correction. An unclassified or
 valid failed/pass attempt cannot be superseded in the run.
 
+Raw-freeze enforcement (#96). Raw output uses `withRawWriter`: its callback
+receives a borrowed opaque `RawWriter`, not a raw FD. One internal owner
+retains the writable FD and exclusive lease; callback return/error closes
+writable access before the lease, and explicit close is idempotent across
+callback-local aliases. The handle must not escape the callback, be used
+concurrently, or cross fork. Until it is closed, the callback must not call a
+store operation that takes the same attempt's lease: that call would wait on
+the callback's own lease. Forgotten close blocks collection until callback
+exit or process death; there is no public operation that releases just the
+lease. This is ordinary Zig borrowed-lifetime safety, not protection from
+unsafe pointer casts or arbitrary same-UID tampering.
+
+Each attempt creates `.raw-freeze.lock` before publishing its manifest. Linux
+`flock` locks its open file description across processes. The regular,
+single-link inode records its own and its attempt directory's device/inode
+identity; missing locks are never recreated, symlinks/nonregular files and
+identity replacements are rejected, and identity is rechecked after acquiring
+the lock. Raw opens reject symlinks/nonregular files/hardlinks and use
+`O_NONBLOCK` to avoid FIFO hangs. The attempt directory remains store-owned;
+advisory locking does not defend against actors bypassing this API.
+
+All milestone mutations take the exclusive attempt lease. Collection waits
+for writers, fsyncs/hashes the quiescent raw set, checks the exact declared
+references, and retains the lease through milestone publication and directory
+fsync. `collectRaw` takes the shared attempt lease for its whole provisional
+hash, then rechecks the terminal milestone and result after acquisition; it
+returns `RawFrozen` for a post-collected attempt and
+`PublicationIndeterminate` for a durable pending marker. Thus it cannot race
+an exclusive collected milestone, and every error path releases the lease.
+Late writers recheck terminal state after obtaining their exclusive lease and
+return `RawFrozen`. Milestone history remains logically append-only but is
+published as a complete fsynced temporary plus atomic rename, avoiding a
+partially appended terminal record. No A7 schema or verifier admission
+changes.
+
+This is commit `da1ff14` from PR #86, which ADR-0026 superseded, ported to
+`main` for #96. The store there was byte-identical to #86's base, where
+#86's run 34762614174 had passed `da1ff14` in Debug and ReleaseFast. Its
+regression fixtures are a portable opaque-API check and Linux-only syscall
+fixtures: independent attempts, two-process writers, both writer/freezer race
+orders, writer/collector SIGKILL, callback alias/error cleanup,
+post-publication lock retention, lock/raw type/link integrity, actual
+milestone rename failure, and collection fault injection. The collection fault
+matrix deterministically covers the pending marker, raw read/hash, raw-file
+fsync, raw-directory fsync, milestone write, milestone fsync, and
+attempt-directory fsync windows; every injected failure is checked for absence
+of a collected success, and readers reject the indeterminate post-rename
+windows.
+
+The port changes three things:
+- It creates the pending marker only after an append's checks. `da1ff14`
+  created it first, so a rejected `collected` append that died or failed its
+  directory fsync could leave a marker that poisons an attempt already
+  collected or classified.
+- New fixtures cover two appenders of one sequence number and a rejected
+  `collected` append. In the appender fixture, the kernel refuses the second
+  appender's lease until the first has published, and the second append is
+  then refused with `MilestoneSequence`. The rejected-append fixture injects
+  a fault at the marker's sync and checks that the attempt and its result
+  stay readable.
+- Three waiting checks used a zero-timeout poll, which also passes when the
+  child has merely not run yet. They now wait for a rendezvous after the
+  kernel refuses the lease: the second writer, and the collector against a
+  writer and against a collecting milestone. `collectRaw` gains a test-only
+  hook for this.
+
+Red and mutation evidence. These are `test.yml` runs on a scratch branch that
+was reduced to the store suites and deleted afterwards, in Debug and
+ReleaseFast, on Zig 0.16.0 and kernel 7.0.0-1017-azure:
+- `main` at `1f60e5e`, with two fixtures written against its own API, failed
+  both (run 41017587029). A descriptor from `openRawForAppend` appended five
+  bytes after `collected` (`expected 1336, found 1341`). Eight same-sequence
+  appenders released together recorded a duplicate sequence number in 31 of
+  32 rounds in Debug and 27 of 32 in ReleaseFast. A torn milestone line was
+  not reproduced: `main` has no seam that interrupts its append.
+- In run 41020343889, those `main` fixtures failed again, and the store at
+  `ae8ad99` passed all 21 fixtures.
+  - A copy whose lease skips its `flock` call failed the 8 lease-dependent
+    fixtures and passed the other 13. Among the failures, the new appender
+    fixture reports `expected error.MilestoneSequence, found void`.
+  - A copy that creates the marker first, as `da1ff14` did, failed only the
+    rejected-append fixture (`expected error.LifecycleTerminal, found
+    error.InjectedFault`).
+  - Before the rendezvous change, the writer-versus-`collectRaw` fixture had
+    passed the `flock` mutant (run 41018084140).
+
+On the Windows development host, `zig test bench/validation_store.zig` passes
+the portable opaque-API check and skips the 20 Linux fixtures. That host has
+no Linux runtime, and cross-compilation is not Linux evidence. `test.yml`
+requires exactly 21 attempt-store fixtures to pass without a skip; exact-HEAD
+runs belong in the pull request record. Nothing calls the store outside its
+own tests, so none of this is a validation row, Task 4 or product evidence.
+
 Durability and trust. Typed store APIs serialize their values; they never
 accept an object plus unrelated caller bytes. Write-once artifacts use a
 unique per-publication temporary, file fsync, `RENAME_NOREPLACE` and directory
@@ -603,8 +696,10 @@ Neither part has run on a NIC, and no sitting is authorized by them.
 [ADR-0026](../docs/adr/0026-retain-four-zero-copy-notification-slots.md)
 retains four slots and supersedes Step 2B (PRs #82-#87). The section below
 records where the instrumentation stopped. New validation work starts from a
-new issue with its own precommitted contract. The one store defect that also
-exists on `main` is tracked in #96.
+new issue with its own precommitted contract. The store defect that also
+existed on `main` is corrected under #96: raw output stayed writable after
+`collected`, and milestone appends were unlocked (see Validation Attempt
+Store).
 
 The current producer populates connection, generation, direction, and real
 zero-copy slot identity on TCP completion records, plus connection-free
@@ -729,7 +824,9 @@ and is not a product verdict; no validation workload has run.
 
 That run does not cover branch HEAD. Commits after `1ce1546` have not been
 dispatched, so their evidence is the local gate record only; do not read this
-run as coverage of HEAD.
+run as coverage of HEAD. It also predates the required attempt-store step
+that #96 added. That step's evidence is under Validation Attempt Store and
+in the #96 pull request.
 
 The earlier run 34099500185 covers the older commit referenced in the
 red/green record below.

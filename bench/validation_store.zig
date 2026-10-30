@@ -6,16 +6,23 @@
 //! unclassified. Schema, identity and classification logic live in
 //! `validation_manifest.zig`; this file never interprets evidence.
 //!
+//! The freeze is enforced (#96) by an attempt-local `flock` lease: raw
+//! writers and milestone appends hold it exclusively, provisional snapshots
+//! and trusted reads share it, and the milestone history is replaced whole
+//! by rename rather than appended in place.
+//!
 //! Layout under one run directory:
 //!   run.json
 //!   rows/<row_id>/attempt-<n>/manifest.json
 //!   rows/<row_id>/attempt-<n>/arming.json
 //!   rows/<row_id>/attempt-<n>/milestones.jsonl
+//!   rows/<row_id>/attempt-<n>/.raw-freeze.lock (the lease; never recreated)
+//!   rows/<row_id>/attempt-<n>/.raw-freeze.pending (collection unfinished)
 //!   rows/<row_id>/attempt-<n>/raw/<producer file>
 //!   rows/<row_id>/attempt-<n>/result.json | result.<k>.json
 //!
 //! No Windows durability is claimed; every operation reports
-//! `error.UnsupportedPlatform` off Linux and the fixtures skip there.
+//! `error.UnsupportedPlatform` off Linux and the Linux fixtures skip there.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,6 +33,10 @@ const enabled = builtin.os.tag == .linux;
 
 pub const fd_t = i32;
 const MAX_FILE = 64 * 1024 * 1024;
+// Linux UAPI flock operations (not exposed by Zig 0.16's linux namespace).
+const LOCK_SH: i32 = 1;
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
 
 fn check(rc: usize) !void {
     return switch (linux.errno(rc)) {
@@ -36,6 +47,10 @@ fn check(rc: usize) !void {
         .ACCES, .PERM => error.PermissionDenied,
         .NOSPC, .DQUOT => error.NoSpace,
         .IO => error.InputOutput,
+        .LOOP => error.SymlinkNotAllowed,
+        .AGAIN => error.WouldBlock,
+        .BADF => error.BadFileDescriptor,
+        .ISDIR => error.IsDirectory,
         else => error.Unexpected,
     };
 }
@@ -68,7 +83,7 @@ pub fn openDir(parent: fd_t, name: [:0]const u8, mode: enum { must_create, may_e
             else => try check(rc),
         }
     }
-    return fdOf(linux.openat(parent, name.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    return fdOf(linux.openat(parent, name.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0));
 }
 
 fn writeAll(fd: fd_t, bytes: []const u8) !void {
@@ -86,6 +101,11 @@ fn exists(dir: fd_t, name: [:0]const u8) bool {
     if (linux.errno(rc) != .SUCCESS) return false;
     closeFd(@intCast(rc));
     return true;
+}
+
+fn createEmpty(dir: fd_t, name: [:0]const u8) !void {
+    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
+    closeFd(fd);
 }
 
 var publish_nonce: std.atomic.Value(u64) = .init(0);
@@ -277,6 +297,11 @@ const StoredInputs = struct {
 };
 
 fn storedInputs(arena: std.mem.Allocator, attempt_dir: fd_t) !StoredInputs {
+    // This helper is also called directly by publishResult, not only from
+    // resolveResults, so it owns the shared lease for its raw re-derivation.
+    const lease = try lockAttemptObserved(attempt_dir, false, null);
+    defer closeFd(lease);
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
     const run_dir = try fdOf(linux.openat(attempt_dir, "../../..", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
     defer closeFd(run_dir);
     const run_bytes = (try readFile(arena, run_dir, "run.json")) orelse return error.NotFound;
@@ -370,6 +395,9 @@ pub const ResultChain = struct {
 /// older result.
 pub fn resolveResults(allocator: std.mem.Allocator, attempt_dir: fd_t) !ResultChain {
     if (comptime !enabled) return error.UnsupportedPlatform;
+    const lease = try lockAttemptObserved(attempt_dir, false, null);
+    defer closeFd(lease);
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
     var chain: ResultChain = .{ .arena = std.heap.ArenaAllocator.init(allocator), .count = 0, .latest = null, .latest_bytes = null };
     errdefer chain.deinit();
     const arena = chain.arena.allocator();
@@ -444,6 +472,8 @@ pub fn declareAttempt(allocator: std.mem.Allocator, run_dir: fd_t, run: vm.Run, 
     errdefer closeFd(dir);
     const raw = try openDir(dir, "raw", .must_create);
     closeFd(raw);
+    // Never recreate a missing lease inode: that could split flock owners.
+    try createAttemptLock(dir);
     try atomicPublish(dir, "manifest.json", bytes);
     return dir;
 }
@@ -464,7 +494,44 @@ pub fn publishArming(allocator: std.mem.Allocator, attempt_dir: fd_t, arming: vm
 /// recorded, no milestone may follow `collected`/`aborted`, and nothing may
 /// be appended once a result exists.
 pub fn appendMilestone(allocator: std.mem.Allocator, attempt_dir: fd_t, milestone: vm.Milestone) !void {
+    return appendMilestoneObserved(allocator, attempt_dir, milestone, null);
+}
+
+// Per-call test rendezvous; not process-global correctness state.
+const FreezePhase = enum {
+    locking,
+    waiting,
+    locked,
+    hashed,
+    before_publish,
+    published,
+    pending_sync,
+    raw_read,
+    raw_hash,
+    raw_file_sync,
+    raw_dir_sync,
+    milestone_write,
+    milestone_fsync,
+    attempt_dir_sync,
+    final_ack_sync,
+    raw_write,
+};
+const FreezeHook = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, FreezePhase) anyerror!void,
+};
+fn checkpoint(hook: ?FreezeHook, phase: FreezePhase) !void {
+    if (builtin.is_test) if (hook) |h| try h.call(h.context, phase);
+}
+
+fn appendMilestoneObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, milestone: vm.Milestone, hook: ?FreezeHook) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
+    // Serialize every lifecycle transition, including abort, with raw writers.
+    try checkpoint(hook, .locking);
+    const freeze_lease = try lockAttemptObserved(attempt_dir, true, hook);
+    defer closeFd(freeze_lease);
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
+    try checkpoint(hook, .locked);
     if (exists(attempt_dir, "result.json")) return error.AlreadyClassified;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -477,9 +544,28 @@ pub fn appendMilestone(allocator: std.mem.Allocator, attempt_dir: fd_t, mileston
     @memcpy(candidate[0..existing.len], existing);
     candidate[existing.len] = milestone;
     try vm.verifyMilestones(attempt, candidate);
+    // A durable poison marker closes the acknowledgement window: readers
+    // reject collected state while publication is in progress, and after a
+    // crash or fsync failure if the marker could not be durably removed. It
+    // is created only after the checks above, so a rejected append never
+    // poisons an attempt that is already collected or classified.
+    const collecting = milestone.milestone == .collected;
+    if (collecting) {
+        try createEmpty(attempt_dir, ".raw-freeze.pending");
+        try checkpoint(hook, .pending_sync);
+        try check(linux.fsync(attempt_dir));
+    }
+    var milestone_renamed = false;
+    errdefer if (collecting and !milestone_renamed) {
+        // No collected milestone was made visible, so the poison marker is
+        // only provisional. Best-effort cleanup must never turn a failed
+        // collection into a success.
+        _ = linux.unlinkat(attempt_dir, ".raw-freeze.pending", 0);
+        _ = linux.fsync(attempt_dir);
+    };
     if (milestone.milestone == .collected) {
         // the collected list must be exactly the frozen raw set
-        const raw = try hashRaw(arena.allocator(), attempt_dir, true);
+        const raw = try hashRawObserved(arena.allocator(), attempt_dir, true, hook);
         const refs = milestone.raw_artifacts.?;
         if (refs.len != raw.len) return error.CollectedListMismatch;
         for (refs) |ref| {
@@ -490,26 +576,165 @@ pub fn appendMilestone(allocator: std.mem.Allocator, attempt_dir: fd_t, mileston
             if (!found) return error.CollectedListMismatch;
         }
     }
-    const bytes = try serialize(allocator, milestone);
-    defer allocator.free(bytes);
-    const fd = try fdOf(linux.openat(attempt_dir, "milestones.jsonl", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600));
+    try checkpoint(hook, .hashed);
+    // Logical append-only history, atomically replaced as a complete snapshot.
+    // An interrupted append cannot expose a complete-looking collected line.
+    var history: std.Io.Writer.Allocating = .init(allocator);
+    defer history.deinit();
+    for (candidate) |item| try vm.writeJson(item, &history.writer);
+    var tmp_buffer: [256]u8 = undefined;
+    const tmp = try zpath(&tmp_buffer, "milestones.jsonl.{d}.{d}.{d}.tmp", .{ linux.getpid(), monotonicNs(), publish_nonce.fetchAdd(1, .monotonic) });
+    const fd = try fdOf(linux.openat(attempt_dir, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
     defer closeFd(fd);
-    try writeAll(fd, bytes);
+    defer _ = linux.unlinkat(attempt_dir, tmp.ptr, 0);
+    try checkpoint(hook, .milestone_write);
+    try writeAll(fd, history.written());
+    try checkpoint(hook, .milestone_fsync);
     try check(linux.fsync(fd));
-    if (existing.len == 0) try check(linux.fsync(attempt_dir));
+    try checkpoint(hook, .before_publish);
+    try check(linux.renameat2(attempt_dir, tmp.ptr, attempt_dir, "milestones.jsonl", .{}));
+    milestone_renamed = true;
+    try checkpoint(hook, .attempt_dir_sync);
+    try check(linux.fsync(attempt_dir));
+    if (collecting) {
+        // The marker is removed only after the new history is durable. If
+        // either removal or its acknowledgement fails, leave/recreate the
+        // marker so every later reader fails closed.
+        try check(linux.unlinkat(attempt_dir, ".raw-freeze.pending", 0));
+        checkpoint(hook, .final_ack_sync) catch |err| {
+            _ = createEmpty(attempt_dir, ".raw-freeze.pending") catch {};
+            _ = linux.fsync(attempt_dir);
+            return err;
+        };
+        const sync_rc = linux.fsync(attempt_dir);
+        if (linux.errno(sync_rc) != .SUCCESS) {
+            _ = createEmpty(attempt_dir, ".raw-freeze.pending") catch {};
+            _ = linux.fsync(attempt_dir);
+            return check(sync_rc);
+        }
+    }
+    try checkpoint(hook, .published);
 }
 
-/// A live producer may create and append its own raw output until the
-/// attempt is collected; afterwards the raw set is frozen.
-pub fn openRawForAppend(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8) !fd_t {
+/// Borrowed only during withRawWriter's callback. No independently closeable
+/// descriptors or copyable owner. Aliases share close state. Do not escape the
+/// callback lifetime, use concurrently, or carry this borrowed handle over fork.
+pub const RawWriter = opaque {
+    pub fn write(self: *RawWriter, bytes: []const u8) !void {
+        const owner: *WriterOwner = @ptrCast(@alignCast(self));
+        if (owner.closed) return error.WriterClosed;
+        try writeAll(owner.fd, bytes);
+    }
+    pub fn close(self: *RawWriter) void {
+        const owner: *WriterOwner = @ptrCast(@alignCast(self));
+        if (owner.closed) return;
+        owner.closed = true;
+        // No LOCK_UN: after fork that could unlock the open file description
+        // while a child still owns writable access. Last close releases flock.
+        closeFd(owner.fd);
+        closeFd(owner.lease);
+    }
+};
+const WriterOwner = struct { fd: fd_t, lease: fd_t, closed: bool = false };
+
+fn regularStat(fd: fd_t, comptime failure: anyerror) !linux.Statx {
+    var stat: linux.Statx = undefined;
+    try check(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true, .NLINK = true }, &stat));
+    if ((stat.mode & linux.S.IFMT) != linux.S.IFREG or stat.nlink != 1) return failure;
+    return stat;
+}
+
+// Internal lease metadata, not an A7 artifact/schema. Bind the lease inode to
+// its attempt directory as well as to itself: copying/replacing the file or
+// moving one attempt's lock into another cannot silently create a new barrier.
+fn lockIdentity(buffer: *[256]u8, dir: fd_t, lock: linux.Statx) ![]const u8 {
+    var directory: linux.Statx = undefined;
+    try check(linux.statx(dir, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true }, &directory));
+    if ((directory.mode & linux.S.IFMT) != linux.S.IFDIR) return error.InvalidLockFile;
+    return std.fmt.bufPrint(buffer, "zl4.raw-freeze.v1 {d}:{d}:{d} {d}:{d}:{d}\n", .{ directory.dev_major, directory.dev_minor, directory.ino, lock.dev_major, lock.dev_minor, lock.ino });
+}
+
+fn createAttemptLock(dir: fd_t) !void {
+    const fd = try fdOf(linux.openat(dir, ".raw-freeze.lock", .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600));
+    defer closeFd(fd);
+    var buffer: [256]u8 = undefined;
+    try writeAll(fd, try lockIdentity(&buffer, dir, try regularStat(fd, error.InvalidLockFile)));
+    try check(linux.fsync(fd));
+    try check(linux.fsync(dir));
+}
+
+fn verifyLockIdentity(dir: fd_t, fd: fd_t, stat: linux.Statx) !void {
+    var expected_buffer: [256]u8 = undefined;
+    const expected = try lockIdentity(&expected_buffer, dir, stat);
+    var bytes: [256]u8 = undefined;
+    const n = linux.pread(fd, &bytes, bytes.len, 0);
+    try check(n);
+    if (!std.mem.eql(u8, bytes[0..n], expected)) return error.LockIdentityChanged;
+}
+
+fn lockAttemptObserved(attempt_dir: fd_t, exclusive: bool, hook: ?FreezeHook) !fd_t {
+    const l = try fdOf(linux.openat(attempt_dir, ".raw-freeze.lock", .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
+    errdefer closeFd(l);
+    const before = try regularStat(l, error.InvalidLockFile);
+    try verifyLockIdentity(attempt_dir, l, before);
+    const operation = if (exclusive) LOCK_EX else LOCK_SH;
+    var blocking = false;
+    while (true) {
+        const rc = linux.flock(l, operation | (if (blocking) @as(i32, 0) else LOCK_NB));
+        if (linux.errno(rc) == .INTR) continue;
+        if (!blocking and linux.errno(rc) == .AGAIN) {
+            // Test rendezvous occurs only after the kernel actually refuses
+            // the lease, not merely before a child might enter flock.
+            try checkpoint(hook, .waiting);
+            blocking = true;
+            continue;
+        }
+        try check(rc);
+        break;
+    }
+    // Detect replacement while waiting; missing locks are never recreated.
+    const current = try fdOf(linux.openat(attempt_dir, ".raw-freeze.lock", .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
+    defer closeFd(current);
+    const after = try regularStat(current, error.InvalidLockFile);
+    if (before.ino != after.ino or before.dev_major != after.dev_major or before.dev_minor != after.dev_minor) return error.LockIdentityChanged;
+    try verifyLockIdentity(attempt_dir, l, before);
+    return l;
+}
+
+/// The scope owns both descriptors. Forgotten close is safe: return/error
+/// closes both; a stuck callback blocks collection; exit closes OS resources.
+/// The attempt namespace must remain store-owned (0700); advisory flock does
+/// not defend against arbitrary same-UID filesystem tampering. Until `close`,
+/// the callback must not call a store operation that takes this attempt's
+/// lease (milestones, `collectRaw`, trusted reads, results): it would wait on
+/// the lease the callback itself holds.
+pub fn withRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype) !void {
+    return withRawWriterObserved(allocator, attempt_dir, name, context, body, null);
+}
+
+fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype, hook: ?FreezeHook) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
-    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) != null) return error.RawFrozen;
+    // A callback may append in multiple writes. Keep the exclusive lease for
+    // its whole borrowed-writer lifetime so provisional raw snapshots never
+    // observe a file while that callback is still changing it.
+    const lease = try lockAttemptObserved(attempt_dir, true, hook);
+    var transferred = false;
+    defer if (!transferred) closeFd(lease);
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
+    if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) != null or exists(attempt_dir, "result.json")) return error.RawFrozen;
     const raw = try openDir(attempt_dir, "raw", .must_exist);
     defer closeFd(raw);
-    return fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600));
+    const fd = try fdOf(linux.openat(raw, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600));
+    var owner: WriterOwner = .{ .fd = fd, .lease = lease };
+    const writer: *RawWriter = @ptrCast(&owner);
+    transferred = true;
+    defer writer.close();
+    _ = try regularStat(fd, error.RawNotRegularFile);
+    try checkpoint(hook, .raw_write);
+    try body(context, writer);
 }
 
 pub const RawFile = struct { name: []const u8, bytes: u64, sha256: vm.Sha256Hex };
@@ -518,6 +743,7 @@ const RawHasher = struct {
     allocator: std.mem.Allocator,
     raw: fd_t,
     sync: bool,
+    hook: ?FreezeHook = null,
     files: std.ArrayList(RawFile) = .empty,
     fn visit(self: *RawHasher, e: DirEntry) !void {
         _ = e.kind; // d_type may legally be DT_UNKNOWN; inspect the opened fd.
@@ -525,45 +751,75 @@ const RawHasher = struct {
         const z = try zpath(&zname, "{s}", .{e.name});
         const fd = try fdOf(linux.openat(self.raw, z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0));
         defer closeFd(fd);
-        var stat: linux.Statx = undefined;
-        try check(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stat));
-        if ((stat.mode & linux.S.IFMT) != linux.S.IFREG) return error.RawNotRegularFile;
-        if (self.sync) try check(linux.fsync(fd));
+        _ = try regularStat(fd, error.RawNotRegularFile);
+        if (self.sync) {
+            try checkpoint(self.hook, .raw_file_sync);
+            try check(linux.fsync(fd));
+        }
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var bytes: u64 = 0;
         var chunk: [65536]u8 = undefined;
         while (true) {
+            try checkpoint(self.hook, .raw_read);
             const n = linux.read(fd, &chunk, chunk.len);
             try check(n);
             if (n == 0) break;
             bytes = try std.math.add(u64, bytes, n);
             hasher.update(chunk[0..n]);
         }
+        try checkpoint(self.hook, .raw_hash);
         var digest: [32]u8 = undefined;
         hasher.final(&digest);
         try self.files.append(self.allocator, .{ .name = try self.allocator.dupe(u8, e.name), .bytes = bytes, .sha256 = vm.Sha256Hex.fromBytes(&digest) });
     }
 };
 
-fn hashRaw(allocator: std.mem.Allocator, attempt_dir: fd_t, sync: bool) ![]RawFile {
+fn hashRawObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, sync: bool, hook: ?FreezeHook) ![]RawFile {
     const raw = try openDir(attempt_dir, "raw", .must_exist);
     defer closeFd(raw);
-    var h: RawHasher = .{ .allocator = allocator, .raw = raw, .sync = sync };
+    var h: RawHasher = .{ .allocator = allocator, .raw = raw, .sync = sync, .hook = hook };
     errdefer {
         for (h.files.items) |f| allocator.free(f.name);
         h.files.deinit(allocator);
     }
     try forEachEntry(raw, &h, RawHasher.visit);
-    if (sync) try check(linux.fsync(raw));
+    if (sync) {
+        try checkpoint(hook, .raw_dir_sync);
+        try check(linux.fsync(raw));
+    }
     return h.files.toOwnedSlice(allocator);
 }
 
-/// Fsync every raw file and hash it. The caller turns these into
-/// `ArtifactRef`s (adding producer, clock domain, role and evidence keys)
-/// for the `collected` milestone, which the store checks against the same
-/// set; from then on any divergence is invalid evidence.
+fn hashRaw(allocator: std.mem.Allocator, attempt_dir: fd_t, sync: bool) ![]RawFile {
+    return hashRawObserved(allocator, attempt_dir, sync, null);
+}
+
+/// Provisional snapshot only: this does not freeze or publish anything. The
+/// caller adds producer/clock/role/evidence metadata to form ArtifactRefs.
+/// appendMilestone(.collected) takes the exclusive lease and re-hashes and
+/// validates the complete quiescent set before making those hashes authoritative.
+/// Any writer between this snapshot and that barrier forces a mismatch rather
+/// than letting stale hashes become collected evidence.
 pub fn collectRaw(allocator: std.mem.Allocator, attempt_dir: fd_t) ![]RawFile {
+    return collectRawObserved(allocator, attempt_dir, null);
+}
+
+fn collectRawObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, hook: ?FreezeHook) ![]RawFile {
     if (comptime !enabled) return error.UnsupportedPlatform;
+    // This is only a provisional snapshot, but it must still be serialized
+    // with writers and lifecycle transitions. The exclusive collected
+    // milestone can therefore wait for this lease without racing the hash.
+    const lease = try lockAttemptObserved(attempt_dir, false, hook);
+    defer closeFd(lease);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    // A durable marker means a prior collection may have published its
+    // milestone without completing the final acknowledgement. Preserve the
+    // fail-closed reader behavior even after this shared lease is acquired.
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
+    // Re-check after acquiring the lease: a collection may have completed
+    // while this call was waiting. Never expose a post-collected snapshot.
+    if (vm.milestonesTerminal(try loadMilestones(arena.allocator(), attempt_dir)) != null or exists(attempt_dir, "result.json")) return error.RawFrozen;
     return hashRaw(allocator, attempt_dir, true);
 }
 
@@ -635,6 +891,9 @@ pub const AttemptFiles = struct {
 /// an untrusted result chain is an error, never an older result.
 pub fn readAttempt(allocator: std.mem.Allocator, attempt_dir: fd_t) !AttemptFiles {
     if (comptime !enabled) return error.UnsupportedPlatform;
+    const lease = try lockAttemptObserved(attempt_dir, false, null);
+    defer closeFd(lease);
+    if (exists(attempt_dir, ".raw-freeze.pending")) return error.PublicationIndeterminate;
     var files: AttemptFiles = .{ .manifest = null, .arming = null, .milestones = null, .result = null, .result_index = null, .pending_tmp = false };
     errdefer files.deinit(allocator);
     files.manifest = try readFile(allocator, attempt_dir, "manifest.json");
@@ -714,11 +973,6 @@ fn tamper(dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
     try writeAll(fd, bytes);
 }
 
-fn createEmpty(dir: fd_t, name: [:0]const u8) !void {
-    const fd = try fdOf(linux.openat(dir, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600));
-    closeFd(fd);
-}
-
 const Loaded = struct {
     arena: std.heap.ArenaAllocator,
     files: AttemptFiles,
@@ -788,9 +1042,11 @@ fn load(gpa: std.mem.Allocator, run_dir: fd_t, attempt_dir: fd_t) !Loaded {
 }
 
 fn appendRaw(gpa: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, bytes: []const u8) !void {
-    const fd = try openRawForAppend(gpa, attempt_dir, name);
-    defer closeFd(fd);
-    try writeAll(fd, bytes);
+    try withRawWriter(gpa, attempt_dir, name, bytes, struct {
+        fn write(data: []const u8, writer: *RawWriter) !void {
+            try writer.write(data);
+        }
+    }.write);
 }
 
 fn rawRef(files: []const RawFile, name: []const u8, producer: []const u8, subjects: []const []const u8, role: vm.ArtifactRole, keys: []const vm.EvidenceKey, path: []const u8) !vm.ArtifactRef {
@@ -807,7 +1063,26 @@ fn rawRef(files: []const RawFile, name: []const u8, producer: []const u8, subjec
     return error.NotFound;
 }
 
-fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !struct { run_dir: fd_t, attempt_dir: fd_t, rows: []vm.RowEntry } {
+const StoreFixture = struct {
+    run_dir: fd_t,
+    attempt_dir: fd_t,
+    rows: []vm.RowEntry,
+    fn deinit(self: StoreFixture, gpa: std.mem.Allocator) void {
+        closeFd(self.attempt_dir);
+        closeFd(self.run_dir);
+        gpa.free(self.rows);
+    }
+    fn milestone(self: StoreFixture, kind: vm.MilestoneKind, seq: u32) vm.Milestone {
+        return fx.milestone(fx.manifest(self.rows[0]).attempt, kind, seq, null);
+    }
+    fn collected(self: StoreFixture, refs: []const vm.ArtifactRef) vm.Milestone {
+        var m = self.milestone(.collected, 4);
+        m.raw_artifacts = refs;
+        return m;
+    }
+};
+
+fn setupDeclared(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
     var slugs: [256]u8 = undefined;
     const specs = [_]vm.RowSpec{fx.spec(.zc4, 0)};
     const rows = try vm.declareRows(gpa, &specs, &slugs);
@@ -822,19 +1097,615 @@ fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !struct { run_dir: fd_t, a
     try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .declared, 0, null));
     const bins = fx.binaries(4);
     try publishArming(gpa, attempt, fx.arming(manifest, &bins));
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .armed, 1, null));
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .started, 2, null));
+    return .{ .run_dir = run_dir, .attempt_dir = attempt, .rows = rows };
+}
+
+fn setupStopped(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
+    const setup = try setupDeclared(gpa, root);
+    errdefer setup.deinit(gpa);
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.armed, 1));
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.started, 2));
+    try appendMilestone(gpa, setup.attempt_dir, setup.milestone(.stopped, 3));
+    return setup;
+}
+
+fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
+    const setup = try setupStopped(gpa, root);
+    errdefer setup.deinit(gpa);
+    const attempt = setup.attempt_dir;
     try appendRaw(gpa, attempt, "gen0.rr", fx.a8Text("0"));
     try appendRaw(gpa, attempt, "process.json", fx.process_json);
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .stopped, 3, null));
     const raw = try collectRaw(gpa, attempt);
     defer freeRaw(gpa, raw);
     const refs = [_]vm.ArtifactRef{
         try rawRef(raw, "gen0.rr", "gen0", &fx.subject_gen0, .evidence, &fx.a8_keys, "raw/gen0.rr"),
         try rawRef(raw, "process.json", "proxy", &fx.subject_proxy, .proxy_process_provenance, &fx.no_keys, "raw/process.json"),
     };
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .collected, 4, &refs));
-    return .{ .run_dir = run_dir, .attempt_dir = attempt, .rows = rows };
+    try appendMilestone(gpa, attempt, setup.collected(&refs));
+    return setup;
+}
+
+// Linux regression harness: pipes establish order; poll deadlines are watchdogs,
+// never sleeps used to manufacture a race. Each child is killed/reaped on error.
+const TestChannel = struct {
+    input: fd_t,
+    output: fd_t,
+    fn send(self: TestChannel, byte: u8) !void {
+        try writeAll(self.output, &.{byte});
+    }
+    fn receive(self: TestChannel) !u8 {
+        var events = [_]linux.pollfd{.{ .fd = self.input, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&events, 1, 5_000);
+        try check(rc);
+        if (rc == 0) return error.TestTimeout;
+        var byte: [1]u8 = undefined;
+        const n = linux.read(self.input, &byte, 1);
+        try check(n);
+        if (n != 1) return error.TestChildClosed;
+        return byte[0];
+    }
+    fn expect(self: TestChannel, byte: u8) !void {
+        try t.expectEqual(byte, try self.receive());
+    }
+    fn quiet(self: TestChannel) !void {
+        var events = [_]linux.pollfd{.{ .fd = self.input, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&events, 1, 0);
+        try check(rc);
+        try t.expectEqual(@as(usize, 0), rc);
+    }
+    /// A hook that sends 'B' once the kernel has refused a lease: proof that
+    /// the caller is waiting, where `quiet` only shows it has not finished.
+    fn refusals(self: *TestChannel) FreezeHook {
+        return .{ .context = self, .call = struct {
+            fn call(ptr: *anyopaque, phase: FreezePhase) !void {
+                const channel: *TestChannel = @ptrCast(@alignCast(ptr));
+                if (phase == .waiting) try channel.send('B');
+            }
+        }.call };
+    }
+};
+const TestChild = struct {
+    channel: TestChannel,
+    pid: linux.pid_t,
+    reaped: bool = false,
+    fn spawn(context: anytype, comptime body: anytype) !TestChild {
+        var up: [2]fd_t = undefined;
+        var down: [2]fd_t = undefined;
+        try check(linux.pipe2(&up, .{ .CLOEXEC = true }));
+        errdefer for (up) |fd| closeFd(fd);
+        try check(linux.pipe2(&down, .{ .CLOEXEC = true }));
+        errdefer for (down) |fd| closeFd(fd);
+        const rc = linux.fork();
+        try check(rc);
+        if (rc == 0) {
+            closeFd(up[0]);
+            closeFd(down[1]);
+            const channel: TestChannel = .{ .input = down[0], .output = up[1] };
+            body(context, channel) catch linux.exit_group(101);
+            channel.send('D') catch linux.exit_group(102);
+            linux.exit_group(0);
+        }
+        closeFd(up[1]);
+        closeFd(down[0]);
+        return .{ .pid = @intCast(rc), .channel = .{ .input = up[0], .output = down[1] } };
+    }
+    fn join(self: *TestChild) !void {
+        try self.channel.expect('D');
+        var status: u32 = undefined;
+        try check(linux.waitpid(self.pid, &status, 0));
+        self.reaped = true;
+        try t.expectEqual(@as(u32, 0), status);
+    }
+    fn kill(self: *TestChild) !void {
+        try check(linux.kill(self.pid, .KILL));
+        var status: u32 = undefined;
+        try check(linux.waitpid(self.pid, &status, 0));
+        self.reaped = true;
+        try t.expectEqual(@as(u32, @intFromEnum(linux.SIG.KILL)), status & 0x7f);
+    }
+    fn deinit(self: *TestChild) void {
+        if (!self.reaped) {
+            _ = linux.kill(self.pid, .KILL);
+            var status: u32 = undefined;
+            _ = linux.waitpid(self.pid, &status, 0);
+        }
+        closeFd(self.channel.input);
+        closeFd(self.channel.output);
+    }
+};
+const TestWriter = struct {
+    dir: fd_t,
+    name: [:0]const u8,
+    fn child(self: TestWriter, channel: TestChannel) !void {
+        var observed = channel;
+        try withRawWriterObserved(std.heap.page_allocator, self.dir, self.name, channel, body, observed.refusals());
+    }
+    fn body(channel: TestChannel, writer: *RawWriter) !void {
+        try writer.write("a");
+        try channel.send('W');
+        try channel.expect('R');
+        try writer.write("z");
+        // Forget normal close deliberately: scope teardown must retain both
+        // descriptors until the final write, then release writable fd first.
+    }
+};
+const TestFreezer = struct {
+    dir: fd_t,
+    milestone: vm.Milestone,
+    pause: ?FreezePhase = null,
+    fn child(self: TestFreezer, channel: TestChannel) !void {
+        var observation: Observation = .{ .channel = channel, .pause = self.pause };
+        try appendMilestoneObserved(std.heap.page_allocator, self.dir, self.milestone, .{ .context = &observation, .call = Observation.call });
+    }
+    const Observation = struct {
+        channel: TestChannel,
+        pause: ?FreezePhase,
+        fn call(ptr: *anyopaque, phase: FreezePhase) !void {
+            const self: *Observation = @ptrCast(@alignCast(ptr));
+            if (phase == .locking) try self.channel.send('T');
+            if (phase == .waiting) try self.channel.send('B');
+            if (self.pause == phase) {
+                try self.channel.send('H');
+                try self.channel.expect('R');
+            }
+        }
+    };
+};
+fn expectExclusiveBlocked(dir: fd_t) !void {
+    const fd = try fdOf(linux.openat(dir, ".raw-freeze.lock", .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0));
+    defer closeFd(fd);
+    try t.expectError(error.WouldBlock, check(linux.flock(fd, LOCK_EX | LOCK_NB)));
+}
+fn expectUncollected(dir: fd_t) !void {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expect(vm.milestonesTerminal(try loadMilestones(arena.allocator(), dir)) == null);
+    try t.expect(!exists(dir, "result.json"));
+}
+fn testRef(path: []const u8, bytes: []const u8) vm.ArtifactRef {
+    return .{ .path = path, .bytes = bytes.len, .sha256 = vm.sha256Hex(bytes), .producer_actor_id = "gen0", .subject_actor_ids = &fx.subject_gen0, .clock_domain = .monotonic, .role = .evidence, .evidence_keys = &.{} };
+}
+
+test "linux: two process writers block freeze until both release and every last byte is hashed" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var one = try TestChild.spawn(TestWriter{ .dir = setup.attempt_dir, .name = "one" }, TestWriter.child);
+    defer one.deinit();
+    try one.channel.expect('W');
+    var two = try TestChild.spawn(TestWriter{ .dir = setup.attempt_dir, .name = "two" }, TestWriter.child);
+    defer two.deinit();
+    // Writers use the exclusive side too: the second writer cannot enter its
+    // callback, and therefore cannot expose a partially written snapshot.
+    try two.channel.expect('B');
+    try expectExclusiveBlocked(setup.attempt_dir);
+    try one.channel.send('R');
+    try one.join();
+    try two.channel.expect('W');
+    const refs = [_]vm.ArtifactRef{ testRef("raw/one", "az"), testRef("raw/two", "az") };
+    var freezer = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = setup.collected(&refs) }, TestFreezer.child);
+    defer freezer.deinit();
+    try freezer.channel.expect('T');
+    try freezer.channel.expect('B');
+    try expectExclusiveBlocked(setup.attempt_dir);
+    try freezer.channel.quiet();
+    try expectUncollected(setup.attempt_dir);
+    try two.channel.send('R');
+    try two.join();
+    try freezer.join();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const milestones = try loadMilestones(arena.allocator(), setup.attempt_dir);
+    try t.expectEqual(vm.MilestoneKind.collected, vm.milestonesTerminal(milestones).?);
+    // collectRaw is provisional and rejects a terminal attempt rather than
+    // reopening a post-collected snapshot.
+    try t.expectError(error.RawFrozen, collectRaw(t.allocator, setup.attempt_dir));
+    try t.expectError(error.RawFrozen, appendRaw(t.allocator, setup.attempt_dir, "one", "late"));
+}
+
+test "linux: freezer wins race and late writer rechecks terminal state after exclusive lock" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var freezer = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = setup.collected(&.{}), .pause = .before_publish }, TestFreezer.child);
+    defer freezer.deinit();
+    try freezer.channel.expect('T');
+    try freezer.channel.expect('H');
+    var late = try TestChild.spawn(setup.attempt_dir, struct {
+        fn child(dir: fd_t, channel: TestChannel) !void {
+            var observed = channel;
+            try t.expectError(error.RawFrozen, withRawWriterObserved(std.heap.page_allocator, dir, "late", {}, body, observed.refusals()));
+        }
+        fn body(_: void, writer: *RawWriter) !void {
+            try writer.write("bad");
+        }
+    }.child);
+    defer late.deinit();
+    try late.channel.expect('B');
+    try late.channel.quiet();
+    try expectExclusiveBlocked(setup.attempt_dir);
+    try expectUncollected(setup.attempt_dir);
+    try freezer.channel.send('R');
+    try freezer.join();
+    try late.join();
+    try t.expectError(error.RawFrozen, collectRaw(t.allocator, setup.attempt_dir));
+}
+
+test "linux: writer blocks collectRaw until its callback closes" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var writer = try TestChild.spawn(TestWriter{ .dir = setup.attempt_dir, .name = "raw" }, TestWriter.child);
+    defer writer.deinit();
+    try writer.channel.expect('W');
+
+    var collector = try TestChild.spawn(setup.attempt_dir, struct {
+        fn child(dir: fd_t, channel: TestChannel) !void {
+            var observed = channel;
+            const files = try collectRawObserved(std.heap.page_allocator, dir, observed.refusals());
+            defer freeRaw(std.heap.page_allocator, files);
+            try t.expectEqual(@as(usize, 1), files.len);
+            try t.expectEqual(@as(u64, 2), files[0].bytes);
+            try t.expect(files[0].sha256.eql(vm.sha256Hex("az")));
+        }
+    }.child);
+    defer collector.deinit();
+    // The kernel refused the shared snapshot lease while the writer's
+    // exclusive callback lease is alive.
+    try collector.channel.expect('B');
+    try writer.channel.send('R');
+    try writer.join();
+    try collector.join();
+}
+
+test "linux: exclusive milestone writer blocks collectRaw and terminal recheck rejects it" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var freezer = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = setup.collected(&.{}), .pause = .locked }, TestFreezer.child);
+    defer freezer.deinit();
+    try freezer.channel.expect('T');
+    try freezer.channel.expect('H');
+
+    var collector = try TestChild.spawn(setup.attempt_dir, struct {
+        fn child(dir: fd_t, channel: TestChannel) !void {
+            var observed = channel;
+            try t.expectError(error.RawFrozen, collectRawObserved(std.heap.page_allocator, dir, observed.refusals()));
+        }
+    }.child);
+    defer collector.deinit();
+    // The kernel refused the collector's lease: it waits on the exclusive
+    // milestone lease.
+    try collector.channel.expect('B');
+    try expectExclusiveBlocked(setup.attempt_dir);
+    try freezer.channel.send('R');
+    try freezer.join();
+    try collector.join();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqual(vm.MilestoneKind.collected, vm.milestonesTerminal(try loadMilestones(arena.allocator(), setup.attempt_dir)).?);
+}
+
+test "linux: two appenders of one sequence number serialize and only the first is recorded" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupDeclared(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    const armed = setup.milestone(.armed, 1);
+    var first = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = armed, .pause = .locked }, TestFreezer.child);
+    defer first.deinit();
+    try first.channel.expect('T');
+    try first.channel.expect('H');
+    var second = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = armed }, struct {
+        fn child(appender: TestFreezer, channel: TestChannel) !void {
+            try t.expectError(error.MilestoneSequence, appender.child(channel));
+        }
+    }.child);
+    defer second.deinit();
+    // The kernel refused the second lease before the first read the history,
+    // so the second cannot validate its sequence number against a stale copy.
+    try second.channel.expect('T');
+    try second.channel.expect('B');
+    try first.channel.send('R');
+    try first.join();
+    try second.join();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const milestones = try loadMilestones(arena.allocator(), setup.attempt_dir);
+    try t.expectEqual(@as(usize, 2), milestones.len);
+    try vm.verifyMilestones(armed.attempt, milestones);
+}
+
+test "linux: independent attempts do not interfere across processes" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root_a = try TempRoot.init();
+    defer root_a.deinit();
+    var root_b = try TempRoot.init();
+    defer root_b.deinit();
+    const a = try setupStopped(t.allocator, root_a.fd);
+    defer a.deinit(t.allocator);
+    const b = try setupStopped(t.allocator, root_b.fd);
+    defer b.deinit(t.allocator);
+    var writer = try TestChild.spawn(TestWriter{ .dir = a.attempt_dir, .name = "a" }, TestWriter.child);
+    defer writer.deinit();
+    try writer.channel.expect('W');
+    var freezer = try TestChild.spawn(TestFreezer{ .dir = b.attempt_dir, .milestone = b.collected(&.{}), .pause = .locked }, TestFreezer.child);
+    defer freezer.deinit();
+    try freezer.channel.expect('T');
+    try freezer.channel.expect('H');
+    // B holds exclusive while A's writer finishes. Then B can publish while
+    // A has a different live writer. Neither direction relies on global state.
+    try writer.channel.send('R');
+    try writer.join();
+    var other = try TestChild.spawn(TestWriter{ .dir = a.attempt_dir, .name = "other" }, TestWriter.child);
+    defer other.deinit();
+    try other.channel.expect('W');
+    try freezer.channel.send('R');
+    try freezer.join();
+    try other.channel.send('R');
+    try other.join();
+    try expectUncollected(a.attempt_dir);
+}
+
+test "linux: writer SIGKILL releases lease but never publishes collection" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var writer = try TestChild.spawn(TestWriter{ .dir = setup.attempt_dir, .name = "one" }, TestWriter.child);
+    defer writer.deinit();
+    try writer.channel.expect('W');
+    try expectExclusiveBlocked(setup.attempt_dir);
+    try writer.kill();
+    try expectUncollected(setup.attempt_dir);
+    const wrong = [_]vm.ArtifactRef{testRef("raw/one", "az")};
+    try t.expectError(error.CollectedListMismatch, appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&wrong)));
+    try expectUncollected(setup.attempt_dir);
+    const actual = [_]vm.ArtifactRef{testRef("raw/one", "a")};
+    try appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&actual));
+    try t.expectError(error.RawFrozen, appendRaw(t.allocator, setup.attempt_dir, "one", "z"));
+}
+
+test "linux: collector SIGKILL before commit leaves uncollected and releases exclusive lease" {
+    if (comptime !enabled) return error.SkipZigTest;
+    inline for (.{ FreezePhase.locked, FreezePhase.hashed, FreezePhase.before_publish }) |phase| {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupStopped(t.allocator, root.fd);
+        defer setup.deinit(t.allocator);
+        var freezer = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = setup.collected(&.{}), .pause = phase }, TestFreezer.child);
+        defer freezer.deinit();
+        try freezer.channel.expect('T');
+        try freezer.channel.expect('H');
+        try expectExclusiveBlocked(setup.attempt_dir);
+        try expectUncollected(setup.attempt_dir);
+        try freezer.kill();
+        try expectUncollected(setup.attempt_dir);
+        if (phase == .locked) {
+            // No publication began; the OS released the lease on death.
+            try appendRaw(t.allocator, setup.attempt_dir, "after-crash", "retained");
+            const refs = [_]vm.ArtifactRef{testRef("raw/after-crash", "retained")};
+            try appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&refs));
+        } else {
+            // Publication began and left durable poison. No recovery is inferred.
+            try t.expectError(error.PublicationIndeterminate, readAttempt(t.allocator, setup.attempt_dir));
+            try t.expectError(error.PublicationIndeterminate, appendRaw(t.allocator, setup.attempt_dir, "after-crash", "retained"));
+            try t.expectError(error.PublicationIndeterminate, appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&.{})));
+        }
+    }
+}
+
+test "linux: writer aliases close together and error unwinding releases both resources" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    try t.expectError(error.CallbackFailure, withRawWriter(t.allocator, setup.attempt_dir, "closed", {}, struct {
+        fn body(_: void, writer: *RawWriter) !void {
+            const alias = writer;
+            try writer.write("a");
+            alias.close();
+            writer.close();
+            try t.expectError(error.WriterClosed, alias.write("bad"));
+            return error.CallbackFailure;
+        }
+    }.body));
+    try t.expectError(error.CallbackFailure, withRawWriter(t.allocator, setup.attempt_dir, "unwind", {}, struct {
+        fn body(_: void, writer: *RawWriter) !void {
+            try writer.write("a");
+            return error.CallbackFailure;
+        }
+    }.body));
+    const refs = [_]vm.ArtifactRef{ testRef("raw/closed", "a"), testRef("raw/unwind", "a") };
+    try appendMilestone(t.allocator, setup.attempt_dir, setup.collected(&refs));
+}
+
+test "linux: lock inode rejects symlinks hardlinks nonregular files and missing identity" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    const dir = setup.attempt_dir;
+    try check(linux.renameat2(dir, ".raw-freeze.lock", dir, "original-lock", .{}));
+    try t.expectError(error.NotFound, appendRaw(t.allocator, dir, "one", "bad"));
+    try t.expect(!exists(dir, ".raw-freeze.lock"));
+    // Even a byte-for-byte replacement is a different, unregistered inode.
+    const saved = (try readFile(t.allocator, dir, "original-lock")).?;
+    defer t.allocator.free(saved);
+    try atomicPublish(dir, ".raw-freeze.lock", saved);
+    try t.expectError(error.LockIdentityChanged, appendRaw(t.allocator, dir, "one", "bad"));
+    try check(linux.unlinkat(dir, ".raw-freeze.lock", 0));
+    try check(linux.symlinkat("original-lock", dir, ".raw-freeze.lock"));
+    try t.expectError(error.SymlinkNotAllowed, appendRaw(t.allocator, dir, "one", "bad"));
+    try t.expectError(error.SymlinkNotAllowed, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try check(linux.unlinkat(dir, ".raw-freeze.lock", 0));
+    try check(linux.linkat(dir, "original-lock", dir, ".raw-freeze.lock", 0));
+    try t.expectError(error.InvalidLockFile, appendRaw(t.allocator, dir, "one", "bad"));
+    try check(linux.unlinkat(dir, ".raw-freeze.lock", 0));
+    try check(linux.mknodat(dir, ".raw-freeze.lock", linux.S.IFIFO | 0o600, 0));
+    try t.expectError(error.InvalidLockFile, appendRaw(t.allocator, dir, "one", "bad"));
+    try check(linux.unlinkat(dir, ".raw-freeze.lock", 0));
+    try check(linux.mkdirat(dir, ".raw-freeze.lock", 0o700));
+    try t.expectError(error.IsDirectory, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try check(linux.unlinkat(dir, ".raw-freeze.lock", linux.AT.REMOVEDIR));
+    try check(linux.renameat2(dir, "original-lock", dir, ".raw-freeze.lock", .{}));
+    try appendMilestone(t.allocator, dir, setup.collected(&.{}));
+}
+
+test "linux: raw symlink fifo directory and hardlink cannot become frozen evidence" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    const dir = setup.attempt_dir;
+    const raw = try openDir(dir, "raw", .must_exist);
+    defer closeFd(raw);
+    try check(linux.symlinkat("../manifest.json", raw, "bad"));
+    try t.expectError(error.SymlinkNotAllowed, appendRaw(t.allocator, dir, "bad", "bad"));
+    try t.expectError(error.SymlinkNotAllowed, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try expectUncollected(dir);
+    try check(linux.unlinkat(raw, "bad", 0));
+    try check(linux.mknodat(raw, "bad", linux.S.IFIFO | 0o600, 0));
+    // NONBLOCK avoids hanging without a FIFO reader; with a reader, fstat
+    // still rejects the FIFO before the callback can write a byte.
+    const reader = try fdOf(linux.openat(raw, "bad", .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0));
+    defer closeFd(reader);
+    try t.expectError(error.RawNotRegularFile, appendRaw(t.allocator, dir, "bad", "bad"));
+    try t.expectError(error.RawNotRegularFile, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try check(linux.unlinkat(raw, "bad", 0));
+    try check(linux.mkdirat(raw, "bad", 0o700));
+    try t.expectError(error.IsDirectory, appendRaw(t.allocator, dir, "bad", "bad"));
+    try t.expectError(error.RawNotRegularFile, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try check(linux.unlinkat(raw, "bad", linux.AT.REMOVEDIR));
+    try createEmpty(dir, "external");
+    try check(linux.linkat(dir, "external", raw, "bad", 0));
+    try t.expectError(error.RawNotRegularFile, appendRaw(t.allocator, dir, "bad", "bad"));
+    try t.expectError(error.RawNotRegularFile, appendMilestone(t.allocator, dir, setup.collected(&.{})));
+    try expectUncollected(dir);
+    try check(linux.unlinkat(raw, "bad", 0));
+    try appendMilestone(t.allocator, dir, setup.collected(&.{}));
+}
+
+test "linux: actual milestone rename failure cannot publish collected and lease is released" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var dir = setup.attempt_dir;
+    const original = (try readFile(t.allocator, dir, "milestones.jsonl")).?;
+    defer t.allocator.free(original);
+    const Fault = struct {
+        fn call(ptr: *anyopaque, phase: FreezePhase) !void {
+            if (phase != .before_publish) return;
+            const d: *fd_t = @ptrCast(@alignCast(ptr));
+            try check(linux.renameat2(d.*, "milestones.jsonl", d.*, "saved-history", .{}));
+            try check(linux.mkdirat(d.*, "milestones.jsonl", 0o700));
+        }
+    };
+    try t.expectError(error.IsDirectory, appendMilestoneObserved(t.allocator, dir, setup.collected(&.{}), .{ .context = &dir, .call = Fault.call }));
+    try check(linux.unlinkat(dir, "milestones.jsonl", linux.AT.REMOVEDIR));
+    try check(linux.renameat2(dir, "saved-history", dir, "milestones.jsonl", .{}));
+    const after = (try readFile(t.allocator, dir, "milestones.jsonl")).?;
+    defer t.allocator.free(after);
+    try t.expectEqualStrings(original, after);
+    try expectUncollected(dir);
+    try appendRaw(t.allocator, dir, "after-failure", "a");
+    const refs = [_]vm.ArtifactRef{testRef("raw/after-failure", "a")};
+    try appendMilestone(t.allocator, dir, setup.collected(&refs));
+}
+
+test "linux: injected collection failures never become trusted collected state" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const phases = [_]FreezePhase{ .pending_sync, .raw_read, .raw_hash, .raw_file_sync, .raw_dir_sync, .milestone_write, .milestone_fsync, .attempt_dir_sync, .final_ack_sync };
+    inline for (phases) |target| {
+        var root = try TempRoot.init();
+        defer root.deinit();
+        const setup = try setupStopped(t.allocator, root.fd);
+        defer setup.deinit(t.allocator);
+        if (target == .raw_read or target == .raw_hash or target == .raw_file_sync or target == .raw_dir_sync) try appendRaw(t.allocator, setup.attempt_dir, "fault", "x");
+        const Fault = struct {
+            fn call(ptr: *anyopaque, phase: FreezePhase) !void {
+                if (phase == @as(*const FreezePhase, @ptrCast(@alignCast(ptr))).*) return error.InjectedFault;
+            }
+        };
+        var selected = target;
+        const result = appendMilestoneObserved(t.allocator, setup.attempt_dir, setup.collected(&.{}), .{ .context = &selected, .call = Fault.call });
+        try t.expectError(error.InjectedFault, result);
+        if (target == .pending_sync or target == .attempt_dir_sync or target == .final_ack_sync) {
+            try t.expectError(error.PublicationIndeterminate, readAttempt(t.allocator, setup.attempt_dir));
+            try t.expectError(error.PublicationIndeterminate, resolveResults(t.allocator, setup.attempt_dir));
+            try t.expectError(error.PublicationIndeterminate, collectRaw(t.allocator, setup.attempt_dir));
+        } else {
+            var files = try readAttempt(t.allocator, setup.attempt_dir);
+            defer files.deinit(t.allocator);
+            try t.expect(!files.classified());
+            try expectUncollected(setup.attempt_dir);
+        }
+    }
+}
+
+test "linux: a rejected collected append leaves the attempt and its result readable" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const gpa = t.allocator;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupCollected(gpa, root.fd);
+    defer setup.deinit(gpa);
+    // Fail the marker's sync if a rejected append ever reaches it: the marker
+    // would stay, and every reader would refuse this attempt from then on.
+    const Fault = struct {
+        fn call(_: *anyopaque, phase: FreezePhase) !void {
+            if (phase == .pending_sync) return error.InjectedFault;
+        }
+    };
+    var context: u8 = 0;
+    const fault: FreezeHook = .{ .context = &context, .call = Fault.call };
+    try t.expectError(error.LifecycleTerminal, appendMilestoneObserved(gpa, setup.attempt_dir, setup.collected(&.{}), fault));
+    var loaded = try load(gpa, setup.run_dir, setup.attempt_dir);
+    defer loaded.deinit(gpa);
+    const classified = try vm.classifyAttempt(gpa, loaded.input(null));
+    defer classified.deinit(gpa);
+    try publishResult(gpa, setup.attempt_dir, classified.result);
+    try t.expectError(error.AlreadyClassified, appendMilestoneObserved(gpa, setup.attempt_dir, setup.collected(&.{}), fault));
+    var files = try readAttempt(gpa, setup.attempt_dir);
+    defer files.deinit(gpa);
+    try t.expect(files.classified());
+}
+
+test "linux: published collected remains frozen through exclusive lease release" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupStopped(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    var freezer = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = setup.collected(&.{}), .pause = .published }, TestFreezer.child);
+    defer freezer.deinit();
+    try freezer.channel.expect('T');
+    try freezer.channel.expect('H');
+    try expectExclusiveBlocked(setup.attempt_dir);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqual(vm.MilestoneKind.collected, vm.milestonesTerminal(try loadMilestones(arena.allocator(), setup.attempt_dir)).?);
+    try freezer.kill();
+    try t.expectError(error.RawFrozen, appendRaw(t.allocator, setup.attempt_dir, "late", "bad"));
+}
+
+test "raw writer API hides independently closeable descriptors" {
+    try t.expect(@typeInfo(RawWriter) == .@"opaque");
 }
 
 test "linux: typed store lifecycle, unique temporaries, raw freeze and trusted classification" {
@@ -865,7 +1736,7 @@ test "linux: typed store lifecycle, unique temporaries, raw freeze and trusted c
     foreign.attempt.attempt_no = 2;
     try t.expectError(error.ForeignAttempt, publishArming(gpa, setup.attempt_dir, foreign));
     try t.expectError(error.AlreadyExists, publishArming(gpa, setup.attempt_dir, fx.arming(manifest, &bins)));
-    try t.expectError(error.RawFrozen, openRawForAppend(gpa, setup.attempt_dir, "late.log"));
+    try t.expectError(error.RawFrozen, appendRaw(gpa, setup.attempt_dir, "late.log", "late"));
     try t.expectError(error.LifecycleTerminal, appendMilestone(gpa, setup.attempt_dir, fx.milestone(manifest.attempt, .collected, 5, &.{})));
 
     // A temporary belonging to another live writer is never removed.
