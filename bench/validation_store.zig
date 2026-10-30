@@ -6,16 +6,23 @@
 //! unclassified. Schema, identity and classification logic live in
 //! `validation_manifest.zig`; this file never interprets evidence.
 //!
+//! The freeze is enforced (#96) by an attempt-local `flock` lease: raw
+//! writers and milestone appends hold it exclusively, provisional snapshots
+//! and trusted reads share it, and the milestone history is replaced whole
+//! by rename rather than appended in place.
+//!
 //! Layout under one run directory:
 //!   run.json
 //!   rows/<row_id>/attempt-<n>/manifest.json
 //!   rows/<row_id>/attempt-<n>/arming.json
 //!   rows/<row_id>/attempt-<n>/milestones.jsonl
+//!   rows/<row_id>/attempt-<n>/.raw-freeze.lock (the lease; never recreated)
+//!   rows/<row_id>/attempt-<n>/.raw-freeze.pending (collection unfinished)
 //!   rows/<row_id>/attempt-<n>/raw/<producer file>
 //!   rows/<row_id>/attempt-<n>/result.json | result.<k>.json
 //!
 //! No Windows durability is claimed; every operation reports
-//! `error.UnsupportedPlatform` off Linux and the fixtures skip there.
+//! `error.UnsupportedPlatform` off Linux and the Linux fixtures skip there.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -690,7 +697,10 @@ fn lockAttemptObserved(attempt_dir: fd_t, exclusive: bool, hook: ?FreezeHook) !f
 /// The scope owns both descriptors. Forgotten close is safe: return/error
 /// closes both; a stuck callback blocks collection; exit closes OS resources.
 /// The attempt namespace must remain store-owned (0700); advisory flock does
-/// not defend against arbitrary same-UID filesystem tampering.
+/// not defend against arbitrary same-UID filesystem tampering. Until `close`,
+/// the callback must not call a store operation that takes this attempt's
+/// lease (milestones, `collectRaw`, trusted reads, results): it would wait on
+/// the lease the callback itself holds.
 pub fn withRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype) !void {
     return withRawWriterObserved(allocator, attempt_dir, name, context, body, null);
 }
@@ -784,11 +794,15 @@ fn hashRaw(allocator: std.mem.Allocator, attempt_dir: fd_t, sync: bool) ![]RawFi
 /// Any writer between this snapshot and that barrier forces a mismatch rather
 /// than letting stale hashes become collected evidence.
 pub fn collectRaw(allocator: std.mem.Allocator, attempt_dir: fd_t) ![]RawFile {
+    return collectRawObserved(allocator, attempt_dir, null);
+}
+
+fn collectRawObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, hook: ?FreezeHook) ![]RawFile {
     if (comptime !enabled) return error.UnsupportedPlatform;
     // This is only a provisional snapshot, but it must still be serialized
     // with writers and lifecycle transitions. The exclusive collected
     // milestone can therefore wait for this lease without racing the hash.
-    const lease = try lockAttemptObserved(attempt_dir, false, null);
+    const lease = try lockAttemptObserved(attempt_dir, false, hook);
     defer closeFd(lease);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1061,7 +1075,7 @@ const StoreFixture = struct {
     }
 };
 
-fn setupStopped(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
+fn setupDeclared(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
     var slugs: [256]u8 = undefined;
     const specs = [_]vm.RowSpec{fx.spec(.zc4, 0)};
     const rows = try vm.declareRows(gpa, &specs, &slugs);
@@ -1076,10 +1090,17 @@ fn setupStopped(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
     try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .declared, 0, null));
     const bins = fx.binaries(4);
     try publishArming(gpa, attempt, fx.arming(manifest, &bins));
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .armed, 1, null));
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .started, 2, null));
-    try appendMilestone(gpa, attempt, fx.milestone(manifest.attempt, .stopped, 3, null));
     return .{ .run_dir = run_dir, .attempt_dir = attempt, .rows = rows };
+}
+
+fn setupStopped(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
+    const setup = try setupDeclared(gpa, root);
+    errdefer setup.deinit(gpa);
+    const attempt = fx.manifest(setup.rows[0]).attempt;
+    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .armed, 1, null));
+    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .started, 2, null));
+    try appendMilestone(gpa, setup.attempt_dir, fx.milestone(attempt, .stopped, 3, null));
+    return setup;
 }
 
 fn setupCollected(gpa: std.mem.Allocator, root: fd_t) !StoreFixture {
@@ -1125,6 +1146,16 @@ const TestChannel = struct {
         const rc = linux.poll(&events, 1, 0);
         try check(rc);
         try t.expectEqual(@as(usize, 0), rc);
+    }
+    /// A hook that sends 'B' once the kernel has refused a lease: proof that
+    /// the caller is waiting, where `quiet` only shows it has not finished.
+    fn refusals(self: *TestChannel) FreezeHook {
+        return .{ .context = self, .call = struct {
+            fn call(ptr: *anyopaque, phase: FreezePhase) !void {
+                const channel: *TestChannel = @ptrCast(@alignCast(ptr));
+                if (phase == .waiting) try channel.send('B');
+            }
+        }.call };
     }
 };
 const TestChild = struct {
@@ -1180,7 +1211,8 @@ const TestWriter = struct {
     dir: fd_t,
     name: [:0]const u8,
     fn child(self: TestWriter, channel: TestChannel) !void {
-        try withRawWriter(std.heap.page_allocator, self.dir, self.name, channel, body);
+        var observed = channel;
+        try withRawWriterObserved(std.heap.page_allocator, self.dir, self.name, channel, body, observed.refusals());
     }
     fn body(channel: TestChannel, writer: *RawWriter) !void {
         try writer.write("a");
@@ -1241,7 +1273,7 @@ test "linux: two process writers block freeze until both release and every last 
     defer two.deinit();
     // Writers use the exclusive side too: the second writer cannot enter its
     // callback, and therefore cannot expose a partially written snapshot.
-    try two.channel.quiet();
+    try two.channel.expect('B');
     try expectExclusiveBlocked(setup.attempt_dir);
     try one.channel.send('R');
     try one.join();
@@ -1312,8 +1344,9 @@ test "linux: writer blocks collectRaw until its callback closes" {
     try writer.channel.expect('W');
 
     var collector = try TestChild.spawn(setup.attempt_dir, struct {
-        fn child(dir: fd_t, _: TestChannel) !void {
-            const files = try collectRaw(std.heap.page_allocator, dir);
+        fn child(dir: fd_t, channel: TestChannel) !void {
+            var observed = channel;
+            const files = try collectRawObserved(std.heap.page_allocator, dir, observed.refusals());
             defer freeRaw(std.heap.page_allocator, files);
             try t.expectEqual(@as(usize, 1), files.len);
             try t.expectEqual(@as(u64, 2), files[0].bytes);
@@ -1321,9 +1354,9 @@ test "linux: writer blocks collectRaw until its callback closes" {
         }
     }.child);
     defer collector.deinit();
-    // The shared snapshot lease must not enter while the writer's exclusive
-    // callback lease is alive.
-    try collector.channel.quiet();
+    // The kernel refused the shared snapshot lease while the writer's
+    // exclusive callback lease is alive.
+    try collector.channel.expect('B');
     try writer.channel.send('R');
     try writer.join();
     try collector.join();
@@ -1341,13 +1374,15 @@ test "linux: exclusive milestone writer blocks collectRaw and terminal recheck r
     try freezer.channel.expect('H');
 
     var collector = try TestChild.spawn(setup.attempt_dir, struct {
-        fn child(dir: fd_t, _: TestChannel) !void {
-            try t.expectError(error.RawFrozen, collectRaw(std.heap.page_allocator, dir));
+        fn child(dir: fd_t, channel: TestChannel) !void {
+            var observed = channel;
+            try t.expectError(error.RawFrozen, collectRawObserved(std.heap.page_allocator, dir, observed.refusals()));
         }
     }.child);
     defer collector.deinit();
-    // The collector must still be waiting on the exclusive milestone lease.
-    try collector.channel.quiet();
+    // The kernel refused the collector's lease: it waits on the exclusive
+    // milestone lease.
+    try collector.channel.expect('B');
     try expectExclusiveBlocked(setup.attempt_dir);
     try freezer.channel.send('R');
     try freezer.join();
@@ -1355,6 +1390,37 @@ test "linux: exclusive milestone writer blocks collectRaw and terminal recheck r
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     try t.expectEqual(vm.MilestoneKind.collected, vm.milestonesTerminal(try loadMilestones(arena.allocator(), setup.attempt_dir)).?);
+}
+
+test "linux: two appenders of one sequence number serialize and only the first is recorded" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var root = try TempRoot.init();
+    defer root.deinit();
+    const setup = try setupDeclared(t.allocator, root.fd);
+    defer setup.deinit(t.allocator);
+    const armed = fx.milestone(fx.manifest(setup.rows[0]).attempt, .armed, 1, null);
+    var first = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = armed, .pause = .locked }, TestFreezer.child);
+    defer first.deinit();
+    try first.channel.expect('T');
+    try first.channel.expect('H');
+    var second = try TestChild.spawn(TestFreezer{ .dir = setup.attempt_dir, .milestone = armed }, struct {
+        fn child(appender: TestFreezer, channel: TestChannel) !void {
+            try t.expectError(error.MilestoneSequence, appender.child(channel));
+        }
+    }.child);
+    defer second.deinit();
+    // The kernel refused the second lease before the first read the history,
+    // so the second cannot validate its sequence number against a stale copy.
+    try second.channel.expect('T');
+    try second.channel.expect('B');
+    try first.channel.send('R');
+    try first.join();
+    try second.join();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const milestones = try loadMilestones(arena.allocator(), setup.attempt_dir);
+    try t.expectEqual(@as(usize, 2), milestones.len);
+    try vm.verifyMilestones(armed.attempt, milestones);
 }
 
 test "linux: independent attempts do not interfere across processes" {
