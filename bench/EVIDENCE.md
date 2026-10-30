@@ -471,15 +471,17 @@ and its structured supersession restates the prior outcome, cites causes that
 result actually recorded, and states the correction. An unclassified or
 valid failed/pass attempt cannot be superseded in the run.
 
-Raw-freeze correction (local candidate; Linux execution pending). Raw output
-uses `withRawWriter`: its callback receives a borrowed opaque `RawWriter`,
-not a raw FD. One internal owner retains the writable FD and exclusive lease;
-callback return/error closes writable access before the lease, and explicit
-close is idempotent across callback-local aliases. The handle must not escape
-the callback, be used concurrently, or cross fork. Forgotten close blocks
-collection until callback exit or process death; there is no public operation
-that releases just the lease. This is ordinary Zig borrowed-lifetime safety,
-not protection from unsafe pointer casts or arbitrary same-UID tampering.
+Raw-freeze enforcement (#96). Raw output uses `withRawWriter`: its callback
+receives a borrowed opaque `RawWriter`, not a raw FD. One internal owner
+retains the writable FD and exclusive lease; callback return/error closes
+writable access before the lease, and explicit close is idempotent across
+callback-local aliases. The handle must not escape the callback, be used
+concurrently, or cross fork. Until it is closed, the callback must not call a
+store operation that takes the same attempt's lease: that call would wait on
+the callback's own lease. Forgotten close blocks collection until callback
+exit or process death; there is no public operation that releases just the
+lease. This is ordinary Zig borrowed-lifetime safety, not protection from
+unsafe pointer casts or arbitrary same-UID tampering.
 
 Each attempt creates `.raw-freeze.lock` before publishing its manifest. Linux
 `flock` locks its open file description across processes. The regular,
@@ -504,21 +506,47 @@ published as a complete fsynced temporary plus atomic rename, avoiding a
 partially appended terminal record. No A7 schema or verifier admission
 changes.
 
-The local regression additions include a portable opaque-API check and
-Linux-only syscall fixtures: independent attempts, two-process writers, both
-writer/freezer race orders with pipe rendezvous after kernel lock refusal,
-writer/collector SIGKILL, callback alias/error cleanup, post-publication lock
-retention, lock/raw type/link integrity, actual milestone rename failure, and
-collection fault injection.
-They cross-compile but have **not executed on this Windows host** (no installed
-WSL distribution, Docker, or qemu-x86_64). Local cross-compilation is not Linux
-runtime evidence; exact-HEAD correctness runs and review verdicts belong in the
-draft PR record. The collection fault matrix deterministically covers the pending
-marker, raw read/hash, raw-file fsync, raw-directory fsync, milestone write,
-milestone fsync, and attempt-directory fsync windows; every injected failure
-is checked for absence of a collected success, and readers reject the
-indeterminate post-rename windows. No live charged-page or Task 4 evidence is
-established.
+This is commit `da1ff14` from PR #86, which ADR-0026 superseded, ported to
+`main` for #96; the store there was byte-identical to #86's base. Its
+regression fixtures are a portable opaque-API check and Linux-only syscall
+fixtures: independent attempts, two-process writers, both writer/freezer race
+orders, writer/collector SIGKILL, callback alias/error cleanup,
+post-publication lock retention, lock/raw type/link integrity, actual
+milestone rename failure, and collection fault injection. The collection fault
+matrix deterministically covers the pending marker, raw read/hash, raw-file
+fsync, raw-directory fsync, milestone write, milestone fsync, and
+attempt-directory fsync windows; every injected failure is checked for absence
+of a collected success, and readers reject the indeterminate post-rename
+windows. The port adds a fixture for two appenders of one sequence number: the
+kernel refuses the second's lease, and the second is then refused with
+`MilestoneSequence`. It also turns three waiting checks from a zero-timeout
+poll, which also passes when the child has merely not run yet, into a
+rendezvous after the kernel refuses the lease: the second writer, and the
+collector against a writer and against a collecting milestone. `collectRaw`
+gains a test-only hook for this.
+
+Red and mutation evidence. These are `test.yml` runs on a scratch branch that
+was reduced to the store suites and deleted afterwards, in Debug and
+ReleaseFast, on Zig 0.16.0 and kernel 7.0.0-1017-azure:
+- `main` at `1f60e5e`, with two fixtures written against its own API, failed
+  both (run 41017587029). A descriptor from `openRawForAppend` appended five
+  bytes after `collected` (`expected 1336, found 1341`). Eight same-sequence
+  appenders released together recorded a duplicate sequence number in 31 of
+  32 rounds in Debug and 27 of 32 in ReleaseFast. A torn milestone line was
+  not reproduced: `main` has no seam that interrupts its append.
+- In run 41018522244, the same `main` fixtures failed again, this store passed
+  all 20 fixtures, and this store with `flock` removed from the lease failed
+  the 8 lease-dependent ones in both modes. Among them, the new appender
+  fixture reports `expected error.MilestoneSequence, found void`. The other
+  12, which do not depend on lease exclusion, passed that mutant. Before the
+  rendezvous change, the writer-versus-`collectRaw` fixture passed it too
+  (run 41018084140).
+
+`test.yml` requires the attempt-store suite to execute without a skip.
+Exact-HEAD correctness runs belong in the pull request record. The
+development host has no Linux runtime, and cross-compilation is not Linux
+evidence. Nothing calls the store outside its own tests, so none of this is a
+validation row, Task 4 or product evidence.
 
 Durability and trust. Typed store APIs serialize their values; they never
 accept an object plus unrelated caller bytes. Write-once artifacts use a
@@ -653,7 +681,8 @@ Neither part has run on a NIC, and no sitting is authorized by them.
 retains four slots and supersedes Step 2B (PRs #82-#87). The section below
 records where the instrumentation stopped. New validation work starts from a
 new issue with its own precommitted contract. The one store defect that also
-exists on `main` is tracked in #96.
+existed on `main`, the unenforced raw freeze, is corrected under #96 (see
+Validation Attempt Store).
 
 The current producer populates connection, generation, direction, and real
 zero-copy slot identity on TCP completion records, plus connection-free
@@ -759,11 +788,11 @@ compilation alone is not evidence that either Linux test ran.
 
 Actions correctness runs (`test.yml`, dispatch-only, Ubuntu 24.04, kernel
 6.17.0-1022-azure, Zig 0.16.0) execute Debug and ReleaseFast, then re-run the
-required worker fixtures for both compiled layouts with evidence enabled and
-the benchmark fixtures, failing on any skip so unavailable io_uring coverage
-cannot read as green. The latest dispatched correctness run, 34218353122,
-covers `1ce1546` and succeeded in both modes: the required worker-fixture
-steps reported
+required worker fixtures for both compiled layouts with evidence enabled, the
+benchmark fixtures and the attempt-store fixtures, failing on any skip so
+unavailable io_uring coverage cannot read as green. The latest dispatched
+correctness run, 34218353122, covers `1ce1546` and succeeded in both modes:
+the required worker-fixture steps reported
 `All 23 tests passed.` four times (both compiled layouts × both optimize
 modes) and the required benchmark-fixture steps `All 19 tests passed.` twice,
 with no skips in required coverage. The aggregate `zig build test` summary

@@ -114,6 +114,21 @@ jobs:
             exit 1
           fi
 
+      # The attempt store's raw-freeze fixtures (#96) fork writers, collectors
+      # and appenders and race them on attempt-local flock leases. They run
+      # only on Linux, so a skip or an absent count fails here.
+      - name: Required attempt-store fixtures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/correctness/attempt-store.log"
+          zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
+          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+            echo '::error::Required attempt-store coverage skipped or absent'
+            exit 1
+          fi
+
       - name: Retain correctness logs
         if: always()
         uses: actions/upload-artifact@v4
