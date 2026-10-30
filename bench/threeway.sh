@@ -125,7 +125,7 @@ fi
 # Check the whole order before any host setup or contender runs; no override.
 for mode in $ORDER; do
   if [ "$mode" = zl4zcs8 ]; then
-    echo "NIC payoff mode zl4zcs8 is blocked pending Issue 91 part 4 observations and review/checks" >&2
+    echo "!! NIC payoff mode zl4zcs8 is blocked pending Issue 91 part 4 observations and review/checks" >&2
     exit 1
   fi
 done

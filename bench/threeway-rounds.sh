@@ -134,6 +134,12 @@ for r in $(seq 1 "$ROUNDS"); do
   echo "--- round $r/$ROUNDS   order: $O ---" >> "$FULL"
   ORDER="$O" REPEATS="$REPEATS" WORKLOAD="$WORKLOAD" bash "$B/threeway.sh" "$W" 2>&1 \
     | tee -a "$FULL" > "$ROUND"
+  ROUND_STATUS=${PIPESTATUS[0]}
+  if [ "$ROUND_STATUS" -ne 0 ]; then
+    echo "!! round $r: threeway.sh exited $ROUND_STATUS; stopping without aggregates (full detail in $FULL)" >&2
+    rm -f "$OUT" "$ROUND" "$VALID"
+    exit 1
+  fi
   if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
     awk -v contenders="$CONTENDERS" -v pairs="$PAIRS" -v round="$r" '
       /^RESULT /   { throughput[$2] = $3 }
