@@ -1,0 +1,114 @@
+Issue 77 NIC payoff sitting 2026-10-30: derivation from the archived files
+contract: docs/research/2026-10-29-zero-copy-nic-payoff-contract.md (sections 4-8)
+
+== inputs (sha256)
+9fe2b41e8d8800e1bbb7e3627b8eaaa3310b8b37c577c3b846082af082218d75  build.log
+a02b64075e4e8b23f4f0a533fcb291667f0ab246113891c38b2ebac3dbdb631b  preconditions.log
+bcf23ff71024d4815ccb3e6d0cecbd980227cbb4e64910980c15fbf466dc12f2  smoke.out
+d0e3a2af2acc2fd1cf4a6b882e5c8ce1e891029ab44f9ce8f0a8d64b49747d00  smoke-full.log
+99999098f3bca7cc2714115c3613e133fe4377585de49b9d02ed53a8ac6a68e7  sit.out
+53705dd8c9ac0ccc22eda20fbdc37b9ae14e9f6bf322ba290f39a7fe62808367  tw-bulk.log
+6f1be9bedecedafa62cf73d021b1a3b3b37111a9d2323e241630ae820da10aab  tw-bulk-full.log
+afad4a965cc4981e9d9de902b07ab532adf6f3fcd9f8e48e1f1f4715cf02044a  proxy-tmp.tgz
+
+== E1: preconditions (section 4 step 1)
+source revision recorded in build.log and preconditions.log: ok (c3881fffb5f08ee12eca715fba16e018d9e7cb70)
+both proxy builds carry -Dzc-slot-used-mask=true; only the eight-slot one adds -Dexperimental-zc-slots=8: ok
+hash zl4-s4: build.log == preconditions local == deployed: ok (70a7034218d5f54cade5e952bc4a7a6340c3c5e614010d1fb5c516cd1ec860ab)
+hash zl4-s8: build.log == preconditions local == deployed: ok (cef952975b9122de25a0e0b475372295b2adb8b894003c0e35929f0e88fe3a77)
+hash bench: build.log == preconditions local == deployed: ok (41e4689d44aa5ef11b03dc9d1b46c6852e2c8759069fdd309187e942b424b777)
+four- and eight-slot artifacts differ: ok
+no default zl4 binary on the proxy: ok
+proxy: kernel 6.12.113+deb13-amd64, 16 cores, boot 8af5583f-e123-4b9a-b430-b077b4db1dfe, NUMA nodes 1, nic_numa_node -1 (recorded)
+load: kernel 6.12.113+deb13-amd64, 32 cores, boot 6a9a2d35-ec56-4a4d-889d-52492b0e9f25, NUMA nodes 1, nic_numa_node -1 (recorded)
+both hosts recorded: ok
+same kernel on both hosts: ok
+expected boot ids equal the per-host reads: ok (load=6a9a2d35-ec56-4a4d-889d-52492b0e9f25 proxy=8af5583f-e123-4b9a-b430-b077b4db1dfe)
+scatter-gather: on: ok
+uid 0 with cap_ipc_lock=1: ok
+init_on_alloc: cmdline 'init_on_alloc unset', config CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y (recorded)
+vpc-reachable: ok
+load-to-proxy-ssh: ok
+
+== E1: smoke (section 4 step 2)
+smoke.out ends SMOKE-DONE with status 0: ok
+smoke order: ok (zl4zc zl4zcs8 zl4zc32s8)
+smoke zl4zc: mask 0x0f, 16 generators, clean
+smoke zl4zcs8: mask 0xff, 16 generators, clean
+smoke zl4zc32s8: mask 0xff, 16 generators, clean
+
+== startup proofs (proxy-tmp.tgz, in run order: 3 smoke starts, then 15 measured starts)
+18 startup logs for 18 runs: ok
+ 1 smoke   zl4zc     log-archive/tw-1793330542.log slots=4 threshold=65536 mask-build=yes window=ok proof=ok
+ 2 smoke   zl4zcs8   log-archive/tw-1793330557.log slots=8 threshold=65536 mask-build=yes window=ok proof=ok
+ 3 smoke   zl4zc32s8 log-archive/tw-1793330573.log slots=8 threshold=32768 mask-build=yes window=ok proof=ok
+ 4 round 1 zl4       log-archive/tw-1793330801.log slots=4 threshold=none mask-build=yes window=ok proof=ok
+ 5 round 1 zl4zc     log-archive/tw-1793330968.log slots=4 threshold=65536 mask-build=yes window=ok proof=ok
+ 6 round 1 zl4zcs8   log-archive/tw-1793331133.log slots=8 threshold=65536 mask-build=yes window=ok proof=ok
+ 7 round 1 zl4zc32s8 log-archive/tw-1793331298.log slots=8 threshold=32768 mask-build=yes window=ok proof=ok
+ 8 round 1 zl4last   log-archive/tw-1793331462.log slots=4 threshold=none mask-build=yes window=ok proof=ok
+ 9 round 2 zl4       log-archive/tw-1793331630.log slots=4 threshold=none mask-build=yes window=ok proof=ok
+10 round 2 zl4zcs8   log-archive/tw-1793331796.log slots=8 threshold=65536 mask-build=yes window=ok proof=ok
+11 round 2 zl4zc32s8 log-archive/tw-1793331961.log slots=8 threshold=32768 mask-build=yes window=ok proof=ok
+12 round 2 zl4zc     log-archive/tw-1793332127.log slots=4 threshold=65536 mask-build=yes window=ok proof=ok
+13 round 2 zl4last   log-archive/tw-1793332291.log slots=4 threshold=none mask-build=yes window=ok proof=ok
+14 round 3 zl4       log-archive/tw-1793332459.log slots=4 threshold=none mask-build=yes window=ok proof=ok
+15 round 3 zl4zc32s8 log-archive/tw-1793332624.log slots=8 threshold=32768 mask-build=yes window=ok proof=ok
+16 round 3 zl4zc     log-archive/tw-1793332794.log slots=4 threshold=65536 mask-build=yes window=ok proof=ok
+17 round 3 zl4zcs8   log-archive/tw-1793332959.log slots=8 threshold=65536 mask-build=yes window=ok proof=ok
+18 round 3 zl4last   nic-tw.log                   slots=4 threshold=none mask-build=yes window=ok proof=ok
+E1: held
+
+== measured rows (tw-bulk-full.log; E2/E3 per row)
+sit.out ends SIT-ALL-DONE with status 0: ok
+round orders match contract section 4 step 3: ok
+measured blocks 15; each round's block sequence equals contract section 4 step 3, nothing rerun or appended (the input hashes pin an in-place replacement): ok
+round mode      RESULT  EFF CPU      BP  zerocopy no_slot  slot_loss share mask gens buf_exh mean_zc_KiB checks
+    1 zl4          880  802  14   39383         0       0          - 0.000 0x00   16       0           - clean
+    1 zl4zc        887 1065  10   39256    173511   96228      0.357 0.518 0x0f   16       0         461 clean
+    1 zl4zcs8      879 1056  10   39439    270094    1981      0.007 0.777 0xff   16       0         446 clean
+    1 zl4zc32s8    880 1079  10   40123    363510   22872      0.059 0.787 0xff   16       0         331 clean
+    1 zl4last      892  901  12   41067         0       0          - 0.000 0x00   16       0           - clean
+    2 zl4          888  839  13   40979         0       0          - 0.000 0x00   16       0           - clean
+    2 zl4zcs8      886 1031  11   39568    267322    1523      0.006 0.786 0xff   16       5         447 clean
+    2 zl4zc32s8    881 1019  11   41611    380327   15548      0.039 0.815 0xff   16       0         351 clean
+    2 zl4zc        884  969  11   40086    192660   90343      0.319 0.555 0x0f   16       0         461 clean
+    2 zl4last      889  823  14   41343         0       0          - 0.000 0x00   16       0           - clean
+    3 zl4          882  819  13   40260         0       0          - 0.000 0x00   16       0           - clean
+    3 zl4zc32s8    883 1011  11   39966    365930   17276      0.045 0.800 0xff   16      14         338 clean
+    3 zl4zc        892 1035  11   39865    181791   96773      0.347 0.535 0x0f   16       4         463 clean
+    3 zl4zcs8      887 1052  11   40176    273868    1767      0.006 0.795 0xff   16       0         447 clean
+    3 zl4last      884  818  14   40907         0       0          - 0.000 0x00   16       0           - clean
+rows clean: 15/15, block sequence ok; generators 240 with 0 errors; boot observations 30; backpressure 0.966-1.019x opening zl4
+descriptive (15/15/15/15 rows): throughput 879-892 MB/s; zl4 process 10.2%-13.7% of its 8 worker cores; those cores busy incl. softirq 25.5%-31.3%; proxy TCP retransmitted segments 6460617-7444573 per row
+
+== per-round values (contract section 5; three decimals as in the README)
+round   e_r   t_r  e'_r  t'_r   d_r | loss zc  s8 c32s8 | share zc  s8 c32s8 | masks zc s8 c32s8 | clean P S | rig PAIRMATCH P S
+    1 0.992 0.991 1.013 0.992 1.014 | 0.357 0.007 0.059 | 0.518 0.777 0.787 | 0x0f 0xff 0xff | y y | y y
+    2 1.064 1.002 1.052 0.997 1.001 | 0.319 0.006 0.039 | 0.555 0.786 0.815 | 0x0f 0xff 0xff | y y | y y
+    3 1.016 0.994 0.977 0.990 1.002 | 0.347 0.006 0.045 | 0.535 0.795 0.800 | 0x0f 0xff 0xff | y y | y y
+median 1.016 0.994 1.013 0.992 1.002 | 0.347 0.006 0.045 | 0.535 0.786 0.800
+rig PAIRMATCH agrees with the derived clean rounds: ok
+per-core drift, descriptive and not a contract gate (E3 bounds d_r on throughput): bracket zl4last/zl4 RESULTEFF 1.123, 0.981, 0.999; zl4zc RESULTEFF 969-1065 (1.099x across rounds)
+
+== gates (contract section 6; medians over each comparison's clean rounds)
+clean rounds: primary [1, 2, 3], secondary [1, 2, 3]
+E1 held
+E2/E3 held in every measured row
+E4a held: median slot_loss(zl4zc) 0.3474 (floor 0.25)
+E4b held: per-round loss differences 0.3495, 0.3136, 0.3410, median 0.3410 (bar 0.10); zl4zcs8 masks 0xff, 0xff, 0xff (need a bit in 4-7)
+E4c held: per-round loss differences 0.2975, 0.2800, 0.3023, median 0.2975 (bar 0.10); zl4zc32s8 masks 0xff, 0xff, 0xff (need a bit in 4-7)
+E5 FAILED: e_r 0.9915, 1.0640, 1.0164, median 1.0164 (gate 1.05, every round > 1.00); median t_r 0.9944 (gate 0.98)
+E6 FAILED: e'_r 1.0131, 1.0516, 0.9768, median 1.0131 (gate 1.05, every round > 1.00); median t'_r 0.9921 (gate 0.98)
+
+== forecasts (contract section 7; they decide nothing)
+F1 held: median slot_loss(zl4zcs8) 0.0064 (at or below 0.10)
+F2 held: paired share gains 0.259, 0.231, 0.260, median 0.259 (0.20-0.35)
+F3 failed: median e_r 1.0164 (about 1.06, plausibly 1.02-1.11)
+F4 failed: median e'_r 1.0131 against 'about 1.10' (no tolerance stated, so this rule was set after the sitting: failed when below both the 1.05 gate and the lowest 2026-09-05 descriptive ratio the forecast cites, 1.016)
+F5 held: zl4zc32s8 median share 0.800 (within 0.05 of 0.795), median slot_loss 0.0451 (at or below 0.10)
+F6 held: median t_r 0.9944, median t'_r 0.9921 (0.98-1.02)
+
+== ordered outcome (contract section 8)
+branch 5: payoff failed
+eight bound too (median slot_loss(zl4zcs8) >= 0.25): no (0.0064; residual median slot_loss 0.0064 at 64 KiB and 0.0451 at 32 KiB)

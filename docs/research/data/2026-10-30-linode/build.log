@@ -1,0 +1,8 @@
+source c3881fffb5f08ee12eca715fba16e018d9e7cb70
+zig 0.16.0
+zl4-s4: zig build -Dtarget=x86_64-linux -Drelease=true -Dzc-slot-used-mask=true
+zl4-s8: zig build -Dtarget=x86_64-linux -Drelease=true -Dzc-slot-used-mask=true -Dexperimental-zc-slots=8
+bench:  (bench/) zig build-exe bench.zig -target x86_64-linux -OReleaseFast -fstrip
+70a7034218d5f54cade5e952bc4a7a6340c3c5e614010d1fb5c516cd1ec860ab *zl4-s4
+cef952975b9122de25a0e0b475372295b2adb8b894003c0e35929f0e88fe3a77 *zl4-s8
+41e4689d44aa5ef11b03dc9d1b46c6852e2c8759069fdd309187e942b424b777 *bench

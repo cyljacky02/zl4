@@ -1,0 +1,176 @@
+--- round 1/3   order: zl4 zl4zc zl4zcs8 zl4zc32s8 zl4last ---
+    matched pair zl4zc:zl4zcs8
+    matched pair zl4zc:zl4zc32s8
+        !! proxy at 14% of its cores: compare per_core, not throughput
+    zl4 880
+RESULTEFF zl4 802
+RESULTCPU zl4 14
+RESULTMASK zl4 0x00
+        !! proxy at 10% of its cores: compare per_core, not throughput
+    zl4zc 887
+RESULTEFF zl4zc 1065
+RESULTCPU zl4zc 10
+RESULTMASK zl4zc 0x0f
+        !! proxy at 10% of its cores: compare per_core, not throughput
+    zl4zcs8 879
+RESULTEFF zl4zcs8 1056
+RESULTCPU zl4zcs8 10
+RESULTMASK zl4zcs8 0xff
+        !! proxy at 10% of its cores: compare per_core, not throughput
+    zl4zc32s8 880
+RESULTEFF zl4zc32s8 1079
+RESULTCPU zl4zc32s8 10
+RESULTMASK zl4zc32s8 0xff
+        !! proxy at 12% of its cores: compare per_core, not throughput
+    zl4last 892
+RESULTEFF zl4last 901
+RESULTCPU zl4last 12
+RESULTMASK zl4last 0x00
+--- round 2/3   order: zl4 zl4zcs8 zl4zc32s8 zl4zc zl4last ---
+    matched pair zl4zc:zl4zcs8
+    matched pair zl4zc:zl4zc32s8
+        !! proxy at 13% of its cores: compare per_core, not throughput
+    zl4 888
+RESULTEFF zl4 839
+RESULTCPU zl4 13
+RESULTMASK zl4 0x00
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zcs8 886
+RESULTEFF zl4zcs8 1031
+RESULTCPU zl4zcs8 11
+RESULTMASK zl4zcs8 0xff
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zc32s8 881
+RESULTEFF zl4zc32s8 1019
+RESULTCPU zl4zc32s8 11
+RESULTMASK zl4zc32s8 0xff
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zc 884
+RESULTEFF zl4zc 969
+RESULTCPU zl4zc 11
+RESULTMASK zl4zc 0x0f
+        !! proxy at 14% of its cores: compare per_core, not throughput
+    zl4last 889
+RESULTEFF zl4last 823
+RESULTCPU zl4last 14
+RESULTMASK zl4last 0x00
+--- round 3/3   order: zl4 zl4zc32s8 zl4zc zl4zcs8 zl4last ---
+    matched pair zl4zc:zl4zcs8
+    matched pair zl4zc:zl4zc32s8
+        !! proxy at 13% of its cores: compare per_core, not throughput
+    zl4 882
+RESULTEFF zl4 819
+RESULTCPU zl4 13
+RESULTMASK zl4 0x00
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zc32s8 883
+RESULTEFF zl4zc32s8 1011
+RESULTCPU zl4zc32s8 11
+RESULTMASK zl4zc32s8 0xff
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zc 892
+RESULTEFF zl4zc 1035
+RESULTCPU zl4zc 11
+RESULTMASK zl4zc 0x0f
+        !! proxy at 11% of its cores: compare per_core, not throughput
+    zl4zcs8 887
+RESULTEFF zl4zcs8 1052
+RESULTCPU zl4zcs8 11
+RESULTMASK zl4zcs8 0xff
+        !! proxy at 14% of its cores: compare per_core, not throughput
+    zl4last 884
+RESULTEFF zl4last 818
+RESULTCPU zl4last 14
+RESULTMASK zl4last 0x00
+(full per-run detail in /root/logs/tw-bulk-full.log)
+
+=== 3 fresh invocations, bulk at 8 workers, over a NIC ===
+contenders: zl4 zl4zc zl4zcs8 zl4zc32s8 zl4last
+--- throughput (MB/s) at this load point ---
+zl4        n=3  median      882  min      880  max      888  spread 0.9%
+zl4zc      n=3  median      887  min      884  max      892  spread 0.9%
+zl4zcs8    n=3  median      886  min      879  max      887  spread 0.9%
+zl4zc32s8  n=3  median      881  min      880  max      883  spread 0.3%
+zl4last    n=3  median      889  min      884  max      892  spread 0.9%
+
+zl4      -> nginx       n/a     !! nginx did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4b        n/a     !! zl4b did not run; this gap was NOT measured
+zl4      -> zl4zc     +0.6%   <- zerocopy_min 64k, against zl4 as shipped: the send copy (#59 P4)
+zl4      -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4      -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4zc    -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc32  -> zl4zc32s8   n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc    -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4      -> zl4last   +0.8%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULT zl4 3 882 880 888
+AGG RESULT zl4zc 3 887 884 892
+AGG RESULT zl4zcs8 3 886 879 887
+AGG RESULT zl4zc32s8 3 881 880 883
+AGG RESULT zl4last 3 889 884 892
+
+--- per-core efficiency (MB/s per core of proxy cpu): the primary figure ---
+zl4        n=3  median      819  min      802  max      839  spread 4.4%
+zl4zc      n=3  median     1035  min      969  max     1065  spread 9.0%
+zl4zcs8    n=3  median     1052  min     1031  max     1056  spread 2.4%
+zl4zc32s8  n=3  median     1019  min     1011  max     1079  spread 6.3%
+zl4last    n=3  median      823  min      818  max      901  spread 9.2%
+
+zl4      -> nginx       n/a     !! nginx did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4b        n/a     !! zl4b did not run; this gap was NOT measured
+zl4      -> zl4zc     +26.4%   <- zerocopy_min 64k, against zl4 as shipped: the send copy (#59 P4)
+zl4      -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4      -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4zc    -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc32  -> zl4zc32s8   n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc    -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4      -> zl4last   +0.5%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTEFF zl4 3 819 802 839
+AGG RESULTEFF zl4zc 3 1035 969 1065
+AGG RESULTEFF zl4zcs8 3 1052 1031 1056
+AGG RESULTEFF zl4zc32s8 3 1019 1011 1079
+AGG RESULTEFF zl4last 3 823 818 901
+
+--- proxy cpu (% of its cores) at this load point: under 85% is not saturated ---
+zl4        n=3  median       13  min       13  max       14  spread 7.1%
+zl4zc      n=3  median       11  min       10  max       11  spread 9.1%
+zl4zcs8    n=3  median       11  min       10  max       11  spread 9.1%
+zl4zc32s8  n=3  median       11  min       10  max       11  spread 9.1%
+zl4last    n=3  median       14  min       12  max       14  spread 14.3%
+
+zl4      -> nginx       n/a     !! nginx did not run; this gap was NOT measured
+zl4      -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4b        n/a     !! zl4b did not run; this gap was NOT measured
+zl4      -> zl4zc     -15.4%   <- zerocopy_min 64k, against zl4 as shipped: the send copy (#59 P4)
+zl4      -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> zl4zcb      n/a     !! zl4zcb did not run; this gap was NOT measured
+zl4zc    -> haproxy     n/a     !! haproxy did not run; this gap was NOT measured
+zl4      -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4      -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4zc    -> zl4zc32     n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc32  -> zl4zc32s8   n/a     !! zl4zc32 did not run; this gap was NOT measured
+zl4zc    -> zl4zc16     n/a     !! zl4zc16 did not run; this gap was NOT measured
+zl4      -> zl4last   +7.7%   <- zl4 at the END of each invocation against its START: drift bound (#45 H4), not a contender gap
+AGG RESULTCPU zl4 3 13 13 14
+AGG RESULTCPU zl4zc 3 11 10 11
+AGG RESULTCPU zl4zcs8 3 11 10 11
+AGG RESULTCPU zl4zc32s8 3 11 10 11
+AGG RESULTCPU zl4last 3 14 12 14
+
+Read the per-core table, not the throughput one, as the verdict (ADR-0016).
+rr and churn hold a fixed concurrency, so throughput is concurrency over
+latency: a contender that does the same work on less CPU shows up as spare
+capacity, not as more requests, and the throughput column ranks contenders by
+latency at this one load point. For p99 the sign flips: lower is better, and a
+positive gap in the p99 table is a latency COST, not a win.
+
+The spread caveat carries: cross-rental and cross-hour gaps are not
+comparable. Every gap quoted from this table came from one interleaved set of
+rounds on one box within one sitting, or it is not quoted.
