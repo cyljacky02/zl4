@@ -136,9 +136,11 @@ unchanged. The patch is reviewed and exercised with the rig's checks before any
    slot count, produces a complete `ops` scrape, satisfies both histogram
    identities, keeps `zc_enomem=0` and completes every generator.
 3. **Measured rows**:
-   `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`.
-   That is three fresh invocations inside the `zl4` bracket, each candidate
-   leading the rotated set once:
+   `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" PAIRS="zl4zc:zl4zcs8 zl4zc:zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`,
+   with `PROXY`, `SOURCE_REV`, `ZL4_S4` and `ZL4_S8` exported as in the
+   2026-09-05 `sit.sh`. The patched rig refuses this set without the `PAIRS`
+   declaration. That is three fresh invocations inside the `zl4` bracket, each
+   candidate leading the rotated set once:
    - round 1: `zl4 zl4zc zl4zcs8 zl4zc32s8 zl4last`
    - round 2: `zl4 zl4zcs8 zl4zc32s8 zl4zc zl4last`
    - round 3: `zl4 zl4zc32s8 zl4zc zl4zcs8 zl4last`
