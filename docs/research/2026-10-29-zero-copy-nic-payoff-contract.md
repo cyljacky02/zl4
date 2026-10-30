@@ -61,7 +61,7 @@ The rig, workload and procedure of the 2026-09-05 sitting
   contender's mask.
 - **NIC queue placement.** Driver defaults restored before every run
   (`nic-proxy.sh swreset`, `nic-probe.sh driverdefault`;
-  `bench/threeway.sh:270-273`). The rig's `info` block records channel count,
+  `bench/threeway.sh:286-289`). The rig's `info` block records channel count,
   indirection table, offloads, IRQ placement, irqbalance, RPS/RFS and IRQ
   deferral.
 - **NUMA.** The preconditions record, for both hosts, the NUMA node count and
@@ -105,17 +105,22 @@ stands. The patch has four required parts (part 4 added in review on
 1. **Add `zl4zcs8`** to `bench/threeway.sh` the way `zl4zc32s8` is built: the
    eight-slot artifact with the 64 KiB config, its two startup proofs, the
    zero-copy-engaged check, and membership in the slot-intervention trigger
-   that requires `SOURCE_REV` and both artifact hashes.
-2. **Every row runs a hashed artifact.** Only `zl4`, `zl4last` and `zl4zc32s8`
-   pass `ZL4_BIN` today. `zl4zc` falls back to `nic-proxy.sh`'s default
-   `$B/zl4` (`bench/threeway.sh:288`, `bench/nic-proxy.sh:49`), which no
+   that requires `SOURCE_REV` and both artifact hashes. Slice 1 wires the mode
+   but refuses any order containing it before host setup or measurements,
+   without an override; Issue #91 must complete part 4 and its review/checks
+   before that guard is removed.
+2. **Every row runs a hashed artifact.** At contract review (`3cadb40`), only
+   `zl4`, `zl4last` and `zl4zc32s8` passed `ZL4_BIN`. `zl4zc` fell back to
+   `nic-proxy.sh`'s default `$B/zl4` (`bench/threeway.sh:288` at that revision,
+   `bench/nic-proxy.sh:49`), which no
    precondition hashes. On 2026-09-05 the record therefore does not identify
    the binary behind the `zl4zc` and `zl4zc32` rows. The four-slot zero-copy
    modes must start `$ZL4_S4` explicitly. `ZL4_S4` defaults to that same path,
    so sittings without slot rows are unchanged.
-3. **Generalize the matched-pair gate.** `bench/threeway-rounds.sh` hard-wires
-   its slot pairing to `zl4zc32`/`zl4zc32s8` (`:63-64`, `:127-139`,
-   `:158-169`). Run unchanged, it would discard every `zl4zc32s8` row of this
+3. **Generalize the matched-pair gate.** At contract review (`3cadb40`),
+   `bench/threeway-rounds.sh` hard-wired its slot pairing to
+   `zl4zc32`/`zl4zc32s8` (`:63-64`, `:127-139`, `:158-169` at that revision).
+   Run unchanged, it would discard every `zl4zc32s8` row of this
    program and withhold the aggregate. The caller declares the program's
    pairs, for example as a `PAIRS` list. Without one, issue #65's pair keeps
    its current behaviour. This program declares (`zl4zc`, `zl4zcs8`) and
@@ -136,8 +141,17 @@ stands. The patch has four required parts (part 4 added in review on
 The drift-bracket and backpressure checks already in that gate (E3) are kept
 unchanged. Before any `go`, the patch needs its own review, producer fixtures
 for both layouts, and rig fixtures covering missing/malformed masks, no
-higher-slot use, and a boot change within the final round. The existing draft
-PR #90 implements parts 1-3 only; it is not ready under this amended contract.
+higher-slot use, and a boot change within the final round.
+
+**Implementation staging (reviewed 2026-10-30).** PR #90 is accepted for
+merge as **off-rental slice 1, parts 1-3 only**, following the explicit request
+to land that shell-rig change on `main`. Part 4 remains mandatory and is
+tracked by [Issue #91](https://github.com/cyljacky02/zl4/issues/91). This is
+permission to land a partial implementation, not a waiver of any gate:
+`zl4zcs8` is fail-closed before any host operation, with no runtime override.
+Neither the contract's smoke nor its measured rows may run until part 4,
+its separate review and required checks are complete and a new metered `go`
+is given. Mock shell fixtures are not producer evidence or a sitting pass.
 
 ## 4. Schedule
 
@@ -172,7 +186,7 @@ PR #90 implements parts 1-3 only; it is not ready under this amended contract.
 ## 5. Definitions
 
 All ratios come from each round's own `RESULT` (MB/s) and `RESULTEFF` (MB/s
-per core of proxy CPU, `bench/threeway.sh:458-466`) lines. They never come
+per core of proxy CPU, `bench/threeway.sh:541-542`) lines. They never come
 from the cross-round `AGG` medians, which are not paired. They are computed
 from the full log, which keeps every row, over the rounds that are clean for
 the comparison concerned (section 6); E2 and E3 are judged from the same log.

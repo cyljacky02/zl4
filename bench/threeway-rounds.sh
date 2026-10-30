@@ -71,13 +71,17 @@ NORDERS=${#ORDERS[@]}
 # The table lists everything that ran, bracket included, in run order.
 TABLE=$CONTENDERS
 [ -n "$BRACKET" ] && TABLE="$BRACKET $CONTENDERS ${BRACKET}last"
-SLOT_INTERVENTION=0
-case " $CONTENDERS " in *" zl4zc32s8 "*|*" zl4zcs8 "*) SLOT_INTERVENTION=1 ;; esac
 S8_MODES="zl4zc32s8 zl4zcs8"
+S4_MODES="zl4 zl4b zl4zc zl4zcb zl4zc16 zl4zc32 zl4last"
+SLOT_INTERVENTION=0
+for m in "${CARR[@]}"; do
+  case " $S8_MODES " in *" $m "*) SLOT_INTERVENTION=1 ;; esac
+done
 PAIRS=${PAIRS:-}
 # Pairs are checked before anything runs: a malformed or incomplete
 # declaration would otherwise surface only after the meter has run.
 if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
+  [ "$BRACKET" = zl4 ] || { echo "bulk slot sittings require BRACKET=zl4 before any round runs" >&2; exit 1; }
   # Issue #65's pair is the default, so its program runs unchanged.
   PAIRS=${PAIRS:-"zl4zc32:zl4zc32s8"}
   SEEN=" "
@@ -90,7 +94,7 @@ if [ "$SLOT_INTERVENTION" = 1 ] && [ "$WORKLOAD" = bulk ]; then
     SEEN="$SEEN$p "
     case " $CONTENDERS " in *" $a "*) ;; *) echo "PAIRS entry '$p': $a is not in CONTENDERS; declare PAIRS for this sitting" >&2; exit 1 ;; esac
     case " $CONTENDERS " in *" $b "*) ;; *) echo "PAIRS entry '$p': $b is not in CONTENDERS; declare PAIRS for this sitting" >&2; exit 1 ;; esac
-    case " $S8_MODES " in *" $a "*) echo "PAIRS entry '$p': $a is an eight-slot contender; the four-slot member comes first" >&2; exit 1 ;; esac
+    case " $S4_MODES " in *" $a "*) ;; *) echo "PAIRS entry '$p': $a is not a four-slot zl4 contender ($S4_MODES)" >&2; exit 1 ;; esac
     case " $S8_MODES " in *" $b "*) ;; *) echo "PAIRS entry '$p': $b is not an eight-slot contender ($S8_MODES)" >&2; exit 1 ;; esac
   done
   for m in $CONTENDERS; do

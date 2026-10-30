@@ -120,6 +120,16 @@ if [ "$SS_SAMPLES" -gt 0 ] && [ "$SS_INTERVAL" -lt 1 ]; then
   echo "SECS=$SECS is too short for $SS_SAMPLES ss samples (spacing would be 0 s); raise SECS or set SS_SAMPLES=0" >&2; exit 1
 fi
 
+# Slice 1 is not a runnable Issue 77 payoff contract. Remove this guard only
+# when Issue 91's direct slot-use/boot evidence and its review/checks land.
+# Check the whole order before any host setup or contender runs; no override.
+for mode in $ORDER; do
+  if [ "$mode" = zl4zcs8 ]; then
+    echo "NIC payoff mode zl4zcs8 is blocked pending Issue 91 part 4 observations and review/checks" >&2
+    exit 1
+  fi
+done
+
 # This host's VPC address: what every contender's backend list points at.
 # Taken from the route to the proxy rather than guessed, because these hosts
 # also have a public interface and pointing the backends at that one would
