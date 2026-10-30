@@ -4,7 +4,8 @@ Date: 2026-10-29. Subject: §7, §8 and §9 of the
 [validation contract](2026-09-05-zero-copy-validation-contract.md), as
 reviewed on 2026-09-10
 ([review record](2026-09-10-issue77-validation-contract-review.md)).
-Status: **proposed; operative only when merged after review.**
+Status: **reviewed 2026-10-30; accepted with the corrections below;
+operative only when merged.**
 
 This note authorizes nothing: no paid sitting, CI dispatch, rig change,
 default or guidance change, and no change to issue 77's state. Four
@@ -103,9 +104,11 @@ is recorded on the Step 2B branches, not inferred:
 **The payoff path's cost.** The rig, workload and procedure already exist (the
 2026-09-05 sitting for issue #65). That sitting's 15-run shape took 49 minutes
 from instance creation to deletion, about $1.06 at $1.296/hour. The
-off-rental work is a three-part rig patch (NIC payoff contract, section 3):
-one new contender mode, hashed artifacts for every row, and a generalized
-matched-pair gate.
+off-rental work is a four-part rig patch (NIC payoff contract, section 3):
+one new contender mode, hashed artifacts for every row, a generalized
+matched-pair gate, and bounded direct slot-use / per-run boot observations.
+The fourth part was added in the 2026-10-30 review; it is not implemented by
+the existing draft PR #90.
 
 **What is known, and what is not.** The 2026-09-05 sitting recorded, as
 descriptive and non-decision figures, eight slots at 32 KiB running 8.6% more
@@ -156,11 +159,37 @@ amendment.
    - arming in three parts (E4): four binds at 64 KiB, and each eight-slot
      candidate demonstrably engaged. A candidate that did not engage yields no
      verdict, never "retain four";
-   - the three-change rig patch, including hashed artifacts for every row and a
-     generalized matched-pair gate.
+   - the four-part rig patch, including hashed artifacts for every row, a
+     generalized matched-pair gate, direct higher-slot-use evidence and
+     per-run boot observations.
 4. **Parking.** PRs #82-#87 stay draft, unmerged and unchanged, and no branch
    is deleted. They resume only on a payoff pass, with their own review and an
    exact-HEAD Linux correctness run.
 5. **Authorization stays separate.** After merge, the next steps are the
    off-rental rig patch, in its own PR, and then an explicit `go` for one
    sitting, as with issue #65.
+
+## Review resolution (2026-10-30)
+
+1. **Order accepted.** Measure the bounded NIC payoff before the remaining
+   Step 2B work and local rows; keep every ship-eight safety gate.
+2. **Sufficiency accepted conditionally.** Only three clean matched rounds
+   with both candidates armed and both payoff gates failed support a
+   separately reviewed retain-four decision. Missing or unarmed evidence is
+   no verdict, not a cheaper route to that decision.
+3. **Design accepted as corrected, not as originally drafted.** Keep uid 0
+   with `CAP_IPC_LOCK`, both candidates, all numerical gates and the 15-run
+   rotation. The original E4c inferred higher-slot use from a cross-threshold
+   loss comparison and one historical threshold ordering; that is not proof
+   of use in this sitting. Both eight-slot candidates now need the direct
+   slot-use mask in every clean row. Also require both hosts' boot IDs before
+   and after every run: the rig's invocation-start banner cannot detect a
+   reboot later in that invocation. These are the fourth required rig-patch
+   part, not already-delivered tooling or measured evidence.
+4. **Parking accepted.** PRs #82-#87 and their branches remain draft,
+   unmerged and unchanged. This review modifies none of them.
+5. **Separate authorization retained.** PR #90 needs the fourth part,
+   independent review and the required correctness/rig checks before a new
+   explicit `go` naming the meter ceiling. This merge authorizes no rig
+   implementation, CI dispatch, validation run or rental. Issue 77 remains
+   open, with four slots, zero-copy off and the 64 KiB guidance unchanged.

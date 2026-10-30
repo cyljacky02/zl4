@@ -1,8 +1,9 @@
 # Issue #77: NIC payoff contract (eight versus four notification slots)
 
-Date: 2026-10-29. Status: **precommitted draft for review, not
-authorization** to implement, dispatch CI, rent infrastructure, change
-production settings, promote eight slots, or change the state of issue 77.
+Date: 2026-10-29. Reviewed with corrections: 2026-10-30.
+Status: **accepted for merge, not authorization** to implement, dispatch CI,
+rent infrastructure, change production settings, promote eight slots, or
+change the state of issue 77.
 It becomes operative only when merged together with the
 [payoff-first amendment](2026-10-29-issue77-nic-payoff-first.md). The paid
 sitting additionally needs the off-rental rig patch in section 3, reviewed and
@@ -73,8 +74,9 @@ The rig, workload and procedure of the 2026-09-05 sitting
 - **Collector.** The rig's own proxy CPU and counter sampling
   (`nic-proxy.sh snap`, `report`, `ops`) over each run's measured window. No
   probe, trace or additional collector is added.
-- One boot per host for the whole sitting; boot IDs are printed beside every
-  number.
+- One boot per host for the whole sitting; both hosts' boot IDs are captured
+  immediately before and after every run and compared with the preconditions.
+  An invocation-level banner alone cannot establish this.
 
 ## 3. Artifacts, contenders and the off-rental patch
 
@@ -97,7 +99,8 @@ and threshold (`zero-copy transmit: <n> notification slots per direction`,
 lines for every existing mode.
 
 **Off-rental patch, as a separate PR.** The rig cannot run this program as it
-stands. The patch makes exactly three changes:
+stands. The patch has four required parts (part 4 added in review on
+2026-10-30):
 
 1. **Add `zl4zcs8`** to `bench/threeway.sh` the way `zl4zc32s8` is built: the
    eight-slot artifact with the 64 KiB config, its two startup proofs, the
@@ -120,21 +123,35 @@ stands. The patch makes exactly three changes:
    withholds only the pairs it belongs to, so a failed `zl4zc32s8` row never
    removes the shared `zl4zc` row from the primary pair. Each pair needs three
    matched rounds.
+4. **Add bounded arming and boot observations.** The proxy exports the
+   `zc_slot_used_mask` defined in section 5 through the existing `ops` scrape.
+   This is evidence-only, comptime-gated instrumentation, enabled identically
+   in both artifacts, with no connection-layout or normal-build change. The
+   shell rig captures both hosts' boot IDs immediately before and after each
+   run, including smoke and bracket rows, and checks them against the
+   preconditions. It retains missing observations and mismatches as invalid
+   rows, not zeros or passes. Neither observation needs a probe, event trace,
+   additional collector, or any parked Step 2B lane.
 
 The drift-bracket and backpressure checks already in that gate (E3) are kept
-unchanged. The patch is reviewed and exercised with the rig's checks before any
-`go`.
+unchanged. Before any `go`, the patch needs its own review, producer fixtures
+for both layouts, and rig fixtures covering missing/malformed masks, no
+higher-slot use, and a boot change within the final round. The existing draft
+PR #90 implements parts 1-3 only; it is not ready under this amended contract.
 
 ## 4. Schedule
 
 1. **Preconditions**, recorded as in the 2026-09-05 `preconditions.log`, plus
-   NUMA (section 2): source revision; local and deployed hashes; kernel, core
-   count and boot ID per host; `scatter-gather: on`; uid 0 with
+   NUMA (section 2): source revision and complete build options; local and
+   deployed hashes; kernel, core count and boot ID per host;
+   `scatter-gather: on`; uid 0 with
    `cap_ipc_lock=1` on the proxy; `init_on_alloc`; VPC reachability.
 2. **Smoke**, not measured: one invocation at 64 MiB per connection with
    `ORDER="zl4zc zl4zcs8 zl4zc32s8"`. Every contender proves its threshold and
-   slot count, produces a complete `ops` scrape, satisfies both histogram
-   identities, keeps `zc_enomem=0` and completes every generator.
+   slot count, produces a complete `ops` scrape with a valid slot-use mask,
+   satisfies both histogram identities, keeps `zc_enomem=0`, completes every
+   generator and passes the per-run boot checks. Higher-slot use in this short
+   smoke is reported, not substituted for the measured rows' E4 evidence.
 3. **Measured rows**:
    `WORKLOAD=bulk CONTENDERS="zl4zc zl4zcs8 zl4zc32s8" PAIRS="zl4zc:zl4zcs8 zl4zc:zl4zc32s8" BRACKET=zl4 ROUNDS=3 REPEATS=1 CONNS=4 BULK_MB=1024 SECS=15 SS_SAMPLES=0 BACKENDS=12 LOADGENS=16 bash threeway-rounds.sh 8`,
    with `PROXY`, `SOURCE_REV`, `ZL4_S4` and `ZL4_S8` exported as in the
@@ -169,6 +186,16 @@ The filtered log is a convenience view.
   predecessor's own bracket metric.
 - `slot_loss = zc_no_slot / (zerocopy_sends + zc_no_slot)` and
   `zc_share = zc_bytes / (bytes_up + bytes_down)`, as defined for issue #65.
+- `zc_slot_used_mask` is a row-local bitset, reset at fresh proxy startup.
+  A worker sets bit `n` only on a positive-byte data completion of a
+  `SEND_ZC` or `SENDMSG_ZC` submission in slot `n` with `F_MORE` (a
+  notification is owed). Selection/preparation, copying fallback, errors and
+  notification completions do not set bits. The scrape combines all worker
+  and direction masks by bitwise OR, not sum. No bit outside the compiled
+  layout may be set; zero-copy-off rows require zero. A candidate used an
+  added slot when `(zc_slot_used_mask & 0xf0) != 0`. This establishes use,
+  not copy avoidance, simultaneous occupancy, notification release or
+  lifecycle safety.
 
 Medians are taken over the three rounds (ADR-0010: the median of paired
 ratios decides).
@@ -181,13 +208,16 @@ ratios decides).
   histogram counts equal their scalar counters, plain rows report zero
   `zc_no_slot`, every zero-copy row engaged (`zerocopy_sends > 0`), the
   archived startup log proves the row's slot count and threshold, and every
-  required metric is present.
+  required metric, including a valid `zc_slot_used_mask`, is present.
 - **E3, rig health** (issue #65's I5). Generator errors are zero and every
   generator completes; `zc_enomem`, `zc_unreported`, `stale_gen`,
   `stale_free`, `bundle_desync`, `cq_overflow` and `sq_full` are zero;
   contender backpressure stays within 0.9-1.1x the same round's opening `zl4`;
-  `d_r` is within [0.90, 1.10]; and the invocation prints the preconditions'
-  boot IDs for both hosts, so a reboot mid-sitting fails every later row.
+  `d_r` is within [0.90, 1.10]; and both hosts' before/after boot IDs for
+  every run match the preconditions. A missing, malformed or failed-read ID
+  invalidates the affected row; a changed ID invalidates the spanning row and
+  every later row, even within the final round. Do not rebaseline after a
+  reboot. A banner printed only at invocation start is not sufficient.
 - **E4, arming**, in three parts:
   - **E4a, four binds.** The pressure eight addresses is present: median
     `slot_loss(zl4zc)` is at least 0.25, the floor issue #65 used for a binding
@@ -195,15 +225,17 @@ ratios decides).
     (`docs/research/data/2026-09-04c-linode/`).
   - **E4b, the primary candidate engaged.** `slot_loss(zl4zcs8)` is below
     `slot_loss(zl4zc)` in every clean round, and the median difference is at
-    least 0.10, issue #65's I2 bar. A startup line proves the compiled count;
-    at the same threshold, this shows the added slots were used.
-  - **E4c, the secondary candidate engaged.** The same condition for
-    `zl4zc32s8` against `zl4zc`. The two slot losses count sends eligible at
-    different thresholds, so this is a conservative check rather than a
-    like-for-like proof (32 KiB/four is not run). It rests on an observed
-    fact: lowering the threshold raised four-slot slot loss (0.413, 0.448 and
-    0.583 at 64, 32 and 16 KiB on 2026-09-04). An eight-slot build that did
-    not use its added slots would therefore fail E4c rather than pass it.
+    least 0.10, issue #65's I2 bar. In addition, every clean `zl4zcs8` row
+    must have `(zc_slot_used_mask & 0xf0) != 0`, directly proving that an
+    added slot carried a successful zero-copy submission.
+  - **E4c, the secondary candidate engaged.** The same loss and direct
+    higher-slot-use conditions for `zl4zc32s8` against `zl4zc`. The loss
+    comparison counts sends eligible at different thresholds, so it is only
+    a predeclared pressure-relief screen, not a like-for-like mechanism
+    proof (32 KiB/four is not run). The historical ordering (0.413, 0.448
+    and 0.583 at 64, 32 and 16 KiB on 2026-09-04) is not an invariant and
+    cannot establish engagement in a new sitting. Only the observed mask
+    establishes higher-slot use; every clean secondary row needs it.
 - **E5, primary payoff** (validation contract §8, unchanged): median `e_r` is
   at least 1.05, `e_r` exceeds 1.00 in every round, and median `t_r` is at
   least 0.98.
@@ -213,7 +245,10 @@ A round is clean for a comparison when both bracket rows and both of that
 comparison's rows meet E2 and E3, matching issue #65's matched-round rule.
 E4b and E5 are evaluated over the primary comparison's clean rounds and E4c and
 E6 over the secondary's. Each needs three such rounds: with fewer, it does not
-hold. E4a is evaluated over the primary comparison's clean rounds.
+hold. E4a is evaluated over the primary comparison's clean rounds. A missing
+or malformed mask is invalid evidence (E2); a valid mask with no higher-slot
+bit leaves the candidate unarmed (`unestablished`), regardless of its loss or
+payoff ratios. Neither case supports the retain-four branch.
 
 ## 7. Forecasts
 
@@ -286,9 +321,10 @@ As on 2026-09-05: the precondition, smoke and sitting drivers and their
 outputs, the filtered and full logs, generated configs and archived proxy
 logs, teardown evidence, and local and deployed hashes. The data README
 carries the per-round table of `e_r`, `t_r`, `e'_r`, `t'_r`, `d_r`, and each
-contender's `slot_loss` and `zc_share`, then the E and F tally and the branch
-taken. Every attempted row is retained, including dropped rows and their
-reasons.
+contender's `slot_loss`, `zc_share` and `zc_slot_used_mask`, then the E and F
+tally and the branch taken. Each row retains both hosts' before/after boot
+IDs and their comparison with the preconditions. Every attempted row is
+retained, including dropped rows and their reasons.
 
 ## 11. Authorization and cost
 
