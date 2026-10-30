@@ -35,7 +35,20 @@ an empty VPC list. The deleted ephemeral resource IDs are retained only in
 | `tw-bulk.log`, `tw-bulk-full.log` | Three rounds of `zl4 <rotation of zl4zc zl4zc32 zl4zc32s8> zl4last`, each contender leading once, 1 GiB per connection. The filtered file has aggregates; the full file preserves all 240 generator lines, 15 counter scrapes, TCP deltas, and CPU samples. All 15 rows are clean. |
 | `proxy-tmp.tgz` | Eight generated configs, 17 archived proxy logs and the final live proxy log: three smoke starts plus all 15 measured starts. The logs prove the four/eight-slot and 32/64 KiB startup lines. The fetched `ss-archive/` is empty because this bulk-only contract set `SS_SAMPLES=0`. |
 | `smoke.sh`, `sit.sh`, `sit.out` | The exact load-host drivers and sitting timestamps. |
+| `rig.sh` | The operator's rental driver: preflight, create, deploy, verify, launch, fetch and teardown. Retained 2026-10-30 (issue #89) from the staging directory where `smoke.sh` and `sit.sh`, byte-identical to the copies above, also lived. File time 2026-09-05T03:51Z, before instance creation. SHA-256 as found `9b0031c337eee244a2bbafa3f0d461f1d7f1d466392a3e2d6502b59651d52da5`; one line differs here, the protected instance IDs, omitted as in `teardown.log`. |
 | `teardown.log` | Lifecycle evidence: the exact protected instance-ID set hashed before creation and after teardown, archive receipt at 04:40:29Z before deletion began at 04:41:22Z, both ephemeral instances and VPC deleted, and no VPC retained. Protected IDs are omitted. |
+
+## Binary identity of the four-slot zero-copy rows
+
+*Annotated 2026-10-30, issue #89.* `bench/threeway.sh` at `593000f` started
+`zl4zc` and `zl4zc32` without an explicit binary, so they ran `nic-proxy.sh`'s
+default `/root/zl4-bench/zl4`. `preconditions.log` hashes only `zl4-s4`,
+`zl4-s8` and `bench`. The retained driver's deploy step (`rig.sh:72`) runs
+`ln -sf zl4-s4 zl4`, so by procedure that path named the hashed four-slot
+artifact. The record holds the procedure, not a per-run observation of the
+path. The archived startup logs prove each row's slot count and threshold,
+not its build. The rows, gates and conclusions below are unchanged. Since
+PR #90 every row names its artifact explicitly.
 
 ## Derived rows
 

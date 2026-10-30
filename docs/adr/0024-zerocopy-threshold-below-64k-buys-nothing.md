@@ -47,6 +47,15 @@ whose median share was 0.494. I1-I5 all held, so branch 4 of the ordered rule
 applies. Raw rows, artifact hashes, startup proofs, arithmetic, and the full
 tally are in `docs/research/data/2026-09-05-linode/`.
 
+*(Annotated 2026-10-30, issue #89.) The pair's slot-only premise rests on
+procedure for its four-slot side. `zl4zc32` (and the `zl4zc` reference) ran
+the rig's default binary path, which the preconditions do not hash. The
+retained deploy driver (`rig.sh:72` in that directory) symlinked that path to
+the hashed `zl4-s4`, so by procedure both sides were the hashed artifacts from
+one source. The record holds that procedure, not a per-run observation of the
+path. The startup logs prove each row's slot count and threshold, not its
+build. Since PR #90 every row names its artifact explicitly.*
+
 This establishes the mechanism, not a product setting. Eight slots remains
 an experimental build option and four remains the default. Shipping eight
 slots, coalescing to reduce slot turnover, and retaining four slots with the
