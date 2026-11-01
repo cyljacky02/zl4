@@ -37,3 +37,12 @@ Consequence for the 7.1 BPF event loop (research handoff C7): the userspace roun
 | 0.17.0-dev.1884 | 2 | 21 | 873 | 2.3% | 46,010 |
 
 The doc-only re-run of the same code (run 33657598986) is the calibration: 0.16.0 came out 36/809 and 34/844 jiffies (4.3%, 3.9%) while 0.17-dev came out 16/834 and 16/878 (1.9%, 1.8%). The same toolchain therefore spans 2.0–4.3% user share across two runners in one afternoon, wider than any gap between the two toolchains in either run. The honest reading is that the comparison resolves to roughly ±2 points and both compilers sit inside that band at the low single digits: whatever codegen changes lie between 0.16.0 and a 0.17 dev snapshot, the userspace share stays where this ADR put it. The lever a compiler upgrade pulls is the one a userspace micro-optimisation would also pull, and pulling it moved nothing that the runner-to-runner noise does not move more.
+
+**First 0.17.0 release run, 2026-11-01 (#98).** This is the run the 2026-09-03 note was waiting for, on the released toolchain instead of a development snapshot. It is bench.yml run 41269372212: Zig 0.17.0 on `ubuntu-24.04`, kernel `7.0.0-1017-azure`, 2 vCPUs, the same code as the migration PR. 0.17.0 is now the only toolchain, so it has no 0.16 column beside it.
+
+| Zig | workers | utime | stime | user share | rr req/s |
+|---|---|---|---|---|---|
+| 0.17.0 | 1 | 26 | 863 | 2.9% | 41,912 |
+| 0.17.0 | 2 | 32 | 881 | 3.5% | 42,621 |
+
+Both shares sit inside the 2.0–4.3% band that a single toolchain spanned across two runners on 2026-09-03. Throughput is not comparable with the 2026-09-03 columns: this run used a different runner and kernel 7.0 instead of 6.17, and the 0.17-dev column that day already ran 43.7–46.0k against 0.16.0's 66.4k on another box. The bulk median was 1,898 MB/s with 1 worker and 2,026 MB/s with 2. The NAPI and IPv6 smoke steps passed. The userspace share stays in the low single digits, so this decision stands.
