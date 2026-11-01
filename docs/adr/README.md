@@ -15,7 +15,12 @@ inserted above it over the following two days — and each was corrected in
 place with a dated note saying what it had drifted onto; two more were a line
 or two off as written and were tightened. The notes are for drift found after
 the fact: a change that moves cited code updates the citation in the same
-commit, silently. ADRs 0002 and 0016 carry a further section dated
+commit, silently. They were re-checked again on 2026-11-01, after the Zig
+0.17.0 and kernel-policy work (#98, #99). 28 of the 65 live references had
+drifted, most of them pushed down by the Issue 77 evidence instrumentation of
+2026-09-07/08 and the rest by #98 and #99. One more (ADR-0025's `summary`) had
+never been exact. Each was corrected in place with a dated note. ADRs 0002 and
+0016 carry a further section dated
 2026-08-30, recording the first measurements taken over a real NIC rather than
 loopback.
 
