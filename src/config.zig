@@ -116,11 +116,6 @@ pub const Config = struct {
     buffers: u32 = 8192,
     buffer_size: u32 = 32 * 1024,
     sq_entries: u16 = 4096,
-    sqpoll: bool = false,
-    sqpoll_idle_ms: u32 = 1000,
-    /// Attach every worker ring to worker 0's io-wq so blocking fallbacks
-    /// share one thread pool instead of one pool per ring.
-    share_wq: bool = true,
     tick_ms: u32 = 250,
     /// `IORING_REGISTER_NAPI`, Linux 6.8+: with nothing to complete, a worker's
     /// `io_uring_enter` spends up to this many microseconds polling the NIC
@@ -360,12 +355,6 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.buffer_size = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "sq_entries")) {
             cfg.sq_entries = std.math.cast(u16, try parseSize(val)) orelse return error.BadValue;
-        } else if (std.mem.eql(u8, tok, "sqpoll")) {
-            cfg.sqpoll = try parseBool(val);
-        } else if (std.mem.eql(u8, tok, "sqpoll_idle")) {
-            cfg.sqpoll_idle_ms = @intCast(try parseDuration(val));
-        } else if (std.mem.eql(u8, tok, "share_wq")) {
-            cfg.share_wq = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "tick")) {
             cfg.tick_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "napi_busy_poll")) {

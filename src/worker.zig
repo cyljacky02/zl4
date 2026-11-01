@@ -429,11 +429,9 @@ pub const Worker = struct {
         // io_uring_enter() instead of running it from IPI/softirq context: far
         // less scheduler noise and measurably better tail latency.
         flags |= linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-        if (cfg.sqpoll) flags |= linux.IORING_SETUP_SQPOLL;
 
         var params = std.mem.zeroInit(linux.io_uring_params, .{
             .flags = flags,
-            .sq_thread_idle = cfg.sqpoll_idle_ms,
             // A CQ twice the SQ absorbs multishot bursts without overflow.
             .cq_entries = @as(u32, cfg.sq_entries) * 2,
         });
@@ -444,7 +442,6 @@ pub const Worker = struct {
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
             var basic = std.mem.zeroInit(linux.io_uring_params, .{
                 .flags = linux.IORING_SETUP_CLAMP,
-                .sq_thread_idle = cfg.sqpoll_idle_ms,
             });
             self.ring = try self.setupRing(cfg.sq_entries, &basic);
             self.features = basic.features;

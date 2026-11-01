@@ -461,10 +461,6 @@ process — 12–17 ms with no accept or connect completing — and a fresh
 proxy crosses six of them in its first 1024 connections (ADR-0022). `off`
 exists for the A/B that measured it.
 
-**`sqpoll`** dedicates a kernel thread per ring to polling submissions. It
-removes the `io_uring_enter` syscall from the hot path but burns a core per
-worker. Worth it only at very high submission rates.
-
 **`recv_bundle`** sets `IORING_RECVSEND_BUNDLE` (Linux 6.10) on the TCP
 multishot receives: one completion may then span several provided buffers —
 one `recvmsg` call and one CQE where the default path pays one per

@@ -33,7 +33,6 @@ max_conns      262144        # global cap, divided evenly across workers
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer
 sq_entries     4096          # io_uring submission queue depth per worker
-sqpoll         off           # kernel-side submission polling (burns a core)
 # io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.8+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it
 # sleeps on the interrupt. CPU for latency; measured 2026-08-31 over
