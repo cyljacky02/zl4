@@ -29,6 +29,20 @@ Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
   -V, --version
 ```
 
+`-V` prints the version from `build.zig.zon`, the commit the binary was built
+from, and every build option that differs from `zig build --release`, written as
+the flag that reproduces it: `zl4 1.0.0-beta.1 (93038b26b65d)` for a release
+build, `zl4 1.0.0-beta.1 (93038b26b65d-dirty) -Dexperimental-zc-slots=8
+-Doptimize=debug` for a modified experimental one. The startup log line begins
+with the same string. The commit comes from `git describe`, which makes each
+`zig build` re-run `build.zig` instead of reusing its cached configuration;
+`-Dcommit=<id>` names the commit instead and skips both, and outside a git
+checkout the binary says `unknown commit`.
+
+Tagged releases are x86_64-linux archives on the repository's GitHub releases;
+[`docs/releases/`](docs/releases/) has each version's notes and how a release
+is cut.
+
 `zig build test` runs the unit tests.
 
 While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
