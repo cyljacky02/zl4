@@ -105,7 +105,7 @@ versions: K2]. CIP additionally keeps 4.4-cip (to 2027-01-01) and 4.19-cip (to
   maintenance of 7.0 and 7.1 has ended; 7.0 continues as a distribution
   kernel (Ubuntu 26.04 and the 24.04 HWE stack, §2).
 - **[inferred]** 6.18 is the only upstream longterm line at or above 6.13, the
-  newest version in zl4's optional-feature list (static NAPI tracking). The
+  newest version in zl4's list of optional kernel features (static NAPI tracking). The
   landing versions themselves are the parallel note's subject.
 
 ## 2. OS kernels in vendor support
@@ -451,7 +451,7 @@ All of this section is **[inferred]** from the tables above.
    `README.md:246` says "Some container runtimes block `io_uring`"; on current
    versions that is all of them.
 4. **Recommended kernel.** 6.18 is the only upstream LTS carrying every listed
-   optional feature. The CI runner is already on Ubuntu's 7.0.
+   optional kernel feature. The CI runner is already on Ubuntu's 7.0.
 5. **CI.** A floor matrix fits on the existing `ubuntu-24.04` runners:
    virtme-ng plus pinned Ubuntu mainline builds (v6.1.191, v6.6.161,
    v6.12.115, v6.18.60). Exact distro kernels (Debian 12/13, AL2023) come from
