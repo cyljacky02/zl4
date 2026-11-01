@@ -29,7 +29,7 @@ const NILB = bufring.NIL;
 /// flow control, so the only honest response to a backlog is to drop.
 const MAX_INFLIGHT: u16 = 64;
 
-const MSG_TRUNC: u32 = 0x20;
+const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
 

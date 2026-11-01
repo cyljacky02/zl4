@@ -10,7 +10,7 @@ const std = @import("std");
 pub const linux = std.os.linux;
 pub const posix = std.posix;
 pub const E = linux.E;
-pub const fd_t = i32;
+pub const fd_t = linux.fd_t;
 
 pub const page_size = std.heap.page_size_min;
 
@@ -150,7 +150,7 @@ pub fn unmap(mem: []align(page_size) u8) void {
     posix.munmap(mem);
 }
 
-const MADV_HUGEPAGE: u32 = 14;
+const MADV_HUGEPAGE: u32 = linux.MADV.HUGEPAGE;
 
 // ---------------------------------------------------------------------------
 // process / scheduling
@@ -546,19 +546,19 @@ pub const IPPROTO_TCP: i32 = linux.IPPROTO.TCP;
 pub const IPPROTO_IP: i32 = linux.IPPROTO.IP;
 pub const IPPROTO_IPV6: i32 = linux.IPPROTO.IPV6;
 
-pub const TCP_DEFER_ACCEPT: u32 = 9;
-pub const TCP_FASTOPEN: u32 = 23;
-pub const TCP_KEEPIDLE: u32 = 4;
-pub const TCP_KEEPINTVL: u32 = 5;
-pub const TCP_KEEPCNT: u32 = 6;
-pub const TCP_NOTSENT_LOWAT: u32 = 25;
-pub const IPV6_V6ONLY: u32 = 26;
-pub const IP_TRANSPARENT: u32 = 19;
-pub const IPV6_TRANSPARENT: u32 = 75;
-pub const IP_FREEBIND: u32 = 15;
+pub const TCP_DEFER_ACCEPT: u32 = linux.TCP.DEFER_ACCEPT;
+pub const TCP_FASTOPEN: u32 = linux.TCP.FASTOPEN;
+pub const TCP_KEEPIDLE: u32 = linux.TCP.KEEPIDLE;
+pub const TCP_KEEPINTVL: u32 = linux.TCP.KEEPINTVL;
+pub const TCP_KEEPCNT: u32 = linux.TCP.KEEPCNT;
+pub const TCP_NOTSENT_LOWAT: u32 = linux.TCP.NOTSENT_LOWAT;
+pub const IPV6_V6ONLY: u32 = linux.IPV6.V6ONLY;
+pub const IP_TRANSPARENT: u32 = linux.IP.TRANSPARENT;
+pub const IPV6_TRANSPARENT: u32 = linux.IPV6.TRANSPARENT;
+pub const IP_FREEBIND: u32 = linux.IP.FREEBIND;
 pub const SO_REUSEPORT: u32 = linux.SO.REUSEPORT;
 pub const SO_REUSEADDR: u32 = linux.SO.REUSEADDR;
-pub const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+pub const SO_ATTACH_REUSEPORT_CBPF: u32 = linux.SO.ATTACH_REUSEPORT_CBPF;
 
 // Classic BPF, as `SO_ATTACH_REUSEPORT_CBPF` still takes. Only the handful of
 // opcodes the steering program needs are named here; the full instruction set

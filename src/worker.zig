@@ -65,9 +65,9 @@ pub const UD = packed struct(u64) {
     }
 };
 
-pub const SHUT_WR: u32 = 1;
-pub const SHUT_RDWR: i32 = 2;
-pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const SHUT_WR: u32 = linux.SHUT.WR;
+pub const SHUT_RDWR: i32 = linux.SHUT.RDWR;
+pub const MSG_NOSIGNAL: u32 = linux.MSG.NOSIGNAL;
 
 pub inline fn hasMore(cqe: linux.io_uring_cqe) bool {
     return (cqe.flags & linux.IORING_CQE_F_MORE) != 0;

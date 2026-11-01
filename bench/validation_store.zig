@@ -31,12 +31,12 @@ const vm = @import("validation_manifest.zig");
 const linux = std.os.linux;
 const enabled = builtin.target.os.tag == .linux;
 
-pub const fd_t = i32;
+pub const fd_t = linux.fd_t;
 const MAX_FILE = 64 * 1024 * 1024;
-// Linux UAPI flock operations (not exposed by Zig 0.16's linux namespace).
-const LOCK_SH: i32 = 1;
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
+// Linux UAPI flock operations.
+const LOCK_SH: i32 = std.posix.LOCK.SH;
+const LOCK_EX: i32 = std.posix.LOCK.EX;
+const LOCK_NB: i32 = std.posix.LOCK.NB;
 
 fn check(rc: usize) !void {
     return switch (linux.errno(rc)) {
