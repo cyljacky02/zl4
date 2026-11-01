@@ -918,7 +918,7 @@ pub const Worker = struct {
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
-        } else switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
+        } else switch (cqe.err()) {
             .CANCELED, .INTR => {},
             .MFILE, .NFILE, .NOMEM => {
                 self.stats.conns_rejected.inc();
