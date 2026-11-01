@@ -43,11 +43,26 @@ jobs:
       - uses: actions/checkout@v4
 
       # The skip policy's own check, on synthetic logs: what it must accept
-      # and what it must reject (.github/skip-check-test.sh).
+      # and what it must reject (.github/skip-check-test.sh). The second run
+      # adds a case it must fail, and must fail on that case alone: a
+      # self-test that cannot fail would otherwise pass unnoticed (#113).
       - name: Skip check self-test
         if: matrix.kernel == 'runner'
         shell: bash
-        run: bash .github/skip-check-test.sh
+        run: |
+          bash .github/skip-check-test.sh
+          canary="$RUNNER_TEMP/skip-check-canary.txt"
+          if SKIP_CHECK_TEST_CANARY=1 bash .github/skip-check-test.sh > "$canary" 2>&1; then
+            sed 's/::error::/error: /' "$canary"
+            echo '::error::skip-check-test.sh passed with a case it must fail'
+            exit 1
+          fi
+          if ! grep -Fxq '::error::skip-check.sh self-test: 1 case(s) failed: canary' "$canary"; then
+            sed 's/::error::/error: /' "$canary"
+            echo '::error::the canary run failed, but not on the canary alone'
+            exit 1
+          fi
+          echo 'canary: a wrong expectation fails the self-test, as it must'
 
       - uses: mlugg/setup-zig@v2
         with:
