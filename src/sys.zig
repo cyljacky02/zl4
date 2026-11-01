@@ -306,7 +306,7 @@ pub const Addr = extern struct {
             sa.* = .{
                 .family = AF_INET,
                 .port = std.mem.nativeToBig(u16, self.port),
-                .addr = @bitCast(self.ip[0..4].*),
+                .addr = std.mem.bytesToValue(u32, self.ip[0..4]), // sin_addr is network order: the bytes, not a number
                 .zero = @splat(0),
             };
             return @sizeOf(posix.sockaddr.in);
@@ -331,7 +331,7 @@ pub const Addr = extern struct {
             sa.* = .{
                 .family = AF_INET,
                 .port = std.mem.nativeToBig(u16, self.port),
-                .addr = @bitCast(self.ip[0..4].*),
+                .addr = std.mem.bytesToValue(u32, self.ip[0..4]),
                 .zero = @splat(0),
             };
             return @sizeOf(posix.sockaddr.in);
@@ -355,7 +355,7 @@ pub const Addr = extern struct {
             const in: *const posix.sockaddr.in = @ptrCast(@alignCast(ptr));
             out.family = AF_INET;
             out.port = std.mem.bigToNative(u16, in.port);
-            const raw: [4]u8 = @bitCast(in.addr);
+            const raw = std.mem.toBytes(in.addr); // sin_addr is network order: the bytes, not a number
             @memcpy(out.ip[0..4], &raw);
         } else if (generic.family == AF_INET6 and len >= @sizeOf(posix.sockaddr.in6)) {
             const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(ptr));
@@ -374,7 +374,7 @@ pub const Addr = extern struct {
             const in: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
             out.family = AF_INET;
             out.port = std.mem.bigToNative(u16, in.port);
-            const raw: [4]u8 = @bitCast(in.addr);
+            const raw = std.mem.toBytes(in.addr);
             @memcpy(out.ip[0..4], &raw);
         } else if (generic.family == AF_INET6) {
             const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
