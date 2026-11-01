@@ -248,6 +248,8 @@ const WorkerThread = struct {
 };
 
 fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
+    // Core kernel features, before anything else touches the kernel (ADR-0027).
+    try sys.checkKernel();
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)

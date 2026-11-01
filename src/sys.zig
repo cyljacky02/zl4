@@ -775,6 +775,153 @@ pub fn eventFdPost(fd: fd_t) void {
 }
 
 // ---------------------------------------------------------------------------
+// kernel support (ADR-0027)
+// ---------------------------------------------------------------------------
+
+/// The kernel floor: the oldest release zl4 is tested and supported on. A
+/// kernel below it still starts when its io_uring has every core kernel
+/// feature, because a vendor kernel can carry newer io_uring than its release
+/// says; `checkKernel` then says it is unsupported.
+pub const kernel_floor: KernelVersion = .{ .major = 6, .minor = 12 };
+
+pub const KernelVersion = struct {
+    major: u32,
+    minor: u32,
+
+    /// "6.12.115-generic" -> 6.12; null when the release does not start with
+    /// two dotted numbers.
+    pub fn parse(release: []const u8) ?KernelVersion {
+        var it = std.mem.tokenizeAny(u8, release, ".-+_ ");
+        const major = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+        const minor = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+        return .{ .major = major, .minor = minor };
+    }
+
+    pub fn atLeast(self: KernelVersion, other: KernelVersion) bool {
+        return self.major > other.major or (self.major == other.major and self.minor >= other.minor);
+    }
+};
+
+/// The io_uring opcodes zl4 issues on every kernel. The optional ones
+/// (`SEND_ZC`, `SENDMSG_ZC` behind `zerocopy_min`) are not core.
+const core_ops = [_]linux.IORING_OP{
+    .NOP,     .READ, .ACCEPT,  .CONNECT, .CLOSE,        .RECV,
+    .RECVMSG, .SEND, .SENDMSG, .TIMEOUT, .LINK_TIMEOUT, .ASYNC_CANCEL,
+};
+
+pub const KernelError = error{
+    /// `io_uring_setup` was refused: `kernel.io_uring_disabled` or seccomp.
+    IoUringBlocked,
+    /// `io_uring_setup` does not exist here.
+    IoUringMissing,
+    /// io_uring is there but lacks a core kernel feature.
+    KernelTooOld,
+    /// Setup failed for some other reason (resources, limits).
+    IoUringSetupFailed,
+};
+
+/// Before any worker ring exists, checks that this kernel's io_uring has every
+/// core kernel feature: the setup flags every worker ring uses, the single
+/// mmap, and every opcode zl4 always issues. A refusal names its cause and its
+/// fix. Capabilities decide, not the release string; a release below the floor
+/// only earns a warning (ADR-0027).
+pub fn checkKernel() KernelError!void {
+    var uts: linux.utsname = undefined;
+    const release: []const u8 = if (linux.errno(linux.uname(&uts)) == .SUCCESS)
+        std.mem.sliceTo(&uts.release, 0)
+    else
+        "(unknown)";
+
+    var p = std.mem.zeroInit(linux.io_uring_params, .{
+        .flags = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL |
+            linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN,
+    });
+    const rc = linux.io_uring_setup(2, &p);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .PERM => {
+            explainBlocked(release);
+            return error.IoUringBlocked;
+        },
+        .NOSYS => {
+            err("io_uring is not available on kernel {s}: io_uring_setup answered ENOSYS. The kernel is built without CONFIG_IO_URING, or a seccomp profile answers ENOSYS for it; see \"Deployment\" in the README", .{release});
+            return error.IoUringMissing;
+        },
+        .INVAL => {
+            err("kernel {s} lacks io_uring features zl4 always uses: SINGLE_ISSUER with DEFER_TASKRUN needs Linux 6.1, and the supported floor is {d}.{d}", .{ release, kernel_floor.major, kernel_floor.minor });
+            return error.KernelTooOld;
+        },
+        else => |e| {
+            err("io_uring_setup failed on kernel {s}: errno {d}", .{ release, @backingInt(e) });
+            return error.IoUringSetupFailed;
+        },
+    }
+    const fd: fd_t = @intCast(rc);
+    defer closeFd(fd);
+    if (p.features & linux.IORING_FEAT_SINGLE_MMAP == 0) {
+        err("kernel {s} lacks IORING_FEAT_SINGLE_MMAP (Linux 5.4), which zl4 always uses; the supported floor is {d}.{d}", .{ release, kernel_floor.major, kernel_floor.minor });
+        return error.KernelTooOld;
+    }
+    var probe = std.mem.zeroInit(linux.io_uring_probe, .{});
+    if (linux.errno(linux.io_uring_register(fd, .REGISTER_PROBE, &probe, probe.ops.len)) != .SUCCESS) {
+        err("kernel {s} cannot list its io_uring opcodes (IORING_REGISTER_PROBE, Linux 5.6); the supported floor is {d}.{d}", .{ release, kernel_floor.major, kernel_floor.minor });
+        return error.KernelTooOld;
+    }
+    for (core_ops) |op| if (!probe.is_supported(op)) {
+        err("kernel {s} lacks the io_uring opcode {s}, which zl4 always uses; the supported floor is {d}.{d}", .{ release, @tagName(op), kernel_floor.major, kernel_floor.minor });
+        return error.KernelTooOld;
+    };
+
+    if (KernelVersion.parse(release)) |v| if (!v.atLeast(kernel_floor))
+        warn("kernel {s} is older than the supported floor {d}.{d}: zl4 starts because its io_uring has every core feature, but this kernel is not tested (ADR-0027)", .{ release, kernel_floor.major, kernel_floor.minor });
+}
+
+/// EPERM from `io_uring_setup`: `kernel.io_uring_disabled` (Linux 6.6+; RHEL
+/// 9.3+ and 10 default it to 2) or, when that allows io_uring, a seccomp
+/// profile.
+fn explainBlocked(release: []const u8) void {
+    switch (firstByte("/proc/sys/kernel/io_uring_disabled") orelse '0') {
+        '2' => err("io_uring is disabled on this host (kernel.io_uring_disabled = 2, the RHEL 9.3+ and 10 default): set it to 0, e.g. sysctl -w kernel.io_uring_disabled=0", .{}),
+        '1' => err("io_uring is limited to members of kernel.io_uring_group (kernel.io_uring_disabled = 1): run zl4 in that group, or set kernel.io_uring_disabled to 0", .{}),
+        else => err("io_uring_setup was refused (EPERM) on kernel {s} although kernel.io_uring_disabled allows it, so a seccomp profile is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see \"Deployment\" in the README", .{release}),
+    }
+}
+
+fn firstByte(path: [*:0]const u8) ?u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: fd_t = @intCast(rc);
+    defer closeFd(fd);
+    var b: [1]u8 = undefined;
+    const n = linux.read(fd, &b, 1);
+    if (linux.errno(n) != .SUCCESS or n != 1) return null;
+    return b[0];
+}
+
+test "kernel releases parse to major.minor and compare against the floor" {
+    const t = std.testing;
+    try t.expectEqual(KernelVersion{ .major = 6, .minor = 12 }, KernelVersion.parse("6.12.115-generic").?);
+    try t.expectEqual(KernelVersion{ .major = 7, .minor = 0 }, KernelVersion.parse("7.0.0-1017-azure").?);
+    try t.expectEqual(KernelVersion{ .major = 5, .minor = 14 }, KernelVersion.parse("5.14.0-570.el9_6.x86_64").?);
+    try t.expectEqual(KernelVersion{ .major = 6, .minor = 18 }, KernelVersion.parse("6.18.60").?);
+    try t.expect(KernelVersion.parse("Linux") == null);
+    try t.expect(KernelVersion.parse("6") == null);
+    try t.expect(KernelVersion.parse("7.0.0-1017-azure").?.atLeast(kernel_floor));
+    try t.expect(KernelVersion.parse("6.12.0-55.el10").?.atLeast(kernel_floor));
+    try t.expect(!KernelVersion.parse("6.11.9").?.atLeast(kernel_floor));
+    try t.expect(!KernelVersion.parse("5.14.0-570.el9_6.x86_64").?.atLeast(kernel_floor));
+}
+
+test "the test kernel has every core kernel feature" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    checkKernel() catch |e| switch (e) {
+        // Consistent with the ring fixtures: no io_uring here at all.
+        error.IoUringBlocked, error.IoUringMissing => return error.SkipZigTest,
+        else => return e,
+    };
+}
+
+// ---------------------------------------------------------------------------
 // io_uring feature bits std does not carry yet
 // ---------------------------------------------------------------------------
 
