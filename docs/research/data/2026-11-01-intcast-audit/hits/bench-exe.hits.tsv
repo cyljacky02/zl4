@@ -1,0 +1,234 @@
+stage	flags	src	dst	class	location	zl4_frame	function
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.tls.initStatic
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.errno__func_49
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.admitRequest
+post	trunc nuw nsw	i64	i32	ambiguous (AFFECTED loc, types changed)	std\os\linux.zig:1044:28	bench.zig:517	bench.rearmRequest
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.rearmRequest
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:261	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:272	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:280	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:284	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:290	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:295	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:295	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:295	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:295	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	request_evidence.zig:295	request_evidence.Trace.emit
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:632:21	bench.zig:632	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:658	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:648:20	bench.zig:648	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:698	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:744	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:753:33	bench.zig:753	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:484	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:777:103	bench.zig:777	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:779:148	bench.zig:779	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:789	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:798:33	bench.zig:798	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:414:12	bench.zig:414	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runRr
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runRr
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runIdle
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runIdle
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.runIdle
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.runIdle
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1369	bench.runIdle
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.runSlowread
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1614	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1627	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runSlowread
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1264	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1324	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:95	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:95	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1086	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1109	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:1126	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:1176	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:1176	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	bench.zig:156:21	bench.zig:156	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:165	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:165	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:196	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:172	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:187	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:172	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:172	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:369:32	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:537:12	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:549:12	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:543:12	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:549:12	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:469:30	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:479:34	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:0:0	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_119
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:161:26	-	fmt.float.round__func_129
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_176
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:208	bench.writeAll
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:187	bench.writeAll
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_190
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1674:46	-	fmt.bufPrint__func_200
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_213
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_213
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_220
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.outputDrain
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.outputDrain
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.outputDrain
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:95	bench.nowNs
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:155	bench.runServer
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	bench.zig:88	bench.runServer
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:67	bench.runServer
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:275	bench.runServer
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	bench.zig:285	bench.runServer
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_405

@@ -1,0 +1,21 @@
+stage	flags	src	dst	class	location	zl4_frame	function
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.tls.initStatic
+pre	trunc nsw	i64	i32	signed->signed	sockmap_probe.zig:79:12	sockmap_probe.zig:79	sockmap_probe.createSockmap
+pre	trunc nsw	i64	i32	signed->signed	sockmap_probe.zig:118:12	sockmap_probe.zig:118	sockmap_probe.loadVerdict
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.errno__func_38
+pre	trunc nsw	i64	i32	AFFECTED	sockmap_probe.zig:62:46	sockmap_probe.zig:62	sockmap_probe.errName
+post	trunc nuw nsw	i32	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:2085:20	sockmap_probe.zig:109	sockmap_probe.loadVerdict
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.loadVerdict
+post	trunc nuw nsw	i64	i32	from signed->signed	sockmap_probe.zig:118:12	sockmap_probe.zig:118	sockmap_probe.loadVerdict
+post	trunc nuw nsw	i32	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:2085:20	sockmap_probe.zig:125	sockmap_probe.attachProg
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.attachProg
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	sockmap_probe.zig:164:20	sockmap_probe.zig:164	sockmap_probe.tcpPair
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	sockmap_probe.zig:167:20	sockmap_probe.zig:167	sockmap_probe.tcpPair
+post	trunc nuw nsw	i32	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.addSock
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.addSock
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.addSock
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.main
+post	trunc nuw nsw	i64	i32	from signed->signed	sockmap_probe.zig:79:12	sockmap_probe.zig:79	sockmap_probe.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.out__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.out__func_46
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_probe.zig:52	sockmap_probe.out__func_44

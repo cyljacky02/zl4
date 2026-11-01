@@ -1,0 +1,3 @@
+pub const experimental_zc_slots: u8 = 8;
+pub const evidence_events: u24 = 0;
+pub const zc_slot_used_mask: bool = true;
