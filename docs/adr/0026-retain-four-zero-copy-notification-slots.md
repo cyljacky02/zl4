@@ -161,7 +161,7 @@ The source agrees with the account above. `src/tcp.zig:908-910` is the
 copying fallback: an eligible chain with every slot owed goes out copying and
 is counted in `zc_no_slot`. `ZC_SLOTS` (`src/tcp.zig:47`) comes from
 `build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
-6-10). The mask bit is set at `src/tcp.zig:1137`, and only for a positive
+6-10). The mask bit is set at `src/tcp.zig:1139`, and only for a positive
 data completion that still owes a notification. `src/metrics.zig:51` defines
 the per-worker `SlotUseMask`, which `/metrics` ORs across workers.
 
