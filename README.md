@@ -31,6 +31,11 @@ requirements*). No libc, no external packages.
 
 `zig build test` runs the unit tests.
 
+While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
+every test artifact compiled in Debug and rebuilds on each save. After a one-file edit, the
+artifact that changed recompiled in 13–22 ms, against about a second for a fresh build.
+It only compiles, so it also works on a non-Linux host; running the tests needs Linux.
+
 ---
 
 ## Architecture
