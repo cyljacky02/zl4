@@ -802,30 +802,47 @@ pub const KernelVersion = struct {
     }
 };
 
-/// The io_uring opcodes zl4 issues on every kernel. The optional ones
-/// (`SEND_ZC`, `SENDMSG_ZC` behind `zerocopy_min`) are not core.
+/// The io_uring opcodes zl4 issues on every kernel: core kernel features.
 const core_ops = [_]linux.IORING_OP{
     .NOP,     .READ, .ACCEPT,  .CONNECT, .CLOSE,        .RECV,
     .RECVMSG, .SEND, .SENDMSG, .TIMEOUT, .LINK_TIMEOUT, .ASYNC_CANCEL,
 };
 
+/// The opcodes `zerocopy_min` issues: an optional kernel feature, required
+/// only when a TCP listener turns it on.
+const zero_copy_ops = [_]linux.IORING_OP{ .SEND_ZC, .SENDMSG_ZC };
+
+/// The optional kernel features a configuration turns on that `checkKernel`
+/// verifies. Each worker refuses `recv_bundle` and the NAPI knobs itself as it
+/// registers its ring.
+pub const KernelNeeds = struct {
+    zero_copy: bool = false,
+};
+
 pub const KernelError = error{
-    /// `io_uring_setup` was refused: `kernel.io_uring_disabled` or seccomp.
+    /// io_uring was refused: `kernel.io_uring_disabled`, a seccomp profile or
+    /// a security module.
     IoUringBlocked,
-    /// `io_uring_setup` does not exist here.
+    /// An io_uring syscall does not exist here, or a filter answers ENOSYS.
     IoUringMissing,
     /// io_uring is there but lacks a core kernel feature.
     KernelTooOld,
-    /// Setup failed for some other reason (resources, limits).
+    /// io_uring lacks an optional kernel feature the configuration turns on.
+    FeatureUnavailable,
+    /// Something else failed (resources, limits); the message has the errno.
     IoUringSetupFailed,
 };
 
 /// Before any worker ring exists, checks that this kernel's io_uring has every
-/// core kernel feature: the setup flags every worker ring uses, the single
-/// mmap, and every opcode zl4 always issues. A refusal names its cause and its
-/// fix. Capabilities decide, not the release string; a release below the floor
-/// only earns a warning (ADR-0027).
-pub fn checkKernel() KernelError!void {
+/// core kernel feature, and every optional one `needs` turns on, and that the
+/// process may use it. It sets up a ring with the flags every worker ring
+/// uses, requires the single mmap, lists the opcodes, and submits a NOP and
+/// waits for its completion, so a policy that allows setup but refuses
+/// `io_uring_enter` or `io_uring_register` is caught here too, not after the
+/// workers report running. A refusal names its cause, with the errno, and the
+/// fix. Capabilities decide, not the release string; a release below the
+/// floor only earns a warning (ADR-0027).
+pub fn checkKernel(needs: KernelNeeds) KernelError!void {
     var uts: linux.utsname = undefined;
     const release: []const u8 = if (linux.errno(linux.uname(&uts)) == .SUCCESS)
         std.mem.sliceTo(&uts.release, 0)
@@ -839,7 +856,7 @@ pub fn checkKernel() KernelError!void {
     const rc = linux.io_uring_setup(2, &p);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
-        .PERM => {
+        .PERM, .ACCES => {
             explainBlocked(release);
             return error.IoUringBlocked;
         },
@@ -852,38 +869,110 @@ pub fn checkKernel() KernelError!void {
             return error.KernelTooOld;
         },
         else => |e| {
-            err("io_uring_setup failed on kernel {s}: errno {d}", .{ release, @backingInt(e) });
+            err("io_uring_setup failed on kernel {s}: {s} (errno {d})", .{ release, errnoName(e), @backingInt(e) });
             return error.IoUringSetupFailed;
         },
     }
     const fd: fd_t = @intCast(rc);
-    defer closeFd(fd);
     if (p.features & linux.IORING_FEAT_SINGLE_MMAP == 0) {
+        closeFd(fd);
         err("kernel {s} lacks IORING_FEAT_SINGLE_MMAP (Linux 5.4), which zl4 always uses; the supported floor is {d}.{d}", .{ release, kernel_floor.major, kernel_floor.minor });
         return error.KernelTooOld;
     }
-    var probe = std.mem.zeroInit(linux.io_uring_probe, .{});
-    if (linux.errno(linux.io_uring_register(fd, .REGISTER_PROBE, &probe, probe.ops.len)) != .SUCCESS) {
-        err("kernel {s} cannot list its io_uring opcodes (IORING_REGISTER_PROBE, Linux 5.6); the supported floor is {d}.{d}", .{ release, kernel_floor.major, kernel_floor.minor });
-        return error.KernelTooOld;
-    }
-    for (core_ops) |op| if (!probe.is_supported(op)) {
-        err("kernel {s} lacks the io_uring opcode {s}, which zl4 always uses; the supported floor is {d}.{d}", .{ release, @tagName(op), kernel_floor.major, kernel_floor.minor });
-        return error.KernelTooOld;
+    // Map the queues with std's constructors, as `Worker.observedSetup` does.
+    var sq = linux.IoUring.SubmissionQueue.init(fd, p) catch |e| {
+        closeFd(fd);
+        err("kernel {s}: mapping an io_uring submission queue failed: {s}", .{ release, @errorName(e) });
+        return error.IoUringSetupFailed;
     };
+    const cq = linux.IoUring.CompletionQueue.init(fd, p, sq) catch |e| {
+        sq.deinit();
+        closeFd(fd);
+        err("kernel {s}: mapping an io_uring completion queue failed: {s}", .{ release, @errorName(e) });
+        return error.IoUringSetupFailed;
+    };
+    var ring: linux.IoUring = .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
+    defer ring.deinit();
+
+    var probe = std.mem.zeroInit(linux.io_uring_probe, .{});
+    const prc = linux.io_uring_register(ring.fd, .REGISTER_PROBE, &probe, probe.ops.len);
+    if (linux.errno(prc) != .SUCCESS) {
+        const e = linux.errno(prc);
+        const kind = classify(e);
+        switch (kind) {
+            error.IoUringBlocked, error.IoUringMissing => err("io_uring_register was refused on kernel {s} with {s} (errno {d}) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see \"Deployment\" in the README", .{ release, errnoName(e), @backingInt(e) }),
+            error.KernelTooOld => err("kernel {s} cannot list its io_uring opcodes (IORING_REGISTER_PROBE, Linux 5.6, answered {s}); the supported floor is {d}.{d}", .{ release, errnoName(e), kernel_floor.major, kernel_floor.minor }),
+            else => err("io_uring_register(IORING_REGISTER_PROBE) failed on kernel {s}: {s} (errno {d})", .{ release, errnoName(e), @backingInt(e) }),
+        }
+        return kind;
+    }
+    if (missingOp(&probe, needs)) |op| {
+        if (std.mem.findScalar(linux.IORING_OP, &core_ops, op) != null) {
+            err("kernel {s} lacks the io_uring opcode {s}, which zl4 always uses; the supported floor is {d}.{d}", .{ release, @tagName(op), kernel_floor.major, kernel_floor.minor });
+            return error.KernelTooOld;
+        }
+        err("zerocopy_min is on, but kernel {s} lacks the io_uring opcode {s} (SEND_ZC is Linux 6.0, SENDMSG_ZC 6.1): turn zerocopy_min off, or run a kernel that has both", .{ release, @tagName(op) });
+        return error.FeatureUnavailable;
+    }
+
+    // Advertised opcodes are not permission to submit or wait: run one.
+    const nop_tag: u64 = 0x7a6c_345f_6e6f_70; // "zl4_nop"
+    const sqe = ring.get_sqe() catch unreachable; // a fresh two-entry ring has room
+    sqe.prep_nop();
+    sqe.user_data = nop_tag;
+    const erc = linux.io_uring_enter(ring.fd, ring.flush_sq(), 1, linux.IORING_ENTER_GETEVENTS, null);
+    if (linux.errno(erc) != .SUCCESS) {
+        const e = linux.errno(erc);
+        const kind = classify(e);
+        switch (kind) {
+            error.IoUringBlocked, error.IoUringMissing => err("io_uring_enter was refused on kernel {s} with {s} (errno {d}) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see \"Deployment\" in the README", .{ release, errnoName(e), @backingInt(e) }),
+            else => err("io_uring_enter failed on kernel {s}: {s} (errno {d})", .{ release, errnoName(e), @backingInt(e) }),
+        }
+        return if (kind == error.KernelTooOld) error.IoUringSetupFailed else kind;
+    }
+    const cqe: ?linux.io_uring_cqe = if (ring.cq_ready() > 0) ring.copy_cqe() catch null else null;
+    if (cqe == null or cqe.?.user_data != nop_tag or cqe.?.res != 0) {
+        err("kernel {s}: io_uring_enter returned without the probe NOP's completion", .{release});
+        return error.IoUringSetupFailed;
+    }
 
     if (KernelVersion.parse(release)) |v| if (!v.atLeast(kernel_floor))
-        warn("kernel {s} is older than the supported floor {d}.{d}: zl4 starts because its io_uring has every core feature, but this kernel is not tested (ADR-0027)", .{ release, kernel_floor.major, kernel_floor.minor });
+        warn("kernel {s} is older than the supported floor {d}.{d}: zl4 starts because its io_uring has every core kernel feature, but this kernel is not tested (ADR-0027)", .{ release, kernel_floor.major, kernel_floor.minor });
+}
+
+/// The first opcode `probe` lacks of those `needs` require: every core one,
+/// then the zero-copy pair when `zerocopy_min` is on.
+fn missingOp(probe: *const linux.io_uring_probe, needs: KernelNeeds) ?linux.IORING_OP {
+    for (core_ops) |op| if (!probe.is_supported(op)) return op;
+    if (needs.zero_copy) for (zero_copy_ops) |op| if (!probe.is_supported(op)) return op;
+    return null;
+}
+
+/// What a refused `io_uring_register` or `io_uring_enter` means. EPERM and
+/// EACCES are a policy (seccomp, a security module), ENOSYS a missing or
+/// filtered syscall, EINVAL or EOPNOTSUPP an operation this kernel lacks;
+/// anything else (ENOMEM, EINTR, ...) is reported with its errno.
+fn classify(e: linux.E) KernelError {
+    return switch (e) {
+        .PERM, .ACCES => error.IoUringBlocked,
+        .NOSYS => error.IoUringMissing,
+        .INVAL, .OPNOTSUPP => error.KernelTooOld,
+        else => error.IoUringSetupFailed,
+    };
+}
+
+fn errnoName(e: linux.E) []const u8 {
+    return std.enums.tagName(linux.E, e) orelse "an unnamed errno";
 }
 
 /// EPERM from `io_uring_setup`: `kernel.io_uring_disabled` (Linux 6.6+; RHEL
 /// 9.3+ and 10 default it to 2) or, when that allows io_uring, a seccomp
-/// profile.
+/// profile or a security module.
 fn explainBlocked(release: []const u8) void {
     switch (firstByte("/proc/sys/kernel/io_uring_disabled") orelse '0') {
         '2' => err("io_uring is disabled on this host (kernel.io_uring_disabled = 2, the RHEL 9.3+ and 10 default): set it to 0, e.g. sysctl -w kernel.io_uring_disabled=0", .{}),
         '1' => err("io_uring is limited to members of kernel.io_uring_group (kernel.io_uring_disabled = 1): run zl4 in that group, or set kernel.io_uring_disabled to 0", .{}),
-        else => err("io_uring_setup was refused (EPERM) on kernel {s} although kernel.io_uring_disabled allows it, so a seccomp profile is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see \"Deployment\" in the README", .{release}),
+        else => err("io_uring_setup was refused on kernel {s} although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see \"Deployment\" in the README", .{release}),
     }
 }
 
@@ -912,13 +1001,96 @@ test "kernel releases parse to major.minor and compare against the floor" {
     try t.expect(!KernelVersion.parse("5.14.0-570.el9_6.x86_64").?.atLeast(kernel_floor));
 }
 
-test "the test kernel has every core kernel feature" {
+test "a probe lacks the zero-copy opcodes only when zerocopy_min needs them" {
+    const t = std.testing;
+    var probe = std.mem.zeroInit(linux.io_uring_probe, .{});
+    probe.last_op = .SENDMSG_ZC;
+    probe.ops_len = @backingInt(linux.IORING_OP.SENDMSG_ZC) + 1;
+    for (core_ops) |op| probe.ops[@backingInt(op)].flags = linux.IO_URING_OP_SUPPORTED;
+
+    // Neither zero-copy opcode: only a configuration with zerocopy_min cares.
+    try t.expectEqual(@as(?linux.IORING_OP, null), missingOp(&probe, .{}));
+    try t.expectEqual(@as(?linux.IORING_OP, .SEND_ZC), missingOp(&probe, .{ .zero_copy = true }));
+    // SEND_ZC alone is not enough: multi-buffer chains go SENDMSG_ZC.
+    probe.ops[@backingInt(linux.IORING_OP.SEND_ZC)].flags = linux.IO_URING_OP_SUPPORTED;
+    try t.expectEqual(@as(?linux.IORING_OP, .SENDMSG_ZC), missingOp(&probe, .{ .zero_copy = true }));
+    probe.ops[@backingInt(linux.IORING_OP.SENDMSG_ZC)].flags = linux.IO_URING_OP_SUPPORTED;
+    try t.expectEqual(@as(?linux.IORING_OP, null), missingOp(&probe, .{ .zero_copy = true }));
+    // A missing core opcode is reported whatever the configuration needs.
+    probe.ops[@backingInt(linux.IORING_OP.RECV)].flags = 0;
+    try t.expectEqual(@as(?linux.IORING_OP, .RECV), missingOp(&probe, .{}));
+    try t.expectEqual(@as(?linux.IORING_OP, .RECV), missingOp(&probe, .{ .zero_copy = true }));
+}
+
+test "a refused io_uring_register or io_uring_enter keeps its cause" {
+    const t = std.testing;
+    try t.expectEqual(error.IoUringBlocked, classify(.PERM));
+    try t.expectEqual(error.IoUringBlocked, classify(.ACCES));
+    try t.expectEqual(error.IoUringMissing, classify(.NOSYS));
+    try t.expectEqual(error.KernelTooOld, classify(.INVAL));
+    try t.expectEqual(error.IoUringSetupFailed, classify(.NOMEM));
+    try t.expectEqual(error.IoUringSetupFailed, classify(.INTR));
+}
+
+test "the test kernel has every core kernel feature, and zero-copy" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    checkKernel() catch |e| switch (e) {
+    checkKernel(.{ .zero_copy = true }) catch |e| switch (e) {
         // Consistent with the ring fixtures: no io_uring here at all.
         error.IoUringBlocked, error.IoUringMissing => return error.SkipZigTest,
         else => return e,
     };
+}
+
+/// Runs `checkKernel` in a child whose seccomp filter answers EPERM to one
+/// io_uring syscall, and requires the check to refuse with `IoUringBlocked`.
+/// The filter cannot be lifted once installed, hence the child.
+fn expectBlockedUnderSeccomp(denied: linux.SYS) !void {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    // Classic BPF, as seccomp takes it: load the syscall number, compare,
+    // return EPERM for the denied one and allow everything else.
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const filter = [_]SockFilter{
+        .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = BPF_JMP_JEQ_K, .jt = 0, .jf = 1, .k = @intCast(@backingInt(denied)) },
+        .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.PERM)) },
+        .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const prog = SockFprog{ .len = filter.len, .filter = &filter };
+
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.SkipZigTest;
+    if (pid_rc == 0) {
+        const code: i32 = code: {
+            if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) break :code 10;
+            if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &prog)) != .SUCCESS) break :code 11;
+            checkKernel(.{}) catch |e| break :code if (e == error.IoUringBlocked) 0 else 12;
+            break :code 13;
+        };
+        linux.exit_group(code);
+    }
+    var status: i32 = undefined;
+    if (linux.errno(linux.waitpid(@intCast(pid_rc), &status, 0)) != .SUCCESS) return error.TestUnexpectedResult;
+    const st: u32 = @bitCast(status);
+    if (!linux.W.IFEXITED(st)) return error.TestUnexpectedResult;
+    switch (linux.W.EXITSTATUS(st)) {
+        0 => {},
+        10, 11 => return error.SkipZigTest, // no seccomp here
+        12 => return error.TestUnexpectedResult, // refused, but not as blocked
+        else => return error.TestUnexpectedResult, // passed despite the filter
+    }
+}
+
+test "a seccomp filter on io_uring_setup is refused as blocked" {
+    try expectBlockedUnderSeccomp(.io_uring_setup);
+}
+
+test "a seccomp filter on io_uring_register is refused as blocked, not as an old kernel" {
+    try expectBlockedUnderSeccomp(.io_uring_register);
+}
+
+test "a seccomp filter on io_uring_enter is refused before any worker starts" {
+    try expectBlockedUnderSeccomp(.io_uring_enter);
 }
 
 // ---------------------------------------------------------------------------

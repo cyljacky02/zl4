@@ -248,13 +248,18 @@ zl4 supports Linux **6.12** and newer, and recommends **6.18.60** or newer
 (ADR-0027). CI runs the full test suite on both, and performance is measured on
 the recommended kernel.
 
-At startup zl4 checks what the kernel's io_uring can do; it does not read the
-version string.
+At startup, before any worker exists, zl4 checks what the kernel's io_uring can
+do; it does not read the version string. It sets up a ring with the flags every
+worker ring uses, lists the opcodes, and submits one NOP and waits for it, so a
+policy that refuses `io_uring_enter` or `io_uring_register` is caught there too.
 
-- If a core feature is missing, zl4 refuses to start and says which one.
-- If the kernel is older than 6.12 but has every core feature (for example a
-  vendor kernel with backports), zl4 starts and logs that the kernel is
-  unsupported.
+- If a core kernel feature is missing, or io_uring is refused, zl4 refuses to
+  start and says which one, with the errno and the fix.
+- If an optional kernel feature a knob turns on is missing, zl4 refuses to
+  start and names the knob.
+- If the kernel is older than 6.12 but has every core kernel feature (for
+  example a vendor kernel with backports), zl4 starts and logs that the kernel
+  is unsupported.
 
 | Feature | Since | Kind |
 |---|---|---|
@@ -267,10 +272,10 @@ version string.
 | `recv_bundle`: `IORING_RECVSEND_BUNDLE` | 6.10 | optional |
 | `napi_tracking static`: `IO_URING_NAPI_TRACKING_STATIC` | 6.13 | optional |
 
-Core features are used unconditionally, so the code needs 6.1 at the very
-least. An optional feature is used only when its knob is on. If the kernel
-cannot provide it, zl4 refuses the knob at startup; it never ignores it
-silently. Defaults do not depend on the kernel.
+Core kernel features are used unconditionally, so the code needs 6.1 at the
+very least. An optional kernel feature is used only when its knob is on. If
+the kernel cannot provide it, zl4 refuses the knob at startup; it never
+ignores it silently. Defaults do not depend on the kernel.
 
 Known issues by version. These are documented, not enforced, because vendor
 kernels backport fixes into older sublevels:
