@@ -596,7 +596,9 @@ connection costs two descriptors, each UDP session one.
 ## Metrics
 
 `GET /metrics` on the `stats` address, Prometheus text format, aggregated
-across workers. Counters worth watching:
+across workers. The endpoint answers one client at a time and gives each at
+most two seconds per read or write, so a client that never sends its request,
+or never reads the answer, cannot hold it (#109). Counters worth watching:
 
 | Metric | Meaning |
 |---|---|
