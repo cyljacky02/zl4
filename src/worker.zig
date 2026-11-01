@@ -58,10 +58,10 @@ pub const UD = packed struct(u64) {
     aux: u16 = 0,
 
     pub inline fn pack(self: UD) u64 {
-        return @bitCast(self);
+        return @backingInt(self);
     }
     pub inline fn unpack(v: u64) UD {
-        return @bitCast(v);
+        return @fromBackingInt(v);
     }
 };
 
@@ -565,7 +565,7 @@ pub const Worker = struct {
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
         const n = if (cfg.workers == 0) sys.cpuCount() else cfg.workers;
-        return @max(16, (cfg.max_conns + n - 1) / n);
+        return @max(16, @divCeil(cfg.max_conns, n));
     }
 
     // -----------------------------------------------------------------------
