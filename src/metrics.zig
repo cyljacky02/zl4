@@ -474,6 +474,13 @@ pub const Server = struct {
     addr: sys.Addr,
     stop: *std.atomic.Value(bool),
     fd: sys.fd_t = -1,
+    /// Bound on each blocking read and write on a client's socket. One thread
+    /// serves one client at a time, and `main` joins it at shutdown, so a
+    /// client that connects and sends nothing, or stops reading, may cost it
+    /// this much per call and no more. Unbounded, one such client stalled
+    /// every later scrape and kept the process from exiting after SIGTERM
+    /// (#109).
+    client_timeout_ms: u32 = 2000,
 
     pub fn run(self: *Server) void {
         self.fd = sys.makeListener(self.addr, .{
@@ -489,7 +496,11 @@ pub const Server = struct {
 
         var addr_buf: [64]u8 = undefined;
         sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+        self.serve();
+    }
 
+    /// Answers clients on the bound `fd` until `stop` is set.
+    fn serve(self: *Server) void {
         var body: [64 * 1024]u8 = undefined;
         var head: [256]u8 = undefined;
 
@@ -502,8 +513,10 @@ pub const Server = struct {
             if (linux.errno(rc) != .SUCCESS) continue;
             const cfd: sys.fd_t = @intCast(rc);
             defer sys.closeFd(cfd);
+            if (!boundIo(cfd, self.client_timeout_ms)) continue;
 
             // Drain (and ignore) the request line; we only serve one document.
+            // A client that sends nothing gets it after one timeout.
             var scratch: [1024]u8 = undefined;
             _ = linux.read(cfd, &scratch, scratch.len);
 
@@ -514,6 +527,21 @@ pub const Server = struct {
         }
     }
 };
+
+/// Bounds every blocking read and write on `fd` to `ms` milliseconds
+/// (`SO_RCVTIMEO`, `SO_SNDTIMEO`). A call that runs out fails with EAGAIN,
+/// which `Server.serve`'s drain ignores and `sys.writeAll` stops on. False if
+/// the kernel refuses either option; the caller then drops the client rather
+/// than serve it unbounded.
+fn boundIo(fd: sys.fd_t, ms: u32) bool {
+    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = (ms % 1000) * 1000 };
+    const bytes: [*]const u8 = @ptrCast(&tv);
+    for ([_]u32{ linux.SO.RCVTIMEO, linux.SO.SNDTIMEO }) |opt| {
+        const rc = linux.setsockopt(fd, sys.SOL_SOCKET, opt, bytes, @sizeOf(linux.timeval));
+        if (linux.errno(rc) != .SUCCESS) return false;
+    }
+    return true;
+}
 
 test "Stats stays a whole number of cache lines" {
     // `_pad` is hand-computed from the field count, so adding a counter without
@@ -668,4 +696,65 @@ test "stale counters stay distinct series; per-worker conns_active agrees with t
     try std.testing.expect(std.mem.find(u8, out, "zl4_conns_active 5\n") != null);
     try std.testing.expect(std.mem.find(u8, out, "zl4_worker_conns_active{worker=\"0\"} 4\n") != null);
     try std.testing.expect(std.mem.find(u8, out, "zl4_worker_conns_active{worker=\"1\"} 1\n") != null);
+}
+
+test "stats endpoint: a silent client neither stalls a scrape nor holds the thread" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    // As in `main`: a write to a closed client fails with EPIPE, not a kill.
+    sys.ignoreSigpipe();
+
+    var workers = [_]Stats{.{}};
+    workers[0].conns_accepted.add(3);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 100 };
+
+    // A loopback listener on a free port, where `run` would bind `addr`.
+    const ok = linux.E.SUCCESS;
+    const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(ok, linux.errno(lrc));
+    server.fd = @intCast(lrc);
+    defer sys.closeFd(server.fd);
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+    try std.testing.expectEqual(ok, linux.errno(linux.bind(server.fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+    var salen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try std.testing.expectEqual(ok, linux.errno(linux.getsockname(server.fd, @ptrCast(&sa), &salen)));
+    try std.testing.expectEqual(ok, linux.errno(linux.listen(server.fd, 16)));
+
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+
+    // Connected first and silent throughout, so it is accepted first. Its
+    // close runs before the join, which releases even an unbounded server:
+    // a failure below fails the test instead of hanging the suite.
+    const silent = try testClient(&sa);
+    defer sys.closeFd(silent);
+    // The scrape waits at most 20x the server's bound.
+    const scraper = try testClient(&sa);
+    defer sys.closeFd(scraper);
+    try std.testing.expect(boundIo(scraper, 2000));
+    sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
+    var got: [64 * 1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const rc = linux.read(scraper, got[n..].ptr, got.len - n);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    const out = got[0..n];
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_accepted 3\n") != null);
+}
+
+/// A blocking TCP connection to `sa`, for the stats endpoint test.
+fn testClient(sa: *const linux.sockaddr.in) !sys.fd_t {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: sys.fd_t = @intCast(rc);
+    errdefer sys.closeFd(fd);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(fd, sa, @sizeOf(linux.sockaddr.in))));
+    return fd;
 }
