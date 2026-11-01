@@ -12,7 +12,9 @@ const wrk = @import("worker.zig");
 const linux = sys.linux;
 const posix = sys.posix;
 
-const VERSION = "zl4 1.0.0";
+const build_options = @import("build_options");
+/// From build.zig (#110); the option sets test.yml writes itself carry none.
+const VERSION = "zl4 " ++ if (@hasDecl(build_options, "version")) build_options.version else "unversioned";
 
 const USAGE =
     \\zl4 — layer 4 (TCP/UDP) reverse proxy

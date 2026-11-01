@@ -1,6 +1,6 @@
 .{
     .name = .zl4,
-    .version = "1.0.0",
+    .version = "1.0.0-beta.1",
     .fingerprint = 0x4edbe48a60023f29,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

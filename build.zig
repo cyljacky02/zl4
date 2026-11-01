@@ -29,6 +29,17 @@ pub fn build(b: *std.Build) void {
     exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
     exe_options.addOption(u24, "evidence_events", evidence_events);
     exe_options.addOption(bool, "zc_slot_used_mask", zc_slot_used_mask);
+    // What `zl4 -V` and the startup line print: build.zig.zon's version, the
+    // commit, then each build option or optimize mode that differs from
+    // `zig build --release`, spelled as the flag that reproduces it, so a
+    // report names the binary behind it (#110).
+    const commit = b.option([]const u8, "commit", "Commit the version string names (default: the checkout's HEAD)") orelse gitHead(b);
+    var version: []const u8 = b.fmt("{s} ({s})", .{ @import("build.zig.zon").version, commit });
+    if (experimental_zc_slots != 4) version = b.fmt("{s} -Dexperimental-zc-slots={d}", .{ version, experimental_zc_slots });
+    if (evidence_events != 0) version = b.fmt("{s} -Devidence-events={d}", .{ version, evidence_events });
+    if (zc_slot_used_mask) version = b.fmt("{s} -Dzc-slot-used-mask", .{version});
+    if (optimize != .fast) version = b.fmt("{s} -Doptimize={t}", .{ version, optimize });
+    exe_options.addOption([]const u8, "version", version);
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -145,4 +156,20 @@ pub fn build(b: *std.Build) void {
         test_compile_step.dependOn(&mask_tests.step);
         test_step.dependOn(&b.addRunArtifact(mask_tests).step);
     }
+}
+
+/// The checkout's HEAD, abbreviated, with `-dirty` when tracked files differ
+/// from it; "unknown commit" without git or a repository (a source archive,
+/// say). Zig 0.17 caches the configure phase and cannot see the commit move,
+/// so reading it makes every `zig build` re-run this script, a fraction of a
+/// second each time. `-Dcommit` skips both. `--no-optional-locks` keeps git
+/// from taking the index lock a concurrent git command may want.
+fn gitHead(b: *std.Build) []const u8 {
+    b.graph.poisonCache();
+    const root = b.root.toString(b.allocator) catch return "unknown commit";
+    const argv = [_][]const u8{ "git", "-C", root, "--no-optional-locks", "describe", "--always", "--dirty", "--abbrev=12", "--exclude=*" };
+    return switch (b.runFallible(&argv, .{ .stderr_behavior = .ignore })) {
+        .success => |out| std.mem.trim(u8, out, " \r\n"),
+        else => "unknown commit",
+    };
 }
