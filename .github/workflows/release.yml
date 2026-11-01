@@ -150,8 +150,13 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
 
-      # A draft, so nothing is public until a person publishes it. If a
-      # release for the tag already exists this fails rather than touch it.
+      - name: Draft release self-test
+        shell: bash
+        run: bash .github/release-draft-test.sh
+
+      # A draft, so nothing is public until a person publishes it. If any
+      # release already names the tag, draft or published, this fails rather
+      # than touch it (release-draft.sh).
       - name: Draft release
         if: github.ref_type == 'tag'
         shell: bash
@@ -161,10 +166,5 @@ jobs:
           NOTES: ${{ steps.meta.outputs.notes }}
           NAME: ${{ steps.meta.outputs.name }}
         run: |
-          set -euo pipefail
-          flags=(--draft --verify-tag --title "zl4 $VERSION" --notes-file "$NOTES")
-          case $VERSION in
-            *-*) flags+=(--prerelease) ;;
-          esac
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+          bash .github/release-draft.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$VERSION" "$NOTES" \
             "dist/$NAME.tar.gz" dist/SHA256SUMS
