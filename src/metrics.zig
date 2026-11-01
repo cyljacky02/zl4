@@ -516,9 +516,12 @@ pub const Server = struct {
             if (!boundIo(cfd, self.client_timeout_ms)) continue;
 
             // Drain (and ignore) the request line; we only serve one document.
-            // A client that sends nothing gets it after one timeout.
+            // A client that sends nothing gets it after one timeout. Under
+            // SO_RCVTIMEO a signal handler fails the read with EINTR rather
+            // than restart it (signal(7)); answering then could close the
+            // socket before the request arrives, which resets the client.
             var scratch: [1024]u8 = undefined;
-            _ = linux.read(cfd, &scratch, scratch.len);
+            while (linux.errno(linux.read(cfd, &scratch, scratch.len)) == .INTR) {}
 
             const payload = render(self.reg, &body);
             const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
@@ -737,12 +740,24 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     defer sys.closeFd(scraper);
     try std.testing.expect(boundIo(scraper, 2000));
     sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
+    // After the rest of the suite, this thread's read fails with EINTR two to
+    // four times in its first 3 ms, and never when the test runs alone: state
+    // an earlier test leaves, most likely io_uring task work for this thread's
+    // rings. A read under SO_RCVTIMEO is not restarted (signal(7)), so retry
+    // it, as a client would, within an overall deadline.
     var got: [64 * 1024]u8 = undefined;
     var n: usize = 0;
-    while (n < got.len) {
+    const deadline = sys.nowMs() + 2000;
+    while (n < got.len and sys.nowMs() < deadline) {
         const rc = linux.read(scraper, got[n..].ptr, got.len - n);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-        n += rc;
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                n += rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
     }
     const out = got[0..n];
     try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
