@@ -1,0 +1,167 @@
+name: release
+
+# The release archive for a version tag, attached to a draft GitHub release
+# that a person reviews and publishes. docs/releases/README.md is the
+# procedure. Dispatched on a branch it is a dry run: the same tests, build and
+# archive, kept as a workflow artifact, and no release.
+#
+# A release ships only what is tested (ADR-0027: supported means tested):
+# - test.yml's six lanes must pass on the commit first;
+# - the binary is x86_64-linux, the one architecture test.yml runs, built for
+#   the baseline x86_64 CPU rather than the runner's, so it runs on any
+#   x86_64 host;
+# - every build option is at its default. The eight-slot layout and the
+#   evidence builds are not production configurations (ADR-0026), and the
+#   `zl4 -V` check below fails if any non-default option reached the binary.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+          use-cache: false
+
+      # The tag must name build.zig.zon's version, and the version must have
+      # its notes. A dry run checks the notes only.
+      - name: Version, tag and notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^[[:space:]]*\.version = "([^"]+)",[[:space:]]*$/\1/p' build.zig.zon)
+          if [ -z "$version" ]; then
+            echo '::error::build.zig.zon has no .version'
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not name build.zig.zon's version, $version"
+            exit 1
+          fi
+          notes=docs/releases/$version.md
+          if [ ! -f "$notes" ]; then
+            echo "::error::$notes is missing"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "notes=$notes"
+            echo "commit=$(git rev-parse --short=12 HEAD)"
+            echo "name=zl4-$version-x86_64-linux"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        env:
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: zig build --release -Dtarget=x86_64-linux -Dcpu=baseline -Dcommit="$COMMIT"
+
+      # Exactly the version and the commit: any non-default build option or
+      # optimize mode would follow them (build.zig).
+      - name: The binary is static and names only its version and commit
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          file zig-out/bin/zl4
+          if ! file zig-out/bin/zl4 | grep -q 'statically linked'; then
+            echo '::error::zig-out/bin/zl4 is not statically linked'
+            exit 1
+          fi
+          got=$(zig-out/bin/zl4 -V)
+          want="zl4 $VERSION ($COMMIT)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::zl4 -V printed '$got', expected '$want'"
+            exit 1
+          fi
+          echo "$got"
+
+      # The check above trusts the identity to show a difference, so it is
+      # checked too: a debug, eight-slot, x86_64_v2 build must name all three,
+      # in build.zig's order.
+      - name: A non-release build names what differs
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          zig build -Drelease=false -Dexperimental-zc-slots=8 -Dtarget=x86_64-linux \
+            -Dcpu=x86_64_v2 -Dcommit="$COMMIT" --prefix "$RUNNER_TEMP/identity"
+          got=$("$RUNNER_TEMP/identity/bin/zl4" -V)
+          want="zl4 $VERSION ($COMMIT) -Dexperimental-zc-slots=8 -Drelease=false -Dcpu=x86_64_v2"
+          if [ "$got" != "$want" ]; then
+            echo "::error::zl4 -V printed '$got', expected '$want'"
+            exit 1
+          fi
+          echo "$got"
+
+      # Reproducible from the commit: fixed entry order, owner, modes and
+      # mtime (the commit's), and no name or timestamp in the gzip header.
+      - name: Archive
+        shell: bash
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/$NAME"
+          install -m 0755 zig-out/bin/zl4 "dist/$NAME/zl4"
+          install -m 0644 LICENSE zl4.conf.example README.md "dist/$NAME/"
+          install -m 0644 "$NOTES" "dist/$NAME/RELEASE-NOTES.md"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$(git log -1 --format=%ct)" -cf - "$NAME" \
+            | gzip -9n > "dist/$NAME.tar.gz"
+          (cd dist && sha256sum "$NAME.tar.gz" > SHA256SUMS)
+          tar -tvzf "dist/$NAME.tar.gz"
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Draft release self-test
+        shell: bash
+        run: bash .github/release-draft-test.sh
+
+      # A draft, so nothing is public until a person publishes it. If any
+      # release already names the tag, draft or published, this fails rather
+      # than touch it (release-draft.sh).
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+          NAME: ${{ steps.meta.outputs.name }}
+        run: |
+          bash .github/release-draft.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$VERSION" "$NOTES" \
+            "dist/$NAME.tar.gz" dist/SHA256SUMS

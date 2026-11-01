@@ -29,6 +29,23 @@ Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
   -V, --version
 ```
 
+`-V` prints the version from `build.zig.zon`, the commit the binary was built
+from, and every setting that differs from a release build, written as the flag
+that reproduces it. A release build is `zig build --release -Dtarget=x86_64-linux
+-Dcpu=baseline` with every other option at its default, and prints only
+`zl4 1.0.0-beta.1 (326ad8c36427)`. A native build adds the host's `-Dtarget` and
+`-Dcpu`; a modified debug build of the experimental layout prints, for example,
+`zl4 1.0.0-beta.1 (326ad8c36427-dirty) -Dexperimental-zc-slots=8
+-Drelease=false -Dcpu=x86_64_v3`. The startup log line begins with the same
+string. The commit comes from `git describe`, which makes each
+`zig build` re-run `build.zig` instead of reusing its cached configuration;
+`-Dcommit=<id>` names the commit instead and skips both, and outside a git
+checkout the binary says `unknown commit`.
+
+Tagged releases are x86_64-linux archives on the repository's GitHub releases;
+[`docs/releases/`](docs/releases/) has each version's notes and how a release
+is cut.
+
 `zig build test` runs the unit tests.
 
 While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
@@ -896,3 +913,7 @@ both addresses, destination port — decoded by an independent receiver
 rather than zl4's own encoder. IPv6 UDP, v6 `hash` balancing and PROXY v1's
 v6 form remain unit-tested only. There is no epoll fallback and no runtime
 configuration reload.
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE).
