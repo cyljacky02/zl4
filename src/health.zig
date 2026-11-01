@@ -13,9 +13,9 @@ const wrk = @import("worker.zig");
 
 const linux = sys.linux;
 
-const POLLOUT: i16 = 0x0004;
-const POLLERR: i16 = 0x0008;
-const POLLHUP: i16 = 0x0010;
+const POLLOUT: i16 = linux.POLL.OUT;
+const POLLERR: i16 = linux.POLL.ERR;
+const POLLHUP: i16 = linux.POLL.HUP;
 const MAX_BATCH = 256;
 
 pub const Checker = struct {

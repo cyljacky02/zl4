@@ -29,7 +29,7 @@ const NILB = bufring.NIL;
 /// flow control, so the only honest response to a backlog is to drop.
 const MAX_INFLIGHT: u16 = 64;
 
-const MSG_TRUNC: u32 = 0x20;
+const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
 
@@ -153,7 +153,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     if (!wrk.hasMore(cqe)) l.armed = false;
 
     if (cqe.res <= 0) {
-        if (cqe.res < 0) switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
+        if (cqe.res < 0) switch (cqe.err()) {
             .NOBUFS => w.stats.buf_exhausted.inc(),
             .CANCELED, .INTR => {},
             else => w.stats.io_errors.inc(),
@@ -359,7 +359,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
             dropBuffer(w, bid);
         }
     } else if (cqe.res < 0) {
-        switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
+        switch (cqe.err()) {
             .NOBUFS => w.stats.buf_exhausted.inc(),
             .CANCELED, .INTR => {},
             // ECONNREFUSED on a connected UDP socket means an ICMP port
@@ -385,7 +385,7 @@ fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
     if (bid != 0xFFFF) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
     if (cqe.res < 0) {
-        switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
+        switch (cqe.err()) {
             .CANCELED => {},
             // A datagram lost to a signal is a shed datagram like any
             // other: UDP's honest answer is to count it, not retry (#30).

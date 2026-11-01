@@ -58,16 +58,16 @@ pub const UD = packed struct(u64) {
     aux: u16 = 0,
 
     pub inline fn pack(self: UD) u64 {
-        return @bitCast(self);
+        return @backingInt(self);
     }
     pub inline fn unpack(v: u64) UD {
-        return @bitCast(v);
+        return @fromBackingInt(v);
     }
 };
 
-pub const SHUT_WR: u32 = 1;
-pub const SHUT_RDWR: i32 = 2;
-pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const SHUT_WR: u32 = linux.SHUT.WR;
+pub const SHUT_RDWR: i32 = linux.SHUT.RDWR;
+pub const MSG_NOSIGNAL: u32 = linux.MSG.NOSIGNAL;
 
 pub inline fn hasMore(cqe: linux.io_uring_cqe) bool {
     return (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
@@ -565,7 +565,7 @@ pub const Worker = struct {
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
         const n = if (cfg.workers == 0) sys.cpuCount() else cfg.workers;
-        return @max(16, (cfg.max_conns + n - 1) / n);
+        return @max(16, @divCeil(cfg.max_conns, n));
     }
 
     // -----------------------------------------------------------------------
@@ -918,7 +918,7 @@ pub const Worker = struct {
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
-        } else switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
+        } else switch (cqe.err()) {
             .CANCELED, .INTR => {},
             .MFILE, .NFILE, .NOMEM => {
                 self.stats.conns_rejected.inc();

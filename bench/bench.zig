@@ -228,10 +228,10 @@ fn epollMod(ep: i32, fd: i32, events: u32, data: u64) void {
     _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, fd, &ev);
 }
 
-const EPOLLIN: u32 = 0x001;
-const EPOLLOUT: u32 = 0x004;
-const EPOLLERR: u32 = 0x008;
-const EPOLLHUP: u32 = 0x010;
+const EPOLLIN: u32 = linux.EPOLL.IN;
+const EPOLLOUT: u32 = linux.EPOLL.OUT;
+const EPOLLERR: u32 = linux.EPOLL.ERR;
+const EPOLLHUP: u32 = linux.EPOLL.HUP;
 
 // ---------------------------------------------------------------------------
 // echo server (the backend under every proxy)
@@ -1422,7 +1422,7 @@ fn runZcSlots(port: u16, bursts: usize) void {
         prefill, burst, bursts, effective_rcvbuf, effective_clamp,
     });
 
-    const linger = extern struct { onoff: i32, linger: i32 }{ .onoff = 1, .linger = 0 };
+    const linger = linux.linger{ .onoff = 1, .linger = 0 };
     _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.LINGER, @ptrCast(&linger), @sizeOf(@TypeOf(linger)));
 }
 
@@ -1578,7 +1578,7 @@ fn runSlowread(port: u16, nconns: usize, total: usize, stall_ms: u64, end: End, 
                     rearm(ep, c, i, total);
                 },
                 .rst => {
-                    const lg = extern struct { onoff: i32, linger: i32 }{ .onoff = 1, .linger = 0 };
+                    const lg = linux.linger{ .onoff = 1, .linger = 0 };
                     _ = linux.setsockopt(c.fd, linux.SOL.SOCKET, linux.SO.LINGER, @ptrCast(&lg), @sizeOf(@TypeOf(lg)));
                     _ = linux.close(c.fd);
                     c.fd = -1;
