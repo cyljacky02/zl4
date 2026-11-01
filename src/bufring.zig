@@ -207,8 +207,9 @@ pub const BufRing = struct {
     /// ring order, each contributing up to its published length, until
     /// `total` bytes are covered — the kernel's own `io_bundle_nbufs`
     /// arithmetic. Lengths are read back from the ring entries rather than
-    /// assumed uniform because kernels through 6.17.y write truncated
-    /// lengths back into the shared ring (semantics research doc, §1); a
+    /// assumed uniform because kernels through v7.0 write truncated lengths
+    /// back into the shared ring (semantics research doc, §1; removed in 7.1
+    /// by `70f4886bcbb9`, backported to 6.12.94, 6.18.36 and 7.0.13); a
     /// released buffer is republished at full size, which also heals any
     /// entry shrunk that way.
     ///

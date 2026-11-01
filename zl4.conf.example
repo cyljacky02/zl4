@@ -33,7 +33,7 @@ max_conns      262144        # global cap, divided evenly across workers
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer
 sq_entries     4096          # io_uring submission queue depth per worker
-# io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.8+): a worker with
+# io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.9+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it
 # sleeps on the interrupt. CPU for latency; measured 2026-08-31 over
 # virtio-net: it costs 23-29% of per-core efficiency at 50/100/200 us and buys
@@ -43,10 +43,12 @@ sq_entries     4096          # io_uring submission queue depth per worker
 # napi_defer_hard_irqs and gro_flush_timeout set. See "Tuning" in the README.
 # `napi_tracking static` (Linux 6.13+) makes the worker register its sockets'
 # RX-queue ids itself (probed on each TCP accept/connect; UDP teaches it
-# nothing) instead of the kernel re-learning them on every poll arm with a
-# 60 s expiry: same poll, fixed polled set. Fails at startup on older
-# kernels rather than falling back. Measured equal to dynamic on tail and
-# CPU (2026-09-03, issue #47); the recommended mode when the kernel allows it.
+# nothing) instead of the kernel re-learning them on every poll arm (whose
+# 60 s expiry works only from 6.12.115, 6.18.60 and 7.2.14): same poll, fixed
+# polled set. Fails at startup on older kernels rather than falling back.
+# Measured equal to dynamic on tail and CPU (2026-09-03, issue #47); the
+# recommended mode when the kernel allows it.
+# The default stays dynamic: static needs 6.13, above the 6.12 floor.
 # napi_busy_poll         50us
 # napi_prefer_busy_poll  off
 # napi_tracking          dynamic

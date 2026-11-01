@@ -117,7 +117,7 @@ pub const Config = struct {
     buffer_size: u32 = 32 * 1024,
     sq_entries: u16 = 4096,
     tick_ms: u32 = 250,
-    /// `IORING_REGISTER_NAPI`, Linux 6.8+: with nothing to complete, a worker's
+    /// `IORING_REGISTER_NAPI`, Linux 6.9+: with nothing to complete, a worker's
     /// `io_uring_enter` spends up to this many microseconds polling the NIC
     /// queues its sockets were last seen on before it sleeps on the interrupt.
     /// CPU for latency. 0 is off, and off is the default because measured
@@ -131,19 +131,22 @@ pub const Config = struct {
     /// net/core/dev.c); with either at zero it changes nothing.
     napi_prefer_busy_poll: bool = false,
     /// With `napi_busy_poll`: who maintains the list of NAPI instances the
-    /// busy poll visits. `dynamic` (Linux 6.8, the default) has the kernel
-    /// re-learn an id on every poll arm and expire it after 60 s unseen, so
-    /// the polled set depends on traffic history. `static`
+    /// busy poll visits. `dynamic` (Linux 6.9, the default) has the kernel
+    /// re-learn an id on every poll arm, so the polled set depends on traffic
+    /// history. Ids are meant to expire after 60 s unseen, but before
+    /// `9c151648780d` (6.12.115, 6.18.60, 7.2.14) they never did. `static`
     /// (`IO_URING_NAPI_TRACKING_STATIC`, Linux 6.13) has the worker register
     /// ids itself — probed with `SO_INCOMING_NAPI_ID` on every accept and
     /// upstream connect — and the poll loop itself is identical. On a
     /// pre-6.13 kernel startup fails loudly rather than falling back
-    /// silently (issue #47).
+    /// silently (issue #47). The default stays `dynamic`: `static` needs
+    /// 6.13, above the 6.12 floor, and defaults do not depend on the kernel
+    /// (ADR-0027).
     napi_tracking: NapiTracking = .dynamic,
     /// `IORING_RECVSEND_BUNDLE` (Linux 6.10) on the TCP multishot receives:
     /// one completion may span multiple provided buffers — one recvmsg call
     /// and one CQE where the current path pays one per 32 KiB buffer. Off by
-    /// default until measured (issue #43); on a kernel without
+    /// default, as measured in ADR-0020; on a kernel without
     /// `IORING_FEAT_RECVSEND_BUNDLE` startup fails loudly rather than
     /// falling back silently.
     recv_bundle: bool = false,

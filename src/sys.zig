@@ -936,18 +936,20 @@ pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 // io_uring NAPI busy polling
 // ---------------------------------------------------------------------------
 
-/// `IORING_REGISTER_NAPI` (Linux 6.8+). Once registered, a wait on the ring
+/// `IORING_REGISTER_NAPI` (Linux 6.9+). Once registered, a wait on the ring
 /// with nothing to complete spends up to `usecs` polling the NAPI instances
 /// the ring's sockets were last seen on — the id is read from `sk->sk_napi_id`
 /// whenever a request arms poll, so a multishot receive keeps it fresh — before
 /// it sleeps on the interrupt (`__io_napi_busy_loop`, io_uring/napi.c; the
-/// budget is `busy_poll_to * NSEC_PER_USEC`, capped by any wait timeout, and
-/// an id goes stale after 60 s unseen). `prefer` asks the busy loop to leave a
+/// budget is `busy_poll_to * NSEC_PER_USEC`, capped by any wait timeout and,
+/// from 6.12.114/6.18.33/7.0.10, silently at 10 ms; an id is meant to go stale
+/// after 60 s unseen, which it does only from 6.12.115/6.18.60/7.2.14,
+/// `9c151648780d`). `prefer` asks the busy loop to leave a
 /// polled queue's interrupt masked and re-arm it from `gro_flush_timeout`,
 /// which `busy_poll_stop` (net/core/dev.c) only does when the device's
 /// `napi_defer_hard_irqs` and `gro_flush_timeout` are both set.
 ///
-/// EINVAL from a kernel before 6.8 or an IOPOLL ring; EOPNOTSUPP from a kernel
+/// EINVAL from a kernel before 6.9 or an IOPOLL ring; EOPNOTSUPP from a kernel
 /// built without CONFIG_NET_RX_BUSY_POLL (the stubs in io_uring/napi.h). One
 /// quirk the test below leans on: the call writes the ring's PREVIOUS setting
 /// back into the struct it was given.
@@ -959,9 +961,9 @@ pub fn registerNapi(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
 }
 
 /// The 6.13 `struct io_uring_napi`: `opcode` and `op_param` overlay bytes
-/// every 6.8–6.12 kernel requires to be zero, so a static-mode call on an
+/// every 6.9–6.12 kernel requires to be zero, so a static-mode call on an
 /// older kernel is a clean -EINVAL, never a misread. std still carries the
-/// 6.8 layout (pad[3] + resv), hence this local definition — same 16 bytes
+/// 6.9 layout (pad[3] + resv), hence this local definition — same 16 bytes
 /// (include/uapi/linux/io_uring.h, v6.13; verified unchanged through
 /// master in docs/research/2026-09-02-wait-regions-and-napi-static-tracking.md).
 const io_uring_napi_613 = extern struct {
@@ -1029,7 +1031,7 @@ test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
-    // Probed raw first, so a kernel without the op — EINVAL before 6.8,
+    // Probed raw first, so a kernel without the op — EINVAL before 6.9,
     // EOPNOTSUPP without CONFIG_NET_RX_BUSY_POLL — is a skip rather than an
     // [error] line from `check` in the test output.
     var probe = std.mem.zeroes(linux.io_uring_napi);
@@ -1052,7 +1054,7 @@ test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
 
 test "NAPI static tracking (6.13): mode switch, add/del semantics, read-back" {
     // Issue #47's P1, against the real kernel. Skips where the napi op is
-    // missing entirely (pre-6.8, or no CONFIG_NET_RX_BUSY_POLL) or where
+    // missing entirely (pre-6.9, or no CONFIG_NET_RX_BUSY_POLL) or where
     // static mode is (pre-6.13: the mode value lands in a must-be-zero byte
     // and the whole call is refused, which is also this test pinning the
     // fail-loud downlevel story the config comment promises).
@@ -1068,7 +1070,7 @@ test "NAPI static tracking (6.13): mode switch, add/del semantics, read-back" {
     var reg = io_uring_napi_613{ .busy_poll_to = 50, .opcode = NAPI_REGISTER_OP, .op_param = NAPI_TRACKING_STATIC };
     switch (linux.errno(linux.io_uring_register(ring.fd, .REGISTER_NAPI, &reg, 1))) {
         .SUCCESS => {},
-        .INVAL => return error.SkipZigTest, // 6.8–6.12
+        .INVAL => return error.SkipZigTest, // 6.9–6.12
         else => return error.TestUnexpectedResult,
     }
 

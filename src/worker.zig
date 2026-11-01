@@ -341,7 +341,7 @@ pub const Worker = struct {
         if (cfg.napi_busy_poll_us != 0) {
             switch (cfg.napi_tracking) {
                 .dynamic => sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.8+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
+                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.9+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
                     return e;
                 },
                 .static => {
@@ -438,7 +438,9 @@ pub const Worker = struct {
         params.flags |= linux.IORING_SETUP_CQSIZE;
 
         self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
-            // DEFER_TASKRUN/SINGLE_ISSUER need >= 6.0; retry without them.
+            // Unreachable on a kernel that passed sys.checkKernel at startup
+            // (DEFER_TASKRUN is Linux 6.1; ADR-0027). Removing it is #100:
+            // ADR-0025's evidence layout reserves this second setup attempt.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
             var basic = std.mem.zeroInit(linux.io_uring_params, .{
                 .flags = linux.IORING_SETUP_CLAMP,
