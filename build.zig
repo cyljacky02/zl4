@@ -30,15 +30,29 @@ pub fn build(b: *std.Build) void {
     exe_options.addOption(u24, "evidence_events", evidence_events);
     exe_options.addOption(bool, "zc_slot_used_mask", zc_slot_used_mask);
     // What `zl4 -V` and the startup line print: build.zig.zon's version, the
-    // commit, then each build option or optimize mode that differs from
-    // `zig build --release`, spelled as the flag that reproduces it, so a
-    // report names the binary behind it (#110).
+    // commit, then every setting that differs from a release build, spelled
+    // as the flag that reproduces it, so a report names the binary behind it
+    // (#110). A release build is `zig build --release -Dtarget=x86_64-linux
+    // -Dcpu=baseline` with every option above at its default; release.yml
+    // requires its string to be the version and the commit alone.
     const commit = b.option([]const u8, "commit", "Commit the version string names (default: the checkout's HEAD)") orelse gitHead(b);
     var version: []const u8 = b.fmt("{s} ({s})", .{ @import("build.zig.zon").version, commit });
     if (experimental_zc_slots != 4) version = b.fmt("{s} -Dexperimental-zc-slots={d}", .{ version, experimental_zc_slots });
     if (evidence_events != 0) version = b.fmt("{s} -Devidence-events={d}", .{ version, evidence_events });
     if (zc_slot_used_mask) version = b.fmt("{s} -Dzc-slot-used-mask", .{version});
-    if (optimize != .fast) version = b.fmt("{s} -Doptimize={t}", .{ version, optimize });
+    // A preferred optimize mode leaves `-Drelease` as the only selector, so a
+    // build is fast or, with `-Drelease=false`, debug.
+    if (optimize == .debug) version = b.fmt("{s} -Drelease=false", .{version});
+    // The target and CPU as resolved, so a native build names the host's.
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const release_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux });
+    if (!std.mem.eql(u8, triple, release_target.result.zigTriple(b.allocator) catch @panic("OOM")))
+        version = b.fmt("{s} -Dtarget={s}", .{ version, triple });
+    var baseline = target.result;
+    baseline.cpu = std.Target.Cpu.baseline(target.result.cpu.arch, target.result.os);
+    const cpu = std.Target.Query.fromTarget(&target.result).serializeCpuAlloc(b.allocator) catch @panic("OOM");
+    if (!std.mem.eql(u8, cpu, std.Target.Query.fromTarget(&baseline).serializeCpuAlloc(b.allocator) catch @panic("OOM")))
+        version = b.fmt("{s} -Dcpu={s}", .{ version, cpu });
     exe_options.addOption([]const u8, "version", version);
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

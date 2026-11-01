@@ -30,11 +30,14 @@ Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
 ```
 
 `-V` prints the version from `build.zig.zon`, the commit the binary was built
-from, and every build option that differs from `zig build --release`, written as
-the flag that reproduces it: `zl4 1.0.0-beta.1 (93038b26b65d)` for a release
-build, `zl4 1.0.0-beta.1 (93038b26b65d-dirty) -Dexperimental-zc-slots=8
--Doptimize=debug` for a modified experimental one. The startup log line begins
-with the same string. The commit comes from `git describe`, which makes each
+from, and every setting that differs from a release build, written as the flag
+that reproduces it. A release build is `zig build --release -Dtarget=x86_64-linux
+-Dcpu=baseline` with every other option at its default, and prints only
+`zl4 1.0.0-beta.1 (326ad8c36427)`. A native build adds the host's `-Dtarget` and
+`-Dcpu`; a modified debug build of the experimental layout prints, for example,
+`zl4 1.0.0-beta.1 (326ad8c36427-dirty) -Dexperimental-zc-slots=8
+-Drelease=false -Dcpu=x86_64_v3`. The startup log line begins with the same
+string. The commit comes from `git describe`, which makes each
 `zig build` re-run `build.zig` instead of reusing its cached configuration;
 `-Dcommit=<id>` names the commit instead and skips both, and outside a git
 checkout the binary says `unknown commit`.

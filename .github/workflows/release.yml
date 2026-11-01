@@ -99,6 +99,26 @@ jobs:
           fi
           echo "$got"
 
+      # The check above trusts the identity to show a difference, so it is
+      # checked too: a debug, eight-slot, x86_64_v2 build must name all three,
+      # in build.zig's order.
+      - name: A non-release build names what differs
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          zig build -Drelease=false -Dexperimental-zc-slots=8 -Dtarget=x86_64-linux \
+            -Dcpu=x86_64_v2 -Dcommit="$COMMIT" --prefix "$RUNNER_TEMP/identity"
+          got=$("$RUNNER_TEMP/identity/bin/zl4" -V)
+          want="zl4 $VERSION ($COMMIT) -Dexperimental-zc-slots=8 -Drelease=false -Dcpu=x86_64_v2"
+          if [ "$got" != "$want" ]; then
+            echo "::error::zl4 -V printed '$got', expected '$want'"
+            exit 1
+          fi
+          echo "$got"
+
       # Reproducible from the commit: fixed entry order, owner, modes and
       # mtime (the commit's), and no name or timestamp in the gzip header.
       - name: Archive
