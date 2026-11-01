@@ -1064,6 +1064,8 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             // idle reap (#30).
             .INTR => kick(w, ci, dir),
             .INVAL => if (slot < ZC_SLOTS and d.flags.zc_reported) {
+                // Unreachable at the 6.12 floor (ADR-0027). Removing it is #100:
+                // payoff-contract gate E3 reads zc_unreported.
                 // IORING_SEND_ZC_REPORT_USAGE is Linux 6.2: an older kernel
                 // rejects the SQE at prep, so no bytes moved and the backlog
                 // is intact. Every send submitted with the flag in the same

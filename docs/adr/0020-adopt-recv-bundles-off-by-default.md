@@ -139,3 +139,9 @@ invariants zero; ADR-0023 has the rounds — and the splice gap it could
 not close alone closed with the send copy removed: `zerocopy_min 65536` +
 `recv_bundle on` is +20.5% per core over haproxy. The default stays off
 by this ADR's rule; the measured-choice wording stands.)*
+
+**Revalidated 2026-11-01 (#99).** Two corrections, from `docs/research/2026-11-01-kernel-floor-candidates.md` §4.
+- **The write-back lasts longer than this ADR said.** The kernel writes truncated bundle lengths back into the shared ring through v7.0, not "through 6.17.y". `70f4886bcbb9` removed it in 7.1 and was backported to 6.12.94, 6.18.36 and 7.0.13. Ubuntu 26.04's GA 7.0.0-14.14 still writes back; 7.0.0-42.42 does not. The shadow head and walk in `src/bufring.zig` are correct on every version and stay.
+- **A second bundle fix.** `6e773b516150` fixes a 16-bit wrap in the last-buffer check that ends a bundle multishot with `-ENOBUFS` after data was received. It is in 6.12.115, 6.18.60 and 7.2.14, but not in 7.3.1 or Ubuntu's 7.0.0-42.42. The research infers that zl4 rarely reaches it, because the path needs io-wq.
+
+The default stays off: that rests on the measurement above, which ADR-0027 does not reopen.

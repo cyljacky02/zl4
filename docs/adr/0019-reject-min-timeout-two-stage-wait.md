@@ -85,3 +85,5 @@ it does — a 13x CQE cut and double-digit CPU-per-byte savings on bulk,
 where this ADR's 19x enter cut bought nothing. ADR-0020 has the numbers;
 the contrast between the two results is the cleanest evidence yet for
 which per-op costs are real.)*
+
+**`sqpoll` removed, 2026-11-01 (#99, ADR-0027).** `sqpoll` was the other knob whose purpose was to take `io_uring_enter` off the hot path. A kernel thread per ring polls the submission queue, which burns a core per worker. It was never measured, and it never took effect. The kernel refuses `IORING_SETUP_SQPOLL` together with `DEFER_TASKRUN` with EINVAL, so `sqpoll on` always went to the basic-ring retry: it ran without SQPOLL and also lost `SINGLE_ISSUER`, `DEFER_TASKRUN` and `SUBMIT_ALL`. This ADR's measurement says the mechanism buys nothing even when it works: removing 95% of the wait syscalls moved CPU per request by −0.4%. The knob, its `sqpoll_idle` companion and `share_wq` (parsed, never applied) are gone, and a configuration that names them fails as an unknown directive. Bringing SQPOLL back would need a ring mode without `DEFER_TASKRUN`, and a measurement plan.
