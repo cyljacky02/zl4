@@ -130,11 +130,8 @@ jobs:
           set -euo pipefail
           mkdir -p "dist/$NAME"
           install -m 0755 zig-out/bin/zl4 "dist/$NAME/zl4"
-          install -m 0644 zl4.conf.example README.md "dist/$NAME/"
+          install -m 0644 LICENSE zl4.conf.example README.md "dist/$NAME/"
           install -m 0644 "$NOTES" "dist/$NAME/RELEASE-NOTES.md"
-          if [ -f LICENSE ]; then
-            install -m 0644 LICENSE "dist/$NAME/"
-          fi
           tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -cf - "$NAME" \
             | gzip -9n > "dist/$NAME.tar.gz"

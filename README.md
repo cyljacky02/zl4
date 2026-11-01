@@ -911,3 +911,7 @@ both addresses, destination port — decoded by an independent receiver
 rather than zl4's own encoder. IPv6 UDP, v6 `hash` balancing and PROXY v1's
 v6 form remain unit-tested only. There is no epoll fallback and no runtime
 configuration reload.
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE).

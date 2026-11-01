@@ -32,7 +32,7 @@ A version with a hyphen, such as `1.0.0-beta.2`, is a pre-release.
    pre-release when the version has a hyphen.
 4. Read the draft, then publish it.
 
-The archive holds `zl4`, `zl4.conf.example`, `README.md` and the notes, plus
-`LICENSE` once the repository has one. `zl4` is a static x86_64-linux
+The archive holds `zl4`, `LICENSE` (Apache-2.0), `zl4.conf.example`,
+`README.md` and the notes. `zl4` is a static x86_64-linux
 executable for the baseline x86_64 CPU, built with every build option at its
 default, so `zl4 -V` prints only the version and the commit.
