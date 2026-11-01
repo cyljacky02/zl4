@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Self-test for skip-check.sh: synthetic direct-run logs that it must accept
-# or reject. Run by test.yml on the runner lanes; no Zig involved.
+# or reject. Run by test.yml on the runner lanes; no Zig involved. test.yml
+# runs it a second time with SKIP_CHECK_TEST_CANARY=1, which adds a case
+# whose expectation is wrong, and requires that run to fail on that case
+# alone, so a self-test that cannot fail does not pass unnoticed (#113).
 set -euo pipefail
 export LC_ALL=C
 
@@ -31,7 +34,11 @@ All 4 tests passed.
 EOF
 }
 
-failures=0
+# The names of failing cases go to a file, not a counter: each case is piped
+# into case_, and bash runs the last command of a pipeline in a subshell, so
+# a counter it incremented never reached the check at the end (#113).
+failed="$work/failed"
+: > "$failed"
 case_() { # name, expected exit (0 pass / 1 fail), lane kernel, tests, skipped; log on stdin
   local name=$1 want=$2 kernel=$3 tests=$4 skipped=$5 dir="$work/$1" got=0
   mkdir -p "$dir"
@@ -43,7 +50,7 @@ case_() { # name, expected exit (0 pass / 1 fail), lane kernel, tests, skipped; 
   else
     echo "FAIL $name: exit $got, wanted $want"
     sed 's/^/     /' "$dir/out.txt"
-    failures=$((failures + 1))
+    echo "$name" >> "$failed"
   fi
 }
 
@@ -57,7 +64,12 @@ base_log | sed '0,/evidence only...SKIP/s//evidence only...OK/' | case_ build-di
 base_log | sed 's/^OK$/the test printed this too/' | case_ unrecognised-result 1 6.12.115 8 3
 base_log | case_ totals-differ 1 6.12.115 9 3
 
-if [ "$failures" != 0 ]; then
-  echo "::error::skip-check.sh self-test: $failures case(s) failed"
+# The second self-test run's case: floor-clean's log, expected to fail.
+if [ "${SKIP_CHECK_TEST_CANARY-}" = 1 ]; then
+  base_log | case_ canary 1 6.12.115 8 3
+fi
+
+if [ -s "$failed" ]; then
+  echo "::error::skip-check.sh self-test: $(wc -l < "$failed") case(s) failed: $(paste -sd ' ' "$failed")"
   exit 1
 fi
