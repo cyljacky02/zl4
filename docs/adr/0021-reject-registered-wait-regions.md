@@ -50,3 +50,9 @@ exist to save. If that day comes, the research doc's §1 and §3 carry the
 implementation mechanics: register at setup on the disabled ring, byte
 offsets not indices with both `EXT_ARG` and `EXT_ARG_REG` set, and
 `argsz = 64`.
+
+**Revalidated 2026-11-01 (#99).** Under ADR-0027 the recommended kernel is 6.18.60+, and wait regions (6.13) exist there. Once the rig moves to it (#101), "absent from the rental fleet's 6.12 boxes" stops being a reason. The other reasons decide on their own, and the rejection stands on paper:
+- it optimises an enter path that ADR-0019 measured as worth nothing;
+- it needs a new ring-creation phase;
+- it is permanent for the ring's life;
+- it pins a page per worker.

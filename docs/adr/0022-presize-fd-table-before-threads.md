@@ -146,3 +146,5 @@ tail noise.)*
 before the worker spawn loop; the health and stats threads spawn later
 still. CI run 33721893233 (bench.yml, both columns) logs `fd table presized
 to 18128 descriptors` for the CI conf and its rr/bulk points are unmoved.
+
+**Revalidated 2026-11-01 (#99).** `expand_fdtable()` still calls `synchronize_rcu()` whenever `files->count > 1` (`fs/file.c`, v7.0 L252-265). The function is byte-identical at v6.17, v7.0, v7.3 and current master (`docs/research/2026-11-01-kernel-floor-candidates.md` §7), so the decision holds on every kernel in ADR-0027's range.
