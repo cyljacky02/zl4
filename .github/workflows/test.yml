@@ -3,48 +3,269 @@ name: test
 # Correctness only: proxy layouts/evidence modes, portable evidence, and
 # benchmark unit tests. No validation workloads or product verdict. Dispatch only:
 #   gh workflow run test.yml --ref <branch>
+#
+# Supported means tested (ADR-0027): every lane runs the same steps, on the
+# runner's own kernel and, in KVM guests, on the kernel floor and the
+# recommended kernel. .github/lane.sh runs each test command on the lane's
+# kernel, where Zig compiles for that kernel and then runs.
 
 on:
   workflow_dispatch:
 
 jobs:
   test:
+    name: test (${{ matrix.kernel }}, ${{ matrix.optimize }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The VM lanes took 9-14 minutes on 2026-11-01: they add the VM tooling
+    # and a boot per step, and compile in the guest, slower than here.
+    timeout-minutes: ${{ matrix.kernel == 'runner' && 15 || 25 }}
     strategy:
       fail-fast: false
       matrix:
+        # runner: whatever ubuntu-24.04 boots (7.0.0-1017-azure on
+        # 2026-11-01). The others are kernel.org versions booted in a guest:
+        # the kernel floor at the 6.12 line's latest stable sublevel, and the
+        # recommended kernel. A bump is a one-line change here; the per-line
+        # skip allowlist is on the step "Skips by name against the runner
+        # kernel".
+        kernel: [runner, 6.12.115, 6.18.60]
+        optimize: [debug, fast]
         include:
           - optimize: debug
             release: false
           - optimize: fast
             release: true
+    env:
+      LANE_KERNEL: ${{ matrix.kernel }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.17.0"
+          # Zig 0.17 caches a passing test run: over a restored cache,
+          # `zig build test` reports a suite cached and runs nothing. Every
+          # lane compiles from scratch instead.
+          use-cache: false
+
+      # GitHub-hosted x64 runners expose KVM once a udev rule grants it.
+      # QEMU and virtme-ng's dependencies come from Ubuntu; virtme-ng itself
+      # is one PyPI wheel pinned by hash (Ubuntu 24.04 packages an old
+      # release).
+      - name: KVM, QEMU and virtme-ng
+        if: matrix.kernel != 'runner'
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            ls -l /dev/kvm || true
+            echo '::error::/dev/kvm is not usable on this runner'
+            exit 1
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 busybox-static virtiofsd python3-argcomplete python3-requests python3-venv
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/virtme-ng"
+          echo 'virtme-ng==1.42 --hash=sha256:99589f1f5d74249038fe3c52aad9d3c33cb82a2d9617997511d4489fc709a707' \
+            > "$RUNNER_TEMP/virtme-ng.txt"
+          "$RUNNER_TEMP/virtme-ng/bin/pip" install -q --no-deps --require-hashes -r "$RUNNER_TEMP/virtme-ng.txt"
+          echo "$RUNNER_TEMP/virtme-ng/bin" >> "$GITHUB_PATH"
+
+      # Ubuntu's mainline build of the pinned version: kernel.org's tree
+      # with Ubuntu's generic config, about 190 MB from kernel.ubuntu.com.
+      - name: Kernel cache
+        if: matrix.kernel != 'runner'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/virtme-ng/v${{ matrix.kernel }}
+          key: virtme-ng-mainline-v${{ matrix.kernel }}-amd64
+
+      - name: Kernel
+        if: matrix.kernel != 'runner'
+        shell: bash
+        run: |
+          # A dry run fetches and unpacks the kernel without booting it.
+          vng --run "v$LANE_KERNEL" --dry-run > /dev/null
+          rm -f ~/.cache/virtme-ng/v"$LANE_KERNEL"/amd64/*.deb
+          ls -l ~/.cache/virtme-ng/v"$LANE_KERNEL"/amd64/boot
 
       - name: Toolchain and kernel
         shell: bash
         run: |
+          set -o pipefail
           mkdir -p "$RUNNER_TEMP/correctness"
+          log="$RUNNER_TEMP/correctness/environment.log"
           {
             git rev-parse HEAD
             zig version
-            uname -a
-            id
-            ulimit -l
-            cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || true
-          } | tee "$RUNNER_TEMP/correctness/environment.log"
+            echo "runner: $(uname -r), $(nproc) CPUs, $(free -m | awk '/^Mem:/ {print $2}') MiB"
+            if [ "$LANE_KERNEL" != runner ]; then
+              vng --version
+              qemu-system-x86_64 --version | head -n 1
+            fi
+            .github/lane.sh bash -c '
+              uname -a
+              id
+              echo "root filesystem: $(findmnt -n -o FSTYPE /)"
+              echo "ulimit -l: $(ulimit -l)"
+              echo "io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo absent)"
+              echo "clocksource: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+              for config in /proc/config.gz "/boot/config-$(uname -r)" \
+                  "$HOME/.cache/virtme-ng/v$LANE_KERNEL/amd64/boot/config-$(uname -r)" ""; do
+                if [ -z "$config" ] || [ -r "$config" ]; then break; fi
+              done
+              echo "kernel config: ${config:-not readable}"
+              if [ -n "$config" ]; then
+                zcat -f "$config" | grep -E "^(# )?CONFIG_(IO_URING|NET_RX_BUSY_POLL|BPF_SYSCALL|KVM_GUEST)[= ]" || true
+              fi'
+          } 2>&1 | tee "$log"
+          # What the suites assume of a lane: without it a probe skips or a
+          # ring fails to set up, and the lane would test less than it says.
+          status=0
+          need() {
+            if ! grep -Fxq "$1" "$log"; then
+              echo "::error::lane $LANE_KERNEL: expected '$1'"
+              status=1
+            fi
+          }
+          need 'CONFIG_IO_URING=y'
+          need 'CONFIG_NET_RX_BUSY_POLL=y'
+          need 'CONFIG_BPF_SYSCALL=y'
+          need 'io_uring_disabled: 0'
+          # The runner's user, not root, with the runner's memlock limit.
+          need "ulimit -l: $(ulimit -l)"
+          if grep -q '^uid=0(' "$log"; then
+            echo '::error::lane commands run as root'
+            status=1
+          fi
+          if [ "$LANE_KERNEL" != runner ]; then
+            need 'CONFIG_KVM_GUEST=y'
+            need 'clocksource: kvm-clock'
+          fi
+          exit "$status"
 
       - name: All suites and coverage summary
+        id: all-suites
         shell: bash
         run: |
           set -o pipefail
-          zig build test -Drelease=${{ matrix.release }} --summary all 2>&1 \
-            | tee "$RUNNER_TEMP/correctness/all-suites.log"
+          log="$RUNNER_TEMP/correctness/all-suites.log"
+          .github/lane.sh zig build test -Drelease=${{ matrix.release }} --summary all 2>&1 | tee "$log"
+          if grep -q 'run test.* cached' "$log"; then
+            echo '::error::a suite was reported from cache instead of run on this lane'
+            exit 1
+          fi
+
+      # All suites reports skips in aggregate, intentionally disabled evidence
+      # tests included. A lane may skip more than the runner's kernel only by
+      # allowlisted tests, so the suites All suites built run again directly,
+      # where every test reports by name: on this lane's kernel, and the same
+      # binaries on the runner's (the guest's CPU is the runner's, passed
+      # through). Each test that skips only on the lane must be allowlisted,
+      # and the direct runs must match the build summary.
+      - name: Skips by name against the runner kernel
+        if: steps.all-suites.outcome == 'success'
+        shell: bash
+        env:
+          # Tests that may skip on a VM lane's kernel line, and only there,
+          # because the line predates the kernel feature they probe: one full
+          # test name per line, keyed by major.minor. An entry that does not
+          # skip on its lane fails it. The required fixtures below need none:
+          # static NAPI tracking (6.13), the one optional feature above the
+          # floor, is probed in src/sys.zig, which only All suites runs.
+          SKIP_ALLOW_6_12: |
+            sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back
+        run: |
+          set -o pipefail
+          export LC_ALL=C
+          dir="$RUNNER_TEMP/correctness"
+          # "<suite> <passed> <skipped> <total>" per suite of the build summary.
+          re='run test( ([^ ]+))? ([0-9]+) pass(, ([0-9]+) skip)? \(([0-9]+) total\)'
+          while IFS= read -r line; do
+            if [[ $line =~ $re ]]; then
+              echo "${BASH_REMATCH[2]:-test} ${BASH_REMATCH[3]} ${BASH_REMATCH[5]:-0} ${BASH_REMATCH[6]}"
+            fi
+          done < "$dir/all-suites.log" > "$dir/all-suites-counts.txt"
+          read -r tests skipped < <(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
+
+          # The binaries the lane compiled and All suites ran (not the
+          # objects LLVM leaves beside them).
+          binaries=()
+          cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
+          for binary in "$cache"/o/*/test "$cache"/o/*/test-zc-slots-*; do
+            if [[ $binary != *.o ]] && [ -f "$binary" ] && [ -x "$binary" ]; then
+              binaries+=("$binary")
+            fi
+          done
+          if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
+            echo "::error::${#binaries[@]} test binaries for $(wc -l < "$dir/all-suites-counts.txt") suites: ${binaries[*]}"
+            exit 1
+          fi
+          run_all='status=0; for b; do echo "== $b"; "$b" || status=1; done; exit "$status"'
+          .github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null || {
+            cat "$dir/direct-lane.log"
+            echo '::error::a suite failed when run directly on this lane'
+            exit 1
+          }
+          if [ "$LANE_KERNEL" = runner ]; then
+            cp "$dir/direct-lane.log" "$dir/direct-runner.log"
+          else
+            bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-runner.log" > /dev/null || {
+              cat "$dir/direct-runner.log"
+              echo '::error::a suite failed when run directly on the runner kernel'
+              exit 1
+            }
+          fi
+          # "<binary>\t<test>" for each skip, sorted; "?" where the test's own
+          # output split its name from its SKIP.
+          skips() {
+            awk '/^== / { binary = substr($0, 4); next }
+                 /^[0-9]+\/[0-9]+ .*\.\.\.SKIP$/ { sub(/^[0-9]+\/[0-9]+ /, ""); sub(/\.\.\.SKIP$/, ""); print binary "\t" $0; next }
+                 $0 == "SKIP" { print binary "\t?" }' "$1" | sort
+          }
+          skips "$dir/direct-lane.log" > "$dir/skips-lane.tsv"
+          skips "$dir/direct-runner.log" > "$dir/skips-runner.tsv"
+          comm -23 "$dir/skips-lane.tsv" "$dir/skips-runner.tsv" > "$dir/skips-lane-only.tsv"
+          comm -13 "$dir/skips-lane.tsv" "$dir/skips-runner.tsv" > "$dir/skips-runner-only.tsv"
+          allow="SKIP_ALLOW_$(echo "${LANE_KERNEL%.*}" | tr . _)"
+          printf '%s\n' "${!allow-}" | sed '/^$/d' > "$dir/skip-allow.txt"
+
+          status=0
+          ran=$(grep -cE '^[0-9]+/[0-9]+ ' "$dir/direct-lane.log" || true)
+          lane_skipped=$(wc -l < "$dir/skips-lane.tsv")
+          if [ "$ran" != "$tests" ] || [ "$lane_skipped" != "$skipped" ]; then
+            echo "::error::run directly, the suites ran $ran tests and skipped $lane_skipped; in All suites, $tests and $skipped"
+            status=1
+          fi
+          while IFS=$'\t' read -r binary test; do
+            if ! grep -Fxq -- "$test" "$dir/skip-allow.txt"; then
+              echo "::error::skips on $LANE_KERNEL, not on the runner kernel, and is not allowlisted: $test (${binary##*/})"
+              status=1
+            fi
+          done < "$dir/skips-lane-only.tsv"
+          while IFS= read -r test; do
+            if ! cut -f 2 "$dir/skips-lane-only.tsv" | grep -Fxq -- "$test"; then
+              echo "::error::allowlisted for ${LANE_KERNEL%.*} but does not skip only there: $test"
+              status=1
+            fi
+          done < "$dir/skip-allow.txt"
+          while IFS=$'\t' read -r binary test; do
+            echo "::notice::skips on the runner kernel but runs on $LANE_KERNEL: $test (${binary##*/})"
+          done < "$dir/skips-runner-only.tsv"
+          {
+            echo "### All suites, $LANE_KERNEL, ${{ matrix.optimize }}"
+            echo
+            grep -E '^Build Summary: ' "$dir/all-suites.log"
+            echo
+            echo "Run directly: $lane_skipped skips here, $(wc -l < "$dir/skips-runner.tsv") on the runner kernel. Only here:"
+            echo
+            cut -f 2 "$dir/skips-lane-only.tsv" | sort | uniq -c | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       # The build summary exposes aggregate skips (including intentionally
       # disabled evidence tests). Re-run required worker fixtures with evidence
@@ -60,7 +281,7 @@ jobs:
             options="$RUNNER_TEMP/correctness/options-$slots.zig"
             printf 'pub const experimental_zc_slots: u8 = %s;\npub const evidence_events: u24 = 256;\n' "$slots" > "$options"
             log="$RUNNER_TEMP/correctness/worker-$slots.log"
-            zig test -O${{ matrix.optimize }} --dep build_options \
+            .github/lane.sh zig test -O${{ matrix.optimize }} --dep build_options \
               -Mroot=src/main.zig -Mbuild_options="$options" \
               --test-filter worker.test. 2>&1 | tee "$log" || status=1
             if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
@@ -83,7 +304,7 @@ jobs:
             options="$RUNNER_TEMP/correctness/options-mask-$slots.zig"
             printf 'pub const experimental_zc_slots: u8 = %s;\npub const evidence_events: u24 = 0;\npub const zc_slot_used_mask: bool = true;\n' "$slots" > "$options"
             log="$RUNNER_TEMP/correctness/slot-mask-$slots.log"
-            zig test -O${{ matrix.optimize }} --dep build_options \
+            .github/lane.sh zig test -O${{ matrix.optimize }} --dep build_options \
               -Mroot=src/main.zig -Mbuild_options="$options" \
               --test-filter 'slot-use mask' 2>&1 | tee "$log" || status=1
             # Exactly these four fixtures, each reporting OK: a renamed, lost
@@ -108,7 +329,7 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/correctness/benchmark.log"
-          zig test bench/bench.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
+          .github/lane.sh zig test bench/bench.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
           if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
             echo '::error::Required benchmark coverage skipped or absent'
             exit 1
@@ -125,7 +346,7 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/correctness/attempt-store.log"
           expected=21
-          zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
+          .github/lane.sh zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
           ok=$(grep -cE '^[0-9]+/[0-9]+ validation_store\.test\..*\.\.\.OK$' "$log" || true)
           if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log" || [ "$ok" != "$expected" ]; then
             echo "::error::Required attempt-store coverage failed, skipped, or absent ($ok of $expected store fixtures OK)"
@@ -136,6 +357,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: correctness-${{ matrix.optimize }}
+          name: correctness-${{ matrix.kernel }}-${{ matrix.optimize }}
           path: ${{ runner.temp }}/correctness/
           if-no-files-found: error
