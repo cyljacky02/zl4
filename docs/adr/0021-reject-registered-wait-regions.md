@@ -18,13 +18,17 @@ tags, is in
    path**: one 24-byte `struct io_uring_getevents_arg` uaccess plus one
    16-byte `get_timespec64` copy-and-validate per enter. zl4 never takes
    that path. The loop's wait is `submit_and_wait(1)`
-   (`src/worker.zig:641`), which enters with `argp = NULL` and no
+   (`src/worker.zig:786`), which enters with `argp = NULL` and no
    `EXT_ARG`; the kernel's non-EXT_ARG argument handling is, in its
    entirety, `ext_arg->sig = argp; return 0;`, and a NULL sig skips the
    sigmask work in `io_cqring_wait` too. The timeout that would live in a
    region entry is zl4's permanently armed `IORING_OP_TIMEOUT` tick
    (ADR-0019's retained design), not an enter argument. There is nothing
-   to remove.
+   to remove. *(Line reference corrected 2026-11-01: `src/worker.zig:641`
+   had drifted onto the evidence branch of `Worker.cancelByUserData`,
+   pushed down mostly by the Issue 77 evidence instrumentation
+   (2026-09-07/08); the loop's `submit_and_wait(1)` in `Worker.run` is at
+   `:786`, unchanged.)*
 2. **Even the enter category the copy belongs to is already measured
    free.** ADR-0019 cut 95% of zl4's wait enters — the whole syscall, not
    40 bytes of its argument handling — and CPU per request moved less

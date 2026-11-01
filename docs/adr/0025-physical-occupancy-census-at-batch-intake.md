@@ -10,12 +10,16 @@ already holds is invisible to it: the worker dispatches each CQE fully before
 the next, so two already-completed closing receives arrive as
 acquire/release followed by acquire/release and report a peak of one instead
 of two. Worse, `BufRing.push` (`src/bufring.zig:149-152`) moves a buffer to
-`pending` and decrements `held`, and only `flush` (`:269-272`) publishes it to
+`pending` and decrements `held`, and only `flush` (`:270-273`) publishes it to
 the kernel — so a buffer whose ownership event says `ring` **remains
 physically occupied until the next flush**. An event-counting design
 undercounts by the entire unpublished set, and no amount of extra event kinds
 fixes it, because the quantity is a property of the ring's publication state
-and not of any event.
+and not of any event. *(Line reference corrected 2026-11-01: `:269-272` was
+exact when written and had drifted onto the blank line before `flush` and its
+first three lines, ending at `buf_ring_advance` before `pending` is zeroed:
+`32d5211` (#99) added a line to the `Span` doc comment above it, and
+`ea1cf00` moved only the source check's copy. Re-verified at `:270-273`.)*
 
 **The decision.** `Worker.dispatchBatch` (`src/worker.zig:847-857`) samples one
 `intake_copied` census per `copy_cqes` batch, *before* any completion in the
@@ -310,8 +314,13 @@ and directional maxima independently at `:800` from the shared rows at
 `:796-798`, with peak selection at `:805`);
 `bench/evidence.zig:197` (the sole consumer's version gate). `OwnershipTracker`
 declares `union_holds` and `direction_buffers[2]` at `src/evidence.zig:416-417`
-and reports both from `summary` at `:494-495`, which is the machinery the
+and reports both from `summary` at `:489-494`, which is the machinery the
 derived per-direction split is built on. The census reconciles `held` against
 that union at the census instant (`src/evidence.zig:710-711`) and records
 disagreements as `reconcile_errors`; the identity itself remains proved only
-against forged records.
+against forged records. *(Line reference corrected 2026-11-01: `:494-495` was
+never exact. `60378c6` set it in place of `:337-342` when it pushed `summary`
+down 152 lines, but it framed only the union pair, `.current_union_buffers`
+and `.current_union_bytes`, leaving out the `direction_buffers` report two
+lines above. Re-anchored at `:489-494`, the earlier frame from `summary`
+through `.current_union_buffers`. Not drift: `summary` has not moved since.)*
