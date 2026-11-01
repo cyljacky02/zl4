@@ -1,8 +1,9 @@
 name: test
 
 # Correctness only: proxy layouts/evidence modes, portable evidence, and
-# benchmark unit tests. No validation workloads or product verdict. Dispatch only:
+# benchmark unit tests. No validation workloads or product verdict. Dispatch it:
 #   gh workflow run test.yml --ref <branch>
+# release.yml also calls it, so a release ships only a commit it passed on.
 #
 # Supported means tested (ADR-0027): every lane runs the same steps, on the
 # runner's own kernel and, in KVM guests, on the kernel floor and the
@@ -11,6 +12,7 @@ name: test
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   test:
