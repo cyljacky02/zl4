@@ -653,7 +653,7 @@ test "analyzer rejects contradictory recorder health and truncated export" {
         .{ "\"worker_stopped\"", "\"completion\"" },
     };
     inline for (cases) |pair| {
-        try std.testing.expect(std.mem.indexOf(u8, original, pair[0]) != null);
+        try std.testing.expect(std.mem.find(u8, original, pair[0]) != null);
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, original, pair[0], pair[1]);
         defer std.testing.allocator.free(bad);
         try std.testing.expect(!(try analyzeText(bad, std.testing.allocator)).valid);
@@ -661,7 +661,7 @@ test "analyzer rejects contradictory recorder health and truncated export" {
     const before_ready = try std.mem.replaceOwned(u8, std.testing.allocator, original, "\"worker_ready\"", "\"completion\"");
     defer std.testing.allocator.free(before_ready);
     try std.testing.expectError(error.RuntimeBeforeReady, analyzeText(before_ready, std.testing.allocator));
-    const footer = std.mem.indexOf(u8, original, "{\"kind\":\"summary\"").?;
+    const footer = std.mem.find(u8, original, "{\"kind\":\"summary\"").?;
     try std.testing.expectError(error.MissingSummary, analyzeText(original[0..footer], std.testing.allocator));
     try std.testing.expectError(error.UnexpectedEndOfInput, analyzeText(original[0 .. original.len - 3], std.testing.allocator));
 }
@@ -682,7 +682,7 @@ test "analyzer checks event identities order clocks and envelope placement" {
         .{ "\"kind\":\"event\"", "\"kind\":\"bogus\"", error.UnknownRecordKind },
     };
     inline for (cases) |item| {
-        try std.testing.expect(std.mem.indexOf(u8, original, item[0]) != null);
+        try std.testing.expect(std.mem.find(u8, original, item[0]) != null);
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, original, item[0], item[1]);
         defer std.testing.allocator.free(bad);
         try std.testing.expectError(item[2], analyzeText(bad, std.testing.allocator));
@@ -690,7 +690,7 @@ test "analyzer checks event identities order clocks and envelope placement" {
     const equal_time = try std.mem.replaceOwned(u8, std.testing.allocator, original, "\"monotonic_ns\":20", "\"monotonic_ns\":10");
     defer std.testing.allocator.free(equal_time);
     try std.testing.expect((try analyzeText(equal_time, std.testing.allocator)).valid);
-    const no_header = original[std.mem.indexOfScalar(u8, original, '\n').? + 1 ..];
+    const no_header = original[std.mem.findScalar(u8, original, '\n').? + 1 ..];
     try std.testing.expectError(error.EventBeforeHeader, analyzeText(no_header, std.testing.allocator));
     try writer.writeAll("{\"kind\":\"header\"}\n");
     try std.testing.expectError(error.RecordAfterSummary, analyzeText(writer.buffered(), std.testing.allocator));

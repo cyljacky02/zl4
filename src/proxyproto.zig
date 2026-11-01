@@ -78,7 +78,7 @@ fn encodeV1(buf: []u8, src: Addr, dst: Addr) []const u8 {
     const s_host = trimPort(st, src.family == Addr.AF_INET6);
     const d_host = trimPort(dt, dst.family == Addr.AF_INET6);
     const proto = if (src.family == Addr.AF_INET6) "TCP6" else "TCP4";
-    const out = std.fmt.bufPrint(buf, "PROXY {s} {s} {s} {d} {d}\r\n", .{
+    const out = std.mem.print(buf, "PROXY {s} {s} {s} {d} {d}\r\n", .{
         proto, s_host, d_host, src.port, dst.port,
     }) catch buf[0..0];
     return out;
@@ -86,10 +86,10 @@ fn encodeV1(buf: []u8, src: Addr, dst: Addr) []const u8 {
 
 fn trimPort(text: []const u8, v6: bool) []const u8 {
     if (v6) {
-        const close = std.mem.indexOfScalar(u8, text, ']') orelse return text;
+        const close = std.mem.findScalar(u8, text, ']') orelse return text;
         return text[1..close];
     }
-    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return text;
+    const colon = std.mem.findScalarLast(u8, text, ':') orelse return text;
     return text[0..colon];
 }
 

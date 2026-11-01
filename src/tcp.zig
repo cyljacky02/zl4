@@ -711,7 +711,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.flags.paused = false;
         kick(w, ci, dir);
     } else {
-        switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
+        switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
             .NOBUFS => {
                 if (c.state == .active) w.parkForBuffers(ci, dir);
             },
@@ -1056,7 +1056,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
     }
 
     if (cqe.res < 0) {
-        switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
+        switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
             .CANCELED => {},
             // Nothing was consumed and the backlog is intact, but nothing
             // else re-kicks a direction whose send just vanished — without

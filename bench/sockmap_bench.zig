@@ -33,12 +33,12 @@ fn insn(code: u8, dst: u4, src: u4, off: i16, imm: i32) Insn {
 
 fn out(comptime fmt: []const u8, args: anytype) void {
     var b: [2048]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch return;
+    const s = std.mem.print(&b, fmt ++ "\n", args) catch return;
     _ = linux.write(1, s.ptr, s.len);
 }
 
 fn bpf(cmd: u32, attr: *align(8) anyopaque, size: u32) isize {
-    return @bitCast(linux.syscall3(@enumFromInt(SYS_bpf), cmd, @intFromPtr(attr), size));
+    return @bitCast(linux.syscall3(@fromBackingInt(@intCast(SYS_bpf)), cmd, @intFromPtr(attr), size));
 }
 
 fn nowNs() u64 {

@@ -54,7 +54,7 @@ var buf: [IOBUF]u8 = undefined;
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
     var b: [512]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch "error\n";
+    const s = std.mem.print(&b, fmt ++ "\n", args) catch "error\n";
     _ = linux.write(2, s.ptr, s.len);
     linux.exit(1);
 }
@@ -85,7 +85,7 @@ fn outputDrain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) s
 
 fn out(comptime fmt: []const u8, args: anytype) void {
     var b: [2048]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch die("output record too long", .{});
+    const s = std.mem.print(&b, fmt ++ "\n", args) catch die("output record too long", .{});
     requestEvidence.writeAll(OutputSink{ .fd = 1 }, s) catch |err| die("output: {s}", .{@errorName(err)});
 }
 
@@ -140,7 +140,7 @@ const Target = struct { addr: u32, port: u16 };
 fn parseTarget(s: []const u8) Target {
     var port_s = s;
     var addr = g_addr;
-    if (std.mem.lastIndexOfScalar(u8, s, ':')) |i| {
+    if (std.mem.findScalarLast(u8, s, ':')) |i| {
         addr = parseIpv4(s[0..i]) orelse die("bad address {s}: dotted-quad only, no names", .{s[0..i]});
         port_s = s[i + 1 ..];
     }
@@ -312,7 +312,7 @@ const Hist = struct {
     }
     fn pct(self: *Hist, p: f64) f64 {
         if (self.n == 0) return 0;
-        const i: usize = @min(self.n - 1, @as(usize, @intFromFloat(p * @as(f64, @floatFromInt(self.n)))));
+        const i: usize = @min(self.n - 1, @as(usize, @trunc(p * @as(f64, @floatFromInt(self.n)))));
         return @as(f64, @floatFromInt(self.samples[i])) / 1000.0; // microseconds
     }
     fn sort(self: *Hist) void {
@@ -516,7 +516,7 @@ fn rearmRequest(trace: *RequestTrace, c: *Conn, ep: i32, mask: u32, idx: usize) 
     var event = linux.epoll_event{ .events = mask, .data = .{ .u64 = idx } };
     const err = linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_MOD, c.fd, &event));
     if (err == .SUCCESS) return true;
-    try recordRequestFailure(trace, c, .{ .kind = .epoll, .code = @intCast(@intFromEnum(err)) });
+    try recordRequestFailure(trace, c, .{ .kind = .epoll, .code = @intCast(@backingInt(err)) });
     _ = linux.close(c.fd);
     c.fd = -1;
     return false;
@@ -750,7 +750,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
                 if (we != .SUCCESS or w == 0) {
                     try recordRequestFailure(&request_trace, c, .{
                         .kind = if (we == .SUCCESS) .write_zero else .write,
-                        .code = @intCast(@intFromEnum(we)),
+                        .code = @intCast(@backingInt(we)),
                     });
                     errors += 1;
                     _ = linux.close(c.fd);
@@ -774,7 +774,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
                     },
                     .complete => {},
                     .eof => try recordRequestFailure(&request_trace, c, .{ .kind = .peer_eof }),
-                    .err => |e| try recordRequestFailure(&request_trace, c, .{ .kind = .read, .code = @intCast(@intFromEnum(e)) }),
+                    .err => |e| try recordRequestFailure(&request_trace, c, .{ .kind = .read, .code = @intCast(@backingInt(e)) }),
                     .mismatch => try recordRequestFailure(&request_trace, c, .{ .kind = .payload_mismatch }),
                     .excess => |extra| try recordRequestFailure(&request_trace, c, .{ .kind = .excess, .code = @intCast(@min(extra, std.math.maxInt(i32))) }),
                 }
@@ -795,7 +795,7 @@ fn runRr(port: u16, nconns: usize, size: usize, secs: u64, opts: RrOptions, gpa:
                 if (re != .SUCCESS or r == 0) {
                     try recordRequestFailure(&request_trace, c, .{
                         .kind = if (re == .SUCCESS) .peer_eof else .read,
-                        .code = @intCast(@intFromEnum(re)),
+                        .code = @intCast(@backingInt(re)),
                     });
                     errors += 1;
                     _ = linux.close(c.fd);
@@ -1173,7 +1173,7 @@ fn runBurst(port: u16, nconns: usize, size: usize, stagger_us: u64, hold_secs: u
         }
         if (best == std.math.maxInt(usize)) break;
         picked[k] = best;
-        const part = std.fmt.bufPrint(slow_buf[slow_len..], "{s}{d}@{d}", .{ if (k == 0) "" else ",", best, best_lat / 1000 }) catch break;
+        const part = std.mem.print(slow_buf[slow_len..], "{s}{d}@{d}", .{ if (k == 0) "" else ",", best, best_lat / 1000 }) catch break;
         slow_len += part.len;
     }
     const ms = struct {
@@ -1890,7 +1890,7 @@ const Pair = struct {
 const FAR: u64 = std.math.maxInt(u64);
 
 test "linux: a correct echo completes only once every byte is verified" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [1]RequestRecord = undefined;
     var trace = armedTrace(&rows, 64);
     var pair = try Pair.open();
@@ -1924,7 +1924,7 @@ test "linux: a correct echo completes only once every byte is verified" {
 }
 
 test "linux: a corrupt echo is a mismatch at its offset and never a completion" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [1]RequestRecord = undefined;
     var trace = armedTrace(&rows, 64);
     var pair = try Pair.open();
@@ -1948,7 +1948,7 @@ test "linux: a corrupt echo is a mismatch at its offset and never a completion" 
 }
 
 test "linux: bytes beyond the response are excess whether they arrive with it or are already queued" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [2]RequestRecord = undefined;
     var trace = armedTrace(&rows, 64);
     // Excess inside the completing read: the read is not clipped to the response.
@@ -1992,7 +1992,7 @@ test "linux: bytes beyond the response are excess whether they arrive with it or
 }
 
 test "linux: peer EOF truncates the response and a clean close after completion is not a failure" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [2]RequestRecord = undefined;
     var trace = armedTrace(&rows, 64);
     {
@@ -2024,7 +2024,7 @@ test "linux: peer EOF truncates the response and a clean close after completion 
 }
 
 test "linux: a stale prior echo is rejected by the new request identity" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [2]RequestRecord = undefined;
     var trace = armedTrace(&rows, 64);
     var pair = try Pair.open();
@@ -2052,7 +2052,7 @@ test "linux: a stale prior echo is rejected by the new request identity" {
 }
 
 test "evidence rearm errors terminate the request instead of silently waiting" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var rows: [1]RequestRecord = undefined;
     var trace = RequestTrace{ .rows = &rows, .size = 64, .run_cutoff_ns = std.math.maxInt(u64) };
     var c = Conn{};

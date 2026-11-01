@@ -396,7 +396,7 @@ test "drain footer cannot claim completeness after an early outstanding result" 
         var writer = std.Io.Writer.fixed(&bytes);
         try trace.emit(&writer, 1, .{});
         const expected = if (at == 1000) "deadline-incomplete:1 deadline-drain:incomplete" else "deadline-incomplete:0 deadline-drain:complete";
-        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), expected) != null);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), expected) != null);
     }
 }
 
@@ -523,8 +523,8 @@ test "request lifecycle is unique and overflow does not lose terminal accounting
     var bytes: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     try trace.emit(&writer, 1, .{});
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "started:2 recorded:1 dropped:1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "loss-free:0") != null);
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "started:2 recorded:1 dropped:1") != null);
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "loss-free:0") != null);
 }
 
 test "disabled trace does no lifecycle or writer work" {
@@ -611,19 +611,19 @@ test "serialization keeps health unobserved and requires checked records and ter
     try std.testing.expectError(error.UnreconciledSetup, trace.emit(&writer, 9, .{ .attempted = 1 }));
     try trace.emit(&writer, 9, .{ .attempted = 3, .ready = 1, .failed = 1, .outstanding = 1 });
     const text = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, text, "latency:5000000000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "generator-health:healthy") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "generator-health:unobserved") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "cpu-unknown:-1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "setup-attempted:3 setup-ready:1 setup-failed:1 setup-outstanding:1") != null);
-    const footer = std.mem.indexOf(u8, text, "rr-request-summary").?;
-    const row = std.mem.indexOf(u8, text, "rr-request id:").?;
+    try std.testing.expect(std.mem.find(u8, text, "latency:5000000000") != null);
+    try std.testing.expect(std.mem.find(u8, text, "generator-health:healthy") == null);
+    try std.testing.expect(std.mem.find(u8, text, "generator-health:unobserved") != null);
+    try std.testing.expect(std.mem.find(u8, text, "cpu-unknown:-1") != null);
+    try std.testing.expect(std.mem.find(u8, text, "setup-attempted:3 setup-ready:1 setup-failed:1 setup-outstanding:1") != null);
+    const footer = std.mem.find(u8, text, "rr-request-summary").?;
+    const row = std.mem.find(u8, text, "rr-request id:").?;
     try std.testing.expect(footer > row);
-    try std.testing.expect(std.mem.indexOf(u8, text[footer..], "rr-request id:") == null);
+    try std.testing.expect(std.mem.find(u8, text[footer..], "rr-request id:") == null);
 
     var short = std.Io.Writer.fixed(bytes[0 .. row + 10]);
     try std.testing.expectError(error.WriteFailed, trace.emit(&short, 9, .{}));
-    try std.testing.expect(std.mem.indexOf(u8, short.buffered(), "rr-request-summary") == null);
+    try std.testing.expect(std.mem.find(u8, short.buffered(), "rr-request-summary") == null);
     for ([_]usize{ 1, 2 }) |fail_at| {
         var probe = FlushProbe{
             .writer = .{ .buffer = &bytes, .vtable = &.{ .drain = std.Io.Writer.fixedDrain, .flush = FlushProbe.flush } },
@@ -631,7 +631,7 @@ test "serialization keeps health unobserved and requires checked records and ter
         };
         try std.testing.expectError(error.WriteFailed, trace.emit(&probe.writer, 9, .{}));
         try std.testing.expectEqual(fail_at, probe.calls);
-        const has_footer = std.mem.indexOf(u8, probe.writer.buffered(), "rr-request-summary") != null;
+        const has_footer = std.mem.find(u8, probe.writer.buffered(), "rr-request-summary") != null;
         try std.testing.expectEqual(fail_at == 2, has_footer);
     }
 }
@@ -668,11 +668,11 @@ test "unarmed output is version 2 and carries no verification vocabulary" {
     try trace.emit(&writer, 1, .{});
     const text = writer.buffered();
     try std.testing.expect(std.mem.startsWith(u8, text, "rr-request-evidence version:2 generator:0 backend:0 pid:1 listed:1 dropped:0 size:64 request-budget:100000000 run-cutoff:1000 cpu-unknown:-1 first-start:handshake-readiness-observed deadline-policy:per-request " ++ HEALTH ++ "\n"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "verif") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "integrity") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "payload") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "sequence") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "generator-cpu-end:-1 " ++ HEALTH ++ "\nrr-request-summary") != null);
+    try std.testing.expect(std.mem.find(u8, text, "verif") == null);
+    try std.testing.expect(std.mem.find(u8, text, "integrity") == null);
+    try std.testing.expect(std.mem.find(u8, text, "payload") == null);
+    try std.testing.expect(std.mem.find(u8, text, "sequence") == null);
+    try std.testing.expect(std.mem.find(u8, text, "generator-cpu-end:-1 " ++ HEALTH ++ "\nrr-request-summary") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "deadline-drain:complete generator-health:unobserved\n"));
     // Integrity failure kinds do not exist in unarmed mode.
     try std.testing.expect(try trace.begin(&request, 0, false, 6, -1));
@@ -753,17 +753,17 @@ test "corruption truncation and excess are retained failures and never completio
     try trace.emit(&writer, 9, .{ .attempted = 1, .ready = 1 });
     const text = writer.buffered();
     try std.testing.expect(std.mem.startsWith(u8, text, "rr-request-evidence version:3 generator:4 backend:2 pid:9 listed:6 dropped:0 size:64 "));
-    try std.testing.expect(std.mem.indexOf(u8, text, HEALTH ++ " verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id:deadbeef000102030405060708090a0b completion-rule:full-response-byte-verified stream-completeness:not-claimed\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "status:error start:1 complete:0 observed:2 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:payload_mismatch error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:1 sent:64 received:64 verified:40 integrity:mismatch excess-bytes:0 mismatch-offset:40 mismatch-expected:7 mismatch-actual:6\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:peer_eof error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:2 sent:64 received:10 verified:10 integrity:truncated excess-bytes:0 mismatch:none\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "error-kind:excess error-code:2 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:3 sent:64 received:66 verified:64 integrity:excess excess-bytes:2 mismatch:none\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "sequence:4 sent:64 received:3 verified:3 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "status:outstanding ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "sequence:6 sent:20 received:0 verified:0 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "mismatch-offset:0 mismatch-expected:90 mismatch-actual:120\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, HEALTH ++ " verification-armed:1 payload-scheme:rr-identity-v1 payload-run-id:deadbeef000102030405060708090a0b completion-rule:full-response-byte-verified stream-completeness:not-claimed\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "status:error start:1 complete:0 observed:2 ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "error-kind:payload_mismatch error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:1 sent:64 received:64 verified:40 integrity:mismatch excess-bytes:0 mismatch-offset:40 mismatch-expected:7 mismatch-actual:6\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "error-kind:peer_eof error-code:0 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:2 sent:64 received:10 verified:10 integrity:truncated excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "error-kind:excess error-code:2 generator-cpu-start:-1 generator-cpu-end:-1 " ++ HEALTH ++ " generation:1 sequence:3 sent:64 received:66 verified:64 integrity:excess excess-bytes:2 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "sequence:4 sent:64 received:3 verified:3 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "status:outstanding ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "sequence:6 sent:20 received:0 verified:0 integrity:incomplete excess-bytes:0 mismatch:none\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "mismatch-offset:0 mismatch-expected:90 mismatch-actual:120\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "deadline-incomplete:0 deadline-drain:complete generator-health:unobserved verification-armed:1 verified:0 integrity-failures:4 mismatch:2 truncated:1 excess:1\n"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "integrity:verified") == null);
+    try std.testing.expect(std.mem.find(u8, text, "integrity:verified") == null);
 }
 
 test "armed output survives every required size and reports overflow with terminal integrity totals" {
@@ -780,8 +780,8 @@ test "armed output survives every required size and reports overflow with termin
         var writer = std.Io.Writer.fixed(&bytes);
         try trace.emit(&writer, 1, .{});
         const text = writer.buffered();
-        try std.testing.expect(std.mem.indexOf(u8, text, "integrity:verified excess-bytes:0 mismatch:none\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "loss-free:0") != null);
+        try std.testing.expect(std.mem.find(u8, text, "integrity:verified excess-bytes:0 mismatch:none\n") != null);
+        try std.testing.expect(std.mem.find(u8, text, "loss-free:0") != null);
         try std.testing.expect(std.mem.endsWith(u8, text, "verification-armed:1 verified:1 integrity-failures:1 mismatch:0 truncated:0 excess:1\n"));
     }
 }

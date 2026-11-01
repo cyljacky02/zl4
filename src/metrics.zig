@@ -81,7 +81,7 @@ const ZcSendSizes = struct {
     sums: [ZC_SEND_PATHS.len]Counter = @splat(.{}),
 
     inline fn observe(self: *ZcSendSizes, path: ZcSendPath, size: usize) void {
-        const p: usize = @intFromEnum(path);
+        const p: usize = @backingInt(path);
         var bin: usize = 0;
         while (bin < ZC_SEND_SIZE_UPPER_BOUNDS.len and size > ZC_SEND_SIZE_UPPER_BOUNDS[bin]) : (bin += 1) {}
         self.bins[p][bin].inc();
@@ -283,10 +283,7 @@ const Field = struct {
 
 fn fields() []const Field {
     comptime var list: []const Field = &.{};
-    // Walk names + @FieldType rather than @typeInfo(...).@"struct".fields:
-    // 0.17-dev reshaped Type.Struct (field_names/field_types/field_attrs) and
-    // this form reads the same on both toolchains bench.yml runs.
-    inline for (std.meta.fieldNames(Stats)) |name| {
+    inline for (@typeInfo(Stats).@"struct".field_names) |name| {
         const T = @FieldType(Stats, name);
         if (T == Counter) {
             list = list ++ [_]Field{.{
@@ -347,7 +344,7 @@ const ZcSendSizeOutput = union(enum) {
     fn line(self: *ZcSendSizeOutput, comptime fmt: []const u8, args: anytype) bool {
         switch (self.*) {
             .buffer => |*out| {
-                const rendered = std.fmt.bufPrint(out.buf[out.n..], fmt ++ "\n", args) catch return false;
+                const rendered = std.mem.print(out.buf[out.n..], fmt ++ "\n", args) catch return false;
                 out.n += rendered.len;
             },
             .log => |fd| sys.infoTo(fd, fmt, args),
@@ -404,20 +401,20 @@ fn logZcSendSizeHistogramTo(reg: *const Registry, fd: sys.fd_t) void {
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
     const uptime = (sys.nowMs() -| reg.start_ms) / 1000;
-    n += (std.fmt.bufPrint(buf[n..], "zl4_uptime_seconds {d}\nzl4_workers {d}\n", .{
+    n += (std.mem.print(buf[n..], "zl4_uptime_seconds {d}\nzl4_workers {d}\n", .{
         uptime, reg.workers.len,
     }) catch return buf[0..n]).len;
 
     inline for (comptime fields()) |f| {
         const total = fieldTotal(reg, f);
         const kind_txt = if (f.kind == .counter) "counter" else "gauge";
-        n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_{s} {s}\nzl4_{s} {d}\n", .{
+        n += (std.mem.print(buf[n..], "# TYPE zl4_{s} {s}\nzl4_{s} {d}\n", .{
             f.name, kind_txt, f.name, total,
         }) catch return buf[0..n]).len;
     }
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
     if (SLOT_USED_MASK) {
-        n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
+        n += (std.mem.print(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
             slotUsedMask(reg),
         }) catch return buf[0..n]).len;
     }
@@ -428,9 +425,9 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     // worker CPU as even at saturation; this exposes the connection-count
     // view that measurement did not have. Kept to this one field so the
     // exposition stays small.
-    n += (std.fmt.bufPrint(buf[n..], "# TYPE zl4_worker_conns_active gauge\n", .{}) catch return buf[0..n]).len;
+    n += (std.mem.print(buf[n..], "# TYPE zl4_worker_conns_active gauge\n", .{}) catch return buf[0..n]).len;
     for (reg.workers, 0..) |*w, i| {
-        n += (std.fmt.bufPrint(buf[n..], "zl4_worker_conns_active{{worker=\"{d}\"}} {d}\n", .{
+        n += (std.mem.print(buf[n..], "zl4_worker_conns_active{{worker=\"{d}\"}} {d}\n", .{
             i, w.conns_active.get(),
         }) catch return buf[0..n]).len;
     }
@@ -511,7 +508,7 @@ pub const Server = struct {
             _ = linux.read(cfd, &scratch, scratch.len);
 
             const payload = render(self.reg, &body);
-            const hdr = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
+            const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
             sys.writeAll(cfd, hdr);
             sys.writeAll(cfd, payload);
         }
@@ -537,7 +534,7 @@ test "the slot-use mask costs a normal build nothing and a mask build no cache l
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
     var buf: [16 * 1024]u8 = undefined;
     const out = render(&reg, &buf);
-    try std.testing.expectEqual(SLOT_USED_MASK, std.mem.indexOf(u8, out, "zc_slot_used_mask") != null);
+    try std.testing.expectEqual(SLOT_USED_MASK, std.mem.find(u8, out, "zc_slot_used_mask") != null);
 }
 
 test "slot-use mask scrapes the bitwise OR of every worker, never a sum" {
@@ -550,10 +547,10 @@ test "slot-use mask scrapes the bitwise OR of every worker, never a sum" {
     var buf: [16 * 1024]u8 = undefined;
     const out = render(&reg, &buf);
     // 0x81: bit 0 from both workers counted once, bit 7 from one.
-    try std.testing.expect(std.mem.indexOf(u8, out, "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask 129\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask 129\n") != null);
     var fresh = [_]Stats{.{}};
     const empty = Registry{ .workers = &fresh, .start_ms = sys.nowMs() };
-    try std.testing.expect(std.mem.indexOf(u8, render(&empty, &buf), "zl4_zc_slot_used_mask 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, render(&empty, &buf), "zl4_zc_slot_used_mask 0\n") != null);
 }
 
 test "peer aborts are counted apart from io_errors" {
@@ -574,8 +571,8 @@ test "peer aborts are counted apart from io_errors" {
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
     var buf: [8192]u8 = undefined;
     const out = render(&reg, &buf);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_peer_resets 53\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_io_errors 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_peer_resets 53\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_io_errors 0\n") != null);
 }
 
 test "render produces one line per counter" {
@@ -586,8 +583,8 @@ test "render produces one line per counter" {
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
     var buf: [8192]u8 = undefined;
     const out = render(&reg, &buf);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_accepted 12\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 3\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_accepted 12\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_active 3\n") != null);
 }
 
 test "render exposes eligible send sizes by zero-copy outcome" {
@@ -600,22 +597,22 @@ test "render exposes eligible send sizes by zero-copy outcome" {
     var buf: [16 * 1024]u8 = undefined;
     const out = render(&reg, &buf);
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zerocopy_sends 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_no_slot 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"16384\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"262144\"} 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"+Inf\"} 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_sum{path=\"zerocopy\"} 221184\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_count{path=\"zerocopy\"} 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"65536\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"524288\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"1048576\"} 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_sum{path=\"no_slot\"} 679936\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_send_size_bytes_count{path=\"no_slot\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zerocopy_sends 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_no_slot 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"16384\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"262144\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"zerocopy\",le=\"+Inf\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_sum{path=\"zerocopy\"} 221184\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_count{path=\"zerocopy\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"65536\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"524288\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_bucket{path=\"no_slot\",le=\"1048576\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_sum{path=\"no_slot\"} 679936\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_send_size_bytes_count{path=\"no_slot\"} 2\n") != null);
 }
 
 test "final counters log reaches the last registry series" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
 
     var workers = [_]Stats{ .{}, .{} };
     workers[0].conns_active.add(4);
@@ -638,10 +635,10 @@ test "final counters log reaches the last registry series" {
         n += rc;
     }
     const out = got[0..n];
-    try std.testing.expect(std.mem.indexOf(u8, out, "<message truncated>") == null);
+    try std.testing.expect(std.mem.find(u8, out, "<message truncated>") == null);
     try std.testing.expect(std.mem.startsWith(u8, out, "[info ] final counters:\n"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "[info ] zl4_conns_active 5\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "[info ] zl4_zc_send_size_bytes_count{path=\"no_slot\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "[info ] zl4_conns_active 5\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "[info ] zl4_zc_send_size_bytes_count{path=\"no_slot\"} 1\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, out, "[info ] zl4_worker_conns_active{worker=\"1\"} 1\n"));
 }
 
@@ -661,14 +658,14 @@ test "stale counters stay distinct series; per-worker conns_active agrees with t
     // The two stale counters must stay distinct series: gen-mismatch and
     // freed-slot are different failures, and merging them destroys the
     // resolution needed when one fires.
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_stale_gen 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_stale_free 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_up 6\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_held_down 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_bytes 4096\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_zc_copied 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_stale_gen 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_stale_free 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_held_up 6\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_held_down 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_bytes 4096\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_zc_copied 1\n") != null);
     // Aggregate and per-worker views of the same gauge must agree.
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_conns_active 5\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_worker_conns_active{worker=\"0\"} 4\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "zl4_worker_conns_active{worker=\"1\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_active 5\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_worker_conns_active{worker=\"0\"} 4\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_worker_conns_active{worker=\"1\"} 1\n") != null);
 }

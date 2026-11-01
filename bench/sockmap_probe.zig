@@ -49,17 +49,17 @@ fn insn(code: u8, dst: u4, src: u4, off: i16, imm: i32) Insn {
 
 fn out(comptime fmt: []const u8, args: anytype) void {
     var b: [4096]u8 = undefined;
-    const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch return;
+    const s = std.mem.print(&b, fmt ++ "\n", args) catch return;
     _ = linux.write(1, s.ptr, s.len);
 }
 
 fn bpf(cmd: u32, attr: *align(8) anyopaque, size: u32) isize {
-    return @bitCast(linux.syscall3(@enumFromInt(SYS_bpf), cmd, @intFromPtr(attr), size));
+    return @bitCast(linux.syscall3(@fromBackingInt(@intCast(SYS_bpf)), cmd, @intFromPtr(attr), size));
 }
 
 fn errName(rc: isize) []const u8 {
     if (rc >= 0) return "SUCCESS";
-    const e: linux.E = @enumFromInt(@as(u32, @intCast(-rc)));
+    const e: linux.E = @fromBackingInt(@intCast(@as(u32, @intCast(-rc))));
     return @tagName(e);
 }
 
@@ -111,7 +111,7 @@ fn loadVerdict(map_fd: i32, attach_type: u32, log: []u8) !i32 {
     const rc = bpf(BPF_PROG_LOAD, &attr, 128);
     out("  BPF_PROG_LOAD(SK_SKB, attach={d}) -> {d} ({s})", .{ attach_type, rc, errName(rc) });
     if (rc < 0) {
-        const end = std.mem.indexOfScalar(u8, log, 0) orelse log.len;
+        const end = std.mem.findScalar(u8, log, 0) orelse log.len;
         if (end > 0) out("  verifier log:\n{s}", .{log[0..@min(end, 1200)]});
         return error.ProgLoad;
     }
