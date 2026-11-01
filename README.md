@@ -1,6 +1,6 @@
 # zl4
 
-A layer 4 (TCP and UDP) reverse proxy for Linux, written in Zig 0.16 with no
+A layer 4 (TCP and UDP) reverse proxy for Linux, written in Zig 0.17 with no
 dependencies outside the standard library.
 
 The design goal is to hold a very large number of connections on very little
@@ -18,7 +18,7 @@ cp zl4.conf.example zl4.conf     # then edit to taste
 ./zig-out/bin/zl4 -c zl4.conf
 ```
 
-Requires Zig 0.16 and Linux 5.19+ (6.0+ recommended — see *Kernel
+Requires Zig 0.17 and Linux 5.19+ (6.0+ recommended — see *Kernel
 requirements*). No libc, no external packages.
 
 ```

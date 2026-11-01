@@ -1,12 +1,13 @@
 name: bench
 
-# Runs the zl4 benchmark harness under both a tagged Zig and a development
-# build, on a runner with more than one core. Two things are being measured
-# that the original development sandbox could not provide:
+# Runs the zl4 benchmark harness on a runner with more than one core. Two
+# things are measured that the original development sandbox could not provide:
 #
-#   1. Zig 0.16 vs 0.17-dev. The interesting column is *user* CPU time, not
-#      req/s. zl4 spends ~87% of its CPU in the kernel, so a userspace codegen
-#      improvement is invisible in throughput but shows up directly in utime.
+#   1. The userspace share of zl4's CPU. The interesting column is *user* CPU
+#      time, not req/s. zl4 spends ~98% of its CPU in the kernel, so a
+#      userspace codegen change is invisible in throughput but shows up
+#      directly in utime (ADR-0011). Until #98 this ran Zig 0.16.0 against a
+#      0.17 development build side by side; 0.17.0 is now the only toolchain.
 #   2. Multi-core scaling. zl4's whole design is shared-nothing workers in a
 #      SO_REUSEPORT group, and that has never been run on more than one core.
 
@@ -18,26 +19,6 @@ on:
 jobs:
   bench:
     runs-on: ubuntu-24.04
-    # 0.16.0 is the supported toolchain and must stay green. The 0.17-dev entry
-    # is exploratory and is expected to break as upstream moves, so its failure
-    # does not redden the run. As of 0.17.0-dev.1884 the column builds: build.zig
-    # carries two @hasField shims (the optimize enum renamed to
-    # std.builtin.Optimize with fields debug/safe/fast/small; `b.args` replaced
-    # by Run.addPassthruArgs), and src/ and bench/ spell array repeats as
-    # @splat and the metrics field walk via std.meta.fieldNames, because
-    # 0.17-dev dropped the `**` operator and reshaped Type.Struct; both
-    # spellings are plain 0.16 Zig. That is what yields the cross-version
-    # utime/stime split ADR-0011 waited on (its 2026-09-03 note has the first
-    # result). The other 0.17 move, release_mode from Build to Build.Graph, does not
-    # touch build.zig (it never reads release_mode). The next upstream rename
-    # will break the column again and that is accepted.
-    continue-on-error: ${{ matrix.zig != '0.16.0' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        zig:
-          - "0.16.0"
-          - "0.17.0-dev.1884+841dd0eb8"
 
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +30,7 @@ jobs:
       # downgrade attacks) is mandatory.
       - uses: mlugg/setup-zig@v2
         with:
-          version: ${{ matrix.zig }}
+          version: "0.17.0"
 
       - name: Toolchain and kernel
         run: |
@@ -58,7 +39,7 @@ jobs:
           nproc
           ulimit -Hn
 
-      # build.zig sets preferred_optimize_mode = .ReleaseFast, so
+      # build.zig sets preferred_optimize_mode = .fast, so
       # standardOptimizeOption registers a boolean -Drelease and never
       # registers -Doptimize. --release is the correct invocation here.
       - name: Build
@@ -69,7 +50,7 @@ jobs:
 
       - name: Build harness
         working-directory: bench
-        run: zig build-exe bench.zig -OReleaseFast -fstrip
+        run: zig build-exe bench.zig -Ofast -fstrip
 
       - name: Benchmark
         working-directory: bench
@@ -91,7 +72,7 @@ jobs:
             ./bench rr 8400 50 64 10 | tee -a /tmp/results.txt
             read U1 S1 < <(awk '{print $14, $15}' /proc/$ZP/stat)
 
-            echo "zig=${{ matrix.zig }} workers=$W utime=$((U1-U0)) stime=$((S1-S0)) jiffies" \
+            echo "zig=$(zig version) workers=$W utime=$((U1-U0)) stime=$((S1-S0)) jiffies" \
               | tee -a /tmp/results.txt
 
             ./bench churn 8400 50 8   | tee -a /tmp/results.txt
@@ -109,7 +90,7 @@ jobs:
             MED=$(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "MB/s") print $i}' /tmp/bulk.txt \
                   | sort -n | awk '{v[NR] = $0} END {print v[int((NR + 1) / 2)]}')
             test -n "$MED" || { echo "could not parse a bulk rate from:"; cat /tmp/bulk.txt; exit 1; }
-            echo "bulk median of 3: $MED MB/s (zig=${{ matrix.zig }} workers=$W)" \
+            echo "bulk median of 3: $MED MB/s (zig=$(zig version) workers=$W)" \
               | tee -a /tmp/results.txt
 
             kill $ZP; wait $ZP 2>/dev/null || true
@@ -179,5 +160,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ matrix.zig }}
+          name: bench
           path: /tmp/results.txt

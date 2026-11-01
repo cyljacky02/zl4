@@ -15,16 +15,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - optimize: Debug
+          - optimize: debug
             release: false
-          - optimize: ReleaseFast
+          - optimize: fast
             release: true
     steps:
       - uses: actions/checkout@v4
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: "0.16.0"
+          version: "0.17.0"
 
       - name: Toolchain and kernel
         shell: bash
