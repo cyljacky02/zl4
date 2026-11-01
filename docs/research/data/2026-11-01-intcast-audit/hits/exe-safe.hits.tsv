@@ -1,0 +1,200 @@
+stage	flags	src	dst	class	location	zl4_frame	function
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.tls.initStatic
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.errno__func_40
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.errno__func_43
+pre	trunc nsw	i64	i32	AFFECTED	std\math.zig:1077:23	-	math.cast__func_132
+pre	trunc nsw	i96	i64	signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.timestampToPosix
+pre	trunc nsw	i96	i64	signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.timestampToPosix
+pre	trunc nsw	i128	i96	padded-load	std\Io\Threaded.zig:14768:24	-	Io.Threaded.lookupDns
+pre	trunc nsw	i128	i96	padded-load	std\Io\Threaded.zig:14768:47	-	Io.Threaded.lookupDns
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1035:38	-	Io.Timestamp.addDuration
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1035:61	-	Io.Timestamp.addDuration
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1860:56	-	Io.Condition.waitTimeout
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1031:36	-	Io.Timestamp.durationTo
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1031:55	-	Io.Timestamp.durationTo
+pre	trunc nsw	i128	i96	padded-load	std\Io\Threaded.zig:11923:45	-	Io.Threaded.sleepPosix
+pre	trunc nsw	i128	i96	padded-load	std\Io\Threaded.zig:11924:45	-	Io.Threaded.sleepPosix
+pre	trunc nsw	i128	i96	signed->signed	std\Io\Threaded.zig:14629:12	-	Io.Threaded.nanosecondsFromPosix
+pre	trunc nsw	i128	i96	padded-load	std\Io\Threaded.zig:14643:39	-	Io.Threaded.setTimestampToPosix
+pre	trunc nsw	i128	i96	signed->signed	std\Io\Threaded.zig:14545:28	-	Io.Threaded.statFromLinux
+pre	trunc nsw	i128	i96	signed->signed	std\Io\Threaded.zig:14547:36	-	Io.Threaded.statFromLinux
+pre	trunc nsw	i128	i96	signed->signed	std\Io\Threaded.zig:14548:36	-	Io.Threaded.statFromLinux
+pre	trunc nsw	i64	i63	AFFECTED	std\Io\Threaded.zig:2915:62	-	Io.Threaded.batchAwaitConcurrent
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1114:36	-	Io.Duration.toMilliseconds
+pre	trunc nsw	i96	i64	signed->signed	std\Io.zig:1114:16	-	Io.Duration.toMilliseconds
+pre	trunc nsw	i96	i64	AFFECTED	std\math.zig:1343:32	-	math.lossyCast__func_648
+pre	trunc nsw	i128	i96	padded-load	std\Io.zig:1122:17	-	Io.Duration.toNanoseconds
+pre	trunc nsw	i128	i64	signed->signed	std\math.zig:1077:23	-	math.cast__func_912
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.defaultPanic
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.panicExtra__func_34
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.panicExtra__func_34
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.panicExtra__func_38
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.panicExtra__func_38
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\sort\pdq.zig:234:32	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\sort\pdq.zig:240:32	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	ambiguous (AFFECTED loc, types changed)	std\math.zig:1077:23	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.writeCurrentStackTrace
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	debug.panicExtra__func_90
+post	trunc nuw nsw	i64	i32	AFFECTED	std\math.zig:1077:23	-	debug.Dwarf.FormValue.getUInt__func_130
+post	trunc nuw nsw	i64	i32	AFFECTED	std\math.zig:1077:23	-	debug.Dwarf.runLineNumberProgram
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\sort\pdq.zig:234:32	-	"array_hash_map.Custom(u64,debug.Dwarf.CompileUnit.SrcLocCache.LineEntry,array_hash_map.AutoContext(u64),false).sortContextInternal__func_143"
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\sort\pdq.zig:240:32	-	"array_hash_map.Custom(u64,debug.Dwarf.CompileUnit.SrcLocCache.LineEntry,array_hash_map.AutoContext(u64),false).sortContextInternal__func_143"
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1281:59	-	"array_hash_map.Custom(u64,debug.Dwarf.CompileUnit.SrcLocCache.LineEntry,array_hash_map.AutoContext(u64),false).getOrPutContextAdapted__func_178"
+post	trunc nsw	i16	i7	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1304:46	-	"array_hash_map.Custom(u64,debug.Dwarf.CompileUnit.SrcLocCache.LineEntry,array_hash_map.AutoContext(u64),false).getOrPutContextAdapted__func_178"
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1215:95	-	sort.pdq.breakPatterns__func_171
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1215:95	-	sort.pdq.breakPatterns__func_456
+post	trunc nsw	i128	i96	from padded-load	std\Io.zig:1035:38	-	Io.Threaded.lookupDns
+post	trunc nsw	i128	i96	from padded-load	std\Io\Threaded.zig:14768:47	-	Io.Threaded.lookupDns
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:12584:40	-	Io.Threaded.openSocketPosix
+post	trunc nsw	i128	i96	from padded-load	std\Io.zig:1031:36	-	"Io.Queue(Io.net.HostName.LookupResult).put"
+post	trunc nsw	i128	i96	from padded-load	std\Io.zig:1031:55	-	"Io.Queue(Io.net.HostName.LookupResult).put"
+post	trunc nsw	i128	i96	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:0:0	-	Io.Threaded.sleep
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.sleep
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.sleep
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:15495:46	-	Io.Threaded.processSpawnPosix
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:15360:37	-	Io.Threaded.processSpawnPosix
+post	trunc nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux.zig:1044:41	-	Io.Threaded.posixExecveat
+post	trunc nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux.zig:1044:41	-	Io.Threaded.posixExecveat
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	Io.Writer.printIntAny__func_552
+post	trunc nsw	i128	i96	from padded-load	std\Io\Threaded.zig:14643:39	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i128	i96	from padded-load	std\Io\Threaded.zig:14643:39	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.fileSetTimestamps
+post	trunc nsw	i128	i96	from padded-load	std\Io\Threaded.zig:14643:39	-	Io.Threaded.dirSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.dirSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.dirSetTimestamps
+post	trunc nsw	i128	i96	from padded-load	std\Io\Threaded.zig:14643:39	-	Io.Threaded.dirSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14634:16	-	Io.Threaded.dirSetTimestamps
+post	trunc nsw	i96	i64	from signed->signed	std\Io\Threaded.zig:14635:17	-	Io.Threaded.dirSetTimestamps
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:8628:31	-	Io.Threaded.fchmodatFallback
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:6961:23	-	Io.Threaded.dirRealPathFilePosix
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:5406:37	-	Io.Threaded.dirOpenDirPosix
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:4972:31	-	Io.Threaded.dirOpenFilePosix
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:4805:39	-	Io.Threaded.dirCreateFileAtomic
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:4390:31	-	Io.Threaded.dirCreateFilePosix
+post	trunc nsw	i128	i96	from padded-load	std\Io.zig:1035:61	-	Io.Threaded.batchAwaitConcurrent
+post	trunc nsw	i96	i64	from signed->signed	std\Io.zig:1114:16	-	Io.Threaded.batchAwaitConcurrent
+post	trunc nuw nsw	i64	i63	AFFECTED	std\Io\Threaded.zig:2915:62	-	Io.Threaded.batchAwaitConcurrent
+post	trunc nsw	i128	i96	from padded-load	std\Io.zig:1031:36	-	Io.Threaded.futexWait
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Threaded.zig:12789:40	-	Io.Threaded.netAcceptPosix
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	src\main.zig:317:64	src\main.zig:317	main.run
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	src\sys.zig:95:12	src\sys.zig:95	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.run
+post	trunc nuw nsw	i64	i32	no-dbg (not an AFFECTED type/loc in pre-opt inventory)	<no dbg>	-	main.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1674:46	-	debug.defaultHandleSegfault
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	metrics.logFinalCountersTo
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	metrics.logFinalCountersTo
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	metrics.logFinalCountersTo
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	metrics.emitZcSendSizeHistogram
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\metrics.zig:350	metrics.emitZcSendSizeHistogram
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	Io.Writer.printValue__func_872
+post	trunc nuw nsw	i128	i64	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1660:52	-	Io.Writer.printValue__func_872
+post	trunc nuw nsw	i128	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	Io.Writer.printValue__func_872
+post	trunc nsw	i128	i64	from signed->signed	std\math.zig:1077:23	-	Io.Writer.printValue__func_910
+post	trunc nuw nsw	i128	i64	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1660:52	-	Io.Writer.printValue__func_910
+post	trunc nuw nsw	i128	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	Io.Writer.printValue__func_910
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\metrics.zig:407	metrics.Server.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\metrics.zig:407	metrics.Server.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\metrics.zig:514	metrics.Server.run
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	src\sys.zig:95:12	src\sys.zig:95	sys.socket
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	-	fmt.bufPrint__func_1339
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1674:46	src\sys.zig:410	sys.Addr.str
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:417	sys.Addr.str
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.info__func_688
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.info__func_688
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_686
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_686
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_685
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_685
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	Thread.LinuxThreadImpl.spawn__func_1519.Instance.entryFn
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux\IoUring.zig:68:32	src\worker.zig:460	worker.Worker.setupRing
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i32	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1660:63	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.init
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	src\pool.zig:36:49	src\pool.zig:36	worker.Worker.init
+post	trunc nuw nsw	i32	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1228:9	src\worker.zig:374	worker.Worker.init
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux\IoUring.zig:295:37	src\worker.zig:798	worker.Worker.run
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux\IoUring.zig:295:37	src\worker.zig:798	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.run
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	udp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	udp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	udp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	src\worker.zig:721:31	src\worker.zig:721	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	src\tcp.zig:720:76	src\tcp.zig:720	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	src\tcp.zig:1082:26	src\tcp.zig:1082	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	src\tcp.zig:1113:26	src\tcp.zig:1113	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	src\tcp.zig:1118:76	src\tcp.zig:1118	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	tcp.dispatch
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.debug__func_1551
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_1549
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	src\tcp.zig:838:24	src\tcp.zig:838	tcp.kick
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	src\proxyproto.zig:52:23	src\proxyproto.zig:52	proxyproto.encode
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\proxyproto.zig:81	proxyproto.encode
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\proxyproto.zig:81	proxyproto.encode
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	worker.Worker.noteNapiId
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.warn__func_1587
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_1546
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_1545
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.mapAnon
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.summarise
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.summarise
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	main.summarise
+post	trunc nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux.zig:1044:41	src\sys.zig:160	sys.cpuCount
+post	trunc nuw nsw	i64	i10	llvm-inferred/unsigned-src (not AFFECTED)	std\os\linux.zig:7316:9	src\sys.zig:160	sys.cpuCount
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	config.parse
+post	trunc nuw nsw	i32	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\math.zig:1215:95	src\config.zig:533	config.parse
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_1833
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	src\sys.zig:28	sys.err__func_1860
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.takeBits
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.takeBits
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.takeBits
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.takeBits
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.peekBitsShort
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.peekBitsShort
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.peekBitsShort
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:1853:71	-	compress.flate.Decompress.peekBitsShort
+post	trunc nuw nsw	i16	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:606:12	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i16	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:606:12	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:690:30	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:699:44	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i16	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:606:12	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:699:44	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:711:44	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:699:44	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i64	i16	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:711:44	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i16	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:406:51	-	compress.flate.Decompress.streamInner
+post	trunc nuw nsw	i16	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\compress\flate\Decompress.zig:240:31	-	compress.flate.Decompress.streamInner

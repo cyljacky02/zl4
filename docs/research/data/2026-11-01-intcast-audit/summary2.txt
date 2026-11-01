@@ -1,0 +1,29 @@
+artifact           post nuw nsw  AFF amb post nsw  AFF amb | pre nsw  AFF s->s load | AFFECTED source sites
+exe-default                 131   32   0        1    0   0 |       4    3    1    0 | errno
+exe-zc8                     131   32   0        1    0   0 |       4    3    1    0 | errno
+exe-ev256                   180   44   0        1    0   0 |       4    3    1    0 | errno
+exe-mask                    133   32   0        1    0   0 |       4    3    1    0 | errno
+exe-safe                    146    3   1       27    0   0 |      26    6    8   12 | Threaded:2915, errno, lossyCast, math.cast
+bench-exe                   231   59   1        0    0   0 |       2    2    0    0 | errno
+analyzer-exe                355  203   4       23    1   0 |      32   12    8   12 | Threaded:2915, errno, json:784, lossyCast, math.cast
+t-yml-worker-4              468  232   1       21    0   0 |      27    8    7   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-yml-worker-8              468  232   1       21    0   0 |      27    8    7   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-yml-mask-4                388  221   1       22    0   0 |      28    8    8   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-yml-mask-8                388  221   1       22    0   0 |      28    8    8   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-bench                     507  227   2       21    0   0 |      27    8    7   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-vstore                    597  220   1       21    0   0 |      31   12    7   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-4-0                  629  244   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-4-256                717  261   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-8-0                  629  244   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-8-256                717  261   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-mask-4               631  244   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-main-mask-8               631  244   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-evidence                  528  213   4       22    1   0 |      34   14    8   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-req-evidence              404  210   1       21    0   0 |      27    8    7   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-req-payload               358  210   1       21    0   0 |      27    8    7   12 | Progress:615, Progress:616, Threaded:2915, errno, lossyCast, math.cast
+t-vmanifest                 555  214   1       21    0   0 |      31   12    7   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+t-analyzer                  552  213   4       22    1   0 |      34   14    8   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+refall-src                  717  259   4       23    1   0 |      35   14    9   12 | Progress:615, Progress:616, Threaded:2915, errno, json:784, lossyCast, math.cast
+refall-bench                622  237   2       21    0   0 |      36   13   11   12 | Progress:615, Progress:616, Threaded:2915, bench\sockmap_probe.zig:62, errno, json:784, lossyCast, math.cast
+sockmap-bench-exe            30    4   0        0    0   0 |       4    2    2    0 | errno
+sockmap-probe-exe            15    0   0        0    0   0 |       5    3    2    0 | errno, sockmap_probe.zig:62

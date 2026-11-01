@@ -1,0 +1,35 @@
+stage	flags	src	dst	class	location	zl4_frame	function
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.tls.initStatic
+pre	trunc nsw	i64	i32	signed->signed	sockmap_bench.zig:56:25	sockmap_bench.zig:56	sockmap_bench.setupBpf
+pre	trunc nsw	i64	i32	signed->signed	sockmap_bench.zig:74:26	sockmap_bench.zig:74	sockmap_bench.setupBpf
+pre	trunc nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	-	os.linux.errno__func_33
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	sockmap_bench.zig:109:20	sockmap_bench.zig:109	sockmap_bench.tcpPair
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	sockmap_bench.zig:112:20	sockmap_bench.zig:112	sockmap_bench.tcpPair
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	sockmap_bench.zig:175	sockmap_bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	sockmap_bench.zig:175	sockmap_bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:2085:20	sockmap_bench.zig:78	sockmap_bench.main
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\mem.zig:2085:20	sockmap_bench.zig:79	sockmap_bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	sockmap_bench.zig:172	sockmap_bench.main
+post	trunc nuw nsw	i64	i16	AFFECTED	std\os\linux.zig:1044:28	sockmap_bench.zig:172	sockmap_bench.main
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_bench.zig:36	sockmap_bench.out__func_39
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_bench.zig:36	sockmap_bench.out__func_39
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\Io\Writer.zig:1665:40	sockmap_bench.zig:36	sockmap_bench.out__func_39
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:369:32	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:537:12	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:549:12	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:543:12	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:549:12	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:469:30	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:479:34	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:0:0	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i8	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:116:23	-	Io.Writer.printValue__func_48
+post	trunc nuw nsw	i64	i32	llvm-inferred/unsigned-src (not AFFECTED)	std\fmt\float.zig:161:26	-	fmt.float.round__func_55

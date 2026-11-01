@@ -47,6 +47,7 @@ loopback.
 | [0024](0024-zerocopy-threshold-below-64k-buys-nothing.md) | `zerocopy_min` below 64 KiB buys nothing per core; four slots cause the 32 KiB share loss, but the README keeps 64k |
 | [0025](0025-physical-occupancy-census-at-batch-intake.md) | Physical arena occupancy is a census sampled at batch intake, not a count of ownership events |
 | [0026](0026-retain-four-zero-copy-notification-slots.md) | Retain four zero-copy notification slots: eight relieved the NIC slot pressure but missed the +5% per-core payoff at both thresholds |
+| [0027](0027-kernel-support-policy.md) | Kernel support policy: floor 6.12, recommended kernel 6.18.60+, capability probes instead of `uname` |
 
 ## Reading the numbers
 
