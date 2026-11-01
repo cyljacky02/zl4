@@ -26,8 +26,8 @@ jobs:
         # 2026-11-01). The others are kernel.org versions booted in a guest:
         # the kernel floor at the 6.12 line's latest stable sublevel, and the
         # recommended kernel. A bump is a one-line change here; the per-line
-        # skip allowlist is on the step "Skips by name against the runner
-        # kernel".
+        # skip allowances are on the step "Skips by name against the expected
+        # set".
         kernel: [runner, 6.12.115, 6.18.60]
         optimize: [debug, fast]
         include:
@@ -39,6 +39,13 @@ jobs:
       LANE_KERNEL: ${{ matrix.kernel }}
     steps:
       - uses: actions/checkout@v4
+
+      # The skip policy's own check, on synthetic logs: what it must accept
+      # and what it must reject (.github/skip-check-test.sh).
+      - name: Skip check self-test
+        if: matrix.kernel == 'runner'
+        shell: bash
+        run: bash .github/skip-check-test.sh
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -160,22 +167,23 @@ jobs:
             exit 1
           fi
 
-      # All suites reports skips in aggregate, intentionally disabled evidence
-      # tests included. A lane may skip more than the runner's kernel only by
-      # allowlisted tests, so the suites All suites built run again directly,
-      # where every test reports by name: on this lane's kernel, and the same
-      # binaries on the runner's (the guest's CPU is the runner's, passed
-      # through). Each test that skips only on the lane must be allowlisted,
-      # and the direct runs must match the build summary.
-      - name: Skips by name against the runner kernel
+      # All suites reports skips in aggregate. To check them by name, the
+      # suites it built run again directly on this lane's kernel, where every
+      # test reports its own result. A test may not skip a kernel feature the
+      # lane's kernel has (ADR-0027). So the lane's complete set of skips must
+      # equal exactly the build-disabled ones in .github/expected-skips.tsv,
+      # plus every occurrence of a test this kernel line is allowed to skip.
+      # A skip outside that set fails the lane. So does an expected skip that
+      # no longer happens, and an allowance whose test never ran. The direct
+      # run must also match the build summary's totals.
+      - name: Skips by name against the expected set
         if: steps.all-suites.outcome == 'success'
         shell: bash
         env:
-          # Tests that may skip on a VM lane's kernel line, and only there,
+          # Tests that must skip on a kernel line, keyed by major.minor,
           # because the line predates the kernel feature they probe: one full
-          # test name per line, keyed by major.minor. An entry that does not
-          # skip on its lane fails it. The required fixtures below need none:
-          # static NAPI tracking (6.13), the one optional feature above the
+          # test name per line. The required fixtures below need none: static
+          # NAPI tracking (6.13), the one optional kernel feature above the
           # floor, is probed in src/sys.zig, which only All suites runs.
           SKIP_ALLOW_6_12: |
             sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back
@@ -211,60 +219,17 @@ jobs:
             echo '::error::a suite failed when run directly on this lane'
             exit 1
           }
-          if [ "$LANE_KERNEL" = runner ]; then
-            cp "$dir/direct-lane.log" "$dir/direct-runner.log"
-          else
-            bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-runner.log" > /dev/null || {
-              cat "$dir/direct-runner.log"
-              echo '::error::a suite failed when run directly on the runner kernel'
-              exit 1
-            }
-          fi
-          # "<binary>\t<test>" for each skip, sorted; "?" where the test's own
-          # output split its name from its SKIP.
-          skips() {
-            awk '/^== / { binary = substr($0, 4); next }
-                 /^[0-9]+\/[0-9]+ .*\.\.\.SKIP$/ { sub(/^[0-9]+\/[0-9]+ /, ""); sub(/\.\.\.SKIP$/, ""); print binary "\t" $0; next }
-                 $0 == "SKIP" { print binary "\t?" }' "$1" | sort
-          }
-          skips "$dir/direct-lane.log" > "$dir/skips-lane.tsv"
-          skips "$dir/direct-runner.log" > "$dir/skips-runner.tsv"
-          comm -23 "$dir/skips-lane.tsv" "$dir/skips-runner.tsv" > "$dir/skips-lane-only.tsv"
-          comm -13 "$dir/skips-lane.tsv" "$dir/skips-runner.tsv" > "$dir/skips-runner-only.tsv"
-          allow="SKIP_ALLOW_$(echo "${LANE_KERNEL%.*}" | tr . _)"
-          printf '%s\n' "${!allow-}" | sed '/^$/d' > "$dir/skip-allow.txt"
-
           status=0
-          ran=$(grep -cE '^[0-9]+/[0-9]+ ' "$dir/direct-lane.log" || true)
-          lane_skipped=$(wc -l < "$dir/skips-lane.tsv")
-          if [ "$ran" != "$tests" ] || [ "$lane_skipped" != "$skipped" ]; then
-            echo "::error::run directly, the suites ran $ran tests and skipped $lane_skipped; in All suites, $tests and $skipped"
-            status=1
-          fi
-          while IFS=$'\t' read -r binary test; do
-            if ! grep -Fxq -- "$test" "$dir/skip-allow.txt"; then
-              echo "::error::skips on $LANE_KERNEL, not on the runner kernel, and is not allowlisted: $test (${binary##*/})"
-              status=1
-            fi
-          done < "$dir/skips-lane-only.tsv"
-          while IFS= read -r test; do
-            if ! cut -f 2 "$dir/skips-lane-only.tsv" | grep -Fxq -- "$test"; then
-              echo "::error::allowlisted for ${LANE_KERNEL%.*} but does not skip only there: $test"
-              status=1
-            fi
-          done < "$dir/skip-allow.txt"
-          while IFS=$'\t' read -r binary test; do
-            echo "::notice::skips on the runner kernel but runs on $LANE_KERNEL: $test (${binary##*/})"
-          done < "$dir/skips-runner-only.tsv"
+          bash .github/skip-check.sh "$dir" "$tests" "$skipped" | tee "$dir/skip-check.txt" || status=1
           {
             echo "### All suites, $LANE_KERNEL, ${{ matrix.optimize }}"
             echo
             grep -E '^Build Summary: ' "$dir/all-suites.log"
             echo
-            echo "Run directly: $lane_skipped skips here, $(wc -l < "$dir/skips-runner.tsv") on the runner kernel. Only here:"
+            grep -E '^Run directly: ' "$dir/skip-check.txt" || true
             echo
-            cut -f 2 "$dir/skips-lane-only.tsv" | sort | uniq -c | sed 's/^/    /'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+            cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
       # The build summary exposes aggregate skips (including intentionally
