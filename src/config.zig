@@ -426,7 +426,7 @@ fn parseListenerBlock(
                 const save = lx.pos;
                 const save_line = lx.line;
                 const attr = lx.next() orelse break;
-                if (std.mem.indexOfScalar(u8, attr, '=')) |eq| {
+                if (std.mem.findScalar(u8, attr, '=')) |eq| {
                     const key = attr[0..eq];
                     const value = attr[eq + 1 ..];
                     if (std.mem.eql(u8, key, "weight")) {

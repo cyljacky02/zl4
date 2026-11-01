@@ -29,7 +29,7 @@ const builtin = @import("builtin");
 const vm = @import("validation_manifest.zig");
 
 const linux = std.os.linux;
-const enabled = builtin.os.tag == .linux;
+const enabled = builtin.target.os.tag == .linux;
 
 pub const fd_t = i32;
 const MAX_FILE = 64 * 1024 * 1024;
@@ -66,7 +66,7 @@ pub fn closeFd(fd: fd_t) void {
 }
 
 fn zpath(buffer: *[256]u8, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
-    return std.fmt.bufPrintZ(buffer, fmt, args) catch error.NameTooLong;
+    return std.mem.printSentinel(buffer, fmt, args, 0) catch error.NameTooLong;
 }
 
 /// Open (or create exclusively) a directory relative to `parent`.
@@ -651,7 +651,7 @@ fn lockIdentity(buffer: *[256]u8, dir: fd_t, lock: linux.Statx) ![]const u8 {
     var directory: linux.Statx = undefined;
     try check(linux.statx(dir, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true }, &directory));
     if ((directory.mode & linux.S.IFMT) != linux.S.IFDIR) return error.InvalidLockFile;
-    return std.fmt.bufPrint(buffer, "zl4.raw-freeze.v1 {d}:{d}:{d} {d}:{d}:{d}\n", .{ directory.dev_major, directory.dev_minor, directory.ino, lock.dev_major, lock.dev_minor, lock.ino });
+    return std.mem.print(buffer, "zl4.raw-freeze.v1 {d}:{d}:{d} {d}:{d}:{d}\n", .{ directory.dev_major, directory.dev_minor, directory.ino, lock.dev_major, lock.dev_minor, lock.ino });
 }
 
 fn createAttemptLock(dir: fd_t) !void {
@@ -714,7 +714,7 @@ pub fn withRawWriter(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]
 
 fn withRawWriterObserved(allocator: std.mem.Allocator, attempt_dir: fd_t, name: [:0]const u8, context: anytype, comptime body: anytype, hook: ?FreezeHook) !void {
     if (comptime !enabled) return error.UnsupportedPlatform;
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
+    if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.endsWith(u8, name, ".tmp")) return error.InvalidRawName;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     // A callback may append in multiple writes. Keep the exclusive lease for
@@ -953,7 +953,7 @@ const TempRoot = struct {
     fd: fd_t,
     fn init() !TempRoot {
         var root: TempRoot = undefined;
-        const path = try std.fmt.bufPrintZ(&root.path, "/tmp/zl4-validation-store-{d}-{d}", .{ linux.getpid(), monotonicNs() });
+        const path = try std.mem.printSentinel(&root.path, "/tmp/zl4-validation-store-{d}-{d}", .{ linux.getpid(), monotonicNs() }, 0);
         root.len = path.len;
         if (linux.errno(linux.mkdir(path.ptr, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
         root.fd = try fdOf(linux.openat(linux.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
@@ -1191,22 +1191,22 @@ const TestChild = struct {
     }
     fn join(self: *TestChild) !void {
         try self.channel.expect('D');
-        var status: u32 = undefined;
+        var status: i32 = undefined;
         try check(linux.waitpid(self.pid, &status, 0));
         self.reaped = true;
-        try t.expectEqual(@as(u32, 0), status);
+        try t.expectEqual(@as(i32, 0), status);
     }
     fn kill(self: *TestChild) !void {
         try check(linux.kill(self.pid, .KILL));
-        var status: u32 = undefined;
+        var status: i32 = undefined;
         try check(linux.waitpid(self.pid, &status, 0));
         self.reaped = true;
-        try t.expectEqual(@as(u32, @intFromEnum(linux.SIG.KILL)), status & 0x7f);
+        try t.expectEqual(@as(u32, @backingInt(linux.SIG.KILL)), @as(u32, @bitCast(status)) & 0x7f);
     }
     fn deinit(self: *TestChild) void {
         if (!self.reaped) {
             _ = linux.kill(self.pid, .KILL);
-            var status: u32 = undefined;
+            var status: i32 = undefined;
             _ = linux.waitpid(self.pid, &status, 0);
         }
         closeFd(self.channel.input);

@@ -285,7 +285,7 @@ pub const BufRing = struct {
 };
 
 test "span walks entries FIFO and degrades loudly on desync" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
 
@@ -325,7 +325,7 @@ test "span walks entries FIFO and degrades loudly on desync" {
 }
 
 test "recv bundle spans multiple buffers FIFO on the real kernel" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
 
     // Feature-gate the whole test on what the kernel reports.
     var params = std.mem.zeroes(linux.io_uring_params);
@@ -439,7 +439,7 @@ test "recv bundle spans multiple buffers FIFO on the real kernel" {
 }
 
 test "buffer ring hands out and reclaims buffers" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
 
@@ -457,7 +457,7 @@ test "buffer ring hands out and reclaims buffers" {
 }
 
 test "a pinned buffer's release defers to the last unpin" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
 

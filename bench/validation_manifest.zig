@@ -298,13 +298,13 @@ pub const EvidenceKey = enum {
         "b7.kernel_source_identity",
     };
     comptime {
-        if (texts.len != @typeInfo(EvidenceKey).@"enum".fields.len) @compileError("every evidence key needs its external name");
+        if (texts.len != @typeInfo(EvidenceKey).@"enum".field_names.len) @compileError("every evidence key needs its external name");
     }
     pub fn text(self: EvidenceKey) []const u8 {
-        return texts[@intFromEnum(self)];
+        return texts[@backingInt(self)];
     }
     pub fn parse(name: []const u8) ?EvidenceKey {
-        for (texts, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return @enumFromInt(i);
+        for (texts, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return @fromBackingInt(@intCast(i));
         return null;
     }
     pub fn jsonStringify(self: EvidenceKey, jws: anytype) !void {
@@ -382,7 +382,7 @@ pub const RowId = struct {
     pub fn make(row_ordinal: u32, digest: Sha256Hex) !RowId {
         if (row_ordinal > 999_999) return error.RowOrdinalTooLarge;
         var id: RowId = undefined;
-        _ = try std.fmt.bufPrint(&id.bytes, "r{d:0>6}-{s}", .{ row_ordinal, digest.bytes[0..16] });
+        _ = try std.mem.print(&id.bytes, "r{d:0>6}-{s}", .{ row_ordinal, digest.bytes[0..16] });
         return id;
     }
     pub fn parse(text: []const u8) !RowId {
@@ -413,7 +413,7 @@ pub const RowId = struct {
 
 /// Diagnostic only. Never parsed, never a key; collisions are irrelevant.
 pub fn rowSlug(spec: RowSpec, buffer: []u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "{s}.{s}.{s}.{s}.r{d}", .{
+    return std.mem.print(buffer, "{s}.{s}.{s}.{s}.r{d}", .{
         @tagName(spec.family), @tagName(std.meta.activeTag(spec.shape.workload)), @tagName(spec.contender), spec.kernel_cell, spec.schedule.round_index,
     }) catch buffer[0..0];
 }
@@ -427,7 +427,7 @@ pub const AttemptId = struct {
     }
     /// `<run_id>/<row_id>/<attempt_no>` for humans and paths.
     pub fn render(self: AttemptId, buffer: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, "{s}/{s}/{d}", .{ self.run_id.slice(), self.row_id.slice(), self.attempt_no });
+        return std.mem.print(buffer, "{s}/{s}/{d}", .{ self.run_id.slice(), self.row_id.slice(), self.attempt_no });
     }
 };
 
@@ -675,7 +675,7 @@ pub fn verifyRun(run: Run) !void {
     }
     if (!has_proxy4 or !has_proxy8 or !has_non_proxy) return error.IncompleteAcceptedBinaries;
     for (run.cohort.toolchain.base_build_options, 0..) |option, i| {
-        if (option.len == 0 or std.mem.indexOf(u8, option, CONTENDER_BUILD_DELTA) != null) return error.InvalidBaseBuildOption;
+        if (option.len == 0 or std.mem.find(u8, option, CONTENDER_BUILD_DELTA) != null) return error.InvalidBaseBuildOption;
         if (i > 0 and std.mem.order(u8, run.cohort.toolchain.base_build_options[i - 1], option) != .lt) return error.BaseBuildOptionsNotCanonical;
     }
     for (run.cohort.accepted_binaries, 0..) |binary, i| {
@@ -914,7 +914,7 @@ pub fn verifyMilestones(attempt: AttemptId, milestones: []const Milestone) !void
         if ((m.abort != null) != (m.milestone == .aborted)) return error.MilestoneAbortMisplaced;
         if (m.raw_artifacts) |refs| for (refs, 0..) |ref, j| {
             if (!std.mem.startsWith(u8, ref.path, "raw/") or ref.path.len == 4) return error.ArtifactPathNotRaw;
-            if (std.mem.indexOf(u8, ref.path[4..], "/") != null or std.mem.eql(u8, ref.path[4..], "..")) return error.ArtifactPathNotRaw;
+            if (std.mem.find(u8, ref.path[4..], "/") != null or std.mem.eql(u8, ref.path[4..], "..")) return error.ArtifactPathNotRaw;
             for (refs[0..j]) |prior| if (std.mem.eql(u8, prior.path, ref.path)) return error.DuplicateArtifactPath;
             for (ref.evidence_keys, 0..) |key, k| for (ref.evidence_keys[0..k]) |prior| if (prior == key) return error.DuplicateArtifactEvidenceKey;
         };
@@ -1006,13 +1006,13 @@ pub const ReasonCode = enum {
     note_supersedes_attempt,
 
     pub fn text(self: ReasonCode) []const u8 {
-        return registry[@intFromEnum(self)].text;
+        return registry[@backingInt(self)].text;
     }
     pub fn statusClass(self: ReasonCode) StatusClass {
-        return registry[@intFromEnum(self)].class;
+        return registry[@backingInt(self)].class;
     }
     pub fn parse(code_text: []const u8) ?ReasonCode {
-        for (registry, 0..) |e, i| if (std.mem.eql(u8, e.text, code_text)) return @enumFromInt(i);
+        for (registry, 0..) |e, i| if (std.mem.eql(u8, e.text, code_text)) return @fromBackingInt(@intCast(i));
         return null;
     }
     pub fn jsonStringify(self: ReasonCode, jws: anytype) !void {
@@ -1092,10 +1092,10 @@ pub const registry = [_]RegistryEntry{
 };
 
 comptime {
-    const fields = @typeInfo(ReasonCode).@"enum".fields;
+    const fields = @typeInfo(ReasonCode).@"enum".field_names;
     if (fields.len != registry.len) @compileError("reason registry must cover every code exactly once");
     for (registry, 0..) |e, i| {
-        if (@intFromEnum(e.code) != i) @compileError("reason registry order must follow the enum");
+        if (@backingInt(e.code) != i) @compileError("reason registry order must follow the enum");
     }
 }
 
@@ -1276,7 +1276,7 @@ fn tokenBool(line: []const u8, key: []const u8) ?bool {
 /// Version 2 is absent; contradictory or missing checked fields are malformed.
 pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     const text = input.artifact.content;
-    const header_end = std.mem.indexOfScalar(u8, text, '\n') orelse return .{ .state = .malformed };
+    const header_end = std.mem.findScalar(u8, text, '\n') orelse return .{ .state = .malformed };
     const header = text[0..header_end];
     if (!std.mem.startsWith(u8, header, "rr-request-evidence version:")) return .{ .state = .malformed };
     const version = tokenValue(header, "version") orelse return .{ .state = .malformed };
@@ -1292,10 +1292,10 @@ pub fn verifyA8(input: VerifyInput) VerifyOutcome {
     if (run_id.len != 32 or !isLowerHex(run_id)) return .{ .state = .malformed };
     const assigned = input.assigned_identity orelse return .{ .state = .mismatched };
     if (!std.mem.eql(u8, run_id, assigned)) return .{ .state = .mismatched };
-    const footer_at = std.mem.lastIndexOf(u8, text, "rr-request-summary ") orelse return .{ .state = .malformed };
+    const footer_at = std.mem.findLast(u8, text, "rr-request-summary ") orelse return .{ .state = .malformed };
     if (footer_at != 0 and text[footer_at - 1] != '\n') return .{ .state = .malformed };
     const footer_line = text[footer_at..];
-    const footer_end = std.mem.indexOfScalar(u8, footer_line, '\n') orelse return .{ .state = .malformed };
+    const footer_end = std.mem.findScalar(u8, footer_line, '\n') orelse return .{ .state = .malformed };
     if (footer_end + 1 != footer_line.len) return .{ .state = .malformed };
     const footer = footer_line[0..footer_end];
     const footer_armed = tokenValue(footer, "verification-armed") orelse return .{ .state = .malformed };
@@ -1751,9 +1751,9 @@ fn appendCohortChecks(allocator: std.mem.Allocator, reasons: *std.ArrayList(Reas
     }
     if (arming.settle_s != manifest.row_spec.shape.settle_s) try reasons.append(allocator, reason(.harness_required_config_wrong, .{ .field = "settle_s" }));
     if (manifest.row_spec.shape.byte_verified_warmup_exchanges > 0 and !arming.warmup_byte_verified) try reasons.append(allocator, reason(.harness_verifier_not_armed, .{ .field = "warmup_byte_verified" }));
-    inline for (@typeInfo(Config).@"struct".fields) |f| {
-        if (!std.meta.eql(@field(arming.effective_config, f.name), @field(manifest.row_spec.config, f.name)))
-            try reasons.append(allocator, reason(.harness_required_config_wrong, .{ .field = f.name }));
+    inline for (@typeInfo(Config).@"struct".field_names) |name| {
+        if (!std.meta.eql(@field(arming.effective_config, name), @field(manifest.row_spec.config, name)))
+            try reasons.append(allocator, reason(.harness_required_config_wrong, .{ .field = name }));
     }
     for (manifest.assigned_identities) |assigned| {
         var matched = false;
@@ -2173,11 +2173,11 @@ test "canonical json is byte-stable and the digest is domain-separated" {
     const ja = try canonicalJson(s, &a);
     const jb = try canonicalJson(s, &b);
     try t.expectEqualStrings(ja, jb);
-    try t.expect(std.mem.indexOfScalar(u8, ja, ' ') == null);
+    try t.expect(std.mem.findScalar(u8, ja, ' ') == null);
     try t.expect(std.mem.startsWith(u8, ja, "{\"family\":\"perf\",\"comparison\":\"slot_three_way\",\"comparison_set\":1,"));
-    try t.expect(std.mem.indexOf(u8, ja, "\"workload\":{\"rr\":{\"size_bytes\":16384,\"connections\":64,\"generators\":1,\"generator_actor_ids\":[\"gen0\"],\"closed_loop\":true,\"think_time_us\":0,\"reconnect\":\"as_needed\",") != null);
-    try t.expect(std.mem.indexOf(u8, ja, "\"so_sndbuf\":null") != null);
-    try t.expect(std.mem.indexOf(u8, ja, "\"required_evidence\":[{\"key\":\"a8.payload_verification\",\"subject_actor_id\":\"gen0\",\"producer_actor_id\":\"gen0\"}]") != null);
+    try t.expect(std.mem.find(u8, ja, "\"workload\":{\"rr\":{\"size_bytes\":16384,\"connections\":64,\"generators\":1,\"generator_actor_ids\":[\"gen0\"],\"closed_loop\":true,\"think_time_us\":0,\"reconnect\":\"as_needed\",") != null);
+    try t.expect(std.mem.find(u8, ja, "\"so_sndbuf\":null") != null);
+    try t.expect(std.mem.find(u8, ja, "\"required_evidence\":[{\"key\":\"a8.payload_verification\",\"subject_actor_id\":\"gen0\",\"producer_actor_id\":\"gen0\"}]") != null);
     const digest = try rowSpecDigest(s);
     var plain: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(ja, &plain, .{});
@@ -2366,10 +2366,10 @@ test "reason registry: fixed class per code, namespace, precedence, no compariso
     for (registry) |e| {
         try t.expect(std.mem.startsWith(u8, e.text, "zl4.issue77."));
         try t.expectEqual(e.code, ReasonCode.parse(e.text).?);
-        try t.expect(std.mem.indexOf(u8, e.text, "fewer_than_three") == null);
-        try t.expect(std.mem.indexOf(u8, e.text, "p99_ratio") == null);
-        try t.expect(std.mem.indexOf(u8, e.text, "drift") == null);
-        try t.expect(std.mem.indexOf(u8, e.text, "<") == null);
+        try t.expect(std.mem.find(u8, e.text, "fewer_than_three") == null);
+        try t.expect(std.mem.find(u8, e.text, "p99_ratio") == null);
+        try t.expect(std.mem.find(u8, e.text, "drift") == null);
+        try t.expect(std.mem.find(u8, e.text, "<") == null);
     }
     try t.expect(ReasonCode.parse("zl4.issue77.provenance.missing_field.idle_timeout") == null);
     try t.expectEqual(Classification.pass, classify(&.{}));
@@ -2514,7 +2514,7 @@ test "A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatc
     try t.expectEqual(EvidenceState.absent, verifyA8(a8Input(fixtures.a8_v2, assigned)).state);
     try t.expectEqual(EvidenceState.mismatched, verifyA8(a8Input(good, fixtures.payload_run_id_1)).state);
     try t.expectEqual(EvidenceState.mismatched, verifyA8(a8Input(good, null)).state);
-    const header_end = std.mem.indexOfScalar(u8, good, '\n').?;
+    const header_end = std.mem.findScalar(u8, good, '\n').?;
     try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(good[0 .. header_end + 1], assigned)).state);
     try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(good[0 .. good.len - 1], assigned)).state);
     const unarmed_v3 = "rr-request-evidence version:3 generator:0 backend:0 " ++ fixtures.HEALTH ++ "\nrr-request-summary started:0 generator-health:unobserved\n";
@@ -2530,7 +2530,7 @@ test "A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatc
     const incomplete = try std.mem.replaceOwned(u8, t.allocator, good, "deadline-incomplete:0", "deadline-incomplete:1");
     defer t.allocator.free(incomplete);
     try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(incomplete, assigned)).state);
-    const summary_only = try std.fmt.allocPrint(t.allocator, "{s}{s}", .{ good[0 .. header_end + 1], good[std.mem.lastIndexOf(u8, good, "rr-request-summary ").?..] });
+    const summary_only = try t.allocator.print("{s}{s}", .{ good[0 .. header_end + 1], good[std.mem.findLast(u8, good, "rr-request-summary ").?..] });
     defer t.allocator.free(summary_only);
     try t.expectEqual(EvidenceState.malformed, verifyA8(a8Input(summary_only, assigned)).state);
 }
@@ -2914,17 +2914,17 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     const parsed = try parseResultLeaky(arena.allocator(), w.buffered());
     try t.expectEqual(Classification.pass, parsed.classification);
     try t.expect(parsed.attempt.eql(s.manifest.attempt));
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"product_decision\":\"not-derived-by-a7\"") != null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"scope\":[\"local\",\"loopback\"]") != null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"key\":\"a8.payload_verification\"") != null);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "a8_payload_verification") == null);
+    try t.expect(std.mem.find(u8, w.buffered(), "\"product_decision\":\"not-derived-by-a7\"") != null);
+    try t.expect(std.mem.find(u8, w.buffered(), "\"scope\":[\"local\",\"loopback\"]") != null);
+    try t.expect(std.mem.find(u8, w.buffered(), "\"key\":\"a8.payload_verification\"") != null);
+    try t.expect(std.mem.find(u8, w.buffered(), "a8_payload_verification") == null);
     var forged_present = c.result;
     const fake_a3 = [_]EvidenceEntry{.{ .key = .a3_fin_eof, .subject_actor_id = "gen0", .producer_actor_id = "gen0", .state = .present, .verifier = "fake", .verifier_version = 1, .artifact = "raw/gen0.fin" }};
     forged_present.evidence = &fake_a3;
     try t.expectError(error.ReservedEvidenceMarkedPresent, verifyResult(forged_present));
 
     const json = w.buffered();
-    const with_extra = try std.fmt.allocPrint(t.allocator, "{s},\"winner\":\"zc8\"}}\n", .{json[0 .. json.len - 2]});
+    const with_extra = try t.allocator.print("{s},\"winner\":\"zc8\"}}\n", .{json[0 .. json.len - 2]});
     defer t.allocator.free(with_extra);
     try t.expectError(error.MalformedArtifact, parseResultLeaky(arena.allocator(), with_extra));
     const forged = try std.mem.replaceOwned(u8, t.allocator, json, "not-derived-by-a7", "adopt-8-slots");
@@ -2940,7 +2940,7 @@ test "classifier: a complete, armed, byte-verified attempt passes and the result
     var rb: [32768]u8 = undefined;
     w = std.Io.Writer.fixed(&rb);
     try writeJson(s.run, &w);
-    try t.expect(std.mem.indexOf(u8, w.buffered(), "\"optimize\":\"ReleaseFast\"") != null);
+    try t.expect(std.mem.find(u8, w.buffered(), "\"optimize\":\"ReleaseFast\"") != null);
     const run = try parseRunLeaky(arena.allocator(), w.buffered());
     const manifest = try parseManifestLeaky(arena.allocator(), s.manifest_bytes, run);
     try t.expect(manifest.attempt.eql(s.manifest.attempt));

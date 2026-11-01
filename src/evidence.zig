@@ -76,7 +76,7 @@ pub const KernelRelease = struct {
     }
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !KernelRelease {
         const text = try std.json.innerParse([]const u8, allocator, source, options);
-        if (text.len > 64 or std.mem.indexOfScalar(u8, text, 0) != null) return error.UnexpectedToken;
+        if (text.len > 64 or std.mem.findScalar(u8, text, 0) != null) return error.UnexpectedToken;
         var result = KernelRelease{ .bytes = @splat(0) };
         @memcpy(result.bytes[0..text.len], text);
         return result;
@@ -875,8 +875,8 @@ test "memlock observations roundtrip infinity and independent read failures with
     var bytes: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     try std.json.Stringify.value(reads, .{}, &writer);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "infinity") != null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"soft\":null") != null);
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "infinity") != null);
+    try std.testing.expect(std.mem.find(u8, writer.buffered(), "\"soft\":null") != null);
     const parsed = try std.json.parseFromSlice([3]LimitRead, std.testing.allocator, writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualDeep(reads, parsed.value);

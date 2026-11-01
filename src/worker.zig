@@ -454,12 +454,12 @@ pub const Worker = struct {
         self.features = params.features;
     }
 
-    /// Zig 0.16 init_params mirror: only the syscall/outcome boundary differs.
-    /// Queue mapping remains in the standard library's public constructors.
+    /// Mirrors std's `IoUring.init_params` (Zig 0.17.0): only the syscall/outcome
+    /// boundary differs. Queue mapping remains in the standard library's public
+    /// constructors.
     pub fn setupRing(self: *Worker, entries: u16, p: *linux.io_uring_params) !linux.IoUring {
         if (comptime !evidence_enabled) return linux.IoUring.init_params(entries, p);
-        const assert = std.debug.assert;
-        assert(self.trace.setup_attempts < 2);
+        std.debug.assert(self.trace.setup_attempts < 2);
         const id = self.trace.setup_attempts;
         self.trace.setup_attempts += 1;
         var captured = evidence_linux.captureSnapshot(self.id, id, .setup);
@@ -471,7 +471,15 @@ pub const Worker = struct {
             self.trace.snapshots[id] = captured.snapshot;
             _ = self.recordEvidence(.{ .kind = .ring_setup_attempt, .snapshot_id = id });
         }
-        errdefer |err| observed.error_name = @errorName(err);
+        // Record the error name before the defer above publishes the snapshot.
+        return observedSetup(entries, p, observed) catch |err| {
+            observed.error_name = @errorName(err);
+            return err;
+        };
+    }
+
+    fn observedSetup(entries: u16, p: *linux.io_uring_params, observed: *evidence.SetupOutcome) !linux.IoUring {
+        const assert = std.debug.assert;
         if (entries == 0) return error.EntriesZero;
         if (!std.math.isPowerOfTwo(entries)) return error.EntriesNotPowerOfTwo;
         assert(p.sq_entries == 0);
@@ -489,7 +497,7 @@ pub const Worker = struct {
             observed.raw.value = @intCast(res);
             observed.returned_flags = p.flags;
             observed.returned_features = p.features;
-        } else observed.raw.errno = @intCast(@intFromEnum(linux.errno(res)));
+        } else observed.raw.errno = @intCast(@backingInt(linux.errno(res)));
         switch (linux.errno(res)) {
             .SUCCESS => {},
             .FAULT => return error.ParamsOutsideAccessibleAddressSpace,
@@ -884,7 +892,7 @@ pub const Worker = struct {
             else => {},
         }
         if (comptime evidence_enabled) {
-            if (cqe.res == -@as(i32, @intFromEnum(linux.E.NOMEM))) {
+            if (cqe.res == -@as(i32, @backingInt(linux.E.NOMEM))) {
                 const read = evidence_linux.readLimits();
                 completion.limit_read = read.value orelse if (read.errno) |errno| evidence.LimitRead.unavailable(errno) else .unknown;
             }
@@ -910,7 +918,7 @@ pub const Worker = struct {
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
-        } else switch (@as(linux.E, @enumFromInt(@as(u32, @intCast(-cqe.res))))) {
+        } else switch (@as(linux.E, @fromBackingInt(@intCast(@as(u32, @intCast(-cqe.res)))))) {
             .CANCELED, .INTR => {},
             .MFILE, .NFILE, .NOMEM => {
                 self.stats.conns_rejected.inc();
@@ -1043,7 +1051,7 @@ pub const Worker = struct {
 // ---------------------------------------------------------------------------
 
 test "ENOMEM handling alone samples limits and terminal snapshot never touches a ring" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     // Undefined ring and shared state: ignored completions and exit may not
     // inspect either. The limit is observed now, not at a prior kernel charge.
@@ -1066,7 +1074,7 @@ test "ENOMEM handling alone samples limits and terminal snapshot never touches a
 }
 
 test "setup seam matches std constructor and records validation and raw setup outcomes" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 3, .cpu = 0, .shared = undefined, .stats = &stats };
     var records: [2]evidence.Record = undefined;
@@ -1083,7 +1091,7 @@ test "setup seam matches std constructor and records validation and raw setup ou
 }
 
 test "setup seam modern and basic queues are mapped usable and equivalent to std" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
     for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
         var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
@@ -1119,7 +1127,7 @@ test "setup seam modern and basic queues are mapped usable and equivalent to std
 }
 
 test "evidence correlates a real cancel CQE to its exact target without a connection reference" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1145,7 +1153,7 @@ test "evidence correlates a real cancel CQE to its exact target without a connec
 }
 
 test "receive cancellation submission identifies its operation and direction" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1167,7 +1175,7 @@ test "receive cancellation submission identifies its operation and direction" {
 }
 
 test "dispatch emits connection-free evidence before recycling the connection" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1198,7 +1206,7 @@ test "dispatch emits connection-free evidence before recycling the connection" {
 }
 
 test "kick emits the selected zero-copy slot and opcode" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1235,7 +1243,7 @@ test "kick emits the selected zero-copy slot and opcode" {
 }
 
 test "kick emits SENDMSG_ZC for a multi-buffer chain" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1270,7 +1278,7 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
 }
 
 test "dispatch emits a TCP send completion for its exact slot" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1292,7 +1300,7 @@ test "dispatch emits a TCP send completion for its exact slot" {
 
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
-    cqe.res = -@as(i32, @intCast(@intFromEnum(linux.E.CANCELED)));
+    cqe.res = -@as(i32, @intCast(@backingInt(linux.E.CANCELED)));
     w.dispatch(cqe);
 
     const records = w.trace.recorder.records();
@@ -1318,7 +1326,7 @@ test "dispatch emits a TCP send completion for its exact slot" {
 }
 
 test "dispatch records notification completion and release separately" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1379,7 +1387,7 @@ test "dispatch records notification completion and release separately" {
 }
 
 test "dispatch records full-buffer ownership in the zero-copy chain" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1418,7 +1426,7 @@ test "dispatch records full-buffer ownership in the zero-copy chain" {
 }
 
 test "dispatch records the buffer and partial prefix pinned by a send" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1458,7 +1466,7 @@ test "dispatch records the buffer and partial prefix pinned by a send" {
 }
 
 test "dispatch retains a drained buffer until both partial-prefix notifications release it" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1533,7 +1541,7 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
 }
 
 test "dispatch preserves ownership when a partial pin and a later held chain release in either order" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     for ([_][2]u16{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
         var stats = metrics.Stats{};
         var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
@@ -1600,7 +1608,7 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
 }
 
 test "stale notification completion is classified without dereferencing the freed connection" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -1628,7 +1636,7 @@ test "stale notification completion is classified without dereferencing the free
 }
 
 test "stale receive buffer cleanup retains the old generation and signed error result" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     for ([_]i32{ 64, -125 }) |result| {
         var stats = metrics.Stats{};
         var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
@@ -1689,7 +1697,7 @@ test "stale receive buffer cleanup retains the old generation and signed error r
 }
 
 test "a copied batch holds every buffer it names before dispatch retires them" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
     defer cfg.deinit();
@@ -1747,7 +1755,7 @@ test "a copied batch holds every buffer it names before dispatch retires them" {
 }
 
 test "dispatch preserves zero-copy snapshots across receive pause and cancellation" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
     defer cfg.deinit();
@@ -1858,7 +1866,7 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
 }
 
 test "dispatch retains pause correlation through send-driven unpause until a new receive" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = false };
     defer cfg.deinit();
@@ -1956,7 +1964,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
 }
 
 test "closing paused receives retain per-buffer arrival evidence before release" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     inline for (.{ false, true }) |bundled| {
         var stats = metrics.Stats{};
         var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .recv_bundle = bundled };
@@ -2014,7 +2022,7 @@ test "closing paused receives retain per-buffer arrival evidence before release"
 }
 
 test "dispatch classifies a receive completion that arrives after pause" {
-    if (@import("builtin").os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -2069,7 +2077,7 @@ test "user_data round-trips every field" {
 // that entries which belong together are handed out only once there is
 // room for all of them.
 test "reserving two entries with one slot free submits before handing out either" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -2132,7 +2140,7 @@ fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags
 // zero-copy path counted, so neither passes without the dispatches. Neither
 // skips, so test.yml's skip-rejecting worker step holds in both builds.
 test "slot-use mask records each zero-copy slot whose data completion owes a notification" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -2170,7 +2178,7 @@ test "slot-use mask records each zero-copy slot whose data completion owes a not
 }
 
 test "slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var stats = metrics.Stats{};
     var w = Worker{ .id = 0, .cpu = 0, .shared = undefined, .stats = &stats };
     w.ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
@@ -2192,7 +2200,7 @@ test "slot-use mask ignores copying sends, errors, empty and notification-free c
     // Zero bytes prove nothing, notification owed or not.
     dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
     // An error that still owes its notification is not a send.
-    dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@intFromEnum(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
+    dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
     try std.testing.expect(c.dirs[1].zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
     // The notification itself releases the slot without marking it.
     dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);

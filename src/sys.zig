@@ -25,7 +25,7 @@ fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: an
     var buf: [2048]u8 = undefined;
     @memcpy(buf[0..tag.len], tag);
     var n: usize = tag.len;
-    if (std.fmt.bufPrint(buf[n..], fmt, args)) |body| {
+    if (std.mem.print(buf[n..], fmt, args)) |body| {
         n += body.len;
     } else |_| {
         const trunc = "<message truncated>";
@@ -44,16 +44,16 @@ pub fn err(comptime fmt: []const u8, args: anytype) void {
     emitTo(2, "[error] ", fmt, args);
 }
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.warn)) emitTo(2, "[warn ] ", fmt, args);
+    if (@backingInt(level) >= @backingInt(Level.warn)) emitTo(2, "[warn ] ", fmt, args);
 }
 pub fn infoTo(fd: fd_t, comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.info)) emitTo(fd, "[info ] ", fmt, args);
+    if (@backingInt(level) >= @backingInt(Level.info)) emitTo(fd, "[info ] ", fmt, args);
 }
 pub fn info(comptime fmt: []const u8, args: anytype) void {
     infoTo(2, fmt, args);
 }
 pub fn debug(comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) >= @intFromEnum(Level.debug)) emitTo(2, "[debug] ", fmt, args);
+    if (@backingInt(level) >= @backingInt(Level.debug)) emitTo(2, "[debug] ", fmt, args);
 }
 
 pub fn writeAll(fd: fd_t, bytes: []const u8) void {
@@ -395,7 +395,7 @@ pub const Addr = extern struct {
                     buf[n] = '.';
                     n += 1;
                 }
-                n += (std.fmt.bufPrint(buf[n..], "{d}", .{b}) catch return buf[0..n]).len;
+                n += (std.mem.print(buf[n..], "{d}", .{b}) catch return buf[0..n]).len;
             }
         } else if (self.family == AF_INET6) {
             buf[n] = '[';
@@ -407,14 +407,14 @@ pub const Addr = extern struct {
                     n += 1;
                 }
                 const grp = (@as(u16, self.ip[i * 2]) << 8) | self.ip[i * 2 + 1];
-                n += (std.fmt.bufPrint(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
+                n += (std.mem.print(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
             }
             buf[n] = ']';
             n += 1;
         } else {
             return "<none>";
         }
-        n += (std.fmt.bufPrint(buf[n..], ":{d}", .{self.port}) catch return buf[0..n]).len;
+        n += (std.mem.print(buf[n..], ":{d}", .{self.port}) catch return buf[0..n]).len;
         return buf[0..n];
     }
 
@@ -426,12 +426,12 @@ pub const Addr = extern struct {
         var port_txt: []const u8 = undefined;
 
         if (text.len > 0 and text[0] == '[') {
-            const close = std.mem.indexOfScalar(u8, text, ']') orelse return error.BadAddress;
+            const close = std.mem.findScalar(u8, text, ']') orelse return error.BadAddress;
             host = text[1..close];
             if (close + 1 >= text.len or text[close + 1] != ':') return error.BadAddress;
             port_txt = text[close + 2 ..];
         } else {
-            const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.BadAddress;
+            const colon = std.mem.findScalarLast(u8, text, ':') orelse return error.BadAddress;
             host = text[0..colon];
             port_txt = text[colon + 1 ..];
         }
@@ -450,7 +450,7 @@ pub const Addr = extern struct {
     }
 
     pub fn parseIp(text: []const u8) ParseError!Addr {
-        if (std.mem.indexOfScalar(u8, text, ':') != null) return parseIp6(text);
+        if (std.mem.findScalar(u8, text, ':') != null) return parseIp6(text);
         return parseIp4(text);
     }
 
@@ -471,16 +471,16 @@ pub const Addr = extern struct {
         var text = text_in;
 
         // optional %scope suffix
-        if (std.mem.indexOfScalar(u8, text, '%')) |pct| {
+        if (std.mem.findScalar(u8, text, '%')) |pct| {
             out.scope = std.fmt.parseInt(u32, text[pct + 1 ..], 10) catch 0;
             text = text[0..pct];
         }
 
         // trailing embedded IPv4 (::ffff:1.2.3.4)
         var tail4: ?[4]u8 = null;
-        if (std.mem.lastIndexOfScalar(u8, text, ':')) |last_colon| {
+        if (std.mem.findScalarLast(u8, text, ':')) |last_colon| {
             const tail = text[last_colon + 1 ..];
-            if (std.mem.indexOfScalar(u8, tail, '.') != null) {
+            if (std.mem.findScalar(u8, tail, '.') != null) {
                 const v4 = try parseIp4(tail);
                 tail4 = v4.ip[0..4].*;
                 text = text[0 .. last_colon + 1];
@@ -879,7 +879,7 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
 }
 
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
     // Probed raw first, so a kernel without the op — EINVAL before 6.8,
@@ -909,7 +909,7 @@ test "NAPI static tracking (6.13): mode switch, add/del semantics, read-back" {
     // static mode is (pre-6.13: the mode value lands in a must-be-zero byte
     // and the whole call is refused, which is also this test pinning the
     // fail-loud downlevel story the config comment promises).
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var ring = linux.IoUring.init(8, 0) catch return error.SkipZigTest;
     defer ring.deinit();
     var probe = std.mem.zeroes(linux.io_uring_napi);

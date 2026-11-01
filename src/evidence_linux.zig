@@ -8,7 +8,7 @@ const linux = sys.linux;
 
 const enabled = @import("build_options").evidence_events != 0;
 // Linux nsfs UAPI: NS_GET_PARENT and NS_GET_NSTYPE, kept local because
-// Zig 0.16 does not expose these ioctl constants in std.os.linux.
+// Zig 0.17 does not expose these ioctl constants in std.os.linux.
 const NS_GET_PARENT: usize = (0xB7 << 8) | 2;
 const NS_GET_NSTYPE: usize = (0xB7 << 8) | 3;
 
@@ -33,7 +33,7 @@ pub fn readLimits() evidence.Observation(evidence.LimitRead) {
     if (linux.errno(rc) == .SUCCESS) {
         result.value = evidence.LimitRead.observed(limits.cur, limits.max);
     } else {
-        result.errno = @intCast(@intFromEnum(linux.errno(rc)));
+        result.errno = @intCast(@backingInt(linux.errno(rc)));
     }
     return result;
 }
@@ -42,7 +42,7 @@ fn outcome(comptime T: type, rc: usize, begin: ?u64) evidence.Observation(T) {
     return if (linux.errno(rc) == .SUCCESS)
         .{ .begin_ns = begin, .end_ns = nowNs(), .value = @intCast(rc) }
     else
-        .{ .begin_ns = begin, .end_ns = nowNs(), .errno = @intCast(@intFromEnum(linux.errno(rc))) };
+        .{ .begin_ns = begin, .end_ns = nowNs(), .errno = @intCast(@backingInt(linux.errno(rc))) };
 }
 
 pub fn captureSnapshot(worker: u32, id: u8, purpose: @FieldType(evidence.Snapshot, "purpose")) Captured {
@@ -64,7 +64,7 @@ pub fn captureSnapshot(worker: u32, id: u8, purpose: @FieldType(evidence.Snapsho
         const stat_rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st);
         s.namespace.stat = .{ .begin_ns = stat_at, .end_ns = nowNs() };
         if (linux.errno(stat_rc) != .SUCCESS) {
-            s.namespace.stat.errno = @intCast(@intFromEnum(linux.errno(stat_rc)));
+            s.namespace.stat.errno = @intCast(@backingInt(linux.errno(stat_rc)));
         } else if (!st.mask.INO) {
             s.namespace.stat.error_name = "StatxInodeUnavailable";
         } else {
@@ -102,7 +102,7 @@ fn readStatus() evidence.ThreadStatus {
         const rc = linux.read(fd, bytes[used..].ptr, bytes.len - used);
         if (linux.errno(rc) == .INTR) continue;
         if (linux.errno(rc) != .SUCCESS) {
-            result.read.errno = @intCast(@intFromEnum(linux.errno(rc)));
+            result.read.errno = @intCast(@backingInt(linux.errno(rc)));
             result.read.end_ns = nowNs();
             return result;
         }
@@ -164,7 +164,7 @@ pub fn observeStartup() evidence.ProcessProvenance {
         const rc = linux.getrandom(id[used..].ptr, id.len - used, 0);
         if (linux.errno(rc) == .INTR) continue;
         if (linux.errno(rc) != .SUCCESS) {
-            p.run_id_errno = @intCast(@intFromEnum(linux.errno(rc)));
+            p.run_id_errno = @intCast(@backingInt(linux.errno(rc)));
             break;
         }
         if (rc == 0) {
@@ -180,7 +180,7 @@ pub fn observeStartup() evidence.ProcessProvenance {
     p.kernel_release.end_ns = nowNs();
     if (linux.errno(uname_rc) == .SUCCESS) {
         p.kernel_release.value = .{ .bytes = uts.release[0..64].* };
-    } else p.kernel_release.errno = @intCast(@intFromEnum(linux.errno(uname_rc)));
+    } else p.kernel_release.errno = @intCast(@backingInt(linux.errno(uname_rc)));
     var main_capture = captureSnapshot(0, 2, .exit);
     defer main_capture.close();
     p.main_tid = main_capture.snapshot.tid;
@@ -207,7 +207,7 @@ pub fn observeStartup() evidence.ProcessProvenance {
 pub fn writeProcess(directory: []const u8, p: evidence.ProcessProvenance) !void {
     if (comptime !enabled) return;
     var path: [4096]u8 = undefined;
-    const name = try std.fmt.bufPrintZ(&path, "{s}", .{directory});
+    const name = try std.mem.printSentinel(&path, "{s}", .{directory}, 0);
     const dir_rc = linux.openat(linux.AT.FDCWD, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(dir_rc) != .SUCCESS) return error.ProvenanceDirectoryOpenFailed;
     const dir_fd: sys.fd_t = @intCast(dir_rc);
@@ -247,7 +247,7 @@ pub const Trace = struct {
     pub fn init(directory: []const u8, worker: u32, capacity: u24) !Trace {
         if (capacity == 0) return error.EmptyEvidenceCapacity;
         var path: [4096]u8 = undefined;
-        const name = try std.fmt.bufPrintZ(&path, "{s}/worker-{d}.jsonl", .{ directory, worker });
+        const name = try std.mem.printSentinel(&path, "{s}/worker-{d}.jsonl", .{ directory, worker }, 0);
         // Each row needs a fresh directory. Never overwrite a previous attempt.
         const rc = linux.openat(linux.AT.FDCWD, name, .{
             .ACCMODE = .WRONLY,
@@ -300,13 +300,13 @@ pub const Trace = struct {
 };
 
 test "startup provenance exports one exclusive sidecar with independent memlock readback" {
-    if (@import("builtin").os.tag != .linux or !enabled) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or !enabled) return error.SkipZigTest;
     var path: [256]u8 = undefined;
-    const directory = try std.fmt.bufPrintZ(&path, "/tmp/zl4-process-test-{d}-{d}", .{ linux.getpid(), nowNs().? });
+    const directory = try std.mem.printSentinel(&path, "/tmp/zl4-process-test-{d}-{d}", .{ linux.getpid(), nowNs().? }, 0);
     if (linux.errno(linux.mkdir(directory, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
     defer _ = linux.rmdir(directory);
     var file_path: [512]u8 = undefined;
-    const artifact = try std.fmt.bufPrintZ(&file_path, "{s}/process.json", .{directory});
+    const artifact = try std.mem.printSentinel(&file_path, "{s}/process.json", .{directory}, 0);
     defer _ = linux.unlink(artifact);
     // This fixture performs the same soft-to-hard raise as startup, then
     // restores the previous soft limit. It is Linux-only, not a load test.
@@ -333,7 +333,7 @@ test "startup provenance exports one exclusive sidecar with independent memlock 
 }
 
 test "creator snapshot observes the accessing thread and retains its namespace handle" {
-    if (@import("builtin").os.tag != .linux or @import("build_options").evidence_events == 0) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux or @import("build_options").evidence_events == 0) return error.SkipZigTest;
     var captured = captureSnapshot(9, 0, .setup);
     defer captured.close();
     const s = captured.snapshot;
@@ -350,13 +350,13 @@ test "creator snapshot observes the accessing thread and retains its namespace h
 }
 
 test "trace exports JSONL to a new artifact and refuses to overwrite an attempt" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var path: [256]u8 = undefined;
-    const directory = try std.fmt.bufPrintZ(&path, "/tmp/zl4-evidence-test-{d}-{d}", .{ linux.getpid(), nowNs().? });
+    const directory = try std.mem.printSentinel(&path, "/tmp/zl4-evidence-test-{d}-{d}", .{ linux.getpid(), nowNs().? }, 0);
     if (linux.errno(linux.mkdir(directory, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
     defer _ = linux.rmdir(directory);
     var artifact_path: [512]u8 = undefined;
-    const artifact = try std.fmt.bufPrintZ(&artifact_path, "{s}/worker-3.jsonl", .{directory});
+    const artifact = try std.mem.printSentinel(&artifact_path, "{s}/worker-3.jsonl", .{directory}, 0);
     defer _ = linux.unlink(artifact);
 
     var trace = try Trace.init(directory, 3, 2);
