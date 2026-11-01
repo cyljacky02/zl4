@@ -18,8 +18,8 @@ cp zl4.conf.example zl4.conf     # then edit to taste
 ./zig-out/bin/zl4 -c zl4.conf
 ```
 
-Requires Zig 0.17 and Linux 5.19+ (6.0+ recommended — see *Kernel
-requirements*). No libc, no external packages.
+Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
+(see *Kernel requirements*). No libc, no external packages.
 
 ```
   -c, --config <path>   configuration file (default: ./zl4.conf)
@@ -75,8 +75,9 @@ processing out of IPI/softirq context and into the worker's own
 `io_uring_enter`, which measurably reduces scheduler noise and tail latency.
 It also means the ring must be created by the thread that will submit to it,
 so each worker builds its own ring (and all of its memory, for NUMA
-first-touch locality) on its own thread. If the kernel rejects the modern
-flags, setup falls back to a basic ring automatically.
+first-touch locality) on its own thread. Both flags are core kernel features:
+before any worker starts, zl4 checks that the kernel accepts them and refuses
+to start if it does not (see *Kernel requirements*).
 
 The completion queue is sized at twice the submission queue so multishot
 bursts do not overflow.
@@ -237,19 +238,69 @@ signal blocked in every other thread so only one observes it):
 
 ## Kernel requirements
 
-| Feature | Minimum |
-|---|---|
-| Provided buffer rings, multishot receive | 5.19 |
-| `SINGLE_ISSUER`, `DEFER_TASKRUN`, send-with-address | 6.0 |
-| Multishot `recvmsg` (UDP listener) | 6.0 |
-| `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 |
-| `zl4_zc_copied` (every zero-copy send asks for usage reporting, `IORING_SEND_ZC_REPORT_USAGE`; an older kernel refuses every send that asked, each is reissued without it, the downgrade is logged once per worker, and zero-copy carries on with the counter meaningless — `zl4_zc_unreported` counts) | 6.2 |
+zl4 supports Linux **6.12** and newer, and recommends **6.18.60** or newer
+(ADR-0027). CI runs the full test suite on both, and performance is measured on
+the recommended kernel.
 
-6.0 or newer is the practical floor. Ring setup falls back gracefully if the
-modern flags are rejected, but the UDP path needs 6.0.
+At startup zl4 checks what the kernel's io_uring can do; it does not read the
+version string.
 
-Some container runtimes block `io_uring` via seccomp. There is no epoll
-fallback; the proxy will fail to start and say so.
+- If a core feature is missing, zl4 refuses to start and says which one.
+- If the kernel is older than 6.12 but has every core feature (for example a
+  vendor kernel with backports), zl4 starts and logs that the kernel is
+  unsupported.
+
+| Feature | Since | Kind |
+|---|---|---|
+| Provided buffer rings, multishot accept | 5.19 | core |
+| Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
+| `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
+| `zerocopy_min`: `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 | optional |
+| `zl4_zc_copied`: `IORING_SEND_ZC_REPORT_USAGE`, asked on every zero-copy send | 6.2, and 6.1.y from 6.1.2 | with `zerocopy_min` |
+| `napi_busy_poll`, `napi_prefer_busy_poll`: `IORING_REGISTER_NAPI` | 6.9 | optional |
+| `recv_bundle`: `IORING_RECVSEND_BUNDLE` | 6.10 | optional |
+| `napi_tracking static`: `IO_URING_NAPI_TRACKING_STATIC` | 6.13 | optional |
+
+Core features are used unconditionally, so the code needs 6.1 at the very
+least. An optional feature is used only when its knob is on. If the kernel
+cannot provide it, zl4 refuses the knob at startup; it never ignores it
+silently. Defaults do not depend on the kernel.
+
+Known issues by version. These are documented, not enforced, because vendor
+kernels backport fixes into older sublevels:
+
+- **Before 6.12.115, 6.18.60 and 7.2.14**, a multishot poll can lose a retry
+  wakeup (`937d38dcacd6`). Every multishot receive and accept depends on that
+  wakeup.
+  - Upstream 7.0.y reached end of life without the fix.
+  - Ubuntu 26.04's 7.0.0-42.42 does not carry it either.
+- **`recv_bundle` on 6.12.y below 6.12.36**: bundles never form, because the
+  retry chain arrived in .36. The symptom is a bundle span of exactly 1.0
+  (ADR-0020).
+- **`napi_tracking dynamic` before 6.12.115, 6.18.60 and 7.2.14**: tracked
+  NAPI ids never expire (`9c151648780d`).
+- **6.1**: there is no inline multishot retry cap (`76b367a2d831`, in 6.6.y
+  from 6.6.17), so one flooding connection can monopolise a worker.
+
+### Deployment: io_uring must be allowed
+
+zl4 has no epoll fallback. Some hosts and runtimes block io_uring by default;
+then zl4 refuses to start and says why:
+
+- **RHEL 9.3+ and 10, and their rebuilds**, ship
+  `kernel.io_uring_disabled = 2`. Fix it either way:
+  - set it to 0: `sysctl -w kernel.io_uring_disabled=0`;
+  - or set it to 1 and set `kernel.io_uring_group` to a group zl4 runs in.
+- **Containers**: the default seccomp profiles of Docker 25+, containerd 2.0+,
+  CRI-O and Podman block `io_uring_setup`, `io_uring_enter` and
+  `io_uring_register`. Run zl4 with a profile that allows those three: start
+  from the runtime's default and add them.
+- **Kubernetes**: pods run unconfined unless one of these applies:
+  - the kubelet's `seccompDefault` is on (Talos turns it on);
+  - the namespace enforces Pod Security "Restricted", which needs a
+    `Localhost` profile like the one above;
+  - the cluster is GKE Autopilot, which does not accept custom profiles, so
+    zl4 cannot run there.
 
 ---
 
@@ -466,12 +517,12 @@ multishot receives: one completion may then span several provided buffers —
 one `recvmsg` call and one CQE where the default path pays one per
 `buffer_size` of arriving data. It does not touch the copy itself, only the
 per-buffer machinery around it, so its candidate win is bulk transfer and it
-should be invisible on small messages. Off by default while issue #43
-measures it; refused at startup, not ignored, on a kernel without
-`IORING_FEAT_RECVSEND_BUNDLE`.
+should be invisible on small messages. Off by default, as measured in
+ADR-0020. On a kernel without `IORING_FEAT_RECVSEND_BUNDLE` it is refused at
+startup, not ignored.
 
 **`napi_busy_poll`** registers each worker's ring for NAPI busy polling
-(`IORING_REGISTER_NAPI`, Linux 6.8+): a worker with nothing to complete polls
+(`IORING_REGISTER_NAPI`, Linux 6.9+): a worker with nothing to complete polls
 the NIC queues its sockets were last seen on for up to that many microseconds
 before it sleeps on the interrupt. That is CPU spent to take the
 interrupt-to-wakeup path out of each request's latency. **Measured over
@@ -496,8 +547,9 @@ measured win is a few percent of throughput on a box already saturated past
 the per-queue delivery ceiling.
 
 **`napi_tracking`** picks who maintains the busy poll's list of NIC queues
-(`dynamic`, the 6.8 default: the kernel re-learns an id on every poll arm and
-expires it after 60 s idle; `static`, Linux 6.13+: the worker registers the
+(`dynamic`, the 6.9 default: the kernel re-learns an id on every poll arm and
+is meant to expire it after 60 s idle, which it does only from 6.12.115,
+6.18.60 and 7.2.14; `static`, Linux 6.13+: the worker registers the
 ids itself, probed via `SO_INCOMING_NAPI_ID` on each accept and upstream
 connect). The poll loop is identical either way — static removes the
 per-event bookkeeping and makes the polled set independent of traffic
@@ -513,8 +565,8 @@ queues per worker, because RSS spreads each worker's connections over
 every queue. **Static is
 the recommended mode wherever `napi_busy_poll` is on and the kernel allows
 it**: the numbers stay inside the spread and the polled set stops depending
-on traffic history. The default stays `dynamic` so a config that works on
-6.8 keeps working.
+on traffic history. The default stays `dynamic`: `static` needs 6.13, above
+the 6.12 floor, and defaults do not depend on the kernel (ADR-0027).
 
 **System limits** worth raising for large deployments:
 
