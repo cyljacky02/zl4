@@ -47,6 +47,7 @@ pub const Workers = struct {
             return e;
         };
         self.* = .{ .allocator = allocator, .shared = shared, .threads = threads, .listener_fds = fds };
+        errdefer _ = self.finish();
         try self.launch();
         return self;
     }
@@ -163,7 +164,11 @@ pub const Workers = struct {
         var completion = Completion{};
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
-            t.worker.deinit();
+            if (t.worker.ready.load(.acquire) == 1) {
+                t.worker.deinit();
+            } else {
+                t.worker.deinitFailedInit();
+            }
         }
         const allocator = self.allocator;
         allocator.free(self.listener_fds);
@@ -313,7 +318,19 @@ fn inChild(comptime body: fn () anyerror!void) !void {
         linux.exit_group(0);
     }
     var status: i32 = undefined;
-    while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+    const deadline = sys.nowMs() + 15_000;
+    while (true) {
+        const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
+        if (linux.errno(rc) == .INTR) continue;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc != 0) break;
+        if (sys.nowMs() >= deadline) {
+            _ = linux.kill(@intCast(pid), .KILL);
+            while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+            return error.WorkerLifecycleTimedOut;
+        }
+        sys.sleepMs(1);
+    }
     const st: u32 = @bitCast(status);
     try std.testing.expect(linux.W.IFEXITED(st));
     try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
@@ -334,11 +351,110 @@ fn refusedRingReleasesPreparation() !void {
     const program = Program{ .len = filter.len, .filter = &filter };
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+    // Require the actual worker initialization diagnostic, not just NoWorkers:
+    // preparation/spawn refusal would otherwise pass without reaching the ring.
+    var logs: [2]sys.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&logs, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    defer sys.closeFd(logs[0]);
+    defer sys.closeFd(logs[1]);
+    const saved_rc = linux.dup(2);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(saved_rc));
+    const saved: sys.fd_t = @intCast(saved_rc);
+    defer sys.closeFd(saved);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(logs[1], 2)));
+    var restored = false;
+    defer if (!restored) {
+        _ = linux.dup2(saved, 2);
+    };
     const before = try countEntries("/proc/self/fd");
-    try std.testing.expectError(error.NoWorkers, Workers.start(std.heap.page_allocator, &fixture.shared));
+    const result = Workers.start(std.heap.page_allocator, &fixture.shared);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(saved, 2)));
+    restored = true;
+    var output: [2048]u8 = undefined;
+    const n = linux.read(logs[0], &output, output.len);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+    sys.writeAll(2, output[0..n]);
+    try std.testing.expect(std.mem.find(u8, output[0..n], "io_uring setup with modern flags failed") != null);
+    try std.testing.expect(std.mem.find(u8, output[0..n], "worker 0:") != null);
+    try std.testing.expectError(error.NoWorkers, result);
     try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
 }
 
 test "failed worker initialization releases prepared descriptors before returning" {
     try inChild(refusedRingReleasesPreparation);
+}
+
+fn usableWorkersReleaseOwnership() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const before = try countEntries("/proc/self/fd");
+    const owned = try Workers.start(std.testing.allocator, &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    // An auxiliary borrower uses the same shared stop flag, not a worker
+    // handle or private readiness state. Main owns and joins this thread.
+    var saw_stop = std.atomic.Value(bool).init(false);
+    const auxiliary = try std.Thread.spawn(.{}, struct {
+        fn run(shared: *wrk.Shared, observed: *std.atomic.Value(bool)) void {
+            while (!shared.stop.load(.acquire)) sys.sleepMs(1);
+            _ = shared.stats[0].loop_iterations.get();
+            observed.store(true, .release);
+        }
+    }.run, .{ &fixture.shared, &saw_stop });
+    owned.stopAndJoin();
+    owned.stopAndJoin();
+    auxiliary.join();
+    try std.testing.expect(saw_stop.load(.acquire));
+    const completion = owned.finish();
+    finished = true;
+    try std.testing.expect(!completion.evidence_incomplete);
+    try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
+    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+}
+
+test "worker ownership survives repeated shutdown and auxiliary borrowers" {
+    try inChild(usableWorkersReleaseOwnership);
+}
+
+fn rejectedSteeringReleasesWorkers() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.reuseport_steer = .cpu;
+    const before = try countEntries("/proc/self/fd");
+    // This error is reached only after a live worker has crossed readiness.
+    try std.testing.expectError(error.SteerPreconditions, Workers.start(std.heap.page_allocator, &fixture.shared));
+    try std.testing.expect(fixture.stop.load(.acquire));
+    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+}
+
+test "startup rejection after readiness joins and releases live workers" {
+    try inChild(rejectedSteeringReleasesWorkers);
+}
+
+fn failedPreparationReleasesEarlierListener() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const blocked = try sys.makeListener(fixture.listeners[0].addr, .{ .reuseport = false });
+    defer sys.closeFd(blocked);
+    const first = try sys.makeListener(fixture.listeners[0].addr, .{ .reuseport = false });
+    const first_addr = try sys.localAddr(first);
+    sys.closeFd(first);
+    var listeners = [_]@import("config.zig").Listener{ fixture.listeners[0], fixture.listeners[0] };
+    listeners[0].addr = first_addr;
+    listeners[1].addr = try sys.localAddr(blocked);
+    fixture.cfg.listeners = &listeners;
+    const before = try countEntries("/proc/self/fd");
+    try std.testing.expectError(error.NoWorkers, Workers.start(std.heap.page_allocator, &fixture.shared));
+    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+    const rebound = try sys.makeListener(first_addr, .{ .reuseport = false });
+    sys.closeFd(rebound);
+}
+
+test "preparation refusal releases an earlier listener before returning" {
+    try inChild(failedPreparationReleasesEarlierListener);
 }

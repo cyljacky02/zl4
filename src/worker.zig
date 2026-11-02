@@ -540,6 +540,18 @@ pub const Worker = struct {
     }
 
     pub fn deinit(self: *Worker) void {
+        self.deinitResources();
+        self.ring.deinit();
+    }
+
+    /// After a failed init, its errdefers have already unwound the ring and
+    /// completed buffer ring. The owner calls this only after joining the
+    /// worker; never touch an absent or already-deinitialized IoUring here.
+    pub fn deinitFailedInit(self: *Worker) void {
+        self.deinitResources();
+    }
+
+    fn deinitResources(self: *Worker) void {
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
             l.sel.deinit();
@@ -559,7 +571,6 @@ pub const Worker = struct {
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
         self.br.deinit();
-        self.ring.deinit();
     }
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
