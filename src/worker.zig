@@ -551,17 +551,25 @@ pub const Worker = struct {
         self.deinitResources();
     }
 
-    fn deinitResources(self: *Worker) void {
+    /// Close every listening socket this worker still holds, wherever `init`
+    /// left it: moved into its `Listener`, or still in the row `prepare`
+    /// filled because `init` failed or never ran. Leaves -1 behind, so it is
+    /// safe to call again. The owner calls it for a worker whose `init`
+    /// failed, once that is observed, to take the sockets out of service.
+    pub fn closeListeners(self: *Worker) void {
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
-            l.sel.deinit();
+            l.fd = -1;
         }
-        // Sockets `prepare` bound for a worker whose `init` never took them,
-        // because it failed or never ran.
         for (self.listener_fds) |*fd| {
             if (fd.* >= 0) sys.closeFd(fd.*);
             fd.* = -1;
         }
+    }
+
+    fn deinitResources(self: *Worker) void {
+        self.closeListeners();
+        for (self.listeners) |*l| l.sel.deinit();
         if (self.listeners_mem.len > 0) sys.unmap(self.listeners_mem);
         if (self.buckets_mem.len > 0) sys.unmap(self.buckets_mem);
         if (self.wake_fd >= 0) sys.closeFd(self.wake_fd);

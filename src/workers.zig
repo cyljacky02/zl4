@@ -101,6 +101,15 @@ pub const Workers = struct {
             if (!pending) break;
             sys.sleepMs(1);
         }
+        // A worker whose init failed still holds the sockets `prepare` bound
+        // for it, and they are still in every SO_REUSEPORT group: the kernel
+        // would go on handing them connections and datagrams that nobody
+        // accepts or reads. Close them as soon as the barrier settles, so a
+        // partial start serves from running workers only. The eventfd stays
+        // open for stopAndJoin, and `finish` releases the rest.
+        for (self.threads[0..self.started]) |*t| {
+            if (t.worker.ready.load(.acquire) == 2) t.worker.closeListeners();
+        }
         if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
             self.stopAndJoin();
             return error.NoWorkers;
