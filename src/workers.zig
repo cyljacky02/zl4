@@ -488,15 +488,37 @@ const TestLog = struct {
     }
 
     fn read(self: *TestLog, output: []u8) ![]const u8 {
+        return self.readWhen(output, "", 0);
+    }
+
+    /// `read`, once the log holds `needle` or `ms` have passed.
+    fn readWhen(self: *TestLog, output: []u8, needle: []const u8, ms: u64) ![]const u8 {
+        const deadline = sys.nowMs() + ms;
+        var len: usize = 0;
+        while (std.mem.find(u8, output[0..len], needle) == null and len < output.len and sys.nowMs() < deadline) {
+            const n = linux.read(self.fds[0], output[len..].ptr, output.len - len);
+            const e = linux.errno(n);
+            if (e == .AGAIN or e == .INTR) {
+                sys.sleepMs(1);
+                continue;
+            }
+            try std.testing.expectEqual(linux.E.SUCCESS, e);
+            len += n;
+        }
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(self.saved, 2)));
         self.restored = true;
-        while (true) {
-            const n = linux.read(self.fds[0], output.ptr, output.len);
-            if (linux.errno(n) == .INTR) continue;
-            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
-            sys.writeAll(2, output[0..n]);
-            return output[0..n];
+        // And whatever was logged before stderr was restored.
+        while (len < output.len) {
+            const n = linux.read(self.fds[0], output[len..].ptr, output.len - len);
+            const e = linux.errno(n);
+            if (e == .INTR) continue;
+            if (e == .AGAIN) break;
+            try std.testing.expectEqual(linux.E.SUCCESS, e);
+            if (n == 0) break;
+            len += n;
         }
+        sys.writeAll(2, output[0..len]);
+        return output[0..len];
     }
 
     fn deinit(self: *TestLog) void {
@@ -730,6 +752,95 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
 
 test "a partial start takes a failed worker's listening sockets out of service" {
     try inChild(exhaustedDescriptorsLeaveOneWorkerServing);
+}
+
+fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    // io_uring reads RLIMIT_NOFILE when it prepares an accept, so the worker
+    // must arm its accept under the limit this test then exhausts. It starts
+    // with room to spare, because an evidence build's init opens descriptors
+    // and closes some again; a low limit leaves only a few dozen to take.
+    const original = try sys.posix.getrlimit(.NOFILE);
+    var limited = original;
+    limited.cur = try limitLeaving((try openDescriptors()).low, 32);
+    try sys.posix.setrlimit(.NOFILE, limited);
+    errdefer sys.posix.setrlimit(.NOFILE, original) catch {};
+    const owned = try Workers.start(tracked.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const stats = &fixture.stats[0];
+    const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
+    var client_open = true;
+    defer if (client_open) sys.closeFd(client);
+
+    // Take every descriptor number left under the limit, then connect: the
+    // armed accept wakes for the client and finds no descriptor to give it.
+    var fillers: [64]sys.fd_t = undefined;
+    var filled: usize = 0;
+    defer for (fillers[0..filled]) |fd| sys.closeFd(fd);
+    while (filled < fillers.len) : (filled += 1) {
+        const rc = linux.dup(client);
+        if (linux.errno(rc) == .MFILE) break;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        fillers[filled] = @intCast(rc);
+    } else return error.TestDescriptorOutOfRange;
+    const loops_before = stats.loop_iterations.get();
+    const start_ms = sys.nowMs();
+    _ = try sys.connectNow(client, owned.threads[0].worker.listeners[0].local);
+    sys.sleepMs(200); // Twenty ticks out of descriptors.
+    const loops = stats.loop_iterations.get() - loops_before;
+    const elapsed = sys.nowMs() - start_ms;
+    const accepted_while_out = stats.conns_accepted.get();
+    const rejected = stats.conns_rejected.get();
+
+    // Descriptors again: the client that waited in the backlog is accepted.
+    for (fillers[0..filled]) |fd| sys.closeFd(fd);
+    filled = 0;
+    try sys.posix.setrlimit(.NOFILE, original);
+    const deadline = sys.nowMs() + 5_000;
+    while (stats.conns_accepted.get() == 0 and sys.nowMs() < deadline) sys.sleepMs(1);
+    const accepted = stats.conns_accepted.get();
+    sys.closeFd(client);
+    client_open = false;
+
+    // The episode ends at the first tick that finds accept armed again.
+    var output: [64 * 1024]u8 = undefined;
+    const text = try logs.readWhen(&output, "accepting again", 5_000);
+    const warnings = std.mem.count(u8, text, "[warn ] worker 0: accept");
+    const ended = std.mem.count(u8, text, "accepting again");
+    const tick = fixture.cfg.tick_ms;
+    errdefer std.debug.print("out of descriptors for {d} ms at a {d} ms tick: {d} loop iterations, {d} accept warnings, {d} episode ends, conns_rejected {d}, accepted {d} while out and {d} after\n", .{ elapsed, tick, loops, warnings, ended, rejected, accepted_while_out, accepted });
+    // Nothing was accepted while out, so the episode really happened, and it
+    // was reported once, naming what ran out, and ended once.
+    try std.testing.expectEqual(@as(u64, 0), accepted_while_out);
+    try std.testing.expectEqual(@as(usize, 1), warnings);
+    try std.testing.expect(std.mem.find(u8, text, "EMFILE") != null);
+    try std.testing.expectEqual(@as(usize, 1), ended);
+    // Each tick re-arms accept once, and it fails at once: the tick's
+    // completion and the accept's, about two loop iterations per tick. A
+    // worker that re-arms from the failed completion runs thousands.
+    try std.testing.expect(loops <= 4 * (elapsed / tick + 1));
+    // No connection was refused: io_uring takes accept's descriptor before it
+    // looks for a connection, so the client waited in the backlog.
+    try std.testing.expectEqual(@as(u64, 0), rejected);
+    try std.testing.expectEqual(@as(u64, 1), accepted);
+
+    _ = owned.finish();
+    finished = true;
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "a worker out of descriptors retries accept on its tick, then accepts the connection that waited" {
+    try inChild(exhaustedDescriptorsPaceAcceptByTheTick);
 }
 
 fn mappedBytes() !usize {

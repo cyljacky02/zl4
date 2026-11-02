@@ -621,7 +621,11 @@ fs.file-max
 ```
 
 `RLIMIT_NOFILE` is raised to the hard limit automatically at startup. Each TCP
-connection costs two descriptors, each UDP session one.
+connection costs two descriptors, each UDP session one. A worker whose accept
+runs out of descriptors, files or kernel memory warns once, naming which, and
+retries every `tick` until it accepts again, which it logs too. Connections
+wait in the listen backlog meanwhile and do not count in `zl4_conns_rejected`
+(#117).
 
 ---
 

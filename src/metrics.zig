@@ -92,6 +92,13 @@ const ZcSendSizes = struct {
 /// One per worker, cache-line isolated so worker N never dirties worker M's line.
 pub const Stats = struct {
     conns_accepted: Counter = .{},
+    /// Connections refused for want of a slot: one accepted into a full TCP
+    /// connection table and closed at once, or a new UDP flow with the session
+    /// table full. An accept that fails for want of a descriptor, a file or
+    /// kernel memory refuses none and is not counted: io_uring takes those
+    /// before it dequeues a connection, so one that was waiting stays in the
+    /// listen backlog. Until #117 each such failure counted, one per lap of
+    /// the worker's loop, for as long as the shortage lasted.
     conns_rejected: Counter = .{},
     conns_closed: Counter = .{},
     connect_failed: Counter = .{},

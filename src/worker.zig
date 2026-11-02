@@ -137,6 +137,10 @@ pub const Listener = struct {
     sel: upstream.Selector = .{},
     fd: sys.fd_t = -1,
     armed: bool = false,
+    /// TCP only: when accept on this listener ran out of descriptors, files or
+    /// kernel memory, until a tick finds it armed again; null otherwise. One
+    /// warning per episode, however many ticks it lasts (#117).
+    exhausted_since: ?u64 = null,
     /// Template read by the kernel for multishot recvmsg (UDP only).
     msg: linux.msghdr = undefined,
     iov_dummy: posix.iovec = undefined,
@@ -938,15 +942,30 @@ pub const Worker = struct {
 
     fn onAccept(self: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         const lid: u16 = @intCast(ud.idx);
-        if (!hasMore(cqe)) self.listeners[lid].armed = false;
+        const l = &self.listeners[lid];
+        if (!hasMore(cqe)) l.armed = false;
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
         } else switch (cqe.err()) {
             .CANCELED, .INTR => {},
-            .MFILE, .NFILE, .NOMEM => {
-                self.stats.conns_rejected.inc();
-                sys.warn("worker {d}: accept: out of file descriptors", .{self.id});
+            // io_uring takes the descriptor (`io_accept`), then the socket
+            // and its file (`do_accept`), before it dequeues a connection, so
+            // this refused none: one that was waiting is still in the listen
+            // backlog, and `conns_rejected` does not count it. Re-armed now,
+            // accept would fail the same way at once, client or no client,
+            // for as long as the shortage lasts: one lap of the loop, one
+            // completion and one warning each time (#117). The listener stays
+            // unarmed instead and `onTick` re-arms it, so accepting resumes at
+            // most a tick after the shortage ends.
+            .MFILE, .NFILE, .NOMEM => |e| {
+                if (l.exhausted_since == null) {
+                    l.exhausted_since = self.now;
+                    sys.warn("worker {d}: accept: out of {s}; retrying every tick ({d} ms) while connections wait in the listen backlog", .{
+                        self.id, shortage(e), self.shared.cfg.tick_ms,
+                    });
+                }
+                return;
             },
             else => |e| {
                 sys.debug("accept failed: {s}", .{@tagName(e)});
@@ -956,7 +975,16 @@ pub const Worker = struct {
             },
         }
 
-        if (!self.listeners[lid].armed) self.armListener(lid);
+        if (!l.armed) self.armListener(lid);
+    }
+
+    /// What an accept that failed with `e` ran out of, for its warning.
+    fn shortage(e: linux.E) []const u8 {
+        return switch (e) {
+            .MFILE => "descriptors (EMFILE: the process is at RLIMIT_NOFILE)",
+            .NFILE => "files or socket memory (ENFILE: check fs.file-max and kernel memory)",
+            else => "kernel memory (ENOMEM)",
+        };
     }
 
     /// `napi_tracking static` (issue #47): learn which NAPI instance delivers
@@ -1004,10 +1032,18 @@ pub const Worker = struct {
                 idx = next;
             }
         }
-        // A listener that lost its multishot arm (ENOBUFS, cancellation)
-        // is revived here rather than being silently dead.
+        // A listener that lost its multishot arm (ENOBUFS, cancellation, an
+        // accept out of descriptors) is revived here rather than being
+        // silently dead. A re-arm still standing at the next tick found what
+        // its accept had run out of: that ends the episode.
         for (self.listeners, 0..) |*l, i| {
-            if (!l.armed and !self.draining) self.armListener(@intCast(i));
+            if (self.draining) break;
+            if (!l.armed) {
+                self.armListener(@intCast(i));
+            } else if (l.exhausted_since) |since| {
+                l.exhausted_since = null;
+                sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, self.now - since });
+            }
         }
         // Connections that outlive the drain window are cut off.
         if (self.draining and self.now >= self.drain_deadline) self.forceClose();
@@ -2142,6 +2178,70 @@ test "reserving two entries with one slot free submits before handing out either
         std.debug.print("cqes={d} first={} second={} stale={d}\n", .{ total, seen_first, seen_second, stale });
         return error.TestUnexpectedResult;
     }
+}
+
+test "accept shortage diagnostics do not infer which ENFILE resource ran out" {
+    try std.testing.expectEqualStrings("descriptors (EMFILE: the process is at RLIMIT_NOFILE)", Worker.shortage(.MFILE));
+    // do_accept returns ENFILE for sock_alloc failure too, before allocating
+    // the file: the errno alone does not establish that fs.file-max was hit.
+    try std.testing.expectEqualStrings("files or socket memory (ENFILE: check fs.file-max and kernel memory)", Worker.shortage(.NFILE));
+    try std.testing.expectEqualStrings("kernel memory (ENOMEM)", Worker.shortage(.NOMEM));
+}
+
+// #117. Accept out of descriptors refused no connection, and re-armed from its
+// completion it fails again at once, a lap of the loop each time. The listener
+// waits for the tick instead, one warning covers the episode, and the episode
+// ends at the first tick that finds the tick's re-arm still standing. Nothing
+// here is submitted: the queued entries are the re-arms.
+test "accept out of descriptors waits for the tick and warns once an episode" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .tick_ms = 10 };
+    defer cfg.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = Shared{ .cfg = &cfg, .groups = &.{}, .backend_sa = &.{}, .backend_salen = &.{}, .connect_ts = &.{}, .stop = &stop, .stats = &.{} };
+    var stats = metrics.Stats{};
+    const lc = config.Listener{};
+    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined, .armed = true }};
+    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats, .listeners = &listeners };
+    w.ring = linux.IoUring.init(64, 0) catch return error.SkipZigTest;
+    defer w.ring.deinit();
+    const l = &w.listeners[0];
+    const accept_out = linux.io_uring_cqe{ .user_data = (UD{ .op = .accept }).pack(), .res = -@as(i32, @backingInt(linux.E.MFILE)), .flags = 0 };
+    const tick = linux.io_uring_cqe{ .user_data = (UD{ .op = .tick }).pack(), .res = -@as(i32, @backingInt(linux.E.TIME)), .flags = 0 };
+
+    // Out: unarmed, and nothing re-armed until the tick.
+    w.now = 1000;
+    w.dispatch(accept_out);
+    try std.testing.expect(!l.armed);
+    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
+    try std.testing.expectEqual(@as(u32, 0), w.ring.sq_ready());
+    // The tick re-arms accept, and itself; the re-armed accept fails again.
+    w.now = 1010;
+    w.dispatch(tick);
+    try std.testing.expect(l.armed);
+    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
+    w.dispatch(accept_out);
+    try std.testing.expect(!l.armed);
+    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
+    // Still the first episode: no second warning, which is what resetting
+    // this would mean.
+    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
+    // A re-arm that stands until the next tick ends the episode.
+    w.now = 1020;
+    w.dispatch(tick);
+    try std.testing.expectEqual(@as(u32, 4), w.ring.sq_ready());
+    w.now = 1030;
+    w.dispatch(tick);
+    try std.testing.expect(l.armed);
+    try std.testing.expectEqual(@as(?u64, null), l.exhausted_since);
+    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
+    // So the next shortage is a new episode, and warns again.
+    w.now = 1040;
+    w.dispatch(accept_out);
+    try std.testing.expectEqual(@as(?u64, 1040), l.exhausted_since);
+    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
+    // No connection was refused at any point.
+    try std.testing.expectEqual(@as(u64, 0), stats.conns_rejected.get());
 }
 
 // Issue 77 NIC payoff contract §3 part 4 and §5: the slot-use mask in the
