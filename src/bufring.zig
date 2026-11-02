@@ -68,15 +68,44 @@ pub const BufRing = struct {
         self.group = group;
         self.ring_fd = ring_fd;
         errdefer self.deinit();
-        linux.IoUring.buf_ring_init(self.ring);
 
         self.arena = try sys.mapAnon(@as(usize, count) * bsize);
-        const meta_bytes = @as(usize, count) * (@sizeOf(u16) + @sizeOf(u32) * 2 + 2);
-        self.meta = try sys.mapAnon(meta_bytes);
+        self.meta = try sys.mapAnon(metaBytes(count));
+        self.layOut(self.ring, self.arena, self.meta, count, bsize);
+    }
 
-        // count is a power of two >= 64, so every sub-array starts 4-aligned;
+    /// Bytes of side records a ring of `count` buffers keeps in `meta`.
+    pub fn metaBytes(count: u16) usize {
+        return @as(usize, count) * (@sizeOf(u16) + @sizeOf(u32) * 2 + 2);
+    }
+
+    /// Lay a ring of `count` buffers of `bsize` bytes out over `ring`, `arena`
+    /// and `meta`, and publish every buffer: all of `init` but registering the
+    /// ring and mapping its memory. Over memory a test owns, and never
+    /// registered, this is a ring no kernel reads: its side records, pins and
+    /// deferred releases work as they do in production, and nothing consumes
+    /// what it publishes. Relay code runs against one without io_uring
+    /// (#127). It is never `deinit`ed: its memory is not `init`'s to unmap.
+    pub fn layOut(
+        self: *BufRing,
+        ring: *align(sys.page_size) linux.io_uring_buf_ring,
+        arena: []align(sys.page_size) u8,
+        meta: []align(sys.page_size) u8,
+        count: u16,
+        bsize: u32,
+    ) void {
+        std.debug.assert(std.math.isPowerOfTwo(count));
+        std.debug.assert(arena.len >= @as(usize, count) * bsize);
+        std.debug.assert(meta.len >= metaBytes(count));
+        self.ring = ring;
+        self.arena = arena;
+        self.meta = meta;
+        self.count = count;
+        linux.IoUring.buf_ring_init(ring);
+
+        // count is a power of two >= 2, so every sub-array starts 4-aligned;
         // the two byte arrays sit last and need no alignment.
-        const base = self.meta.ptr;
+        const base = meta.ptr;
         const off_start = @as(usize, count) * @sizeOf(u16);
         const len_start = off_start + @as(usize, count) * @sizeOf(u32);
         const pins_start = len_start + @as(usize, count) * @sizeOf(u32);
