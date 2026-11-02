@@ -1,4 +1,5 @@
-//! main.zig — startup, worker supervision, shutdown.
+//! main.zig — CLI, shared state, auxiliaries, signals and the shutdown order;
+//! `Workers` in workers.zig owns the workers themselves.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -260,11 +261,9 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
 
+    // Nothing between here and the shutdown below can fail: the workers and
+    // the auxiliaries borrow this frame until that sequence has joined them.
     const owned_workers = try worker_set.Workers.start(gpa, &shared);
-    var finished = false;
-    defer if (!finished) {
-        _ = owned_workers.finish();
-    };
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
@@ -293,7 +292,6 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
     if (health_thread) |h| h.join();
     if (stats_thread) |s| s.join();
     const completion = owned_workers.finish();
-    finished = true;
 
     metrics.logFinalCounters(&registry);
     if (completion.evidence_incomplete) return error.EvidenceIncomplete;
