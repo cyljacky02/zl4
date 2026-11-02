@@ -6,19 +6,18 @@
 # accounts for a successful All suites build on one lane. The caller captures
 # all-suites.log in <dir>; this module owns inventory, replay and skip policy,
 # and the lane's step summary ($GITHUB_STEP_SUMMARY, headed with LANE_KERNEL
-# and LANE_OPTIMIZE).
+# and LANE_OPTIMIZE). Skips are checked by name (ADR-0027: a test may not
+# skip a kernel feature the lane's kernel has). The lane's complete set of
+# skips must equal the expected set in $EXPECTED_SKIPS (default
+# .github/expected-skips.tsv): its build-disabled skips, plus every
+# occurrence of each test the lane's kernel line must skip (LANE_KERNEL=
+# 6.12.115 is on line 6.12). Exits nonzero, after an ::error:: line per
+# problem, on any other skip, on an expected skip that did not happen, on an
+# allowance no suite ran, on a test whose result was not recognised, and on
+# totals that differ from All suites'.
 #
 #   bash .github/account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]
 # checks one Required step's `zig test` log (see required() below).
-#
-# Skips are checked by name (ADR-0027: a test may not skip a kernel feature
-# the lane's kernel has). The lane's complete set of skips must equal the
-# expected set in $EXPECTED_SKIPS (default .github/expected-skips.tsv): its
-# build-disabled skips, plus every occurrence of each test the lane's kernel
-# line must skip (LANE_KERNEL=6.12.115 is on line 6.12). Exits nonzero, after
-# an ::error:: line per problem, on any other skip, on an expected skip that
-# did not happen, on an allowance no suite ran, on a test whose result was
-# not recognised, and on totals that differ from All suites'.
 set -euo pipefail
 export LC_ALL=C
 
@@ -51,8 +50,8 @@ required() {
   local usage='usage: account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]'
   local log=${1:?$usage}
   shift
-  local status=0 row test counted named=0 prefix='' count='' n
-  local -a rows names=()
+  local status=0 i test counted named=0 prefix='' count='' n
+  local -a rows tests names=()
   local -A ran=() wanted=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -61,14 +60,15 @@ required() {
       *) echo "::error::account-lane.sh required: unknown argument $1"; return 1 ;;
     esac
   done
+  # "<test>\t<result>", and the tests alone, in the order they ran.
   mapfile -t rows < <(results "$log" | cut -f 2-)
-  for row in "${rows[@]}"; do
-    test=${row%$'\t'*}
-    case ${row##*$'\t'} in
+  tests=("${rows[@]%$'\t'*}")
+  for i in "${!rows[@]}"; do
+    case ${rows[i]##*$'\t'} in
       OK) ;;
-      SKIP) echo "::error::skipped in $log: $test"; status=1 ;;
-      '?') echo "::error::no recognised result in $log: $test"; status=1 ;;
-      *) echo "::error::failed in $log: $test"; status=1 ;;
+      SKIP) echo "::error::skipped in $log: ${tests[i]}"; status=1 ;;
+      '?') echo "::error::no recognised result in $log: ${tests[i]}"; status=1 ;;
+      *) echo "::error::failed in $log: ${tests[i]}"; status=1 ;;
     esac
   done
   # The runner closes with "All N tests passed." only when every test
@@ -87,8 +87,8 @@ required() {
     fi
   fi
   if [ "$named" = 1 ]; then
-    for row in "${rows[@]}"; do
-      ran[${row%$'\t'*}]=1
+    for test in "${tests[@]}"; do
+      ran[$test]=1
     done
     for test in "${names[@]}"; do
       wanted[$test]=1
@@ -97,8 +97,7 @@ required() {
         status=1
       fi
     done
-    for row in "${rows[@]}"; do
-      test=${row%$'\t'*}
+    for test in "${tests[@]}"; do
       if [ -z "${wanted[$test]-}" ]; then
         echo "::error::ran in $log, but is not named: $test"
         status=1
@@ -107,8 +106,8 @@ required() {
   fi
   if [ -n "$prefix" ]; then
     n=0
-    for row in "${rows[@]}"; do
-      if [[ $row == "$prefix"* ]]; then n=$((n + 1)); fi
+    for test in "${tests[@]}"; do
+      if [[ $test == "$prefix"* ]]; then n=$((n + 1)); fi
     done
     if [ "$n" != "$count" ]; then
       echo "::error::$log ran $n tests named $prefix*, not $count"
@@ -233,7 +232,7 @@ fi
 # The replay's skips, by name, against the expected set; totals against All
 # suites' own.
 check_skips() {
-  local status=0 binary test line ran lane_skipped
+  local status=0 binary test kernel_line ran lane_skipped
   local -a pairs disabled=() allowed=()
   results "$dir/direct-lane.log" > "$dir/results.tsv"
   awk -F'\t' '$3 == "SKIP" { print $1 "\t" $2 }' "$dir/results.tsv" | sort > "$dir/skips-lane.tsv"
@@ -243,8 +242,8 @@ check_skips() {
   # of * stands for every suite that ran the test; at least one must have.
   # mapfile reads awk to the end, so a large table cannot end its search
   # early with a SIGPIPE that pipefail would report as a missing test.
-  while IFS=$'\t' read -r binary test line; do
-    if [ -n "$line" ] && [ "$line" != "${kernel%.*}" ]; then
+  while IFS=$'\t' read -r binary test kernel_line; do
+    if [ -n "$kernel_line" ] && [ "$kernel_line" != "${kernel%.*}" ]; then
       continue
     fi
     if [ "$binary" = '*' ]; then
@@ -256,7 +255,7 @@ check_skips() {
     else
       pairs=("$binary"$'\t'"$test")
     fi
-    if [ -n "$line" ]; then
+    if [ -n "$kernel_line" ]; then
       allowed+=("${pairs[@]}")
     else
       disabled+=("${pairs[@]}")
