@@ -188,32 +188,14 @@ jobs:
       # is allowed to skip.
       # A skip outside that set fails the lane. So does an expected skip that
       # no longer happens, and an allowance whose test never ran. The direct
-      # run must also match the build summary's totals.
+      # run must also match the build summary's totals. account-lane.sh does
+      # all of it, and writes the lane's step summary however it ends.
       - name: Skips by name against the expected set
         if: steps.all-suites.outcome == 'success'
         shell: bash
-        run: |
-          set -o pipefail
-          export LC_ALL=C
-          dir="$RUNNER_TEMP/correctness"
-          status=0
-          bash .github/account-lane.sh "$dir" || status=$?
-          {
-            echo "### All suites, $LANE_KERNEL, ${{ matrix.optimize }}"
-            echo
-            if [ -f "$dir/all-suites.log" ]; then
-              grep -E '^Build Summary: ' "$dir/all-suites.log" || true
-            fi
-            echo
-            if [ -f "$dir/skip-check.txt" ]; then
-              grep -E '^Run directly: ' "$dir/skip-check.txt" || true
-            fi
-            echo
-            if [ -f "$dir/skips-lane.tsv" ]; then
-              cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY" || true
-          exit "$status"
+        env:
+          LANE_OPTIMIZE: ${{ matrix.optimize }}
+        run: bash .github/account-lane.sh "$RUNNER_TEMP/correctness"
 
       # The build summary exposes aggregate skips (including intentionally
       # disabled evidence tests). Re-run required worker fixtures with evidence

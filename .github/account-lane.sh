@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The one reader of Zig's test output in test.yml. It accounts for a
 # successful All suites build on one lane; the caller captures all-suites.log
-# in <dir>, and this module owns inventory, replay and skip policy.
+# in <dir>, and this module owns inventory, replay and skip policy, and the
+# lane's step summary ($GITHUB_STEP_SUMMARY, headed with LANE_KERNEL and
+# LANE_OPTIMIZE).
 #   bash .github/account-lane.sh <dir>
 #
 # Skips are checked by name (ADR-0027: a test may not skip a kernel feature
@@ -38,6 +40,28 @@ results() {
 dir=$(cd "${1:?usage: account-lane.sh <artifact-directory>}" && pwd)
 kernel=${LANE_KERNEL:?LANE_KERNEL must name the lane}
 expected=${EXPECTED_SKIPS:-.github/expected-skips.tsv}
+
+# The step summary, however the accounting ends: All suites' own summary
+# line, the direct run's verdict once the skip check reaches it, and the
+# lane's skips by name. It is best effort, and decides nothing.
+verdict=''
+summary() {
+  if [ -z "${GITHUB_STEP_SUMMARY-}" ]; then return; fi
+  {
+    echo "### All suites, $kernel${LANE_OPTIMIZE:+, $LANE_OPTIMIZE}"
+    echo
+    if [ -f "$dir/all-suites.log" ]; then
+      grep -E '^Build Summary: ' "$dir/all-suites.log" || true
+    fi
+    echo
+    if [ -n "$verdict" ]; then echo "$verdict"; fi
+    echo
+    if [ -f "$dir/skips-lane.tsv" ]; then
+      cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
+    fi
+  } >> "$GITHUB_STEP_SUMMARY" || true
+}
+trap summary EXIT
 if ! : > "$dir/all-suites-counts.txt"; then
   echo "::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
   exit 1
@@ -171,7 +195,8 @@ check_skips() {
     status=1
   done < "$dir/skips-missing.tsv"
 
-  echo "Run directly: $ran tests, $lane_skipped skips; ${#disabled[@]} build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - ${#disabled[@]} )) allowed for this kernel line."
+  verdict="Run directly: $ran tests, $lane_skipped skips; ${#disabled[@]} build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - ${#disabled[@]} )) allowed for this kernel line."
+  echo "$verdict"
   return "$status"
 }
-check_skips | tee "$dir/skip-check.txt"
+check_skips

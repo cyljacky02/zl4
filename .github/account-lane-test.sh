@@ -74,11 +74,15 @@ EOF
   # supplied to the checker. Each case exercises the same public command.
   # A diagnostic must appear in the output. errors, where set, are its
   # ::error:: lines exactly: any other would blame the wrong thing (#119).
-  # verdict, where set, is a line the output must hold whole.
-  local diagnostic='' errors='' verdict='' before_replay=0 at_replay=0
+  # verdict, where set, is a line the output must hold whole, and
+  # step_summary the whole step summary the module writes.
+  local diagnostic='' errors='' verdict='' step_summary='' before_replay=0 at_replay=0
   case "$name" in
     floor-clean)
       verdict='Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.'
+      step_summary=$(printf '%s\n' '### All suites, 6.12.115, debug' '' \
+        'Build Summary: 4/4 steps succeeded; 5/8 tests passed; 3 skipped' '' "$verdict" '' \
+        '          2 sys.test.static napi (6.13)' '          1 worker.test.evidence only')
       ;;
     inventory-missing)
       rm "$cache/o/b/test-zc-slots-8"
@@ -273,8 +277,11 @@ EOF
   if [ "$name" = stale-allowance ]; then diagnostic='expected to skip'; fi
   (
     cd "$root"
+    # Each case has its own step summary: in CI, the self-test's step would
+    # otherwise collect every case's.
     export LANE_KERNEL=$kernel EXPECTED_SKIPS="$root/expected.tsv" \
-      ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH"
+      ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH" \
+      GITHUB_STEP_SUMMARY="$root/step-summary.md" LANE_OPTIMIZE=debug
     if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
     if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
     bash .github/account-lane.sh "$dir"
@@ -288,6 +295,13 @@ EOF
   fi
   if [ -n "$errors" ] && [ "$(grep '^::error::' "$dir/out.txt")" != "$errors" ]; then
     problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
+  fi
+  # However the accounting ends, the step summary names the lane.
+  if [ "$(head -n 1 "$root/step-summary.md" 2> /dev/null)" != "### All suites, $kernel, debug" ]; then
+    problem="$problem step summary does not name the lane"
+  fi
+  if [ -n "$step_summary" ] && [ "$(cat "$root/step-summary.md")" != "$step_summary" ]; then
+    problem="$problem step summary differs"
   fi
   if [ "$name" = replay-failure ] || [ "$name" = adapter-failure ]; then
     grep -Fq '== ' "$dir/direct-lane.log" || problem="$problem lost replay framing"
@@ -304,14 +318,22 @@ EOF
     fi
   fi
   if [ "$at_replay" = 1 ]; then
-    [ ! -e "$dir/skip-check.txt" ] || problem="$problem ran the skip check after the replay failed"
+    [ ! -e "$dir/results.tsv" ] || problem="$problem ran the skip check after the replay failed"
   fi
-  if [ "$before_replay" = 0 ] && [ "$at_replay" = 0 ]; then
+  if [ "$before_replay" = 1 ] || [ "$at_replay" = 1 ]; then
+    if grep -q '^Run directly: ' "$root/step-summary.md" 2> /dev/null; then
+      problem="$problem step summary has a verdict the skip check never reached"
+    fi
+  else
     for artifact in all-suites-counts.txt direct-lane.log results.tsv skips-lane.tsv \
-        skips-expected.tsv skips-unexpected.tsv skips-missing.tsv skip-check.txt; do
+        skips-expected.tsv skips-unexpected.tsv skips-missing.tsv; do
       [ -f "$dir/$artifact" ] || problem="$problem missing $artifact"
     done
-    cmp -s "$dir/out.txt" "$dir/skip-check.txt" || problem="$problem lost checker diagnostics"
+    local said
+    said=$(grep '^Run directly: ' "$dir/out.txt" || true)
+    if [ -z "$said" ] || ! grep -Fxq "$said" "$root/step-summary.md" 2> /dev/null; then
+      problem="$problem lost the checker's verdict from the step summary"
+    fi
     grep -Fq 'a line the test printed' "$dir/direct-lane.log" || problem="$problem lost test output"
   fi
   if [ -z "$problem" ]; then
