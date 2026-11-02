@@ -15,7 +15,8 @@ out=${RUNNER_TEMP:-/tmp}/issue117
 mkdir -p "$out"
 modes=("$@")
 [ ${#modes[@]} -gt 0 ] || modes=(Debug)
-filter='worker out of descriptors retries accept'
+# The worker tests, and the lifecycle tests whose log capture this changes.
+filters=(--test-filter 'worker.test.' --test-filter 'workers.test.')
 echo "LOOP kernel=$(uname -r) commit=$(git rev-parse --short=12 HEAD) zig=$(zig version) nofile=$(ulimit -n)/$(ulimit -Hn)"
 verdict=GREEN
 for mode in "${modes[@]}"; do
@@ -24,12 +25,12 @@ for mode in "${modes[@]}"; do
     printf 'pub const experimental_zc_slots: u8 = 4;\npub const evidence_events: u24 = %s;\n' "$events" > "$opts"
     log="$out/accept-$mode-$events.log"
     zig test -O"$mode" --dep build_options -Mroot=src/main.zig -Mbuild_options="$opts" \
-      --test-filter "$filter" > "$log" 2>&1
+      "${filters[@]}" > "$log" 2>&1
     status=$?
     warnings=$(grep -c 'worker 0: accept' "$log")
     summary=$(grep -E '^All [0-9]+ tests passed|[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed' "$log" | tail -n 1)
     echo "LOOP mode=$mode evidence=$events exit=$status accept_warning_lines=$warnings summary='$summary'"
-    grep -E '\[DEBUG-e117\]|^out of descriptors for|^worker lifecycle child:|SKIP' "$log" | sed 's/^/LOOP   /'
+    grep -E '\[DEBUG-e117\]|^out of descriptors for|^worker lifecycle child:|SKIP|FAIL|out of descriptors.*\.\.\.|accept out of descriptors' "$log" | cut -c1-400 | sed 's/^/LOOP   /'
     echo "LOOP   first accept warnings:"
     grep -m 3 'worker 0: accept' "$log" | sed 's/^/LOOP     /'
     [ "$status" = 0 ] || verdict=RED

@@ -22,4 +22,4 @@ jobs:
           use-cache: false
       - name: Out-of-descriptors accept test, symptom counted
         shell: bash
-        run: bash .github/issue117-loop.sh Debug
+        run: bash .github/issue117-loop.sh Debug ReleaseFast

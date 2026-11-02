@@ -488,15 +488,37 @@ const TestLog = struct {
     }
 
     fn read(self: *TestLog, output: []u8) ![]const u8 {
+        return self.readWhen(output, "", 0);
+    }
+
+    /// `read`, once the log holds `needle` or `ms` have passed.
+    fn readWhen(self: *TestLog, output: []u8, needle: []const u8, ms: u64) ![]const u8 {
+        const deadline = sys.nowMs() + ms;
+        var len: usize = 0;
+        while (std.mem.find(u8, output[0..len], needle) == null and len < output.len and sys.nowMs() < deadline) {
+            const n = linux.read(self.fds[0], output[len..].ptr, output.len - len);
+            const e = linux.errno(n);
+            if (e == .AGAIN or e == .INTR) {
+                sys.sleepMs(1);
+                continue;
+            }
+            try std.testing.expectEqual(linux.E.SUCCESS, e);
+            len += n;
+        }
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(self.saved, 2)));
         self.restored = true;
-        while (true) {
-            const n = linux.read(self.fds[0], output.ptr, output.len);
-            if (linux.errno(n) == .INTR) continue;
-            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
-            sys.writeAll(2, output[0..n]);
-            return output[0..n];
+        // And whatever was logged before stderr was restored.
+        while (len < output.len) {
+            const n = linux.read(self.fds[0], output[len..].ptr, output.len - len);
+            const e = linux.errno(n);
+            if (e == .INTR) continue;
+            if (e == .AGAIN) break;
+            try std.testing.expectEqual(linux.E.SUCCESS, e);
+            if (n == 0) break;
+            len += n;
         }
+        sys.writeAll(2, output[0..len]);
+        return output[0..len];
     }
 
     fn deinit(self: *TestLog) void {
@@ -734,17 +756,20 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     sys.closeFd(client);
     client_open = false;
 
+    // The episode ends at the first tick that finds accept armed again.
     var output: [64 * 1024]u8 = undefined;
-    const text = try logs.read(&output);
+    const text = try logs.readWhen(&output, "accepting again", 5_000);
     const warnings = std.mem.count(u8, text, "[warn ] worker 0: accept");
+    const ended = std.mem.count(u8, text, "accepting again");
     const tick = fixture.cfg.tick_ms;
-    std.debug.print("[DEBUG-e117] loops={d} elapsed_ms={d} tick_ms={d} warnings={d} conns_rejected={d} accepted_while_out={d} accepted_after={d} fillers={d}\n", .{ loops, elapsed, tick, warnings, rejected, accepted_while_out, accepted, filled_count });
-    errdefer std.debug.print("out of descriptors for {d} ms at a {d} ms tick: {d} loop iterations, {d} accept warnings, conns_rejected {d}, accepted {d} while out and {d} after\n", .{ elapsed, tick, loops, warnings, rejected, accepted_while_out, accepted });
+    std.debug.print("[DEBUG-e117] loops={d} elapsed_ms={d} tick_ms={d} warnings={d} ended={d} conns_rejected={d} accepted_while_out={d} accepted_after={d} fillers={d}\n", .{ loops, elapsed, tick, warnings, ended, rejected, accepted_while_out, accepted, filled_count });
+    errdefer std.debug.print("out of descriptors for {d} ms at a {d} ms tick: {d} loop iterations, {d} accept warnings, {d} episode ends, conns_rejected {d}, accepted {d} while out and {d} after\n", .{ elapsed, tick, loops, warnings, ended, rejected, accepted_while_out, accepted });
     // Nothing was accepted while out, so the episode really happened, and it
-    // was reported once, naming what ran out.
+    // was reported once, naming what ran out, and ended once.
     try std.testing.expectEqual(@as(u64, 0), accepted_while_out);
     try std.testing.expectEqual(@as(usize, 1), warnings);
     try std.testing.expect(std.mem.find(u8, text, "EMFILE") != null);
+    try std.testing.expectEqual(@as(usize, 1), ended);
     // Each tick re-arms accept once, and it fails at once: the tick's
     // completion and the accept's, about two loop iterations per tick. A
     // worker that re-arms from the failed completion runs thousands.
