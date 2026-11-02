@@ -316,6 +316,7 @@ comptime {
     _ = @import("config.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
+    _ = @import("rearm.zig");
     _ = @import("upstream.zig");
     _ = @import("proxyproto.zig");
     _ = @import("metrics.zig");

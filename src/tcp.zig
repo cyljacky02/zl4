@@ -17,6 +17,7 @@ const sys = @import("sys.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
+const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const proxyproto = @import("proxyproto.zig");
 const wrk = @import("worker.zig");
@@ -53,7 +54,6 @@ comptime {
 pub const State = enum(u8) { free = 0, connecting, active, closing };
 
 pub const Flags = packed struct(u8) {
-    recv_armed: bool = false,
     send_busy: bool = false,
     /// Source half-closed.
     eof: bool = false,
@@ -61,8 +61,6 @@ pub const Flags = packed struct(u8) {
     fin_sent: bool = false,
     /// Receive intentionally stopped: the peer is not draining fast enough.
     paused: bool = false,
-    /// Parked on the worker's buffer-starvation list.
-    in_rearm: bool = false,
     /// A zero-copy send on this direction failed with ENOMEM — io_uring's
     /// memlock accounting refusing more pinned pages, charged only to a
     /// process without CAP_IPC_LOCK (#26, #59). Sends fall back to copying
@@ -79,6 +77,7 @@ pub const Flags = packed struct(u8) {
     /// them in the batch that first met it, not only the first — and each
     /// is reissued without it rather than closed (issue #59).
     zc_reported: bool = false,
+    _rsv: u2 = 0,
 };
 
 pub const Dir = struct {
@@ -130,6 +129,8 @@ pub const Dir = struct {
     /// uncancellable (#21). Meaningful only while `send_busy`.
     send_aux: u16 = 0xFFFF,
     flags: Flags = .{},
+    /// This direction's multishot receive; rearm.zig says when it is due.
+    arm: rearm.Arm = .{},
 };
 
 pub const Conn = struct {
@@ -137,7 +138,6 @@ pub const Conn = struct {
     wheel_next: u32 = NIL,
     wheel_prev: u32 = NIL,
     wheel_slot: u32 = NIL,
-    rearm_next: [2]u32 = [_]u32{ NIL, NIL },
 
     gen: u16 = 0,
     lid: u16 = 0,
@@ -566,11 +566,8 @@ fn sendProxyHeader(w: *Worker, ci: u32) bool {
 pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
-    if (c.state != .active or d.flags.recv_armed or d.flags.paused or d.flags.eof) return;
-    if (w.br.available() == 0) {
-        w.parkForBuffers(ci, dir);
-        return;
-    }
+    if (c.state != .active or d.flags.paused or d.flags.eof) return;
+    if (!w.receiveDue(Worker.connArm(ci, dir))) return;
     const fd = srcFd(c, dir);
     if (fd < 0) return;
 
@@ -588,7 +585,7 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     s.flags |= linux.IOSQE_BUFFER_SELECT;
     s.buf_index = w.br.group;
     s.user_data = recvUd(ci, dir, c.gen);
-    d.flags.recv_armed = true;
+    d.arm.submitted();
     c.refs += 1;
 }
 
@@ -628,7 +625,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         null;
     const more = wrk.hasMore(cqe);
     if (!more) {
-        d.flags.recv_armed = false;
+        d.arm.ended();
         c.refs -= 1;
     }
 
@@ -712,10 +709,9 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         kick(w, ci, dir);
     } else {
         switch (cqe.err()) {
-            .NOBUFS => {
-                if (c.state == .active) w.parkForBuffers(ci, dir);
-            },
-            .CANCELED, .INTR => {},
+            // An ENOBUFS ends the receive like any other end: the re-arm
+            // below parks it if userspace holds every buffer (rearm.zig).
+            .NOBUFS, .CANCELED, .INTR => {},
             else => |e| {
                 sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
@@ -747,7 +743,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_open = false;
         d.evidence_pause_sequence = 0;
     }
-    if (!more) armRecv(w, ci, dir);
+    if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
     maybeFree(w, ci);
 }
 
@@ -769,14 +765,14 @@ fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
         // Only an armed receive can complete after this pause. Re-pausing the
         // same still-armed operation re-associates it with the newer pause,
         // which is the pause its later arrivals actually followed.
-        d.evidence_pause_open = d.flags.recv_armed;
-        d.evidence_pause_sequence = if (d.flags.recv_armed) @intCast(pause_sequence orelse 0) else 0;
+        d.evidence_pause_open = d.arm.inFlight();
+        d.evidence_pause_sequence = if (d.arm.inFlight()) @intCast(pause_sequence orelse 0) else 0;
     }
     d.flags.paused = true;
     w.stats.backpressure.inc();
     // Stop the multishot receive so one slow destination cannot pin the whole
     // worker's buffer pool. It is re-armed once the backlog drains.
-    if (d.flags.recv_armed) w.cancelByUserData(recvUd(ci, dir, c.gen));
+    if (d.arm.inFlight()) w.cancelByUserData(recvUd(ci, dir, c.gen));
 }
 
 inline fn append(w: *Worker, ci: u32, dir: u1, d: *Dir, bid: u16, len: u32) void {
@@ -1256,8 +1252,10 @@ pub fn beginClose(w: *Worker, ci: u32) void {
     // cancel echoes the send's recorded aux word — a zero-copy send carries
     // its slot there, and a cancel guessing 0xFFFF never matched one, which
     // left the connection hostage to the peer draining the send (#21).
-    if (c.dirs[0].flags.recv_armed) w.cancelByUserData(recvUd(ci, 0, c.gen));
-    if (c.dirs[1].flags.recv_armed) w.cancelByUserData(recvUd(ci, 1, c.gen));
+    // Retiring a receive owes a cancel if it is in flight, and takes it off
+    // the buffer-starvation list if it is parked there (rearm.zig).
+    if (w.parked.retire(w, Worker.connArm(ci, 0))) w.cancelByUserData(recvUd(ci, 0, c.gen));
+    if (w.parked.retire(w, Worker.connArm(ci, 1))) w.cancelByUserData(recvUd(ci, 1, c.gen));
     if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, c.dirs[0].send_aux));
     if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, c.dirs[1].send_aux));
     if (!was_active)
@@ -1351,10 +1349,10 @@ fn maybeFree(w: *Worker, ci: u32) void {
         .generation = c.gen,
     });
     w.conn_wheel.remove(w.conns.items, ci);
-    // A slot must leave the buffer-starvation list before it can be
-    // recycled, or the reused slot's zeroed link truncates the chain and
-    // strands everything parked behind it (#28's review).
-    if (c.dirs[0].flags.in_rearm or c.dirs[1].flags.in_rearm) w.unparkConn(ci);
+    // `beginClose` retired both receives, which took any parked one off the
+    // buffer-starvation list: a slot recycled while still on it would cut
+    // off everything parked behind it (#28's review).
+    std.debug.assert(c.dirs[0].arm.state != .short_of_buffers and c.dirs[1].arm.state != .short_of_buffers);
     c.state = .free;
     w.conns.free(ci);
 }
