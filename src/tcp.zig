@@ -1388,3 +1388,520 @@ test "Conn stays compact across supported zero-copy slot layouts" {
     // 1M concurrent connections should cost well under 256 MiB of state.
     if (!wrk.evidence_enabled) try std.testing.expect(@sizeOf(Conn) <= 192);
 }
+
+// ---------------------------------------------------------------------------
+// relay tests
+//
+// Each builds its worker through `init` (test_worker.zig), drives the relay
+// with the completions the kernel would post, and reads back what the relay
+// handed the kernel: the entries it queued on its ring and the buffers it
+// gave back. None depends on evidence capture, so all run in every build.
+// ---------------------------------------------------------------------------
+
+const TestWorker = @import("test_worker.zig").TestWorker;
+const Sqe = linux.io_uring_sqe;
+
+/// A connection a test has driven to `active`: accepted, connected upstream
+/// and receiving on both sides.
+const TestRelay = struct {
+    ci: u32,
+    gen: u16,
+    client: sys.fd_t,
+    backend: sys.fd_t,
+
+    fn recv(r: TestRelay, dir: u1) u64 {
+        return recvUd(r.ci, dir, r.gen);
+    }
+    fn send(r: TestRelay, dir: u1, aux: u16) u64 {
+        return sendUd(r.ci, dir, r.gen, aux);
+    }
+    fn close(r: TestRelay) u64 {
+        return (UD{ .op = .tcp_close, .idx = @intCast(r.ci), .gen = r.gen }).pack();
+    }
+    fn source(r: TestRelay, dir: u1) sys.fd_t {
+        return if (dir == 0) r.client else r.backend;
+    }
+    fn destination(r: TestRelay, dir: u1) sys.fd_t {
+        return if (dir == 0) r.backend else r.client;
+    }
+    fn state(r: TestRelay, t: *TestWorker) State {
+        return t.w.conns.at(r.ci).state;
+    }
+};
+
+/// Hand the worker an accepted client, as its multishot accept would. The
+/// connection owns the descriptor from here on.
+fn acceptClient(t: *TestWorker) !sys.fd_t {
+    const client = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    onAccept(&t.w, 0, client);
+    return client;
+}
+
+fn openRelay(t: *TestWorker) !TestRelay {
+    const client = try acceptClient(t);
+    const connect = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    const ud = UD.unpack(connect.user_data);
+    t.complete(connect.user_data, 0, 0);
+    const r = TestRelay{ .ci = ud.idx, .gen = ud.gen, .client = client, .backend = connect.fd };
+    for ([_]u1{ 0, 1 }) |dir| {
+        const s = try t.expectSqe(.RECV);
+        try std.testing.expectEqual(r.source(dir), s.fd);
+        try std.testing.expectEqual(r.recv(dir), s.user_data);
+    }
+    try t.expectNoSqe();
+    return r;
+}
+
+/// The bytes a send entry hands the kernel.
+fn sentBytes(s: Sqe) []const u8 {
+    const p: [*]const u8 = @ptrFromInt(s.addr);
+    return p[0..s.len];
+}
+
+/// The next entry is a send of exactly `bytes`, in place, from `dir`.
+fn expectSend(t: *TestWorker, op: linux.IORING_OP, r: TestRelay, dir: u1, aux: u16, bytes: []const u8) !Sqe {
+    const s = try t.expectSqe(op);
+    try std.testing.expectEqual(r.destination(dir), s.fd);
+    try std.testing.expectEqual(r.send(dir, aux), s.user_data);
+    try std.testing.expect(s.rw_flags & wrk.MSG_NOSIGNAL != 0);
+    try std.testing.expectEqual(@intFromPtr(bytes.ptr), s.addr);
+    try std.testing.expectEqual(bytes.len, s.len);
+    return s;
+}
+
+/// The next entry cancels `target`, by its user_data (ADR-0006), whatever
+/// the cancel's own tag: evidence builds tag it for correlation.
+fn expectCancel(t: *TestWorker, target: u64) !Sqe {
+    const s = try t.expectSqe(.ASYNC_CANCEL);
+    try std.testing.expectEqual(target, s.addr);
+    return s;
+}
+
+/// The next entry closes `fd` for the relay.
+fn expectClose(t: *TestWorker, r: TestRelay, fd: sys.fd_t) !Sqe {
+    const s = try t.expectSqe(.CLOSE);
+    try std.testing.expectEqual(fd, s.fd);
+    try std.testing.expectEqual(r.close(), s.user_data);
+    return s;
+}
+
+/// Complete, in order, what `beginClose` queued: each cancel, then the final
+/// completion of the operation it cancelled, and each close. The connection
+/// stays until the last of them.
+fn completeClose(t: *TestWorker, r: TestRelay, queued: []const Sqe) !void {
+    for (queued) |s| {
+        try std.testing.expectEqual(State.closing, r.state(t));
+        try std.testing.expectEqual(@as(u32, 1), t.w.conns.live);
+        switch (s.opcode) {
+            .ASYNC_CANCEL => {
+                t.complete(s.user_data, 0, 0);
+                t.fail(s.addr, .CANCELED, 0);
+            },
+            .CLOSE => t.complete(s.user_data, 0, 0),
+            else => return error.TestUnexpectedSubmission,
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), t.w.conns.live);
+    try std.testing.expectEqual(State.free, r.state(t));
+}
+
+test "relay: an accepted client connects upstream with its deadline linked, then receives on both sides" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const client = try acceptClient(&t);
+
+    // The connect and its deadline come from one reservation (#54).
+    const connect = try t.expectSqe(.CONNECT);
+    const ud = UD.unpack(connect.user_data);
+    try std.testing.expectEqual(wrk.Op.tcp_connect, ud.op);
+    try std.testing.expect(connect.fd >= 0 and connect.fd != client);
+    const backend: usize = if (connect.addr == @intFromPtr(&t.addresses[0])) 0 else 1;
+    try std.testing.expectEqual(@intFromPtr(&t.addresses[backend]), connect.addr);
+    try std.testing.expectEqual(@as(u64, t.address_lengths[backend]), connect.off);
+    try std.testing.expect(connect.flags & linux.IOSQE_IO_LINK != 0);
+    const deadline = try t.expectSqe(.LINK_TIMEOUT);
+    try std.testing.expectEqual(@intFromPtr(&t.deadlines[0]), deadline.addr);
+    try std.testing.expectEqual(wrk.Op.ignore, UD.unpack(deadline.user_data).op);
+    try t.expectNoSqe();
+
+    // Connected: one multishot receive per side, each picking its buffer
+    // from the worker's provided-buffer group.
+    t.complete(connect.user_data, 0, 0);
+    for ([_]sys.fd_t{ client, connect.fd }, [_]u1{ 0, 1 }) |fd, dir| {
+        const s = try t.expectSqe(.RECV);
+        try std.testing.expectEqual(fd, s.fd);
+        try std.testing.expectEqual(recvUd(ud.idx, dir, ud.gen), s.user_data);
+        try std.testing.expect(s.ioprio & linux.IORING_RECV_MULTISHOT != 0);
+        try std.testing.expect(s.flags & linux.IOSQE_BUFFER_SELECT != 0);
+        try std.testing.expectEqual(t.w.br.group, s.buf_index);
+    }
+    try t.expectNoSqe();
+}
+
+test "relay: bytes received on one side leave from the same buffer on the other, which goes back to the kernel once sent" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    for ([_]u1{ 0, 1 }) |dir| {
+        const bid = t.arrive(r.recv(dir), "hello", true);
+        const s = try expectSend(&t, .SEND, r, dir, 0xFFFF, t.w.br.data(bid)[0..5]);
+        try std.testing.expectEqualStrings("hello", sentBytes(s));
+        try t.expectReleased(&.{});
+        t.complete(s.user_data, 5, 0);
+        try t.expectReleased(&.{bid});
+        try t.expectNoSqe();
+    }
+    try std.testing.expectEqual(@as(u64, 5), t.stats[0].bytes_up.get());
+    try std.testing.expectEqual(@as(u64, 5), t.stats[0].bytes_down.get());
+}
+
+test "relay: a short send resends the rest of its buffer, which goes back only once all of it is sent" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    var payload: [100]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i);
+    const bid = t.arrive(r.recv(0), &payload, true);
+    const whole = t.w.br.data(bid);
+    const first = try expectSend(&t, .SEND, r, 0, 0xFFFF, whole[0..100]);
+    t.complete(first.user_data, 40, 0);
+    const rest = try expectSend(&t, .SEND, r, 0, 0xFFFF, whole[40..100]);
+    try std.testing.expectEqualSlices(u8, payload[40..], sentBytes(rest));
+    try t.expectReleased(&.{});
+    t.complete(rest.user_data, 60, 0);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+}
+
+test "relay: a backlog of several buffers leaves as one scatter/gather send, in arrival order" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const a = t.arrive(r.recv(0), "one", true);
+    const first = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(a)[0..3]);
+    // One send in flight per direction: these wait behind it.
+    const b = t.arrive(r.recv(0), "two", true);
+    const c = t.arrive(r.recv(0), "three", true);
+    try t.expectNoSqe();
+
+    t.complete(first.user_data, 3, 0);
+    try t.expectReleased(&.{a});
+    const s = try t.expectSqe(.SENDMSG);
+    try std.testing.expectEqual(r.backend, s.fd);
+    try std.testing.expectEqual(r.send(0, 0xFFFF), s.user_data);
+    const msg: *const linux.msghdr_const = @ptrFromInt(s.addr);
+    try std.testing.expectEqual(@as(usize, 2), msg.iovlen);
+    try std.testing.expectEqual(@intFromPtr(t.w.br.data(b).ptr), @intFromPtr(msg.iov[0].base));
+    try std.testing.expectEqual(@as(usize, 3), msg.iov[0].len);
+    try std.testing.expectEqual(@intFromPtr(t.w.br.data(c).ptr), @intFromPtr(msg.iov[1].base));
+    try std.testing.expectEqual(@as(usize, 5), msg.iov[1].len);
+    t.complete(s.user_data, 8, 0);
+    try t.expectReleased(&.{ b, c });
+    try t.expectNoSqe();
+}
+
+test "relay: a zero-copy send holds its buffer until its notification, and the next send takes a free slot" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .zerocopy_min = 1 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const a = t.arrive(r.recv(0), &@as([128]u8, @splat('a')), true);
+    const first = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(a)[0..128]);
+    try std.testing.expect(first.ioprio & linux.IORING_SEND_ZC_REPORT_USAGE != 0);
+    t.complete(first.user_data, 128, linux.IORING_CQE_F_MORE);
+    // Sent, but the kernel may still read the pages: nothing goes back.
+    try t.expectReleased(&.{});
+    try t.expectNoSqe();
+
+    // Slot 0 still owes its notification, so the next send takes slot 1.
+    const b = t.arrive(r.recv(0), &@as([64]u8, @splat('b')), true);
+    const second = try expectSend(&t, .SEND_ZC, r, 0, 1, t.w.br.data(b)[0..64]);
+    t.complete(second.user_data, 64, linux.IORING_CQE_F_MORE);
+    try t.expectReleased(&.{});
+
+    // Each notification gives back its own slot's buffer, in whichever order
+    // the kernel posts them.
+    t.complete(r.send(0, 1), 0, linux.IORING_CQE_F_NOTIF);
+    try t.expectReleased(&.{b});
+    t.complete(r.send(0, 0), 0, linux.IORING_CQE_F_NOTIF);
+    try t.expectReleased(&.{a});
+    try t.expectNoSqe();
+    try std.testing.expectEqual(@as(u64, 192), t.stats[0].zc_bytes.get());
+}
+
+test "relay: a backlog sent zero-copy leaves as one SENDMSG_ZC, held until its own notification" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .zerocopy_min = 1 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const a = t.arrive(r.recv(1), "one", true);
+    const first = try expectSend(&t, .SEND_ZC, r, 1, 0, t.w.br.data(a)[0..3]);
+    const b = t.arrive(r.recv(1), "two", true);
+    const c = t.arrive(r.recv(1), "three", true);
+    try t.expectNoSqe();
+
+    t.complete(first.user_data, 3, linux.IORING_CQE_F_MORE);
+    const s = try t.expectSqe(.SENDMSG_ZC);
+    try std.testing.expectEqual(r.client, s.fd);
+    try std.testing.expectEqual(r.send(1, 1), s.user_data);
+    const msg: *const linux.msghdr_const = @ptrFromInt(s.addr);
+    try std.testing.expectEqual(@as(usize, 2), msg.iovlen);
+    try std.testing.expectEqual(@intFromPtr(t.w.br.data(b).ptr), @intFromPtr(msg.iov[0].base));
+    try std.testing.expectEqual(@intFromPtr(t.w.br.data(c).ptr), @intFromPtr(msg.iov[1].base));
+    t.complete(s.user_data, 8, linux.IORING_CQE_F_MORE);
+    try t.expectReleased(&.{});
+
+    t.complete(r.send(1, 1), 0, linux.IORING_CQE_F_NOTIF);
+    try t.expectReleased(&.{ b, c });
+    t.complete(r.send(1, 0), 0, linux.IORING_CQE_F_NOTIF);
+    try t.expectReleased(&.{a});
+    try t.expectNoSqe();
+}
+
+// ADR-0018: a zero-copy send that ends inside a buffer leaves its sent
+// prefix referenced by the kernel, so the buffer goes back only once every
+// notification that references any part of it has arrived.
+test "relay: a buffer split across two zero-copy sends goes back only after both notifications, in either order" {
+    for ([_][2]u16{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .zerocopy_min = 1 });
+        defer t.deinit();
+        const r = try openRelay(&t);
+
+        const bid = t.arrive(r.recv(0), &@as([128]u8, @splat('z')), true);
+        const whole = t.w.br.data(bid);
+        const first = try expectSend(&t, .SEND_ZC, r, 0, 0, whole[0..128]);
+        t.complete(first.user_data, 32, linux.IORING_CQE_F_MORE);
+        const rest = try expectSend(&t, .SEND_ZC, r, 0, 1, whole[32..128]);
+        t.complete(rest.user_data, 96, linux.IORING_CQE_F_MORE);
+        try t.expectNoSqe();
+
+        t.complete(r.send(0, order[0]), 0, linux.IORING_CQE_F_NOTIF);
+        try t.expectReleased(&.{});
+        t.complete(r.send(0, order[1]), 0, linux.IORING_CQE_F_NOTIF);
+        try t.expectReleased(&.{bid});
+        try t.expectNoSqe();
+    }
+}
+
+// ADR-0017: ENOMEM on a zero-copy send is the kernel refusing more pinned
+// pages, not a socket failure. The direction resends copying, and returns to
+// zero-copy once nothing is owed on any slot.
+test "relay: a zero-copy send refused with ENOMEM is resent copying, and zero-copy resumes once nothing is owed" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .zerocopy_min = 1 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const a = t.arrive(r.recv(0), &@as([128]u8, @splat('a')), true);
+    const refused = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(a)[0..128]);
+    t.fail(refused.user_data, .NOMEM, linux.IORING_CQE_F_MORE);
+    const copied = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(a)[0..128]);
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].zc_enomem.get());
+    try std.testing.expectEqual(State.active, r.state(&t));
+    t.complete(copied.user_data, 128, 0);
+    try t.expectReleased(&.{a});
+
+    // The refused send's notification frees its slot, and with nothing owed
+    // the next chain goes zero-copy again.
+    t.complete(r.send(0, 0), 0, linux.IORING_CQE_F_NOTIF);
+    try t.expectNoSqe();
+    const b = t.arrive(r.recv(0), &@as([64]u8, @splat('b')), true);
+    _ = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(b)[0..64]);
+    try t.expectNoSqe();
+}
+
+test "relay: a receive past recv_high is cancelled, and re-armed once the backlog drains to half" {
+    var t: TestWorker = undefined;
+    // Config's floor: two buffers.
+    try t.init(.{ .recv_high = 2 * TestWorker.buffer_size });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const full: [TestWorker.buffer_size]u8 = @splat('p');
+    const a = t.arrive(r.recv(0), &full, true);
+    const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(a));
+    try t.expectNoSqe();
+    // The second buffer waits behind the send and reaches recv_high.
+    const b = t.arrive(r.recv(0), &full, true);
+    const cancel = try expectCancel(&t, r.recv(0));
+    try t.expectNoSqe();
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].backpressure.get());
+
+    // The cancelled receive ends, and stays down while the backlog is high.
+    t.complete(cancel.user_data, 0, 0);
+    t.fail(r.recv(0), .CANCELED, 0);
+    try t.expectNoSqe();
+
+    // Half drained: the receive is re-armed before the rest is sent.
+    t.complete(s.user_data, TestWorker.buffer_size, 0);
+    try t.expectReleased(&.{a});
+    const rearmed = try t.expectSqe(.RECV);
+    try std.testing.expectEqual(r.client, rearmed.fd);
+    try std.testing.expectEqual(r.recv(0), rearmed.user_data);
+    _ = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(b));
+    try t.expectNoSqe();
+}
+
+test "relay: closing cancels each operation by its user_data, closes both sockets, and frees after the last completion" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const bid = t.arrive(r.recv(0), "data", true);
+    _ = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+
+    // The backend resets: its receive ends, and the relay closes.
+    t.fail(r.recv(1), .CONNRESET, 0);
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].peer_resets.get());
+    const queued = [_]Sqe{
+        try expectCancel(&t, r.recv(0)),
+        try expectCancel(&t, r.send(0, 0xFFFF)),
+        try expectClose(&t, r, r.client),
+        try expectClose(&t, r, r.backend),
+    };
+    try t.expectNoSqe();
+
+    // The unsent buffer is the connection's until it is freed.
+    try t.expectReleased(&.{});
+    try completeClose(&t, r, &queued);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+}
+
+// ADR-0006, #21: a zero-copy send carries its slot in its user_data, so the
+// cancel must echo it. And a send that still owes its notification keeps
+// the connection, and the buffer, until that notification arrives.
+test "relay: closing cancels a zero-copy send by its slot, and frees only after its notification" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .zerocopy_min = 1 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const bid = t.arrive(r.recv(0), &@as([128]u8, @splat('z')), true);
+    _ = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(bid)[0..128]);
+
+    beginClose(&t.w, r.ci);
+    const queued = [_]Sqe{
+        try expectCancel(&t, r.recv(0)),
+        try expectCancel(&t, r.recv(1)),
+        try expectCancel(&t, r.send(0, 0)),
+        try expectClose(&t, r, r.client),
+        try expectClose(&t, r, r.backend),
+    };
+    try t.expectNoSqe();
+
+    // The send had already gone out when its cancel arrived: it completes
+    // with its bytes and owes its notification.
+    for (queued) |s| t.complete(s.user_data, 0, 0);
+    t.fail(r.recv(0), .CANCELED, 0);
+    t.fail(r.recv(1), .CANCELED, 0);
+    t.complete(r.send(0, 0), 128, linux.IORING_CQE_F_MORE);
+    try std.testing.expectEqual(@as(u32, 1), t.w.conns.live);
+    try t.expectReleased(&.{});
+    try t.expectNoSqe();
+
+    t.complete(r.send(0, 0), 0, linux.IORING_CQE_F_NOTIF);
+    try std.testing.expectEqual(@as(u32, 0), t.w.conns.live);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+}
+
+test "relay: a completion for a connection already freed only gives back the buffer it carries" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    beginClose(&t.w, r.ci);
+    const queued = [_]Sqe{
+        try expectCancel(&t, r.recv(0)),
+        try expectCancel(&t, r.recv(1)),
+        try expectClose(&t, r, r.client),
+        try expectClose(&t, r, r.backend),
+    };
+    try t.expectNoSqe();
+    try completeClose(&t, r, &queued);
+
+    const bid = t.arrive(r.recv(0), "late", false);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].stale_free.get());
+    try std.testing.expectEqual(@as(u64, 0), t.stats[0].stale_gen.get());
+}
+
+test "relay: an end of stream half-closes the other side, and the relay closes once both sides have ended" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    // shutdown(2) is synchronous (ADR-0006), so the first end queues nothing.
+    t.complete(r.recv(0), 0, 0);
+    try t.expectNoSqe();
+    try std.testing.expectEqual(State.active, r.state(&t));
+
+    t.complete(r.recv(1), 0, 0);
+    const queued = [_]Sqe{
+        try expectClose(&t, r, r.client),
+        try expectClose(&t, r, r.backend),
+    };
+    try t.expectNoSqe();
+    try completeClose(&t, r, &queued);
+}
+
+test "relay: without half_close, the first end of stream closes the relay" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .half_close = false });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    t.complete(r.recv(0), 0, 0);
+    const queued = [_]Sqe{
+        try expectCancel(&t, r.recv(1)),
+        try expectClose(&t, r, r.client),
+        try expectClose(&t, r, r.backend),
+    };
+    try t.expectNoSqe();
+    try completeClose(&t, r, &queued);
+}
+
+test "relay: a refused connect retries the other backend, then closes the client" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .retries = 1 });
+    defer t.deinit();
+    const client = try acceptClient(&t);
+
+    const first = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    t.fail(first.user_data, .CONNREFUSED, 0);
+    const retry = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    try std.testing.expectEqual(first.user_data, retry.user_data);
+    try std.testing.expect(retry.addr != first.addr);
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_retried.get());
+
+    // Out of retries: the client is closed. A connection that never became
+    // active cancels its connect whatever its state, and this one has none
+    // left to cancel.
+    t.fail(retry.user_data, .CONNREFUSED, 0);
+    try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_failed.get());
+    const cancel = try expectCancel(&t, first.user_data);
+    const close = try t.expectSqe(.CLOSE);
+    try std.testing.expectEqual(client, close.fd);
+    try t.expectNoSqe();
+
+    // Nothing left to cancel; the close is the last completion.
+    t.fail(cancel.user_data, .NOENT, 0);
+    try std.testing.expectEqual(@as(u32, 1), t.w.conns.live);
+    t.complete(close.user_data, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), t.w.conns.live);
+}
