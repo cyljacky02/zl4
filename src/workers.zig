@@ -288,26 +288,36 @@ const TestFixture = struct {
     }
 };
 
-fn countEntries(path: [*:0]const u8) !usize {
-    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+const Descriptors = std.bit_set.Static(1024);
+
+/// The process's open descriptors, without the one used to list them.
+fn openDescriptors() !Descriptors {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return error.TestDirectoryFailed;
-    const fd: sys.fd_t = @intCast(rc);
-    defer sys.closeFd(fd);
-    var count: usize = 0;
+    const dir: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(dir);
+    var open: Descriptors = .empty;
     var buffer: [4096]u8 align(8) = undefined;
     while (true) {
-        const n = linux.getdents64(fd, &buffer, buffer.len);
+        const n = linux.getdents64(dir, &buffer, buffer.len);
         if (linux.errno(n) == .INTR) continue;
         if (linux.errno(n) != .SUCCESS) return error.TestDirectoryFailed;
-        if (n == 0) return count;
+        if (n == 0) return open;
         var offset: usize = 0;
         while (offset < n) {
             const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
             const name: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
-            if (!std.mem.eql(u8, std.mem.span(name), ".") and !std.mem.eql(u8, std.mem.span(name), "..")) count += 1;
             offset += entry.reclen;
+            // "." and ".." are not descriptors.
+            const fd = std.fmt.parseInt(usize, std.mem.span(name), 10) catch continue;
+            if (fd >= Descriptors.bit_length) return error.TestDescriptorOutOfRange;
+            if (fd != @as(usize, @intCast(dir))) open.set(fd);
         }
     }
+}
+
+fn descriptorCount() !usize {
+    return (try openDescriptors()).count();
 }
 
 fn inChild(comptime body: fn () anyerror!void) !void {
@@ -399,14 +409,16 @@ fn refusedRingReleasesPreparation() !void {
     // preparation/spawn refusal would otherwise pass without reaching the ring.
     var logs = try TestLog.begin();
     defer logs.deinit();
-    const before = try countEntries("/proc/self/fd");
-    const result = Workers.start(std.heap.page_allocator, &fixture.shared);
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    const result = Workers.start(tracked.allocator(), &fixture.shared);
     var output: [2048]u8 = undefined;
     const text = try logs.read(&output);
     try std.testing.expect(std.mem.find(u8, text, "io_uring setup with modern flags failed") != null);
     try std.testing.expect(std.mem.find(u8, text, "worker 0:") != null);
     try std.testing.expectError(error.NoWorkers, result);
-    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
 }
 
 test "failed worker initialization releases prepared descriptors before returning" {
@@ -417,8 +429,11 @@ fn usableWorkersReleaseOwnership() !void {
     var fixture: TestFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const before = try countEntries("/proc/self/fd");
-    const owned = try Workers.start(std.testing.allocator, &fixture.shared);
+    // The runner checks std.testing.allocator in the parent, never in this
+    // child; the owner's allocations are counted here instead.
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    const owned = try Workers.start(tracked.allocator(), &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
@@ -441,7 +456,8 @@ fn usableWorkersReleaseOwnership() !void {
     finished = true;
     try std.testing.expect(!completion.evidence_incomplete);
     try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
-    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
 }
 
 test "worker ownership survives repeated shutdown and auxiliary borrowers" {
@@ -453,11 +469,13 @@ fn rejectedSteeringReleasesWorkers() !void {
     try fixture.init();
     defer fixture.deinit();
     fixture.cfg.reuseport_steer = .cpu;
-    const before = try countEntries("/proc/self/fd");
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
     // This error is reached only after a live worker has crossed readiness.
-    try std.testing.expectError(error.SteerPreconditions, Workers.start(std.heap.page_allocator, &fixture.shared));
+    try std.testing.expectError(error.SteerPreconditions, Workers.start(tracked.allocator(), &fixture.shared));
     try std.testing.expect(fixture.stop.load(.acquire));
-    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
 }
 
 test "startup rejection after readiness joins and releases live workers" {
@@ -477,9 +495,11 @@ fn failedPreparationReleasesEarlierListener() !void {
     listeners[0].addr = first_addr;
     listeners[1].addr = try sys.localAddr(blocked);
     fixture.cfg.listeners = &listeners;
-    const before = try countEntries("/proc/self/fd");
-    try std.testing.expectError(error.NoWorkers, Workers.start(std.heap.page_allocator, &fixture.shared));
-    try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    try std.testing.expectError(error.NoWorkers, Workers.start(tracked.allocator(), &fixture.shared));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
     const rebound = try sys.makeListener(first_addr, .{ .reuseport = false });
     sys.closeFd(rebound);
 }
@@ -539,13 +559,13 @@ fn refusedArenaReleasesAllMappings() !void {
     var logs = try TestLog.begin();
     defer logs.deinit();
     const before = try mappedBytes();
-    const before_fds = try countEntries("/proc/self/fd");
+    const before_fds = try descriptorCount();
     const result = Workers.start(std.heap.page_allocator, &fixture.shared);
     var output: [2048]u8 = undefined;
     const text = try logs.read(&output);
     try std.testing.expect(std.mem.find(u8, text, "mmap(4194304) failed") != null);
     try std.testing.expectError(error.NoWorkers, result);
-    try std.testing.expectEqual(before_fds, try countEntries("/proc/self/fd"));
+    try std.testing.expectEqual(before_fds, try descriptorCount());
     try std.testing.expectEqual(before, try mappedBytes());
 }
 
