@@ -818,6 +818,12 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
         _ = owned.finish();
     };
     const stats = &fixture.stats[0];
+    // The worker arms accept in its first submission, where io_uring takes a
+    // descriptor and gives it back because no connection is waiting yet. Let
+    // its loop come round once before the fill below: a fill that runs out of
+    // numbers while that one is held would leave it free for the client.
+    const armed_by = sys.nowMs() + 5_000;
+    while (stats.loop_iterations.get() < 2 and sys.nowMs() < armed_by) sys.sleepMs(1);
     const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
     var client_open = true;
     defer if (client_open) sys.closeFd(client);
