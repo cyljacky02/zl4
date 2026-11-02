@@ -43,6 +43,19 @@ report() { # name, problems (none when it passed), the module's output
     echo "$1" >> "$failed"
   fi
 }
+# A problem unless the output's ::error:: lines are exactly these: any other
+# would blame the wrong thing (#119).
+exact_errors() { # the module's output, the lines, newline-separated
+  if [ "$(grep '^::error::' "$1")" != "$2" ]; then
+    echo " ::error:: lines are not exactly: ${2//$'\n'/ then }"
+  fi
+}
+# A test binary that prints <binary>.output, on stderr as Zig's test
+# binaries report.
+stand_in() { # binary
+  printf '#!/usr/bin/env bash\ncat "$0.output" >&2\n' > "$1"
+  chmod +x "$1"
+}
 
 case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
   local name=$1 want=$2 kernel=$3 root="$work/$1" got=0 problem=''
@@ -70,18 +83,11 @@ Build Summary: 4/4 steps succeeded; 5/8 tests passed; 3 skipped
 EOF
   # Turn fixture suite output into real executable files at the existing
   # cache-shaped paths; account-lane owns discovery and replay framing.
-  # Like Zig's test binaries, they report on stderr, not stdout.
   awk -v a="$cache/o/a/test.output" -v b="$cache/o/b/test-zc-slots-8.output" '
     /^== / { out = ($2 == "test" ? a : b); next }
     { print > out }'
-  local binary
-  for binary in "$cache/o/a/test" "$cache/o/b/test-zc-slots-8"; do
-    cat > "$binary" <<'EOF'
-#!/usr/bin/env bash
-cat "$0.output" >&2
-EOF
-    chmod +x "$binary"
-  done
+  stand_in "$cache/o/a/test"
+  stand_in "$cache/o/b/test-zc-slots-8"
   # Summary fixtures are independent of the replay output, never totals
   # supplied to the checker. Each case exercises the same public command.
   # A diagnostic must appear in the output. errors, where set, are its
@@ -204,6 +210,13 @@ EOF
         '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
       ;;
     unused-allowance) diagnostic='but no suite ran it' ;;
+    malformed-expected-set)
+      # Only two forms are rows: a build-disabled skip names its binary, and
+      # a kernel line's allowance is * for every suite that ran the test.
+      printf 'test\t%s\t6.12\n*\t%s\n' 'worker.test.evidence only' 'sys.test.dynamic napi' >> "$root/expected.tsv"
+      errors="::error::a row of $root/expected.tsv with a kernel line must have binary *: worker.test.evidence only (test, 6.12)"
+      errors+=$'\n'"::error::a row of $root/expected.tsv with binary * must name a kernel line: sys.test.dynamic napi"
+      ;;
     default-cache) mv "$cache" "$root/.zig-cache" ;;
     missing-summary)
       rm "$dir/all-suites.log"
@@ -305,8 +318,8 @@ EOF
   if [ -n "$verdict" ] && ! grep -Fxq "$verdict" "$dir/out.txt"; then
     problem="$problem missing verdict: $verdict"
   fi
-  if [ -n "$errors" ] && [ "$(grep '^::error::' "$dir/out.txt")" != "$errors" ]; then
-    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
+  if [ -n "$errors" ]; then
+    problem+=$(exact_errors "$dir/out.txt" "$errors")
   fi
   # However the accounting ends, the step summary names the lane.
   if [ "$(head -n 1 "$root/step-summary.md" 2> /dev/null)" != "### All suites, $kernel, debug" ]; then
@@ -347,6 +360,11 @@ EOF
       problem="$problem lost the checker's verdict from the step summary"
     fi
     grep -Fq 'a line the test printed' "$dir/direct-lane.log" || problem="$problem lost test output"
+    # Once the replay succeeds, the step log holds the checker's diagnostics
+    # and nothing else: not the replay, which is in direct-lane.log.
+    if grep -qv -e '^::error::' -e '^Run directly: ' "$dir/out.txt"; then
+      problem="$problem printed more than the checker's diagnostics"
+    fi
   fi
   report "$name" "$problem" "$dir/out.txt"
 }
@@ -384,10 +402,7 @@ required_case() {
     bash "$here/account-lane.sh" required "$root/step.log" "$@"
   ) > "$root/out.txt" 2>&1 || got=1
   [ "$got" = "$want" ] || problem="exit $got, wanted $want"
-  errors=${errors%$'\n'}
-  if [ "$(grep '^::error::' "$root/out.txt")" != "$errors" ]; then
-    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
-  fi
+  problem+=$(exact_errors "$root/out.txt" "${errors%$'\n'}")
   [ ! -e "$root/step-summary.md" ] || problem="$problem wrote a step summary"
   report "$name" "$problem" "$root/out.txt"
 }
@@ -396,40 +411,40 @@ required_case() {
 # README says where from). The direct run is split back into the suites that
 # printed it, at the cache paths it names, and replayed; the expected set is
 # the one that lane was accounted against.
-real="$here/account-lane-test"
-real_lane_case() { # name, expected exit, kernel, verdict line, then the ::error:: lines exactly
-  local name=$1 want=$2 kernel=$3 verdict=$4 root="$work/real/$1" got=0 problem='' errors output
+captured="$here/account-lane-test"
+captured_lane_case() { # name, expected exit, kernel, verdict line, then the ::error:: lines exactly
+  local name=$1 want=$2 kernel=$3 verdict=$4 root="$work/captured/$1" got=0 problem='' errors output
   shift 4
   errors=$(if [ $# -gt 0 ]; then printf '%s\n' "$@"; fi)
   mkdir -p "$root/.github" "$root/artifacts" "$root/cache/o"
   cp "$here/account-lane.sh" "$root/.github/"
   printf '#!/usr/bin/env bash\nexec "$@"\n' > "$root/.github/lane.sh"
   chmod +x "$root/.github/lane.sh"
-  cp "$real/all-suites.log" "$root/artifacts/"
+  cp "$captured/all-suites.log" "$root/artifacts/"
   awk -v o="$root/cache/o" '
     /^== / { n = split($2, p, "/"); d = o "/" p[n - 1]; out = d "/" p[n] ".output"
              system("mkdir -p \"" d "\""); printf "" > out; next }
-    out != "" { print > out }' "$real/direct-lane.log"
+    out != "" { print > out }' "$captured/direct-lane.log"
   for output in "$root"/cache/o/*/*.output; do
-    printf '#!/usr/bin/env bash\ncat "$0.output" >&2\n' > "${output%.output}"
-    chmod +x "${output%.output}"
+    stand_in "${output%.output}"
   done
   (
     cd "$root"
-    export LANE_KERNEL=$kernel EXPECTED_SKIPS="$real/expected-skips.tsv" \
+    export LANE_KERNEL=$kernel EXPECTED_SKIPS="$captured/expected-skips.tsv" \
       ZIG_LOCAL_CACHE_DIR="$root/cache" GITHUB_STEP_SUMMARY="$root/step-summary.md" LANE_OPTIMIZE=debug
     bash .github/account-lane.sh artifacts
   ) > "$root/out.txt" 2>&1 || got=1
   [ "$got" = "$want" ] || problem="exit $got, wanted $want"
-  if [ "$(grep '^::error::' "$root/out.txt")" != "$errors" ]; then
-    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
-  fi
+  problem+=$(exact_errors "$root/out.txt" "$errors")
   grep -Fxq "$verdict" "$root/out.txt" || problem="$problem missing verdict: $verdict"
   grep -Fxq "$verdict" "$root/step-summary.md" || problem="$problem step summary lost the verdict"
+  if grep -qv -e '^::error::' -e '^Run directly: ' "$root/out.txt"; then
+    problem="$problem printed more than the checker's diagnostics"
+  fi
   # The replay reproduces the run's own output, suite by suite, but for the
   # lane adapter's first line and where the cache was.
   if ! cmp -s <(sed 's#^== .*/o/#== #' "$root/artifacts/direct-lane.log") \
-      <(sed '1d; s#^== .*/o/#== #' "$real/direct-lane.log"); then
+      <(sed '1d; s#^== .*/o/#== #' "$captured/direct-lane.log"); then
     problem="$problem the replay differs from the captured run"
   fi
   report "$name" "$problem" "$root/out.txt"
@@ -464,6 +479,7 @@ base_log | case_ skipped-differ 1 6.12.115
 base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malformed-result 1 6.12.115
 base_log | case_ large-allowance 0 6.12.115
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
+base_log | case_ malformed-expected-set 1 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
 base_log | case_ diagnostic-preamble 0 6.12.115
 base_log | case_ reused-summary 0 6.12.115
@@ -512,6 +528,7 @@ required_log | sed 's/^All 3 tests passed\.$/4\/4 worker.test.added...OK\nAll 4 
 # prefix, as the attempt store's contract pins its fixtures. One prints
 # before its result, which a count of "...OK" lines would miss.
 required_log | required_case required-prefix-count 0 -- --count worker.test. 2
+required_log | required_case required-exactly-and-count 0 -- "${exactly[@]}" --count worker.test. 2
 required_log | required_case required-prefix-count-short 1 \
   '::error::{log} ran 2 tests named worker.test.*, not 3' -- --count worker.test. 3
 required_log | required_case required-prefix-count-over 1 \
@@ -522,26 +539,30 @@ required_log | required_case required-unknown-argument 1 \
 
 # The captured lane passes on its own kernel line with the verdict the run
 # printed, and fails as a 6.18 lane on its six static NAPI skips alone.
-real_lane_case real-lane 0 6.12.115 \
+captured_lane_case captured-lane 0 6.12.115 \
   'Run directly: 819 tests, 94 skips; 88 build-disabled, 6 allowed for this kernel line.'
 unallowed=()
 for suite in 4-evidence-0 4-evidence-256 4-slot-mask 8-evidence-0 8-evidence-256 8-slot-mask; do
   unallowed+=("::error::skips on 6.18.60 but is neither build-disabled nor allowed for this kernel line: sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back (test-zc-slots-$suite)")
 done
-real_lane_case real-lane-as-6.18 1 6.18.60 \
+captured_lane_case captured-lane-as-6.18 1 6.18.60 \
   'Run directly: 819 tests, 94 skips; 88 build-disabled, 0 allowed for this kernel line.' "${unallowed[@]}"
-# The lane's Required logs pass with test.yml's own expectations.
-required_case real-worker 0 -- < "$real/worker-4.log"
-required_case real-slot-mask 0 -- --exactly \
+# The lane's Required logs pass with the expectations test.yml gave their
+# steps when the lane ran: the four mask fixtures by full name, and 21 store
+# fixtures. test.yml's own arguments are not read here: the capture is
+# frozen, and would fail every later change to what a step expects. The
+# lanes check those.
+required_case captured-worker 0 -- < "$captured/worker-4.log"
+required_case captured-slot-mask 0 -- --exactly \
   'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line' \
   'metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum' \
   'worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification' \
   'worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications' \
-  < "$real/slot-mask-4.log"
-required_case real-benchmark 0 -- < "$real/benchmark.log"
-required_case real-attempt-store 0 -- --count validation_store.test. 21 < "$real/attempt-store.log"
-required_case real-attempt-store-short 1 '::error::{log} ran 21 tests named validation_store.test.*, not 22' \
-  -- --count validation_store.test. 22 < "$real/attempt-store.log"
+  < "$captured/slot-mask-4.log"
+required_case captured-benchmark 0 -- < "$captured/benchmark.log"
+required_case captured-attempt-store 0 -- --count validation_store.test. 21 < "$captured/attempt-store.log"
+required_case captured-attempt-store-short 1 '::error::{log} ran 21 tests named validation_store.test.*, not 22' \
+  -- --count validation_store.test. 22 < "$captured/attempt-store.log"
 if [ "${ACCOUNT_LANE_TEST_CANARY-}" = 1 ]; then
   base_log | case_ canary 1 6.12.115
 fi

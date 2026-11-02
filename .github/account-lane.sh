@@ -16,7 +16,7 @@
 # allowance no suite ran, on a test whose result was not recognised, and on
 # totals that differ from All suites'.
 #
-#   bash .github/account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]
+#   bash .github/account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]
 # checks one Required step's `zig test` log (see required() below).
 set -euo pipefail
 export LC_ALL=C
@@ -47,28 +47,37 @@ results() {
 # tests that ran are the ones named, by full name; with --count, exactly <n>
 # of them have names that start with <prefix>.
 required() {
-  local usage='usage: account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]'
+  local usage='usage: account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]'
   local log=${1:?$usage}
   shift
-  local status=0 i test counted named=0 prefix='' count='' n
-  local -a rows tests names=()
-  local -A ran=() wanted=()
+  local status=0 i test counted named=0 prefix='' wanted_count='' prefixed
+  local -a rows ran_tests named_tests=()
+  local -A ran_set=() named_set=()
   while [ $# -gt 0 ]; do
     case $1 in
-      --count) prefix=${2:?$usage} count=${3:?$usage}; shift 3 ;;
-      --exactly) shift; named=1 names=("$@"); break ;;
+      # The names run to the next option: Zig's test names are
+      # <file>.test.<name>, and never start with --.
+      --exactly)
+        named=1
+        shift
+        while [ $# -gt 0 ] && [[ $1 != --* ]]; do
+          named_tests+=("$1")
+          shift
+        done
+        ;;
+      --count) prefix=${2:?$usage} wanted_count=${3:?$usage}; shift 3 ;;
       *) echo "::error::account-lane.sh required: unknown argument $1"; return 1 ;;
     esac
   done
   # "<test>\t<result>", and the tests alone, in the order they ran.
   mapfile -t rows < <(results "$log" | cut -f 2-)
-  tests=("${rows[@]%$'\t'*}")
+  ran_tests=("${rows[@]%$'\t'*}")
   for i in "${!rows[@]}"; do
     case ${rows[i]##*$'\t'} in
       OK) ;;
-      SKIP) echo "::error::skipped in $log: ${tests[i]}"; status=1 ;;
-      '?') echo "::error::no recognised result in $log: ${tests[i]}"; status=1 ;;
-      *) echo "::error::failed in $log: ${tests[i]}"; status=1 ;;
+      SKIP) echo "::error::skipped in $log: ${ran_tests[i]}"; status=1 ;;
+      '?') echo "::error::no recognised result in $log: ${ran_tests[i]}"; status=1 ;;
+      *) echo "::error::failed in $log: ${ran_tests[i]}"; status=1 ;;
     esac
   done
   # The runner closes with "All N tests passed." only when every test
@@ -87,30 +96,30 @@ required() {
     fi
   fi
   if [ "$named" = 1 ]; then
-    for test in "${tests[@]}"; do
-      ran[$test]=1
+    for test in "${ran_tests[@]}"; do
+      ran_set[$test]=1
     done
-    for test in "${names[@]}"; do
-      wanted[$test]=1
-      if [ -z "${ran[$test]-}" ]; then
+    for test in "${named_tests[@]}"; do
+      named_set[$test]=1
+      if [ -z "${ran_set[$test]-}" ]; then
         echo "::error::did not run in $log: $test"
         status=1
       fi
     done
-    for test in "${tests[@]}"; do
-      if [ -z "${wanted[$test]-}" ]; then
+    for test in "${ran_tests[@]}"; do
+      if [ -z "${named_set[$test]-}" ]; then
         echo "::error::ran in $log, but is not named: $test"
         status=1
       fi
     done
   fi
   if [ -n "$prefix" ]; then
-    n=0
-    for test in "${tests[@]}"; do
-      if [[ $test == "$prefix"* ]]; then n=$((n + 1)); fi
+    prefixed=0
+    for test in "${ran_tests[@]}"; do
+      if [[ $test == "$prefix"* ]]; then prefixed=$((prefixed + 1)); fi
     done
-    if [ "$n" != "$count" ]; then
-      echo "::error::$log ran $n tests named $prefix*, not $count"
+    if [ "$prefixed" != "$wanted_count" ]; then
+      echo "::error::$log ran $prefixed tests named $prefix*, not $wanted_count"
       status=1
     fi
   fi
@@ -134,7 +143,7 @@ expected=${EXPECTED_SKIPS:-.github/expected-skips.tsv}
 # line, the direct run's verdict once the skip check reaches it, and the
 # lane's skips by name. It is best effort, and decides nothing.
 verdict=''
-summary() {
+write_step_summary() {
   if [ -z "${GITHUB_STEP_SUMMARY-}" ]; then return; fi
   {
     echo "### All suites, $kernel${LANE_OPTIMIZE:+, $LANE_OPTIMIZE}"
@@ -150,7 +159,7 @@ summary() {
     fi
   } >> "$GITHUB_STEP_SUMMARY" || true
 }
-trap summary EXIT
+trap write_step_summary EXIT
 if ! : > "$dir/all-suites-counts.txt"; then
   echo "::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
   exit 1
@@ -237,28 +246,29 @@ check_skips() {
   results "$dir/direct-lane.log" > "$dir/results.tsv"
   awk -F'\t' '$3 == "SKIP" { print $1 "\t" $2 }' "$dir/results.tsv" | sort > "$dir/skips-lane.tsv"
 
-  # The expected set: the rows of $expected that apply on this lane. A row
-  # with a third field applies only on the kernel line it names, and a binary
-  # of * stands for every suite that ran the test; at least one must have.
-  # mapfile reads awk to the end, so a large table cannot end its search
-  # early with a SIGPIPE that pipefail would report as a missing test.
+  # The expected set, from the rows of $expected in their two forms: a
+  # build-disabled skip, "<binary>\t<test>", on every lane; and a kernel
+  # line's allowance, "*\t<test>\t<major.minor>", for every suite that ran
+  # the test on that line's lanes, of which there must be at least one. Every
+  # lane checks the form of every row. mapfile reads awk to the end, so a
+  # large table cannot end the search early with a SIGPIPE that pipefail
+  # would report as a missing test.
   while IFS=$'\t' read -r binary test kernel_line; do
-    if [ -n "$kernel_line" ] && [ "$kernel_line" != "${kernel%.*}" ]; then
-      continue
-    fi
-    if [ "$binary" = '*' ]; then
+    if [ "$binary" = '*' ] && [ -z "$kernel_line" ]; then
+      echo "::error::a row of $expected with binary * must name a kernel line: $test"
+      status=1
+    elif [ "$binary" != '*' ] && [ -n "$kernel_line" ]; then
+      echo "::error::a row of $expected with a kernel line must have binary *: $test ($binary, $kernel_line)"
+      status=1
+    elif [ -z "$kernel_line" ]; then
+      disabled+=("$binary"$'\t'"$test")
+    elif [ "$kernel_line" = "${kernel%.*}" ]; then
       mapfile -t pairs < <(awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv")
       if [ "${#pairs[@]}" = 0 ]; then
         echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
         status=1
       fi
-    else
-      pairs=("$binary"$'\t'"$test")
-    fi
-    if [ -n "$kernel_line" ]; then
       allowed+=("${pairs[@]}")
-    else
-      disabled+=("${pairs[@]}")
     fi
   done < <(grep -v '^#' "$expected")
   printf '%s\n' "${disabled[@]}" "${allowed[@]}" | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"

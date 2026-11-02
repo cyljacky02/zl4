@@ -1,12 +1,8 @@
-# The skips a lane must report, and nothing else: account-lane.sh compares
-# each test.yml lane's complete set of skips with this set. One per line, as
-# <binary> TAB <test>, with an optional third field:
-# - Without one, every lane must report the skip: a test that a build
-#   configuration disables (evidence recording off, slot-use mask off).
-# - With a kernel line (major.minor), only that line's lanes must: a test that
-#   probes a kernel feature newer than the line (ADR-0027). Its binary is *,
-#   every suite that runs the test, and at least one must run it.
-# A change that adds, removes or renames such a test updates this file.
+# The expected set that test.yml run 41395176311 accounted its lane
+# test (6.12.115, debug) against: the rows of .github/expected-skips.tsv at
+# 34c8ea0, and that commit's SKIP_ALLOW_6_12 from test.yml as the kernel-line
+# row at the end. It is frozen with the lane's logs; README.md says how to
+# recapture both.
 test-zc-slots-4-evidence-0	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
 test-zc-slots-4-evidence-0	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
 test-zc-slots-4-evidence-0	worker.test.a copied batch holds every buffer it names before dispatch retires them
@@ -95,7 +91,4 @@ test-zc-slots-8-slot-mask	worker.test.setup seam matches std constructor and rec
 test-zc-slots-8-slot-mask	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
 test-zc-slots-8-slot-mask	worker.test.stale notification completion is classified without dereferencing the freed connection
 test-zc-slots-8-slot-mask	worker.test.stale receive buffer cleanup retains the old generation and signed error result
-# The kernel floor's line predates static NAPI tracking (6.13), the one
-# optional kernel feature above the floor. src/sys.zig probes it, and only All
-# suites runs that file, so test.yml's Required steps need no allowance.
 *	sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back	6.12
