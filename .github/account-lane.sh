@@ -1,11 +1,44 @@
 #!/usr/bin/env bash
-# Account for a successful All suites build on one lane. The caller captures
-# all-suites.log in <dir>; this module owns inventory, replay and skip policy.
+# The one reader of Zig's test output in test.yml. It accounts for a
+# successful All suites build on one lane; the caller captures all-suites.log
+# in <dir>, and this module owns inventory, replay and skip policy.
 #   bash .github/account-lane.sh <dir>
+#
+# Skips are checked by name (ADR-0027: a test may not skip a kernel feature
+# the lane's kernel has). The lane's complete set of skips must equal the
+# build-disabled skips in $EXPECTED_SKIPS (default .github/expected-skips.tsv)
+# plus every occurrence of each test the lane's kernel line must skip, listed
+# one per line in SKIP_ALLOW_<major>_<minor> (LANE_KERNEL=6.12.115 reads
+# SKIP_ALLOW_6_12). Exits nonzero, after an ::error:: line per problem, on
+# any other skip, on an expected skip that did not happen, on an allowance no
+# suite ran, on a test whose result was not recognised, and on totals that
+# differ from All suites'.
 set -euo pipefail
 export LC_ALL=C
 
+# "<binary>\t<test>\t<result>" for every test a log started, the binary by
+# its file name from the "== <path>" line before it. Zig's test runner,
+# without a terminal, prints "N/M <test>..." as a test starts and its result
+# after it, on the same line unless the test wrote output in between. A test
+# with no recognised result reports "?".
+results() {
+  awk 'function flush(r) { if (test != "") print binary "\t" test "\t" r; test = "" }
+       /^== / { flush("?"); n = split(substr($0, 4), p, "/"); binary = p[n]; next }
+       /^[0-9]+\/[0-9]+ / {
+         flush("?")
+         line = $0; sub(/^[0-9]+\/[0-9]+ /, "", line)
+         i = index(line, "...")
+         if (i == 0) next
+         test = substr(line, 1, i - 1); rest = substr(line, i + 3)
+         if (match(rest, /^(OK|SKIP|FAIL|LEAK)/)) flush(substr(rest, 1, RLENGTH))
+         next }
+       test != "" && match($0, /^(OK|SKIP|FAIL|LEAK)/) { flush(substr($0, 1, RLENGTH)) }
+       END { flush("?") }' "$1"
+}
+
 dir=$(cd "${1:?usage: account-lane.sh <artifact-directory>}" && pwd)
+kernel=${LANE_KERNEL:?LANE_KERNEL must name the lane}
+expected=${EXPECTED_SKIPS:-.github/expected-skips.tsv}
 if ! : > "$dir/all-suites-counts.txt"; then
   echo "::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
   exit 1
@@ -83,4 +116,51 @@ fi
 if [ "$replay_status" != 0 ] || [ "$record_status" != 0 ]; then
   exit 1
 fi
-bash .github/skip-check.sh "$dir" "$tests" "$skipped" | tee "$dir/skip-check.txt"
+
+# The replay's skips, by name, against the expected set; totals against All
+# suites' own.
+check_skips() {
+  local status=0 allow test ran lane_skipped binary build_disabled
+  results "$dir/direct-lane.log" > "$dir/results.tsv"
+  awk -F'\t' '$3 == "SKIP" { print $1 "\t" $2 }' "$dir/results.tsv" | sort > "$dir/skips-lane.tsv"
+
+  allow="SKIP_ALLOW_$(echo "${kernel%.*}" | tr . _)"
+  printf '%s\n' "${!allow-}" | sed '/^$/d' > "$dir/skip-allow.txt"
+  grep -v '^#' "$expected" > "$dir/skips-expected.unsorted" || true
+  while IFS= read -r test; do
+    # Drain cut even after a match: grep -q can close the pipe early, making
+    # cut's SIGPIPE look like a missing test under pipefail on a large suite.
+    if ! cut -f 2 "$dir/results.tsv" | grep -Fx -- "$test" > /dev/null; then
+      echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
+      status=1
+    fi
+    awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv" >> "$dir/skips-expected.unsorted"
+  done < "$dir/skip-allow.txt"
+  sort -u "$dir/skips-expected.unsorted" > "$dir/skips-expected.tsv"
+
+  ran=$(wc -l < "$dir/results.tsv")
+  lane_skipped=$(wc -l < "$dir/skips-lane.tsv")
+  if [ "$ran" != "$tests" ] || [ "$lane_skipped" != "$skipped" ]; then
+    echo "::error::run directly, the suites ran $ran tests and skipped $lane_skipped; in All suites, $tests and $skipped"
+    status=1
+  fi
+  while IFS=$'\t' read -r binary test _; do
+    echo "::error::no recognised result on $kernel: $test ($binary)"
+    status=1
+  done < <(awk -F'\t' '$3 == "?"' "$dir/results.tsv")
+  comm -23 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-unexpected.tsv"
+  comm -13 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-missing.tsv"
+  while IFS=$'\t' read -r binary test; do
+    echo "::error::skips on $kernel but is neither build-disabled nor allowed for this kernel line: $test ($binary)"
+    status=1
+  done < "$dir/skips-unexpected.tsv"
+  while IFS=$'\t' read -r binary test; do
+    echo "::error::expected to skip on $kernel, but did not: $test ($binary)"
+    status=1
+  done < "$dir/skips-missing.tsv"
+
+  build_disabled=$(grep -vc '^#' "$expected" || true)
+  echo "Run directly: $ran tests, $lane_skipped skips; $build_disabled build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - build_disabled )) allowed for this kernel line."
+  return "$status"
+}
+check_skips | tee "$dir/skip-check.txt"

@@ -43,21 +43,21 @@ jobs:
       - uses: actions/checkout@v4
 
       # The complete accounting protocol's check, on synthetic fixtures:
-      # what it must accept and reject (.github/skip-check-test.sh). The second run
-      # adds a case it must fail, and must fail on that case alone: a
-      # self-test that cannot fail would otherwise pass unnoticed (#113).
-      - name: Skip check self-test
+      # what it must accept and reject (.github/account-lane-test.sh). The
+      # second run adds a case it must fail, and must fail on that case alone:
+      # a self-test that cannot fail would otherwise pass unnoticed (#113).
+      - name: Lane accounting self-test
         if: matrix.kernel == 'runner'
         shell: bash
         run: |
-          bash .github/skip-check-test.sh
-          canary="$RUNNER_TEMP/skip-check-canary.txt"
-          if SKIP_CHECK_TEST_CANARY=1 bash .github/skip-check-test.sh > "$canary" 2>&1; then
+          bash .github/account-lane-test.sh
+          canary="$RUNNER_TEMP/account-lane-canary.txt"
+          if ACCOUNT_LANE_TEST_CANARY=1 bash .github/account-lane-test.sh > "$canary" 2>&1; then
             sed 's/::error::/error: /' "$canary"
-            echo '::error::skip-check-test.sh passed with a case it must fail'
+            echo '::error::account-lane-test.sh passed with a case it must fail'
             exit 1
           fi
-          if ! grep -Fxq '::error::skip-check.sh self-test: 1 case(s) failed: canary' "$canary"; then
+          if ! grep -Fxq '::error::account-lane.sh self-test: 1 case(s) failed: canary' "$canary"; then
             sed 's/::error::/error: /' "$canary"
             echo '::error::the canary run failed, but not on the canary alone'
             exit 1

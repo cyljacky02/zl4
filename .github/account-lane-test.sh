@@ -36,10 +36,7 @@ case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
   local name=$1 want=$2 kernel=$3 root="$work/$1" got=0 problem=''
   local dir="$root/artifacts" cache="$root/cache"
   mkdir -p "$root/.github" "$cache/o/a" "$cache/o/b" "$dir"
-  if [ -f "$here/account-lane.sh" ]; then
-    cp "$here/account-lane.sh" "$root/.github/"
-  fi
-  cp "$here/skip-check.sh" "$root/.github/"
+  cp "$here/account-lane.sh" "$root/.github/"
   printf '# synthetic\ntest\tworker.test.evidence only\n' > "$root/expected.tsv"
   cat > "$root/.github/lane.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -351,10 +348,10 @@ base_log | case_ diagnostic-only-summary 1 6.12.115
 base_log | case_ relative-artifacts 0 6.12.115
 base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
-if [ "${SKIP_CHECK_TEST_CANARY-}" = 1 ]; then
+if [ "${ACCOUNT_LANE_TEST_CANARY-}" = 1 ]; then
   base_log | case_ canary 1 6.12.115
 fi
 if [ -s "$failed" ]; then
-  echo "::error::skip-check.sh self-test: $(wc -l < "$failed") case(s) failed: $(paste -sd ' ' "$failed")"
+  echo "::error::account-lane.sh self-test: $(wc -l < "$failed") case(s) failed: $(paste -sd ' ' "$failed")"
   exit 1
 fi
