@@ -37,7 +37,9 @@ case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
   local dir="$root/artifacts" cache="$root/cache"
   mkdir -p "$root/.github" "$cache/o/a" "$cache/o/b" "$dir"
   cp "$here/account-lane.sh" "$root/.github/"
-  printf '# synthetic\ntest\tworker.test.evidence only\n' > "$root/expected.tsv"
+  # The whole expected set: one build-disabled skip, and every occurrence of
+  # the test the 6.12 kernel line must skip.
+  printf '# synthetic\ntest\tworker.test.evidence only\n*\t%s\t6.12\n' "$allow" > "$root/expected.tsv"
   cat > "$root/.github/lane.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -72,8 +74,12 @@ EOF
   # supplied to the checker. Each case exercises the same public command.
   # A diagnostic must appear in the output. errors, where set, are its
   # ::error:: lines exactly: any other would blame the wrong thing (#119).
-  local diagnostic='' errors='' before_replay=0 at_replay=0
+  # verdict, where set, is a line the output must hold whole.
+  local diagnostic='' errors='' verdict='' before_replay=0 at_replay=0
   case "$name" in
+    floor-clean)
+      verdict='Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.'
+      ;;
     inventory-missing)
       rm "$cache/o/b/test-zc-slots-8"
       diagnostic='1 test binaries for 2 suites'
@@ -261,10 +267,13 @@ EOF
     allowance-on-wrong-line) diagnostic='neither build-disabled nor allowed' ;;
     unrecognised-result) diagnostic='no recognised result' ;;
   esac
+  if [ "$name" = runner-clean ]; then
+    verdict='Run directly: 8 tests, 1 skips; 1 build-disabled, 0 allowed for this kernel line.'
+  fi
   if [ "$name" = stale-allowance ]; then diagnostic='expected to skip'; fi
   (
     cd "$root"
-    export LANE_KERNEL=$kernel SKIP_ALLOW_6_12=$allow EXPECTED_SKIPS="$root/expected.tsv" \
+    export LANE_KERNEL=$kernel EXPECTED_SKIPS="$root/expected.tsv" \
       ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH"
     if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
     if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
@@ -273,6 +282,9 @@ EOF
   [ "$got" = "$want" ] || problem="exit $got, wanted $want"
   if [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$dir/out.txt"; then
     problem="$problem missing diagnostic: $diagnostic"
+  fi
+  if [ -n "$verdict" ] && ! grep -Fxq "$verdict" "$dir/out.txt"; then
+    problem="$problem missing verdict: $verdict"
   fi
   if [ -n "$errors" ] && [ "$(grep '^::error::' "$dir/out.txt")" != "$errors" ]; then
     problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"

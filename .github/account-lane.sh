@@ -6,13 +6,12 @@
 #
 # Skips are checked by name (ADR-0027: a test may not skip a kernel feature
 # the lane's kernel has). The lane's complete set of skips must equal the
-# build-disabled skips in $EXPECTED_SKIPS (default .github/expected-skips.tsv)
-# plus every occurrence of each test the lane's kernel line must skip, listed
-# one per line in SKIP_ALLOW_<major>_<minor> (LANE_KERNEL=6.12.115 reads
-# SKIP_ALLOW_6_12). Exits nonzero, after an ::error:: line per problem, on
-# any other skip, on an expected skip that did not happen, on an allowance no
-# suite ran, on a test whose result was not recognised, and on totals that
-# differ from All suites'.
+# expected set in $EXPECTED_SKIPS (default .github/expected-skips.tsv): its
+# build-disabled skips, plus every occurrence of each test the lane's kernel
+# line must skip (LANE_KERNEL=6.12.115 is on line 6.12). Exits nonzero, after
+# an ::error:: line per problem, on any other skip, on an expected skip that
+# did not happen, on an allowance no suite ran, on a test whose result was
+# not recognised, and on totals that differ from All suites'.
 set -euo pipefail
 export LC_ALL=C
 
@@ -120,23 +119,36 @@ fi
 # The replay's skips, by name, against the expected set; totals against All
 # suites' own.
 check_skips() {
-  local status=0 allow test ran lane_skipped binary build_disabled
+  local status=0 binary test line ran lane_skipped
+  local -a pairs disabled=() allowed=()
   results "$dir/direct-lane.log" > "$dir/results.tsv"
   awk -F'\t' '$3 == "SKIP" { print $1 "\t" $2 }' "$dir/results.tsv" | sort > "$dir/skips-lane.tsv"
 
-  allow="SKIP_ALLOW_$(echo "${kernel%.*}" | tr . _)"
-  printf '%s\n' "${!allow-}" | sed '/^$/d' > "$dir/skip-allow.txt"
-  grep -v '^#' "$expected" > "$dir/skips-expected.unsorted" || true
-  while IFS= read -r test; do
-    # Drain cut even after a match: grep -q can close the pipe early, making
-    # cut's SIGPIPE look like a missing test under pipefail on a large suite.
-    if ! cut -f 2 "$dir/results.tsv" | grep -Fx -- "$test" > /dev/null; then
-      echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
-      status=1
+  # The expected set: the rows of $expected that apply on this lane. A row
+  # with a third field applies only on the kernel line it names, and a binary
+  # of * stands for every suite that ran the test; at least one must have.
+  # mapfile reads awk to the end, so a large table cannot end its search
+  # early with a SIGPIPE that pipefail would report as a missing test.
+  while IFS=$'\t' read -r binary test line; do
+    if [ -n "$line" ] && [ "$line" != "${kernel%.*}" ]; then
+      continue
     fi
-    awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv" >> "$dir/skips-expected.unsorted"
-  done < "$dir/skip-allow.txt"
-  sort -u "$dir/skips-expected.unsorted" > "$dir/skips-expected.tsv"
+    if [ "$binary" = '*' ]; then
+      mapfile -t pairs < <(awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv")
+      if [ "${#pairs[@]}" = 0 ]; then
+        echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
+        status=1
+      fi
+    else
+      pairs=("$binary"$'\t'"$test")
+    fi
+    if [ -n "$line" ]; then
+      allowed+=("${pairs[@]}")
+    else
+      disabled+=("${pairs[@]}")
+    fi
+  done < <(grep -v '^#' "$expected")
+  printf '%s\n' "${disabled[@]}" "${allowed[@]}" | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"
 
   ran=$(wc -l < "$dir/results.tsv")
   lane_skipped=$(wc -l < "$dir/skips-lane.tsv")
@@ -159,8 +171,7 @@ check_skips() {
     status=1
   done < "$dir/skips-missing.tsv"
 
-  build_disabled=$(grep -vc '^#' "$expected" || true)
-  echo "Run directly: $ran tests, $lane_skipped skips; $build_disabled build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - build_disabled )) allowed for this kernel line."
+  echo "Run directly: $ran tests, $lane_skipped skips; ${#disabled[@]} build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - ${#disabled[@]} )) allowed for this kernel line."
   return "$status"
 }
 check_skips | tee "$dir/skip-check.txt"

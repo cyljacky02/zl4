@@ -28,8 +28,7 @@ jobs:
         # 2026-11-01). The others are kernel.org versions booted in a guest:
         # the kernel floor at the 6.12 line's latest stable sublevel, and the
         # recommended kernel. A bump is a one-line change here; the per-line
-        # skip allowances are on the step "Skips by name against the expected
-        # set".
+        # skip allowances are in .github/expected-skips.tsv.
         kernel: [runner, 6.12.115, 6.18.60]
         optimize: [debug, fast]
         include:
@@ -184,22 +183,15 @@ jobs:
       # suites it built run again directly on this lane's kernel, where every
       # test reports its own result. A test may not skip a kernel feature the
       # lane's kernel has (ADR-0027). So the lane's complete set of skips must
-      # equal exactly the build-disabled ones in .github/expected-skips.tsv,
-      # plus every occurrence of a test this kernel line is allowed to skip.
+      # equal exactly the expected set in .github/expected-skips.tsv: the
+      # build-disabled skips, plus every occurrence of a test this kernel line
+      # is allowed to skip.
       # A skip outside that set fails the lane. So does an expected skip that
       # no longer happens, and an allowance whose test never ran. The direct
       # run must also match the build summary's totals.
       - name: Skips by name against the expected set
         if: steps.all-suites.outcome == 'success'
         shell: bash
-        env:
-          # Tests that must skip on a kernel line, keyed by major.minor,
-          # because the line predates the kernel feature they probe: one full
-          # test name per line. The required fixtures below need none: static
-          # NAPI tracking (6.13), the one optional kernel feature above the
-          # floor, is probed in src/sys.zig, which only All suites runs.
-          SKIP_ALLOW_6_12: |
-            sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back
         run: |
           set -o pipefail
           export LC_ALL=C
