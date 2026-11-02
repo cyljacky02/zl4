@@ -58,7 +58,10 @@ const core_ops = [_]linux.IORING_OP{
 /// only when a TCP listener turns it on.
 const zero_copy_ops = [_]linux.IORING_OP{ .SEND_ZC, .SENDMSG_ZC };
 
-/// The optional kernel features a configuration turns on.
+/// The optional kernel features a configuration turns on. Each is opt-in, so
+/// a kernel that lacks one refuses to start rather than falling back: a knob
+/// that silently did not apply would make two runs of the same configuration
+/// read as a measured difference (ADR-0027 §5).
 pub const Needs = struct {
     /// `SEND_ZC` and `SENDMSG_ZC`, for `zerocopy_min` on a TCP listener.
     zero_copy: bool = false,
@@ -231,9 +234,10 @@ const Probe = struct {
         return probe;
     }
 
-    /// Checks that the kernel lists every core opcode, and the zero-copy pair
-    /// when `needs` turns it on. Each worker still checks `recv_bundle` and
-    /// NAPI itself as it registers its ring.
+    /// Checks that the kernel lists every core opcode, and has what `needs`
+    /// turns on: the zero-copy pair in its opcode list, and the bundle bit in
+    /// the setup's features, which this kernel answers the same for every
+    /// ring. Each worker still checks NAPI itself as it registers its ring.
     fn require(self: *const Probe, needs: Needs) Error!void {
         if (missingOp(&self.ops, needs)) |op| {
             if (std.mem.findScalar(linux.IORING_OP, &core_ops, op) != null) {
@@ -241,6 +245,10 @@ const Probe = struct {
                 return error.KernelTooOld;
             }
             sys.err("zerocopy_min is on, but kernel {s} lacks the io_uring opcode {s} (SEND_ZC is Linux 6.0, SENDMSG_ZC 6.1): turn zerocopy_min off, or run a kernel that has both", .{ self.release, @tagName(op) });
+            return error.FeatureUnavailable;
+        }
+        if (needs.recv_bundle and self.ring.features & sys.IORING_FEAT_RECVSEND_BUNDLE == 0) {
+            sys.err("recv_bundle is on, but kernel {s} lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it", .{self.release});
             return error.FeatureUnavailable;
         }
     }
@@ -380,6 +388,9 @@ const Child = struct {
     needs: Needs = .{},
     /// A seccomp filter the child installs first.
     deny: ?Deny = null,
+    /// Feature bits the probe ring's setup answers without, as a kernel that
+    /// lacks them would.
+    without_features: u32 = 0,
 
     /// Answers `syscall` with `errno` instead of running it.
     const Deny = struct {
@@ -459,10 +470,20 @@ const Child = struct {
     /// The child's side of `run`: its exit code.
     fn inChild(self: Child) u8 {
         if (self.deny) |deny| deny.install() catch return no_seccomp;
-        check(self.needs) catch |e| return for (refusals, 1..) |known, code| {
+        self.decide() catch |e| return for (refusals, 1..) |known, code| {
             if (e == known) break @intCast(code);
         } else unreachable;
         return 0;
+    }
+
+    /// `check`, or with `without_features` its two halves around the edit.
+    fn decide(self: Child) Error!void {
+        if (self.without_features == 0) return check(self.needs);
+        var uts: linux.utsname = undefined;
+        var probe = try Probe.open(releaseOf(&uts));
+        defer probe.close();
+        probe.ring.features &= ~self.without_features;
+        try probe.require(self.needs);
     }
 };
 
@@ -472,6 +493,34 @@ fn expectBlockedUnderSeccomp(denied: linux.SYS) !void {
     var log: [4096]u8 = undefined;
     const outcome = try (Child{ .deny = .{ .syscall = denied } }).run(&log);
     try std.testing.expectEqual(@as(?Error, error.IoUringBlocked), outcome.refused);
+}
+
+test "recv_bundle is decided by the bundle bit a worker ring reports" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    // A ring set up as a worker's: its features are what a worker would read.
+    var params = std.mem.zeroInit(linux.io_uring_params, .{
+        .flags = ring_flags | linux.IORING_SETUP_CQSIZE,
+        .cq_entries = 128,
+    });
+    var ring = linux.IoUring.init_params(64, &params) catch |e| switch (e) {
+        error.PermissionDenied, error.SystemOutdated => return error.SkipZigTest, // no io_uring here
+        else => return e,
+    };
+    ring.deinit();
+    const bundles = params.features & sys.IORING_FEAT_RECVSEND_BUNDLE != 0;
+    var log: [4096]u8 = undefined;
+    var outcome = try (Child{ .needs = .{ .recv_bundle = true } }).run(&log);
+    try std.testing.expectEqual(@as(?Error, if (bundles) null else error.FeatureUnavailable), outcome.refused);
+
+    // Every kernel CI boots has bundles (6.10), so the probe ring answers as
+    // one before 6.10 would: its setup's features lack the bit, and every
+    // other answer is this kernel's own.
+    outcome = try (Child{ .needs = .{ .recv_bundle = true }, .without_features = sys.IORING_FEAT_RECVSEND_BUNDLE }).run(&log);
+    try std.testing.expectEqual(@as(?Error, error.FeatureUnavailable), outcome.refused);
+    try std.testing.expect(std.mem.find(u8, outcome.log, "recv_bundle") != null);
+    // Nothing else is refused on that ring.
+    outcome = try (Child{ .without_features = sys.IORING_FEAT_RECVSEND_BUNDLE }).run(&log);
+    try std.testing.expectEqual(@as(?Error, null), outcome.refused);
 }
 
 test "a seccomp filter on io_uring_setup is refused as blocked" {

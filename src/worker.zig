@@ -170,9 +170,6 @@ pub const Worker = struct {
     trace: if (evidence_enabled) evidence_linux.Trace else void = if (evidence_enabled) .{} else {},
 
     ring: linux.IoUring = undefined,
-    /// `io_uring_params.features` as reported at ring setup; consulted for
-    /// opt-in knobs that need a capability the kernel must confirm.
-    features: u32 = 0,
     /// The modern-flags setup was rejected and the ring runs the basic
     /// fallback. Opt-in knobs refuse this configuration outright: the
     /// feature bits alone cannot distinguish it (a 6.10+ kernel still
@@ -330,13 +327,9 @@ pub const Worker = struct {
 
         try self.initRing();
         errdefer self.ring.deinit();
-        // Opt-in, so a kernel that cannot do it is a startup failure rather
-        // than a fallback: a knob that silently did not apply would make two
-        // runs of the same configuration read as a measured difference.
-        if (cfg.recv_bundle and (self.features & sys.IORING_FEAT_RECVSEND_BUNDLE) == 0) {
-            sys.err("worker {d}: recv_bundle needs IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10+)", .{self.id});
-            return error.Sys;
-        }
+        // `kernel.check` decided recv_bundle before any worker started, on a
+        // probe ring with this ring's flags. The basic-ring fallback is not
+        // that ring, and the knob was measured only against the other one.
         if (cfg.recv_bundle and self.ring_fallback) {
             sys.err("worker {d}: recv_bundle refused on the basic-ring fallback: measured only against SINGLE_ISSUER|DEFER_TASKRUN", .{self.id});
             return error.Sys;
@@ -445,11 +438,9 @@ pub const Worker = struct {
                 .flags = linux.IORING_SETUP_CLAMP,
             });
             self.ring = try self.setupRing(cfg.sq_entries, &basic);
-            self.features = basic.features;
             self.ring_fallback = true;
             return;
         };
-        self.features = params.features;
     }
 
     /// Mirrors std's `IoUring.init_params` (Zig 0.17.0): only the syscall/outcome
