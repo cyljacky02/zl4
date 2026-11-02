@@ -244,7 +244,7 @@ const TestFixture = struct {
     addresses: [1]sys.posix.sockaddr.storage = undefined,
     address_lengths: [1]linux.socklen_t,
     deadlines: [1]linux.kernel_timespec = .{.{ .sec = 1, .nsec = 0 }},
-    stats: [1]@import("metrics.zig").Stats = .{.{}},
+    stats: [2]@import("metrics.zig").Stats = .{ .{}, .{} },
     shared: wrk.Shared,
     path: [256]u8 = undefined,
     path_len: usize = 0,
@@ -280,8 +280,10 @@ const TestFixture = struct {
     fn deinit(self: *TestFixture) void {
         if (self.path_len > 0) {
             var buffer: [512]u8 = undefined;
-            const artifact = std.mem.printSentinel(&buffer, "{s}/worker-0.jsonl", .{self.path[0..self.path_len]}, 0) catch unreachable;
-            _ = linux.unlink(artifact);
+            for (0..self.stats.len) |i| {
+                const artifact = std.mem.printSentinel(&buffer, "{s}/worker-{d}.jsonl", .{ self.path[0..self.path_len], i }, 0) catch unreachable;
+                _ = linux.unlink(artifact);
+            }
             _ = linux.rmdir(self.path[0..self.path_len :0]);
         }
         self.cfg.deinit();
@@ -318,6 +320,19 @@ fn openDescriptors() !Descriptors {
 
 fn descriptorCount() !usize {
     return (try openDescriptors()).count();
+}
+
+/// The RLIMIT_NOFILE soft limit below which exactly `free` descriptor numbers
+/// are unused: the kernel hands out the lowest free number and refuses one at
+/// or above the limit with EMFILE.
+fn limitLeaving(open: Descriptors, free: usize) !u64 {
+    var left = free;
+    var limit: usize = 0;
+    while (left > 0) : (limit += 1) {
+        if (limit >= Descriptors.bit_length) return error.TestDescriptorOutOfRange;
+        if (!open.isSet(limit)) left -= 1;
+    }
+    return limit;
 }
 
 fn inChild(comptime body: fn () anyerror!void) !void {
@@ -506,6 +521,52 @@ fn failedPreparationReleasesEarlierListener() !void {
 
 test "preparation refusal releases an earlier listener before returning" {
     try inChild(failedPreparationReleasesEarlierListener);
+}
+
+fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.workers = 2;
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    // Preparation opens an eventfd and a listening socket per worker, on this
+    // thread, and each worker's init then opens its ring. Room for both
+    // preparations and one ring: exactly one of the two workers fails init.
+    const original = try sys.posix.getrlimit(.NOFILE);
+    var limited = original;
+    limited.cur = try limitLeaving(try openDescriptors(), 2 * 2 + 1);
+    try sys.posix.setrlimit(.NOFILE, limited);
+    const result = Workers.start(tracked.allocator(), &fixture.shared);
+    try sys.posix.setrlimit(.NOFILE, original);
+    var output: [2048]u8 = undefined;
+    const text = try logs.read(&output);
+    if (wrk.evidence_enabled) {
+        // Evidence builds refuse a partial start outright.
+        try std.testing.expectError(error.NoWorkers, result);
+    } else {
+        const owned = try result;
+        var finished = false;
+        defer if (!finished) {
+            _ = owned.finish();
+        };
+        try std.testing.expect(std.mem.find(u8, text, "1/2 workers running") != null);
+        // The running worker's eventfd, socket and ring, and the failed
+        // worker's eventfd, which stopAndJoin still posts to. The failed
+        // worker's socket must be gone: left in its reuseport group, it is
+        // handed connections that nobody will ever accept.
+        try std.testing.expectEqual(before + 4, try descriptorCount());
+        _ = owned.finish();
+        finished = true;
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "a partial start takes a failed worker's listening sockets out of service" {
+    try inChild(exhaustedDescriptorsLeaveOneWorkerServing);
 }
 
 fn mappedBytes() !usize {
