@@ -63,6 +63,11 @@ pub const BufRing = struct {
             sys.err("io_uring buffer ring registration failed: {s}", .{@errorName(e)});
             return error.Sys;
         };
+        // Own the registration before any later allocation can fail.
+        self.count = count;
+        self.group = group;
+        self.ring_fd = ring_fd;
+        errdefer self.deinit();
         linux.IoUring.buf_ring_init(self.ring);
 
         self.arena = try sys.mapAnon(@as(usize, count) * bsize);
@@ -84,11 +89,8 @@ pub const BufRing = struct {
         self.pins = (base + pins_start)[0..count];
         self.deferred = (base + pins_start + count)[0..count];
 
-        self.count = count;
         self.mask = linux.IoUring.buf_ring_mask(count);
         self.bsize = bsize;
-        self.group = group;
-        self.ring_fd = ring_fd;
         self.held = 0;
         self.pending = 0;
         self.khead = 0;
