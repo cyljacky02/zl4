@@ -539,9 +539,16 @@ pub const Worker = struct {
         return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
+    /// The owner releases a live worker here, on the main thread, after joining
+    /// it. The main thread is not the ring's submitter, and the kernel refuses
+    /// `io_uring_register` on a SINGLE_ISSUER ring from any other task, so
+    /// nothing here unregisters (Issue 118). Closing the ring releases what
+    /// the worker registered on it, the buffer ring and NAPI included, and the
+    /// buffer ring's memory is unmapped after that.
     pub fn deinit(self: *Worker) void {
         self.deinitResources();
         self.ring.deinit();
+        self.br.deinitAfterRingClose();
     }
 
     /// After a failed init, its errdefers have already unwound the ring and
@@ -578,7 +585,6 @@ pub const Worker = struct {
         self.sendctx.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
-        self.br.deinit();
     }
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
