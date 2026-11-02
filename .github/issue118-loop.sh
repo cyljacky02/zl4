@@ -34,7 +34,7 @@ for mode in "${modes[@]}"; do
     summary=$(grep -E '^All [0-9]+ tests passed|[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed' "$log" | tail -n 1)
     echo "LOOP mode=$mode evidence=$events exit=$status unexpected_errno_17=$errno17 via_bufring_deinit=$via_bufring summary='$summary'"
     grep -E '^[0-9]+/[0-9]+ workers\.test\.' "$log" | sed 's/^/LOOP   /'
-    grep -E '^MIN ' "$log" | sed "s/^/LOOP   evidence=$events /"
+    grep -E '^MIN ' "$log" | sed "s/^/LOOP   $mode evidence=$events /"
     echo "::group::full log: $mode, evidence $events"
     cat "$log"
     echo "::endgroup::"

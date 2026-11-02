@@ -95,3 +95,34 @@ test "M3 no setup flags, released on another thread" {
 test "M4 zl4 flags, released on the builder thread" {
     try case("M4", zl4_flags, true);
 }
+
+/// M5 keeps the builder (the submitter) alive while another thread releases.
+const Alive = struct {
+    b: Built,
+    built: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Alive) void {
+        self.b.build();
+        self.built.store(true, .release);
+        while (!self.released.load(.acquire)) sys.sleepMs(1);
+    }
+};
+
+test "M5 zl4 flags, released on another thread while the builder is alive" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var a: Alive = .{ .b = .{ .flags = zl4_flags, .release_on_builder = false } };
+    const t = try std.Thread.spawn(.{}, Alive.run, .{&a});
+    while (!a.built.load(.acquire)) sys.sleepMs(1);
+    if (a.b.failed) |e| {
+        a.released.store(true, .release);
+        t.join();
+        std.debug.print("\nMIN M5: setup failed: {s}\n", .{@errorName(e)});
+        return error.SkipZigTest;
+    }
+    const traces = try tracesDuring(&a.b);
+    a.released.store(true, .release);
+    t.join();
+    a.b.ring.deinit();
+    std.debug.print("\nMIN M5: flags=0x{x} released_on=other-thread builder=alive traces={d}\n", .{ zl4_flags, traces });
+}
