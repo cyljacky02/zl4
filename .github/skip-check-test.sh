@@ -123,6 +123,11 @@ EOF
       } > "$dir/changed"
       mv "$dir/changed" "$dir/all-suites.log"
       ;;
+    reused-summary)
+      # Zig's shapes for a step printed a second time, already counted.
+      printf '%s\n' '|  +- run test test-zc-slots-8 (+1 more reused dependencies)' \
+        '+- run test (reused)' >> "$dir/all-suites.log"
+      ;;
     malformed-result) diagnostic='in All suites, 8 and 3' ;;
     unused-allowance) diagnostic='but no suite ran it' ;;
     default-cache) mv "$cache" "$root/.zig-cache" ;;
@@ -271,6 +276,7 @@ base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malfor
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
 base_log | case_ diagnostic-preamble 0 6.12.115
+base_log | case_ reused-summary 0 6.12.115
 base_log | case_ missing-summary-header 1 6.12.115
 base_log | case_ diagnostic-only-summary 1 6.12.115
 base_log | case_ relative-artifacts 0 6.12.115

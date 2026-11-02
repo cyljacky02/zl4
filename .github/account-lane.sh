@@ -20,6 +20,9 @@ fi
 # Zig can print diagnostic headings like "run test <suite> w" earlier;
 # those are not result rows (CI regression 41376816200).
 re='run test( ([^ ]+))? ([0-9]+) pass(, ([0-9]+) skip)? \(([0-9]+) total\)'
+# A run step that two steps depend on is printed again as reused; its result
+# is the row already counted where it first appeared.
+reused='run test( [^ ]+)? \((reused|\+[0-9]+ more reused dependencies)\)$'
 in_summary=0
 while IFS= read -r line || [ -n "$line" ]; do
   if [[ $line == 'Build Summary: '* ]]; then
@@ -29,6 +32,8 @@ while IFS= read -r line || [ -n "$line" ]; do
   if [ "$in_summary" = 0 ]; then continue; fi
   if [[ $line =~ $re ]]; then
     echo "${BASH_REMATCH[2]:-test} ${BASH_REMATCH[3]} ${BASH_REMATCH[5]:-0} ${BASH_REMATCH[6]}"
+  elif [[ $line =~ $reused ]]; then
+    continue
   elif [[ $line == *'run test'* ]]; then
     echo "::error::malformed suite summary: $line" >&2
     exit 1
