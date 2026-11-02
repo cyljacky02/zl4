@@ -252,6 +252,9 @@ const TestFixture = struct {
     fn init(self: *TestFixture) !void {
         const config = @import("config.zig");
         sys.level = .info; // Child-local: arming diagnostics must not be filtered.
+        // The owner borrows an already-prepared process. Fault filters below
+        // are installed only after the same core-capability check as main.
+        try sys.checkKernel(.{});
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
             .servers = .{.{ .addr = try sys.Addr.parse("127.0.0.1:9") }},
