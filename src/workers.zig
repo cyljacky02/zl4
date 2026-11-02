@@ -129,9 +129,6 @@ pub const Workers = struct {
         // accepts or reads. Close them as soon as the barrier settles, so a
         // partial start serves from running workers only. The eventfd stays
         // open for stopAndJoin, and `finish` releases the rest.
-        for (self.threads[0..self.started]) |*t| {
-            if (t.worker.ready.load(.acquire) == 2) t.worker.closeListeners();
-        }
         if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
             self.stopAndJoin();
             return error.NoWorkers;
