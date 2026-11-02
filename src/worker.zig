@@ -251,10 +251,10 @@ pub const Worker = struct {
     /// returns `raw_smp_processor_id()` and the kernel indexes the group with
     /// it. Note what this does NOT establish. Steering reaches the worker
     /// already running on that CPU only if worker *i* is in fact on CPU *i*,
-    /// which needs `affinity on` and no more workers than CPUs — `main`
+    /// which needs `affinity on` and no more workers than CPUs — `Workers`
     /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
     /// correspondence breaks. Ordering the group is necessary for steering to
-    /// be correct, not sufficient. `main` attaches the program only behind
+    /// be correct, not sufficient. `Workers` attaches the program only behind
     /// `reuseport_steer cpu`, after checking both; the default keeps the hash.
     ///
     /// Only descriptors move. Every allocation the worker will touch stays in
@@ -309,11 +309,11 @@ pub const Worker = struct {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
         // on CPU i, and `affinity on` is a request rather than a guarantee —
-        // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
+        // see `sys.pinToCpu`. `Workers` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
-        // main exports it even when a later initialization step fails.
+        // The worker entry exports it even when a later initialization step fails.
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;

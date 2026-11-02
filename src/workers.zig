@@ -251,6 +251,7 @@ const TestFixture = struct {
 
     fn init(self: *TestFixture) !void {
         const config = @import("config.zig");
+        sys.level = .info; // Child-local: arming diagnostics must not be filtered.
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
             .servers = .{.{ .addr = try sys.Addr.parse("127.0.0.1:9") }},
@@ -490,6 +491,8 @@ fn mappedBytes() !usize {
     const fd: sys.fd_t = @intCast(rc);
     defer sys.closeFd(fd);
     var buffer: [64 * 1024]u8 = undefined;
+    // Grow/touch this thread's stack before procfs snapshots its mappings.
+    @memset(&buffer, 0);
     var n: usize = 0;
     while (n < buffer.len) {
         const got = linux.read(fd, buffer[n..].ptr, buffer.len - n);

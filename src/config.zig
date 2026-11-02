@@ -109,7 +109,7 @@ pub const Config = struct {
     /// cores 0..workers-1. Nothing here can check that, and where it does not
     /// hold, steering is worse than hashing rather than merely useless. Its
     /// other two preconditions — `affinity on`, and no more workers than CPUs —
-    /// this process CAN check, and `main` refuses to start without them.
+    /// this process CAN check, and `Workers` refuses to start without them.
     reuseport_steer: SteerMode = .none,
     max_conns: u32 = 65536,
     /// Number of relay buffers per worker.
