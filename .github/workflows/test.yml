@@ -42,8 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The skip policy's own check, on synthetic logs: what it must accept
-      # and what it must reject (.github/skip-check-test.sh). The second run
+      # The complete accounting protocol's check, on synthetic fixtures:
+      # what it must accept and reject (.github/skip-check-test.sh). The second run
       # adds a case it must fail, and must fail on that case alone: a
       # self-test that cannot fail would otherwise pass unnoticed (#113).
       - name: Skip check self-test
@@ -179,10 +179,6 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/correctness/all-suites.log"
           .github/lane.sh zig build test -Drelease=${{ matrix.release }} --summary all 2>&1 | tee "$log"
-          if grep -q 'run test.* cached' "$log"; then
-            echo '::error::a suite was reported from cache instead of run on this lane'
-            exit 1
-          fi
 
       # All suites reports skips in aggregate. To check them by name, the
       # suites it built run again directly on this lane's kernel, where every
@@ -208,45 +204,23 @@ jobs:
           set -o pipefail
           export LC_ALL=C
           dir="$RUNNER_TEMP/correctness"
-          # "<suite> <passed> <skipped> <total>" per suite of the build summary.
-          re='run test( ([^ ]+))? ([0-9]+) pass(, ([0-9]+) skip)? \(([0-9]+) total\)'
-          while IFS= read -r line; do
-            if [[ $line =~ $re ]]; then
-              echo "${BASH_REMATCH[2]:-test} ${BASH_REMATCH[3]} ${BASH_REMATCH[5]:-0} ${BASH_REMATCH[6]}"
-            fi
-          done < "$dir/all-suites.log" > "$dir/all-suites-counts.txt"
-          read -r tests skipped < <(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
-
-          # The binaries the lane compiled and All suites ran (not the
-          # objects LLVM leaves beside them).
-          binaries=()
-          cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
-          for binary in "$cache"/o/*/test "$cache"/o/*/test-zc-slots-*; do
-            if [[ $binary != *.o ]] && [ -f "$binary" ] && [ -x "$binary" ]; then
-              binaries+=("$binary")
-            fi
-          done
-          if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
-            echo "::error::${#binaries[@]} test binaries for $(wc -l < "$dir/all-suites-counts.txt") suites: ${binaries[*]}"
-            exit 1
-          fi
-          run_all='status=0; for b; do echo "== $b"; "$b" || status=1; done; exit "$status"'
-          .github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null || {
-            cat "$dir/direct-lane.log"
-            echo '::error::a suite failed when run directly on this lane'
-            exit 1
-          }
           status=0
-          bash .github/skip-check.sh "$dir" "$tests" "$skipped" | tee "$dir/skip-check.txt" || status=1
+          bash .github/account-lane.sh "$dir" || status=$?
           {
             echo "### All suites, $LANE_KERNEL, ${{ matrix.optimize }}"
             echo
-            grep -E '^Build Summary: ' "$dir/all-suites.log"
+            if [ -f "$dir/all-suites.log" ]; then
+              grep -E '^Build Summary: ' "$dir/all-suites.log" || true
+            fi
             echo
-            grep -E '^Run directly: ' "$dir/skip-check.txt" || true
+            if [ -f "$dir/skip-check.txt" ]; then
+              grep -E '^Run directly: ' "$dir/skip-check.txt" || true
+            fi
             echo
-            cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
-          } >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$dir/skips-lane.tsv" ]; then
+              cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
 
       # The build summary exposes aggregate skips (including intentionally
