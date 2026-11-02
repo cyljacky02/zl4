@@ -623,8 +623,8 @@ evidence for one bounded sitting, not lifecycle evidence.
 per-worker `SlotUseMask` (`src/metrics.zig`). Bit `n` is set only at the
 data completion of a SEND_ZC/SENDMSG_ZC submission in slot `n` that moved
 bytes (`res > 0`) and still owes its notification (F_MORE). The hook sits
-beside `zc_bytes` in `src/tcp.zig`. Selection, copying sends, errors,
-zero-byte completions and notifications never set a bit.
+beside `zc_bytes` in `src/send_pipeline.zig`. Selection, copying sends,
+errors, zero-byte completions and notifications never set a bit.
 
 `/metrics` renders `zl4_zc_slot_used_mask` as the bitwise OR of every worker,
 never a sum. The `ops` scrape prints it as `zc_slot_used_mask=0xNN`, or as

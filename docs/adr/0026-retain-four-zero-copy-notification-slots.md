@@ -157,13 +157,13 @@ in that directory reproduces it from the archived logs, whose input hashes it
 pins, and refuses a rerun or appended row. The README there records each row,
 the descriptive drift and CPU figures, and the E/F tally.
 
-The source agrees with the account above. `src/tcp.zig:908-910` is the
-copying fallback: an eligible chain with every slot owed goes out copying and
-is counted in `zc_no_slot`. `ZC_SLOTS` (`src/tcp.zig:47`) comes from
-`build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
-6-10). The mask bit is set at `src/tcp.zig:1139`, and only for a positive
-data completion that still owes a notification. `src/metrics.zig:51` defines
-the per-worker `SlotUseMask`, which `/metrics` ORs across workers.
+The source agrees with the account above. `src/send_pipeline.zig:348-350` is
+the copying fallback: an eligible chain with every slot owed goes out copying
+and is counted in `zc_no_slot`. `ZC_SLOTS` (`src/send_pipeline.zig:69`) comes
+from `build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
+6-10). The mask bit is set at `src/send_pipeline.zig:543`, and only for a
+positive data completion that still owes a notification. `src/metrics.zig:51`
+defines the per-worker `SlotUseMask`, which `/metrics` ORs across workers.
 
 The branch follows contract §8 as merged at `3cadb40`. §8 is unchanged on
 `main`; #92 clarified only §3 and §4.
