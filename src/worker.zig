@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
@@ -428,21 +429,15 @@ pub const Worker = struct {
 
     fn initRing(self: *Worker) !void {
         const cfg = self.shared.cfg;
-        var flags: u32 = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL;
-        // SINGLE_ISSUER + DEFER_TASKRUN move completion processing into our own
-        // io_uring_enter() instead of running it from IPI/softirq context: far
-        // less scheduler noise and measurably better tail latency.
-        flags |= linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-
+        // The flags `kernel.check` set its probe ring up with.
         var params = std.mem.zeroInit(linux.io_uring_params, .{
-            .flags = flags,
+            .flags = kernel.ring_flags | linux.IORING_SETUP_CQSIZE,
             // A CQ twice the SQ absorbs multishot bursts without overflow.
             .cq_entries = @as(u32, cfg.sq_entries) * 2,
         });
-        params.flags |= linux.IORING_SETUP_CQSIZE;
 
         self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
-            // Unreachable on a kernel that passed sys.checkKernel at startup
+            // Unreachable on a kernel that passed kernel.check at startup
             // (DEFER_TASKRUN is Linux 6.1; ADR-0027). Removing it is #100:
             // ADR-0025's evidence layout reserves this second setup attempt.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
@@ -1152,7 +1147,7 @@ test "setup seam matches std constructor and records validation and raw setup ou
 
 test "setup seam modern and basic queues are mapped usable and equivalent to std" {
     if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
-    const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+    const modern = kernel.ring_flags;
     for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
         var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
         var reference = linux.IoUring.init_params(8, &reference_params) catch |err| switch (err) {

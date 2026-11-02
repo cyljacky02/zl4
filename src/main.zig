@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const tcp = @import("tcp.zig");
 const upstream = @import("upstream.zig");
@@ -181,7 +182,7 @@ fn summarise(cfg: *const config.Config) void {
 
 fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
     // Core kernel features, before anything else touches the kernel (ADR-0027).
-    try sys.checkKernel(.{ .zero_copy = for (cfg.listeners) |l| {
+    try kernel.check(.{ .zero_copy = for (cfg.listeners) |l| {
         if (l.proto == .tcp and l.zerocopy_min != 0) break true;
     } else false });
     sys.ignoreSigpipe();
@@ -324,4 +325,5 @@ comptime {
     _ = @import("tcp.zig");
     _ = @import("udp.zig");
     _ = @import("sys.zig");
+    _ = @import("kernel.zig");
 }

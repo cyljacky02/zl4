@@ -30,7 +30,7 @@ pub const Workers = struct {
         thread: std.Thread = undefined,
     };
 
-    /// Core kernel features must already be checked (`sys.checkKernel`,
+    /// Core kernel features must already be checked (`kernel.check`,
     /// ADR-0027), the fd table presized when configured (ADR-0022) and signals
     /// blocked, all before any thread exists. Success means every started
     /// worker has crossed the readiness barrier and configured steering is
@@ -348,7 +348,7 @@ const TestFixture = struct {
         sys.level = .info; // Child-local: arming diagnostics must not be filtered.
         // The owner borrows an already-prepared process. Fault filters below
         // are installed only after the same Core kernel feature check as main.
-        try sys.checkKernel(.{});
+        try @import("kernel.zig").check(.{});
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
             .servers = .{.{ .addr = try sys.Addr.parse("127.0.0.1:9") }},
