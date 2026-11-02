@@ -982,7 +982,7 @@ pub const Worker = struct {
     fn shortage(e: linux.E) []const u8 {
         return switch (e) {
             .MFILE => "descriptors (EMFILE: the process is at RLIMIT_NOFILE)",
-            .NFILE => "files (ENFILE: the system is at fs.file-max)",
+            .NFILE => "files or socket memory (ENFILE: check fs.file-max and kernel memory)",
             else => "kernel memory (ENOMEM)",
         };
     }
@@ -2178,6 +2178,14 @@ test "reserving two entries with one slot free submits before handing out either
         std.debug.print("cqes={d} first={} second={} stale={d}\n", .{ total, seen_first, seen_second, stale });
         return error.TestUnexpectedResult;
     }
+}
+
+test "accept shortage diagnostics do not infer which ENFILE resource ran out" {
+    try std.testing.expectEqualStrings("descriptors (EMFILE: the process is at RLIMIT_NOFILE)", Worker.shortage(.MFILE));
+    // do_accept returns ENFILE for sock_alloc failure too, before allocating
+    // the file: the errno alone does not establish that fs.file-max was hit.
+    try std.testing.expectEqualStrings("files or socket memory (ENFILE: check fs.file-max and kernel memory)", Worker.shortage(.NFILE));
+    try std.testing.expectEqualStrings("kernel memory (ENOMEM)", Worker.shortage(.NOMEM));
 }
 
 // #117. Accept out of descriptors refused no connection, and re-armed from its
