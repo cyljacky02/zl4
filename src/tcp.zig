@@ -3,7 +3,9 @@
 //! A connection is two independent half-duplex pipelines (`Dir`): direction 0
 //! carries client→upstream, direction 1 carries upstream→client. Each owns one
 //! multishot receive and at most one in-flight send, so flow control is a
-//! purely local decision and neither half can starve the other.
+//! purely local decision and neither half can starve the other. A direction's
+//! send side, from its backlog to its zero-copy slots, is its `SendPipeline`
+//! (send_pipeline.zig); this file drives it with the relay's events.
 //!
 //! Lifetime is reference counted against outstanding submissions. A connection
 //! is returned to the pool only once every SQE that named it has produced its
@@ -12,49 +14,25 @@
 //! each other.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const sys = @import("sys.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
-const bufring = @import("bufring.zig");
 const upstream = @import("upstream.zig");
 const proxyproto = @import("proxyproto.zig");
 const wrk = @import("worker.zig");
-const metrics = @import("metrics.zig");
 const evidence = @import("evidence.zig");
+const send_pipeline = @import("send_pipeline.zig");
 
 const linux = sys.linux;
-const posix = sys.posix;
 const Worker = wrk.Worker;
 const UD = wrk.UD;
 const NIL = pool.NIL;
-const NILB = bufring.NIL;
-
-/// Chunks coalesced into a single scatter/gather write.
-pub const MAX_IOV = 16;
-/// Bytes coalesced into a single write.
-const MAX_SEND = 1 << 20;
-/// Concurrent zero-copy transmits per direction. More than one keeps the
-/// pipeline full while earlier notifications wait on TCP acknowledgements.
-/// A chain that finds every slot owed is sent copying whatever its size
-/// (`kick`). On a link-bound NIC relay, 32 KiB and 16 KiB thresholds
-/// carried fewer zero-copy bytes than 64 KiB. The first `zc_no_slot` NIC
-/// reading found 41.2-58.4% slot loss and large denied sends at 32 KiB, but
-/// only a 3.5-point median separation between 32 and 64 KiB, short of the
-/// committed 10-point causal prediction (ADR-0024). Issue #65's amended
-/// mechanism program compares the four-slot default with an experimental
-/// eight-slot build; it does not authorize changing the default.
-pub const ZC_SLOTS = build_options.experimental_zc_slots;
-comptime {
-    if (ZC_SLOTS != 4 and ZC_SLOTS != 8)
-        @compileError("-Dexperimental-zc-slots must be 4 or 8");
-}
+const SendPipeline = send_pipeline.SendPipeline;
 
 pub const State = enum(u8) { free = 0, connecting, active, closing };
 
 pub const Flags = packed struct(u8) {
     recv_armed: bool = false,
-    send_busy: bool = false,
     /// Source half-closed.
     eof: bool = false,
     /// shutdown(dst, SHUT_WR) already issued.
@@ -63,36 +41,12 @@ pub const Flags = packed struct(u8) {
     paused: bool = false,
     /// Parked on the worker's buffer-starvation list.
     in_rearm: bool = false,
-    /// A zero-copy send on this direction failed with ENOMEM — io_uring's
-    /// memlock accounting refusing more pinned pages, charged only to a
-    /// process without CAP_IPC_LOCK (#26, #59). Sends fall back to copying
-    /// until a notification for a send that pinned pages frees the
-    /// accounting, or, with no notification owed on any slot
-    /// (`zc_pending == 0`), until the next kick clears the flag itself. The
-    /// refused send's own notification, owed whenever its failure CQE
-    /// carried F_MORE, pinned nothing and lifts nothing: `zc_failed` marks
-    /// its slot so that notification clears the mark instead (#61).
-    zc_backoff: bool = false,
-    /// The send in flight on this direction asked the kernel for zero-copy
-    /// usage reporting (IORING_SEND_ZC_REPORT_USAGE). Read on EINVAL: a
-    /// kernel below 6.2 refuses every SQE that carried the flag — all of
-    /// them in the batch that first met it, not only the first — and each
-    /// is reissued without it rather than closed (issue #59).
-    zc_reported: bool = false,
+    _: u3 = 0,
 };
 
 pub const Dir = struct {
-    /// Intrusive chain of buffer ids holding data not yet handed to the kernel.
-    head: u16 = NILB,
-    tail: u16 = NILB,
-    /// Buffers owned by an in-flight zero-copy send, released on notification.
-    zc: [ZC_SLOTS]u16 = @splat(NILB),
-    /// The buffer whose *sent prefix* each slot's send left kernel-referenced
-    /// while the buffer itself stayed in the backlog — pinned in the ring
-    /// until that slot's notification unpins it (#24).
-    zc_pin: [ZC_SLOTS]u16 = @splat(NILB),
-    /// Evidence-only lengths: the buffer offset also advances on later sends.
-    evidence_prefix: if (wrk.evidence_enabled) [ZC_SLOTS]?u32 else void = if (wrk.evidence_enabled) @splat(null) else {},
+    /// The send side: the backlog, the zero-copy slots and what they hold.
+    send: SendPipeline = .{},
     /// Sequence of the pause whose receive completion may arrive late. A
     /// zero value means the pause event was not retained.
     evidence_pause_sequence: if (wrk.evidence_enabled) u32 else void = if (wrk.evidence_enabled) 0 else {},
@@ -105,30 +59,6 @@ pub const Dir = struct {
     /// correlation. Held per receive operation, not indefinitely: the
     /// operation's terminal CQE clears it before a new receive is armed.
     evidence_pause_open: if (wrk.evidence_enabled) bool else void = if (wrk.evidence_enabled) false else {},
-    /// Bit i set while slot i's notification is owed. This — not the chain —
-    /// is what makes a slot busy: a send that parks no whole buffer leaves
-    /// `zc[i] == NILB` with its notification still pending, and re-picking
-    /// that slot aliases it, so notification 1 releases send 2's in-flight
-    /// chain. That aliasing predates the #24 pin work and was reachable the
-    /// whole time zero-copy has existed here.
-    zc_pending: u8 = 0,
-    /// Bit i set while the notification owed on slot i belongs to a send the
-    /// kernel refused with ENOMEM (#61). The kernel allocates the
-    /// notification before the accounting that fails and flushes it behind
-    /// the failure CQE (F_MORE on that CQE says so), so the slot is pending
-    /// like any other — but the send pinned nothing: its notification frees
-    /// no accounting, so it must not lift `zc_backoff`, and it reports
-    /// IORING_NOTIF_USAGE_ZC_COPIED for pages that were never used, so it
-    /// must not count in `zc_copied`. Always a subset of `zc_pending`.
-    zc_failed: u8 = 0,
-    /// Scatter/gather context borrowed for a multi-chunk send.
-    sctx: u32 = NIL,
-    queued: u32 = 0,
-    /// The in-flight send's aux word — the zero-copy slot, or 0xFFFF for a
-    /// plain send. `user_data` carries it, so teardown must echo it exactly
-    /// for a cancel to match; guessing 0xFFFF left every zero-copy send
-    /// uncancellable (#21). Meaningful only while `send_busy`.
-    send_aux: u16 = 0xFFFF,
     flags: Flags = .{},
 };
 
@@ -169,120 +99,43 @@ inline fn recvUd(ci: u32, dir: u1, gen: u16) u64 {
 inline fn sendUd(ci: u32, dir: u1, gen: u16, aux: u16) u64 {
     return (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = gen, .aux = aux }).pack();
 }
-/// The zero-copy hold gauge for this direction: 0 is client→upstream
-/// (`zc_held_up`). Semantics on the field docs in metrics.zig.
-inline fn zcHeld(w: *Worker, dir: u1) *metrics.Gauge {
-    return if (dir == 0) &w.stats.zc_held_up else &w.stats.zc_held_down;
-}
-fn zcPinMask(d: *const Dir) u8 {
-    var mask: u8 = 0;
-    for (d.zc_pin, 0..) |bid, i| {
-        if (bid != NILB) mask |= @as(u8, 1) << @intCast(i);
-    }
-    return mask;
-}
-
-fn chainBytes(w: *Worker, head: u16) u32 {
-    var b = head;
-    var bytes: u32 = 0;
-    while (b != NILB) {
-        bytes += w.br.len[b];
-        b = w.br.next[b];
-    }
-    return bytes;
+/// What direction `dir`'s send pipeline needs of the worker and connection
+/// `ci` for one event.
+pub fn sendEnv(w: *Worker, ci: u32, dir: u1) send_pipeline.Env {
+    const c = w.conns.at(ci);
+    return .{
+        .br = &w.br,
+        .shared = &w.sends,
+        .stats = w.stats,
+        .refs = &c.refs,
+        .connection = ci,
+        .generation = c.gen,
+        .direction = dir,
+        .trace = if (wrk.evidence_enabled) &w.trace else {},
+    };
 }
 
-fn partialPrefixBytes(d: *const Dir, bid: u16) ?u32 {
-    if (!wrk.evidence_enabled) return null;
-    var total: u32 = 0;
-    var found = false;
-    for (d.zc_pin, d.evidence_prefix) |pinned, bytes| {
-        if (pinned == bid) {
-            total += bytes orelse return null;
-            found = true;
-        }
-    }
-    return if (found) total else null;
-}
-
-fn ownershipAfterUnpin(w: *Worker, d: *const Dir, bid: u16, was_deferred: bool) evidence.Ownership {
-    if (!wrk.evidence_enabled) return .queued;
-    if (was_deferred) return if (w.br.pins[bid] == 0) .ring else .partial_prefix;
-    // A later send may have moved this buffer out of the backlog while the
-    // earlier prefix was pinned. Its chain still owns it after the unpin.
-    for (d.zc) |head| {
-        var b = head;
-        while (b != NILB) : (b = w.br.next[b]) {
-            if (b == bid) return .zc_held;
-        }
-    }
-    return if (w.br.pins[bid] != 0) .partial_prefix else .queued;
-}
-
-fn recordBufferEvent(
-    w: *Worker,
-    kind: evidence.Kind,
-    ci: u32,
-    dir: u1,
-    d: *const Dir,
-    bid: u16,
-    bytes: u32,
-    ownership: evidence.Ownership,
-    partial_prefix_bytes: ?u32,
-    slot: ?u16,
-) void {
+/// Evidence for a buffer the receive side takes and gives back itself, which
+/// the send pipeline never owns. It carries the pipeline's slot state, as
+/// every record does.
+fn recordReceived(w: *Worker, kind: evidence.Kind, ci: u32, dir: u1, bid: u16, bytes: u32, ownership: evidence.Ownership) void {
     if (!wrk.evidence_enabled) return;
     const c = w.conns.at(ci);
+    const slots = c.dirs[dir].send.snapshot();
     _ = w.recordEvidence(.{
         .kind = kind,
         .buffer_id = bid,
         .payload_bytes = bytes,
         .ownership = ownership,
-        .partial_prefix_bytes = partial_prefix_bytes,
         .pin_count = w.br.pins[bid],
-        .zc_pin = zcPinMask(d),
+        .zc_pin = slots.zc_pin,
         .connection = ci,
         .generation = c.gen,
-        .slot = if (slot) |s| @intCast(s) else null,
         .direction = dir,
         .refs = c.refs,
-        .zc_pending = d.zc_pending,
-        .zc_failed = d.zc_failed,
+        .zc_pending = slots.zc_pending,
+        .zc_failed = slots.zc_failed,
     });
-}
-
-/// Retain per-buffer release evidence and settle the direction's hold gauge.
-fn releaseHeldChain(w: *Worker, ci: u32, dir: u1, slot: ?u16, head: u16) u64 {
-    const c = w.conns.at(ci);
-    const d = &c.dirs[dir];
-    var b = head;
-    var bytes: u64 = 0;
-    var any_deferred = false;
-    while (b != NILB) {
-        const next = w.br.next[b];
-        const len = w.br.len[b];
-        const deferred = w.br.pins[b] != 0;
-        any_deferred = any_deferred or deferred;
-        bytes += len;
-        w.br.release(b);
-        recordBufferEvent(w, if (deferred) .buffer_release_deferred else .buffer_released, ci, dir, d, b, len, if (deferred) .partial_prefix else .ring, if (deferred) partialPrefixBytes(d, b) else null, slot);
-        b = next;
-    }
-    zcHeld(w, dir).add(-@as(i64, @intCast(bytes)));
-    _ = w.recordEvidence(.{
-        .kind = .chain_released,
-        .whole_chain_bytes = @intCast(bytes),
-        .ownership = if (any_deferred) .partial_prefix else .ring,
-        .connection = ci,
-        .generation = c.gen,
-        .slot = if (slot) |s| @intCast(s) else null,
-        .direction = dir,
-        .refs = c.refs,
-        .zc_pending = d.zc_pending,
-        .zc_failed = d.zc_failed,
-        .zc_pin = zcPinMask(d),
-    });
-    return bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +160,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
                 .connection = ci,
                 .generation = ud.gen,
                 .direction = ud.dir,
-                .slot = if (ud.aux < ZC_SLOTS) @intCast(ud.aux) else null,
+                .slot = if (ud.aux < send_pipeline.ZC_SLOTS) @intCast(ud.aux) else null,
                 .result = cqe.res,
                 .cqe_flags = cqe.flags,
             });
@@ -596,7 +449,7 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
 fn recordPausedArrival(w: *Worker, ci: u32, dir: u1, bid: u16, bytes: u32, cqe: linux.io_uring_cqe, pause_sequence: ?u64) void {
     if (!wrk.evidence_enabled) return;
     const c = w.conns.at(ci);
-    const d = &c.dirs[dir];
+    const slots = c.dirs[dir].send.snapshot();
     _ = w.recordEvidence(.{
         .kind = .receive_after_pause,
         .buffer_id = bid,
@@ -609,9 +462,9 @@ fn recordPausedArrival(w: *Worker, ci: u32, dir: u1, bid: u16, bytes: u32, cqe: 
         .result = cqe.res,
         .cqe_flags = cqe.flags,
         .refs = c.refs,
-        .zc_pending = d.zc_pending,
-        .zc_failed = d.zc_failed,
-        .zc_pin = zcPinMask(d),
+        .zc_pending = slots.zc_pending,
+        .zc_failed = slots.zc_failed,
+        .zc_pin = slots.zc_pin,
     });
 }
 
@@ -636,6 +489,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
             if (after_pause) {
+                const slots = d.send.snapshot();
                 _ = w.recordEvidence(.{
                     .kind = .receive_after_pause,
                     .connection = ci,
@@ -645,9 +499,9 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
                     .result = cqe.res,
                     .cqe_flags = cqe.flags,
                     .refs = c.refs,
-                    .zc_pending = d.zc_pending,
-                    .zc_failed = d.zc_failed,
-                    .zc_pin = zcPinMask(d),
+                    .zc_pending = slots.zc_pending,
+                    .zc_failed = slots.zc_failed,
+                    .zc_pin = slots.zc_pin,
                 });
             }
             beginClose(w, ci);
@@ -664,12 +518,12 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
             if (!active) {
                 w.br.take(bid, 0, n);
-                recordBufferEvent(w, .buffer_owned, ci, dir, d, bid, n, .queued, null, null);
+                recordReceived(w, .buffer_owned, ci, dir, bid, n, .queued);
                 if (after_pause) recordPausedArrival(w, ci, dir, bid, n, cqe, pause_sequence);
                 w.br.release(bid);
-                recordBufferEvent(w, .buffer_released, ci, dir, d, bid, n, .ring, null, null);
+                recordReceived(w, .buffer_released, ci, dir, bid, n, .ring);
             } else {
-                append(w, ci, dir, d, bid, n);
+                d.send.arrived(sendEnv(w, ci, dir), bid, n);
                 if (after_pause) recordPausedArrival(w, ci, dir, bid, n, cqe, pause_sequence);
             }
         } else {
@@ -685,12 +539,12 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
                 k += 1;
                 if (!active) {
                     w.br.take(part.bid, 0, part.len);
-                    recordBufferEvent(w, .buffer_owned, ci, dir, d, part.bid, part.len, .queued, null, null);
+                    recordReceived(w, .buffer_owned, ci, dir, part.bid, part.len, .queued);
                     if (after_pause) recordPausedArrival(w, ci, dir, part.bid, part.len, cqe, pause_sequence);
                     w.br.release(part.bid);
-                    recordBufferEvent(w, .buffer_released, ci, dir, d, part.bid, part.len, .ring, null, null);
+                    recordReceived(w, .buffer_released, ci, dir, part.bid, part.len, .ring);
                 } else {
-                    append(w, ci, dir, d, part.bid, part.len);
+                    d.send.arrived(sendEnv(w, ci, dir), part.bid, part.len);
                     if (after_pause) recordPausedArrival(w, ci, dir, part.bid, part.len, cqe, pause_sequence);
                 }
             }
@@ -704,7 +558,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             c.last_ms = w.now;
             if (dir == 0) w.stats.bytes_up.add(n) else w.stats.bytes_down.add(n);
             kick(w, ci, dir);
-            if (d.queued >= w.listeners[c.lid].cfg.recv_high) pauseRecv(w, ci, dir);
+            if (d.send.queued >= w.listeners[c.lid].cfg.recv_high) pauseRecv(w, ci, dir);
         }
     } else if (cqe.res == 0) {
         d.flags.eof = true;
@@ -725,6 +579,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
     }
 
     if (after_pause and cqe.res <= 0) {
+        const slots = d.send.snapshot();
         _ = w.recordEvidence(.{
             .kind = .receive_after_pause,
             .payload_bytes = null,
@@ -735,9 +590,9 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             .result = cqe.res,
             .cqe_flags = cqe.flags,
             .refs = c.refs,
-            .zc_pending = d.zc_pending,
-            .zc_failed = d.zc_failed,
-            .zc_pin = zcPinMask(d),
+            .zc_pending = slots.zc_pending,
+            .zc_failed = slots.zc_failed,
+            .zc_pin = slots.zc_pin,
         });
     }
     // This receive operation is over, so its pause association ends here:
@@ -755,15 +610,16 @@ fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
     if (d.flags.paused) return;
+    const slots = d.send.snapshot();
     const pause_sequence = w.recordEvidence(.{
         .kind = .pause_requested,
         .connection = ci,
         .generation = c.gen,
         .direction = dir,
         .refs = c.refs,
-        .zc_pending = d.zc_pending,
-        .zc_failed = d.zc_failed,
-        .zc_pin = zcPinMask(d),
+        .zc_pending = slots.zc_pending,
+        .zc_failed = slots.zc_failed,
+        .zc_pin = slots.zc_pin,
     });
     if (wrk.evidence_enabled) {
         // Only an armed receive can complete after this pause. Re-pausing the
@@ -779,14 +635,6 @@ fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
     if (d.flags.recv_armed) w.cancelByUserData(recvUd(ci, dir, c.gen));
 }
 
-inline fn append(w: *Worker, ci: u32, dir: u1, d: *Dir, bid: u16, len: u32) void {
-    w.br.take(bid, 0, len);
-    if (d.tail == NILB) d.head = bid else w.br.next[d.tail] = bid;
-    d.tail = bid;
-    d.queued += len;
-    recordBufferEvent(w, .buffer_owned, ci, dir, d, bid, len, .queued, null, null);
-}
-
 // ---------------------------------------------------------------------------
 // send
 // ---------------------------------------------------------------------------
@@ -794,356 +642,53 @@ inline fn append(w: *Worker, ci: u32, dir: u1, d: *Dir, bid: u16, len: u32) void
 pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
-    if (c.state != .active or d.flags.send_busy) return;
-    if (d.head == NILB) {
-        maybeFin(w, ci, dir);
-        return;
+    if (c.state != .active) return;
+    switch (d.send.status()) {
+        .busy => return,
+        .empty => {
+            maybeFin(w, ci, dir);
+            return;
+        },
+        .ready => {},
     }
     const dst = dstFd(c, dir);
     if (dst < 0) return;
-
-    var count: usize = 0;
-    var total: usize = 0;
-    var b = d.head;
-    while (b != NILB and count < MAX_IOV and total < MAX_SEND) : (count += 1) {
-        total += w.br.len[b];
-        b = w.br.next[b];
-    }
-
-    const lc = w.listeners[c.lid].cfg;
-    // A backoff is lifted by the notification of a send that pinned pages.
-    // With no notification owed on any slot there is nothing left charged
-    // to this direction that could lift it, so the next kick does: the
-    // pages holding the accounting belong to other directions, and the
-    // alternative is copying forever. The test is `zc_pending`, not the
-    // chains: a send that parks no whole buffer — the refused send itself
-    // included — leaves every chain empty with its notification still
-    // owed, and reading the chains lifted the backoff after one copying
-    // send (#61).
-    if (d.flags.zc_backoff and d.zc_pending == 0) d.flags.zc_backoff = false;
-    const zc_eligible = lc.zerocopy_min != 0 and !d.flags.zc_backoff and total >= lc.zerocopy_min;
-    var slot: u16 = 0xFFFF;
-    if (zc_eligible) {
-        // A slot is free only when no notification is owed on it. Picking on
-        // the chain instead (`zc[i] == NILB`) aliased any slot whose send
-        // parked no whole buffer — the single-buffer partial, the common
-        // case — and its notification then released the next send's
-        // in-flight chain. `send_busy` still serialises the window between
-        // submission and the byte-count completion that sets the bit
-        // (issue #22); `consume` asserts the chain invariant at the fill
-        // site.
-        for (0..ZC_SLOTS) |i| {
-            if ((d.zc_pending >> @intCast(i)) & 1 == 0) {
-                std.debug.assert(d.zc[i] == NILB and d.zc_pin[i] == NILB);
-                slot = @intCast(i);
-                break;
-            }
-        }
-    }
 
     const s = w.sqe() orelse {
         w.stats.io_errors.inc();
         beginClose(w, ci);
         return;
     };
-
-    var multi = false;
-    var send_size = total;
-    if (count > 1) {
-        if (w.sendctx.alloc()) |sc| {
-            const ctx = w.sendctx.at(sc);
-            var i: usize = 0;
-            var bb = d.head;
-            while (i < count) : (i += 1) {
-                const p = w.br.payload(bb);
-                ctx.iov[i] = .{ .base = p.ptr, .len = p.len };
-                bb = w.br.next[bb];
-            }
-            ctx.msg = .{
-                .name = null,
-                .namelen = 0,
-                .iov = &ctx.iov,
-                .iovlen = count,
-                .control = null,
-                .controllen = 0,
-                .flags = 0,
-            };
-            d.sctx = sc;
-            multi = true;
-            if (slot != 0xFFFF)
-                s.prep_sendmsg_zc(dst, &ctx.msg, wrk.MSG_NOSIGNAL)
-            else
-                s.prep_sendmsg(dst, &ctx.msg, wrk.MSG_NOSIGNAL);
-        }
-    }
-    if (!multi) {
-        const p = w.br.payload(d.head);
-        send_size = p.len;
-        if (slot != 0xFFFF)
-            s.prep_send_zc(dst, p, wrk.MSG_NOSIGNAL, 0)
-        else
-            s.prep_send(dst, p, wrk.MSG_NOSIGNAL);
-    }
-
-    s.user_data = sendUd(ci, dir, c.gen, slot);
-    d.flags.zc_reported = false;
-    if (slot != 0xFFFF) {
-        // Ask the notification to say whether the kernel actually sent
-        // from our pages: without scatter-gather on the route
-        // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway, a
-        // packet delivered to a local socket is copied at delivery (all of
-        // loopback), and both still post the notification; nothing else
-        // tells us. The bit is also set without a copy, for a notification
-        // linked behind the previous send's (`zc_copied`'s doc in
-        // metrics.zig has the reading; ADR-0023 measured it on a NIC).
-        // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
-        // flag with EINVAL and `onSend` drops it for the worker, after
-        // which `zc_unreported` counts the sends that could not ask.
-        if (w.zc_report) {
-            s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
-            d.flags.zc_reported = true;
-        } else w.stats.zc_unreported.inc();
-        w.stats.recordZcSend(.zerocopy, send_size);
-    } else if (zc_eligible) {
-        // Every slot still has a notification owed, so this otherwise
-        // eligible chain is the exact copying fallback issue #72 measures.
-        w.stats.recordZcSend(.no_slot, send_size);
-    }
-    d.send_aux = slot;
-    d.flags.send_busy = true;
-    c.refs += 1;
-    _ = w.recordEvidence(.{
-        .kind = .send_selected,
-        .opcode = if (slot != 0xFFFF)
-            (if (multi) .sendmsg_zc else .send_zc)
-        else
-            (if (multi) .sendmsg else .send),
-        .payload_bytes = @intCast(send_size),
-        .whole_chain_bytes = @intCast(total),
-        .connection = ci,
-        .generation = c.gen,
-        .direction = dir,
-        .slot = if (slot != 0xFFFF) @intCast(slot) else null,
-        .buffer_id = if (d.head != NILB) d.head else null,
-        .refs = c.refs,
-        .zc_pending = d.zc_pending,
-        .zc_failed = d.zc_failed,
-        .zc_pin = zcPinMask(d),
-    });
+    const aux = d.send.submit(sendEnv(w, ci, dir), s, dst, w.listeners[c.lid].cfg.zerocopy_min);
+    s.user_data = sendUd(ci, dir, c.gen, aux);
 }
 
 fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void {
     const c = w.conns.at(ci);
-    const d = &c.dirs[dir];
-    const notification_buffer: ?u16 = if (slot < ZC_SLOTS)
-        (if (d.zc[slot] != NILB) d.zc[slot] else if (d.zc_pin[slot] != NILB) d.zc_pin[slot] else null)
-    else
-        null;
-
-    const is_notification = (cqe.flags & linux.IORING_CQE_F_NOTIF) != 0;
-    if (is_notification) {
-        _ = w.recordEvidence(.{
-            .kind = .notification_completed,
-            .buffer_id = notification_buffer,
-            .whole_chain_bytes = if (slot < ZC_SLOTS and d.zc[slot] != NILB) chainBytes(w, d.zc[slot]) else null,
-            .partial_prefix_bytes = if (wrk.evidence_enabled and slot < ZC_SLOTS and d.zc_pin[slot] != NILB) d.evidence_prefix[slot] else null,
-            .pin_count = if (slot < ZC_SLOTS and d.zc_pin[slot] != NILB) w.br.pins[d.zc_pin[slot]] else null,
-            .connection = ci,
-            .generation = c.gen,
-            .direction = dir,
-            .slot = if (slot < ZC_SLOTS) @intCast(slot) else null,
-            .result = cqe.res,
-            .cqe_flags = cqe.flags,
-            .refs = c.refs,
-            .zc_pending = d.zc_pending,
-            .zc_failed = d.zc_failed,
-            .zc_pin = zcPinMask(d),
-        });
-    } else {
-        _ = w.recordEvidence(.{
-            .kind = .send_completed,
-            .payload_bytes = if (cqe.res >= 0) @intCast(cqe.res) else null,
-            .buffer_id = if (d.head != NILB) d.head else null,
-            .whole_chain_bytes = chainBytes(w, d.head),
-            .connection = ci,
-            .generation = c.gen,
-            .direction = dir,
-            .slot = if (slot < ZC_SLOTS) @intCast(slot) else null,
-            .result = cqe.res,
-            .cqe_flags = cqe.flags,
-            .refs = c.refs,
-            .zc_pending = d.zc_pending,
-            .zc_failed = d.zc_failed,
-            .zc_pin = zcPinMask(d),
-        });
+    switch (c.dirs[dir].send.completed(sendEnv(w, ci, dir), slot, cqe)) {
+        .sent => {
+            c.last_ms = w.now;
+            maybeUnpause(w, ci, dir);
+            kick(w, ci, dir);
+        },
+        .released => {
+            maybeUnpause(w, ci, dir);
+            kick(w, ci, dir);
+        },
+        .retry => kick(w, ci, dir),
+        .downgraded => {
+            sys.err("worker {d}: kernel refused IORING_SEND_ZC_REPORT_USAGE on a zero-copy send (Linux 6.2 accepts it): zc_copied says nothing from here, zc_unreported counts", .{w.id});
+            kick(w, ci, dir);
+        },
+        .cancelled => {},
+        .failed => |e| {
+            // Only a plain send fails with ENOMEM: the pipeline backs a
+            // zero-copy one off instead.
+            sys.debug("conn {d} dir {d} send failed: {s}{s}", .{ ci, dir, @tagName(e), if (e == .NOMEM) " (plain)" else "" });
+            if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
+            beginClose(w, ci);
+        },
     }
-
-    // Second completion of a zero-copy send: the kernel is done with the pages.
-    if (is_notification) {
-        // The notification of a send the kernel refused with ENOMEM: it
-        // pinned nothing, so it neither copied anything nor freed any
-        // accounting (#61); it still frees its slot.
-        const failed = slot < ZC_SLOTS and (d.zc_failed >> @intCast(slot)) & 1 != 0;
-        // With IORING_SEND_ZC_REPORT_USAGE set at submission, `res` is a
-        // flag word here: bit 31 says the kernel copied at least part of
-        // the send instead of pinning our pages — or, for a refused send,
-        // that its pages were never used, which is not a copy.
-        if (!failed and (@as(u32, @bitCast(cqe.res)) & linux.IORING_NOTIF_USAGE_ZC_COPIED) != 0) w.stats.zc_copied.inc();
-        var released: u64 = 0;
-        if (slot < ZC_SLOTS and d.zc[slot] != NILB) {
-            // The released bytes leave the backlog bound only now (#20):
-            // until this notification they were pinned relay memory exactly
-            // like unsent backlog, and `recv_high` must see them.
-            released = releaseHeldChain(w, ci, dir, slot, d.zc[slot]);
-            d.queued -= @intCast(released);
-            d.zc[slot] = NILB;
-        }
-        // The partially-sent buffer this send left in the backlog is safe to
-        // recycle now; the unpin performs any release that was deferred.
-        if (slot < ZC_SLOTS and d.zc_pin[slot] != NILB) {
-            const pinned = d.zc_pin[slot];
-            const deferred = w.br.deferred[pinned] != 0;
-            const prefix = if (wrk.evidence_enabled) d.evidence_prefix[slot] else null;
-            w.br.unpin(pinned);
-            d.zc_pin[slot] = NILB;
-            if (wrk.evidence_enabled) d.evidence_prefix[slot] = null;
-            recordBufferEvent(w, .buffer_unpinned, ci, dir, d, pinned, w.br.len[pinned], ownershipAfterUnpin(w, d, pinned, deferred), prefix, slot);
-        }
-        // Only now is the slot free for the next send.
-        if (slot < ZC_SLOTS) {
-            d.zc_pending &= ~(@as(u8, 1) << @intCast(slot));
-            d.zc_failed &= ~(@as(u8, 1) << @intCast(slot));
-        }
-        // The accounting these pages were charged to has room again — unless
-        // no pages were charged. A refused send's notification leaves the
-        // backoff to the next real notification, or to `kick` once nothing
-        // is owed on the direction.
-        if (!failed) d.flags.zc_backoff = false;
-        if (!wrk.hasMore(cqe)) c.refs -= 1;
-        _ = w.recordEvidence(.{
-            .kind = .notification_released,
-            .buffer_id = notification_buffer,
-            .connection = ci,
-            .generation = c.gen,
-            .direction = dir,
-            .slot = if (slot < ZC_SLOTS) @intCast(slot) else null,
-            .whole_chain_bytes = @intCast(released),
-            .result = cqe.res,
-            .cqe_flags = cqe.flags,
-            .refs = c.refs,
-            .zc_pending = d.zc_pending,
-            .zc_failed = d.zc_failed,
-            .zc_pin = zcPinMask(d),
-        });
-        // Draining `queued` here means this is now also an un-pause site,
-        // not just a slot-reuse one.
-        maybeUnpause(w, ci, dir);
-        kick(w, ci, dir);
-        maybeFree(w, ci);
-        return;
-    }
-
-    const more = wrk.hasMore(cqe);
-    if (!more) c.refs -= 1;
-    // Any zero-copy completion that owes a notification — success, partial,
-    // or error — keeps its slot busy until that notification arrives.
-    if (slot < ZC_SLOTS and more) d.zc_pending |= @as(u8, 1) << @intCast(slot);
-
-    d.flags.send_busy = false;
-    if (d.sctx != NIL) {
-        w.sendctx.free(d.sctx);
-        d.sctx = NIL;
-    }
-
-    if (cqe.res < 0) {
-        switch (cqe.err()) {
-            .CANCELED => {},
-            // Nothing was consumed and the backlog is intact, but nothing
-            // else re-kicks a direction whose send just vanished — without
-            // this the relay stalls until an unrelated completion or the
-            // idle reap (#30).
-            .INTR => kick(w, ci, dir),
-            .INVAL => if (slot < ZC_SLOTS and d.flags.zc_reported) {
-                // Unreachable at the 6.12 floor (ADR-0027). Removing it is #100:
-                // payoff-contract gate E3 reads zc_unreported.
-                // IORING_SEND_ZC_REPORT_USAGE is Linux 6.2: an older kernel
-                // rejects the SQE at prep, so no bytes moved and the backlog
-                // is intact. Every send submitted with the flag in the same
-                // batch fails the same way, so the test is this send's own
-                // bit, not the worker's: drop the flag for the worker, say
-                // so once, and reissue — zero-copy still applies, `zc_copied`
-                // just stops meaning anything and `zc_unreported` says so
-                // (issue #59). An EINVAL on a send without the flag is
-                // genuine.
-                if (w.zc_report) {
-                    w.zc_report = false;
-                    sys.err("worker {d}: kernel refused IORING_SEND_ZC_REPORT_USAGE on a zero-copy send (Linux 6.2 accepts it): zc_copied says nothing from here, zc_unreported counts", .{w.id});
-                }
-                kick(w, ci, dir);
-            } else {
-                sys.debug("conn {d} dir {d} send failed: INVAL", .{ ci, dir });
-                w.stats.io_errors.inc();
-                beginClose(w, ci);
-            },
-            .NOMEM => if (slot < ZC_SLOTS) {
-                // The kernel refusing more pinned pages — io_uring's memlock
-                // accounting, see `zc_enomem`'s doc in metrics.zig (#26,
-                // #59): transient pressure, the moral equivalent of
-                // ENOBUFS, not a socket failure — closing here killed
-                // healthy connections under load (#26). No bytes moved (a
-                // failed zero-copy send is all-or-nothing), the backlog is
-                // intact and the slot was never filled, so fall back to
-                // copying sends for this direction until the notification
-                // of a send that did pin pages — or, nothing owed on any
-                // slot, the next kick — clears the backoff. The refused
-                // send's own notification is still owed when this CQE
-                // carries F_MORE: the kernel allocates it before the
-                // accounting that fails and flushes it behind the error
-                // (v6.12 and v6.17 both). `zc_pending` already holds the
-                // slot for it; mark it so that notification clears the mark
-                // and not the backoff, which it would otherwise do one
-                // copying send later (#61). Without F_MORE nothing is
-                // owed, and the kick lifts the backoff itself once no other
-                // slot is pending.
-                w.stats.zc_enomem.inc();
-                d.flags.zc_backoff = true;
-                if (more) d.zc_failed |= @as(u8, 1) << @intCast(slot);
-                kick(w, ci, dir);
-            } else {
-                // A plain send has no zero-copy accounting to blame; treat
-                // ENOMEM there as the genuine failure it is.
-                sys.debug("conn {d} dir {d} send failed: NOMEM (plain)", .{ ci, dir });
-                w.stats.io_errors.inc();
-                beginClose(w, ci);
-            },
-            else => |e| {
-                sys.debug("conn {d} dir {d} send failed: {s}", .{ ci, dir, @tagName(e) });
-                if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
-                beginClose(w, ci);
-            },
-        }
-        maybeFree(w, ci);
-        return;
-    }
-
-    // A zero-copy submission that reported no pending notification owns
-    // nothing, so its buffers are reclaimed inline like an ordinary send.
-    // Its bytes still went out on a zero-copy submission and are counted
-    // as such: `zc_bytes` measures what the knob was asked to carry.
-    if (slot < ZC_SLOTS) w.stats.zc_bytes.add(@intCast(cqe.res));
-    // Evidence-only (Issue 77 NIC payoff contract §5): bytes that left on a
-    // zero-copy submission still owing its notification prove this slot
-    // carried a send. Selection, copying sends, errors and notifications
-    // never reach here; a zero-byte completion proves nothing.
-    if (metrics.SLOT_USED_MASK) {
-        if (slot < ZC_SLOTS and more and cqe.res > 0) w.stats.zc_slot_used.set(@intCast(slot));
-    }
-    const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
-    zcHeld(w, dir).add(consume(w, ci, dir, d, @intCast(cqe.res), hold));
-    c.last_ms = w.now;
-
-    maybeUnpause(w, ci, dir);
-    kick(w, ci, dir);
     maybeFree(w, ci);
 }
 
@@ -1155,72 +700,17 @@ fn maybeUnpause(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
     const lc = w.listeners[c.lid].cfg;
-    if (d.flags.paused and d.queued <= lc.recv_high / 2) {
+    if (d.flags.paused and d.send.queued <= lc.recv_high / 2) {
         d.flags.paused = false;
         armRecv(w, ci, dir);
     }
-}
-
-/// Returns the payload bytes parked on the hold slot's chain, so the caller
-/// can settle the zero-copy hold gauge for its direction.
-fn consume(w: *Worker, ci: u32, dir: u1, d: *Dir, n0: u32, hold: ?u16) u32 {
-    // `send_busy` is the slot's reservation — the pick site in `kick` (#22).
-    if (hold) |s| std.debug.assert(d.zc[s] == NILB);
-    var n = n0;
-    var zhead: u16 = if (hold) |s| d.zc[s] else NILB;
-    var parked: u32 = 0;
-    while (n > 0 and d.head != NILB) {
-        const b = d.head;
-        const avail = w.br.len[b];
-        if (n >= avail) {
-            n -= avail;
-            d.head = w.br.next[b];
-            if (d.head == NILB) d.tail = NILB;
-            if (hold != null) {
-                // Parked bytes stay in `queued` until the notification:
-                // pinned relay memory is exactly the footprint `recv_high`
-                // exists to bound, and excluding it was issue #20. The
-                // notification path settles it.
-                w.br.next[b] = zhead;
-                zhead = b;
-                recordBufferEvent(w, .buffer_owned, ci, dir, d, b, avail, .zc_held, partialPrefixBytes(d, b), hold);
-                parked += avail;
-            } else {
-                d.queued -= avail;
-                const deferred = w.br.pins[b] != 0;
-                w.br.release(b);
-                recordBufferEvent(w, if (deferred) .buffer_release_deferred else .buffer_released, ci, dir, d, b, avail, if (deferred) .partial_prefix else .ring, if (deferred) partialPrefixBytes(d, b) else null, null);
-            }
-        } else {
-            // A zero-copy send that ends inside a buffer leaves its sent
-            // prefix kernel-referenced while the buffer stays in the
-            // backlog. Pin it: whatever chain the buffer moves through from
-            // here, its release to the kernel defers until this slot's
-            // notification says the prefix is off the wire (#24). The
-            // counter keeps measuring how often the hazard arms.
-            if (hold) |s2| {
-                std.debug.assert(d.zc_pin[s2] == NILB);
-                w.br.pin(b);
-                d.zc_pin[s2] = b;
-                if (wrk.evidence_enabled) d.evidence_prefix[s2] = n;
-                recordBufferEvent(w, .buffer_pinned, ci, dir, d, b, avail, .partial_prefix, n, s2);
-                w.stats.zc_partial.inc();
-            }
-            w.br.off[b] += n;
-            w.br.len[b] -= n;
-            d.queued -= n;
-            n = 0;
-        }
-    }
-    if (hold) |s| d.zc[s] = zhead;
-    return parked;
 }
 
 /// Propagate a half-close once everything already received has been forwarded.
 fn maybeFin(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
-    if (!d.flags.eof or d.head != NILB or d.flags.send_busy or d.flags.fin_sent) return;
+    if (!d.flags.eof or d.send.status() != .empty or d.flags.fin_sent) return;
 
     const lc = w.listeners[c.lid].cfg;
     if (!lc.half_close) {
@@ -1258,8 +748,8 @@ pub fn beginClose(w: *Worker, ci: u32) void {
     // left the connection hostage to the peer draining the send (#21).
     if (c.dirs[0].flags.recv_armed) w.cancelByUserData(recvUd(ci, 0, c.gen));
     if (c.dirs[1].flags.recv_armed) w.cancelByUserData(recvUd(ci, 1, c.gen));
-    if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, c.dirs[0].send_aux));
-    if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, c.dirs[1].send_aux));
+    if (c.dirs[0].send.inFlight()) |aux| w.cancelByUserData(sendUd(ci, 0, c.gen, aux));
+    if (c.dirs[1].send.inFlight()) |aux| w.cancelByUserData(sendUd(ci, 1, c.gen, aux));
     if (!was_active)
         w.cancelByUserData((UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack());
 
@@ -1286,61 +776,7 @@ fn maybeFree(w: *Worker, ci: u32) void {
 
     // Safe now, and only now: no submission still names this object, so no
     // buffer it holds can still be under kernel control.
-    for (&c.dirs, 0..) |*d, di| {
-        if (d.head != NILB) {
-            var b = d.head;
-            var bytes: u64 = 0;
-            var any_deferred = false;
-            while (b != NILB) {
-                const next = w.br.next[b];
-                const len = w.br.len[b];
-                const deferred = w.br.pins[b] != 0;
-                any_deferred = any_deferred or deferred;
-                bytes += len;
-                w.br.release(b);
-                recordBufferEvent(w, if (deferred) .buffer_release_deferred else .buffer_released, ci, @intCast(di), d, b, len, if (deferred) .partial_prefix else .ring, if (deferred) partialPrefixBytes(d, b) else null, null);
-                b = next;
-            }
-            // Sum the walk rather than reporting `d.queued`: `queued` is the
-            // unsent remainder, so on a chain with a partly-sent head it is
-            // smaller than the payload the chain actually holds. Every other
-            // `chain_released` site reports the whole-chain sum, and a
-            // consumer aggregating the field cannot tell the two apart.
-            _ = w.recordEvidence(.{
-                .kind = .chain_released,
-                .whole_chain_bytes = @intCast(bytes),
-                .ownership = if (any_deferred) .partial_prefix else .ring,
-                .connection = ci,
-                .generation = c.gen,
-                .direction = @intCast(di),
-                .refs = c.refs,
-                .zc_pending = d.zc_pending,
-                .zc_failed = d.zc_failed,
-                .zc_pin = zcPinMask(d),
-            });
-        }
-        d.head = NILB;
-        d.tail = NILB;
-        for (&d.zc) |*h| {
-            if (h.* != NILB) _ = releaseHeldChain(w, ci, @intCast(di), null, h.*);
-            h.* = NILB;
-        }
-        // refs == 0 means every notification arrived, each notification
-        // unpins its slot's partial buffer and clears its pending and
-        // failed bits — so none can survive to here.
-        std.debug.assert(d.zc_pending == 0);
-        std.debug.assert(d.zc_failed == 0);
-        d.zc_pending = 0;
-        d.zc_failed = 0;
-        for (&d.zc_pin) |*p| {
-            std.debug.assert(p.* == NILB);
-            p.* = NILB;
-        }
-        if (d.sctx != NIL) {
-            w.sendctx.free(d.sctx);
-            d.sctx = NIL;
-        }
-    }
+    for (&c.dirs, 0..) |*d, di| d.send.freed(sendEnv(w, ci, @intCast(di)));
     if (c.acquired) {
         w.listeners[c.lid].group.release(c.backend);
         c.acquired = false;
@@ -1378,7 +814,7 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
 // ---------------------------------------------------------------------------
 
 test "Conn stays compact across supported zero-copy slot layouts" {
-    const expected_size: usize = switch (ZC_SLOTS) {
+    const expected_size: usize = switch (send_pipeline.ZC_SLOTS) {
         4 => if (wrk.evidence_enabled) 224 else 152,
         8 => if (wrk.evidence_enabled) 320 else 184,
         else => unreachable,

@@ -14,6 +14,7 @@ const bufring = @import("bufring.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const tcp = @import("tcp.zig");
+const send_pipeline = @import("send_pipeline.zig");
 const udp = @import("udp.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
@@ -150,13 +151,6 @@ pub const Listener = struct {
     needs_peer: bool = false,
 };
 
-pub const SendCtx = struct {
-    free_next: u32 = 0,
-    gen: u16 = 0,
-    msg: linux.msghdr_const = undefined,
-    iov: [tcp.MAX_IOV]posix.iovec_const = undefined,
-};
-
 // ---------------------------------------------------------------------------
 // worker
 // ---------------------------------------------------------------------------
@@ -182,7 +176,9 @@ pub const Worker = struct {
 
     conns: pool.Pool(tcp.Conn) = .{},
     sessions: pool.Pool(udp.Session) = .{},
-    sendctx: pool.Pool(SendCtx) = .{},
+    /// What every direction's send pipeline shares: scatter/gather contexts
+    /// and whether the kernel accepts usage reporting.
+    sends: send_pipeline.Shared = .{},
 
     conn_wheel: pool.Wheel(tcp.Conn) = .{},
     sess_wheel: pool.Wheel(udp.Session) = .{},
@@ -218,14 +214,6 @@ pub const Worker = struct {
     napi_ids: [32]u32 = undefined,
     napi_ids_n: u8 = 0,
     napi_ids_warned: bool = false,
-    /// Every zero-copy send asks the kernel to report, on its notification,
-    /// whether the pages were actually sent zero-copy
-    /// (IORING_SEND_ZC_REPORT_USAGE, Linux 6.2; `zc_copied`). An older
-    /// kernel rejects the SQE with EINVAL at prep, so the first such refusal
-    /// clears this for the worker, is logged once, and the send is reissued
-    /// without the flag: zero-copy still applies, the counter just says
-    /// nothing (issue #59).
-    zc_report: bool = true,
     has_tcp: bool = false,
     has_udp: bool = false,
     draining: bool = false,
@@ -370,7 +358,7 @@ pub const Worker = struct {
         if (self.has_tcp) {
             try self.conns.init(per_worker);
             try self.conn_wheel.init(1024, cfg.tick_ms, sys.nowMs());
-            try self.sendctx.init(@min(4096, @max(64, cfg.buffers / 2)));
+            try self.sends.init(cfg.buffers);
         }
         if (self.has_udp) {
             try self.sessions.init(per_worker);
@@ -586,7 +574,7 @@ pub const Worker = struct {
         if (self.wake_fd >= 0) sys.closeFd(self.wake_fd);
         self.conns.deinit();
         self.sessions.deinit();
-        self.sendctx.deinit();
+        self.sends.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
     }
@@ -1282,8 +1270,7 @@ test "kick emits the selected zero-copy slot and opcode" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 12, .lid = 0, .fd_c = 1, .fd_u = 1, .state = .active };
-    w.br.take(0, 0, 128);
-    c.dirs[0] = .{ .head = 0, .tail = 0, .queued = 128 };
+    c.dirs[0].send.arrived(tcp.sendEnv(&w, ci, 0), 0, 128);
     var storage: [1]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1312,8 +1299,8 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
     defer w.br.deinit();
     try w.conns.init(1);
     defer w.conns.deinit();
-    try w.sendctx.init(1);
-    defer w.sendctx.deinit();
+    try w.sends.contexts.init(1);
+    defer w.sends.contexts.deinit();
 
     var lc = config.Listener{ .zerocopy_min = 1 };
     var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
@@ -1321,10 +1308,9 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 14, .lid = 0, .fd_c = 1, .fd_u = 1, .state = .active };
-    w.br.take(0, 0, 128);
-    w.br.take(1, 0, 64);
-    w.br.next[0] = 1;
-    c.dirs[0] = .{ .head = 0, .tail = 1, .queued = 192 };
+    const env = tcp.sendEnv(&w, ci, 0);
+    c.dirs[0].send.arrived(env, 0, 128);
+    c.dirs[0].send.arrived(env, 1, 64);
     var storage: [1]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1335,6 +1321,15 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
     try std.testing.expectEqual(evidence.Opcode.sendmsg_zc, record.event.opcode.?);
     try std.testing.expectEqual(@as(?u32, 192), record.event.payload_bytes);
     try std.testing.expectEqual(@as(?u32, 192), record.event.whole_chain_bytes);
+}
+
+/// A send in flight on `dir` under aux word `aux`, as `tcp.kick` would have
+/// left it, for fixtures that forge a completion of a send they never
+/// submitted. A submission picks the first free slot, so it cannot reach
+/// every slot these fixtures name.
+fn forgeInFlight(c: *tcp.Conn, dir: u1, aux: u16) void {
+    c.dirs[dir].send.flags.send_busy = true;
+    c.dirs[dir].send.send_aux = aux;
 }
 
 test "dispatch emits a TCP send completion for its exact slot" {
@@ -1352,9 +1347,8 @@ test "dispatch emits a TCP send completion for its exact slot" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 21, .lid = 0, .state = .active, .refs = 1 };
-    c.dirs[1].flags.send_busy = true;
-    const slot = tcp.ZC_SLOTS - 1;
-    c.dirs[1].send_aux = slot;
+    const slot = send_pipeline.ZC_SLOTS - 1;
+    forgeInFlight(c, 1, slot);
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1373,7 +1367,7 @@ test "dispatch emits a TCP send completion for its exact slot" {
     try std.testing.expectEqual(@as(?i32, -125), records[1].event.result);
 
     c.refs = 1;
-    c.dirs[1].flags.send_busy = true;
+    forgeInFlight(c, 1, slot);
     var success = std.mem.zeroes(linux.io_uring_cqe);
     success.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
     success.res = 64;
@@ -1401,19 +1395,21 @@ test "dispatch records notification completion and release separately" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 29, .lid = 0, .state = .active, .refs = 1 };
-    w.br.take(0, 0, 128);
-    w.br.take(1, 0, 64);
-    w.br.off[1] = 32;
-    w.br.len[1] = 32;
-    w.br.pin(1);
-    w.br.release(1);
-    c.dirs[0].zc[0] = 0;
-    c.dirs[0].zc_pin[0] = 1;
-    c.dirs[0].evidence_prefix[0] = 32;
-    c.dirs[0].zc_pending = 1;
-    c.dirs[0].queued = 128;
-    w.stats.zc_held_up.add(128);
+    c.* = .{ .gen = 29, .lid = 0, .state = .active };
+    try w.sends.contexts.init(1);
+    defer w.sends.contexts.deinit();
+    // Slot 0's send carried buffer 0 whole and the first 32 bytes of buffer
+    // 1. A copying send then drained buffer 1, whose release waits on slot
+    // 0's notification.
+    const env = tcp.sendEnv(&w, ci, 0);
+    const p = &c.dirs[0].send;
+    var sqe: linux.io_uring_sqe = undefined;
+    p.arrived(env, 0, 128);
+    p.arrived(env, 1, 64);
+    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 128));
+    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, 0, .{ .user_data = 0, .res = 160, .flags = linux.IORING_CQE_F_MORE }));
+    try std.testing.expectEqual(send_pipeline.COPYING, p.submit(env, &sqe, 1, 128));
+    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, send_pipeline.COPYING, .{ .user_data = 0, .res = 32, .flags = 0 }));
     var storage: [6]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1462,9 +1458,12 @@ test "dispatch records full-buffer ownership in the zero-copy chain" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 30, .lid = 0, .state = .closing, .refs = 1 };
-    w.br.take(4, 0, 128);
-    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    c.* = .{ .gen = 30, .lid = 0, .state = .closing };
+    // The connection closes with a zero-copy send of buffer 4 in flight.
+    const env = tcp.sendEnv(&w, ci, 0);
+    var sqe: linux.io_uring_sqe = undefined;
+    c.dirs[0].send.arrived(env, 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), c.dirs[0].send.submit(env, &sqe, 1, 1));
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1501,9 +1500,12 @@ test "dispatch records the buffer and partial prefix pinned by a send" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 31, .lid = 0, .state = .closing, .refs = 1 };
-    w.br.take(4, 0, 128);
-    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    c.* = .{ .gen = 31, .lid = 0, .state = .closing };
+    // The connection closes with a zero-copy send of buffer 4 in flight.
+    const env = tcp.sendEnv(&w, ci, 0);
+    var sqe: linux.io_uring_sqe = undefined;
+    c.dirs[0].send.arrived(env, 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), c.dirs[0].send.submit(env, &sqe, 1, 1));
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1541,9 +1543,14 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 32, .lid = 0, .state = .active, .refs = 1 };
-    w.br.take(4, 0, 128);
-    c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+    c.* = .{ .gen = 32, .lid = 0, .state = .active };
+    // Zero-copy from 96 bytes: the sends of 128 and 96 go zero-copy, on
+    // slots 0 and 1, and the 80 bytes left go copying.
+    const env = tcp.sendEnv(&w, ci, 0);
+    const p = &c.dirs[0].send;
+    var sqe: linux.io_uring_sqe = undefined;
+    p.arrived(env, 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 96));
     var storage: [24]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1552,50 +1559,51 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     cqe.res = 32;
     cqe.flags = linux.IORING_CQE_F_MORE;
     w.dispatch(cqe);
-    c.refs += 1;
-    c.dirs[0].flags.send_busy = true;
+    try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 96));
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
     cqe.res = 16;
     w.dispatch(cqe);
 
     // A copying send drains the suffix, but both earlier prefixes still pin it.
-    c.refs += 1;
-    c.dirs[0].flags.send_busy = true;
+    try std.testing.expectEqual(send_pipeline.COPYING, p.submit(env, &sqe, 1, 96));
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF }).pack();
     cqe.res = 80;
     cqe.flags = 0;
     w.dispatch(cqe);
+    // Each completion's three records, and a `send_selected` before each
+    // of the last two.
     const drained = w.trace.recorder.records();
-    try std.testing.expectEqual(@as(usize, 9), drained.len);
-    try std.testing.expectEqual(evidence.Kind.buffer_release_deferred, drained[8].event.kind);
-    try std.testing.expectEqual(evidence.Ownership.partial_prefix, drained[8].event.ownership.?);
-    try std.testing.expectEqual(@as(?u32, 48), drained[8].event.partial_prefix_bytes);
-    try std.testing.expectEqual(@as(?u8, 2), drained[8].event.pin_count);
+    try std.testing.expectEqual(@as(usize, 11), drained.len);
+    try std.testing.expectEqual(evidence.Kind.send_selected, drained[7].event.kind);
+    try std.testing.expectEqual(evidence.Kind.buffer_release_deferred, drained[10].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.partial_prefix, drained[10].event.ownership.?);
+    try std.testing.expectEqual(@as(?u32, 48), drained[10].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 2), drained[10].event.pin_count);
 
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
     cqe.res = 0;
     cqe.flags = linux.IORING_CQE_F_NOTIF;
     w.dispatch(cqe);
     const first = w.trace.recorder.records();
-    try std.testing.expectEqual(@as(usize, 13), first.len);
-    try std.testing.expectEqual(@as(?u32, 32), first[10].event.partial_prefix_bytes);
-    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, first[11].event.kind);
-    try std.testing.expectEqual(evidence.Ownership.partial_prefix, first[11].event.ownership.?);
-    try std.testing.expectEqual(@as(?u32, 32), first[11].event.partial_prefix_bytes);
-    try std.testing.expectEqual(@as(?u8, 1), first[11].event.pin_count);
-    try std.testing.expectEqual(@as(?u8, 2), first[11].event.zc_pin);
+    try std.testing.expectEqual(@as(usize, 15), first.len);
+    try std.testing.expectEqual(@as(?u32, 32), first[12].event.partial_prefix_bytes);
+    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, first[13].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.partial_prefix, first[13].event.ownership.?);
+    try std.testing.expectEqual(@as(?u32, 32), first[13].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 1), first[13].event.pin_count);
+    try std.testing.expectEqual(@as(?u8, 2), first[13].event.zc_pin);
     try std.testing.expectEqual(@as(u32, 63), w.br.available());
 
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
     w.dispatch(cqe);
     const last = w.trace.recorder.records();
-    try std.testing.expectEqual(@as(usize, 17), last.len);
-    try std.testing.expectEqual(@as(?u32, 16), last[14].event.partial_prefix_bytes);
-    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, last[15].event.kind);
-    try std.testing.expectEqual(evidence.Ownership.ring, last[15].event.ownership.?);
-    try std.testing.expectEqual(@as(?u16, 4), last[15].event.buffer_id);
-    try std.testing.expectEqual(@as(?u32, 16), last[15].event.partial_prefix_bytes);
-    try std.testing.expectEqual(@as(?u8, 0), last[15].event.pin_count);
+    try std.testing.expectEqual(@as(usize, 19), last.len);
+    try std.testing.expectEqual(@as(?u32, 16), last[16].event.partial_prefix_bytes);
+    try std.testing.expectEqual(evidence.Kind.buffer_unpinned, last[17].event.kind);
+    try std.testing.expectEqual(evidence.Ownership.ring, last[17].event.ownership.?);
+    try std.testing.expectEqual(@as(?u16, 4), last[17].event.buffer_id);
+    try std.testing.expectEqual(@as(?u32, 16), last[17].event.partial_prefix_bytes);
+    try std.testing.expectEqual(@as(?u8, 0), last[17].event.pin_count);
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
     try std.testing.expect(w.trace.recorder.summary().loss_free);
 }
@@ -1617,9 +1625,14 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         w.listeners = &listeners;
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
-        c.* = .{ .gen = 34, .lid = 0, .state = .active, .refs = 1 };
-        w.br.take(4, 0, 128);
-        c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
+        c.* = .{ .gen = 34, .lid = 0, .state = .active };
+        // Slot 0's send ends 32 bytes into buffer 4 and slot 1's carries the
+        // other 96, parking the buffer whole.
+        const env = tcp.sendEnv(&w, ci, 0);
+        const p = &c.dirs[0].send;
+        var sqe: linux.io_uring_sqe = undefined;
+        p.arrived(env, 4, 128);
+        try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 64));
         var storage: [24]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1628,21 +1641,23 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         cqe.res = 32;
         cqe.flags = linux.IORING_CQE_F_MORE;
         w.dispatch(cqe);
-        c.refs += 1;
-        c.dirs[0].flags.send_busy = true;
+        try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 64));
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
         cqe.res = 96;
         w.dispatch(cqe);
+        // The first completion's three records, the second send's
+        // `send_selected`, then its completion's three.
         const held = w.trace.recorder.records();
-        try std.testing.expectEqual(@as(usize, 6), held.len);
-        try std.testing.expectEqual(evidence.Ownership.zc_held, held[5].event.ownership.?);
-        try std.testing.expectEqual(@as(?u32, 32), held[5].event.partial_prefix_bytes);
+        try std.testing.expectEqual(@as(usize, 7), held.len);
+        try std.testing.expectEqual(evidence.Kind.send_selected, held[3].event.kind);
+        try std.testing.expectEqual(evidence.Ownership.zc_held, held[6].event.ownership.?);
+        try std.testing.expectEqual(@as(?u32, 32), held[6].event.partial_prefix_bytes);
 
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = order[0] }).pack();
         cqe.res = 0;
         cqe.flags = linux.IORING_CQE_F_NOTIF;
         w.dispatch(cqe);
-        const retained = w.trace.recorder.records()[8].event;
+        const retained = w.trace.recorder.records()[9].event;
         try std.testing.expectEqual(@as(?u16, 4), retained.buffer_id);
         if (order[0] == 0) {
             try std.testing.expectEqual(evidence.Kind.buffer_unpinned, retained.kind);
@@ -1659,10 +1674,10 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = order[1] }).pack();
         w.dispatch(cqe);
         const released = w.trace.recorder.records();
-        try std.testing.expectEqual(@as(usize, 15), released.len);
-        try std.testing.expectEqual(evidence.Ownership.ring, released[if (order[0] == 0) 12 else 13].event.ownership.?);
+        try std.testing.expectEqual(@as(usize, 16), released.len);
+        try std.testing.expectEqual(evidence.Ownership.ring, released[if (order[0] == 0) 13 else 14].event.ownership.?);
         try std.testing.expectEqual(@as(u32, 64), w.br.available());
-        try std.testing.expectEqual(@as(?u8, 0), released[14].event.zc_pending);
+        try std.testing.expectEqual(@as(?u8, 0), released[15].event.zc_pending);
         try std.testing.expect(w.trace.recorder.summary().loss_free);
     }
 }
@@ -1842,21 +1857,21 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 39, .lid = 0, .state = .active, .refs = 3 };
-    w.br.take(4, 0, 128);
-    w.br.off[4] = 32;
-    w.br.len[4] = 96;
-    w.br.pin(4);
-    c.dirs[1] = .{
-        .head = 4,
-        .tail = 4,
-        .queued = 96,
-        .zc_pending = 3,
-        .zc_failed = 2,
-        .flags = .{ .recv_armed = true },
-    };
-    c.dirs[1].zc_pin[0] = 4;
-    c.dirs[1].evidence_prefix[0] = 32;
+    c.* = .{ .gen = 39, .lid = 0, .state = .active, .refs = 1 };
+    c.dirs[1].flags = .{ .recv_armed = true };
+    // Slot 0's send ended 32 bytes into buffer 4, which it pins, and the
+    // kernel refused slot 1's, still owing that send's notification. The
+    // armed receive and the two notifications hold three references.
+    const env = tcp.sendEnv(&w, ci, 1);
+    const p = &c.dirs[1].send;
+    var sqe: linux.io_uring_sqe = undefined;
+    p.arrived(env, 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 1));
+    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, 0, .{ .user_data = 0, .res = 32, .flags = linux.IORING_CQE_F_MORE }));
+    try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 1));
+    const refused = -@as(i32, @intCast(@backingInt(linux.E.NOMEM)));
+    try std.testing.expectEqual(send_pipeline.Next.retry, p.completed(env, 1, .{ .user_data = 0, .res = refused, .flags = linux.IORING_CQE_F_MORE }));
+    try std.testing.expectEqual(@as(u16, 3), c.refs);
     var storage: [16]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1958,7 +1973,8 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     // permits actual rearm SQE preparation; no receive is submitted to Linux.
     // The absent destination prevents kick from submitting another send.
     c.* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 2, .fd_u = source };
-    c.dirs[1].flags = .{ .recv_armed = true, .send_busy = true };
+    c.dirs[1].flags = .{ .recv_armed = true };
+    forgeInFlight(c, 1, send_pipeline.COPYING);
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
     const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
@@ -1974,7 +1990,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     w.dispatch(cqe);
     try std.testing.expect(!c.dirs[1].flags.paused);
     try std.testing.expect(c.dirs[1].flags.recv_armed);
-    try std.testing.expectEqual(@as(u32, 0), c.dirs[1].queued);
+    try std.testing.expectEqual(@as(u32, 0), c.dirs[1].send.queued);
 
     cqe.user_data = receive;
     cqe.res = 32;
@@ -2250,8 +2266,7 @@ test "accept out of descriptors waits for the tick and warns once an episode" {
 fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) void {
     const c = w.conns.at(ci);
     c.refs = 1;
-    c.dirs[dir].flags.send_busy = true;
-    c.dirs[dir].send_aux = slot;
+    forgeInFlight(c, dir, slot);
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot }).pack();
     cqe.res = res;
@@ -2277,7 +2292,7 @@ test "slot-use mask records each zero-copy slot whose data completion owes a not
     const ci = w.conns.alloc().?;
     w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 1 };
 
-    const last: u16 = tcp.ZC_SLOTS - 1;
+    const last: u16 = send_pipeline.ZC_SLOTS - 1;
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
     // The layout's last slot, as SENDMSG_ZC or SEND_ZC would complete it.
     dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
@@ -2287,14 +2302,14 @@ test "slot-use mask records each zero-copy slot whose data completion owes a not
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual((@as(u64, 1) << @intCast(last)) | 1, stats.zc_slot_used.get());
     // Every compiled slot used: exactly the layout's bits, none beyond.
     var slot: u16 = 0;
-    while (slot < tcp.ZC_SLOTS) : (slot += 1) dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
-    try std.testing.expectEqual(@as(u64, 64 + 4096) + tcp.ZC_SLOTS, stats.zc_bytes.get());
+    while (slot < send_pipeline.ZC_SLOTS) : (slot += 1) dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
+    try std.testing.expectEqual(@as(u64, 64 + 4096) + send_pipeline.ZC_SLOTS, stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) {
-        const layout: u64 = (@as(u64, 1) << tcp.ZC_SLOTS) - 1;
+        const layout: u64 = (@as(u64, 1) << send_pipeline.ZC_SLOTS) - 1;
         try std.testing.expectEqual(layout, stats.zc_slot_used.get());
         // Only the eight-slot layout can show the added slots the
         // contract's E4 reads as `(mask & 0xf0) != 0`.
-        try std.testing.expectEqual(tcp.ZC_SLOTS > 4, stats.zc_slot_used.get() & 0xf0 != 0);
+        try std.testing.expectEqual(send_pipeline.ZC_SLOTS > 4, stats.zc_slot_used.get() & 0xf0 != 0);
     } else {
         // A normal build carries no mask: nothing above could set one.
         comptime std.debug.assert(@sizeOf(@FieldType(metrics.Stats, "zc_slot_used")) == 0);
@@ -2315,7 +2330,7 @@ test "slot-use mask ignores copying sends, errors, empty and notification-free c
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 43, .lid = 0, .state = .active, .refs = 1 };
-    const last: u16 = tcp.ZC_SLOTS - 1;
+    const last: u16 = send_pipeline.ZC_SLOTS - 1;
 
     // A copying send (no slot) moved bytes but used no slot.
     dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
@@ -2325,10 +2340,10 @@ test "slot-use mask ignores copying sends, errors, empty and notification-free c
     dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
     // An error that still owes its notification is not a send.
     dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
-    try std.testing.expect(c.dirs[1].zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
+    try std.testing.expect(c.dirs[1].send.snapshot().zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
     // The notification itself releases the slot without marking it.
     dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
-    try std.testing.expectEqual(@as(u8, 0), c.dirs[1].zc_pending);
+    try std.testing.expectEqual(@as(u8, 0), c.dirs[1].send.snapshot().zc_pending);
     // Of those, only the zero-copy completion without F_MORE counted bytes.
     try std.testing.expectEqual(@as(u64, 4096), stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
