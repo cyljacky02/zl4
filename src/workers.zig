@@ -1,0 +1,743 @@
+//! workers.zig — ownership of one proxy run's workers, from bind to release.
+//!
+//! Shared configuration, backend state, counters and the stop flag are borrowed
+//! until finish and until main has joined its auxiliary threads. Worker records
+//! never move after spawning; rings and worker-touched memory are still created
+//! on the worker threads. No relay behavior lives here.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const wrk = @import("worker.zig");
+const linux = sys.linux;
+
+pub const Completion = struct {
+    evidence_incomplete: bool = false,
+};
+
+pub const Workers = struct {
+    /// Main checks this before allocating its borrowed per-worker counters.
+    pub const max_workers = 1024;
+
+    allocator: std.mem.Allocator,
+    shared: *wrk.Shared,
+    threads: []WorkerThread,
+    listener_fds: []sys.fd_t,
+    started: usize = 0,
+    joined: bool = false,
+
+    const WorkerThread = struct {
+        worker: wrk.Worker,
+        thread: std.Thread = undefined,
+    };
+
+    /// Core kernel features must already be checked (`sys.checkKernel`,
+    /// ADR-0027), the fd table presized when configured (ADR-0022) and signals
+    /// blocked, all before any thread exists. Success means every started
+    /// worker has crossed the readiness barrier and configured steering is
+    /// attached; outside evidence builds that includes a partial start, where
+    /// at least one worker runs. On error everything started is stopped,
+    /// joined and released: a rejection after readiness drains live workers as
+    /// a shutdown does, so connections that already arrived get up to
+    /// `drain_timeout` to finish before the error returns.
+    pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
+        const nworkers = shared.cfg.workers;
+        if (nworkers > max_workers) return error.TooManyWorkers;
+        const self = try allocator.create(Workers);
+        const threads = allocator.alloc(WorkerThread, nworkers) catch |e| {
+            allocator.destroy(self);
+            return e;
+        };
+        const fds = allocator.alloc(sys.fd_t, nworkers * shared.cfg.listeners.len) catch |e| {
+            allocator.free(threads);
+            allocator.destroy(self);
+            return e;
+        };
+        self.* = .{ .allocator = allocator, .shared = shared, .threads = threads, .listener_fds = fds };
+        errdefer _ = self.finish();
+        try self.launch();
+        return self;
+    }
+
+    fn launch(self: *Workers) !void {
+        const cfg = self.shared.cfg;
+        const nworkers = cfg.workers;
+        const nlisteners = cfg.listeners.len;
+        const ncpu = sys.cpuCount();
+        // Worker 0's row of listening sockets, copied before its thread starts.
+        // The attach below needs one member of each reuseport group and cannot
+        // read it out of `listener_fds`: `Worker.init` moves each entry into
+        // its `Listener` and leaves -1 behind, on the worker's own thread, so
+        // by then the read races the worker and would intermittently attach to
+        // nothing. The attach happens only once every started worker is
+        // running, so worker 0 still holds these descriptors when it does.
+        const steer_fds: []sys.fd_t = if (cfg.reuseport_steer == .cpu)
+            try self.allocator.alloc(sys.fd_t, nlisteners)
+        else
+            &.{};
+        defer self.allocator.free(steer_fds);
+
+        // One row of listening sockets per worker. `prepare` binds them from
+        // this loop, so each `SO_REUSEPORT` group receives worker 0's socket
+        // first, then worker 1's, and so on: group slot i belongs to worker i.
+        // Whether that slot is also *on* CPU i depends on `affinity` and on
+        // nworkers not exceeding ncpu, since `cpu` below wraps. See
+        // `Worker.prepare`, ADR-0016.
+        for (self.threads, 0..) |*t, i| {
+            t.* = .{ .worker = .{
+                .id = @intCast(i),
+                .cpu = @intCast(i % ncpu),
+                .shared = self.shared,
+                .stats = &self.shared.stats[i],
+            } };
+            t.worker.prepare(self.listener_fds[i * nlisteners ..][0..nlisteners]) catch |e| {
+                sys.err("worker {d} failed to start: {s}", .{ i, @errorName(e) });
+                break;
+            };
+            if (i == 0 and steer_fds.len > 0) @memcpy(steer_fds, self.listener_fds[0..nlisteners]);
+            t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
+                sys.err("worker {d} thread spawn failed: {s}", .{ i, @errorName(e) });
+                // This worker is not in threads[0..started], so `finish` will
+                // never release it: release what prepare bound here, or the
+                // sockets and its eventfd leak for the life of the process.
+                t.worker.closePrepared();
+                break;
+            };
+            self.started += 1;
+        }
+        if (self.started == 0) return error.NoWorkers;
+
+        // Wait for every worker to finish binding its ring before declaring the
+        // proxy up, so a startup failure is reported as one instead of as
+        // traffic errors later.
+        var live: usize = 0;
+        while (true) {
+            var pending = false;
+            live = 0;
+            for (self.threads[0..self.started]) |*t| {
+                switch (t.worker.ready.load(.acquire)) {
+                    0 => pending = true,
+                    1 => live += 1,
+                    else => {},
+                }
+            }
+            if (!pending) break;
+            sys.sleepMs(1);
+        }
+        // A worker whose init failed still holds the sockets `prepare` bound
+        // for it, and they are still in every SO_REUSEPORT group: the kernel
+        // would go on handing them connections and datagrams that nobody
+        // accepts or reads. Close them as soon as the barrier settles, so a
+        // partial start serves from running workers only. The eventfd stays
+        // open for stopAndJoin, and `finish` releases the rest.
+        for (self.threads[0..self.started]) |*t| {
+            if (t.worker.ready.load(.acquire) == 2) t.worker.closeListeners();
+        }
+        if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
+            self.stopAndJoin();
+            return error.NoWorkers;
+        }
+        sys.info("{d}/{d} workers running", .{ live, self.started });
+
+        // Only meaningful when the workers are actually on cores 0..live-1;
+        // unpinned, "the worker cores" names nothing.
+        if (cfg.affinity) checkReceiveLocality(self.allocator, live, ncpu);
+
+        // ADR-0016's steering, attached once per reuseport group. Deliberately
+        // after the readiness barrier: the check below reads what each worker
+        // actually managed to do, and that is only settled once it has run
+        // `init`.
+        //
+        // `started`, not `nworkers`, is the modulus — a worker that failed to
+        // start leaves a smaller group, and a program indexing past the end of
+        // one is answered by the kernel with a fallback to the 4-tuple hash,
+        // i.e. by silently not steering.
+        if (cfg.reuseport_steer == .cpu) {
+            // Checked as outcome, not as intent. `affinity on` is a request:
+            // `sys.pinToCpu` warns and carries on, so a process confined to a
+            // cpuset that does not start at 0 fails every pin while `cpuCount`
+            // still reports a plausible number. Asking the workers whether they
+            // landed is the only way to tell that apart from a healthy start,
+            // and the failure it prevents is the silent one — every connection
+            // steered to a worker that is not on the interrupt's CPU.
+            if (!cfg.affinity) {
+                sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
+                return error.SteerPreconditions;
+            }
+            if (self.started > ncpu) {
+                sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ self.started, ncpu, ncpu });
+                return error.SteerPreconditions;
+            }
+            // Every worker that bound a socket must still be running.
+            // `started` counts workers whose sockets joined the group, and it
+            // is the modulus the program divides by; a worker that bound and
+            // then failed `init` has had its sockets closed at the barrier
+            // above, leaving a group smaller than that modulus. The kernel
+            // answers an index past the end of a group by falling back to the
+            // 4-tuple hash — so the proxy would run with steering configured,
+            // no error anywhere, and a share of connections quietly not
+            // steered at all.
+            if (live != self.started) {
+                sys.err("reuseport_steer cpu requires every worker to be running ({d} of {d} started): the group is smaller than the program's modulus, so some connections would fall back to the hash", .{ live, self.started });
+                return error.SteerPreconditions;
+            }
+            for (self.threads[0..self.started], 0..) |*t, i| {
+                if (t.worker.ready.load(.acquire) == 1 and t.worker.pinned.load(.acquire) == 0) {
+                    sys.err("reuseport_steer cpu: worker {d} is not pinned to cpu {d}, so steering would send its share of the traffic to whichever worker is", .{ i, i });
+                    return error.SteerPreconditions;
+                }
+            }
+            // TCP only. ADR-0002 rests the lock-free, worker-private UDP
+            // session table on the kernel hashing a 4-tuple to one worker for
+            // the flow's lifetime; steering by `raw_smp_processor_id()`
+            // replaces that with "wherever this datagram's interrupt landed",
+            // which is not a property of the flow. ADR-0016 asks for none of
+            // this on UDP, and taking the pinning guarantee away from the
+            // session table is not something to do as a side effect of a TCP
+            // experiment.
+            var attached: usize = 0;
+            for (cfg.listeners, 0..) |*lc, j| {
+                if (lc.proto != .tcp) continue;
+                try sys.attachReuseportCbpf(steer_fds[j], @intCast(self.started));
+                attached += 1;
+            }
+            if (attached == 0) {
+                sys.err("reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP", .{});
+                return error.SteerPreconditions;
+            }
+            sys.info("reuseport steering: cpu -> worker, {d} slots across {d} tcp listener(s)", .{ self.started, attached });
+        }
+    }
+
+    /// Signal the same stop flag auxiliary threads observe, wake every spawned
+    /// worker, and join it. Repeatable while the owned handle remains valid.
+    /// This preserves the worker's existing graceful-drain behavior.
+    pub fn stopAndJoin(self: *Workers) void {
+        if (self.joined) return;
+        self.shared.stop.store(true, .release);
+        for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
+        for (self.threads[0..self.started]) |*t| t.thread.join();
+        self.joined = true;
+    }
+
+    /// Consume the handle, after main has joined auxiliary borrowers. Always
+    /// releases worker ownership; completion reporting remains main's concern.
+    pub fn finish(self: *Workers) Completion {
+        self.stopAndJoin();
+        var completion = Completion{};
+        for (self.threads[0..self.started]) |*t| {
+            if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
+            if (t.worker.ready.load(.acquire) == 1) {
+                t.worker.deinit();
+            } else {
+                t.worker.deinitFailedInit();
+            }
+        }
+        const allocator = self.allocator;
+        allocator.free(self.listener_fds);
+        allocator.free(self.threads);
+        allocator.destroy(self);
+        return completion;
+    }
+};
+
+fn workerMain(w: *wrk.Worker) void {
+    defer if (wrk.evidence_enabled) w.trace.finish();
+    w.init() catch |e| {
+        sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });
+        w.recordTerminal(.worker_init_failed);
+        w.ready.store(2, .release);
+        return;
+    };
+    _ = w.recordEvidence(.{ .kind = .worker_ready });
+    w.ready.store(1, .release);
+    w.run();
+    w.recordTerminal(.worker_stopped);
+}
+
+/// Warn when this host has been doing its receive processing somewhere other
+/// than the cores the workers run on.
+///
+/// The condition is worth warning about; the fix is usually "stop having
+/// broken it" rather than "go and tune".
+///
+/// On the virtio-net box this was measured on, a stock NIC already puts each
+/// worker's receive interrupts on that worker's core: the device mirrors the
+/// queue the guest transmitted a flow on, and the driver installs a 1:1
+/// CPU-to-queue XPS map at boot. So a host that trips this warning has usually
+/// had that map cleared by something — and clearing it cost 40.8% of requests
+/// per core when measured directly (docs/adr/0016, second rental).
+///
+/// Deliberately not a nudge towards pinning the interrupts by hand. An earlier
+/// version of this comment cited +32.6% for doing exactly that; re-measured
+/// against a stock NIC rather than against one the benchmark had itself
+/// un-tuned, the same pinning is -28.9%. What this warning detects is the
+/// broken state, not an untapped optimisation.
+///
+/// `NET_RX` in `/proc/softirqs` is used rather than hunting the NIC's IRQs
+/// through `/proc/interrupts`, for two reasons. It needs no guessing at driver
+/// naming — `virtio1-input.3`, `eth0-TxRx-0`, `mlx5_comp0@pci...` are all the
+/// same thing and none of them parses the same way — and it measures the
+/// quantity that actually matters, which is where the receive work ran, not
+/// where an affinity mask said it was allowed to.
+///
+/// Two things it deliberately will not do. It says nothing when the counters
+/// are small, because they are cumulative since boot and a freshly booted host
+/// has no history to judge. And it never fails the start: every error path
+/// returns quietly, since a diagnostic that can stop a proxy from booting is a
+/// worse bug than the one it reports.
+fn checkReceiveLocality(allocator: std.mem.Allocator, nworkers: usize, ncpu: u32) void {
+    // With a worker on every CPU there is nowhere else for the interrupts to
+    // be, and the advice would be vacuous.
+    if (nworkers == 0 or nworkers >= ncpu) return;
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/softirqs", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(fd);
+    const text = allocator.alloc(u8, 1 << 20) catch return;
+    defer allocator.free(text);
+    var n: usize = 0;
+    while (n < text.len) {
+        const got = linux.read(fd, text[n..].ptr, text.len - n);
+        if (linux.errno(got) != .SUCCESS) return;
+        if (got == 0) break;
+        n += got;
+    }
+    var lines = std.mem.tokenizeScalar(u8, text[0..n], '\n');
+    while (lines.next()) |line| {
+        const row = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, row, "NET_RX:")) continue;
+        var cols = std.mem.tokenizeAny(u8, row["NET_RX:".len..], " \t");
+        var total: u64 = 0;
+        var on_worker: u64 = 0;
+        var cpu: usize = 0;
+        while (cols.next()) |tok| : (cpu += 1) {
+            const v = std.fmt.parseInt(u64, tok, 10) catch continue;
+            total +|= v;
+            if (cpu < nworkers) on_worker +|= v;
+        }
+        // Too little history to draw a conclusion from.
+        if (total < 100_000) return;
+        const pct = on_worker * 100 / total;
+        if (pct >= 50) return;
+        sys.warn("only {d}% of this host's receive softirq since boot has run on cores 0-{d}, where the workers are pinned", .{ pct, nworkers - 1 });
+        sys.warn("on a stock virtio-net they already land there; an all-zero xps_cpus map is the state that produces this, and clearing it measured -40.8% requests per core; see \"Tuning\" in the README and docs/adr/0016", .{});
+        return;
+    }
+}
+
+// Lifecycle regressions cross the same three operations as main. Processes
+// isolate irreversible seccomp filters and ensure a failing ownership test
+// cannot leave worker threads referring to expired fixture storage.
+const TestFixture = struct {
+    cfg: @import("config.zig").Config,
+    stop: std.atomic.Value(bool) = .init(false),
+    servers: [1]@import("config.zig").Server,
+    listeners: [1]@import("config.zig").Listener,
+    states: [1]@import("upstream.zig").ServerState = .{.{}},
+    groups: [1]@import("upstream.zig").Group,
+    addresses: [1]sys.posix.sockaddr.storage = undefined,
+    address_lengths: [1]linux.socklen_t,
+    deadlines: [1]linux.kernel_timespec = .{.{ .sec = 1, .nsec = 0 }},
+    stats: [2]@import("metrics.zig").Stats = .{ .{}, .{} },
+    shared: wrk.Shared,
+    path: [256]u8 = undefined,
+    path_len: usize = 0,
+
+    fn init(self: *TestFixture) !void {
+        const config = @import("config.zig");
+        sys.level = .info; // Child-local: arming diagnostics must not be filtered.
+        // The owner borrows an already-prepared process. Fault filters below
+        // are installed only after the same Core kernel feature check as main.
+        try sys.checkKernel(.{});
+        self.* = .{
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
+            .servers = .{.{ .addr = try sys.Addr.parse("127.0.0.1:9") }},
+            .listeners = .{config.Listener{ .addr = try sys.Addr.parse("127.0.0.1:0") }},
+            .groups = undefined,
+            .address_lengths = undefined,
+            .shared = undefined,
+        };
+        self.listeners[0].servers = &self.servers;
+        self.cfg.listeners = &self.listeners;
+        self.cfg.servers = &self.servers;
+        self.groups[0] = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
+        self.address_lengths[0] = self.servers[0].addr.toSockaddr(&self.addresses[0]);
+        self.shared = .{ .cfg = &self.cfg, .groups = &self.groups, .backend_sa = &self.addresses, .backend_salen = &self.address_lengths, .connect_ts = &self.deadlines, .stop = &self.stop, .stats = &self.stats };
+        if (wrk.evidence_enabled) {
+            const path = try std.mem.printSentinel(&self.path, "/tmp/zl4-workers-{d}-{d}", .{ linux.getpid(), @import("evidence_linux.zig").nowNs().? }, 0);
+            if (linux.errno(linux.mkdir(path, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
+            self.path_len = path.len;
+            self.shared.evidence_dir = path;
+        }
+    }
+
+    fn deinit(self: *TestFixture) void {
+        if (self.path_len > 0) {
+            var buffer: [512]u8 = undefined;
+            for (0..self.stats.len) |i| {
+                const artifact = std.mem.printSentinel(&buffer, "{s}/worker-{d}.jsonl", .{ self.path[0..self.path_len], i }, 0) catch unreachable;
+                _ = linux.unlink(artifact);
+            }
+            _ = linux.rmdir(self.path[0..self.path_len :0]);
+        }
+        self.cfg.deinit();
+    }
+};
+
+const Descriptors = std.bit_set.Static(1024);
+
+const OpenDescriptors = struct {
+    /// Which of the lowest descriptor numbers are open.
+    low: Descriptors = .empty,
+    /// How many descriptors are open in all.
+    total: usize = 0,
+};
+
+/// The process's open descriptors, without the one used to list them.
+fn openDescriptors() !OpenDescriptors {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.TestDirectoryFailed;
+    const dir: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(dir);
+    var open: OpenDescriptors = .{};
+    var buffer: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) return error.TestDirectoryFailed;
+        if (n == 0) return open;
+        var offset: usize = 0;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            offset += entry.reclen;
+            // "." and ".." are not descriptors.
+            const fd = std.fmt.parseInt(usize, std.mem.span(name), 10) catch continue;
+            if (fd == @as(usize, @intCast(dir))) continue;
+            open.total += 1;
+            if (fd < Descriptors.bit_length) open.low.set(fd);
+        }
+    }
+}
+
+fn descriptorCount() !usize {
+    return (try openDescriptors()).total;
+}
+
+/// The RLIMIT_NOFILE soft limit below which exactly `free` descriptor numbers
+/// are unused: the kernel hands out the lowest free number and refuses one at
+/// or above the limit with EMFILE.
+fn limitLeaving(open: Descriptors, free: usize) !u64 {
+    var left = free;
+    var limit: usize = 0;
+    while (left > 0) : (limit += 1) {
+        if (limit >= Descriptors.bit_length) return error.TestDescriptorOutOfRange;
+        if (!open.isSet(limit)) left -= 1;
+    }
+    return limit;
+}
+
+fn inChild(comptime body: fn () anyerror!void) !void {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const pid = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
+    if (pid == 0) {
+        body() catch |e| {
+            std.debug.print("worker lifecycle child: {s}\n", .{@errorName(e)});
+            linux.exit_group(1);
+        };
+        linux.exit_group(0);
+    }
+    var status: i32 = undefined;
+    const deadline = sys.nowMs() + 15_000;
+    while (true) {
+        const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
+        if (linux.errno(rc) == .INTR) continue;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc != 0) break;
+        if (sys.nowMs() >= deadline) {
+            _ = linux.kill(@intCast(pid), .KILL);
+            while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+            return error.WorkerLifecycleTimedOut;
+        }
+        sys.sleepMs(1);
+    }
+    const st: u32 = @bitCast(status);
+    try std.testing.expect(linux.W.IFEXITED(st));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
+}
+
+const TestLog = struct {
+    fds: [2]sys.fd_t,
+    saved: sys.fd_t,
+    restored: bool = false,
+
+    fn begin() !TestLog {
+        var fds: [2]sys.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })));
+        errdefer {
+            sys.closeFd(fds[0]);
+            sys.closeFd(fds[1]);
+        }
+        const rc = linux.dup(2);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const saved: sys.fd_t = @intCast(rc);
+        errdefer sys.closeFd(saved);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(fds[1], 2)));
+        return .{ .fds = fds, .saved = saved };
+    }
+
+    fn read(self: *TestLog, output: []u8) ![]const u8 {
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(self.saved, 2)));
+        self.restored = true;
+        while (true) {
+            const n = linux.read(self.fds[0], output.ptr, output.len);
+            if (linux.errno(n) == .INTR) continue;
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+            sys.writeAll(2, output[0..n]);
+            return output[0..n];
+        }
+    }
+
+    fn deinit(self: *TestLog) void {
+        if (!self.restored) _ = linux.dup2(self.saved, 2);
+        sys.closeFd(self.saved);
+        sys.closeFd(self.fds[0]);
+        sys.closeFd(self.fds[1]);
+    }
+};
+
+fn refusedRingReleasesPreparation() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    const filter = [_]Filter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.io_uring_setup)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.PERM)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = Program{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+    // Require the actual worker initialization diagnostic, not just NoWorkers:
+    // preparation/spawn refusal would otherwise pass without reaching the ring.
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    const result = Workers.start(tracked.allocator(), &fixture.shared);
+    var output: [2048]u8 = undefined;
+    const text = try logs.read(&output);
+    try std.testing.expect(std.mem.find(u8, text, "io_uring setup with modern flags failed") != null);
+    try std.testing.expect(std.mem.find(u8, text, "worker 0:") != null);
+    try std.testing.expectError(error.NoWorkers, result);
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "failed worker initialization releases prepared descriptors before returning" {
+    try inChild(refusedRingReleasesPreparation);
+}
+
+fn usableWorkersReleaseOwnership() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The runner checks std.testing.allocator in the parent, never in this
+    // child; the owner's allocations are counted here instead.
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    const owned = try Workers.start(tracked.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    // An auxiliary borrower uses the same shared stop flag, not a worker
+    // handle or private readiness state. Main owns and joins this thread.
+    var saw_stop = std.atomic.Value(bool).init(false);
+    const auxiliary = try std.Thread.spawn(.{}, struct {
+        fn run(shared: *wrk.Shared, observed: *std.atomic.Value(bool)) void {
+            while (!shared.stop.load(.acquire)) sys.sleepMs(1);
+            _ = shared.stats[0].loop_iterations.get();
+            observed.store(true, .release);
+        }
+    }.run, .{ &fixture.shared, &saw_stop });
+    owned.stopAndJoin();
+    owned.stopAndJoin();
+    auxiliary.join();
+    try std.testing.expect(saw_stop.load(.acquire));
+    const completion = owned.finish();
+    finished = true;
+    try std.testing.expect(!completion.evidence_incomplete);
+    try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "worker ownership survives repeated shutdown and auxiliary borrowers" {
+    try inChild(usableWorkersReleaseOwnership);
+}
+
+fn rejectedSteeringReleasesWorkers() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.reuseport_steer = .cpu;
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    // This error is reached only after a live worker has crossed readiness.
+    try std.testing.expectError(error.SteerPreconditions, Workers.start(tracked.allocator(), &fixture.shared));
+    try std.testing.expect(fixture.stop.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "startup rejection after readiness joins and releases live workers" {
+    try inChild(rejectedSteeringReleasesWorkers);
+}
+
+fn failedPreparationReleasesEarlierListener() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const blocked = try sys.makeListener(fixture.listeners[0].addr, .{ .reuseport = false });
+    defer sys.closeFd(blocked);
+    const first = try sys.makeListener(fixture.listeners[0].addr, .{ .reuseport = false });
+    const first_addr = try sys.localAddr(first);
+    sys.closeFd(first);
+    var listeners = [_]@import("config.zig").Listener{ fixture.listeners[0], fixture.listeners[0] };
+    listeners[0].addr = first_addr;
+    listeners[1].addr = try sys.localAddr(blocked);
+    fixture.cfg.listeners = &listeners;
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    try std.testing.expectError(error.NoWorkers, Workers.start(tracked.allocator(), &fixture.shared));
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+    const rebound = try sys.makeListener(first_addr, .{ .reuseport = false });
+    sys.closeFd(rebound);
+}
+
+test "preparation refusal releases an earlier listener before returning" {
+    try inChild(failedPreparationReleasesEarlierListener);
+}
+
+fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.workers = 2;
+    // UDP, so the running worker opens nothing while the limit is low. A TCP
+    // worker arms accept as soon as it runs, and io_uring takes accept's
+    // descriptor before it looks for a connection: under this limit that
+    // completes at once with EMFILE, again and again, and can also take a
+    // slot the second worker's preparation needs.
+    fixture.listeners[0].proto = .udp;
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const before = try descriptorCount();
+    // Preparation opens an eventfd and a listening socket per worker, on this
+    // thread, and each worker's init then opens its ring. Room for both
+    // preparations and one ring: exactly one of the two workers fails init.
+    const original = try sys.posix.getrlimit(.NOFILE);
+    var limited = original;
+    limited.cur = try limitLeaving((try openDescriptors()).low, 2 * 2 + 1);
+    try sys.posix.setrlimit(.NOFILE, limited);
+    const result = Workers.start(tracked.allocator(), &fixture.shared);
+    try sys.posix.setrlimit(.NOFILE, original);
+    var output: [2048]u8 = undefined;
+    const text = try logs.read(&output);
+    if (wrk.evidence_enabled) {
+        // Evidence builds refuse a partial start outright.
+        try std.testing.expectError(error.NoWorkers, result);
+    } else {
+        const owned = try result;
+        var finished = false;
+        defer if (!finished) {
+            _ = owned.finish();
+        };
+        try std.testing.expect(std.mem.find(u8, text, "1/2 workers running") != null);
+        // The running worker's eventfd, socket and ring, and the failed
+        // worker's eventfd, which stopAndJoin still posts to. The failed
+        // worker's socket must be gone: left in its reuseport group, it is
+        // handed connections that nobody will ever accept.
+        try std.testing.expectEqual(before + 4, try descriptorCount());
+        _ = owned.finish();
+        finished = true;
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
+    try std.testing.expectEqual(before, try descriptorCount());
+}
+
+test "a partial start takes a failed worker's listening sockets out of service" {
+    try inChild(exhaustedDescriptorsLeaveOneWorkerServing);
+}
+
+fn mappedBytes() !usize {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(fd);
+    var buffer: [64 * 1024]u8 = undefined;
+    // Grow/touch this thread's stack before procfs snapshots its mappings.
+    @memset(&buffer, 0);
+    var n: usize = 0;
+    while (n < buffer.len) {
+        const got = linux.read(fd, buffer[n..].ptr, buffer.len - n);
+        if (linux.errno(got) == .INTR) continue;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(got));
+        if (got == 0) break;
+        n += got;
+    }
+    if (n == buffer.len) return error.TestMapsTooLarge;
+    var total: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, buffer[0..n], '\n');
+    while (lines.next()) |line| {
+        const dash = std.mem.findScalar(u8, line, '-').?;
+        const space = std.mem.findScalar(u8, line, ' ').?;
+        total += try std.fmt.parseInt(usize, line[dash + 1 .. space], 16) - try std.fmt.parseInt(usize, line[0..dash], 16);
+    }
+    return total;
+}
+
+fn refusedArenaReleasesAllMappings() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.buffers = 128;
+    fixture.cfg.buffer_size = 32 * 1024;
+    const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    // Refuse this arena's 4-MiB mmap, after the provided-buffer ring was
+    // registered; unrelated thread, queue and recorder mappings still work.
+    const filter = [_]Filter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 3, .k = @intCast(@backingInt(linux.SYS.mmap)) },
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "arg1") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = 4 * 1024 * 1024 },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.NOMEM)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = Program{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    const before = try mappedBytes();
+    const before_fds = try descriptorCount();
+    const result = Workers.start(std.heap.page_allocator, &fixture.shared);
+    var output: [2048]u8 = undefined;
+    const text = try logs.read(&output);
+    try std.testing.expect(std.mem.find(u8, text, "mmap(4194304) failed") != null);
+    try std.testing.expectError(error.NoWorkers, result);
+    try std.testing.expectEqual(before_fds, try descriptorCount());
+    try std.testing.expectEqual(before, try mappedBytes());
+}
+
+test "arena refusal during worker startup releases every mapping" {
+    try inChild(refusedArenaReleasesAllMappings);
+}

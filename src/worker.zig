@@ -251,10 +251,10 @@ pub const Worker = struct {
     /// returns `raw_smp_processor_id()` and the kernel indexes the group with
     /// it. Note what this does NOT establish. Steering reaches the worker
     /// already running on that CPU only if worker *i* is in fact on CPU *i*,
-    /// which needs `affinity on` and no more workers than CPUs — `main`
+    /// which needs `affinity on` and no more workers than CPUs — `Workers`
     /// assigns `cpu = i % ncpu`, so a worker count above `nproc` wraps and the
     /// correspondence breaks. Ordering the group is necessary for steering to
-    /// be correct, not sufficient. `main` attaches the program only behind
+    /// be correct, not sufficient. `Workers` attaches the program only behind
     /// `reuseport_steer cpu`, after checking both; the default keeps the hash.
     ///
     /// Only descriptors move. Every allocation the worker will touch stays in
@@ -309,11 +309,11 @@ pub const Worker = struct {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
         // on CPU i, and `affinity on` is a request rather than a guarantee —
-        // see `sys.pinToCpu`. `main` reads this after the readiness barrier and
+        // see `sys.pinToCpu`. `Workers` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
-        // main exports it even when a later initialization step fails.
+        // `workerMain` (workers.zig) exports it even when a later step fails.
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;
@@ -540,16 +540,36 @@ pub const Worker = struct {
     }
 
     pub fn deinit(self: *Worker) void {
+        self.deinitResources();
+        self.ring.deinit();
+    }
+
+    /// After a failed init, its errdefers have already unwound the ring and
+    /// completed buffer ring. The owner calls this only after joining the
+    /// worker; never touch an absent or already-deinitialized IoUring here.
+    pub fn deinitFailedInit(self: *Worker) void {
+        self.deinitResources();
+    }
+
+    /// Close every listening socket this worker still holds, wherever `init`
+    /// left it: moved into its `Listener`, or still in the row `prepare`
+    /// filled because `init` failed or never ran. Leaves -1 behind, so it is
+    /// safe to call again. The owner calls it for a worker whose `init`
+    /// failed, once that is observed, to take the sockets out of service.
+    pub fn closeListeners(self: *Worker) void {
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
-            l.sel.deinit();
+            l.fd = -1;
         }
-        // Sockets `prepare` bound for a worker whose `init` never took them,
-        // because it failed or never ran.
         for (self.listener_fds) |*fd| {
             if (fd.* >= 0) sys.closeFd(fd.*);
             fd.* = -1;
         }
+    }
+
+    fn deinitResources(self: *Worker) void {
+        self.closeListeners();
+        for (self.listeners) |*l| l.sel.deinit();
         if (self.listeners_mem.len > 0) sys.unmap(self.listeners_mem);
         if (self.buckets_mem.len > 0) sys.unmap(self.buckets_mem);
         if (self.wake_fd >= 0) sys.closeFd(self.wake_fd);
@@ -559,7 +579,6 @@ pub const Worker = struct {
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
         self.br.deinit();
-        self.ring.deinit();
     }
 
     fn perWorkerCap(cfg: *const config.Config) u32 {

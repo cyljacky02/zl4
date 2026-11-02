@@ -65,6 +65,18 @@ adding `--watch` repeats that on each save.
 
 ### Shared-nothing workers
 
+The worker lifecycle owner is `Workers` in `src/workers.zig`:
+`Workers.start` returns after readiness and configured steering. A worker
+whose `init` fails has its listening sockets closed as soon as the readiness
+barrier settles, so a partial start serves from running workers only. On
+error, `start` stops, joins and releases everything it started; a rejection
+after readiness, such as an unmet steering precondition, drains live workers
+as a shutdown does. Shutdown calls `stopAndJoin`, then main joins its
+auxiliary threads, then `finish` releases worker ownership. The borrowed
+`Shared` and stats remain main-owned through that sequence; main also
+retains signals and auxiliaries. Lifecycle tests exercise the same
+`start`/`stopAndJoin`/`finish` seam.
+
 One thread per CPU, pinned, each owning:
 
 * its own `io_uring` submission and completion rings,
@@ -649,7 +661,8 @@ rather than only under external CPU sampling.
 
 | File | Contents |
 |---|---|
-| `src/main.zig` | CLI, startup, worker supervision, signals |
+| `src/main.zig` | CLI, shared state, auxiliaries, signals |
+| `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |
 | `src/udp.zig` | UDP session relay and flow table |
