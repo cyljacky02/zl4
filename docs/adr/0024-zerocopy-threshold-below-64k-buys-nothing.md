@@ -120,10 +120,10 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   before a row ran (it ran no 64 KiB bulk, so the smoke could not show
   the fall against 64 KiB; the note committing it called those shares a
   first look at P1 and not scored, which is why they were not). The cap
-  is in `src/tcp.zig`'s `kick`: a direction has `ZC_SLOTS = 4` zero-copy
-  sends in flight at most, a slot is free only when its notification has
-  arrived, and a chain that finds all four owed is sent copying whatever
-  its size. On a link-bound relay the notification of a send arrives after
+  is in `src/send_pipeline.zig`'s `submit`: a direction has
+  `ZC_SLOTS = 4` zero-copy sends in flight at most, a slot is free only
+  when its notification has arrived, and a chain that finds all four owed
+  is sent copying whatever its size. On a link-bound relay the notification of a send arrives after
   the NIC has transmitted it, behind a full socket send queue; smaller
   eligible sends take the slots more often and hold them for the same
   queue latency, and the large chains that arrive meanwhile — the 450 KB

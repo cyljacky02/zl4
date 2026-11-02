@@ -15,7 +15,7 @@ A relay direction's send side is one module, `SendPipeline` in
 - the free (`freed`).
 
 The worker's two send pieces, the `SendCtx` pool and the usage-report flag,
-are now `send_pipeline.Shared` (`Worker.sends`).
+are now `send_pipeline.PerWorker` (`Worker.sends`).
 
 **Why (#127).** The state was a dozen `Dir` fields, and five functions in
 `tcp.zig` named them, with 35 function-to-field edges between them:
@@ -31,29 +31,36 @@ pipeline drives. A test double would be a second copy of those rules.
 `BufRing.layOut` is instead the part of `init` that follows registration
 and mapping. Over memory a test owns, and never registered, it gives a ring
 that no kernel reads and that runs `BufRing`'s own code. The pipeline's
-tests therefore need no io_uring, and they run on any host.
+tests therefore need no io_uring. Built without the event recorder, whose
+clock is Linux's, they run on any host.
 
 **Decision 2: the pipeline records the send side's evidence.** Each record
 is built where the state it reports changes, so the next zero-copy change
-moves the bookkeeping and its evidence together. `Env` carries the
-connection's identity and the worker's recorder. One completion changes
-`refs` between its records: `send_completed` reads the count before the
-final completion drops its reference, and `notification_released` reads it
-after. So the pipeline takes and drops each send's reference itself, one
-from submission to final completion, and ADR-0006's rule holds as written.
+moves the bookkeeping and its evidence together.
+- **Identity.** `Env` carries the connection's identity and the worker's
+  recorder. `SendPipeline.record` stamps every record about a direction
+  with what each one carries: the connection's identity and reference
+  count, and the pipeline's slot state. The receive side's records go
+  through it too.
+- **References.** One completion changes `refs` between its records:
+  `send_completed` reads the count before the final completion drops its
+  reference, and `notification_released` reads it after. So the pipeline
+  takes and drops each send's reference itself, one from submission to
+  final completion, and ADR-0006's rule holds as written.
 - **What stays the same.** Every record keeps its kind, fields, values and
   order.
-- **The check.** The evidence fixtures in `src/worker.zig` keep their names
-  and assertions.
-  - Most now reach their starting state through the pipeline's events
-    instead of writing its fields.
-  - Two submit their later sends instead of forging them, so they gain one
-    `send_selected` record per send and are re-indexed for it.
-  - Fixtures that forge a completion of a send never submitted, on a slot a
-    submission cannot reach, forge its in-flight state through one helper,
+- **The checks.**
+  - A pipeline test pins the reference count each record carries.
+  - The evidence fixtures in `src/worker.zig` keep their names and
+    assertions. Most now reach their starting state through the pipeline's
+    events instead of writing its fields.
+  - Two of those fixtures submit their later sends instead of forging them,
+    so they gain one `send_selected` record per send and are re-indexed for
+    it.
+  - The others forge a completion that no sequence of events leads to: on a
+    slot a submission would not pick, or carrying bytes the backlog never
+    held. They forge its in-flight send through one helper,
     `forgeInFlight`. The Issue 77 slot-use mask fixtures are among them.
-- **The receive side.** Its records stay in `tcp.zig` and read the slot
-  state from `SendPipeline.snapshot`.
 - **The slot-use mask.** Its hook moved with `zc_bytes`.
 
 **Layout.** `sctx` is 16 bits, and the context pool is capped at 4096 to
@@ -65,10 +72,14 @@ compile-time size test still holds all four sizes.
 - Four notification slots stay the production layout, and
   `-Dexperimental-zc-slots=8` stays experimental (ADR-0026).
 - ADR-0017 and ADR-0018 hold as written.
-- No behaviour, counter or record changes, and nothing is measured.
+- No counter or record changes, and nothing is measured.
+- One ordering moved, and nothing can observe it. `kick` lifted an expired
+  backoff before reserving its SQE, and `submit` lifts it after. Only a
+  failed reservation tells them apart, and that closes the connection.
 
-This is not slot work in AGENTS.md's sense. It moves the slot lifecycle's
-code; it does not change what that code does.
+This is the new issue AGENTS.md asks slot-lifecycle work to start from. It
+carries no precommitted contract because it measures nothing: it moves the
+code, not what the code does.
 
 **Tests.** The pipeline's tests are event sequences at its interface. They
 cover behaviours that had no in-tree test before: the ENOMEM backoff and
@@ -77,4 +88,16 @@ limits with the fallback when no context is free, and slot choice by
 `zc_pending`. They also pin the invariants above: busy until notification,
 `zc_failed` within `zc_pending`, `queued` until notification, the partial
 pin, and the cancel's aux word. Reintroducing any of the defects they guard
-against fails at least one of them.
+against fails at least one of them. The evidence test skips in builds
+without the recorder, as `.github/expected-skips.tsv` lists.
+
+**Verified on writing (2026-11-02).**
+- **Host tests.** The pipeline's tests pass on a Windows host in both
+  layouts, with and without the slot-use mask.
+- **Evidence builds.** In a throwaway copy whose clock read was stubbed for
+  that host, they pass with evidence on too. There, a replay of each modified
+  worker fixture through the pipeline gave the same records at the same
+  indices.
+- **Builds.** Every Linux test artifact compiles in debug and fast.
+- **Not run.** No Linux suite has run on this change, the worker fixtures
+  included: GitHub CI was refused by account billing.

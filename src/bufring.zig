@@ -94,7 +94,7 @@ pub const BufRing = struct {
         count: u16,
         bsize: u32,
     ) void {
-        std.debug.assert(std.math.isPowerOfTwo(count));
+        std.debug.assert(count >= 2 and std.math.isPowerOfTwo(count));
         std.debug.assert(arena.len >= @as(usize, count) * bsize);
         std.debug.assert(meta.len >= metaBytes(count));
         self.ring = ring;

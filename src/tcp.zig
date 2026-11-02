@@ -105,7 +105,7 @@ pub fn sendEnv(w: *Worker, ci: u32, dir: u1) send_pipeline.Env {
     const c = w.conns.at(ci);
     return .{
         .br = &w.br,
-        .shared = &w.sends,
+        .sends = &w.sends,
         .stats = w.stats,
         .refs = &c.refs,
         .connection = ci,
@@ -116,25 +116,15 @@ pub fn sendEnv(w: *Worker, ci: u32, dir: u1) send_pipeline.Env {
 }
 
 /// Evidence for a buffer the receive side takes and gives back itself, which
-/// the send pipeline never owns. It carries the pipeline's slot state, as
-/// every record does.
+/// the send pipeline never owns.
 fn recordReceived(w: *Worker, kind: evidence.Kind, ci: u32, dir: u1, bid: u16, bytes: u32, ownership: evidence.Ownership) void {
     if (!wrk.evidence_enabled) return;
-    const c = w.conns.at(ci);
-    const slots = c.dirs[dir].send.snapshot();
-    _ = w.recordEvidence(.{
+    _ = w.conns.at(ci).dirs[dir].send.record(sendEnv(w, ci, dir), .{
         .kind = kind,
         .buffer_id = bid,
         .payload_bytes = bytes,
         .ownership = ownership,
         .pin_count = w.br.pins[bid],
-        .zc_pin = slots.zc_pin,
-        .connection = ci,
-        .generation = c.gen,
-        .direction = dir,
-        .refs = c.refs,
-        .zc_pending = slots.zc_pending,
-        .zc_failed = slots.zc_failed,
     });
 }
 
@@ -448,23 +438,14 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
 /// Correlation only: buffer_owned/released are the ownership mutations.
 fn recordPausedArrival(w: *Worker, ci: u32, dir: u1, bid: u16, bytes: u32, cqe: linux.io_uring_cqe, pause_sequence: ?u64) void {
     if (!wrk.evidence_enabled) return;
-    const c = w.conns.at(ci);
-    const slots = c.dirs[dir].send.snapshot();
-    _ = w.recordEvidence(.{
+    _ = w.conns.at(ci).dirs[dir].send.record(sendEnv(w, ci, dir), .{
         .kind = .receive_after_pause,
         .buffer_id = bid,
         .payload_bytes = bytes,
         .ownership = .queued,
-        .connection = ci,
-        .generation = c.gen,
-        .direction = dir,
         .cause_sequence = pause_sequence,
         .result = cqe.res,
         .cqe_flags = cqe.flags,
-        .refs = c.refs,
-        .zc_pending = slots.zc_pending,
-        .zc_failed = slots.zc_failed,
-        .zc_pin = slots.zc_pin,
     });
 }
 
@@ -489,19 +470,11 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
             if (after_pause) {
-                const slots = d.send.snapshot();
-                _ = w.recordEvidence(.{
+                _ = d.send.record(sendEnv(w, ci, dir), .{
                     .kind = .receive_after_pause,
-                    .connection = ci,
-                    .generation = c.gen,
-                    .direction = dir,
                     .cause_sequence = pause_sequence,
                     .result = cqe.res,
                     .cqe_flags = cqe.flags,
-                    .refs = c.refs,
-                    .zc_pending = slots.zc_pending,
-                    .zc_failed = slots.zc_failed,
-                    .zc_pin = slots.zc_pin,
                 });
             }
             beginClose(w, ci);
@@ -579,20 +552,12 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
     }
 
     if (after_pause and cqe.res <= 0) {
-        const slots = d.send.snapshot();
-        _ = w.recordEvidence(.{
+        _ = d.send.record(sendEnv(w, ci, dir), .{
             .kind = .receive_after_pause,
             .payload_bytes = null,
-            .connection = ci,
-            .generation = c.gen,
-            .direction = dir,
             .cause_sequence = pause_sequence,
             .result = cqe.res,
             .cqe_flags = cqe.flags,
-            .refs = c.refs,
-            .zc_pending = slots.zc_pending,
-            .zc_failed = slots.zc_failed,
-            .zc_pin = slots.zc_pin,
         });
     }
     // This receive operation is over, so its pause association ends here:
@@ -610,17 +575,7 @@ fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
     if (d.flags.paused) return;
-    const slots = d.send.snapshot();
-    const pause_sequence = w.recordEvidence(.{
-        .kind = .pause_requested,
-        .connection = ci,
-        .generation = c.gen,
-        .direction = dir,
-        .refs = c.refs,
-        .zc_pending = slots.zc_pending,
-        .zc_failed = slots.zc_failed,
-        .zc_pin = slots.zc_pin,
-    });
+    const pause_sequence = d.send.record(sendEnv(w, ci, dir), .{ .kind = .pause_requested });
     if (wrk.evidence_enabled) {
         // Only an armed receive can complete after this pause. Re-pausing the
         // same still-armed operation re-associates it with the newer pause,

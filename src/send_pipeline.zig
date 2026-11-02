@@ -9,7 +9,8 @@
 //!   notification;
 //! - `inFlight`: at teardown, the aux word that cancels the send in flight;
 //! - `freed`: once nothing names the connection, every buffer goes back.
-//! `queued` and `snapshot` are read-only views for the receive side.
+//! The receive side reads `queued` against its bound, and records its own
+//! evidence through `record`. `snapshot` is the slot state records carry.
 //!
 //! The invariants live here, and each was once a defect:
 //! - A slot is busy until its notification, not until its chain empties
@@ -33,18 +34,19 @@
 //! identity and the worker's recorder. A send holds one reference on its
 //! connection from its submission to its final completion (ADR-0006). The
 //! pipeline takes and drops it itself, so every record reads the count as it
-//! stood at that point.
+//! stood at that point. ADR-0028 records both choices.
 
 const std = @import("std");
 const build_options = @import("build_options");
+const sys = @import("sys.zig");
 const bufring = @import("bufring.zig");
 const pool = @import("pool.zig");
 const metrics = @import("metrics.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 
-const linux = std.os.linux;
-const posix = std.posix;
+const linux = sys.linux;
+const posix = sys.posix;
 const BufRing = bufring.BufRing;
 const NILB = bufring.NIL;
 const MSG_NOSIGNAL: u32 = linux.MSG.NOSIGNAL;
@@ -79,7 +81,7 @@ const NO_CTX: u16 = 0xFFFF;
 
 /// The `msghdr` and iovecs of one multi-chunk send, which must stay put
 /// until that send completes. A pipeline borrows one from
-/// `Shared.contexts` for each such send.
+/// `PerWorker.contexts` for each such send.
 pub const SendCtx = struct {
     free_next: u32 = 0,
     gen: u16 = 0,
@@ -87,9 +89,10 @@ pub const SendCtx = struct {
     iov: [MAX_IOV]posix.iovec_const = undefined,
 };
 
-/// The worker's half of every direction's pipeline.
-pub const Shared = struct {
-    /// Scatter/gather contexts, one for each multi-chunk send in flight.
+/// The send state a worker keeps once, for all of its directions' pipelines.
+pub const PerWorker = struct {
+    /// Scatter/gather contexts, one for each multi-chunk send in flight. A
+    /// pipeline holds its index in 16 bits, so there are fewer than `NO_CTX`.
     contexts: pool.Pool(SendCtx) = .{},
     /// Every zero-copy send asks the kernel to report, on its notification,
     /// whether the pages were actually sent zero-copy
@@ -100,13 +103,12 @@ pub const Shared = struct {
     /// nothing (issue #59).
     report_usage: bool = true,
 
-    /// Half the buffer count, between 64 and 4096 contexts. The cap keeps
-    /// every index below `NO_CTX`, so a pipeline holds one in 16 bits.
-    pub fn init(self: *Shared, buffers: u32) !void {
+    /// Half the buffer count, between 64 and 4096 contexts.
+    pub fn init(self: *PerWorker, buffers: u32) !void {
         try self.contexts.init(@min(4096, @max(64, buffers / 2)));
     }
 
-    pub fn deinit(self: *Shared) void {
+    pub fn deinit(self: *PerWorker) void {
         self.contexts.deinit();
     }
 };
@@ -114,7 +116,7 @@ pub const Shared = struct {
 /// What a pipeline needs of its worker and its connection for one event.
 pub const Env = struct {
     br: *BufRing,
-    shared: *Shared,
+    sends: *PerWorker,
     stats: *metrics.Stats,
     /// The connection's reference count (ADR-0006): a send holds one from
     /// its submission to its final completion.
@@ -190,7 +192,7 @@ pub const SendPipeline = struct {
     /// must not count in `zc_copied`. Always a subset of `zc_pending`.
     zc_failed: u8 = 0,
     /// Scatter/gather context borrowed for a multi-chunk send. 16 bits, not
-    /// a pool's 32, keep `tcp.Conn` at its asserted size; `Shared.init` caps
+    /// a pool's 32, keep `tcp.Conn` at its asserted size; `PerWorker.init` caps
     /// the pool to fit.
     sctx: u16 = NO_CTX,
     /// Payload bytes this direction holds: the unsent backlog, and whole
@@ -291,8 +293,8 @@ pub const SendPipeline = struct {
         var multi = false;
         var send_size = total;
         if (count > 1) {
-            if (env.shared.contexts.alloc()) |sc| {
-                const ctx = env.shared.contexts.at(sc);
+            if (env.sends.contexts.alloc()) |sc| {
+                const ctx = env.sends.contexts.at(sc);
                 var i: usize = 0;
                 var bb = self.head;
                 while (i < count) : (i += 1) {
@@ -339,7 +341,7 @@ pub const SendPipeline = struct {
             // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
             // flag with EINVAL and `completed` drops it for the worker, after
             // which `zc_unreported` counts the sends that could not ask.
-            if (env.shared.report_usage) {
+            if (env.sends.report_usage) {
                 s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
                 self.flags.zc_reported = true;
             } else env.stats.zc_unreported.inc();
@@ -352,7 +354,7 @@ pub const SendPipeline = struct {
         self.send_aux = slot;
         self.flags.send_busy = true;
         env.refs.* += 1;
-        self.record(env, .{
+        _ = self.record(env, .{
             .kind = .send_selected,
             .opcode = if (slot != COPYING)
                 (if (multi) .sendmsg_zc else .send_zc)
@@ -383,31 +385,12 @@ pub const SendPipeline = struct {
     /// every buffer goes back to the ring. Safe now, and only now: none can
     /// still be under kernel control.
     pub fn freed(self: *SendPipeline, env: Env) void {
-        if (self.head != NILB) {
-            var b = self.head;
-            var bytes: u64 = 0;
-            var any_deferred = false;
-            while (b != NILB) {
-                const next = env.br.next[b];
-                const len = env.br.len[b];
-                const deferred = env.br.pins[b] != 0;
-                any_deferred = any_deferred or deferred;
-                bytes += len;
-                env.br.release(b);
-                self.recordBuffer(env, if (deferred) .buffer_release_deferred else .buffer_released, b, len, if (deferred) .partial_prefix else .ring, if (deferred) self.partialPrefixBytes(b) else null, null);
-                b = next;
-            }
-            // Sum the walk rather than reporting `queued`: `queued` is the
-            // unsent remainder, so on a chain with a partly-sent head it is
-            // smaller than the payload the chain actually holds. Every other
-            // `chain_released` site reports the whole-chain sum, and a
-            // consumer aggregating the field cannot tell the two apart.
-            self.record(env, .{
-                .kind = .chain_released,
-                .whole_chain_bytes = @intCast(bytes),
-                .ownership = if (any_deferred) .partial_prefix else .ring,
-            });
-        }
+        // `releaseChain` reports the backlog's whole-chain sum, not `queued`:
+        // `queued` is the unsent remainder, so on a chain with a partly-sent
+        // head it is smaller than the payload the chain actually holds.
+        // Every other `chain_released` site reports the whole-chain sum, and
+        // a consumer aggregating the field cannot tell the two apart.
+        if (self.head != NILB) _ = self.releaseChain(env, null, self.head);
         self.head = NILB;
         self.tail = NILB;
         for (&self.zc) |*h| {
@@ -426,7 +409,7 @@ pub const SendPipeline = struct {
             p.* = NILB;
         }
         if (self.sctx != NO_CTX) {
-            env.shared.contexts.free(self.sctx);
+            env.sends.contexts.free(self.sctx);
             self.sctx = NO_CTX;
         }
     }
@@ -441,7 +424,7 @@ pub const SendPipeline = struct {
             (if (self.zc[slot] != NILB) self.zc[slot] else if (self.zc_pin[slot] != NILB) self.zc_pin[slot] else null)
         else
             null;
-        if (evidence_enabled) self.record(env, .{
+        if (evidence_enabled) _ = self.record(env, .{
             .kind = .notification_completed,
             .buffer_id = notification_buffer,
             .whole_chain_bytes = if (slot < ZC_SLOTS and self.zc[slot] != NILB) chainBytes(env.br, self.zc[slot]) else null,
@@ -492,7 +475,7 @@ pub const SendPipeline = struct {
         // is owed on the direction.
         if (!failed) self.flags.zc_backoff = false;
         if (!hasMore(cqe)) env.refs.* -= 1;
-        self.record(env, .{
+        _ = self.record(env, .{
             .kind = .notification_released,
             .buffer_id = notification_buffer,
             .slot = if (slot < ZC_SLOTS) @intCast(slot) else null,
@@ -507,7 +490,7 @@ pub const SendPipeline = struct {
 
     /// First completion of a send: its byte count, or its error.
     fn sent(self: *SendPipeline, env: Env, slot: u16, cqe: linux.io_uring_cqe) Next {
-        if (evidence_enabled) self.record(env, .{
+        if (evidence_enabled) _ = self.record(env, .{
             .kind = .send_completed,
             .payload_bytes = if (cqe.res >= 0) @intCast(cqe.res) else null,
             .buffer_id = if (self.head != NILB) self.head else null,
@@ -524,7 +507,7 @@ pub const SendPipeline = struct {
 
         self.flags.send_busy = false;
         if (self.sctx != NO_CTX) {
-            env.shared.contexts.free(self.sctx);
+            env.sends.contexts.free(self.sctx);
             self.sctx = NO_CTX;
         }
 
@@ -543,7 +526,7 @@ pub const SendPipeline = struct {
             if (slot < ZC_SLOTS and more and cqe.res > 0) env.stats.zc_slot_used.set(@intCast(slot));
         }
         const hold: ?u16 = if (slot < ZC_SLOTS and more) slot else null;
-        held(env).add(self.consume(env, @intCast(cqe.res), hold));
+        zcHeld(env).add(self.consume(env, @intCast(cqe.res), hold));
         return .sent;
     }
 
@@ -569,8 +552,8 @@ pub const SendPipeline = struct {
                 // (issue #59). An EINVAL on a send without the flag is
                 // genuine.
                 if (slot < ZC_SLOTS and self.flags.zc_reported) {
-                    if (!env.shared.report_usage) return .retry;
-                    env.shared.report_usage = false;
+                    if (!env.sends.report_usage) return .retry;
+                    env.sends.report_usage = false;
                     return .downgraded;
                 }
                 return .{ .failed = .INVAL };
@@ -637,9 +620,7 @@ pub const SendPipeline = struct {
                     parked += avail;
                 } else {
                     self.queued -= avail;
-                    const deferred = env.br.pins[b] != 0;
-                    env.br.release(b);
-                    self.recordBuffer(env, if (deferred) .buffer_release_deferred else .buffer_released, b, avail, if (deferred) .partial_prefix else .ring, if (deferred) self.partialPrefixBytes(b) else null, null);
+                    _ = self.releaseBuffer(env, b, avail, null);
                 }
             } else {
                 // A zero-copy send that ends inside a buffer leaves its sent
@@ -666,30 +647,45 @@ pub const SendPipeline = struct {
         return parked;
     }
 
-    /// Release a slot's parked chain with per-buffer release evidence, and
-    /// settle the direction's hold gauge. Returns the payload bytes it held.
+    /// Release a slot's parked chain and settle the direction's hold gauge.
+    /// Returns the payload bytes it held.
     fn releaseHeldChain(self: *SendPipeline, env: Env, slot: ?u16, head: u16) u64 {
+        const bytes = self.releaseChain(env, slot, head);
+        zcHeld(env).add(-@as(i64, @intCast(bytes)));
+        return bytes;
+    }
+
+    /// Release a whole chain, buffer by buffer, and record it as one
+    /// `chain_released`. Returns the payload bytes it held: the walk consumes
+    /// the links that could count them afterwards.
+    fn releaseChain(self: *SendPipeline, env: Env, slot: ?u16, head: u16) u64 {
         var b = head;
         var bytes: u64 = 0;
         var any_deferred = false;
         while (b != NILB) {
             const next = env.br.next[b];
             const len = env.br.len[b];
-            const deferred = env.br.pins[b] != 0;
-            any_deferred = any_deferred or deferred;
+            if (self.releaseBuffer(env, b, len, slot)) any_deferred = true;
             bytes += len;
-            env.br.release(b);
-            self.recordBuffer(env, if (deferred) .buffer_release_deferred else .buffer_released, b, len, if (deferred) .partial_prefix else .ring, if (deferred) self.partialPrefixBytes(b) else null, slot);
             b = next;
         }
-        held(env).add(-@as(i64, @intCast(bytes)));
-        self.record(env, .{
+        _ = self.record(env, .{
             .kind = .chain_released,
             .whole_chain_bytes = @intCast(bytes),
             .ownership = if (any_deferred) .partial_prefix else .ring,
             .slot = if (slot) |s| @intCast(s) else null,
         });
         return bytes;
+    }
+
+    /// Give buffer `b`, holding `len` payload bytes, back to the ring; or,
+    /// while a partial send's prefix still pins it, leave that to the last
+    /// unpin. Records which, and returns whether the release was deferred.
+    fn releaseBuffer(self: *const SendPipeline, env: Env, b: u16, len: u32, slot: ?u16) bool {
+        const deferred = env.br.pins[b] != 0;
+        env.br.release(b);
+        self.recordBuffer(env, if (deferred) .buffer_release_deferred else .buffer_released, b, len, if (deferred) .partial_prefix else .ring, if (deferred) self.partialPrefixBytes(b) else null, slot);
+        return deferred;
     }
 
     fn pinMask(self: *const SendPipeline) u8 {
@@ -738,7 +734,7 @@ pub const SendPipeline = struct {
         slot: ?u16,
     ) void {
         if (!evidence_enabled) return;
-        self.record(env, .{
+        _ = self.record(env, .{
             .kind = kind,
             .buffer_id = bid,
             .payload_bytes = bytes,
@@ -749,10 +745,13 @@ pub const SendPipeline = struct {
         });
     }
 
-    /// Stamp `event` with the connection's identity and reference count and
-    /// this pipeline's slot state, and record it.
-    fn record(self: *const SendPipeline, env: Env, event: evidence.Event) void {
-        if (!evidence_enabled) return;
+    /// Record `event`, about this pipeline's direction, stamped with what
+    /// every such record carries: the connection's identity and reference
+    /// count, and this pipeline's slot state. The relay's receive side
+    /// records through here too. Returns the record's sequence if it was
+    /// kept; a build without evidence records nothing.
+    pub fn record(self: *const SendPipeline, env: Env, event: evidence.Event) ?u64 {
+        if (!evidence_enabled) return null;
         var stamped = event;
         stamped.connection = env.connection;
         stamped.generation = env.generation;
@@ -761,13 +760,13 @@ pub const SendPipeline = struct {
         stamped.zc_pending = self.zc_pending;
         stamped.zc_failed = self.zc_failed;
         stamped.zc_pin = self.pinMask();
-        _ = env.trace.record(stamped);
+        return env.trace.record(stamped);
     }
 };
 
 /// The direction's zero-copy hold gauge: 0 is client→upstream
 /// (`zc_held_up`). Semantics on the field docs in metrics.zig.
-fn held(env: Env) *metrics.Gauge {
+fn zcHeld(env: Env) *metrics.Gauge {
     return if (env.direction == 0) &env.stats.zc_held_up else &env.stats.zc_held_down;
 }
 
@@ -812,7 +811,7 @@ fn Fixture(comptime count: u16, comptime bsize: u32) type {
         meta: [BufRing.metaBytes(count)]u8 align(page) = undefined,
         contexts: [4]SendCtx = undefined,
         br: BufRing = .{},
-        shared: Shared = .{},
+        sends: PerWorker = .{},
         stats: metrics.Stats = .{},
         refs: u16 = 0,
         trace: if (evidence_enabled) evidence_linux.Trace else void = if (evidence_enabled) .{} else {},
@@ -827,7 +826,7 @@ fn Fixture(comptime count: u16, comptime bsize: u32) type {
             const f = try testing.allocator.create(Self);
             f.* = .{};
             f.br.layOut(@ptrCast(&f.entries), &f.arena, &f.meta, count, bsize);
-            f.shared.contexts.initBuffer(&f.contexts);
+            f.sends.contexts.initBuffer(&f.contexts);
             f.seen = f.publishedTo();
             return f;
         }
@@ -839,11 +838,11 @@ fn Fixture(comptime count: u16, comptime bsize: u32) type {
         fn env(f: *Self, dir: u1) Env {
             return .{
                 .br = &f.br,
-                .shared = &f.shared,
+                .sends = &f.sends,
                 .stats = &f.stats,
                 .refs = &f.refs,
-                .connection = 0,
-                .generation = 0,
+                .connection = 7,
+                .generation = 3,
                 .direction = dir,
                 .trace = if (evidence_enabled) &f.trace else {},
             };
@@ -941,6 +940,56 @@ test "a backlog below the zero-copy threshold goes out as one copying send, rele
     try testing.expectEqual(@as(?u16, null), p.inFlight());
     try testing.expectEqual(@as(u64, 0), f.stats.zerocopy_sends.get());
     try testing.expectEqual(@as(u64, 0), f.stats.zc_no_slot.get());
+}
+
+test "every record of a send carries its connection and the references it held at that step" {
+    if (!evidence_enabled) return error.SkipZigTest;
+    const f = try Fixture(32, 256).create();
+    defer f.destroy();
+    var storage: [16]evidence.Record = undefined;
+    f.trace.recorder = evidence.Recorder.init(0, &storage);
+    var p: SendPipeline = .{};
+
+    _ = f.receive(&p, 1, 64);
+    _ = f.send(&p, 1, 64);
+    _ = f.complete(&p, 1, 0, 64, MORE);
+    _ = f.complete(&p, 1, 0, 0, NOTIF);
+    _ = f.receive(&p, 1, 10);
+    _ = f.send(&p, 1, 4096);
+    _ = f.complete(&p, 1, COPYING, 10, 0);
+
+    // A send holds one reference from its submission to its final
+    // completion: that completion's own record still counts it, and what
+    // the completion releases does not.
+    const expected = [_]struct { evidence.Kind, u16 }{
+        .{ .buffer_owned, 0 },
+        .{ .send_selected, 1 },
+        .{ .send_completed, 1 },
+        .{ .buffer_owned, 1 },
+        .{ .notification_completed, 1 },
+        .{ .buffer_released, 1 },
+        .{ .chain_released, 1 },
+        .{ .notification_released, 0 },
+        .{ .buffer_owned, 0 },
+        .{ .send_selected, 1 },
+        .{ .send_completed, 1 },
+        .{ .buffer_released, 0 },
+    };
+    const records = f.trace.recorder.records();
+    try testing.expectEqual(expected.len, records.len);
+    for (expected, records) |want, got| {
+        try testing.expectEqual(want[0], got.event.kind);
+        try testing.expectEqual(@as(?u16, want[1]), got.event.refs);
+        try testing.expectEqual(@as(?u32, 7), got.event.connection);
+        try testing.expectEqual(@as(?u16, 3), got.event.generation);
+        try testing.expectEqual(@as(?u1, 1), got.event.direction);
+    }
+    // The parked buffer's record sees its slot owed, and the release
+    // record sees the slot free again.
+    try testing.expectEqual(evidence.Ownership.zc_held, records[3].event.ownership.?);
+    try testing.expectEqual(@as(?u8, 1), records[3].event.zc_pending);
+    try testing.expectEqual(@as(?u8, 0), records[7].event.zc_pending);
+    try testing.expect(f.trace.recorder.summary().loss_free);
 }
 
 test "a zero-copy send holds its bytes and its reference until its notification" {
@@ -1080,10 +1129,10 @@ test "a send coalesces at most 16 buffers, in one SENDMSG with a borrowed contex
     try testing.expectEqual(linux.IORING_OP.SENDMSG, first.opcode);
     try testing.expectEqual(@as(usize, 16), first.chunks);
     try testing.expectEqual(@as(usize, 160), first.bytes);
-    try testing.expectEqual(@as(u32, 1), f.shared.contexts.live);
+    try testing.expectEqual(@as(u32, 1), f.sends.contexts.live);
     try testing.expectEqual(Next.sent, f.complete(&p, 0, COPYING, 160, 0));
     try testing.expectEqualSlices(u16, bids[0..16], f.released());
-    try testing.expectEqual(@as(u32, 0), f.shared.contexts.live);
+    try testing.expectEqual(@as(u32, 0), f.sends.contexts.live);
 
     // The seventeenth waited; two more join it in a zero-copy SENDMSG.
     for (bids[17..19]) |*bid| bid.* = f.receive(&p, 0, 10);
@@ -1093,14 +1142,14 @@ test "a send coalesces at most 16 buffers, in one SENDMSG with a borrowed contex
     try testing.expectEqual(@as(usize, 3), next.chunks);
     try testing.expectEqual(@as(usize, 30), next.bytes);
     try testing.expectEqual(Next.sent, f.complete(&p, 0, 0, 30, MORE));
-    try testing.expectEqual(@as(u32, 0), f.shared.contexts.live);
+    try testing.expectEqual(@as(u32, 0), f.sends.contexts.live);
 }
 
 test "with every scatter/gather context borrowed, a send carries the head buffer alone" {
     const f = try Fixture(32, 256).create();
     defer f.destroy();
     var p: SendPipeline = .{};
-    while (f.shared.contexts.alloc()) |_| {}
+    while (f.sends.contexts.alloc()) |_| {}
     const b = f.receive(&p, 0, 10);
     _ = f.receive(&p, 0, 10);
 
@@ -1208,7 +1257,7 @@ test "EINVAL on a send that asked for usage reports stops the worker asking, and
     const b = f.send(&down, 1, 64);
     try testing.expect(a.reports_usage and b.reports_usage);
     try testing.expectEqual(Next.downgraded, f.complete(&up, 0, a.aux, errno(.INVAL), 0));
-    try testing.expect(!f.shared.report_usage);
+    try testing.expect(!f.sends.report_usage);
     // The worker has said so already; the other refusal is just retried.
     try testing.expectEqual(Next.retry, f.complete(&down, 1, b.aux, errno(.INVAL), 0));
     try testing.expectEqual(Status.ready, up.status());

@@ -5,6 +5,7 @@
 # the expected set". A change that adds, removes or renames such a test
 # updates this file.
 test-zc-slots-4-evidence-0	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-4-evidence-0	send_pipeline.test.every record of a send carries its connection and the references it held at that step
 test-zc-slots-4-evidence-0	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
 test-zc-slots-4-evidence-0	worker.test.a copied batch holds every buffer it names before dispatch retires them
 test-zc-slots-4-evidence-0	worker.test.closing paused receives retain per-buffer arrival evidence before release
@@ -27,6 +28,7 @@ test-zc-slots-4-evidence-0	worker.test.setup seam modern and basic queues are ma
 test-zc-slots-4-evidence-0	worker.test.stale notification completion is classified without dereferencing the freed connection
 test-zc-slots-4-evidence-0	worker.test.stale receive buffer cleanup retains the old generation and signed error result
 test-zc-slots-4-evidence-256	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-4-slot-mask	send_pipeline.test.every record of a send carries its connection and the references it held at that step
 test-zc-slots-4-slot-mask	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
 test-zc-slots-4-slot-mask	worker.test.a copied batch holds every buffer it names before dispatch retires them
 test-zc-slots-4-slot-mask	worker.test.closing paused receives retain per-buffer arrival evidence before release
@@ -49,6 +51,7 @@ test-zc-slots-4-slot-mask	worker.test.setup seam modern and basic queues are map
 test-zc-slots-4-slot-mask	worker.test.stale notification completion is classified without dereferencing the freed connection
 test-zc-slots-4-slot-mask	worker.test.stale receive buffer cleanup retains the old generation and signed error result
 test-zc-slots-8-evidence-0	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-8-evidence-0	send_pipeline.test.every record of a send carries its connection and the references it held at that step
 test-zc-slots-8-evidence-0	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
 test-zc-slots-8-evidence-0	worker.test.a copied batch holds every buffer it names before dispatch retires them
 test-zc-slots-8-evidence-0	worker.test.closing paused receives retain per-buffer arrival evidence before release
@@ -71,6 +74,7 @@ test-zc-slots-8-evidence-0	worker.test.setup seam modern and basic queues are ma
 test-zc-slots-8-evidence-0	worker.test.stale notification completion is classified without dereferencing the freed connection
 test-zc-slots-8-evidence-0	worker.test.stale receive buffer cleanup retains the old generation and signed error result
 test-zc-slots-8-evidence-256	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-8-slot-mask	send_pipeline.test.every record of a send carries its connection and the references it held at that step
 test-zc-slots-8-slot-mask	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
 test-zc-slots-8-slot-mask	worker.test.a copied batch holds every buffer it names before dispatch retires them
 test-zc-slots-8-slot-mask	worker.test.closing paused receives retain per-buffer arrival evidence before release

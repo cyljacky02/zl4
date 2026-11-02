@@ -178,7 +178,7 @@ pub const Worker = struct {
     sessions: pool.Pool(udp.Session) = .{},
     /// What every direction's send pipeline shares: scatter/gather contexts
     /// and whether the kernel accepts usage reporting.
-    sends: send_pipeline.Shared = .{},
+    sends: send_pipeline.PerWorker = .{},
 
     conn_wheel: pool.Wheel(tcp.Conn) = .{},
     sess_wheel: pool.Wheel(udp.Session) = .{},
@@ -1324,9 +1324,9 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
 }
 
 /// A send in flight on `dir` under aux word `aux`, as `tcp.kick` would have
-/// left it, for fixtures that forge a completion of a send they never
-/// submitted. A submission picks the first free slot, so it cannot reach
-/// every slot these fixtures name.
+/// left it, for fixtures whose forged completion no sequence of the
+/// pipeline's events leads to: on a slot a submission would not pick, or
+/// carrying bytes the backlog never held.
 fn forgeInFlight(c: *tcp.Conn, dir: u1, aux: u16) void {
     c.dirs[dir].send.flags.send_busy = true;
     c.dirs[dir].send.send_aux = aux;
@@ -1566,7 +1566,7 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
 
     // A copying send drains the suffix, but both earlier prefixes still pin it.
     try std.testing.expectEqual(send_pipeline.COPYING, p.submit(env, &sqe, 1, 96));
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF }).pack();
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = send_pipeline.COPYING }).pack();
     cqe.res = 80;
     cqe.flags = 0;
     w.dispatch(cqe);
@@ -1985,7 +1985,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     w.dispatch(cqe);
     try std.testing.expect(c.dirs[1].flags.paused);
 
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .dir = 1, .aux = 0xFFFF }).pack();
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .dir = 1, .aux = send_pipeline.COPYING }).pack();
     cqe.flags = 0;
     w.dispatch(cqe);
     try std.testing.expect(!c.dirs[1].flags.paused);
