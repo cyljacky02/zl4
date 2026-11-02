@@ -112,6 +112,17 @@ EOF
         '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
       diagnostic='in All suites, 8 and 4'
       ;;
+    diagnostic-preamble)
+      # Exact shape retained in CI run 41376816200: diagnostic headings
+      # precede, and are not part of, the completed Build Summary section.
+      {
+        printf '%s\n' 'test' '+- run test test-zc-slots-4-slot-mask w' \
+          '[error] a test intentionally printed a diagnostic' \
+          'failed command: ./.zig-cache/o/example/test --listen=-' ''
+        cat "$dir/all-suites.log"
+      } > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      ;;
     malformed-result) diagnostic='in All suites, 8 and 3' ;;
     unused-allowance) diagnostic='but no suite ran it' ;;
     default-cache) mv "$cache" "$root/.zig-cache" ;;
@@ -124,6 +135,18 @@ EOF
       echo 'Build Summary: no test results' > "$dir/all-suites.log"
       rm "$cache/o/a/test" "$cache/o/b/test-zc-slots-8"
       : > "$root/expected.tsv"
+      diagnostic='::error::no recognised suites in All suites log'
+      before_replay=1
+      ;;
+    missing-summary-header)
+      grep -v '^Build Summary:' "$dir/all-suites.log" > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      diagnostic='::error::no recognised suites in All suites log'
+      before_replay=1
+      ;;
+    diagnostic-only-summary)
+      printf '%s\n' 'test' '+- run test test-zc-slots-4-slot-mask w' \
+        '[error] a test intentionally printed a diagnostic' > "$dir/all-suites.log"
       diagnostic='::error::no recognised suites in All suites log'
       before_replay=1
       ;;
@@ -247,6 +270,9 @@ base_log | case_ skipped-differ 1 6.12.115
 base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malformed-result 1 6.12.115
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
+base_log | case_ diagnostic-preamble 0 6.12.115
+base_log | case_ missing-summary-header 1 6.12.115
+base_log | case_ diagnostic-only-summary 1 6.12.115
 base_log | case_ relative-artifacts 0 6.12.115
 base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
