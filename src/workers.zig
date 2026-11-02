@@ -658,6 +658,38 @@ test "the owner releases a live worker without io_uring_register on its ring" {
     try inChild(ownerReleasesWithoutRegistering);
 }
 
+/// The owner's arrays, in memory the process maps already, so that
+/// `mappedBytes` sees only what the worker maps.
+var owner_memory: [64 * 1024]u8 = undefined;
+
+fn joinedWorkerLeavesOwnerItsEventfd() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var owner = std.heap.FixedBufferAllocator.init(&owner_memory);
+    const before = try descriptorCount();
+    const before_mapped = try mappedBytes();
+    const owned = try Workers.start(owner.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    owned.stopAndJoin();
+    // The worker released what it made before it was joined: its ring, its
+    // buffer ring, its tables and its sockets. What is left is what the
+    // owner made before the handover, the eventfd stopAndJoin posted to.
+    try std.testing.expectEqual(before + 1, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+    _ = owned.finish();
+    finished = true;
+    try std.testing.expectEqual(before, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+}
+
+test "a joined worker leaves the owner only its eventfd" {
+    try inChild(joinedWorkerLeavesOwnerItsEventfd);
+}
+
 fn rejectedSteeringReleasesWorkers() !void {
     var fixture: TestFixture = undefined;
     try fixture.init();
