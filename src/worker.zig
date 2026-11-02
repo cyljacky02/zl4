@@ -1351,7 +1351,8 @@ test "dispatch emits connection-free evidence before recycling the connection" {
 
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 37, .state = .closing, .refs = 1 };
+    c.* = .{ .gen = 37, .state = .closing };
+    try submitStandIn(&w, c, .{ .op = .tcp_close, .idx = @intCast(ci), .gen = 37 });
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1457,10 +1458,11 @@ test "dispatch emits a TCP send completion for its exact slot" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 21, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 21, .lid = 0, .state = .active };
     c.dirs[1].flags.send_busy = true;
     const slot = tcp.ZC_SLOTS - 1;
     c.dirs[1].send_aux = slot;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 21, .aux = slot });
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1478,7 +1480,7 @@ test "dispatch emits a TCP send completion for its exact slot" {
     try std.testing.expectEqual(@as(?u8, slot), records[1].event.slot);
     try std.testing.expectEqual(@as(?i32, -125), records[1].event.result);
 
-    c.refs = 1;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot });
     c.dirs[1].flags.send_busy = true;
     var success = std.mem.zeroes(linux.io_uring_cqe);
     success.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
@@ -1507,7 +1509,8 @@ test "dispatch records notification completion and release separately" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 29, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 29, .lid = 0, .state = .active };
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = 29, .aux = 0 });
     w.br.take(0, 0, 128);
     w.br.take(1, 0, 64);
     w.br.off[1] = 32;
@@ -1568,7 +1571,8 @@ test "dispatch records full-buffer ownership in the zero-copy chain" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 30, .lid = 0, .state = .closing, .refs = 1 };
+    c.* = .{ .gen = 30, .lid = 0, .state = .closing };
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = 30, .aux = 0 });
     w.br.take(4, 0, 128);
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [4]evidence.Record = undefined;
@@ -1607,7 +1611,8 @@ test "dispatch records the buffer and partial prefix pinned by a send" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 31, .lid = 0, .state = .closing, .refs = 1 };
+    c.* = .{ .gen = 31, .lid = 0, .state = .closing };
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = 31, .aux = 0 });
     w.br.take(4, 0, 128);
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [4]evidence.Record = undefined;
@@ -1647,7 +1652,8 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 32, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 32, .lid = 0, .state = .active };
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = 32, .aux = 0 });
     w.br.take(4, 0, 128);
     c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
     var storage: [24]evidence.Record = undefined;
@@ -1658,14 +1664,14 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     cqe.res = 32;
     cqe.flags = linux.IORING_CQE_F_MORE;
     w.dispatch(cqe);
-    c.refs += 1;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 });
     c.dirs[0].flags.send_busy = true;
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
     cqe.res = 16;
     w.dispatch(cqe);
 
     // A copying send drains the suffix, but both earlier prefixes still pin it.
-    c.refs += 1;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF });
     c.dirs[0].flags.send_busy = true;
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF }).pack();
     cqe.res = 80;
@@ -1723,7 +1729,8 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         w.listeners = &listeners;
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
-        c.* = .{ .gen = 34, .lid = 0, .state = .active, .refs = 1 };
+        c.* = .{ .gen = 34, .lid = 0, .state = .active };
+        try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = 34, .aux = 0 });
         w.br.take(4, 0, 128);
         c.dirs[0] = .{ .head = 4, .tail = 4, .queued = 128, .flags = .{ .send_busy = true } };
         var storage: [24]evidence.Record = undefined;
@@ -1734,7 +1741,7 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         cqe.res = 32;
         cqe.flags = linux.IORING_CQE_F_MORE;
         w.dispatch(cqe);
-        c.refs += 1;
+        try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 });
         c.dirs[0].flags.send_busy = true;
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
         cqe.res = 96;
@@ -1825,7 +1832,7 @@ test "stale receive buffer cleanup retains the old generation and signed error r
         try w.conns.init(1);
         defer w.conns.deinit();
         const ci = w.conns.alloc().?;
-        w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+        w.conns.at(ci).* = .{ .gen = 38, .state = .active };
         var storage: [3]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1885,7 +1892,7 @@ test "a copied batch holds every buffer it names before dispatch retires them" {
     try w.conns.init(1);
     defer w.conns.deinit();
     const ci = w.conns.alloc().?;
-    w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+    w.conns.at(ci).* = .{ .gen = 38, .state = .active };
     var storage: [8]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1948,7 +1955,11 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 39, .lid = 0, .state = .active, .refs = 3 };
+    c.* = .{ .gen = 39, .lid = 0, .state = .active };
+    // The receive, and the two sends whose notifications slots 0 and 1 owe.
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 39 });
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 39, .aux = 0 });
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 39, .aux = 1 });
     w.br.take(4, 0, 128);
     w.br.off[4] = 32;
     w.br.len[4] = 96;
@@ -2066,8 +2077,10 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     // Forged completions exercise the real dispatch path. The source socket
     // permits actual rearm SQE preparation; no receive is submitted to Linux.
     // The absent destination prevents kick from submitting another send.
-    c.* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 2, .fd_u = source };
+    c.* = .{ .gen = 41, .lid = 0, .state = .active, .fd_u = source };
     c.dirs[1].flags = .{ .recv_armed = true, .send_busy = true };
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 41 });
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 41, .aux = 0xFFFF });
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
     const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
@@ -2157,8 +2170,11 @@ test "closing paused receives retain per-buffer arrival evidence before release"
         defer w.conns.deinit();
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
-        c.* = .{ .gen = 4, .state = .closing, .refs = 2 };
+        c.* = .{ .gen = 4, .state = .closing };
         c.dirs[0].flags = .{ .paused = true, .recv_armed = true };
+        // Closing: its receive is still armed, and a close is in flight.
+        try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 4 });
+        try submitStandIn(&w, c, .{ .op = .tcp_close, .idx = @intCast(ci), .gen = 4 });
         var storage: [16]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
         const pause = w.recordEvidence(.{ .kind = .pause_requested, .connection = ci, .generation = c.gen, .direction = 0 }).?;
@@ -2204,8 +2220,9 @@ test "dispatch classifies a receive completion that arrives after pause" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 33, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 33, .lid = 0, .state = .active };
     c.dirs[1].flags.recv_armed = true;
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 33 });
     c.dirs[1].flags.paused = true;
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -2356,13 +2373,15 @@ test "accept out of descriptors waits for the tick and warns once an episode" {
 // Issue 77 NIC payoff contract §3 part 4 and §5: the slot-use mask in the
 // sitting's own build (event recorder off, mask on), in both layouts. Every
 // completion goes through `dispatch`, the path a real CQE takes.
-fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) void {
+fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) !void {
     const c = w.conns.at(ci);
-    c.refs = 1;
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot };
+    // A notification answers an earlier send, not a submission of its own.
+    if (flags & linux.IORING_CQE_F_NOTIF == 0) try submitStandIn(w, c, send);
     c.dirs[dir].flags.send_busy = true;
     c.dirs[dir].send_aux = slot;
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot }).pack();
+    cqe.user_data = send.pack();
     cqe.res = res;
     cqe.flags = flags;
     w.dispatch(cqe);
@@ -2384,19 +2403,19 @@ test "slot-use mask records each zero-copy slot whose data completion owes a not
     var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
-    w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 1 };
+    w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active };
 
     const last: u16 = tcp.ZC_SLOTS - 1;
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
     // The layout's last slot, as SENDMSG_ZC or SEND_ZC would complete it.
-    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
     // The other direction ORs into the same worker mask.
-    dispatchSlotMaskSend(&w, ci, 0, 0, 4096, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 0, 0, 4096, linux.IORING_CQE_F_MORE);
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual((@as(u64, 1) << @intCast(last)) | 1, stats.zc_slot_used.get());
     // Every compiled slot used: exactly the layout's bits, none beyond.
     var slot: u16 = 0;
-    while (slot < tcp.ZC_SLOTS) : (slot += 1) dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
+    while (slot < tcp.ZC_SLOTS) : (slot += 1) try dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
     try std.testing.expectEqual(@as(u64, 64 + 4096) + tcp.ZC_SLOTS, stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) {
         const layout: u64 = (@as(u64, 1) << tcp.ZC_SLOTS) - 1;
@@ -2423,26 +2442,26 @@ test "slot-use mask ignores copying sends, errors, empty and notification-free c
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 43, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 43, .lid = 0, .state = .active };
     const last: u16 = tcp.ZC_SLOTS - 1;
 
     // A copying send (no slot) moved bytes but used no slot.
-    dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
+    try dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
     // A zero-copy completion without F_MORE owes no notification.
-    dispatchSlotMaskSend(&w, ci, 0, last, 4096, 0);
+    try dispatchSlotMaskSend(&w, ci, 0, last, 4096, 0);
     // Zero bytes prove nothing, notification owed or not.
-    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
     // An error that still owes its notification is not a send.
-    dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
     try std.testing.expect(c.dirs[1].zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
     // The notification itself releases the slot without marking it.
-    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
     try std.testing.expectEqual(@as(u8, 0), c.dirs[1].zc_pending);
     // Of those, only the zero-copy completion without F_MORE counted bytes.
     try std.testing.expectEqual(@as(u64, 4096), stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
     // Sanity: the same harness does record a real use.
-    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
     try std.testing.expectEqual(@as(u64, 4096 + 64), stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) {
         try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
@@ -2566,6 +2585,16 @@ const Fixture = struct {
         fx.cfg.deinit();
     }
 };
+
+/// Take the reference a forged completion answers, through the step every
+/// real submission takes, so no fixture writes `refs` itself (#129). The
+/// entry is a NOP: were anything to submit the ring, it would complete
+/// harmlessly.
+fn submitStandIn(w: *Worker, obj: anytype, ud: UD) !void {
+    var op: linux.io_uring_sqe = undefined;
+    op.prep_nop();
+    if (!w.submitFor(obj, ud, op)) return error.SubmissionQueueFull;
+}
 
 /// The entry `back` places behind the newest one queued on the ring: what the
 /// relay asked the kernel for, read where the kernel would read it.
