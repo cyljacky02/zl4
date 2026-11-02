@@ -23,4 +23,6 @@ jobs:
           use-cache: false
       - name: Lifecycle tests, symptom counted
         shell: bash
+        env:
+          ISSUE118_EXTRA_FILTERS: issue118_min.test.
         run: bash .github/issue118-loop.sh Debug

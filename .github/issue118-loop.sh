@@ -23,14 +23,21 @@ for mode in "${modes[@]}"; do
     opts="$out/options-$events.zig"
     printf 'pub const experimental_zc_slots: u8 = 4;\npub const evidence_events: u24 = %s;\n' "$events" > "$opts"
     log="$out/workers-$mode-$events.log"
+    filters=(--test-filter 'workers.test.')
+    for f in ${ISSUE118_EXTRA_FILTERS-}; do filters+=(--test-filter "$f"); done
     zig test -O"$mode" --dep build_options -Mroot=src/main.zig -Mbuild_options="$opts" \
-      --test-filter 'workers.test.' > "$log" 2>&1
+      "${filters[@]}" > "$log" 2>&1
     status=$?
+    # Minimisation cases count their own traces (captured, never printed).
     errno17=$(grep -c 'unexpected errno: 17' "$log")
     via_bufring=$(grep -cE 'src/bufring\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in deinit' "$log")
     summary=$(grep -E '^All [0-9]+ tests passed|[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed' "$log" | tail -n 1)
     echo "LOOP mode=$mode evidence=$events exit=$status unexpected_errno_17=$errno17 via_bufring_deinit=$via_bufring summary='$summary'"
     grep -E '^[0-9]+/[0-9]+ workers\.test\.' "$log" | sed 's/^/LOOP   /'
+    grep -E '^MIN ' "$log" | sed "s/^/LOOP   evidence=$events /"
+    echo "::group::full log: $mode, evidence $events"
+    cat "$log"
+    echo "::endgroup::"
     [ "$status" = 0 ] || verdict=RED
     [ "$errno17" = 0 ] || verdict=RED
     [ "$via_bufring" = 0 ] || verdict=RED
