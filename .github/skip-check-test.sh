@@ -59,6 +59,7 @@ Build Summary: 4/4 steps succeeded; 5/8 tests passed; 3 skipped
 EOF
   # Turn fixture suite output into real executable files at the existing
   # cache-shaped paths; account-lane owns discovery and replay framing.
+  # Like Zig's test binaries, they report on stderr, not stdout.
   awk -v a="$cache/o/a/test.output" -v b="$cache/o/b/test-zc-slots-8.output" '
     /^== / { out = ($2 == "test" ? a : b); next }
     { print > out }'
@@ -66,7 +67,7 @@ EOF
   for binary in "$cache/o/a/test" "$cache/o/b/test-zc-slots-8"; do
     cat > "$binary" <<'EOF'
 #!/usr/bin/env bash
-cat "$0.output"
+cat "$0.output" >&2
 EOF
     chmod +x "$binary"
   done
