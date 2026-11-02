@@ -41,10 +41,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The complete accounting protocol's check, on synthetic fixtures:
-      # what it must accept and reject (.github/account-lane-test.sh). The
-      # second run adds a case it must fail, and must fail on that case alone:
-      # a self-test that cannot fail would otherwise pass unnoticed (#113).
+      # The complete accounting protocol's check, on synthetic fixtures and on
+      # one lane captured from real Zig 0.17 output: what it must accept and
+      # reject (.github/account-lane-test.sh). The second run adds a case it
+      # must fail, and must fail on that case alone: a self-test that cannot
+      # fail would otherwise pass unnoticed (#113).
       - name: Lane accounting self-test
         if: matrix.kernel == 'runner'
         shell: bash

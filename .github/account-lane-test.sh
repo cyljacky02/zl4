@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Self-test of the complete accounting protocol, through account-lane.sh <dir>.
-# Temporary checkouts replace only the Linux lane adapter with a local exec;
-# these filesystem/executable fixtures do not establish kernel coverage.
-# The canary has a deliberately wrong expectation and must fail alone (#113).
+# Self-test of the complete accounting protocol, through account-lane.sh <dir>
+# and account-lane.sh required <log>: synthetic fixtures, and one lane captured
+# from real Zig 0.17 output (account-lane-test/). Temporary checkouts replace
+# only the Linux lane adapter with a local exec; these filesystem/executable
+# fixtures do not establish kernel coverage. The canary has a deliberately
+# wrong expectation and must fail alone (#113).
 set -euo pipefail
 export LC_ALL=C
 
@@ -390,6 +392,49 @@ required_case() {
   report "$name" "$problem" "$root/out.txt"
 }
 
+# One lane as CI captured it from Zig 0.17, in account-lane-test/ (its
+# README says where from). The direct run is split back into the suites that
+# printed it, at the cache paths it names, and replayed; the expected set is
+# the one that lane was accounted against.
+real="$here/account-lane-test"
+real_lane_case() { # name, expected exit, kernel, verdict line, then the ::error:: lines exactly
+  local name=$1 want=$2 kernel=$3 verdict=$4 root="$work/real/$1" got=0 problem='' errors output
+  shift 4
+  errors=$(if [ $# -gt 0 ]; then printf '%s\n' "$@"; fi)
+  mkdir -p "$root/.github" "$root/artifacts" "$root/cache/o"
+  cp "$here/account-lane.sh" "$root/.github/"
+  printf '#!/usr/bin/env bash\nexec "$@"\n' > "$root/.github/lane.sh"
+  chmod +x "$root/.github/lane.sh"
+  cp "$real/all-suites.log" "$root/artifacts/"
+  awk -v o="$root/cache/o" '
+    /^== / { n = split($2, p, "/"); d = o "/" p[n - 1]; out = d "/" p[n] ".output"
+             system("mkdir -p \"" d "\""); printf "" > out; next }
+    out != "" { print > out }' "$real/direct-lane.log"
+  for output in "$root"/cache/o/*/*.output; do
+    printf '#!/usr/bin/env bash\ncat "$0.output" >&2\n' > "${output%.output}"
+    chmod +x "${output%.output}"
+  done
+  (
+    cd "$root"
+    export LANE_KERNEL=$kernel EXPECTED_SKIPS="$real/expected-skips.tsv" \
+      ZIG_LOCAL_CACHE_DIR="$root/cache" GITHUB_STEP_SUMMARY="$root/step-summary.md" LANE_OPTIMIZE=debug
+    bash .github/account-lane.sh artifacts
+  ) > "$root/out.txt" 2>&1 || got=1
+  [ "$got" = "$want" ] || problem="exit $got, wanted $want"
+  if [ "$(grep '^::error::' "$root/out.txt")" != "$errors" ]; then
+    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
+  fi
+  grep -Fxq "$verdict" "$root/out.txt" || problem="$problem missing verdict: $verdict"
+  grep -Fxq "$verdict" "$root/step-summary.md" || problem="$problem step summary lost the verdict"
+  # The replay reproduces the run's own output, suite by suite, but for the
+  # lane adapter's first line and where the cache was.
+  if ! cmp -s <(sed 's#^== .*/o/#== #' "$root/artifacts/direct-lane.log") \
+      <(sed '1d; s#^== .*/o/#== #' "$real/direct-lane.log"); then
+    problem="$problem the replay differs from the captured run"
+  fi
+  report "$name" "$problem" "$root/out.txt"
+}
+
 base_log | case_ floor-clean 0 6.12.115
 base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ runner-clean 0 7.0.0
 base_log | sed '0,/dynamic napi...OK/s//dynamic napi...SKIP/' | case_ unexpected-skip 1 6.12.115
@@ -474,6 +519,29 @@ required_log | required_case required-prefix-count-over 1 \
 # A step's misspelt expectation fails the step; it is never ignored.
 required_log | required_case required-unknown-argument 1 \
   '::error::account-lane.sh required: unknown argument --exact' -- --exact 'worker.test.ring setup'
+
+# The captured lane passes on its own kernel line with the verdict the run
+# printed, and fails as a 6.18 lane on its six static NAPI skips alone.
+real_lane_case real-lane 0 6.12.115 \
+  'Run directly: 819 tests, 94 skips; 88 build-disabled, 6 allowed for this kernel line.'
+unallowed=()
+for suite in 4-evidence-0 4-evidence-256 4-slot-mask 8-evidence-0 8-evidence-256 8-slot-mask; do
+  unallowed+=("::error::skips on 6.18.60 but is neither build-disabled nor allowed for this kernel line: sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back (test-zc-slots-$suite)")
+done
+real_lane_case real-lane-as-6.18 1 6.18.60 \
+  'Run directly: 819 tests, 94 skips; 88 build-disabled, 0 allowed for this kernel line.' "${unallowed[@]}"
+# The lane's Required logs pass with test.yml's own expectations.
+required_case real-worker 0 -- < "$real/worker-4.log"
+required_case real-slot-mask 0 -- --exactly \
+  'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line' \
+  'metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum' \
+  'worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification' \
+  'worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications' \
+  < "$real/slot-mask-4.log"
+required_case real-benchmark 0 -- < "$real/benchmark.log"
+required_case real-attempt-store 0 -- --count validation_store.test. 21 < "$real/attempt-store.log"
+required_case real-attempt-store-short 1 '::error::{log} ran 21 tests named validation_store.test.*, not 22' \
+  -- --count validation_store.test. 22 < "$real/attempt-store.log"
 if [ "${ACCOUNT_LANE_TEST_CANARY-}" = 1 ]; then
   base_log | case_ canary 1 6.12.115
 fi

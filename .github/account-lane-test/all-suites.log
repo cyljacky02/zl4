@@ -1,0 +1,199 @@
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+test
++- run test test-zc-slots-4-evidence-0 w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/123ef1f15e659f245f50f4160536b2b3/test-zc-slots-4-evidence-0 --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+test
++- run test test-zc-slots-8-slot-mask w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/8b764855d2c787cad8d74c1128ee1810/test-zc-slots-8-slot-mask --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+test
++- run test test-zc-slots-8-evidence-256 w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/0897f79d698d2cbcbe970ee3f8678325/test-zc-slots-8-evidence-256 --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+test
++- run test test-zc-slots-4-slot-mask w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/a9927d5934c792861d0b9a416f62e0f8/test-zc-slots-4-slot-mask --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+test
++- run test test-zc-slots-4-evidence-256 w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: EvidenceOpenFailed
+[error] worker 0: ProcessFdQuotaExceeded
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/188038a10d04b8a9950322fa6e7f36d7/test-zc-slots-4-evidence-256 --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+test
++- run test test-zc-slots-8-evidence-0 w
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/4188ca80079d6a9c19d59f53920b4b02/test-zc-slots-8-evidence-0 --cache-dir=./.zig-cache --seed=0x699144c0 --listen=-
+
+Build Summary: 35/35 steps succeeded; 725/819 tests passed (94 skipped)
+test success
++- test-bench success
+|  +- run test 41 pass (41 total) 31ms MaxRSS:5M
+|  |  +- compile test debug native success 18s MaxRSS:147M
+|  +- run test 70 pass (70 total) 608ms MaxRSS:9M
+|     +- compile test debug native success 27s MaxRSS:167M
++- test-evidence success
+|  +- run test 25 pass (25 total) 42ms MaxRSS:6M
+|  |  +- compile test debug native success 21s MaxRSS:154M
+|  +- run test 27 pass (27 total) 32ms MaxRSS:4M
+|  |  +- compile test debug native success 19s MaxRSS:141M
+|  +- run test 9 pass (9 total) 32ms MaxRSS:4M
+|  |  +- compile test debug native success 19s MaxRSS:140M
+|  +- run test 49 pass (49 total) 143ms MaxRSS:8M
+|  |  +- compile test debug native success 25s MaxRSS:163M
+|  +- run test 10 pass (10 total) 87ms MaxRSS:6M
+|     +- compile test debug native success 22s MaxRSS:156M
++- run test test-zc-slots-4-evidence-0 74 pass, 23 skip (97 total) 407ms MaxRSS:20M
+|  +- compile test test-zc-slots-4-evidence-0 debug native success 35s MaxRSS:181M
+|     +- options success
++- run test test-zc-slots-4-evidence-256 98 pass, 2 skip (100 total) 444ms MaxRSS:23M
+|  +- compile test test-zc-slots-4-evidence-256 debug native success 31s MaxRSS:184M
+|     +- options success
++- run test test-zc-slots-4-slot-mask 75 pass, 22 skip (97 total) 417ms MaxRSS:20M
+|  +- compile test test-zc-slots-4-slot-mask debug native success 29s MaxRSS:180M
+|     +- options success
++- run test test-zc-slots-8-evidence-0 74 pass, 23 skip (97 total) 372ms MaxRSS:20M
+|  +- compile test test-zc-slots-8-evidence-0 debug native success 29s MaxRSS:180M
+|     +- options success
++- run test test-zc-slots-8-evidence-256 98 pass, 2 skip (100 total) 450ms MaxRSS:23M
+|  +- compile test test-zc-slots-8-evidence-256 debug native success 31s MaxRSS:184M
+|     +- options success
++- run test test-zc-slots-8-slot-mask 75 pass, 22 skip (97 total) 412ms MaxRSS:20M
+   +- compile test test-zc-slots-8-slot-mask debug native success 30s MaxRSS:180M
+      +- options success
+
