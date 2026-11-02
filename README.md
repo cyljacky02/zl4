@@ -200,6 +200,19 @@ holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
 entirely if the worker finishes draining before io_uring issues it.
 
+One step makes every submission that names a connection or session: it
+stamps the `user_data` and takes the reference together, and dispatch drops
+the reference only after the completion's handler returns, so nothing a
+handler does can free the object under it. **When the ring refuses a
+submission made for a connection or session, the next tick asks again.** If
+the ring is still full after the worker has submitted (`zl4_sq_full`), the
+object is marked, and the next tick asks for whatever its state still asks
+for: a connect, a receive, a send, a cancel or a close. A datagram is the
+exception: it is dropped rather than held. A descriptor whose close was
+refused stays with its object until a close is accepted: closing it
+synchronously at that moment, with the ring full of entries not yet
+submitted, could free a number one of them still names.
+
 ### UDP
 
 Each flow gets a session keyed on the client address, in a worker-private
@@ -647,7 +660,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, no session, backlogged, or lost to a signal on send. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
-| `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
+| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. A refused connect, receive, send, cancel or close for a connection or session is retried at the next tick, so this counts stalls of up to a tick, not lost connections; a refused datagram is dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |

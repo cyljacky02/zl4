@@ -120,6 +120,10 @@ An unpin's pin count, bitmap, and ownership reflect the post-unpin state, while
 its prefix length identifies the pin just removed. A notification's completion
 snapshot precedes its buffer releases; per-buffer chain releases precede the
 aggregate `chain_released`, then unpin and `notification_released` follow.
+A snapshot's `refs` counts the submissions still naming its connection.
+Dispatch drops a final completion's reference only after the handler returns,
+so a record made while a completion is handled still counts that completion's
+own submission (#129).
 
 The tracker's `bytes` fields are sums of the latest payload snapshots, not
 physical retained arena bytes or exact continuously updated queued-byte gauges.
