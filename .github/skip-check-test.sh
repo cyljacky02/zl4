@@ -1,74 +1,291 @@
 #!/usr/bin/env bash
-# Self-test for skip-check.sh: synthetic direct-run logs that it must accept
-# or reject. Run by test.yml on the runner lanes; no Zig involved. test.yml
-# runs it a second time with SKIP_CHECK_TEST_CANARY=1, which adds a case
-# whose expectation is wrong, and requires that run to fail on that case
-# alone, so a self-test that cannot fail does not pass unnoticed (#113).
+# Self-test of the complete accounting protocol, through account-lane.sh <dir>.
+# Temporary checkouts replace only the Linux lane adapter with a local exec;
+# these filesystem/executable fixtures do not establish kernel coverage.
+# The canary has a deliberately wrong expectation and must fail alone (#113).
 set -euo pipefail
 export LC_ALL=C
 
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# Build-disabled skips of the synthetic build: one test, in one variant.
-printf '# synthetic\nt-evidence-0\tworker.test.evidence only\n' > "$work/expected.tsv"
 allow='sys.test.static napi (6.13)'
 
-# A two-binary run in which every expectation holds on a 6.12 lane.
 base_log() {
   cat <<'EOF'
-== /cache/o/aaaa/t-evidence-0
+== test
 1/4 worker.test.evidence only...SKIP
 2/4 sys.test.dynamic napi...OK
 3/4 sys.test.static napi (6.13)...SKIP
 4/4 sys.test.check prints first...[error] a line the test printed
 OK
-3 passed; 1 skipped; 0 failed.
-== /cache/o/bbbb/t-evidence-256
+2 passed; 2 skipped; 0 failed.
+== test-zc-slots-8
 1/4 worker.test.evidence only...OK
 2/4 sys.test.dynamic napi...OK
 3/4 sys.test.static napi (6.13)...SKIP
 4/4 sys.test.check prints first...OK
-All 4 tests passed.
+3 passed; 1 skipped; 0 failed.
 EOF
 }
 
-# The names of failing cases go to a file, not a counter: each case is piped
-# into case_, and bash runs the last command of a pipeline in a subshell, so
-# a counter it incremented never reached the check at the end (#113).
+# Pipelines run case_ in subshells: keep failed case names in a file (#113).
 failed="$work/failed"
 : > "$failed"
-case_() { # name, expected exit (0 pass / 1 fail), lane kernel, tests, skipped; log on stdin
-  local name=$1 want=$2 kernel=$3 tests=$4 skipped=$5 dir="$work/$1" got=0
-  mkdir -p "$dir"
-  cat > "$dir/direct-lane.log"
-  LANE_KERNEL=$kernel SKIP_ALLOW_6_12=$allow EXPECTED_SKIPS="$work/expected.tsv" \
-    bash "$here/skip-check.sh" "$dir" "$tests" "$skipped" > "$dir/out.txt" 2>&1 || got=1
-  if [ "$got" = "$want" ]; then
+case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
+  local name=$1 want=$2 kernel=$3 root="$work/$1" got=0 problem=''
+  local dir="$root/artifacts" cache="$root/cache"
+  mkdir -p "$root/.github" "$cache/o/a" "$cache/o/b" "$dir"
+  if [ -f "$here/account-lane.sh" ]; then
+    cp "$here/account-lane.sh" "$root/.github/"
+  fi
+  cp "$here/skip-check.sh" "$root/.github/"
+  printf '# synthetic\ntest\tworker.test.evidence only\n' > "$root/expected.tsv"
+  cat > "$root/.github/lane.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -f .github/lane-fails ]; then
+  "$@"
+  echo 'local lane adapter failed after output'
+  exit 71
+fi
+exec "$@"
+EOF
+  chmod +x "$root/.github/lane.sh"
+  cat > "$dir/all-suites.log" <<'EOF'
+Build Summary: 4/4 steps succeeded; 5/8 tests passed; 3 skipped
++- run test test 2 pass, 2 skip (4 total)
++- run test test-zc-slots-8 3 pass, 1 skip (4 total)
+EOF
+  # Turn fixture suite output into real executable files at the existing
+  # cache-shaped paths; account-lane owns discovery and replay framing.
+  # Like Zig's test binaries, they report on stderr, not stdout.
+  awk -v a="$cache/o/a/test.output" -v b="$cache/o/b/test-zc-slots-8.output" '
+    /^== / { out = ($2 == "test" ? a : b); next }
+    { print > out }'
+  local binary
+  for binary in "$cache/o/a/test" "$cache/o/b/test-zc-slots-8"; do
+    cat > "$binary" <<'EOF'
+#!/usr/bin/env bash
+cat "$0.output" >&2
+EOF
+    chmod +x "$binary"
+  done
+  # Summary fixtures are independent of the replay output, never totals
+  # supplied to the checker. Each case exercises the same public command.
+  local diagnostic='' before_replay=0
+  case "$name" in
+    inventory-missing)
+      rm "$cache/o/b/test-zc-slots-8"
+      diagnostic='1 test binaries for 2 suites'
+      before_replay=1
+      ;;
+    inventory-extra)
+      mkdir -p "$cache/o/extra"
+      printf '#!/usr/bin/env bash\nexit 0\n' > "$cache/o/extra/test"
+      chmod +x "$cache/o/extra/test"
+      diagnostic='3 test binaries for 2 suites'
+      before_replay=1
+      ;;
+    executable-filtering)
+      mkdir -p "$cache/o/directory/test" "$cache/o/nonexec" "$cache/o/objects"
+      printf 'not an executable suite\n' > "$cache/o/nonexec/test"
+      chmod -x "$cache/o/nonexec/test"
+      printf '#!/usr/bin/env bash\necho POISON; exit 99\n' > "$cache/o/objects/test-zc-slots-8.o"
+      cp "$cache/o/objects/test-zc-slots-8.o" "$cache/o/objects/test-unrelated"
+      chmod +x "$cache/o/objects/"*
+      ;;
+    replay-failure)
+      echo 'exit 23' >> "$cache/o/a/test"
+      diagnostic='a suite failed when run directly on this lane'
+      ;;
+    adapter-failure)
+      touch "$root/.github/lane-fails"
+      diagnostic='a suite failed when run directly on this lane'
+      ;;
+    unnamed-summary)
+      sed 's/run test test 2 pass/run test 2 pass/' "$dir/all-suites.log" > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      ;;
+    skipped-differ)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 1 pass, 3 skip (4 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      diagnostic='in All suites, 8 and 4'
+      ;;
+    diagnostic-preamble)
+      # Exact shape retained in CI run 41376816200: diagnostic headings
+      # precede, and are not part of, the completed Build Summary section.
+      {
+        printf '%s\n' 'test' '+- run test test-zc-slots-4-slot-mask w' \
+          '[error] a test intentionally printed a diagnostic' \
+          'failed command: ./.zig-cache/o/example/test --listen=-' ''
+        cat "$dir/all-suites.log"
+      } > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      ;;
+    reused-summary)
+      # Zig's shapes for a step printed a second time, already counted.
+      printf '%s\n' '|  +- run test test-zc-slots-8 (+1 more reused dependencies)' \
+        '+- run test (reused)' >> "$dir/all-suites.log"
+      ;;
+    malformed-result) diagnostic='in All suites, 8 and 3' ;;
+    unused-allowance) diagnostic='but no suite ran it' ;;
+    default-cache) mv "$cache" "$root/.zig-cache" ;;
+    missing-summary)
+      rm "$dir/all-suites.log"
+      diagnostic='::error::missing All suites log'
+      before_replay=1
+      ;;
+    no-recognised-summary)
+      echo 'Build Summary: no test results' > "$dir/all-suites.log"
+      rm "$cache/o/a/test" "$cache/o/b/test-zc-slots-8"
+      : > "$root/expected.tsv"
+      diagnostic='::error::no recognised suites in All suites log'
+      before_replay=1
+      ;;
+    missing-summary-header)
+      grep -v '^Build Summary:' "$dir/all-suites.log" > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      diagnostic='::error::no recognised suites in All suites log'
+      before_replay=1
+      ;;
+    diagnostic-only-summary)
+      printf '%s\n' 'test' '+- run test test-zc-slots-4-slot-mask w' \
+        '[error] a test intentionally printed a diagnostic' > "$dir/all-suites.log"
+      diagnostic='::error::no recognised suites in All suites log'
+      before_replay=1
+      ;;
+    malformed-summary)
+      echo '+- run test broken two pass (2 total)' >> "$dir/all-suites.log"
+      diagnostic='::error::malformed suite summary'
+      before_replay=1
+      ;;
+    inconsistent-summary)
+      sed 's/2 pass, 2 skip (4 total)/2 pass, 2 skip (5 total)/' "$dir/all-suites.log" > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      diagnostic='::error::inconsistent suite summary counts'
+      before_replay=1
+      ;;
+    cached-summary)
+      sed 's/(4 total)/(4 total) cached/' "$dir/all-suites.log" > "$dir/changed"
+      mv "$dir/changed" "$dir/all-suites.log"
+      diagnostic='a suite was reported from cache instead of run on this lane'
+      before_replay=1
+      ;;
+    cached-without-counts)
+      echo '+- run test test cached' >> "$dir/all-suites.log"
+      diagnostic='a suite was reported from cache instead of run on this lane'
+      before_replay=1
+      ;;
+    runner-clean|stale-allowance)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 3 pass, 1 skip (4 total)' \
+        '+- run test test-zc-slots-8 4 pass (4 total)' > "$dir/all-suites.log"
+      ;;
+    unexpected-skip)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 1 pass, 3 skip (4 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      diagnostic='neither build-disabled nor allowed'
+      ;;
+    shared-unexpected-skip)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 1 pass, 3 skip (4 total)' \
+        '+- run test test-zc-slots-8 2 pass, 2 skip (4 total)' > "$dir/all-suites.log"
+      diagnostic='neither build-disabled nor allowed'
+      ;;
+    build-disabled-missing)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 3 pass, 1 skip (4 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      diagnostic='expected to skip'
+      ;;
+    totals-differ)
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 3 pass, 2 skip (5 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      diagnostic='in All suites, 9 and 3'
+      ;;
+    allowance-on-wrong-line) diagnostic='neither build-disabled nor allowed' ;;
+    unrecognised-result) diagnostic='no recognised result' ;;
+  esac
+  if [ "$name" = stale-allowance ]; then diagnostic='expected to skip'; fi
+  (
+    cd "$root"
+    export LANE_KERNEL=$kernel SKIP_ALLOW_6_12=$allow EXPECTED_SKIPS="$root/expected.tsv" \
+      ZIG_LOCAL_CACHE_DIR="$cache"
+    if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
+    if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
+    bash .github/account-lane.sh "$dir"
+  ) > "$dir/out.txt" 2>&1 || got=1
+  [ "$got" = "$want" ] || problem="exit $got, wanted $want"
+  if [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$dir/out.txt"; then
+    problem="$problem missing diagnostic: $diagnostic"
+  fi
+  if [ "$name" = replay-failure ] || [ "$name" = adapter-failure ]; then
+    grep -Fq '== ' "$dir/direct-lane.log" || problem="$problem lost replay framing"
+    grep -Fq '3 passed; 1 skipped; 0 failed.' "$dir/direct-lane.log" || problem="$problem did not retain/attempt the final suite"
+    grep -Fq 'a line the test printed' "$dir/out.txt" || problem="$problem truncated failure output"
+  fi
+  if [ "$before_replay" = 1 ]; then
+    [ -f "$dir/all-suites-counts.txt" ] || problem="$problem missing summary counts artifact"
+    [ ! -e "$dir/direct-lane.log" ] || problem="$problem replayed an invalid build"
+    if [ "$name" != missing-summary ]; then
+      [ -s "$dir/all-suites.log" ] || problem="$problem lost build log"
+    fi
+  fi
+  if [ "$before_replay" = 0 ] && [ "$name" != replay-failure ] && [ "$name" != adapter-failure ]; then
+    for artifact in all-suites-counts.txt direct-lane.log results.tsv skips-lane.tsv \
+        skips-expected.tsv skips-unexpected.tsv skips-missing.tsv skip-check.txt; do
+      [ -f "$dir/$artifact" ] || problem="$problem missing $artifact"
+    done
+    cmp -s "$dir/out.txt" "$dir/skip-check.txt" || problem="$problem lost checker diagnostics"
+    grep -Fq 'a line the test printed' "$dir/direct-lane.log" || problem="$problem lost test output"
+  fi
+  if [ -z "$problem" ]; then
     echo "ok   $name"
   else
-    echo "FAIL $name: exit $got, wanted $want"
+    echo "FAIL $name: $problem"
     sed 's/^/     /' "$dir/out.txt"
     echo "$name" >> "$failed"
   fi
 }
 
-base_log | case_ floor-clean 0 6.12.115 8 3
-base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ runner-clean 0 7.0.0 8 1
-base_log | sed '0,/dynamic napi...OK/s//dynamic napi...SKIP/' | case_ unexpected-skip 1 6.12.115 8 4
-base_log | sed 's/dynamic napi...OK/dynamic napi...SKIP/' | case_ shared-unexpected-skip 1 6.12.115 8 5
-base_log | case_ allowance-on-wrong-line 1 6.18.60 8 3
-base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ stale-allowance 1 6.12.115 8 1
-base_log | sed '0,/evidence only...SKIP/s//evidence only...OK/' | case_ build-disabled-missing 1 6.12.115 8 2
-base_log | sed 's/^OK$/the test printed this too/' | case_ unrecognised-result 1 6.12.115 8 3
-base_log | case_ totals-differ 1 6.12.115 9 3
-
-# The second self-test run's case: floor-clean's log, expected to fail.
+base_log | case_ floor-clean 0 6.12.115
+base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ runner-clean 0 7.0.0
+base_log | sed '0,/dynamic napi...OK/s//dynamic napi...SKIP/' | case_ unexpected-skip 1 6.12.115
+base_log | sed 's/dynamic napi...OK/dynamic napi...SKIP/' | case_ shared-unexpected-skip 1 6.12.115
+base_log | case_ allowance-on-wrong-line 1 6.18.60
+base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ stale-allowance 1 6.12.115
+base_log | sed '0,/evidence only...SKIP/s//evidence only...OK/' | case_ build-disabled-missing 1 6.12.115
+base_log | sed 's/^OK$/the test printed this too/' | case_ unrecognised-result 1 6.12.115
+base_log | case_ totals-differ 1 6.12.115
+base_log | case_ cached-summary 1 6.12.115
+base_log | case_ cached-without-counts 1 6.12.115
+base_log | case_ no-recognised-summary 1 7.0.0
+base_log | case_ missing-summary 1 6.12.115
+base_log | case_ malformed-summary 1 6.12.115
+base_log | case_ inconsistent-summary 1 6.12.115
+base_log | case_ inventory-missing 1 6.12.115
+base_log | case_ inventory-extra 1 6.12.115
+base_log | case_ executable-filtering 0 6.12.115
+base_log | case_ replay-failure 1 6.12.115
+base_log | case_ adapter-failure 1 6.12.115
+base_log | case_ skipped-differ 1 6.12.115
+base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malformed-result 1 6.12.115
+base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
+base_log | case_ unnamed-summary 0 6.12.115
+base_log | case_ diagnostic-preamble 0 6.12.115
+base_log | case_ reused-summary 0 6.12.115
+base_log | case_ missing-summary-header 1 6.12.115
+base_log | case_ diagnostic-only-summary 1 6.12.115
+base_log | case_ relative-artifacts 0 6.12.115
+base_log | case_ default-cache 0 6.12.115
+base_log | case_ 'paths with spaces' 0 6.12.115
 if [ "${SKIP_CHECK_TEST_CANARY-}" = 1 ]; then
-  base_log | case_ canary 1 6.12.115 8 3
+  base_log | case_ canary 1 6.12.115
 fi
-
 if [ -s "$failed" ]; then
   echo "::error::skip-check.sh self-test: $(wc -l < "$failed") case(s) failed: $(paste -sd ' ' "$failed")"
   exit 1
