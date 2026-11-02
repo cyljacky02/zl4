@@ -581,6 +581,61 @@ test "worker ownership survives repeated shutdown and auxiliary borrowers" {
     try inChild(usableWorkersReleaseOwnership);
 }
 
+/// The owner thread's trapped `io_uring_register` calls; see below.
+var owner_registers = std.atomic.Value(u32).init(0);
+
+fn countOwnerRegister(_: linux.SIG, _: *const linux.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+    _ = owner_registers.fetchAdd(1, .monotonic);
+}
+
+fn ownerReleasesWithoutRegistering() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const before = try descriptorCount();
+    const before_mapped = try mappedBytes();
+    const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    // The worker's ring is SINGLE_ISSUER, so the kernel refuses
+    // io_uring_register on it from any task but the worker, with EEXIST, and
+    // a Debug build prints that with a stack trace (Issue 118). The worker
+    // thread exists already, and a thread inherits seccomp filters only when
+    // it is created, so this filter binds the owner alone. It traps rather
+    // than kills: the call never reaches the kernel, the count says what
+    // happened, and the release still runs to its end and is checked below.
+    const trap = linux.Sigaction{
+        .handler = .{ .sigaction = countOwnerRegister },
+        .mask = linux.sigemptyset(),
+        .flags = linux.SA.SIGINFO,
+    };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.SYS, &trap, null)));
+    const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    const filter = [_]Filter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.io_uring_register)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.TRAP },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = Program{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+    _ = owned.finish();
+    finished = true;
+    try std.testing.expectEqual(@as(u32, 0), owner_registers.load(.monotonic));
+    // Leaving the registration to the ring's close must still unmap every
+    // mapping the worker made, the buffer ring's own included.
+    try std.testing.expectEqual(before, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+}
+
+test "the owner releases a live worker without io_uring_register on its ring" {
+    try inChild(ownerReleasesWithoutRegistering);
+}
+
 fn rejectedSteeringReleasesWorkers() !void {
     var fixture: TestFixture = undefined;
     try fixture.init();
