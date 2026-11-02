@@ -109,31 +109,12 @@ pub const BufRing = struct {
     }
 
     /// Unregister the buffer ring, then unmap it, the arena and the metadata.
-    /// Only on the ring's submitter task: a ring set up with
-    /// `IORING_SETUP_SINGLE_ISSUER` refuses `io_uring_register` from any other
-    /// task with EEXIST (ADR-0003). `init` unwinds its own failure here, on
-    /// the worker thread, as `Worker.init` does a later one. The owner releasing
-    /// a live worker runs on the main thread and uses `deinitAfterRingClose`.
+    /// Unregistering is an `io_uring_register` on the ring, so the ring must
+    /// still be open, and a `SINGLE_ISSUER` ring accepts it only from its
+    /// submitter task (ADR-0003).
     pub fn deinit(self: *BufRing) void {
         if (self.ring_fd >= 0)
             linux.IoUring.free_buf_ring(self.ring_fd, self.ring, self.count, self.group);
-        if (self.arena.len > 0) sys.unmap(self.arena);
-        if (self.meta.len > 0) sys.unmap(self.meta);
-        self.* = .{};
-    }
-
-    /// Unmap what `deinit` unmaps, once the ring's descriptor is closed. The
-    /// close releases the registration with the rest of the ring, so nothing
-    /// is left to unregister, and `ring_fd` is only read as a record that
-    /// `init` registered. Nor could the owner have unregistered before the
-    /// close: it releases workers from the main thread, where the worker's
-    /// ring refuses it, and a Debug build prints the refusal with a stack
-    /// trace (Issue 118).
-    pub fn deinitAfterRingClose(self: *BufRing) void {
-        if (self.ring_fd >= 0) {
-            const ring_bytes: [*]align(sys.page_size) u8 = @ptrCast(self.ring);
-            sys.unmap(ring_bytes[0 .. @as(usize, self.count) * @sizeOf(linux.io_uring_buf)]);
-        }
         if (self.arena.len > 0) sys.unmap(self.arena);
         if (self.meta.len > 0) sys.unmap(self.meta);
         self.* = .{};
