@@ -4,8 +4,10 @@
 //! `check` decides once, on the main thread, before any worker ring exists. It
 //! sets up one probe ring with the flags every worker ring uses (`ring_flags`)
 //! and decides from the kernel's own answers on that ring: every core kernel
-//! feature, and every optional kernel feature the configuration turns on. A
-//! refusal names its cause, with the errno, and the fix.
+//! feature, and every optional kernel feature the configuration turns on
+//! (`Needs.of`). A refusal names its cause, with the errno, and the fix, once.
+//! Workers rely on the verdict: they apply the knobs, and none of them asks
+//! the kernel again whether it can (#128).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -99,6 +101,14 @@ pub fn sendsZeroCopy(l: *const config.Listener) bool {
     return l.proto == .tcp and l.zerocopy_min != 0;
 }
 
+/// Registers NAPI busy polling on `ring_fd` as `napi` sets it, and returns
+/// io_uring_register's raw result. `check` registers through it on its probe
+/// ring and every worker on its own ring, so the probe's answer is the one a
+/// worker gets.
+pub fn registerNapi(ring_fd: fd_t, napi: Needs.Napi) usize {
+    return sys.registerNapi(ring_fd, napi.busy_poll_us, napi.prefer, napi.tracking == .static);
+}
+
 pub const Error = error{
     /// io_uring was refused: `kernel.io_uring_disabled`, a seccomp profile or
     /// a security module.
@@ -119,9 +129,12 @@ pub const Error = error{
 /// uses, requires the single mmap, lists the opcodes, and submits a NOP and
 /// waits for its completion, so a policy that allows setup but refuses
 /// `io_uring_enter` or `io_uring_register` is caught here too, not after the
-/// workers report running. A refusal names its cause, with the errno, and the
-/// fix. Capabilities decide, not the release string; a release below the
-/// floor only earns a warning (ADR-0027).
+/// workers report running. Then it checks what `needs` turns on: the zero-copy
+/// opcodes in the list, the bundle bit in the setup's features, and NAPI busy
+/// polling, registered on the probe ring as every worker will register it. A
+/// refusal names its cause, with the errno, and the fix. Capabilities decide,
+/// not the release string; a release below the floor only earns a warning
+/// (ADR-0027).
 pub fn check(needs: Needs) Error!void {
     var uts: linux.utsname = undefined;
     const release = releaseOf(&uts);
@@ -235,9 +248,9 @@ const Probe = struct {
     }
 
     /// Checks that the kernel lists every core opcode, and has what `needs`
-    /// turns on: the zero-copy pair in its opcode list, and the bundle bit in
-    /// the setup's features, which this kernel answers the same for every
-    /// ring. Each worker still checks NAPI itself as it registers its ring.
+    /// turns on: the zero-copy pair in its opcode list, the bundle bit in the
+    /// setup's features, which this kernel answers the same for every ring,
+    /// and NAPI busy polling, registered on this ring as on a worker's.
     fn require(self: *const Probe, needs: Needs) Error!void {
         if (missingOp(&self.ops, needs)) |op| {
             if (std.mem.findScalar(linux.IORING_OP, &core_ops, op) != null) {
@@ -251,6 +264,44 @@ const Probe = struct {
             sys.err("recv_bundle is on, but kernel {s} lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it", .{self.release});
             return error.FeatureUnavailable;
         }
+        if (needs.napi) |napi| try self.requireNapi(napi);
+    }
+
+    /// Registers NAPI busy polling on this ring with the settings every worker
+    /// will register on its own, so a kernel that would refuse the workers
+    /// refuses here, once. Its answer depends on the kernel's version and
+    /// build and on the process's policy, which the workers inherit, not on
+    /// the ring's size or flags, as long as the ring's own creator asks.
+    /// Closing the ring releases the registration
+    /// (docs/research/2026-11-02-optional-kernel-feature-probe.md).
+    fn requireNapi(self: *const Probe, napi: Needs.Napi) Error!void {
+        const e = linux.errno(registerNapi(self.ring.fd, napi));
+        if (e == .SUCCESS) return;
+        const kind = classify(e);
+        switch (kind) {
+            error.KernelTooOld => {},
+            error.IoUringBlocked, error.IoUringMissing => {
+                sys.err("io_uring_register(IORING_REGISTER_NAPI) was refused on kernel {s} with {s} (errno {d}) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see \"Deployment\" in the README", .{ self.release, errnoName(e), @backingInt(e) });
+                return kind;
+            },
+            else => {
+                sys.err("io_uring_register(IORING_REGISTER_NAPI) failed on kernel {s}: {s} (errno {d})", .{ self.release, errnoName(e), @backingInt(e) });
+                return kind;
+            },
+        }
+        // EINVAL or EOPNOTSUPP: the kernel lacks what was asked. Static
+        // tracking is Linux 6.13 and NAPI 6.9, so a kernel that takes dynamic
+        // tracking lacks static alone.
+        var dynamic = napi;
+        dynamic.tracking = .dynamic;
+        if (napi.tracking == .static and linux.errno(registerNapi(self.ring.fd, dynamic)) == .SUCCESS) {
+            sys.err("napi_tracking static is on, but kernel {s} lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered {s}): set napi_tracking dynamic, or run a kernel that has it", .{ self.release, errnoName(e) });
+        } else if (e == .OPNOTSUPP) {
+            sys.err("napi_busy_poll is on, but kernel {s} is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it", .{self.release});
+        } else {
+            sys.err("napi_busy_poll is on, but kernel {s} lacks IORING_REGISTER_NAPI (Linux 6.9; it answered {s}): turn napi_busy_poll off, or run a kernel that has it", .{ self.release, errnoName(e) });
+        }
+        return error.FeatureUnavailable;
     }
 
     fn close(self: *Probe) void {
@@ -392,25 +443,41 @@ const Child = struct {
     /// lacks them would.
     without_features: u32 = 0,
 
-    /// Answers `syscall` with `errno` instead of running it.
+    /// Answers `syscall` with `errno` instead of running it; with
+    /// `register_op`, only that `io_uring_register` opcode.
     const Deny = struct {
         syscall: linux.SYS,
+        register_op: ?linux.IORING_REGISTER = null,
         errno: linux.E = .PERM,
 
         fn install(deny: Deny) !void {
-            // Classic BPF, as seccomp takes it: load the syscall number,
-            // compare, return the errno for the denied one and allow
-            // everything else.
+            // Classic BPF, as seccomp takes it: load the syscall number and,
+            // for an opcode, arg1's low word (this is a little-endian
+            // target); compare; return the errno for the denied call and
+            // allow everything else.
             const BPF_LD_W_ABS: u16 = 0x20;
             const BPF_JMP_JEQ_K: u16 = 0x15;
             const BPF_RET_K: u16 = 0x06;
-            const filter = [_]sys.SockFilter{
-                .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
-                .{ .code = BPF_JMP_JEQ_K, .jt = 0, .jf = 1, .k = @intCast(@backingInt(deny.syscall)) },
-                .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(deny.errno)) },
-                .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+            const nr: sys.SockFilter = .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") };
+            const syscall: u32 = @intCast(@backingInt(deny.syscall));
+            const refuse: sys.SockFilter = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(deny.errno)) };
+            const allow: sys.SockFilter = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW };
+            const by_syscall = [_]sys.SockFilter{
+                nr,
+                .{ .code = BPF_JMP_JEQ_K, .jt = 0, .jf = 1, .k = syscall },
+                refuse,
+                allow,
             };
-            const prog = sys.SockFprog{ .len = filter.len, .filter = &filter };
+            const by_opcode = [_]sys.SockFilter{
+                nr,
+                .{ .code = BPF_JMP_JEQ_K, .jt = 0, .jf = 3, .k = syscall },
+                .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "arg1") },
+                .{ .code = BPF_JMP_JEQ_K, .jt = 0, .jf = 1, .k = if (deny.register_op) |op| @backingInt(op) else 0 },
+                refuse,
+                allow,
+            };
+            const filter: []const sys.SockFilter = if (deny.register_op != null) &by_opcode else &by_syscall;
+            const prog = sys.SockFprog{ .len = @intCast(filter.len), .filter = filter.ptr };
             if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return error.NoSeccomp;
             if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &prog)) != .SUCCESS) return error.NoSeccomp;
         }
@@ -521,6 +588,71 @@ test "recv_bundle is decided by the bundle bit a worker ring reports" {
     // Nothing else is refused on that ring.
     outcome = try (Child{ .without_features = sys.IORING_FEAT_RECVSEND_BUNDLE }).run(&log);
     try std.testing.expectEqual(@as(?Error, null), outcome.refused);
+}
+
+test "napi_busy_poll is refused before any worker starts where the kernel refuses to register it" {
+    var log: [4096]u8 = undefined;
+    const napi: Needs = .{ .napi = .{ .busy_poll_us = 50 } };
+    // A kernel built without CONFIG_NET_RX_BUSY_POLL answers EOPNOTSUPP
+    // (io_uring/napi.h). A filter answers for it here, and only for that
+    // opcode: the probe ring's setup, opcode list and NOP are this kernel's.
+    const unsupported: Child.Deny = .{ .syscall = .io_uring_register, .register_op = .REGISTER_NAPI, .errno = .OPNOTSUPP };
+    var outcome = try (Child{ .needs = napi, .deny = unsupported }).run(&log);
+    try std.testing.expectEqual(@as(?Error, error.FeatureUnavailable), outcome.refused);
+    try std.testing.expect(std.mem.find(u8, outcome.log, "napi_busy_poll") != null);
+    try std.testing.expect(std.mem.find(u8, outcome.log, "CONFIG_NET_RX_BUSY_POLL") != null);
+    // Nothing registers NAPI unless the knob is on.
+    outcome = try (Child{ .deny = unsupported }).run(&log);
+    try std.testing.expectEqual(@as(?Error, null), outcome.refused);
+
+    // A kernel before 6.9 has no such opcode and answers EINVAL. It lacks
+    // static tracking too, but the refusal names what is missing first.
+    var before_6_9 = unsupported;
+    before_6_9.errno = .INVAL;
+    for ([_]config.NapiTracking{ .dynamic, .static }) |tracking| {
+        outcome = try (Child{ .needs = .{ .napi = .{ .busy_poll_us = 50, .tracking = tracking } }, .deny = before_6_9 }).run(&log);
+        try std.testing.expectEqual(@as(?Error, error.FeatureUnavailable), outcome.refused);
+        try std.testing.expect(std.mem.find(u8, outcome.log, "napi_busy_poll") != null);
+        try std.testing.expect(std.mem.find(u8, outcome.log, "Linux 6.9") != null);
+        try std.testing.expect(std.mem.find(u8, outcome.log, "napi_tracking static") == null);
+    }
+
+    // A policy that refuses the registration is a block, not a missing feature.
+    var blocked = unsupported;
+    blocked.errno = .PERM;
+    outcome = try (Child{ .needs = napi, .deny = blocked }).run(&log);
+    try std.testing.expectEqual(@as(?Error, error.IoUringBlocked), outcome.refused);
+}
+
+test "napi_busy_poll and napi_tracking are refused where a worker ring's own registration is, and only there" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var log: [4096]u8 = undefined;
+    for ([_]config.NapiTracking{ .dynamic, .static }) |tracking| {
+        // A ring set up as a worker's, registered as a worker registers it.
+        var params = std.mem.zeroInit(linux.io_uring_params, .{
+            .flags = ring_flags | linux.IORING_SETUP_CQSIZE,
+            .cq_entries = 128,
+        });
+        var ring = linux.IoUring.init_params(64, &params) catch |e| switch (e) {
+            error.PermissionDenied, error.SystemOutdated => return error.SkipZigTest, // no io_uring here
+            else => return e,
+        };
+        const napi: Needs.Napi = .{ .busy_poll_us = 50, .prefer = true, .tracking = tracking };
+        const worker = linux.errno(registerNapi(ring.fd, napi));
+        const dynamic = linux.errno(registerNapi(ring.fd, .{ .busy_poll_us = 50, .prefer = true }));
+        ring.deinit();
+
+        const outcome = try (Child{ .needs = .{ .napi = napi } }).run(&log);
+        if (worker == .SUCCESS) {
+            try std.testing.expectEqual(@as(?Error, null), outcome.refused);
+        } else {
+            try std.testing.expectEqual(@as(?Error, error.FeatureUnavailable), outcome.refused);
+            // Static tracking is 6.13 and NAPI 6.9: a kernel that takes
+            // dynamic tracking, as the 6.12 floor does, lacks static alone.
+            const knob = if (dynamic == .SUCCESS) "napi_tracking static" else "napi_busy_poll";
+            try std.testing.expect(std.mem.find(u8, outcome.log, knob) != null);
+        }
+    }
 }
 
 test "a seccomp filter on io_uring_setup is refused as blocked" {

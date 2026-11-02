@@ -30,15 +30,15 @@ pub const Workers = struct {
         thread: std.Thread = undefined,
     };
 
-    /// Core kernel features must already be checked (`kernel.check`,
-    /// ADR-0027), the fd table presized when configured (ADR-0022) and signals
-    /// blocked, all before any thread exists. Success means every started
-    /// worker has crossed the readiness barrier and configured steering is
-    /// attached; outside evidence builds that includes a partial start, where
-    /// at least one worker runs. On error everything started is stopped,
-    /// joined and released: a rejection after readiness drains live workers as
-    /// a shutdown does, so connections that already arrived get up to
-    /// `drain_timeout` to finish before the error returns.
+    /// Every kernel feature the configuration needs must already be checked
+    /// (`kernel.check`, ADR-0027), the fd table presized when configured
+    /// (ADR-0022) and signals blocked, all before any thread exists. Success
+    /// means every started worker has crossed the readiness barrier and
+    /// configured steering is attached; outside evidence builds that includes
+    /// a partial start, where at least one worker runs. On error everything
+    /// started is stopped, joined and released: a rejection after readiness
+    /// drains live workers as a shutdown does, so connections that already
+    /// arrived get up to `drain_timeout` to finish before the error returns.
     pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
         const nworkers = shared.cfg.workers;
         if (nworkers > max_workers) return error.TooManyWorkers;

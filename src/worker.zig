@@ -327,33 +327,27 @@ pub const Worker = struct {
 
         try self.initRing();
         errdefer self.ring.deinit();
-        // `kernel.check` decided recv_bundle before any worker started, on a
-        // probe ring with this ring's flags. The basic-ring fallback is not
-        // that ring, and the knob was measured only against the other one.
+        // `kernel.check` decided every knob below before any worker started,
+        // on a probe ring with this ring's flags, so nothing here asks the
+        // kernel whether it can. The basic-ring fallback is not such a ring,
+        // and recv_bundle was measured only against the other one.
         if (cfg.recv_bundle and self.ring_fallback) {
             sys.err("worker {d}: recv_bundle refused on the basic-ring fallback: measured only against SINGLE_ISSUER|DEFER_TASKRUN", .{self.id});
             return error.Sys;
         }
         if (cfg.recv_bundle and self.id == 0)
             sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
-        if (cfg.napi_busy_poll_us != 0) {
-            switch (cfg.napi_tracking) {
-                .dynamic => sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.9+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
-                    return e;
-                },
-                .static => {
-                    sys.registerNapiStatic(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                        sys.err("worker {d}: napi_tracking static needs IO_URING_NAPI_TRACKING_STATIC (Linux 6.13+)", .{self.id});
-                        return e;
-                    };
-                    self.napi_static = true;
-                },
-            }
+        if (kernel.Needs.of(cfg).napi) |napi| {
+            // The registration the probe ring took, through the same function.
+            // Refused here even so, it fails this worker's start, as any failed
+            // syscall in `init` does: no worker runs without the knob.
+            const rc = kernel.registerNapi(self.ring.fd, napi);
+            if (linux.errno(rc) != .SUCCESS) return sys.fail("io_uring_register(NAPI)", rc);
+            self.napi_static = napi.tracking == .static;
             if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}, tracking={s}", .{
-                cfg.napi_busy_poll_us,
-                if (cfg.napi_prefer_busy_poll) "on" else "off",
-                @tagName(cfg.napi_tracking),
+                napi.busy_poll_us,
+                if (napi.prefer) "on" else "off",
+                @tagName(napi.tracking),
             });
         }
 

@@ -789,7 +789,8 @@ pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 // io_uring NAPI busy polling
 // ---------------------------------------------------------------------------
 
-/// `IORING_REGISTER_NAPI` (Linux 6.9+). Once registered, a wait on the ring
+/// `IORING_REGISTER_NAPI` (Linux 6.9+) on `ring_fd`, returning the syscall's
+/// raw result for the caller to judge. Once registered, a wait on the ring
 /// with nothing to complete spends up to `usecs` polling the NAPI instances
 /// the ring's sockets were last seen on — the id is read from `sk->sk_napi_id`
 /// whenever a request arms poll, so a multishot receive keeps it fresh — before
@@ -802,15 +803,27 @@ pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 /// which `busy_poll_stop` (net/core/dev.c) only does when the device's
 /// `napi_defer_hard_irqs` and `gro_flush_timeout` are both set.
 ///
-/// EINVAL from a kernel before 6.9 or an IOPOLL ring; EOPNOTSUPP from a kernel
-/// built without CONFIG_NET_RX_BUSY_POLL (the stubs in io_uring/napi.h). One
-/// quirk the test below leans on: the call writes the ring's PREVIOUS setting
-/// back into the struct it was given.
-pub fn registerNapi(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
-    var napi = std.mem.zeroes(linux.io_uring_napi);
-    napi.busy_poll_to = usecs;
-    napi.prefer_busy_poll = @intFromBool(prefer);
-    return check("io_uring_register(NAPI)", linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1));
+/// `static` asks for `IO_URING_NAPI_TRACKING_STATIC` (Linux 6.13): the kernel
+/// stops learning ids from poll arms, and the application owns the list via
+/// `napiStaticAddId`. The busy-poll loop is identical in both modes
+/// (`io_napi_busy_loop`, io_uring/napi.c, v6.13); what static removes is the
+/// per-event `io_napi_add` bookkeeping and the 60 s stale scan. Dynamic
+/// tracking zeroes `opcode` and `op_param`, so its 16 bytes are the 6.9
+/// layout's.
+///
+/// EINVAL from a kernel before 6.9, from a static request before 6.13 (the
+/// mode lands in a must-be-zero byte there) or, from 6.11, an IOPOLL ring;
+/// EOPNOTSUPP from one built without CONFIG_NET_RX_BUSY_POLL (io_uring/napi.h's
+/// stubs). One quirk the test below leans on: the call writes the ring's
+/// PREVIOUS setting back into the struct it was given.
+pub fn registerNapi(ring_fd: fd_t, usecs: u32, prefer: bool, static: bool) usize {
+    var napi = io_uring_napi_613{
+        .busy_poll_to = usecs,
+        .prefer_busy_poll = @intFromBool(prefer),
+        .opcode = NAPI_REGISTER_OP,
+        .op_param = if (static) NAPI_TRACKING_STATIC else NAPI_TRACKING_DYNAMIC,
+    };
+    return linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1);
 }
 
 /// The 6.13 `struct io_uring_napi`: `opcode` and `op_param` overlay bytes
@@ -837,24 +850,8 @@ comptime {
 const NAPI_REGISTER_OP: u8 = 0; // IO_URING_NAPI_REGISTER_OP
 const NAPI_STATIC_ADD_ID: u8 = 1; // IO_URING_NAPI_STATIC_ADD_ID
 const NAPI_STATIC_DEL_ID: u8 = 2; // IO_URING_NAPI_STATIC_DEL_ID
+const NAPI_TRACKING_DYNAMIC: u32 = 0; // IO_URING_NAPI_TRACKING_DYNAMIC
 const NAPI_TRACKING_STATIC: u32 = 1; // IO_URING_NAPI_TRACKING_STATIC
-
-/// `IO_URING_NAPI_TRACKING_STATIC` (Linux 6.13): same registration as
-/// `registerNapi`, but the kernel stops learning ids from poll arms — the
-/// application owns the list via `napiStaticAddId`. The busy-poll loop is
-/// identical in both modes (`io_napi_busy_loop`, io_uring/napi.c, v6.13);
-/// what static removes is the per-event `io_napi_add` bookkeeping and the
-/// 60 s stale scan. EINVAL from any pre-6.13 kernel (the mode lands in a
-/// must-be-zero byte there).
-pub fn registerNapiStatic(ring_fd: fd_t, usecs: u32, prefer: bool) Error!void {
-    var napi = io_uring_napi_613{
-        .busy_poll_to = usecs,
-        .prefer_busy_poll = @intFromBool(prefer),
-        .opcode = NAPI_REGISTER_OP,
-        .op_param = NAPI_TRACKING_STATIC,
-    };
-    return check("io_uring_register(NAPI static)", linux.io_uring_register(ring_fd, .REGISTER_NAPI, &napi, 1));
-}
 
 /// Add one NAPI id to a ring in static tracking mode. EEXIST — the id is
 /// already listed — is the goal state, not a failure. A registered id that
@@ -893,7 +890,7 @@ test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {
         .INVAL, .OPNOTSUPP => return error.SkipZigTest,
         else => return error.TestUnexpectedResult,
     }
-    try registerNapi(ring.fd, 50, true);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(registerNapi(ring.fd, 50, true, false)));
     // Registering again hands back what the ring had before the call: the
     // 50 us and the flag it was just given, in the kernel's own unit.
     var back = std.mem.zeroes(linux.io_uring_napi);

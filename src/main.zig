@@ -181,7 +181,8 @@ fn summarise(cfg: *const config.Config) void {
 // ---------------------------------------------------------------------------
 
 fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
-    // Core kernel features, before anything else touches the kernel (ADR-0027).
+    // Every core kernel feature, and every optional one the configuration
+    // turns on, before anything else touches the kernel (ADR-0027).
     try kernel.check(.of(cfg));
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
