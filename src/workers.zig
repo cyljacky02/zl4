@@ -386,13 +386,20 @@ const TestFixture = struct {
 
 const Descriptors = std.bit_set.Static(1024);
 
+const OpenDescriptors = struct {
+    /// Which of the lowest descriptor numbers are open.
+    low: Descriptors = .empty,
+    /// How many descriptors are open in all.
+    total: usize = 0,
+};
+
 /// The process's open descriptors, without the one used to list them.
-fn openDescriptors() !Descriptors {
+fn openDescriptors() !OpenDescriptors {
     const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return error.TestDirectoryFailed;
     const dir: sys.fd_t = @intCast(rc);
     defer sys.closeFd(dir);
-    var open: Descriptors = .empty;
+    var open: OpenDescriptors = .{};
     var buffer: [4096]u8 align(8) = undefined;
     while (true) {
         const n = linux.getdents64(dir, &buffer, buffer.len);
@@ -406,14 +413,15 @@ fn openDescriptors() !Descriptors {
             offset += entry.reclen;
             // "." and ".." are not descriptors.
             const fd = std.fmt.parseInt(usize, std.mem.span(name), 10) catch continue;
-            if (fd >= Descriptors.bit_length) return error.TestDescriptorOutOfRange;
-            if (fd != @as(usize, @intCast(dir))) open.set(fd);
+            if (fd == @as(usize, @intCast(dir))) continue;
+            open.total += 1;
+            if (fd < Descriptors.bit_length) open.low.set(fd);
         }
     }
 }
 
 fn descriptorCount() !usize {
-    return (try openDescriptors()).count();
+    return (try openDescriptors()).total;
 }
 
 /// The RLIMIT_NOFILE soft limit below which exactly `free` descriptor numbers
@@ -622,6 +630,12 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     try fixture.init();
     defer fixture.deinit();
     fixture.cfg.workers = 2;
+    // UDP, so the running worker opens nothing while the limit is low. A TCP
+    // worker arms accept as soon as it runs, and io_uring takes accept's
+    // descriptor before it looks for a connection: under this limit that
+    // completes at once with EMFILE, again and again, and can also take a
+    // slot the second worker's preparation needs.
+    fixture.listeners[0].proto = .udp;
     var logs = try TestLog.begin();
     defer logs.deinit();
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
@@ -631,7 +645,7 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     // preparations and one ring: exactly one of the two workers fails init.
     const original = try sys.posix.getrlimit(.NOFILE);
     var limited = original;
-    limited.cur = try limitLeaving(try openDescriptors(), 2 * 2 + 1);
+    limited.cur = try limitLeaving((try openDescriptors()).low, 2 * 2 + 1);
     try sys.posix.setrlimit(.NOFILE, limited);
     const result = Workers.start(tracked.allocator(), &fixture.shared);
     try sys.posix.setrlimit(.NOFILE, original);
