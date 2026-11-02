@@ -200,7 +200,9 @@ jobs:
       # The build summary exposes aggregate skips (including intentionally
       # disabled evidence tests). Re-run required worker fixtures with evidence
       # enabled and ordinary per-test output: ring/buffer setup skips must fail,
-      # not silently turn absent Linux coverage into a green job.
+      # not silently turn absent Linux coverage into a green job. Each Required
+      # step reads its log with `account-lane.sh required`: every test must
+      # report OK, and the test runner's own count must agree.
       - name: Required Linux worker fixtures in both layouts
         if: ${{ !cancelled() }}
         shell: bash
@@ -214,7 +216,7 @@ jobs:
             .github/lane.sh zig test -O${{ matrix.optimize }} --dep build_options \
               -Mroot=src/main.zig -Mbuild_options="$options" \
               --test-filter worker.test. 2>&1 | tee "$log" || status=1
-            if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+            if ! bash .github/account-lane.sh required "$log"; then
               echo "::error::Required worker coverage failed, skipped, or absent for $slots slots"
               status=1
             fi
@@ -239,14 +241,11 @@ jobs:
               --test-filter 'slot-use mask' 2>&1 | tee "$log" || status=1
             # Exactly these four fixtures, each reporting OK: a renamed, lost
             # or swapped one fails here, not only a wrong count.
-            named=1
-            for t in 'metrics.test.the slot-use mask costs a normal build nothing' \
-                     'metrics.test.slot-use mask scrapes the bitwise OR of every worker' \
-                     'worker.test.slot-use mask records each zero-copy slot' \
-                     'worker.test.slot-use mask ignores copying sends'; do
-              grep -F "$t" "$log" | grep -q 'OK$' || named=0
-            done
-            if grep -q 'SKIP' "$log" || ! grep -Fxq 'All 4 tests passed.' "$log" || [ "$named" = 0 ]; then
+            if ! bash .github/account-lane.sh required "$log" --exactly \
+                'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line' \
+                'metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum' \
+                'worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification' \
+                'worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications'; then
               echo "::error::Required slot-use mask coverage failed, skipped, or absent for $slots slots"
               status=1
             fi
@@ -260,7 +259,7 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/correctness/benchmark.log"
           .github/lane.sh zig test bench/bench.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
-          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+          if ! bash .github/account-lane.sh required "$log"; then
             echo '::error::Required benchmark coverage skipped or absent'
             exit 1
           fi
@@ -277,9 +276,8 @@ jobs:
           log="$RUNNER_TEMP/correctness/attempt-store.log"
           expected=21
           .github/lane.sh zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
-          ok=$(grep -cE '^[0-9]+/[0-9]+ validation_store\.test\..*\.\.\.OK$' "$log" || true)
-          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log" || [ "$ok" != "$expected" ]; then
-            echo "::error::Required attempt-store coverage failed, skipped, or absent ($ok of $expected store fixtures OK)"
+          if ! bash .github/account-lane.sh required "$log" --count validation_store.test. "$expected"; then
+            echo "::error::Required attempt-store coverage failed, skipped, or absent ($expected store fixtures must report OK)"
             exit 1
           fi
 

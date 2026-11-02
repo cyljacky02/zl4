@@ -32,6 +32,16 @@ EOF
 # Pipelines run case_ in subshells: keep failed case names in a file (#113).
 failed="$work/failed"
 : > "$failed"
+report() { # name, problems (none when it passed), the module's output
+  if [ -z "$2" ]; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: $2"
+    sed 's/^/     /' "$3"
+    echo "$1" >> "$failed"
+  fi
+}
+
 case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
   local name=$1 want=$2 kernel=$3 root="$work/$1" got=0 problem=''
   local dir="$root/artifacts" cache="$root/cache"
@@ -336,13 +346,48 @@ EOF
     fi
     grep -Fq 'a line the test printed' "$dir/direct-lane.log" || problem="$problem lost test output"
   fi
-  if [ -z "$problem" ]; then
-    echo "ok   $name"
-  else
-    echo "FAIL $name: $problem"
-    sed 's/^/     /' "$dir/out.txt"
-    echo "$name" >> "$failed"
+  report "$name" "$problem" "$dir/out.txt"
+}
+
+# The Required steps' check reads one `zig test` log, as a step captured it
+# through lane.sh. One test prints before its result, as worker tests do.
+required_log() {
+  cat <<'EOF'
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+1/3 worker.test.ring setup...OK
+2/3 worker.test.prints first...[warn ] a line the test printed
+OK
+3/3 metrics.test.mask scrape...OK
+All 3 tests passed.
+EOF
+}
+# name, expected exit, the output's ::error:: lines exactly, one argument
+# each, ending in --, then the step's own arguments; the log on stdin. {log}
+# is the log's path.
+required_case() {
+  local name=$1 want=$2 root="$work/required/$1" got=0 problem='' errors=''
+  shift 2
+  while [ "$1" != -- ]; do
+    errors+="${1//\{log\}/$root/step.log}"$'\n'
+    shift
+  done
+  shift
+  mkdir -p "$root"
+  cat > "$root/step.log"
+  (
+    # Required fixtures are not a lane's accounting: no expected set, no
+    # lane, no step summary.
+    unset LANE_KERNEL EXPECTED_SKIPS
+    export GITHUB_STEP_SUMMARY="$root/step-summary.md"
+    bash "$here/account-lane.sh" required "$root/step.log" "$@"
+  ) > "$root/out.txt" 2>&1 || got=1
+  [ "$got" = "$want" ] || problem="exit $got, wanted $want"
+  errors=${errors%$'\n'}
+  if [ "$(grep '^::error::' "$root/out.txt")" != "$errors" ]; then
+    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
   fi
+  [ ! -e "$root/step-summary.md" ] || problem="$problem wrote a step summary"
+  report "$name" "$problem" "$root/out.txt"
 }
 
 base_log | case_ floor-clean 0 6.12.115
@@ -382,6 +427,53 @@ base_log | case_ diagnostic-only-summary 1 6.12.115
 base_log | case_ relative-artifacts 0 6.12.115
 base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
+
+required_log | required_case required-clean 0 --
+required_log | sed 's/mask scrape\.\.\.OK/mask scrape...SKIP/; s/^All 3 tests passed\.$/2 passed; 1 skipped; 0 failed./' \
+  | required_case required-skip 1 '::error::skipped in {log}: metrics.test.mask scrape' \
+    "::error::the test runner's count in {log} is '2 passed; 1 skipped; 0 failed.', not 'All 3 tests passed.'" --
+# Zig 0.17's shapes for a failed test, a test that crashed the runner, and
+# a build that ran nothing.
+required_log | sed 's/^3\/3 metrics.test.mask scrape\.\.\.OK$/3\/3 metrics.test.mask scrape...FAIL (TestUnexpectedResult)\n\/zig\/lib\/std\/testing.zig:584:14: 0x10a0f1f in expect (test)\n    if (!ok) return error.TestUnexpectedResult;/; s/^All 3 tests passed\.$/2 passed; 0 skipped; 1 failed.\nerror: the following test command failed with exit code 1:/' \
+  | required_case required-fail 1 '::error::failed in {log}: metrics.test.mask scrape' \
+    "::error::the test runner's count in {log} is '2 passed; 0 skipped; 1 failed.', not 'All 3 tests passed.'" --
+required_log | sed '/^OK$/,$d; s/^\(2\/3 .*\)$/\1\nthread 4242 panic: reached unreachable code/' \
+  | required_case required-crash 1 '::error::no recognised result in {log}: worker.test.prints first' \
+    "::error::the test runner's count in {log} is missing, not 'All 2 tests passed.'" --
+printf '%s\n' '# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)' \
+  'src/worker.zig:1:1: error: expected type expression' \
+  'error: the following command failed with 1 compilation errors:' \
+  | required_case required-absent 1 '::error::no test ran in {log}' --
+# The runner's own count checks the table: a test line the parser misses
+# leaves them apart.
+required_log | sed 's/^1\/3 worker.test.ring setup\.\.\./1\/3 worker.test.ring setup --/' \
+  | required_case required-runner-count-disagrees 1 \
+    "::error::the test runner's count in {log} is 'All 3 tests passed.', not 'All 2 tests passed.'" --
+required_log | sed '$d' \
+  | required_case required-runner-count-missing 1 \
+    "::error::the test runner's count in {log} is missing, not 'All 3 tests passed.'" --
+# --exactly: the tests that ran are these, by full name. A renamed, lost,
+# swapped or added test fails, not only a wrong count.
+exactly=(--exactly 'worker.test.ring setup' 'worker.test.prints first' 'metrics.test.mask scrape')
+required_log | required_case required-exactly 0 -- "${exactly[@]}"
+required_log | sed 's/mask scrape\.\.\./mask scrape, renamed.../' \
+  | required_case required-exactly-renamed 1 '::error::did not run in {log}: metrics.test.mask scrape' \
+    '::error::ran in {log}, but is not named: metrics.test.mask scrape, renamed' -- "${exactly[@]}"
+required_log | sed '/mask scrape/d; s/^All 3 tests/All 2 tests/' \
+  | required_case required-exactly-lost 1 '::error::did not run in {log}: metrics.test.mask scrape' -- "${exactly[@]}"
+required_log | sed 's/^All 3 tests passed\.$/4\/4 worker.test.added...OK\nAll 4 tests passed./' \
+  | required_case required-exactly-added 1 '::error::ran in {log}, but is not named: worker.test.added' -- "${exactly[@]}"
+# --count: exactly n of the tests that ran have names that start with the
+# prefix, as the attempt store's contract pins its fixtures. One prints
+# before its result, which a count of "...OK" lines would miss.
+required_log | required_case required-prefix-count 0 -- --count worker.test. 2
+required_log | required_case required-prefix-count-short 1 \
+  '::error::{log} ran 2 tests named worker.test.*, not 3' -- --count worker.test. 3
+required_log | required_case required-prefix-count-over 1 \
+  '::error::{log} ran 2 tests named worker.test.*, not 1' -- --count worker.test. 1
+# A step's misspelt expectation fails the step; it is never ignored.
+required_log | required_case required-unknown-argument 1 \
+  '::error::account-lane.sh required: unknown argument --exact' -- --exact 'worker.test.ring setup'
 if [ "${ACCOUNT_LANE_TEST_CANARY-}" = 1 ]; then
   base_log | case_ canary 1 6.12.115
 fi

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# The one reader of Zig's test output in test.yml. It accounts for a
-# successful All suites build on one lane; the caller captures all-suites.log
-# in <dir>, and this module owns inventory, replay and skip policy, and the
-# lane's step summary ($GITHUB_STEP_SUMMARY, headed with LANE_KERNEL and
-# LANE_OPTIMIZE).
+# The one reader of Zig's test output in test.yml: the build summary of
+# `zig build test --summary all`, and the test runner's per-test lines.
+#
 #   bash .github/account-lane.sh <dir>
+# accounts for a successful All suites build on one lane. The caller captures
+# all-suites.log in <dir>; this module owns inventory, replay and skip policy,
+# and the lane's step summary ($GITHUB_STEP_SUMMARY, headed with LANE_KERNEL
+# and LANE_OPTIMIZE).
+#
+#   bash .github/account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]
+# checks one Required step's `zig test` log (see required() below).
 #
 # Skips are checked by name (ADR-0027: a test may not skip a kernel feature
 # the lane's kernel has). The lane's complete set of skips must equal the
@@ -36,6 +41,91 @@ results() {
        test != "" && match($0, /^(OK|SKIP|FAIL|LEAK)/) { flush(substr($0, 1, RLENGTH)) }
        END { flush("?") }' "$1"
 }
+
+# The Required steps' check of one `zig test` log, as a step captured it
+# through lane.sh: every test the log started reported OK, at least one test
+# ran, and the test runner's own closing count agrees. With --exactly, the
+# tests that ran are the ones named, by full name; with --count, exactly <n>
+# of them have names that start with <prefix>.
+required() {
+  local usage='usage: account-lane.sh required <log> [--count <prefix> <n>] [--exactly <test>...]'
+  local log=${1:?$usage}
+  shift
+  local status=0 row test counted named=0 prefix='' count='' n
+  local -a rows names=()
+  local -A ran=() wanted=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --count) prefix=${2:?$usage} count=${3:?$usage}; shift 3 ;;
+      --exactly) shift; named=1 names=("$@"); break ;;
+      *) echo "::error::account-lane.sh required: unknown argument $1"; return 1 ;;
+    esac
+  done
+  mapfile -t rows < <(results "$log" | cut -f 2-)
+  for row in "${rows[@]}"; do
+    test=${row%$'\t'*}
+    case ${row##*$'\t'} in
+      OK) ;;
+      SKIP) echo "::error::skipped in $log: $test"; status=1 ;;
+      '?') echo "::error::no recognised result in $log: $test"; status=1 ;;
+      *) echo "::error::failed in $log: $test"; status=1 ;;
+    esac
+  done
+  # The runner closes with "All N tests passed." only when every test
+  # passed, and with "P passed; S skipped; F failed." otherwise. The last
+  # such line is the runner's, after anything a test printed.
+  if [ "${#rows[@]}" = 0 ]; then
+    echo "::error::no test ran in $log"
+    status=1
+  else
+    counted=$(awk '/^All [0-9]+ tests passed\.$/ || /^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.$/ { last = $0 }
+                   END { print last }' "$log" || true)
+    if [ "$counted" != "All ${#rows[@]} tests passed." ]; then
+      if [ -n "$counted" ]; then counted="'$counted'"; else counted=missing; fi
+      echo "::error::the test runner's count in $log is $counted, not 'All ${#rows[@]} tests passed.'"
+      status=1
+    fi
+  fi
+  if [ "$named" = 1 ]; then
+    for row in "${rows[@]}"; do
+      ran[${row%$'\t'*}]=1
+    done
+    for test in "${names[@]}"; do
+      wanted[$test]=1
+      if [ -z "${ran[$test]-}" ]; then
+        echo "::error::did not run in $log: $test"
+        status=1
+      fi
+    done
+    for row in "${rows[@]}"; do
+      test=${row%$'\t'*}
+      if [ -z "${wanted[$test]-}" ]; then
+        echo "::error::ran in $log, but is not named: $test"
+        status=1
+      fi
+    done
+  fi
+  if [ -n "$prefix" ]; then
+    n=0
+    for row in "${rows[@]}"; do
+      if [[ $row == "$prefix"* ]]; then n=$((n + 1)); fi
+    done
+    if [ "$n" != "$count" ]; then
+      echo "::error::$log ran $n tests named $prefix*, not $count"
+      status=1
+    fi
+  fi
+  if [ "$status" = 0 ]; then
+    echo "${#rows[@]} tests passed in $log."
+  fi
+  return "$status"
+}
+
+if [ "${1-}" = required ]; then
+  shift
+  required "$@"
+  exit
+fi
 
 dir=$(cd "${1:?usage: account-lane.sh <artifact-directory>}" && pwd)
 kernel=${LANE_KERNEL:?LANE_KERNEL must name the lane}
