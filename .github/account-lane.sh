@@ -6,7 +6,10 @@ set -euo pipefail
 export LC_ALL=C
 
 dir=$(cd "${1:?usage: account-lane.sh <artifact-directory>}" && pwd)
-: > "$dir/all-suites-counts.txt"
+if ! : > "$dir/all-suites-counts.txt"; then
+  echo "::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
+  exit 1
+fi
 if [ ! -f "$dir/all-suites.log" ]; then
   echo '::error::missing All suites log'
   exit 1
@@ -62,9 +65,22 @@ if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
   exit 1
 fi
 run_all='status=0; for b; do echo "== $b"; "$b" || status=1; done; exit "$status"'
-.github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null || {
-  cat "$dir/direct-lane.log"
+# Read each command's status: the pipeline's alone cannot tell a failed
+# suite from a log that could not be written. tee drains its input even when
+# writing the log fails, so the lane command's status stays its own. Printing
+# the log is best effort, and awk terminates even a disk-full partial line
+# before the ::error:: command, which the runner only reads at line start.
+replay_status=0 record_status=0
+.github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null \
+  || replay_status=${PIPESTATUS[0]} record_status=${PIPESTATUS[1]}
+if [ "$record_status" != 0 ]; then
+  echo "::error::the direct run could not be recorded in $dir/direct-lane.log"
+fi
+if [ "$replay_status" != 0 ]; then
+  awk 1 "$dir/direct-lane.log" || true
   echo '::error::a suite failed when run directly on this lane'
+fi
+if [ "$replay_status" != 0 ] || [ "$record_status" != 0 ]; then
   exit 1
-}
+fi
 bash .github/skip-check.sh "$dir" "$tests" "$skipped" | tee "$dir/skip-check.txt"

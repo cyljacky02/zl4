@@ -73,7 +73,9 @@ EOF
   done
   # Summary fixtures are independent of the replay output, never totals
   # supplied to the checker. Each case exercises the same public command.
-  local diagnostic='' before_replay=0
+  # A diagnostic must appear in the output. errors, where set, are its
+  # ::error:: lines exactly: any other would blame the wrong thing (#119).
+  local diagnostic='' errors='' before_replay=0 at_replay=0
   case "$name" in
     inventory-missing)
       rm "$cache/o/b/test-zc-slots-8"
@@ -98,10 +100,49 @@ EOF
     replay-failure)
       echo 'exit 23' >> "$cache/o/a/test"
       diagnostic='a suite failed when run directly on this lane'
+      at_replay=1
       ;;
     adapter-failure)
       touch "$root/.github/lane-fails"
       diagnostic='a suite failed when run directly on this lane'
+      at_replay=1
+      ;;
+    unwritable-replay-log)
+      # Every suite passes. A directory where the log goes cannot be
+      # written by anyone, root included.
+      mkdir "$dir/direct-lane.log"
+      errors="::error::the direct run could not be recorded in $dir/direct-lane.log"
+      at_replay=1
+      ;;
+    replay-failure-unwritable-log)
+      echo 'exit 23' >> "$cache/o/a/test"
+      mkdir "$dir/direct-lane.log"
+      errors="::error::the direct run could not be recorded in $dir/direct-lane.log"
+      errors+=$'\n::error::a suite failed when run directly on this lane'
+      at_replay=1
+      ;;
+    partial-replay-log|replay-failure-partial-log)
+      # Like GNU tee on a full disk: retain a prefix without a newline,
+      # continue draining the suites, and report the recording failure.
+      mkdir "$root/bin"
+      cat > "$root/bin/tee" <<'EOF'
+#!/usr/bin/env bash
+head -c 12 > "$1"
+cat > /dev/null
+exit 1
+EOF
+      chmod +x "$root/bin/tee"
+      errors="::error::the direct run could not be recorded in $dir/direct-lane.log"
+      if [ "$name" = replay-failure-partial-log ]; then
+        echo 'exit 23' >> "$cache/o/a/test"
+        errors+=$'\n::error::a suite failed when run directly on this lane'
+      fi
+      at_replay=1
+      ;;
+    unwritable-counts)
+      mkdir "$dir/all-suites-counts.txt"
+      errors="::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
+      before_replay=1
       ;;
     unnamed-summary)
       sed 's/run test test 2 pass/run test 2 pass/' "$dir/all-suites.log" > "$dir/changed"
@@ -130,6 +171,19 @@ EOF
         '+- run test (reused)' >> "$dir/all-suites.log"
       ;;
     malformed-result) diagnostic='in All suites, 8 and 3' ;;
+    large-allowance)
+      # More than a pipe buffer after the first allowed test. A search that
+      # exits at that match must not turn cut's SIGPIPE into "no suite ran it".
+      awk '/^2 passed;/ {
+             for (i = 5; i <= 4100; i++) printf "%d/4100 sys.test.padding %080d...OK\n", i, i
+             print "4098 passed; 2 skipped; 0 failed."; next
+           }
+           { sub(/\/4 /, "/4100 "); print }' "$cache/o/a/test.output" > "$dir/changed"
+      mv "$dir/changed" "$cache/o/a/test.output"
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 4098 pass, 2 skip (4100 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      ;;
     unused-allowance) diagnostic='but no suite ran it' ;;
     default-cache) mv "$cache" "$root/.zig-cache" ;;
     missing-summary)
@@ -214,7 +268,7 @@ EOF
   (
     cd "$root"
     export LANE_KERNEL=$kernel SKIP_ALLOW_6_12=$allow EXPECTED_SKIPS="$root/expected.tsv" \
-      ZIG_LOCAL_CACHE_DIR="$cache"
+      ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH"
     if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
     if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
     bash .github/account-lane.sh "$dir"
@@ -223,19 +277,27 @@ EOF
   if [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$dir/out.txt"; then
     problem="$problem missing diagnostic: $diagnostic"
   fi
+  if [ -n "$errors" ] && [ "$(grep '^::error::' "$dir/out.txt")" != "$errors" ]; then
+    problem="$problem ::error:: lines are not exactly: ${errors//$'\n'/ then }"
+  fi
   if [ "$name" = replay-failure ] || [ "$name" = adapter-failure ]; then
     grep -Fq '== ' "$dir/direct-lane.log" || problem="$problem lost replay framing"
     grep -Fq '3 passed; 1 skipped; 0 failed.' "$dir/direct-lane.log" || problem="$problem did not retain/attempt the final suite"
     grep -Fq 'a line the test printed' "$dir/out.txt" || problem="$problem truncated failure output"
   fi
   if [ "$before_replay" = 1 ]; then
-    [ -f "$dir/all-suites-counts.txt" ] || problem="$problem missing summary counts artifact"
+    if [ "$name" != unwritable-counts ]; then
+      [ -f "$dir/all-suites-counts.txt" ] || problem="$problem missing summary counts artifact"
+    fi
     [ ! -e "$dir/direct-lane.log" ] || problem="$problem replayed an invalid build"
     if [ "$name" != missing-summary ]; then
       [ -s "$dir/all-suites.log" ] || problem="$problem lost build log"
     fi
   fi
-  if [ "$before_replay" = 0 ] && [ "$name" != replay-failure ] && [ "$name" != adapter-failure ]; then
+  if [ "$at_replay" = 1 ]; then
+    [ ! -e "$dir/skip-check.txt" ] || problem="$problem ran the skip check after the replay failed"
+  fi
+  if [ "$before_replay" = 0 ] && [ "$at_replay" = 0 ]; then
     for artifact in all-suites-counts.txt direct-lane.log results.tsv skips-lane.tsv \
         skips-expected.tsv skips-unexpected.tsv skips-missing.tsv skip-check.txt; do
       [ -f "$dir/$artifact" ] || problem="$problem missing $artifact"
@@ -265,6 +327,7 @@ base_log | case_ cached-summary 1 6.12.115
 base_log | case_ cached-without-counts 1 6.12.115
 base_log | case_ no-recognised-summary 1 7.0.0
 base_log | case_ missing-summary 1 6.12.115
+base_log | case_ unwritable-counts 1 6.12.115
 base_log | case_ malformed-summary 1 6.12.115
 base_log | case_ inconsistent-summary 1 6.12.115
 base_log | case_ inventory-missing 1 6.12.115
@@ -272,8 +335,13 @@ base_log | case_ inventory-extra 1 6.12.115
 base_log | case_ executable-filtering 0 6.12.115
 base_log | case_ replay-failure 1 6.12.115
 base_log | case_ adapter-failure 1 6.12.115
+base_log | case_ unwritable-replay-log 1 6.12.115
+base_log | case_ replay-failure-unwritable-log 1 6.12.115
+base_log | case_ partial-replay-log 1 6.12.115
+base_log | case_ replay-failure-partial-log 1 6.12.115
 base_log | case_ skipped-differ 1 6.12.115
 base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malformed-result 1 6.12.115
+base_log | case_ large-allowance 0 6.12.115
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
 base_log | case_ diagnostic-preamble 0 6.12.115
