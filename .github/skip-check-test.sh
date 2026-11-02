@@ -121,6 +121,24 @@ EOF
       errors+=$'\n::error::a suite failed when run directly on this lane'
       at_replay=1
       ;;
+    partial-replay-log|replay-failure-partial-log)
+      # Like GNU tee on a full disk: retain a prefix without a newline,
+      # continue draining the suites, and report the recording failure.
+      mkdir "$root/bin"
+      cat > "$root/bin/tee" <<'EOF'
+#!/usr/bin/env bash
+head -c 12 > "$1"
+cat > /dev/null
+exit 1
+EOF
+      chmod +x "$root/bin/tee"
+      errors="::error::the direct run could not be recorded in $dir/direct-lane.log"
+      if [ "$name" = replay-failure-partial-log ]; then
+        echo 'exit 23' >> "$cache/o/a/test"
+        errors+=$'\n::error::a suite failed when run directly on this lane'
+      fi
+      at_replay=1
+      ;;
     unwritable-counts)
       mkdir "$dir/all-suites-counts.txt"
       errors="::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
@@ -153,6 +171,19 @@ EOF
         '+- run test (reused)' >> "$dir/all-suites.log"
       ;;
     malformed-result) diagnostic='in All suites, 8 and 3' ;;
+    large-allowance)
+      # More than a pipe buffer after the first allowed test. A search that
+      # exits at that match must not turn cut's SIGPIPE into "no suite ran it".
+      awk '/^2 passed;/ {
+             for (i = 5; i <= 4100; i++) printf "%d/4100 sys.test.padding %080d...OK\n", i, i
+             print "4098 passed; 2 skipped; 0 failed."; next
+           }
+           { sub(/\/4 /, "/4100 "); print }' "$cache/o/a/test.output" > "$dir/changed"
+      mv "$dir/changed" "$cache/o/a/test.output"
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 4098 pass, 2 skip (4100 total)' \
+        '+- run test test-zc-slots-8 3 pass, 1 skip (4 total)' > "$dir/all-suites.log"
+      ;;
     unused-allowance) diagnostic='but no suite ran it' ;;
     default-cache) mv "$cache" "$root/.zig-cache" ;;
     missing-summary)
@@ -237,7 +268,7 @@ EOF
   (
     cd "$root"
     export LANE_KERNEL=$kernel SKIP_ALLOW_6_12=$allow EXPECTED_SKIPS="$root/expected.tsv" \
-      ZIG_LOCAL_CACHE_DIR="$cache"
+      ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH"
     if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
     if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
     bash .github/account-lane.sh "$dir"
@@ -306,8 +337,11 @@ base_log | case_ replay-failure 1 6.12.115
 base_log | case_ adapter-failure 1 6.12.115
 base_log | case_ unwritable-replay-log 1 6.12.115
 base_log | case_ replay-failure-unwritable-log 1 6.12.115
+base_log | case_ partial-replay-log 1 6.12.115
+base_log | case_ replay-failure-partial-log 1 6.12.115
 base_log | case_ skipped-differ 1 6.12.115
 base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malformed-result 1 6.12.115
+base_log | case_ large-allowance 0 6.12.115
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
 base_log | case_ diagnostic-preamble 0 6.12.115

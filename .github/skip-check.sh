@@ -44,7 +44,9 @@ allow="SKIP_ALLOW_$(echo "${kernel%.*}" | tr . _)"
 printf '%s\n' "${!allow-}" | sed '/^$/d' > "$dir/skip-allow.txt"
 grep -v '^#' "$expected" > "$dir/skips-expected.unsorted" || true
 while IFS= read -r test; do
-  if ! cut -f 2 "$dir/results.tsv" | grep -Fxq -- "$test"; then
+  # Drain cut even after a match: grep -q can close the pipe early, making
+  # cut's SIGPIPE look like a missing test under pipefail on a large suite.
+  if ! cut -f 2 "$dir/results.tsv" | grep -Fx -- "$test" > /dev/null; then
     echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
     status=1
   fi
