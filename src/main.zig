@@ -168,7 +168,7 @@ fn summarise(cfg: *const config.Config) void {
         // for recv_bundle: on a small-message load the zero-copy counters
         // stay zero by construction, and without this line a zero-copy row
         // could be a plain row under another name (issue #59).
-        if (l.proto == .tcp and l.zerocopy_min != 0)
+        if (kernel.sendsZeroCopy(l))
             sys.info("    zero-copy transmit: coalesced sends of {d}+ bytes go SEND_ZC/SENDMSG_ZC, usage reporting requested (Linux 6.2; refused once per worker below it)", .{l.zerocopy_min});
         for (l.servers) |s| {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
@@ -182,9 +182,7 @@ fn summarise(cfg: *const config.Config) void {
 
 fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
     // Core kernel features, before anything else touches the kernel (ADR-0027).
-    try kernel.check(.{ .zero_copy = for (cfg.listeners) |l| {
-        if (l.proto == .tcp and l.zerocopy_min != 0) break true;
-    } else false });
+    try kernel.check(.of(cfg));
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)

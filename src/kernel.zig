@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys.zig");
+const config = @import("config.zig");
 
 const linux = sys.linux;
 const fd_t = sys.fd_t;
@@ -57,12 +58,43 @@ const core_ops = [_]linux.IORING_OP{
 /// only when a TCP listener turns it on.
 const zero_copy_ops = [_]linux.IORING_OP{ .SEND_ZC, .SENDMSG_ZC };
 
-/// The optional kernel features a configuration turns on that `check`
-/// verifies. Each worker refuses `recv_bundle` and the NAPI knobs itself as it
-/// registers its ring.
+/// The optional kernel features a configuration turns on.
 pub const Needs = struct {
+    /// `SEND_ZC` and `SENDMSG_ZC`, for `zerocopy_min` on a TCP listener.
     zero_copy: bool = false,
+    /// `IORING_FEAT_RECVSEND_BUNDLE`, for `recv_bundle`.
+    recv_bundle: bool = false,
+    /// `IORING_REGISTER_NAPI` with the settings every worker registers, for
+    /// `napi_busy_poll`, `napi_prefer_busy_poll` and `napi_tracking`.
+    napi: ?Napi = null,
+
+    pub const Napi = struct {
+        busy_poll_us: u32,
+        prefer: bool = false,
+        tracking: config.NapiTracking = .dynamic,
+    };
+
+    /// The optional kernel features `cfg` turns on.
+    pub fn of(cfg: *const config.Config) Needs {
+        return .{
+            .zero_copy = for (cfg.listeners) |*l| {
+                if (sendsZeroCopy(l)) break true;
+            } else false,
+            .recv_bundle = cfg.recv_bundle,
+            .napi = if (cfg.napi_busy_poll_us == 0) null else .{
+                .busy_poll_us = cfg.napi_busy_poll_us,
+                .prefer = cfg.napi_prefer_busy_poll,
+                .tracking = cfg.napi_tracking,
+            },
+        };
+    }
 };
+
+/// Whether `l` turns zero-copy send on: `zerocopy_min` on a TCP listener. UDP
+/// never sends zero-copy, whatever its block says.
+pub fn sendsZeroCopy(l: *const config.Listener) bool {
+    return l.proto == .tcp and l.zerocopy_min != 0;
+}
 
 pub const Error = error{
     /// io_uring was refused: `kernel.io_uring_disabled`, a seccomp profile or
@@ -199,8 +231,9 @@ const Probe = struct {
         return probe;
     }
 
-    /// Checks that the kernel lists every core opcode, and every optional
-    /// kernel feature `needs` turns on.
+    /// Checks that the kernel lists every core opcode, and the zero-copy pair
+    /// when `needs` turns it on. Each worker still checks `recv_bundle` and
+    /// NAPI itself as it registers its ring.
     fn require(self: *const Probe, needs: Needs) Error!void {
         if (missingOp(&self.ops, needs)) |op| {
             if (std.mem.findScalar(linux.IORING_OP, &core_ops, op) != null) {
@@ -262,6 +295,28 @@ fn firstByte(path: [*:0]const u8) ?u8 {
     const n = linux.read(fd, &b, 1);
     if (linux.errno(n) != .SUCCESS or n != 1) return null;
     return b[0];
+}
+
+test "a configuration needs the optional kernel features its knobs turn on, and no others" {
+    // The knobs and their features, as the README's kernel table lists them.
+    const cases = [_]struct { text: []const u8, needs: Needs }{
+        .{ .text = "listen tcp :1 { server 127.0.0.1:2 }", .needs = .{} },
+        .{ .text = "listen tcp :1 { zerocopy_min 64k server 127.0.0.1:2 }", .needs = .{ .zero_copy = true } },
+        // UDP never sends zero-copy, whatever its block says.
+        .{ .text = "listen udp :1 { zerocopy_min 64k server 127.0.0.1:2 }", .needs = .{} },
+        .{ .text = "listen udp :1 { zerocopy_min 64k server 127.0.0.1:2 } listen tcp :3 { zerocopy_min 64k server 127.0.0.1:4 }", .needs = .{ .zero_copy = true } },
+        .{ .text = "recv_bundle on listen tcp :1 { server 127.0.0.1:2 }", .needs = .{ .recv_bundle = true } },
+        .{ .text = "napi_busy_poll 50us listen tcp :1 { server 127.0.0.1:2 }", .needs = .{ .napi = .{ .busy_poll_us = 50 } } },
+        .{
+            .text = "napi_busy_poll 200 napi_prefer_busy_poll on napi_tracking static listen tcp :1 { server 127.0.0.1:2 }",
+            .needs = .{ .napi = .{ .busy_poll_us = 200, .prefer = true, .tracking = .static } },
+        },
+    };
+    for (cases) |case| {
+        var cfg = try config.parse(std.testing.allocator, case.text);
+        defer cfg.deinit();
+        try std.testing.expectEqual(case.needs, Needs.of(&cfg));
+    }
 }
 
 test "kernel releases parse to major.minor and compare against the floor" {
