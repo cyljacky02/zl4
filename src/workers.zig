@@ -336,6 +336,46 @@ fn inChild(comptime body: fn () anyerror!void) !void {
     try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
 }
 
+const TestLog = struct {
+    fds: [2]sys.fd_t,
+    saved: sys.fd_t,
+    restored: bool = false,
+
+    fn begin() !TestLog {
+        var fds: [2]sys.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })));
+        errdefer {
+            sys.closeFd(fds[0]);
+            sys.closeFd(fds[1]);
+        }
+        const rc = linux.dup(2);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const saved: sys.fd_t = @intCast(rc);
+        errdefer sys.closeFd(saved);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(fds[1], 2)));
+        return .{ .fds = fds, .saved = saved };
+    }
+
+    fn read(self: *TestLog, output: []u8) ![]const u8 {
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(self.saved, 2)));
+        self.restored = true;
+        while (true) {
+            const n = linux.read(self.fds[0], output.ptr, output.len);
+            if (linux.errno(n) == .INTR) continue;
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+            sys.writeAll(2, output[0..n]);
+            return output[0..n];
+        }
+    }
+
+    fn deinit(self: *TestLog) void {
+        if (!self.restored) _ = linux.dup2(self.saved, 2);
+        sys.closeFd(self.saved);
+        sys.closeFd(self.fds[0]);
+        sys.closeFd(self.fds[1]);
+    }
+};
+
 fn refusedRingReleasesPreparation() !void {
     var fixture: TestFixture = undefined;
     try fixture.init();
@@ -353,29 +393,14 @@ fn refusedRingReleasesPreparation() !void {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
     // Require the actual worker initialization diagnostic, not just NoWorkers:
     // preparation/spawn refusal would otherwise pass without reaching the ring.
-    var logs: [2]sys.fd_t = undefined;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&logs, .{ .CLOEXEC = true, .NONBLOCK = true })));
-    defer sys.closeFd(logs[0]);
-    defer sys.closeFd(logs[1]);
-    const saved_rc = linux.dup(2);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(saved_rc));
-    const saved: sys.fd_t = @intCast(saved_rc);
-    defer sys.closeFd(saved);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(logs[1], 2)));
-    var restored = false;
-    defer if (!restored) {
-        _ = linux.dup2(saved, 2);
-    };
+    var logs = try TestLog.begin();
+    defer logs.deinit();
     const before = try countEntries("/proc/self/fd");
     const result = Workers.start(std.heap.page_allocator, &fixture.shared);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(saved, 2)));
-    restored = true;
     var output: [2048]u8 = undefined;
-    const n = linux.read(logs[0], &output, output.len);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
-    sys.writeAll(2, output[0..n]);
-    try std.testing.expect(std.mem.find(u8, output[0..n], "io_uring setup with modern flags failed") != null);
-    try std.testing.expect(std.mem.find(u8, output[0..n], "worker 0:") != null);
+    const text = try logs.read(&output);
+    try std.testing.expect(std.mem.find(u8, text, "io_uring setup with modern flags failed") != null);
+    try std.testing.expect(std.mem.find(u8, text, "worker 0:") != null);
     try std.testing.expectError(error.NoWorkers, result);
     try std.testing.expectEqual(before, try countEntries("/proc/self/fd"));
 }
@@ -457,4 +482,67 @@ fn failedPreparationReleasesEarlierListener() !void {
 
 test "preparation refusal releases an earlier listener before returning" {
     try inChild(failedPreparationReleasesEarlierListener);
+}
+
+fn mappedBytes() !usize {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(fd);
+    var buffer: [64 * 1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < buffer.len) {
+        const got = linux.read(fd, buffer[n..].ptr, buffer.len - n);
+        if (linux.errno(got) == .INTR) continue;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(got));
+        if (got == 0) break;
+        n += got;
+    }
+    if (n == buffer.len) return error.TestMapsTooLarge;
+    var total: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, buffer[0..n], '\n');
+    while (lines.next()) |line| {
+        const dash = std.mem.findScalar(u8, line, '-').?;
+        const space = std.mem.findScalar(u8, line, ' ').?;
+        total += try std.fmt.parseInt(usize, line[dash + 1 .. space], 16) - try std.fmt.parseInt(usize, line[0..dash], 16);
+    }
+    return total;
+}
+
+fn refusedArenaReleasesAllMappings() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.cfg.buffers = 128;
+    fixture.cfg.buffer_size = 32 * 1024;
+    const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    // Refuse this arena's 4-MiB mmap, after the provided-buffer ring was
+    // registered; unrelated thread, queue and recorder mappings still work.
+    const filter = [_]Filter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 3, .k = @intCast(@backingInt(linux.SYS.mmap)) },
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "arg1") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = 4 * 1024 * 1024 },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.NOMEM)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = Program{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+    var logs = try TestLog.begin();
+    defer logs.deinit();
+    const before = try mappedBytes();
+    const before_fds = try countEntries("/proc/self/fd");
+    const result = Workers.start(std.heap.page_allocator, &fixture.shared);
+    var output: [2048]u8 = undefined;
+    const text = try logs.read(&output);
+    try std.testing.expect(std.mem.find(u8, text, "mmap(4194304) failed") != null);
+    try std.testing.expectError(error.NoWorkers, result);
+    try std.testing.expectEqual(before_fds, try countEntries("/proc/self/fd"));
+    try std.testing.expectEqual(before, try mappedBytes());
+}
+
+test "arena refusal during worker startup releases every mapping" {
+    try inChild(refusedArenaReleasesAllMappings);
 }
