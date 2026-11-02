@@ -99,5 +99,16 @@ without the recorder, as `.github/expected-skips.tsv` lists.
   worker fixture through the pipeline gave the same records at the same
   indices.
 - **Builds.** Every Linux test artifact compiles in debug and fast.
-- **Not run.** No Linux suite has run on this change, the worker fixtures
-  included: GitHub CI was refused by account billing.
+- **Linux lanes, at `09ce59b`.** GitHub CI was refused by account billing,
+  so test.yml's two VM lanes ran on Linode instead.
+  - **Setup.** One `g6-standard-4` per lane, each booted into Ubuntu's
+    mainline build of its kernel, the build test.yml boots under virtme-ng:
+    6.12.115 and 6.18.60. Each lane ran test.yml's steps in debug and fast,
+    with their commands, as an unprivileged user.
+  - **Result.** Every step passed. Each mode ran 927 tests. 6.12.115
+    skipped 98: 92 build-disabled and 6 its kernel line allows. 6.18.60
+    skipped 92, all build-disabled. The worker fixtures (27 per layout), the
+    four slot-use mask fixtures in both layouts, and the benchmark and
+    attempt-store fixtures all passed.
+  - **Not run.** The runner lane, whose kernel is whatever GitHub's
+    ubuntu-24.04 runner boots.
