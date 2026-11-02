@@ -51,6 +51,9 @@ pub const Session = struct {
     state: State = .free,
     recv_armed: bool = false,
     acquired: bool = false,
+    /// The ring refused a submission for this session; the next tick asks
+    /// again for what its state still asks for (`retry`).
+    refused: bool = false,
 
     fd_up: sys.fd_t = -1,
     last_ms: u64 = 0,
@@ -63,8 +66,8 @@ pub const Session = struct {
     sa_len: u32 = 0,
 };
 
-inline fn recvUd(si: u32, gen: u16) u64 {
-    return (UD{ .op = .udp_recv_up, .idx = @intCast(si), .gen = gen }).pack();
+inline fn recvUd(si: u32, gen: u16) UD {
+    return .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = gen };
 }
 
 // ---------------------------------------------------------------------------
@@ -131,12 +134,14 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
     switch (ud.op) {
         .udp_recv_up => onUpstreamRecv(w, si, cqe),
         .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe),
-        .udp_close => {
-            if (!wrk.hasMore(cqe)) s.refs -= 1;
-            maybeFree(w, si);
-        },
+        // A close changes no state: its completion only ends its reference.
+        .udp_close => {},
         else => unreachable,
     }
+    // As in tcp.dispatch: the handlers change state only, and a final
+    // completion's reference is dropped here, after its handler.
+    wrk.dropIfFinal(s, cqe);
+    maybeFree(w, si);
 }
 
 inline fn dropBuffer(w: *Worker, bid: u16) void {
@@ -213,15 +218,14 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         return;
     }
 
-    const sq = w.sqe() orelse {
+    var op: linux.io_uring_sqe = undefined;
+    op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
+    if (!w.submitFor(s, .{ .op = .udp_send_up, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
         return;
-    };
+    }
     w.br.take(bid, payload_off, len);
-    sq.prep_send(s.fd_up, w.br.payload(bid), wrk.MSG_NOSIGNAL);
-    sq.user_data = (UD{ .op = .udp_send_up, .idx = @intCast(si), .gen = s.gen, .aux = bid }).pack();
-    s.refs += 1;
     s.inflight += 1;
     s.last_ms = w.now;
     w.stats.udp_packets_up.inc();
@@ -309,30 +313,25 @@ fn armUpstreamRecv(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open or s.recv_armed) return;
     if (w.br.available() == 0) return; // retried from the timer tick
-    const sq = w.sqe() orelse return;
-    sq.prep_rw(.RECV, s.fd_up, 0, 0, 0);
-    sq.rw_flags = 0;
-    sq.ioprio |= linux.IORING_RECV_MULTISHOT;
-    sq.flags |= linux.IOSQE_BUFFER_SELECT;
-    sq.buf_index = w.br.group;
-    sq.user_data = recvUd(si, s.gen);
+    var op: linux.io_uring_sqe = undefined;
+    op.prep_rw(.RECV, s.fd_up, 0, 0, 0);
+    op.rw_flags = 0;
+    op.ioprio |= linux.IORING_RECV_MULTISHOT;
+    op.flags |= linux.IOSQE_BUFFER_SELECT;
+    op.buf_index = w.br.group;
+    if (!w.submitFor(s, recvUd(si, s.gen), op)) return;
     s.recv_armed = true;
-    s.refs += 1;
 }
 
 fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
     const more = wrk.hasMore(cqe);
-    if (!more) {
-        s.recv_armed = false;
-        s.refs -= 1;
-    }
+    if (!more) s.recv_armed = false;
 
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
             closeSession(w, si);
-            maybeFree(w, si);
             return;
         };
         // This receive never sets the bundle flag, so exactly one buffer.
@@ -341,22 +340,23 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
             w.stats.udp_dropped.inc();
             dropBuffer(w, bid);
-        } else if (w.sqe()) |sq| {
-            w.br.take(bid, 0, len);
-            sq.prep_send(w.listeners[s.lid].fd, w.br.payload(bid), wrk.MSG_NOSIGNAL);
+        } else {
+            var op: linux.io_uring_sqe = undefined;
+            op.prep_send(w.listeners[s.lid].fd, w.br.data(bid)[0..len], wrk.MSG_NOSIGNAL);
             // Send-with-address: the reply goes back to the client on the
             // shared listening socket without a msghdr round trip.
-            sq.off = @intFromPtr(&s.sa);
-            sq.splice_fd_in = @intCast(s.sa_len);
-            sq.user_data = (UD{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }).pack();
-            s.refs += 1;
-            s.inflight += 1;
-            s.last_ms = w.now;
-            w.stats.udp_packets_down.inc();
-            w.stats.bytes_down.add(len);
-        } else {
-            w.stats.udp_dropped.inc();
-            dropBuffer(w, bid);
+            op.off = @intFromPtr(&s.sa);
+            op.splice_fd_in = @intCast(s.sa_len);
+            if (w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
+                w.br.take(bid, 0, len);
+                s.inflight += 1;
+                s.last_ms = w.now;
+                w.stats.udp_packets_down.inc();
+                w.stats.bytes_down.add(len);
+            } else {
+                w.stats.udp_dropped.inc();
+                dropBuffer(w, bid);
+            }
         }
     } else if (cqe.res < 0) {
         switch (cqe.err()) {
@@ -376,12 +376,10 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     }
 
     if (!more) armUpstreamRecv(w, si);
-    maybeFree(w, si);
 }
 
 fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
-    if (!wrk.hasMore(cqe)) s.refs -= 1;
     if (bid != 0xFFFF) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
     if (cqe.res < 0) {
@@ -393,7 +391,6 @@ fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
             else => w.stats.io_errors.inc(),
         }
     }
-    maybeFree(w, si);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,21 +401,30 @@ pub fn closeSession(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     s.state = .closing;
-    if (s.recv_armed) w.cancelByUserData(recvUd(si, s.gen));
     hashRemove(w, si);
     w.sess_wheel.remove(w.sessions.items, si);
-    if (s.fd_up >= 0) {
-        const ud = UD{ .op = .udp_close, .idx = @intCast(si), .gen = s.gen };
-        if (w.closeFdAsync(s.fd_up, ud)) s.refs += 1;
-        s.fd_up = -1;
-    }
     w.stats.udp_sessions_active.add(-1);
+    teardown(w, si);
     maybeFree(w, si);
+}
+
+/// Ask the ring for what closing still owes: the return receive's cancel
+/// and the upstream socket's close. What the ring refuses marks the session,
+/// and the next tick asks again (`retry`): only that cancel ends the
+/// receive, which holds the socket open whatever happens to its descriptor.
+fn teardown(w: *Worker, si: u32) void {
+    const s = w.sessions.at(si);
+    if (s.recv_armed) w.cancelFor(s, recvUd(si, s.gen));
+    if (s.fd_up >= 0 and w.closeFor(s, s.fd_up, .{ .op = .udp_close, .idx = @intCast(si), .gen = s.gen }))
+        s.fd_up = -1;
 }
 
 fn maybeFree(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .closing or s.refs != 0) return;
+    // A socket whose close the ring refused is still this session's: the
+    // next tick closes it (`teardown`), and that close's completion frees.
+    if (s.fd_up >= 0) return;
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
         s.acquired = false;
@@ -426,6 +432,16 @@ fn maybeFree(w: *Worker, si: u32) void {
     w.sess_wheel.remove(w.sessions.items, si);
     s.state = .free;
     w.sessions.free(si);
+}
+
+/// Ask again for what the ring refused this session (`Worker.submitFor`),
+/// from what its state still asks for. The tick after a refusal calls this.
+pub fn retry(w: *Worker, si: u32) void {
+    switch (w.sessions.at(si).state) {
+        .free => {},
+        .open => armUpstreamRecv(w, si),
+        .closing => teardown(w, si),
+    }
 }
 
 pub fn onTimeout(w: *Worker, si: u32) void {
