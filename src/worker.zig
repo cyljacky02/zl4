@@ -313,7 +313,7 @@ pub const Worker = struct {
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
-        // The worker entry exports it even when a later initialization step fails.
+        // `workerMain` (workers.zig) exports it even when a later step fails.
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;

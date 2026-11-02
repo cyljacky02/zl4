@@ -30,9 +30,15 @@ pub const Workers = struct {
         thread: std.Thread = undefined,
     };
 
-    /// Process capability checks, fd-table preparation and signal masking must
-    /// precede this call. Success means readiness and configured steering have
-    /// been established, including the existing partial-start policy.
+    /// Core kernel features must already be checked (`sys.checkKernel`,
+    /// ADR-0027), the fd table presized when configured (ADR-0022) and signals
+    /// blocked, all before any thread exists. Success means every started
+    /// worker has crossed the readiness barrier and configured steering is
+    /// attached; outside evidence builds that includes a partial start, where
+    /// at least one worker runs. On error everything started is stopped,
+    /// joined and released: a rejection after readiness drains live workers as
+    /// a shutdown does, so connections that already arrived get up to
+    /// `drain_timeout` to finish before the error returns.
     pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
         const nworkers = shared.cfg.workers;
         if (nworkers > max_workers) return error.TooManyWorkers;
@@ -57,15 +63,25 @@ pub const Workers = struct {
         const nworkers = cfg.workers;
         const nlisteners = cfg.listeners.len;
         const ncpu = sys.cpuCount();
-        // Worker-outer bind order makes reuseport group slot i worker i.
-        // Copy worker zero's descriptors before init transfers them into its
-        // Listener entries and leaves -1 in the prepared row (ADR-0016).
+        // Worker 0's row of listening sockets, copied before its thread starts.
+        // The attach below needs one member of each reuseport group and cannot
+        // read it out of `listener_fds`: `Worker.init` moves each entry into
+        // its `Listener` and leaves -1 behind, on the worker's own thread, so
+        // by then the read races the worker and would intermittently attach to
+        // nothing. The attach happens only once every started worker is
+        // running, so worker 0 still holds these descriptors when it does.
         const steer_fds: []sys.fd_t = if (cfg.reuseport_steer == .cpu)
             try self.allocator.alloc(sys.fd_t, nlisteners)
         else
             &.{};
         defer self.allocator.free(steer_fds);
 
+        // One row of listening sockets per worker. `prepare` binds them from
+        // this loop, so each `SO_REUSEPORT` group receives worker 0's socket
+        // first, then worker 1's, and so on: group slot i belongs to worker i.
+        // Whether that slot is also *on* CPU i depends on `affinity` and on
+        // nworkers not exceeding ncpu, since `cpu` below wraps. See
+        // `Worker.prepare`, ADR-0016.
         for (self.threads, 0..) |*t, i| {
             t.* = .{ .worker = .{
                 .id = @intCast(i),
@@ -80,6 +96,9 @@ pub const Workers = struct {
             if (i == 0 and steer_fds.len > 0) @memcpy(steer_fds, self.listener_fds[0..nlisteners]);
             t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
                 sys.err("worker {d} thread spawn failed: {s}", .{ i, @errorName(e) });
+                // This worker is not in threads[0..started], so `finish` will
+                // never release it: release what prepare bound here, or the
+                // sockets and its eventfd leak for the life of the process.
                 t.worker.closePrepared();
                 break;
             };
@@ -87,6 +106,9 @@ pub const Workers = struct {
         }
         if (self.started == 0) return error.NoWorkers;
 
+        // Wait for every worker to finish binding its ring before declaring the
+        // proxy up, so a startup failure is reported as one instead of as
+        // traffic errors later.
         var live: usize = 0;
         while (true) {
             var pending = false;
@@ -115,12 +137,28 @@ pub const Workers = struct {
             return error.NoWorkers;
         }
         sys.info("{d}/{d} workers running", .{ live, self.started });
+
+        // Only meaningful when the workers are actually on cores 0..live-1;
+        // unpinned, "the worker cores" names nothing.
         if (cfg.affinity) checkReceiveLocality(self.allocator, live, ncpu);
 
+        // ADR-0016's steering, attached once per reuseport group. Deliberately
+        // after the readiness barrier: the check below reads what each worker
+        // actually managed to do, and that is only settled once it has run
+        // `init`.
+        //
+        // `started`, not `nworkers`, is the modulus — a worker that failed to
+        // start leaves a smaller group, and a program indexing past the end of
+        // one is answered by the kernel with a fallback to the 4-tuple hash,
+        // i.e. by silently not steering.
         if (cfg.reuseport_steer == .cpu) {
-            // Read outcomes after readiness: a requested pin can fail, and a
-            // failed worker shrinks its reuseport group. The modulus must be
-            // started, not requested, and every bound worker must be live.
+            // Checked as outcome, not as intent. `affinity on` is a request:
+            // `sys.pinToCpu` warns and carries on, so a process confined to a
+            // cpuset that does not start at 0 fails every pin while `cpuCount`
+            // still reports a plausible number. Asking the workers whether they
+            // landed is the only way to tell that apart from a healthy start,
+            // and the failure it prevents is the silent one — every connection
+            // steered to a worker that is not on the interrupt's CPU.
             if (!cfg.affinity) {
                 sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
                 return error.SteerPreconditions;
@@ -129,6 +167,15 @@ pub const Workers = struct {
                 sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ self.started, ncpu, ncpu });
                 return error.SteerPreconditions;
             }
+            // Every worker that bound a socket must still be running.
+            // `started` counts workers whose sockets joined the group, and it
+            // is the modulus the program divides by; a worker that bound and
+            // then failed `init` has had its sockets closed at the barrier
+            // above, leaving a group smaller than that modulus. The kernel
+            // answers an index past the end of a group by falling back to the
+            // 4-tuple hash — so the proxy would run with steering configured,
+            // no error anywhere, and a share of connections quietly not
+            // steered at all.
             if (live != self.started) {
                 sys.err("reuseport_steer cpu requires every worker to be running ({d} of {d} started): the group is smaller than the program's modulus, so some connections would fall back to the hash", .{ live, self.started });
                 return error.SteerPreconditions;
@@ -139,8 +186,14 @@ pub const Workers = struct {
                     return error.SteerPreconditions;
                 }
             }
-            // UDP stays on the flow's 4-tuple hash (ADR-0002); steering an
-            // interrupt's CPU must not move its worker-private session state.
+            // TCP only. ADR-0002 rests the lock-free, worker-private UDP
+            // session table on the kernel hashing a 4-tuple to one worker for
+            // the flow's lifetime; steering by `raw_smp_processor_id()`
+            // replaces that with "wherever this datagram's interrupt landed",
+            // which is not a property of the flow. ADR-0016 asks for none of
+            // this on UDP, and taking the pinning guarantee away from the
+            // session table is not something to do as a side effect of a TCP
+            // experiment.
             var attached: usize = 0;
             for (cfg.listeners, 0..) |*lc, j| {
                 if (lc.proto != .tcp) continue;
@@ -201,9 +254,40 @@ fn workerMain(w: *wrk.Worker) void {
     w.recordTerminal(.worker_stopped);
 }
 
-/// Diagnostic only: a read failure never prevents startup. See ADR-0016 for
-/// why this warns about lost existing locality, not an invitation to tune.
+/// Warn when this host has been doing its receive processing somewhere other
+/// than the cores the workers run on.
+///
+/// The condition is worth warning about; the fix is usually "stop having
+/// broken it" rather than "go and tune".
+///
+/// On the virtio-net box this was measured on, a stock NIC already puts each
+/// worker's receive interrupts on that worker's core: the device mirrors the
+/// queue the guest transmitted a flow on, and the driver installs a 1:1
+/// CPU-to-queue XPS map at boot. So a host that trips this warning has usually
+/// had that map cleared by something — and clearing it cost 40.8% of requests
+/// per core when measured directly (docs/adr/0016, second rental).
+///
+/// Deliberately not a nudge towards pinning the interrupts by hand. An earlier
+/// version of this comment cited +32.6% for doing exactly that; re-measured
+/// against a stock NIC rather than against one the benchmark had itself
+/// un-tuned, the same pinning is -28.9%. What this warning detects is the
+/// broken state, not an untapped optimisation.
+///
+/// `NET_RX` in `/proc/softirqs` is used rather than hunting the NIC's IRQs
+/// through `/proc/interrupts`, for two reasons. It needs no guessing at driver
+/// naming — `virtio1-input.3`, `eth0-TxRx-0`, `mlx5_comp0@pci...` are all the
+/// same thing and none of them parses the same way — and it measures the
+/// quantity that actually matters, which is where the receive work ran, not
+/// where an affinity mask said it was allowed to.
+///
+/// Two things it deliberately will not do. It says nothing when the counters
+/// are small, because they are cumulative since boot and a freshly booted host
+/// has no history to judge. And it never fails the start: every error path
+/// returns quietly, since a diagnostic that can stop a proxy from booting is a
+/// worse bug than the one it reports.
 fn checkReceiveLocality(allocator: std.mem.Allocator, nworkers: usize, ncpu: u32) void {
+    // With a worker on every CPU there is nowhere else for the interrupts to
+    // be, and the advice would be vacuous.
     if (nworkers == 0 or nworkers >= ncpu) return;
     const rc = linux.openat(linux.AT.FDCWD, "/proc/softirqs", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return;
@@ -231,6 +315,7 @@ fn checkReceiveLocality(allocator: std.mem.Allocator, nworkers: usize, ncpu: u32
             total +|= v;
             if (cpu < nworkers) on_worker +|= v;
         }
+        // Too little history to draw a conclusion from.
         if (total < 100_000) return;
         const pct = on_worker * 100 / total;
         if (pct >= 50) return;
@@ -262,7 +347,7 @@ const TestFixture = struct {
         const config = @import("config.zig");
         sys.level = .info; // Child-local: arming diagnostics must not be filtered.
         // The owner borrows an already-prepared process. Fault filters below
-        // are installed only after the same core-capability check as main.
+        // are installed only after the same Core kernel feature check as main.
         try sys.checkKernel(.{});
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
