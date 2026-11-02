@@ -110,7 +110,10 @@ processing out of IPI/softirq context and into the worker's own
 `io_uring_enter`, which measurably reduces scheduler noise and tail latency.
 It also means the ring must be created by the thread that will submit to it,
 so each worker builds its own ring (and all of its memory, for NUMA
-first-touch locality) on its own thread. Both flags are core kernel features:
+first-touch locality) on its own thread. The kernel also refuses
+`io_uring_register` on the ring from any other thread, so the owner, which
+releases workers from the main thread, never unregisters anything: closing a
+worker's ring releases what the worker registered on it. Both flags are core kernel features:
 before any worker starts, zl4 checks that the kernel accepts them and refuses
 to start if it does not (see *Kernel requirements*).
 
