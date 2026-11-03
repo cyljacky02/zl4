@@ -1,0 +1,94 @@
+# The expected set that test.yml run 41395176311 accounted its lane
+# test (6.12.115, debug) against: the rows of .github/expected-skips.tsv at
+# 34c8ea0, and that commit's SKIP_ALLOW_6_12 from test.yml as the kernel-line
+# row at the end. It is frozen with the lane's logs; README.md says how to
+# recapture both.
+test-zc-slots-4-evidence-0	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-4-evidence-0	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
+test-zc-slots-4-evidence-0	worker.test.a copied batch holds every buffer it names before dispatch retires them
+test-zc-slots-4-evidence-0	worker.test.closing paused receives retain per-buffer arrival evidence before release
+test-zc-slots-4-evidence-0	worker.test.dispatch classifies a receive completion that arrives after pause
+test-zc-slots-4-evidence-0	worker.test.dispatch emits a TCP send completion for its exact slot
+test-zc-slots-4-evidence-0	worker.test.dispatch emits connection-free evidence before recycling the connection
+test-zc-slots-4-evidence-0	worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order
+test-zc-slots-4-evidence-0	worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation
+test-zc-slots-4-evidence-0	worker.test.dispatch records full-buffer ownership in the zero-copy chain
+test-zc-slots-4-evidence-0	worker.test.dispatch records notification completion and release separately
+test-zc-slots-4-evidence-0	worker.test.dispatch records the buffer and partial prefix pinned by a send
+test-zc-slots-4-evidence-0	worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it
+test-zc-slots-4-evidence-0	worker.test.dispatch retains pause correlation through send-driven unpause until a new receive
+test-zc-slots-4-evidence-0	worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference
+test-zc-slots-4-evidence-0	worker.test.kick emits SENDMSG_ZC for a multi-buffer chain
+test-zc-slots-4-evidence-0	worker.test.kick emits the selected zero-copy slot and opcode
+test-zc-slots-4-evidence-0	worker.test.receive cancellation submission identifies its operation and direction
+test-zc-slots-4-evidence-0	worker.test.setup seam matches std constructor and records validation and raw setup outcomes
+test-zc-slots-4-evidence-0	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
+test-zc-slots-4-evidence-0	worker.test.stale notification completion is classified without dereferencing the freed connection
+test-zc-slots-4-evidence-0	worker.test.stale receive buffer cleanup retains the old generation and signed error result
+test-zc-slots-4-evidence-256	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-4-slot-mask	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
+test-zc-slots-4-slot-mask	worker.test.a copied batch holds every buffer it names before dispatch retires them
+test-zc-slots-4-slot-mask	worker.test.closing paused receives retain per-buffer arrival evidence before release
+test-zc-slots-4-slot-mask	worker.test.dispatch classifies a receive completion that arrives after pause
+test-zc-slots-4-slot-mask	worker.test.dispatch emits a TCP send completion for its exact slot
+test-zc-slots-4-slot-mask	worker.test.dispatch emits connection-free evidence before recycling the connection
+test-zc-slots-4-slot-mask	worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order
+test-zc-slots-4-slot-mask	worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation
+test-zc-slots-4-slot-mask	worker.test.dispatch records full-buffer ownership in the zero-copy chain
+test-zc-slots-4-slot-mask	worker.test.dispatch records notification completion and release separately
+test-zc-slots-4-slot-mask	worker.test.dispatch records the buffer and partial prefix pinned by a send
+test-zc-slots-4-slot-mask	worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it
+test-zc-slots-4-slot-mask	worker.test.dispatch retains pause correlation through send-driven unpause until a new receive
+test-zc-slots-4-slot-mask	worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference
+test-zc-slots-4-slot-mask	worker.test.kick emits SENDMSG_ZC for a multi-buffer chain
+test-zc-slots-4-slot-mask	worker.test.kick emits the selected zero-copy slot and opcode
+test-zc-slots-4-slot-mask	worker.test.receive cancellation submission identifies its operation and direction
+test-zc-slots-4-slot-mask	worker.test.setup seam matches std constructor and records validation and raw setup outcomes
+test-zc-slots-4-slot-mask	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
+test-zc-slots-4-slot-mask	worker.test.stale notification completion is classified without dereferencing the freed connection
+test-zc-slots-4-slot-mask	worker.test.stale receive buffer cleanup retains the old generation and signed error result
+test-zc-slots-8-evidence-0	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-8-evidence-0	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
+test-zc-slots-8-evidence-0	worker.test.a copied batch holds every buffer it names before dispatch retires them
+test-zc-slots-8-evidence-0	worker.test.closing paused receives retain per-buffer arrival evidence before release
+test-zc-slots-8-evidence-0	worker.test.dispatch classifies a receive completion that arrives after pause
+test-zc-slots-8-evidence-0	worker.test.dispatch emits a TCP send completion for its exact slot
+test-zc-slots-8-evidence-0	worker.test.dispatch emits connection-free evidence before recycling the connection
+test-zc-slots-8-evidence-0	worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order
+test-zc-slots-8-evidence-0	worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation
+test-zc-slots-8-evidence-0	worker.test.dispatch records full-buffer ownership in the zero-copy chain
+test-zc-slots-8-evidence-0	worker.test.dispatch records notification completion and release separately
+test-zc-slots-8-evidence-0	worker.test.dispatch records the buffer and partial prefix pinned by a send
+test-zc-slots-8-evidence-0	worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it
+test-zc-slots-8-evidence-0	worker.test.dispatch retains pause correlation through send-driven unpause until a new receive
+test-zc-slots-8-evidence-0	worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference
+test-zc-slots-8-evidence-0	worker.test.kick emits SENDMSG_ZC for a multi-buffer chain
+test-zc-slots-8-evidence-0	worker.test.kick emits the selected zero-copy slot and opcode
+test-zc-slots-8-evidence-0	worker.test.receive cancellation submission identifies its operation and direction
+test-zc-slots-8-evidence-0	worker.test.setup seam matches std constructor and records validation and raw setup outcomes
+test-zc-slots-8-evidence-0	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
+test-zc-slots-8-evidence-0	worker.test.stale notification completion is classified without dereferencing the freed connection
+test-zc-slots-8-evidence-0	worker.test.stale receive buffer cleanup retains the old generation and signed error result
+test-zc-slots-8-evidence-256	metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum
+test-zc-slots-8-slot-mask	worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring
+test-zc-slots-8-slot-mask	worker.test.a copied batch holds every buffer it names before dispatch retires them
+test-zc-slots-8-slot-mask	worker.test.closing paused receives retain per-buffer arrival evidence before release
+test-zc-slots-8-slot-mask	worker.test.dispatch classifies a receive completion that arrives after pause
+test-zc-slots-8-slot-mask	worker.test.dispatch emits a TCP send completion for its exact slot
+test-zc-slots-8-slot-mask	worker.test.dispatch emits connection-free evidence before recycling the connection
+test-zc-slots-8-slot-mask	worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order
+test-zc-slots-8-slot-mask	worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation
+test-zc-slots-8-slot-mask	worker.test.dispatch records full-buffer ownership in the zero-copy chain
+test-zc-slots-8-slot-mask	worker.test.dispatch records notification completion and release separately
+test-zc-slots-8-slot-mask	worker.test.dispatch records the buffer and partial prefix pinned by a send
+test-zc-slots-8-slot-mask	worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it
+test-zc-slots-8-slot-mask	worker.test.dispatch retains pause correlation through send-driven unpause until a new receive
+test-zc-slots-8-slot-mask	worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference
+test-zc-slots-8-slot-mask	worker.test.kick emits SENDMSG_ZC for a multi-buffer chain
+test-zc-slots-8-slot-mask	worker.test.kick emits the selected zero-copy slot and opcode
+test-zc-slots-8-slot-mask	worker.test.receive cancellation submission identifies its operation and direction
+test-zc-slots-8-slot-mask	worker.test.setup seam matches std constructor and records validation and raw setup outcomes
+test-zc-slots-8-slot-mask	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
+test-zc-slots-8-slot-mask	worker.test.stale notification completion is classified without dereferencing the freed connection
+test-zc-slots-8-slot-mask	worker.test.stale receive buffer cleanup retains the old generation and signed error result
+*	sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back	6.12

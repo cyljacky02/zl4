@@ -1,0 +1,27 @@
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+1/25 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...OK
+2/25 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...OK
+3/25 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...OK
+4/25 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...OK
+5/25 worker.test.receive cancellation submission identifies its operation and direction...OK
+6/25 worker.test.dispatch emits connection-free evidence before recycling the connection...OK
+7/25 worker.test.kick emits the selected zero-copy slot and opcode...OK
+8/25 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...OK
+9/25 worker.test.dispatch emits a TCP send completion for its exact slot...OK
+10/25 worker.test.dispatch records notification completion and release separately...OK
+11/25 worker.test.dispatch records full-buffer ownership in the zero-copy chain...OK
+12/25 worker.test.dispatch records the buffer and partial prefix pinned by a send...OK
+13/25 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...OK
+14/25 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...OK
+15/25 worker.test.stale notification completion is classified without dereferencing the freed connection...OK
+16/25 worker.test.stale receive buffer cleanup retains the old generation and signed error result...OK
+17/25 worker.test.a copied batch holds every buffer it names before dispatch retires them...OK
+18/25 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...OK
+19/25 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...OK
+20/25 worker.test.closing paused receives retain per-buffer arrival evidence before release...OK
+21/25 worker.test.dispatch classifies a receive completion that arrives after pause...OK
+22/25 worker.test.user_data round-trips every field...OK
+23/25 worker.test.reserving two entries with one slot free submits before handing out either...OK
+24/25 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+25/25 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+All 25 tests passed.

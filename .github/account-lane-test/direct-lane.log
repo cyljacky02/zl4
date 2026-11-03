@@ -1,0 +1,983 @@
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+== /home/runner/work/zl4/zl4/.zig-cache/o/5a9e8ba95a7690153149f031ed907ca7/test
+1/41 bench.test.latency samples retain u64 values and report overflow...OK
+2/41 bench.test.portable request evidence regressions...OK
+3/41 bench.test.steady timing and accounting precede writable readiness...OK
+4/41 bench.test.ordinary rr options never arm verification...OK
+5/41 bench.test.verification is armed only by the complete explicit option set...OK
+6/41 bench.test.admission assigns wire identity and fills the payload once per request...OK
+7/41 bench.test.unarmed admission leaves the verifier and identity untouched...OK
+8/41 bench.test.linux: a correct echo completes only once every byte is verified...OK
+9/41 bench.test.linux: a corrupt echo is a mismatch at its offset and never a completion...OK
+10/41 bench.test.linux: bytes beyond the response are excess whether they arrive with it or are already queued...OK
+11/41 bench.test.linux: peer EOF truncates the response and a clean close after completion is not a failure...OK
+12/41 bench.test.linux: a stale prior echo is rejected by the new request identity...OK
+13/41 bench.test.evidence rearm errors terminate the request instead of silently waiting...OK
+14/41 bench.test.slow completion clusters use a transitive 100ms gap...OK
+15/41 request_evidence.test.admission cutoff drains an active request instead of clipping it early...OK
+16/41 request_evidence.test.drain keeps independent deadlines and prefers observed terminal outcomes...OK
+17/41 request_evidence.test.deadline waits do not oversleep intentionally or underflow when overdue...OK
+18/41 request_evidence.test.drain footer cannot claim completeness after an early outstanding result...OK
+19/41 request_evidence.test.late exact completion and failure survive run cutoff...OK
+20/41 request_evidence.test.64 byte completion boundary differs from outstanding deadline...OK
+21/41 request_evidence.test.an early 64 byte failure violates the completion objective...OK
+22/41 request_evidence.test.contract sizes clip measurement at deadline but retain exact late results above u32...OK
+23/41 request_evidence.test.run cutoff rejects new requests without IDs and shutdown uses actual lower bound...OK
+24/41 request_evidence.test.request lifecycle is unique and overflow does not lose terminal accounting...OK
+25/41 request_evidence.test.disabled trace does no lifecycle or writer work...OK
+26/41 request_evidence.test.timestamp and counter overflow return errors without starting a request...OK
+27/41 request_evidence.test.checked output retries interruptions and short writes and rejects zero and errors...OK
+28/41 request_evidence.test.serialization keeps health unobserved and requires checked records and terminal flush...OK
+29/41 request_evidence.test.unarmed output is version 2 and carries no verification vocabulary...OK
+30/41 request_evidence.test.armed completion requires the whole response verified...OK
+31/41 request_evidence.test.corruption truncation and excess are retained failures and never completions...OK
+32/41 request_evidence.test.armed output survives every required size and reports overflow with terminal integrity totals...OK
+33/41 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+34/41 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+35/41 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+36/41 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+37/41 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+38/41 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+39/41 request_payload.test.a truncated response is incomplete, never complete...OK
+40/41 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+41/41 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 41 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/617e553f6b9676ced92a8bfb26811f80/test
+1/49 validation_manifest.test.canonical json is byte-stable and the digest is domain-separated...OK
+2/49 validation_manifest.test.row identity is injective over purpose, workload parameters, threshold, kernel cell, round and order...OK
+3/49 validation_manifest.test.declareRows assigns dense ordinals, refuses duplicates, and verifyRun recomputes digests...OK
+4/49 validation_manifest.test.RR generator keys require exact A8 coverage in every reused workload...OK
+5/49 validation_manifest.test.manifest payload identities exactly match the precommitted generator set...OK
+6/49 validation_manifest.test.evidence keys have fixed dotted external names that round-trip through JSON...OK
+7/49 validation_manifest.test.reason registry: fixed class per code, namespace, precedence, no comparison-level codes...OK
+8/49 validation_manifest.test.B4 override: wrong idle_timeout is invalid, correct timeout with a reaped slow reader is failed...OK
+9/49 validation_manifest.test.supersession: structured cause tied to the prior result; never over failed/pass...OK
+10/49 validation_manifest.test.manifest verification binds run, row digest, supersession shape and A8 subject identities...OK
+11/49 validation_manifest.test.milestones: strict sequence ending at collected or a causally recorded abort...OK
+12/49 validation_manifest.test.A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatched, structural defects malformed...OK
+13/49 validation_manifest.test.A8 producer negatives are structurally present and classified by explicit contract reasons...OK
+14/49 validation_manifest.test.A8 malformed controls contradict producer status, totals, or terminal framing...OK
+15/49 validation_manifest.test.proxy process.json identity parses strictly enough to reconcile and never more...OK
+16/49 validation_manifest.test.completeness: every predeclared A8 generator is required and verified on its own...OK
+17/49 validation_manifest.test.completeness: reserved keys (A1-A6, B6, B7) can never be present in production, only via a test-only mock...OK
+18/49 validation_manifest.test.classifier: a complete, armed, byte-verified attempt passes and the result round-trips strictly...OK
+19/49 validation_manifest.test.result corrections require nonblank defect and correction and survive classification and JSON...OK
+20/49 validation_manifest.test.classifier: corrupt bytes fail; cohort, build-fingerprint, config and identity drift invalidate...OK
+21/49 validation_manifest.test.classifier: proxy process.json run_id must reconcile with the observed proxy identity...OK
+22/49 validation_manifest.test.classifier: aborts follow their causal code; unarmed A8 is invalid; unfinished attempts are refused...OK
+23/49 request_evidence.test.admission cutoff drains an active request instead of clipping it early...OK
+24/49 request_evidence.test.drain keeps independent deadlines and prefers observed terminal outcomes...OK
+25/49 request_evidence.test.deadline waits do not oversleep intentionally or underflow when overdue...OK
+26/49 request_evidence.test.drain footer cannot claim completeness after an early outstanding result...OK
+27/49 request_evidence.test.late exact completion and failure survive run cutoff...OK
+28/49 request_evidence.test.64 byte completion boundary differs from outstanding deadline...OK
+29/49 request_evidence.test.an early 64 byte failure violates the completion objective...OK
+30/49 request_evidence.test.contract sizes clip measurement at deadline but retain exact late results above u32...OK
+31/49 request_evidence.test.run cutoff rejects new requests without IDs and shutdown uses actual lower bound...OK
+32/49 request_evidence.test.request lifecycle is unique and overflow does not lose terminal accounting...OK
+33/49 request_evidence.test.disabled trace does no lifecycle or writer work...OK
+34/49 request_evidence.test.timestamp and counter overflow return errors without starting a request...OK
+35/49 request_evidence.test.checked output retries interruptions and short writes and rejects zero and errors...OK
+36/49 request_evidence.test.serialization keeps health unobserved and requires checked records and terminal flush...OK
+37/49 request_evidence.test.unarmed output is version 2 and carries no verification vocabulary...OK
+38/49 request_evidence.test.armed completion requires the whole response verified...OK
+39/49 request_evidence.test.corruption truncation and excess are retained failures and never completions...OK
+40/49 request_evidence.test.armed output survives every required size and reports overflow with terminal integrity totals...OK
+41/49 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+42/49 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+43/49 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+44/49 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+45/49 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+46/49 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+47/49 request_payload.test.a truncated response is incomplete, never complete...OK
+48/49 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+49/49 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 49 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/670b03c347f0cf933cc47703f73eff13/test
+1/25 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+2/25 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+3/25 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+4/25 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+5/25 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+6/25 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+7/25 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+8/25 evidence.test.buffer count peak survives a lower payload byte total...OK
+9/25 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+10/25 evidence.test.ownership cannot be released by another connection or generation...OK
+11/25 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+12/25 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+13/25 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+14/25 evidence.test.directional maximum advances at a smaller combined census...OK
+15/25 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+16/25 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+17/25 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+18/25 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+19/25 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+20/25 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+21/25 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+22/25 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+23/25 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+24/25 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+25/25 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+All 25 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/9fadd51118a3f0f4f5998b17dfc05cdc/test
+1/27 request_evidence.test.admission cutoff drains an active request instead of clipping it early...OK
+2/27 request_evidence.test.drain keeps independent deadlines and prefers observed terminal outcomes...OK
+3/27 request_evidence.test.deadline waits do not oversleep intentionally or underflow when overdue...OK
+4/27 request_evidence.test.drain footer cannot claim completeness after an early outstanding result...OK
+5/27 request_evidence.test.late exact completion and failure survive run cutoff...OK
+6/27 request_evidence.test.64 byte completion boundary differs from outstanding deadline...OK
+7/27 request_evidence.test.an early 64 byte failure violates the completion objective...OK
+8/27 request_evidence.test.contract sizes clip measurement at deadline but retain exact late results above u32...OK
+9/27 request_evidence.test.run cutoff rejects new requests without IDs and shutdown uses actual lower bound...OK
+10/27 request_evidence.test.request lifecycle is unique and overflow does not lose terminal accounting...OK
+11/27 request_evidence.test.disabled trace does no lifecycle or writer work...OK
+12/27 request_evidence.test.timestamp and counter overflow return errors without starting a request...OK
+13/27 request_evidence.test.checked output retries interruptions and short writes and rejects zero and errors...OK
+14/27 request_evidence.test.serialization keeps health unobserved and requires checked records and terminal flush...OK
+15/27 request_evidence.test.unarmed output is version 2 and carries no verification vocabulary...OK
+16/27 request_evidence.test.armed completion requires the whole response verified...OK
+17/27 request_evidence.test.corruption truncation and excess are retained failures and never completions...OK
+18/27 request_evidence.test.armed output survives every required size and reports overflow with terminal integrity totals...OK
+19/27 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+20/27 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+21/27 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+22/27 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+23/27 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+24/27 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+25/27 request_payload.test.a truncated response is incomplete, never complete...OK
+26/27 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+27/27 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 27 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/aaa63e2f22b107096cab64f213f209c9/test
+1/70 validation_store.test.linux: two process writers block freeze until both release and every last byte is hashed...OK
+2/70 validation_store.test.linux: freezer wins race and late writer rechecks terminal state after exclusive lock...OK
+3/70 validation_store.test.linux: writer blocks collectRaw until its callback closes...OK
+4/70 validation_store.test.linux: exclusive milestone writer blocks collectRaw and terminal recheck rejects it...OK
+5/70 validation_store.test.linux: two appenders of one sequence number serialize and only the first is recorded...OK
+6/70 validation_store.test.linux: independent attempts do not interfere across processes...OK
+7/70 validation_store.test.linux: writer SIGKILL releases lease but never publishes collection...OK
+8/70 validation_store.test.linux: collector SIGKILL before commit leaves uncollected and releases exclusive lease...OK
+9/70 validation_store.test.linux: writer aliases close together and error unwinding releases both resources...OK
+10/70 validation_store.test.linux: lock inode rejects symlinks hardlinks nonregular files and missing identity...OK
+11/70 validation_store.test.linux: raw symlink fifo directory and hardlink cannot become frozen evidence...OK
+12/70 validation_store.test.linux: actual milestone rename failure cannot publish collected and lease is released...OK
+13/70 validation_store.test.linux: injected collection failures never become trusted collected state...OK
+14/70 validation_store.test.linux: a rejected collected append leaves the attempt and its result readable...OK
+15/70 validation_store.test.linux: published collected remains frozen through exclusive lease release...OK
+16/70 validation_store.test.raw writer API hides independently closeable descriptors...OK
+17/70 validation_store.test.linux: typed store lifecycle, unique temporaries, raw freeze and trusted classification...OK
+18/70 validation_store.test.linux: post-classification manifest or raw mutation makes the complete result chain untrusted...OK
+19/70 validation_store.test.linux: latest contiguous trusted result controls priorState; gaps and malformed links never fall back...OK
+20/70 validation_store.test.linux: publisher and direct disk links enforce identical re-derivation invariants...OK
+21/70 validation_store.test.linux: causally classified aborts permit structured same-run repair, unclassified and valid attempts do not...OK
+22/70 validation_manifest.test.canonical json is byte-stable and the digest is domain-separated...OK
+23/70 validation_manifest.test.row identity is injective over purpose, workload parameters, threshold, kernel cell, round and order...OK
+24/70 validation_manifest.test.declareRows assigns dense ordinals, refuses duplicates, and verifyRun recomputes digests...OK
+25/70 validation_manifest.test.RR generator keys require exact A8 coverage in every reused workload...OK
+26/70 validation_manifest.test.manifest payload identities exactly match the precommitted generator set...OK
+27/70 validation_manifest.test.evidence keys have fixed dotted external names that round-trip through JSON...OK
+28/70 validation_manifest.test.reason registry: fixed class per code, namespace, precedence, no comparison-level codes...OK
+29/70 validation_manifest.test.B4 override: wrong idle_timeout is invalid, correct timeout with a reaped slow reader is failed...OK
+30/70 validation_manifest.test.supersession: structured cause tied to the prior result; never over failed/pass...OK
+31/70 validation_manifest.test.manifest verification binds run, row digest, supersession shape and A8 subject identities...OK
+32/70 validation_manifest.test.milestones: strict sequence ending at collected or a causally recorded abort...OK
+33/70 validation_manifest.test.A8 verifier: v3 armed output is present, v2 absent, wrong identity mismatched, structural defects malformed...OK
+34/70 validation_manifest.test.A8 producer negatives are structurally present and classified by explicit contract reasons...OK
+35/70 validation_manifest.test.A8 malformed controls contradict producer status, totals, or terminal framing...OK
+36/70 validation_manifest.test.proxy process.json identity parses strictly enough to reconcile and never more...OK
+37/70 validation_manifest.test.completeness: every predeclared A8 generator is required and verified on its own...OK
+38/70 validation_manifest.test.completeness: reserved keys (A1-A6, B6, B7) can never be present in production, only via a test-only mock...OK
+39/70 validation_manifest.test.classifier: a complete, armed, byte-verified attempt passes and the result round-trips strictly...OK
+40/70 validation_manifest.test.result corrections require nonblank defect and correction and survive classification and JSON...OK
+41/70 validation_manifest.test.classifier: corrupt bytes fail; cohort, build-fingerprint, config and identity drift invalidate...OK
+42/70 validation_manifest.test.classifier: proxy process.json run_id must reconcile with the observed proxy identity...OK
+43/70 validation_manifest.test.classifier: aborts follow their causal code; unarmed A8 is invalid; unfinished attempts are refused...OK
+44/70 request_evidence.test.admission cutoff drains an active request instead of clipping it early...OK
+45/70 request_evidence.test.drain keeps independent deadlines and prefers observed terminal outcomes...OK
+46/70 request_evidence.test.deadline waits do not oversleep intentionally or underflow when overdue...OK
+47/70 request_evidence.test.drain footer cannot claim completeness after an early outstanding result...OK
+48/70 request_evidence.test.late exact completion and failure survive run cutoff...OK
+49/70 request_evidence.test.64 byte completion boundary differs from outstanding deadline...OK
+50/70 request_evidence.test.an early 64 byte failure violates the completion objective...OK
+51/70 request_evidence.test.contract sizes clip measurement at deadline but retain exact late results above u32...OK
+52/70 request_evidence.test.run cutoff rejects new requests without IDs and shutdown uses actual lower bound...OK
+53/70 request_evidence.test.request lifecycle is unique and overflow does not lose terminal accounting...OK
+54/70 request_evidence.test.disabled trace does no lifecycle or writer work...OK
+55/70 request_evidence.test.timestamp and counter overflow return errors without starting a request...OK
+56/70 request_evidence.test.checked output retries interruptions and short writes and rejects zero and errors...OK
+57/70 request_evidence.test.serialization keeps health unobserved and requires checked records and terminal flush...OK
+58/70 request_evidence.test.unarmed output is version 2 and carries no verification vocabulary...OK
+59/70 request_evidence.test.armed completion requires the whole response verified...OK
+60/70 request_evidence.test.corruption truncation and excess are retained failures and never completions...OK
+61/70 request_evidence.test.armed output survives every required size and reports overflow with terminal integrity totals...OK
+62/70 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+63/70 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+64/70 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+65/70 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+66/70 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+67/70 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+68/70 request_payload.test.a truncated response is incomplete, never complete...OK
+69/70 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+70/70 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 70 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/aecf4c3918e99c6eca5bfc92825e565e/test
+1/9 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+2/9 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+3/9 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+4/9 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+5/9 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+6/9 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+7/9 request_payload.test.a truncated response is incomplete, never complete...OK
+8/9 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+9/9 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 9 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/db87a5f4dcc08857729c530636372bb9/test
+1/10 evidence.test.provenance matching has an exit two seam and legacy identity stays explicitly unknown...OK
+2/10 evidence.test.analyzer enforces setup prefix terminal and adjacent bounded snapshot references...OK
+3/10 evidence.test.setup and exit snapshots roundtrip without consuming event capacity...OK
+4/10 evidence.test.a complete main sidecar cannot vouch for creator-thread provenance...OK
+5/10 evidence.test.main JSON output fits 8 KiB with maximum-width populated numeric fields...OK
+6/10 evidence.test.analyzer reports physical occupancy a batch held before dispatch retired it...OK
+7/10 evidence.test.analyzer refuses to establish occupancy when batch framing is broken...OK
+8/10 evidence.test.analyzer rejects contradictory recorder health and truncated export...OK
+9/10 evidence.test.analyzer checks event identities order clocks and envelope placement...OK
+10/10 evidence.test.analyzer cannot accept malformed or still-retained ownership...OK
+All 10 tests passed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/0897f79d698d2cbcbe970ee3f8678325/test-zc-slots-8-evidence-256
+1/100 config.test.parse a full config...OK
+2/100 config.test.scalar parsers...OK
+3/100 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/100 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/100 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/100 pool.test.wheel fires entries once...OK
+7/100 pool.test.rng stays in range...OK
+8/100 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/100 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/100 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/100 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/100 upstream.test.round robin honours weights...OK
+13/100 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/100 upstream.test.least_conn and p2c prefer idle backends...OK
+15/100 upstream.test.pick avoids the failed backend on retry...OK
+16/100 proxyproto.test.v2 ipv4 header...OK
+17/100 proxyproto.test.v2 ipv6 udp header...OK
+18/100 proxyproto.test.v1 header text...OK
+19/100 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/100 metrics.test.Stats stays a whole number of cache lines...OK
+21/100 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/100 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+23/100 metrics.test.peer aborts are counted apart from io_errors...OK
+24/100 metrics.test.render produces one line per counter...OK
+25/100 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/100 metrics.test.final counters log reaches the last registry series...OK
+27/100 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/100 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/100 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...OK
+30/100 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...OK
+31/100 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...OK
+32/100 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...OK
+33/100 worker.test.receive cancellation submission identifies its operation and direction...OK
+34/100 worker.test.dispatch emits connection-free evidence before recycling the connection...OK
+35/100 worker.test.kick emits the selected zero-copy slot and opcode...OK
+36/100 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...OK
+37/100 worker.test.dispatch emits a TCP send completion for its exact slot...OK
+38/100 worker.test.dispatch records notification completion and release separately...OK
+39/100 worker.test.dispatch records full-buffer ownership in the zero-copy chain...OK
+40/100 worker.test.dispatch records the buffer and partial prefix pinned by a send...OK
+41/100 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...OK
+42/100 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...OK
+43/100 worker.test.stale notification completion is classified without dereferencing the freed connection...OK
+44/100 worker.test.stale receive buffer cleanup retains the old generation and signed error result...OK
+45/100 worker.test.a copied batch holds every buffer it names before dispatch retires them...OK
+46/100 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...OK
+47/100 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...OK
+48/100 worker.test.closing paused receives retain per-buffer arrival evidence before release...OK
+49/100 worker.test.dispatch classifies a receive completion that arrives after pause...OK
+50/100 worker.test.user_data round-trips every field...OK
+51/100 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/100 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/100 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/100 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/100 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/100 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/100 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/100 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/100 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+OK
+60/100 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/100 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/100 udp.test.session record stays compact...OK
+63/100 udp.test.recvmsg layout matches the kernel ABI...OK
+64/100 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/100 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/100 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/100 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/100 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/100 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/100 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/100 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/100 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/100 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/100 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/100 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/100 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/100 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/100 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/100 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/100 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/100 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/100 evidence.test.ownership cannot be released by another connection or generation...OK
+83/100 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/100 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/100 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/100 evidence.test.directional maximum advances at a smaller combined census...OK
+87/100 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/100 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/100 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/100 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/100 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/100 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/100 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/100 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/100 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/100 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/100 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+98/100 evidence_linux.test.startup provenance exports one exclusive sidecar with independent memlock readback...OK
+99/100 evidence_linux.test.creator snapshot observes the accessing thread and retains its namespace handle...OK
+100/100 evidence_linux.test.trace exports JSONL to a new artifact and refuses to overwrite an attempt...OK
+98 passed; 2 skipped; 0 failed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/123ef1f15e659f245f50f4160536b2b3/test-zc-slots-4-evidence-0
+1/97 config.test.parse a full config...OK
+2/97 config.test.scalar parsers...OK
+3/97 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/97 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/97 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/97 pool.test.wheel fires entries once...OK
+7/97 pool.test.rng stays in range...OK
+8/97 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/97 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/97 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/97 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/97 upstream.test.round robin honours weights...OK
+13/97 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/97 upstream.test.least_conn and p2c prefer idle backends...OK
+15/97 upstream.test.pick avoids the failed backend on retry...OK
+16/97 proxyproto.test.v2 ipv4 header...OK
+17/97 proxyproto.test.v2 ipv6 udp header...OK
+18/97 proxyproto.test.v1 header text...OK
+19/97 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/97 metrics.test.Stats stays a whole number of cache lines...OK
+21/97 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/97 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+23/97 metrics.test.peer aborts are counted apart from io_errors...OK
+24/97 metrics.test.render produces one line per counter...OK
+25/97 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/97 metrics.test.final counters log reaches the last registry series...OK
+27/97 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/97 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/97 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+30/97 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+31/97 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+32/97 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+33/97 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+34/97 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+35/97 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+36/97 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+37/97 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+38/97 worker.test.dispatch records notification completion and release separately...SKIP
+39/97 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+40/97 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+41/97 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+42/97 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+43/97 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+44/97 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+45/97 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+46/97 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+47/97 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+48/97 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+49/97 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+50/97 worker.test.user_data round-trips every field...OK
+51/97 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/97 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/97 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/97 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/97 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/97 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/97 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/97 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/97 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+60/97 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/97 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/97 udp.test.session record stays compact...OK
+63/97 udp.test.recvmsg layout matches the kernel ABI...OK
+64/97 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/97 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/97 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/97 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/97 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/97 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/97 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/97 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/97 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/97 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/97 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/97 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/97 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/97 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/97 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/97 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/97 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/97 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/97 evidence.test.ownership cannot be released by another connection or generation...OK
+83/97 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/97 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/97 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/97 evidence.test.directional maximum advances at a smaller combined census...OK
+87/97 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/97 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/97 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/97 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/97 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/97 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/97 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/97 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/97 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/97 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/97 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+74 passed; 23 skipped; 0 failed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/188038a10d04b8a9950322fa6e7f36d7/test-zc-slots-4-evidence-256
+1/100 config.test.parse a full config...OK
+2/100 config.test.scalar parsers...OK
+3/100 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/100 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/100 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/100 pool.test.wheel fires entries once...OK
+7/100 pool.test.rng stays in range...OK
+8/100 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/100 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/100 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/100 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/100 upstream.test.round robin honours weights...OK
+13/100 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/100 upstream.test.least_conn and p2c prefer idle backends...OK
+15/100 upstream.test.pick avoids the failed backend on retry...OK
+16/100 proxyproto.test.v2 ipv4 header...OK
+17/100 proxyproto.test.v2 ipv6 udp header...OK
+18/100 proxyproto.test.v1 header text...OK
+19/100 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/100 metrics.test.Stats stays a whole number of cache lines...OK
+21/100 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/100 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+23/100 metrics.test.peer aborts are counted apart from io_errors...OK
+24/100 metrics.test.render produces one line per counter...OK
+25/100 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/100 metrics.test.final counters log reaches the last registry series...OK
+27/100 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/100 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/100 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...OK
+30/100 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...OK
+31/100 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...OK
+32/100 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...OK
+33/100 worker.test.receive cancellation submission identifies its operation and direction...OK
+34/100 worker.test.dispatch emits connection-free evidence before recycling the connection...OK
+35/100 worker.test.kick emits the selected zero-copy slot and opcode...OK
+36/100 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...OK
+37/100 worker.test.dispatch emits a TCP send completion for its exact slot...OK
+38/100 worker.test.dispatch records notification completion and release separately...OK
+39/100 worker.test.dispatch records full-buffer ownership in the zero-copy chain...OK
+40/100 worker.test.dispatch records the buffer and partial prefix pinned by a send...OK
+41/100 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...OK
+42/100 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...OK
+43/100 worker.test.stale notification completion is classified without dereferencing the freed connection...OK
+44/100 worker.test.stale receive buffer cleanup retains the old generation and signed error result...OK
+45/100 worker.test.a copied batch holds every buffer it names before dispatch retires them...OK
+46/100 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...OK
+47/100 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...OK
+48/100 worker.test.closing paused receives retain per-buffer arrival evidence before release...OK
+49/100 worker.test.dispatch classifies a receive completion that arrives after pause...OK
+50/100 worker.test.user_data round-trips every field...OK
+51/100 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/100 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/100 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/100 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/100 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/100 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/100 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/100 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/100 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: EvidenceOpenFailed
+[error] worker 0: ProcessFdQuotaExceeded
+OK
+60/100 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/100 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/100 udp.test.session record stays compact...OK
+63/100 udp.test.recvmsg layout matches the kernel ABI...OK
+64/100 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/100 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/100 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/100 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/100 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/100 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/100 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/100 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/100 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/100 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/100 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/100 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/100 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/100 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/100 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/100 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/100 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/100 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/100 evidence.test.ownership cannot be released by another connection or generation...OK
+83/100 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/100 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/100 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/100 evidence.test.directional maximum advances at a smaller combined census...OK
+87/100 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/100 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/100 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/100 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/100 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/100 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/100 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/100 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/100 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/100 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/100 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+98/100 evidence_linux.test.startup provenance exports one exclusive sidecar with independent memlock readback...OK
+99/100 evidence_linux.test.creator snapshot observes the accessing thread and retains its namespace handle...OK
+100/100 evidence_linux.test.trace exports JSONL to a new artifact and refuses to overwrite an attempt...OK
+98 passed; 2 skipped; 0 failed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/4188ca80079d6a9c19d59f53920b4b02/test-zc-slots-8-evidence-0
+1/97 config.test.parse a full config...OK
+2/97 config.test.scalar parsers...OK
+3/97 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/97 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/97 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/97 pool.test.wheel fires entries once...OK
+7/97 pool.test.rng stays in range...OK
+8/97 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/97 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/97 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/97 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/97 upstream.test.round robin honours weights...OK
+13/97 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/97 upstream.test.least_conn and p2c prefer idle backends...OK
+15/97 upstream.test.pick avoids the failed backend on retry...OK
+16/97 proxyproto.test.v2 ipv4 header...OK
+17/97 proxyproto.test.v2 ipv6 udp header...OK
+18/97 proxyproto.test.v1 header text...OK
+19/97 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/97 metrics.test.Stats stays a whole number of cache lines...OK
+21/97 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/97 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+23/97 metrics.test.peer aborts are counted apart from io_errors...OK
+24/97 metrics.test.render produces one line per counter...OK
+25/97 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/97 metrics.test.final counters log reaches the last registry series...OK
+27/97 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/97 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/97 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+30/97 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+31/97 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+32/97 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+33/97 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+34/97 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+35/97 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+36/97 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+37/97 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+38/97 worker.test.dispatch records notification completion and release separately...SKIP
+39/97 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+40/97 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+41/97 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+42/97 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+43/97 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+44/97 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+45/97 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+46/97 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+47/97 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+48/97 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+49/97 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+50/97 worker.test.user_data round-trips every field...OK
+51/97 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/97 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/97 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/97 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/97 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/97 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/97 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/97 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/97 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+60/97 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/97 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/97 udp.test.session record stays compact...OK
+63/97 udp.test.recvmsg layout matches the kernel ABI...OK
+64/97 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/97 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/97 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/97 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/97 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/97 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/97 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/97 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/97 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/97 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/97 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/97 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/97 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/97 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/97 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/97 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/97 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/97 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/97 evidence.test.ownership cannot be released by another connection or generation...OK
+83/97 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/97 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/97 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/97 evidence.test.directional maximum advances at a smaller combined census...OK
+87/97 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/97 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/97 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/97 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/97 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/97 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/97 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/97 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/97 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/97 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/97 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+74 passed; 23 skipped; 0 failed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/8b764855d2c787cad8d74c1128ee1810/test-zc-slots-8-slot-mask
+1/97 config.test.parse a full config...OK
+2/97 config.test.scalar parsers...OK
+3/97 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/97 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/97 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/97 pool.test.wheel fires entries once...OK
+7/97 pool.test.rng stays in range...OK
+8/97 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/97 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/97 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/97 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/97 upstream.test.round robin honours weights...OK
+13/97 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/97 upstream.test.least_conn and p2c prefer idle backends...OK
+15/97 upstream.test.pick avoids the failed backend on retry...OK
+16/97 proxyproto.test.v2 ipv4 header...OK
+17/97 proxyproto.test.v2 ipv6 udp header...OK
+18/97 proxyproto.test.v1 header text...OK
+19/97 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/97 metrics.test.Stats stays a whole number of cache lines...OK
+21/97 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/97 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...OK
+23/97 metrics.test.peer aborts are counted apart from io_errors...OK
+24/97 metrics.test.render produces one line per counter...OK
+25/97 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/97 metrics.test.final counters log reaches the last registry series...OK
+27/97 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/97 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/97 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+30/97 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+31/97 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+32/97 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+33/97 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+34/97 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+35/97 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+36/97 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+37/97 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+38/97 worker.test.dispatch records notification completion and release separately...SKIP
+39/97 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+40/97 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+41/97 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+42/97 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+43/97 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+44/97 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+45/97 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+46/97 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+47/97 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+48/97 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+49/97 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+50/97 worker.test.user_data round-trips every field...OK
+51/97 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/97 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/97 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/97 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/97 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/97 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/97 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/97 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/97 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+60/97 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/97 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/97 udp.test.session record stays compact...OK
+63/97 udp.test.recvmsg layout matches the kernel ABI...OK
+64/97 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/97 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/97 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/97 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/97 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/97 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/97 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/97 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/97 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/97 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/97 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/97 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/97 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/97 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/97 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/97 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/97 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/97 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/97 evidence.test.ownership cannot be released by another connection or generation...OK
+83/97 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/97 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/97 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/97 evidence.test.directional maximum advances at a smaller combined census...OK
+87/97 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/97 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/97 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/97 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/97 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/97 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/97 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/97 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/97 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/97 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/97 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+75 passed; 22 skipped; 0 failed.
+== /home/runner/work/zl4/zl4/.zig-cache/o/a9927d5934c792861d0b9a416f62e0f8/test-zc-slots-4-slot-mask
+1/97 config.test.parse a full config...OK
+2/97 config.test.scalar parsers...OK
+3/97 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+4/97 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+5/97 pool.test.pool alloc/free reuses slots and bumps generation...OK
+6/97 pool.test.wheel fires entries once...OK
+7/97 pool.test.rng stays in range...OK
+8/97 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+9/97 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+10/97 bufring.test.buffer ring hands out and reclaims buffers...OK
+11/97 bufring.test.a pinned buffer's release defers to the last unpin...OK
+12/97 upstream.test.round robin honours weights...OK
+13/97 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+14/97 upstream.test.least_conn and p2c prefer idle backends...OK
+15/97 upstream.test.pick avoids the failed backend on retry...OK
+16/97 proxyproto.test.v2 ipv4 header...OK
+17/97 proxyproto.test.v2 ipv6 udp header...OK
+18/97 proxyproto.test.v1 header text...OK
+19/97 proxyproto.test.mismatched families degrade to LOCAL...OK
+20/97 metrics.test.Stats stays a whole number of cache lines...OK
+21/97 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+22/97 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...OK
+23/97 metrics.test.peer aborts are counted apart from io_errors...OK
+24/97 metrics.test.render produces one line per counter...OK
+25/97 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+26/97 metrics.test.final counters log reaches the last registry series...OK
+27/97 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+28/97 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+29/97 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+30/97 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+31/97 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+32/97 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+33/97 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+34/97 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+35/97 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+36/97 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+37/97 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+38/97 worker.test.dispatch records notification completion and release separately...SKIP
+39/97 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+40/97 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+41/97 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+42/97 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+43/97 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+44/97 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+45/97 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+46/97 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+47/97 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+48/97 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+49/97 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+50/97 worker.test.user_data round-trips every field...OK
+51/97 worker.test.reserving two entries with one slot free submits before handing out either...OK
+52/97 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+53/97 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+54/97 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+55/97 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+56/97 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+57/97 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+58/97 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+59/97 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, 0 udp sessions
+OK
+60/97 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+61/97 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+62/97 udp.test.session record stays compact...OK
+63/97 udp.test.recvmsg layout matches the kernel ABI...OK
+64/97 sys.test.kernel releases parse to major.minor and compare against the floor...OK
+65/97 sys.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+66/97 sys.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+67/97 sys.test.the test kernel has every core kernel feature, and zero-copy...OK
+68/97 sys.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115-0612115-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+69/97 sys.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+70/97 sys.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115-0612115-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+71/97 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+72/97 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+73/97 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+74/97 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+75/97 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+76/97 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+77/97 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+78/97 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+79/97 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+80/97 evidence.test.buffer count peak survives a lower payload byte total...OK
+81/97 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+82/97 evidence.test.ownership cannot be released by another connection or generation...OK
+83/97 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+84/97 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+85/97 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+86/97 evidence.test.directional maximum advances at a smaller combined census...OK
+87/97 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+88/97 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+89/97 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+90/97 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+91/97 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+92/97 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+93/97 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+94/97 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+95/97 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+96/97 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+97/97 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+75 passed; 22 skipped; 0 failed.
