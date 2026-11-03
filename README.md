@@ -46,7 +46,10 @@ Tagged releases are x86_64-linux archives on the repository's GitHub releases;
 [`docs/releases/`](docs/releases/) has each version's notes and how a release
 is cut.
 
-`zig build test` runs the unit tests.
+`zig build test` runs the unit tests. The relay's own (`relay:` in `src/tcp.zig`)
+build their worker through `init`, feed it completions, and read back the entries
+it queues on its ring and the buffers it gives back (`src/test_worker.zig`). They
+run in every build, with or without evidence capture.
 
 While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
 the eight Linux test artifacts compiled in Debug and rebuilds on each save. Those are
