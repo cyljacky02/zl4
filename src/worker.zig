@@ -8,9 +8,11 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
+const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const tcp = @import("tcp.zig");
@@ -72,6 +74,18 @@ pub const MSG_NOSIGNAL: u32 = linux.MSG.NOSIGNAL;
 
 pub inline fn hasMore(cqe: linux.io_uring_cqe) bool {
     return (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
+}
+
+/// The other half of `Worker.submitFor`: a final completion, one without
+/// F_MORE, ends its submission and drops the reference the submission held.
+/// Only the dispatchers call this, after the handler, so an object is never
+/// freed while its own completion is still being handled.
+pub inline fn dropIfFinal(obj: anytype, cqe: linux.io_uring_cqe) void {
+    if (!hasMore(cqe)) obj.refs -= 1;
+}
+/// A receive that ended because the provided-buffer ring was empty.
+pub inline fn outOfBuffers(cqe: linux.io_uring_cqe) bool {
+    return cqe.res == -@as(i32, @backingInt(linux.E.NOBUFS));
 }
 pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
     if ((cqe.flags & linux.IORING_CQE_F_BUFFER) == 0) return null;
@@ -137,11 +151,15 @@ pub const Listener = struct {
     group: *upstream.Group,
     sel: upstream.Selector = .{},
     fd: sys.fd_t = -1,
-    armed: bool = false,
-    /// TCP only: when accept on this listener ran out of descriptors, files or
-    /// kernel memory, until a tick finds it armed again; null otherwise. One
-    /// warning per episode, however many ticks it lasts (#117).
-    exhausted_since: ?u64 = null,
+    /// Its accept (TCP) or recvmsg (UDP); rearm.zig says when it is due.
+    arm: rearm.Arm = .{},
+    /// The first listener also backs the worker's eventfd read. Unlike the
+    /// owner-allocated Worker record, this mapping survives fatal retention.
+    wake_buf: u64 = 0,
+    /// TCP only: accept out of descriptors, files or kernel memory, from the
+    /// failure until a tick finds the arm standing again. One warning per
+    /// episode, however many ticks it lasts (#117).
+    episode: rearm.Episode = .{},
     /// Template read by the kernel for multishot recvmsg (UDP only).
     msg: linux.msghdr = undefined,
     iov_dummy: posix.iovec = undefined,
@@ -150,6 +168,8 @@ pub const Listener = struct {
     /// True when the client address must be resolved for every connection.
     needs_peer: bool = false,
 };
+
+pub const SendCtx = send_pipeline.SendCtx;
 
 // ---------------------------------------------------------------------------
 // worker
@@ -162,10 +182,9 @@ pub const Worker = struct {
     stats: *metrics.Stats,
     trace: if (evidence_enabled) evidence_linux.Trace else void = if (evidence_enabled) .{} else {},
 
-    ring: linux.IoUring = undefined,
-    /// `io_uring_params.features` as reported at ring setup; consulted for
-    /// opt-in knobs that need a capability the kernel must confirm.
-    features: u32 = 0,
+    /// Its `fd` stays -1 until `init` sets the ring up, which is how `deinit`
+    /// tells a ring that was never made.
+    ring: linux.IoUring = .{ .sq = undefined, .cq = undefined, .flags = 0, .features = 0 },
     /// The modern-flags setup was rejected and the ring runs the basic
     /// fallback. Opt-in knobs refuse this configuration outright: the
     /// feature bits alone cannot distinguish it (a 6.10+ kernel still
@@ -176,8 +195,6 @@ pub const Worker = struct {
 
     conns: pool.Pool(tcp.Conn) = .{},
     sessions: pool.Pool(udp.Session) = .{},
-    /// What every direction's send pipeline shares: scatter/gather contexts
-    /// and whether the kernel accepts usage reporting.
     sends: send_pipeline.PerWorker = .{},
 
     conn_wheel: pool.Wheel(tcp.Conn) = .{},
@@ -190,21 +207,31 @@ pub const Worker = struct {
 
     listeners: []Listener = &.{},
     listeners_mem: []align(sys.page_size) u8 = &.{},
-    /// Listening sockets bound by `prepare` on the main thread, handed to
-    /// `init` here. Each entry is moved into its `Listener.fd` and reset to
-    /// -1, so ownership afterwards sits where it always did; anything still
-    /// set belongs to a worker that never finished starting, and `deinit`
-    /// closes it.
+    /// The row of listening sockets `prepare` binds on the main thread, which
+    /// serves only to hand them over: before anything that can fail, `init`
+    /// moves each socket into its `Listener.fd` and leaves -1 here, so from
+    /// then on a socket's one home is its `Listener`. Anything still set
+    /// belongs to a worker whose thread never started, and the owner's
+    /// `closePrepared` closes it.
     listener_fds: []sys.fd_t = &.{},
 
     rng: pool.Rng = undefined,
     now: u64 = 0,
+    /// The owner's, for the worker's whole life: `prepare` makes it on the
+    /// main thread, `stopAndJoin` posts to it, and `Workers.finish` closes it
+    /// once the worker is joined.
     wake_fd: sys.fd_t = -1,
-    wake_buf: u64 = 0,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
+    /// The tick's timeout is queued or in flight. Refused submissions wait
+    /// for the tick (`retryRefused`), so a refused tick is asked for again
+    /// before every wait (`armTickIfLost`).
+    tick_armed: bool = false,
+    /// The eventfd read must not be silently lost to a full SQ either.
+    wake_armed: bool = false,
 
-    /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
-    rearm_head: u32 = NIL,
+    /// Receives parked for want of a buffer: TCP directions, UDP sessions and
+    /// UDP listeners alike, named by `ArmPlace`.
+    parked: rearm.Parked = .{},
     /// `napi_tracking static`: the NAPI ids this worker has registered with
     /// its ring, deduped so each accept costs one array scan and no syscall
     /// once the box's queues are known. 32 slots outlasts any NIC the fleet
@@ -214,11 +241,16 @@ pub const Worker = struct {
     napi_ids: [32]u32 = undefined,
     napi_ids_n: u8 = 0,
     napi_ids_warned: bool = false,
+    /// Some connection or session holds a submission the ring refused; the
+    /// next tick retries them (`retryRefused`).
+    retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
     draining: bool = false,
     drain_deadline: u64 = 0,
-    /// Set by the worker thread once `init` has run (or failed).
+    /// Published by the worker thread once `init` has settled: 1 when it
+    /// succeeded, 2 when it failed, and then only once `deinit` has run, so
+    /// the worker's listening sockets are already closed.
     ready: std.atomic.Value(u8) = .init(0),
     /// Set by `init` to whether this worker's pin to `cpu` succeeded. Only
     /// meaningful once `ready` has been observed, and only consulted when
@@ -280,13 +312,18 @@ pub const Worker = struct {
         }
     }
 
-    /// Undo `prepare` for a worker whose thread never started. Safe to call
-    /// twice, and safe after `init` has taken the descriptors.
+    /// Undo `prepare` for a worker whose thread never started: close its
+    /// eventfd and the sockets in its row. Safe to call twice.
     pub fn closePrepared(self: *Worker) void {
         if (self.wake_fd >= 0) {
             sys.closeFd(self.wake_fd);
             self.wake_fd = -1;
         }
+        self.closeRow();
+    }
+
+    /// Close every socket still in the row, leaving -1 behind.
+    fn closeRow(self: *Worker) void {
         for (self.listener_fds) |*fd| {
             if (fd.* >= 0) sys.closeFd(fd.*);
             fd.* = -1;
@@ -296,7 +333,8 @@ pub const Worker = struct {
     /// Called on the worker's own thread. IORING_SETUP_SINGLE_ISSUER binds the
     /// ring to the task that created it, and DEFER_TASKRUN requires the waiter
     /// to be that same task — so the ring, and every allocation it will touch,
-    /// is set up here rather than by the parent.
+    /// is set up here rather than by the parent. On error, what `init` made
+    /// stays with the worker, for `deinit` to release on this same thread.
     pub fn init(self: *Worker) !void {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
@@ -304,8 +342,12 @@ pub const Worker = struct {
         // see `sys.pinToCpu`. `Workers` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
+        // Before anything else can fail: from here on, `deinit` finds every
+        // socket in its `Listener`.
+        try self.takeListeners();
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
-        // `workerMain` (workers.zig) exports it even when a later step fails.
+        // `workerMain` (workers.zig) exports it even when a later step fails;
+        // a failure in `takeListeners`, before it, leaves no artifact.
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;
@@ -316,43 +358,31 @@ pub const Worker = struct {
         }
 
         try self.initRing();
-        errdefer self.ring.deinit();
-        // Opt-in, so a kernel that cannot do it is a startup failure rather
-        // than a fallback: a knob that silently did not apply would make two
-        // runs of the same configuration read as a measured difference.
-        if (cfg.recv_bundle and (self.features & sys.IORING_FEAT_RECVSEND_BUNDLE) == 0) {
-            sys.err("worker {d}: recv_bundle needs IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10+)", .{self.id});
-            return error.Sys;
-        }
+        // `kernel.check` decided every knob below before any worker started,
+        // on a probe ring with this ring's flags, so nothing here asks the
+        // kernel whether it can. The basic-ring fallback is not such a ring,
+        // and recv_bundle was measured only against the other one.
         if (cfg.recv_bundle and self.ring_fallback) {
             sys.err("worker {d}: recv_bundle refused on the basic-ring fallback: measured only against SINGLE_ISSUER|DEFER_TASKRUN", .{self.id});
             return error.Sys;
         }
         if (cfg.recv_bundle and self.id == 0)
             sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
-        if (cfg.napi_busy_poll_us != 0) {
-            switch (cfg.napi_tracking) {
-                .dynamic => sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.9+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
-                    return e;
-                },
-                .static => {
-                    sys.registerNapiStatic(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                        sys.err("worker {d}: napi_tracking static needs IO_URING_NAPI_TRACKING_STATIC (Linux 6.13+)", .{self.id});
-                        return e;
-                    };
-                    self.napi_static = true;
-                },
-            }
+        if (kernel.Needs.of(cfg).napi) |napi| {
+            // The registration the probe ring took, through the same function.
+            // Refused here even so, it fails this worker's start, as any failed
+            // syscall in `init` does: no worker runs without the knob.
+            const rc = kernel.registerNapi(self.ring.fd, napi);
+            if (linux.errno(rc) != .SUCCESS) return sys.fail("io_uring_register(NAPI)", rc);
+            self.napi_static = napi.tracking == .static;
             if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}, tracking={s}", .{
-                cfg.napi_busy_poll_us,
-                if (cfg.napi_prefer_busy_poll) "on" else "off",
-                @tagName(cfg.napi_tracking),
+                napi.busy_poll_us,
+                if (napi.prefer) "on" else "off",
+                @tagName(napi.tracking),
             });
         }
 
         try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers), cfg.buffer_size);
-        errdefer self.br.deinit();
 
         const per_worker = perWorkerCap(cfg);
         if (self.has_tcp) {
@@ -371,6 +401,20 @@ pub const Worker = struct {
             self.bucket_mask = nbuckets - 1;
         }
 
+        for (self.listeners) |*l| try l.sel.init(l.group);
+
+        self.rng = pool.Rng.init(@as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ sys.nowMs());
+        self.now = sys.nowMs();
+    }
+
+    /// The handover, which `init` makes once pinned and before anything that
+    /// can fail: each socket `prepare` bound moves out of the owner's row into
+    /// its `Listener`, and drain or `deinit` closes it there. Once the
+    /// `Listener` array exists nothing here can fail; if it cannot be made,
+    /// the sockets are closed in the row instead.
+    fn takeListeners(self: *Worker) !void {
+        const cfg = self.shared.cfg;
+        errdefer self.closeRow();
         // The descriptors come from `prepare`, on another thread, so the
         // contract is worth enforcing rather than assuming: ReleaseFast drops
         // bounds checks, and an unprepared worker would otherwise read past
@@ -382,19 +426,12 @@ pub const Worker = struct {
         self.listeners = lp[0..cfg.listeners.len];
 
         // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 — a
-        // real descriptor, not the -1 the field defaults to. Give every entry
-        // its defaults before anything below can fail, so an error partway
-        // through cannot leave `deinit` closing stdin.
-        for (self.listeners, 0..) |*l, i| {
-            l.* = .{ .cfg = &cfg.listeners[i], .group = &self.shared.groups[i] };
-        }
-
+        // real descriptor, not the -1 the field defaults to. Each entry gets
+        // its defaults and its socket together, so `deinit` never closes
+        // stdin.
         for (cfg.listeners, 0..) |*lc, i| {
             const l = &self.listeners[i];
-            try l.sel.init(l.group);
-            // Bound by `prepare` on the main thread. Take ownership, so drain
-            // and deinit keep releasing it through `Listener.fd` as before.
-            l.fd = self.listener_fds[i];
+            l.* = .{ .cfg = lc, .group = &self.shared.groups[i], .fd = self.listener_fds[i] };
             self.listener_fds[i] = -1;
             l.local = sys.localAddr(l.fd) catch lc.addr;
             l.needs_peer = lc.proxy_protocol != .none or lc.balance == .hash;
@@ -409,28 +446,19 @@ pub const Worker = struct {
                 .flags = 0,
             };
         }
-
-        self.rng = pool.Rng.init(@as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ sys.nowMs());
-        self.now = sys.nowMs();
     }
 
     fn initRing(self: *Worker) !void {
         const cfg = self.shared.cfg;
-        var flags: u32 = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL;
-        // SINGLE_ISSUER + DEFER_TASKRUN move completion processing into our own
-        // io_uring_enter() instead of running it from IPI/softirq context: far
-        // less scheduler noise and measurably better tail latency.
-        flags |= linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-
+        // The flags `kernel.check` set its probe ring up with.
         var params = std.mem.zeroInit(linux.io_uring_params, .{
-            .flags = flags,
+            .flags = kernel.ring_flags | linux.IORING_SETUP_CQSIZE,
             // A CQ twice the SQ absorbs multishot bursts without overflow.
             .cq_entries = @as(u32, cfg.sq_entries) * 2,
         });
-        params.flags |= linux.IORING_SETUP_CQSIZE;
 
         self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
-            // Unreachable on a kernel that passed sys.checkKernel at startup
+            // Unreachable on a kernel that passed kernel.check at startup
             // (DEFER_TASKRUN is Linux 6.1; ADR-0027). Removing it is #100:
             // ADR-0025's evidence layout reserves this second setup attempt.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
@@ -438,11 +466,9 @@ pub const Worker = struct {
                 .flags = linux.IORING_SETUP_CLAMP,
             });
             self.ring = try self.setupRing(cfg.sq_entries, &basic);
-            self.features = basic.features;
             self.ring_fallback = true;
             return;
         };
-        self.features = params.features;
     }
 
     /// Mirrors std's `IoUring.init_params` (Zig 0.17.0): only the syscall/outcome
@@ -531,52 +557,56 @@ pub const Worker = struct {
         return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
-    /// The owner releases a live worker here, on the main thread, after joining
-    /// it. The main thread is not the ring's submitter, and the kernel refuses
-    /// `io_uring_register` on a SINGLE_ISSUER ring from any other task, so
-    /// nothing here unregisters (Issue 118). Closing the ring releases what
-    /// the worker registered on it, the buffer ring and NAPI included, and the
-    /// buffer ring's memory is unmapped after that.
+    /// Full cleanup is safe only after initialization failed or run drained.
+    /// A ring failure does not establish that in-flight I/O has stopped.
+    pub const RunEnd = enum { drained, ring_unusable };
+
+    /// Withdraw listeners after `run` requested process stop on an unusable
+    /// ring. Do not unregister, close the ring, or release any worker backing:
+    /// ordinary sends/receives can still access payload virtual addresses;
+    /// registering the provided-buffer ring does not pin the payload arena.
+    /// Ring close alone is not quiescence, nor can zero-copy notifications be
+    /// synchronously cancelled as a shortcut. Retain everything until process
+    /// exit; no callbacks or further ring operations run on this worker.
+    pub fn retainAfterRingFailure(self: *Worker) void {
+        for (self.listeners) |*l| {
+            if (l.fd < 0) continue;
+            _ = linux.shutdown(l.fd, SHUT_RDWR);
+            sys.closeFd(l.fd);
+            l.fd = -1;
+        }
+    }
+
+    /// Release what `init` made, on this worker's own thread: all of it once
+    /// `run` returned `.drained`, or whatever `init` made before it failed,
+    /// skipping what was never made. Never call after `.ring_unusable`.
+    /// `workerMain` exports the evidence trace itself.
+    /// The eventfd is not released here: `prepare` made it for the owner.
+    ///
+    /// The buffer ring is unregistered while its ring is still open, by this
+    /// thread: a SINGLE_ISSUER ring refuses `io_uring_register` from any other
+    /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
+    /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
-        self.deinitResources();
-        self.ring.deinit();
-        self.br.deinitAfterRingClose();
-    }
-
-    /// After a failed init, its errdefers have already unwound the ring and
-    /// completed buffer ring. The owner calls this only after joining the
-    /// worker; never touch an absent or already-deinitialized IoUring here.
-    pub fn deinitFailedInit(self: *Worker) void {
-        self.deinitResources();
-    }
-
-    /// Close every listening socket this worker still holds, wherever `init`
-    /// left it: moved into its `Listener`, or still in the row `prepare`
-    /// filled because `init` failed or never ran. Leaves -1 behind, so it is
-    /// safe to call again. The owner calls it for a worker whose `init`
-    /// failed, once that is observed, to take the sockets out of service.
-    pub fn closeListeners(self: *Worker) void {
+        // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
             l.fd = -1;
+            l.sel.deinit();
         }
-        for (self.listener_fds) |*fd| {
-            if (fd.* >= 0) sys.closeFd(fd.*);
-            fd.* = -1;
-        }
-    }
-
-    fn deinitResources(self: *Worker) void {
-        self.closeListeners();
-        for (self.listeners) |*l| l.sel.deinit();
         if (self.listeners_mem.len > 0) sys.unmap(self.listeners_mem);
+        self.listeners = &.{};
+        self.listeners_mem = &.{};
         if (self.buckets_mem.len > 0) sys.unmap(self.buckets_mem);
-        if (self.wake_fd >= 0) sys.closeFd(self.wake_fd);
+        self.buckets = &.{};
+        self.buckets_mem = &.{};
         self.conns.deinit();
         self.sessions.deinit();
         self.sends.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
+        self.br.deinit();
+        if (self.ring.fd >= 0) self.ring.deinit();
     }
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
@@ -603,9 +633,10 @@ pub const Worker = struct {
             if (attempts < 64) {
                 if (self.ring.submit()) |_| continue else |_| {}
             }
-            // Never observed in practice with a 4096-entry ring, but if it
-            // ever happens it is the difference between "slow" and "dropping
-            // connections", so it must be visible.
+            // Never observed in practice with a 4096-entry ring. If it ever
+            // happens, every connection and session it refuses stalls until
+            // the next tick asks again (`submitFor`), and a datagram is lost,
+            // so it must be visible.
             self.stats.sq_full.inc();
             sys.warn("worker {d}: submission queue exhausted", .{self.id});
             return null;
@@ -630,6 +661,92 @@ pub const Worker = struct {
         return (self.reserve(1) orelse return null)[0];
     }
 
+    /// The one step by which a submission comes to name a connection or a
+    /// session (ADR-0006): it queues `op` with `ud` as its `user_data` and
+    /// takes the object's reference in the same act, so no submission names
+    /// an object without holding it. Dispatch drops the reference at the
+    /// final completion (`dropIfFinal`). `prep_*` rewrites a whole entry,
+    /// `user_data` included, so the caller describes the operation in `op`
+    /// and this step stamps it last.
+    ///
+    /// A ring still full after `reserve` has submitted refuses, and every
+    /// refusal gets the same answer: the object is marked, the caller leaves
+    /// its state as it was, and the next tick asks again for whatever that
+    /// state still asks for (`retryRefused`).
+    pub fn submitFor(self: *Worker, obj: anytype, ud: UD, op: linux.io_uring_sqe) bool {
+        const s = self.sqe() orelse {
+            self.markRefused(obj);
+            return false;
+        };
+        fillNaming(s, obj, ud, op);
+        return true;
+    }
+
+    /// Reserve and hold the object before synchronous, no-fail preparation
+    /// commits pipeline state or emits evidence. `prepare_op(context, s)` must
+    /// fill this entry and return the same identity, changing only `aux`.
+    /// It MUST NOT reserve entries, enter the ring, or publish the SQ: the
+    /// temporary NOP below is replaced before any submission can see it.
+    pub fn submitForPrepared(self: *Worker, obj: anytype, ud: UD, context: anytype, comptime prepare_op: anytype) bool {
+        std.debug.assert(ud.gen == obj.gen);
+        const s = self.sqe() orelse {
+            self.markRefused(obj);
+            return false;
+        };
+        var nop: linux.io_uring_sqe = undefined;
+        nop.prep_nop();
+        fillNaming(s, obj, ud, nop);
+        const final_ud: UD = prepare_op(context, s);
+        std.debug.assert(final_ud.gen == obj.gen);
+        std.debug.assert(final_ud.idx == ud.idx and final_ud.op == ud.op and
+            final_ud.dir == ud.dir and final_ud.gen == ud.gen and final_ud._rsv == ud._rsv);
+        s.user_data = final_ud.pack();
+        return true;
+    }
+
+    /// `submitFor`, with `op` linked to a timeout that cancels it once
+    /// `deadline` passes. Both entries come from one reservation, because a
+    /// submit between them would flush the first before it was filled in
+    /// (#54). The timeout names nothing and holds no reference.
+    pub fn submitForWithDeadline(self: *Worker, obj: anytype, ud: UD, op: linux.io_uring_sqe, deadline: *const linux.kernel_timespec) bool {
+        const pair = self.reserve(2) orelse {
+            self.markRefused(obj);
+            return false;
+        };
+        var linked = op;
+        linked.flags |= linux.IOSQE_IO_LINK;
+        fillNaming(pair[0], obj, ud, linked);
+        pair[1].prep_link_timeout(deadline, 0);
+        pair[1].user_data = (UD{ .op = .ignore }).pack();
+        return true;
+    }
+
+    fn markRefused(self: *Worker, obj: anytype) void {
+        obj.refused = true;
+        self.retry_due = true;
+    }
+
+    /// Fill entry `s` with `op` as a submission naming `obj`: stamp `ud` and
+    /// take the reference.
+    fn fillNaming(s: *linux.io_uring_sqe, obj: anytype, ud: UD, op: linux.io_uring_sqe) void {
+        std.debug.assert(ud.gen == obj.gen);
+        s.* = op;
+        s.user_data = ud.pack();
+        obj.refs += 1;
+    }
+
+    /// Close `fd` asynchronously, as a submission naming `obj`. False when
+    /// the ring refused: the descriptor is still the caller's, and the next
+    /// tick asks again. It is never closed synchronously instead, because
+    /// the ring is full of entries not yet submitted, any of which may name
+    /// its number, and a synchronous close frees that number for another
+    /// worker's accept to take first (ADR-0006).
+    pub fn closeFor(self: *Worker, obj: anytype, fd: sys.fd_t, ud: UD) bool {
+        var op: linux.io_uring_sqe = undefined;
+        op.prep_close(fd);
+        return self.submitFor(obj, ud, op);
+    }
+
     pub inline fn recordEvidence(self: *Worker, event: evidence.Event) ?u64 {
         if (evidence_enabled) return self.trace.record(event);
         return null;
@@ -646,11 +763,13 @@ pub const Worker = struct {
         }
     }
 
-    pub fn cancelByUserData(self: *Worker, ud: u64) void {
+    /// Cancel the operation whose `user_data` is `ud`. False when the ring
+    /// refused the cancel.
+    pub fn cancelByUserData(self: *Worker, ud: u64) bool {
         const request = self.recordEvidence(.{ .kind = .cancel_requested, .target_user_data = ud });
         const s = self.sqe() orelse {
             _ = self.recordEvidence(.{ .kind = .cancel_submit_failed, .target_user_data = ud, .cause_sequence = request });
-            return;
+            return false;
         };
         s.prep_cancel(ud, 0);
         s.user_data = (UD{ .op = .ignore }).pack();
@@ -672,16 +791,14 @@ pub const Worker = struct {
                 }
             }
         }
+        return true;
     }
 
-    pub fn closeFdAsync(self: *Worker, fd: sys.fd_t, ud: UD) bool {
-        const s = self.sqe() orelse {
-            sys.closeFd(fd);
-            return false;
-        };
-        s.prep_close(fd);
-        s.user_data = ud.pack();
-        return true;
+    /// A cancel on an object's behalf. It names only the operation it
+    /// cancels, so it takes no reference, but a refusal marks the object all
+    /// the same, and the next tick asks again (`submitFor`).
+    pub fn cancelFor(self: *Worker, obj: anytype, target: UD) void {
+        if (!self.cancelByUserData(target.pack())) self.markRefused(obj);
     }
 
     // -----------------------------------------------------------------------
@@ -690,26 +807,26 @@ pub const Worker = struct {
 
     fn armAccept(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
-        if (l.armed or self.draining) return;
+        if (!l.arm.due()) return;
         const s = self.sqe() orelse return;
         // No address buffer: multishot completions would race on it. When the
         // peer address is actually needed we call getpeername once, on the
         // paths that need it.
         s.prep_multishot_accept(l.fd, null, null, linux.SOCK.CLOEXEC);
         s.user_data = (UD{ .op = .accept, .idx = lid }).pack();
-        l.armed = true;
+        l.arm.submitted();
     }
 
     fn armUdpRecv(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
-        if (l.armed or self.draining) return;
+        if (!self.receiveDue(listenerArm(lid))) return;
         const s = self.sqe() orelse return;
         s.prep_recvmsg(l.fd, &l.msg, 0);
         s.ioprio |= linux.IORING_RECV_MULTISHOT;
         s.flags |= linux.IOSQE_BUFFER_SELECT;
         s.buf_index = self.br.group;
         s.user_data = (UD{ .op = .udp_recv_listen, .idx = lid }).pack();
-        l.armed = true;
+        l.arm.submitted();
     }
 
     pub fn armListener(self: *Worker, lid: u16) void {
@@ -724,64 +841,113 @@ pub const Worker = struct {
         };
         s.prep_timeout(&self.tick_ts, 0, 0);
         s.user_data = (UD{ .op = .tick }).pack();
+        self.tick_armed = true;
+    }
+
+    fn armTickIfLost(self: *Worker) void {
+        if (!self.tick_armed) self.armTick();
     }
 
     fn armWake(self: *Worker) void {
+        if (self.wake_armed or self.draining) return;
         const s = self.sqe() orelse return;
-        const buf: []u8 = std.mem.asBytes(&self.wake_buf);
+        const buf: []u8 = std.mem.asBytes(&self.listeners[0].wake_buf);
         s.prep_read(self.wake_fd, buf, 0);
         s.user_data = (UD{ .op = .wake }).pack();
+        self.wake_armed = true;
+    }
+
+    fn armControls(self: *Worker) void {
+        self.armTickIfLost();
+        self.armWake();
+    }
+
+    /// A successful enter can drain a previously full SQ without completing
+    /// any accept/receive. Never ask it to wait if a control re-arm failed:
+    /// there may be no timeout or wake read among the entries it consumes.
+    fn mayWait(self: *const Worker) bool {
+        return self.tick_armed and (self.wake_armed or self.draining);
+    }
+
+    fn waitForCompletions(self: *Worker) !u32 {
+        if (self.mayWait()) return self.ring.submit_and_wait(1);
+        const submitted = try self.ring.submit();
+        // Control recovery must keep making progress without spinning while
+        // the kernel still refuses; the next lap also observes shared stop.
+        sys.sleepMs(1);
+        return submitted;
     }
 
     // -----------------------------------------------------------------------
-    // buffer starvation parking
+    // the re-arm rule's view of this worker (rearm.zig)
     // -----------------------------------------------------------------------
 
-    pub fn parkForBuffers(self: *Worker, ci: u32, dir: u1) void {
-        const c = self.conns.at(ci);
-        if (c.dirs[dir].flags.in_rearm) return;
-        c.dirs[dir].flags.in_rearm = true;
-        c.rearm_next[dir] = self.rearm_head;
-        self.rearm_head = (ci << 1) | dir;
-        self.stats.buf_exhausted.inc();
+    /// Where an arm lives, as `rearm.Node` numbers it: a TCP connection's
+    /// direction 0 or 1 receive, a UDP session's return receive, or a
+    /// listener's accept or recvmsg.
+    const ArmPlace = packed struct(rearm.Node) {
+        kind: enum(u2) { dir0, dir1, session, listener },
+        idx: u27,
+    };
+
+    pub fn connArm(ci: u32, dir: u1) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = @fromBackingInt(@intCast(dir)), .idx = @intCast(ci) });
     }
 
-    /// Remove every parked entry naming `ci` before its slot is recycled.
-    /// The list is singly linked *through the connections themselves*, so a
-    /// freed slot's zeroed link would truncate the chain and strand every
-    /// entry behind it with `in_rearm` still set — never re-armed, never
-    /// re-parkable. ADR-0007 learned the same lesson for the timer wheel;
-    /// the close path is cold, so a walk is the cheap correct answer here.
-    pub fn unparkConn(self: *Worker, ci: u32) void {
-        var node = self.rearm_head;
-        var prev: u32 = NIL;
-        while (node != NIL) {
-            const nc = self.conns.at(node >> 1);
-            const ndir: u1 = @intCast(node & 1);
-            const next = nc.rearm_next[ndir];
-            if (node >> 1 == ci) {
-                nc.dirs[ndir].flags.in_rearm = false;
-                nc.rearm_next[ndir] = NIL;
-                if (prev == NIL)
-                    self.rearm_head = next
-                else
-                    self.conns.at(prev >> 1).rearm_next[@intCast(prev & 1)] = next;
-            } else prev = node;
-            node = next;
+    pub fn sessionArm(si: u32) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = .session, .idx = @intCast(si) });
+    }
+
+    pub fn listenerArm(lid: u16) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = .listener, .idx = lid });
+    }
+
+    /// The arm `node` names; `rearm.Parked` reaches arms through this.
+    pub fn armOf(self: *Worker, node: rearm.Node) *rearm.Arm {
+        const at: ArmPlace = @bitCast(node);
+        return switch (at.kind) {
+            .dir0, .dir1 => &self.conns.at(at.idx).dirs[@backingInt(at.kind)].arm,
+            .session => &self.sessions.at(at.idx).arm,
+            .listener => &self.listeners[at.idx].arm,
+        };
+    }
+
+    /// Submit an arm the rule made due. Its kind's own arm function still
+    /// applies its relay's conditions (a paused or half-closed direction
+    /// stays unarmed) and parks it if no buffer is left.
+    fn submitArm(self: *Worker, node: rearm.Node) void {
+        const at: ArmPlace = @bitCast(node);
+        switch (at.kind) {
+            .dir0, .dir1 => tcp.armRecv(self, at.idx, @intCast(@backingInt(at.kind))),
+            .session => udp.armUpstreamRecv(self, at.idx),
+            .listener => self.armListener(@intCast(at.idx)),
         }
     }
 
-    fn drainRearm(self: *Worker) void {
-        var node = self.rearm_head;
-        self.rearm_head = NIL;
-        while (node != NIL) {
-            const ci = node >> 1;
-            const dir: u1 = @intCast(node & 1);
-            const c = self.conns.at(ci);
-            const next = c.rearm_next[dir];
-            c.dirs[dir].flags.in_rearm = false;
-            tcp.armRecv(self, ci, dir);
-            node = next;
+    /// Whether the receive `node` names is to be submitted now. One due while
+    /// userspace holds every buffer would fail ENOBUFS at once, because
+    /// io_uring picks the buffer before it looks for data: it parks instead,
+    /// until the flush that returns buffers (`publishBuffers`), and
+    /// `buf_exhausted` counts it.
+    pub fn receiveDue(self: *Worker, node: rearm.Node) bool {
+        switch (self.parked.admit(self, node, self.br.available())) {
+            .submit => return true,
+            .parked => self.stats.buf_exhausted.inc(),
+            .not_due => {},
+        }
+        return false;
+    }
+
+    /// A receive's completion without MORE: submit it again. An ENOBUFS
+    /// (`nobufs`) counts in `buf_exhausted` once, whether its re-arm parks,
+    /// which counts it there, or goes ahead because buffers came back in the
+    /// meantime; a retired receive's does not count.
+    pub fn receiveEnded(self: *Worker, node: rearm.Node, nobufs: bool) void {
+        self.submitArm(node);
+        if (!nobufs) return;
+        switch (self.armOf(node).state) {
+            .short_of_buffers, .retired, .retired_armed => {},
+            else => self.stats.buf_exhausted.inc(),
         }
     }
 
@@ -789,7 +955,7 @@ pub const Worker = struct {
     // main loop
     // -----------------------------------------------------------------------
 
-    pub fn run(self: *Worker) void {
+    pub fn run(self: *Worker) RunEnd {
         var cqes: [CQE_BATCH]linux.io_uring_cqe = undefined;
 
         for (self.listeners, 0..) |_, i| self.armListener(@intCast(i));
@@ -798,9 +964,13 @@ pub const Worker = struct {
 
         var enter_errors: u32 = 0;
         while (true) {
+            // The wake normally makes this immediate. Even if its submission
+            // was refused, a retry lap must still honor process shutdown.
+            if (self.shared.stop.load(.acquire)) self.beginDrain();
+            self.armControls();
             self.stats.loop_iterations.inc();
             self.stats.enters.inc();
-            if (self.ring.submit_and_wait(1)) |_| {
+            if (self.waitForCompletions()) |_| {
                 enter_errors = 0;
             } else |e| switch (e) {
                 error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
@@ -811,7 +981,7 @@ pub const Worker = struct {
                     if (enter_errors > 64) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
                         self.shared.stop.store(true, .release);
-                        return;
+                        return .ring_unusable;
                     }
                     sys.sleepMs(5);
                 },
@@ -826,19 +996,7 @@ pub const Worker = struct {
                 if (n < CQE_BATCH) break;
             }
 
-            // Publish reclaimed buffers once per iteration, then wake anyone
-            // that stalled waiting for them.
-            // Re-arm buffer-starved receives only once the ring has real
-            // headroom: re-arming into a still-dry arena completes ENOBUFS
-            // and re-parks, one no-op submission and completion per parked
-            // connection per loop — ~100k/s of pure spin derived from
-            // ADR-0017's exhaustion window (#28). `starved()` exists for
-            // exactly this judgement. Every availability increase passes
-            // through a flush, so a skipped re-arm is always retried on the
-            // flush that crosses the threshold; the wait is bounded by the
-            // holders' own recv_high pauses and, at worst, the idle reap
-            // releasing them.
-            if (self.br.flush() and self.rearm_head != NIL and !self.br.starved()) self.drainRearm();
+            self.publishBuffers();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel
@@ -851,6 +1009,22 @@ pub const Worker = struct {
         }
 
         _ = self.ring.submit() catch {};
+        return .drained;
+    }
+
+    /// Publish the buffers this iteration released, once, then submit every
+    /// receive parked for want of one, if the ring now has headroom. Woken
+    /// into a still-dry arena, each would complete ENOBUFS and park again:
+    /// one no-op submission and completion per parked receive per loop,
+    /// ~100k/s of pure spin derived from ADR-0017's exhaustion window (#28).
+    /// Every availability increase passes through a flush, so a skipped wake
+    /// is retried on the flush that crosses the threshold; the wait is bounded
+    /// by the holders' own recv_high pauses and, at worst, the idle reap
+    /// releasing them.
+    pub fn publishBuffers(self: *Worker) void {
+        if (!self.br.flush()) return;
+        var due = self.parked.wake(self, self.br.available(), self.br.count);
+        while (due.next()) |node| self.submitArm(node);
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -931,7 +1105,7 @@ pub const Worker = struct {
     fn onAccept(self: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         const lid: u16 = @intCast(ud.idx);
         const l = &self.listeners[lid];
-        if (!hasMore(cqe)) l.armed = false;
+        const more = hasMore(cqe);
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
@@ -943,12 +1117,12 @@ pub const Worker = struct {
             // backlog, and `conns_rejected` does not count it. Re-armed now,
             // accept would fail the same way at once, client or no client,
             // for as long as the shortage lasts: one lap of the loop, one
-            // completion and one warning each time (#117). The listener stays
-            // unarmed instead and `onTick` re-arms it, so accepting resumes at
-            // most a tick after the shortage ends.
+            // completion and one warning each time (#117). The arm waits for
+            // the tick instead (rearm.zig), so accepting resumes at most a
+            // tick after the shortage ends.
             .MFILE, .NFILE, .NOMEM => |e| {
-                if (l.exhausted_since == null) {
-                    l.exhausted_since = self.now;
+                if (!more) l.arm.ranOut();
+                if (l.episode.begin(self.now)) {
                     sys.warn("worker {d}: accept: out of {s}; retrying every tick ({d} ms) while connections wait in the listen backlog", .{
                         self.id, shortage(e), self.shared.cfg.tick_ms,
                     });
@@ -963,7 +1137,10 @@ pub const Worker = struct {
             },
         }
 
-        if (!l.armed) self.armListener(lid);
+        if (!more) {
+            l.arm.ended();
+            self.armListener(lid);
+        }
     }
 
     /// What an accept that failed with `e` ran out of, for its warning.
@@ -1004,6 +1181,9 @@ pub const Worker = struct {
 
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
+        self.tick_armed = false;
+        // First, so the timeouts below cancel what the retries submit.
+        if (self.retry_due) self.retryRefused();
         if (self.has_tcp) {
             var idx = self.conn_wheel.advance(self.conns.items, self.now);
             while (idx != NIL) {
@@ -1020,26 +1200,42 @@ pub const Worker = struct {
                 idx = next;
             }
         }
-        // A listener that lost its multishot arm (ENOBUFS, cancellation, an
-        // accept out of descriptors) is revived here rather than being
-        // silently dead. A re-arm still standing at the next tick found what
-        // its accept had run out of: that ends the episode.
-        for (self.listeners, 0..) |*l, i| {
-            if (self.draining) break;
-            if (!l.armed) {
-                self.armListener(@intCast(i));
-            } else if (l.exhausted_since) |since| {
-                l.exhausted_since = null;
-                sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, self.now - since });
-            }
-        }
+        // A listener whose accept ran out of descriptors, or that a full
+        // submission queue left unarmed, is armed again here. One waiting for
+        // buffers waits for the flush that returns them, and a drained one is
+        // retired (rearm.zig). A re-arm still standing at the next tick found
+        // what its accept had run out of: that ends the episode.
+        for (self.listeners, 0..) |*l, i| switch (l.arm.tick()) {
+            .submit => self.armListener(@intCast(i)),
+            .standing => if (l.episode.end(self.now)) |ms|
+                sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, ms }),
+            .waiting => {},
+        };
         // Connections that outlive the drain window are cut off.
         if (self.draining and self.now >= self.drain_deadline) self.forceClose();
         self.armTick();
     }
 
+    /// Ask again for every submission the ring refused, each from what its
+    /// object's state still asks for (`submitFor`). A full sweep of both
+    /// pools, on a tick after a refusal only: a ring that refuses is a stall
+    /// `zl4_sq_full` counts, never the steady state.
+    fn retryRefused(self: *Worker) void {
+        self.retry_due = false;
+        inline for (.{ .{ &self.conns, tcp.retry }, .{ &self.sessions, udp.retry } }) |p| {
+            var i: u32 = 0;
+            while (i < p[0].cap) : (i += 1) {
+                const obj = p[0].at(i);
+                if (!obj.refused) continue;
+                obj.refused = false;
+                p[1](self, i);
+            }
+        }
+    }
+
     fn onWake(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
+        self.wake_armed = false;
         if (self.shared.stop.load(.acquire)) {
             self.beginDrain();
             return;
@@ -1062,15 +1258,15 @@ pub const Worker = struct {
             // listening socket, so closing our descriptor does not stop the
             // port accepting, and an async close can be lost if this worker
             // finishes draining before io_uring issues it. shutdown(2) on a
-            // listening socket takes it out of service immediately.
-            if (l.armed) {
+            // listening socket takes it out of service immediately. Retired,
+            // the arm is never submitted again, whatever completes it.
+            if (self.parked.retire(self, listenerArm(@intCast(i)))) {
                 const op: Op = if (l.cfg.proto == .tcp) .accept else .udp_recv_listen;
-                self.cancelByUserData((UD{ .op = op, .idx = @intCast(i) }).pack());
+                _ = self.cancelByUserData((UD{ .op = op, .idx = @intCast(i) }).pack());
             }
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
-            l.armed = true; // never re-arm
         }
         // Leaving the SO_REUSEPORT group promptly hands pending SYNs to the
         // remaining sockets in the group instead of resetting them.
@@ -1140,7 +1336,7 @@ test "setup seam matches std constructor and records validation and raw setup ou
 
 test "setup seam modern and basic queues are mapped usable and equivalent to std" {
     if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
-    const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+    const modern = kernel.ring_flags;
     for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
         var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
         var reference = linux.IoUring.init_params(8, &reference_params) catch |err| switch (err) {
@@ -1185,7 +1381,7 @@ test "evidence correlates a real cancel CQE to its exact target without a connec
     // No SQE has this target, so the kernel must return ENOENT. There is no
     // connection table: cancel completion must never dereference the target.
     const target = (UD{ .op = .tcp_send, .idx = 42, .gen = 9, .dir = 1, .aux = 7 }).pack();
-    w.cancelByUserData(target);
+    _ = w.cancelByUserData(target);
     _ = try w.ring.submit_and_wait(1);
     const cqe = try w.ring.copy_cqe();
     w.dispatch(cqe);
@@ -1210,7 +1406,7 @@ test "receive cancellation submission identifies its operation and direction" {
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
     const target = (UD{ .op = .tcp_recv, .idx = 11, .dir = 1, .gen = 5 }).pack();
-    w.cancelByUserData(target);
+    _ = w.cancelByUserData(target);
 
     const records = w.trace.recorder.records();
     try std.testing.expectEqual(@as(usize, 3), records.len);
@@ -1233,7 +1429,8 @@ test "dispatch emits connection-free evidence before recycling the connection" {
 
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 37, .state = .closing, .refs = 1 };
+    c.* = .{ .gen = 37, .state = .closing };
+    try submitStandIn(&w, c, .{ .op = .tcp_close, .idx = @intCast(ci), .gen = 37 });
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1321,15 +1518,25 @@ test "kick emits SENDMSG_ZC for a multi-buffer chain" {
     try std.testing.expectEqual(evidence.Opcode.sendmsg_zc, record.event.opcode.?);
     try std.testing.expectEqual(@as(?u32, 192), record.event.payload_bytes);
     try std.testing.expectEqual(@as(?u32, 192), record.event.whole_chain_bytes);
+    try std.testing.expectEqual(@as(?u16, 1), record.event.refs);
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
 }
 
-/// A send in flight on `dir` under aux word `aux`, as `tcp.kick` would have
-/// left it, for fixtures whose forged completion no sequence of the
-/// pipeline's events leads to: on a slot a submission would not pick, or
-/// carrying bytes the backlog never held.
+/// Deliberately forge a send state when no ordinary selection can pick the
+/// requested slot or the completed bytes never existed in the backlog.
+/// This never takes a reference: submitStandIn must already hold the object.
 fn forgeInFlight(c: *tcp.Conn, dir: u1, aux: u16) void {
     c.dirs[dir].send.flags.send_busy = true;
     c.dirs[dir].send.send_aux = aux;
+}
+
+/// Prepare pipeline-only fixture state under one real queued reference.
+/// Dispatch, not the pipeline, retires that reference on the final CQE.
+fn submitPipeline(w: *Worker, ci: u32, dir: u1, dst: sys.fd_t, zerocopy_min: u32) !u16 {
+    const c = w.conns.at(ci);
+    try submitStandIn(w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen });
+    var op: linux.io_uring_sqe = undefined;
+    return c.dirs[dir].send.submit(tcp.sendEnv(w, ci, dir), &op, dst, zerocopy_min);
 }
 
 test "dispatch emits a TCP send completion for its exact slot" {
@@ -1346,8 +1553,9 @@ test "dispatch emits a TCP send completion for its exact slot" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 21, .lid = 0, .state = .active, .refs = 1 };
+    c.* = .{ .gen = 21, .lid = 0, .state = .active };
     const slot = send_pipeline.ZC_SLOTS - 1;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 21, .aux = slot });
     forgeInFlight(c, 1, slot);
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -1365,8 +1573,10 @@ test "dispatch emits a TCP send completion for its exact slot" {
     try std.testing.expectEqual(@as(?u1, 1), records[1].event.direction);
     try std.testing.expectEqual(@as(?u8, slot), records[1].event.slot);
     try std.testing.expectEqual(@as(?i32, -125), records[1].event.result);
+    try std.testing.expectEqual(@as(?u16, 1), records[1].event.refs);
+    try std.testing.expectEqual(@as(u16, 0), c.refs);
 
-    c.refs = 1;
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot });
     forgeInFlight(c, 1, slot);
     var success = std.mem.zeroes(linux.io_uring_cqe);
     success.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = slot }).pack();
@@ -1377,6 +1587,8 @@ test "dispatch emits a TCP send completion for its exact slot" {
     try std.testing.expectEqual(@as(usize, 4), all_records.len);
     try std.testing.expectEqual(evidence.Kind.send_completed, all_records[3].event.kind);
     try std.testing.expectEqual(@as(?u32, 64), all_records[3].event.payload_bytes);
+    try std.testing.expectEqual(@as(?u16, 1), all_records[3].event.refs);
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
 }
 
 test "dispatch records notification completion and release separately" {
@@ -1398,18 +1610,18 @@ test "dispatch records notification completion and release separately" {
     c.* = .{ .gen = 29, .lid = 0, .state = .active };
     try w.sends.contexts.init(1);
     defer w.sends.contexts.deinit();
-    // Slot 0's send carried buffer 0 whole and the first 32 bytes of buffer
-    // 1. A copying send then drained buffer 1, whose release waits on slot
-    // 0's notification.
+    // Slot 0 holds buffer 0 whole and pins the first 32 bytes of buffer 1.
+    // A copying send drains the suffix before slot 0's notification arrives.
     const env = tcp.sendEnv(&w, ci, 0);
     const p = &c.dirs[0].send;
-    var sqe: linux.io_uring_sqe = undefined;
     p.arrived(env, 0, 128);
     p.arrived(env, 1, 64);
-    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 128));
-    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, 0, .{ .user_data = 0, .res = 160, .flags = linux.IORING_CQE_F_MORE }));
-    try std.testing.expectEqual(send_pipeline.COPYING, p.submit(env, &sqe, 1, 128));
-    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, send_pipeline.COPYING, .{ .user_data = 0, .res = 32, .flags = 0 }));
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 0, 1, 128));
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 };
+    w.dispatch(posted(send, 160, F_MORE));
+    try std.testing.expectEqual(send_pipeline.COPYING, try submitPipeline(&w, ci, 0, 1, 128));
+    w.dispatch(posted(.{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = send_pipeline.COPYING }, 32, 0));
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
     var storage: [6]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1437,6 +1649,9 @@ test "dispatch records notification completion and release separately" {
     try std.testing.expectEqual(@as(?u32, 128), records[5].event.whole_chain_bytes);
     try std.testing.expectEqual(@as(?u8, 0), records[4].event.pin_count);
     try std.testing.expectEqual(@as(?u8, 0), records[5].event.zc_pending);
+    try std.testing.expectEqual(@as(?u16, 1), records[1].event.refs);
+    try std.testing.expectEqual(@as(?u16, 1), records[5].event.refs);
+    try std.testing.expectEqual(@as(u16, 0), c.refs);
     try std.testing.expect(w.br.flush());
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
     try std.testing.expect(w.trace.recorder.summary().loss_free);
@@ -1459,11 +1674,8 @@ test "dispatch records full-buffer ownership in the zero-copy chain" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 30, .lid = 0, .state = .closing };
-    // The connection closes with a zero-copy send of buffer 4 in flight.
-    const env = tcp.sendEnv(&w, ci, 0);
-    var sqe: linux.io_uring_sqe = undefined;
-    c.dirs[0].send.arrived(env, 4, 128);
-    try std.testing.expectEqual(@as(u16, 0), c.dirs[0].send.submit(env, &sqe, 1, 1));
+    c.dirs[0].send.arrived(tcp.sendEnv(&w, ci, 0), 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 0, 1, 1));
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1501,11 +1713,8 @@ test "dispatch records the buffer and partial prefix pinned by a send" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 31, .lid = 0, .state = .closing };
-    // The connection closes with a zero-copy send of buffer 4 in flight.
-    const env = tcp.sendEnv(&w, ci, 0);
-    var sqe: linux.io_uring_sqe = undefined;
-    c.dirs[0].send.arrived(env, 4, 128);
-    try std.testing.expectEqual(@as(u16, 0), c.dirs[0].send.submit(env, &sqe, 1, 1));
+    c.dirs[0].send.arrived(tcp.sendEnv(&w, ci, 0), 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 0, 1, 1));
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1544,13 +1753,10 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 32, .lid = 0, .state = .active };
-    // Zero-copy from 96 bytes: the sends of 128 and 96 go zero-copy, on
-    // slots 0 and 1, and the 80 bytes left go copying.
-    const env = tcp.sendEnv(&w, ci, 0);
-    const p = &c.dirs[0].send;
-    var sqe: linux.io_uring_sqe = undefined;
-    p.arrived(env, 4, 128);
-    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 96));
+    // Two partial zero-copy sends (128, then 96 bytes offered); the final
+    // 80-byte suffix falls below this threshold and goes copying.
+    c.dirs[0].send.arrived(tcp.sendEnv(&w, ci, 0), 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 0, 1, 96));
     var storage: [24]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1559,26 +1765,31 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     cqe.res = 32;
     cqe.flags = linux.IORING_CQE_F_MORE;
     w.dispatch(cqe);
-    try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 96));
+    try std.testing.expectEqual(@as(u16, 1), try submitPipeline(&w, ci, 0, 1, 96));
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
     cqe.res = 16;
     w.dispatch(cqe);
 
     // A copying send drains the suffix, but both earlier prefixes still pin it.
-    try std.testing.expectEqual(send_pipeline.COPYING, p.submit(env, &sqe, 1, 96));
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = send_pipeline.COPYING }).pack();
+    try std.testing.expectEqual(send_pipeline.COPYING, try submitPipeline(&w, ci, 0, 1, 96));
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0xFFFF }).pack();
     cqe.res = 80;
     cqe.flags = 0;
     w.dispatch(cqe);
-    // Each completion's three records, and a `send_selected` before each
-    // of the last two.
+    // Later selections now come from the pipeline, so each contributes a
+    // send_selected before its three completion records.
     const drained = w.trace.recorder.records();
     try std.testing.expectEqual(@as(usize, 11), drained.len);
+    try std.testing.expectEqual(evidence.Kind.send_selected, drained[3].event.kind);
+    try std.testing.expectEqual(@as(?u16, 2), drained[3].event.refs);
     try std.testing.expectEqual(evidence.Kind.send_selected, drained[7].event.kind);
+    try std.testing.expectEqual(@as(?u16, 3), drained[7].event.refs);
     try std.testing.expectEqual(evidence.Kind.buffer_release_deferred, drained[10].event.kind);
     try std.testing.expectEqual(evidence.Ownership.partial_prefix, drained[10].event.ownership.?);
     try std.testing.expectEqual(@as(?u32, 48), drained[10].event.partial_prefix_bytes);
     try std.testing.expectEqual(@as(?u8, 2), drained[10].event.pin_count);
+    try std.testing.expectEqual(@as(?u16, 3), drained[10].event.refs);
+    try std.testing.expectEqual(@as(u16, 2), c.refs);
 
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 }).pack();
     cqe.res = 0;
@@ -1592,6 +1803,8 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     try std.testing.expectEqual(@as(?u32, 32), first[13].event.partial_prefix_bytes);
     try std.testing.expectEqual(@as(?u8, 1), first[13].event.pin_count);
     try std.testing.expectEqual(@as(?u8, 2), first[13].event.zc_pin);
+    try std.testing.expectEqual(@as(?u16, 2), first[14].event.refs);
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
     try std.testing.expectEqual(@as(u32, 63), w.br.available());
 
     cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
@@ -1604,6 +1817,8 @@ test "dispatch retains a drained buffer until both partial-prefix notifications 
     try std.testing.expectEqual(@as(?u16, 4), last[17].event.buffer_id);
     try std.testing.expectEqual(@as(?u32, 16), last[17].event.partial_prefix_bytes);
     try std.testing.expectEqual(@as(?u8, 0), last[17].event.pin_count);
+    try std.testing.expectEqual(@as(?u16, 1), last[18].event.refs);
+    try std.testing.expectEqual(@as(u16, 0), c.refs);
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
     try std.testing.expect(w.trace.recorder.summary().loss_free);
 }
@@ -1626,13 +1841,9 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
         c.* = .{ .gen = 34, .lid = 0, .state = .active };
-        // Slot 0's send ends 32 bytes into buffer 4 and slot 1's carries the
-        // other 96, parking the buffer whole.
-        const env = tcp.sendEnv(&w, ci, 0);
-        const p = &c.dirs[0].send;
-        var sqe: linux.io_uring_sqe = undefined;
-        p.arrived(env, 4, 128);
-        try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 64));
+        // Slot 0 pins a 32-byte prefix; slot 1 then holds the whole buffer.
+        c.dirs[0].send.arrived(tcp.sendEnv(&w, ci, 0), 4, 128);
+        try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 0, 1, 64));
         var storage: [24]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1641,15 +1852,14 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         cqe.res = 32;
         cqe.flags = linux.IORING_CQE_F_MORE;
         w.dispatch(cqe);
-        try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 64));
+        try std.testing.expectEqual(@as(u16, 1), try submitPipeline(&w, ci, 0, 1, 64));
         cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 1 }).pack();
         cqe.res = 96;
         w.dispatch(cqe);
-        // The first completion's three records, the second send's
-        // `send_selected`, then its completion's three.
         const held = w.trace.recorder.records();
         try std.testing.expectEqual(@as(usize, 7), held.len);
         try std.testing.expectEqual(evidence.Kind.send_selected, held[3].event.kind);
+        try std.testing.expectEqual(@as(?u16, 2), held[3].event.refs);
         try std.testing.expectEqual(evidence.Ownership.zc_held, held[6].event.ownership.?);
         try std.testing.expectEqual(@as(?u32, 32), held[6].event.partial_prefix_bytes);
 
@@ -1678,6 +1888,8 @@ test "dispatch preserves ownership when a partial pin and a later held chain rel
         try std.testing.expectEqual(evidence.Ownership.ring, released[if (order[0] == 0) 13 else 14].event.ownership.?);
         try std.testing.expectEqual(@as(u32, 64), w.br.available());
         try std.testing.expectEqual(@as(?u8, 0), released[15].event.zc_pending);
+        try std.testing.expectEqual(@as(?u16, 1), released[15].event.refs);
+        try std.testing.expectEqual(@as(u16, 0), c.refs);
         try std.testing.expect(w.trace.recorder.summary().loss_free);
     }
 }
@@ -1734,7 +1946,7 @@ test "stale receive buffer cleanup retains the old generation and signed error r
         try w.conns.init(1);
         defer w.conns.deinit();
         const ci = w.conns.alloc().?;
-        w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+        w.conns.at(ci).* = .{ .gen = 38, .state = .active };
         var storage: [3]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1794,7 +2006,7 @@ test "a copied batch holds every buffer it names before dispatch retires them" {
     try w.conns.init(1);
     defer w.conns.deinit();
     const ci = w.conns.alloc().?;
-    w.conns.at(ci).* = .{ .gen = 38, .state = .active, .refs = 1 };
+    w.conns.at(ci).* = .{ .gen = 38, .state = .active };
     var storage: [8]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
 
@@ -1857,20 +2069,16 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 39, .lid = 0, .state = .active, .refs = 1 };
-    c.dirs[1].flags = .{ .recv_armed = true };
-    // Slot 0's send ended 32 bytes into buffer 4, which it pins, and the
-    // kernel refused slot 1's, still owing that send's notification. The
-    // armed receive and the two notifications hold three references.
-    const env = tcp.sendEnv(&w, ci, 1);
-    const p = &c.dirs[1].send;
-    var sqe: linux.io_uring_sqe = undefined;
-    p.arrived(env, 4, 128);
-    try std.testing.expectEqual(@as(u16, 0), p.submit(env, &sqe, 1, 1));
-    try std.testing.expectEqual(send_pipeline.Next.sent, p.completed(env, 0, .{ .user_data = 0, .res = 32, .flags = linux.IORING_CQE_F_MORE }));
-    try std.testing.expectEqual(@as(u16, 1), p.submit(env, &sqe, 1, 1));
-    const refused = -@as(i32, @intCast(@backingInt(linux.E.NOMEM)));
-    try std.testing.expectEqual(send_pipeline.Next.retry, p.completed(env, 1, .{ .user_data = 0, .res = refused, .flags = linux.IORING_CQE_F_MORE }));
+    c.* = .{ .gen = 39, .lid = 0, .state = .active };
+    // Keep the receive and both owed notifications under actual queued refs.
+    // Slot 0 pins a partial prefix; slot 1's ENOMEM still owes a notification.
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 39 });
+    c.dirs[1].arm.state = .armed;
+    c.dirs[1].send.arrived(tcp.sendEnv(&w, ci, 1), 4, 128);
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(&w, ci, 1, 1, 1));
+    w.dispatch(posted(.{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = 0 }, 32, F_MORE));
+    try std.testing.expectEqual(@as(u16, 1), try submitPipeline(&w, ci, 1, 1, 1));
+    w.dispatch(posted(.{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen, .aux = 1 }, negErrno(.NOMEM), F_MORE));
     try std.testing.expectEqual(@as(u16, 3), c.refs);
     var storage: [16]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -1908,7 +2116,10 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
                 try std.testing.expectEqual(evidence.Ownership.queued, event.ownership.?);
                 try std.testing.expectEqual(@as(?i32, 64), event.result);
             } else {
-                try std.testing.expectEqual(@as(?u16, 2), event.refs);
+                // The receive's final completion still holds its reference
+                // while it is handled: dispatch drops it after the handler
+                // returns (#129), so the terminal arrival counts it.
+                try std.testing.expectEqual(@as(?u16, 3), event.refs);
                 try std.testing.expectEqual(@as(?u16, null), event.buffer_id);
                 try std.testing.expectEqual(@as(?i32, -125), event.result);
                 try std.testing.expectEqual(@as(?evidence.Ownership, null), event.ownership);
@@ -1972,8 +2183,10 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     // Forged completions exercise the real dispatch path. The source socket
     // permits actual rearm SQE preparation; no receive is submitted to Linux.
     // The absent destination prevents kick from submitting another send.
-    c.* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 2, .fd_u = source };
-    c.dirs[1].flags = .{ .recv_armed = true };
+    c.* = .{ .gen = 41, .lid = 0, .state = .active, .fd_u = source };
+    c.dirs[1].arm.state = .armed;
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 41 });
+    try submitStandIn(&w, c, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = 41, .aux = 0xFFFF });
     forgeInFlight(c, 1, send_pipeline.COPYING);
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -1985,11 +2198,11 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     w.dispatch(cqe);
     try std.testing.expect(c.dirs[1].flags.paused);
 
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .dir = 1, .aux = send_pipeline.COPYING }).pack();
+    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .dir = 1, .aux = 0xFFFF }).pack();
     cqe.flags = 0;
     w.dispatch(cqe);
     try std.testing.expect(!c.dirs[1].flags.paused);
-    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    try std.testing.expectEqual(rearm.State.armed, c.dirs[1].arm.state);
     try std.testing.expectEqual(@as(u32, 0), c.dirs[1].send.queued);
 
     cqe.user_data = receive;
@@ -2001,7 +2214,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     w.dispatch(cqe);
     // The terminal CQE rearms a genuinely new receive. Its arrival must not
     // inherit the old pause, even though the encoded user_data is identical.
-    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    try std.testing.expectEqual(rearm.State.armed, c.dirs[1].arm.state);
     cqe.res = 32;
     cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE | (2 << linux.IORING_CQE_BUFFER_SHIFT);
     w.dispatch(cqe);
@@ -2064,8 +2277,12 @@ test "closing paused receives retain per-buffer arrival evidence before release"
         defer w.conns.deinit();
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
-        c.* = .{ .gen = 4, .state = .closing, .refs = 2 };
-        c.dirs[0].flags = .{ .paused = true, .recv_armed = true };
+        c.* = .{ .gen = 4, .state = .closing };
+        c.dirs[0].flags = .{ .paused = true };
+        c.dirs[0].arm.state = .retired_armed;
+        // Closing: its receive still owes its final CQE, and a close is in flight.
+        try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .gen = 4 });
+        try submitStandIn(&w, c, .{ .op = .tcp_close, .idx = @intCast(ci), .gen = 4 });
         var storage: [16]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
         const pause = w.recordEvidence(.{ .kind = .pause_requested, .connection = ci, .generation = c.gen, .direction = 0 }).?;
@@ -2111,8 +2328,9 @@ test "dispatch classifies a receive completion that arrives after pause" {
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 33, .lid = 0, .state = .active, .refs = 1 };
-    c.dirs[1].flags.recv_armed = true;
+    c.* = .{ .gen = 33, .lid = 0, .state = .active };
+    c.dirs[1].arm.state = .armed;
+    try submitStandIn(&w, c, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 33 });
     c.dirs[1].flags.paused = true;
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -2204,71 +2422,17 @@ test "accept shortage diagnostics do not infer which ENFILE resource ran out" {
     try std.testing.expectEqualStrings("kernel memory (ENOMEM)", Worker.shortage(.NOMEM));
 }
 
-// #117. Accept out of descriptors refused no connection, and re-armed from its
-// completion it fails again at once, a lap of the loop each time. The listener
-// waits for the tick instead, one warning covers the episode, and the episode
-// ends at the first tick that finds the tick's re-arm still standing. Nothing
-// here is submitted: the queued entries are the re-arms.
-test "accept out of descriptors waits for the tick and warns once an episode" {
-    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .tick_ms = 10 };
-    defer cfg.deinit();
-    var stop = std.atomic.Value(bool).init(false);
-    var shared = Shared{ .cfg = &cfg, .groups = &.{}, .backend_sa = &.{}, .backend_salen = &.{}, .connect_ts = &.{}, .stop = &stop, .stats = &.{} };
-    var stats = metrics.Stats{};
-    const lc = config.Listener{};
-    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined, .armed = true }};
-    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats, .listeners = &listeners };
-    w.ring = linux.IoUring.init(64, 0) catch return error.SkipZigTest;
-    defer w.ring.deinit();
-    const l = &w.listeners[0];
-    const accept_out = linux.io_uring_cqe{ .user_data = (UD{ .op = .accept }).pack(), .res = -@as(i32, @backingInt(linux.E.MFILE)), .flags = 0 };
-    const tick = linux.io_uring_cqe{ .user_data = (UD{ .op = .tick }).pack(), .res = -@as(i32, @backingInt(linux.E.TIME)), .flags = 0 };
-
-    // Out: unarmed, and nothing re-armed until the tick.
-    w.now = 1000;
-    w.dispatch(accept_out);
-    try std.testing.expect(!l.armed);
-    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 0), w.ring.sq_ready());
-    // The tick re-arms accept, and itself; the re-armed accept fails again.
-    w.now = 1010;
-    w.dispatch(tick);
-    try std.testing.expect(l.armed);
-    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
-    w.dispatch(accept_out);
-    try std.testing.expect(!l.armed);
-    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
-    // Still the first episode: no second warning, which is what resetting
-    // this would mean.
-    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
-    // A re-arm that stands until the next tick ends the episode.
-    w.now = 1020;
-    w.dispatch(tick);
-    try std.testing.expectEqual(@as(u32, 4), w.ring.sq_ready());
-    w.now = 1030;
-    w.dispatch(tick);
-    try std.testing.expect(l.armed);
-    try std.testing.expectEqual(@as(?u64, null), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
-    // So the next shortage is a new episode, and warns again.
-    w.now = 1040;
-    w.dispatch(accept_out);
-    try std.testing.expectEqual(@as(?u64, 1040), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
-    // No connection was refused at any point.
-    try std.testing.expectEqual(@as(u64, 0), stats.conns_rejected.get());
-}
-
 // Issue 77 NIC payoff contract §3 part 4 and §5: the slot-use mask in the
 // sitting's own build (event recorder off, mask on), in both layouts. Every
 // completion goes through `dispatch`, the path a real CQE takes.
-fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) void {
+fn dispatchSlotMaskSend(w: *Worker, ci: u32, dir: u1, slot: u16, res: i32, flags: u32) !void {
     const c = w.conns.at(ci);
-    c.refs = 1;
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot };
+    // A notification answers an earlier send, not a submission of its own.
+    if (flags & linux.IORING_CQE_F_NOTIF == 0) try submitStandIn(w, c, send);
     forgeInFlight(c, dir, slot);
     var cqe = std.mem.zeroes(linux.io_uring_cqe);
-    cqe.user_data = (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = c.gen, .aux = slot }).pack();
+    cqe.user_data = send.pack();
     cqe.res = res;
     cqe.flags = flags;
     w.dispatch(cqe);
@@ -2290,26 +2454,26 @@ test "slot-use mask records each zero-copy slot whose data completion owes a not
     var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined }};
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
-    w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 1 };
+    w.conns.at(ci).* = .{ .gen = 41, .lid = 0, .state = .active };
 
-    const last: u16 = send_pipeline.ZC_SLOTS - 1;
+    const last: u16 = tcp.ZC_SLOTS - 1;
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
     // The layout's last slot, as SENDMSG_ZC or SEND_ZC would complete it.
-    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
     // The other direction ORs into the same worker mask.
-    dispatchSlotMaskSend(&w, ci, 0, 0, 4096, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 0, 0, 4096, linux.IORING_CQE_F_MORE);
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual((@as(u64, 1) << @intCast(last)) | 1, stats.zc_slot_used.get());
     // Every compiled slot used: exactly the layout's bits, none beyond.
     var slot: u16 = 0;
-    while (slot < send_pipeline.ZC_SLOTS) : (slot += 1) dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
-    try std.testing.expectEqual(@as(u64, 64 + 4096) + send_pipeline.ZC_SLOTS, stats.zc_bytes.get());
+    while (slot < tcp.ZC_SLOTS) : (slot += 1) try dispatchSlotMaskSend(&w, ci, @intCast(slot & 1), slot, 1, linux.IORING_CQE_F_MORE);
+    try std.testing.expectEqual(@as(u64, 64 + 4096) + tcp.ZC_SLOTS, stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) {
-        const layout: u64 = (@as(u64, 1) << send_pipeline.ZC_SLOTS) - 1;
+        const layout: u64 = (@as(u64, 1) << tcp.ZC_SLOTS) - 1;
         try std.testing.expectEqual(layout, stats.zc_slot_used.get());
         // Only the eight-slot layout can show the added slots the
         // contract's E4 reads as `(mask & 0xf0) != 0`.
-        try std.testing.expectEqual(send_pipeline.ZC_SLOTS > 4, stats.zc_slot_used.get() & 0xf0 != 0);
+        try std.testing.expectEqual(tcp.ZC_SLOTS > 4, stats.zc_slot_used.get() & 0xf0 != 0);
     } else {
         // A normal build carries no mask: nothing above could set one.
         comptime std.debug.assert(@sizeOf(@FieldType(metrics.Stats, "zc_slot_used")) == 0);
@@ -2329,30 +2493,984 @@ test "slot-use mask ignores copying sends, errors, empty and notification-free c
     w.listeners = &listeners;
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
-    c.* = .{ .gen = 43, .lid = 0, .state = .active, .refs = 1 };
-    const last: u16 = send_pipeline.ZC_SLOTS - 1;
+    c.* = .{ .gen = 43, .lid = 0, .state = .active };
+    const last: u16 = tcp.ZC_SLOTS - 1;
 
     // A copying send (no slot) moved bytes but used no slot.
-    dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
+    try dispatchSlotMaskSend(&w, ci, 0, 0xFFFF, 4096, 0);
     // A zero-copy completion without F_MORE owes no notification.
-    dispatchSlotMaskSend(&w, ci, 0, last, 4096, 0);
+    try dispatchSlotMaskSend(&w, ci, 0, last, 4096, 0);
     // Zero bytes prove nothing, notification owed or not.
-    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_MORE);
     // An error that still owes its notification is not a send.
-    dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, -@as(i32, @intCast(@backingInt(linux.E.CANCELED))), linux.IORING_CQE_F_MORE);
     try std.testing.expect(c.dirs[1].send.snapshot().zc_pending & (@as(u8, 1) << @intCast(last)) != 0);
     // The notification itself releases the slot without marking it.
-    dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 0, linux.IORING_CQE_F_NOTIF);
     try std.testing.expectEqual(@as(u8, 0), c.dirs[1].send.snapshot().zc_pending);
     // Of those, only the zero-copy completion without F_MORE counted bytes.
     try std.testing.expectEqual(@as(u64, 4096), stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) try std.testing.expectEqual(@as(u64, 0), stats.zc_slot_used.get());
     // Sanity: the same harness does record a real use.
-    dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
+    try dispatchSlotMaskSend(&w, ci, 1, last, 64, linux.IORING_CQE_F_MORE);
     try std.testing.expectEqual(@as(u64, 4096 + 64), stats.zc_bytes.get());
     if (metrics.SLOT_USED_MASK) {
         try std.testing.expectEqual(@as(u64, 1) << @intCast(last), stats.zc_slot_used.get());
     } else {
         comptime std.debug.assert(@sizeOf(@FieldType(metrics.Stats, "zc_slot_used")) == 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// #129: one submit step takes the reference, and dispatch drops it
+// ---------------------------------------------------------------------------
+
+test "a refused control re-arm never waits after the ring accepts only idle receives" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            // Every entry waits on an idle peer: unlike NOP fillers, none
+            // can make an unguarded submit_and_wait(1) return by itself.
+            while (w.ring.get_sqe()) |s| {
+                s.prep_rw(.RECV, fx.pair[0], 0, 0, 0);
+                s.ioprio |= linux.IORING_RECV_MULTISHOT;
+                s.flags |= linux.IOSQE_BUFFER_SELECT;
+                s.buf_index = w.br.group;
+                s.user_data = (UD{ .op = .ignore }).pack();
+            } else |_| {}
+            w.armControls();
+            try std.testing.expect(!w.tick_armed and !w.wake_armed);
+            try std.testing.expect(!w.mayWait());
+            // Acceptance returns at the enter after failed preparation,
+            // exactly the window a retry-before-wait alone does not cover.
+            try fx.ringAccepts();
+            _ = try w.waitForCompletions();
+            try std.testing.expectEqual(@as(u32, 0), w.ring.cq_ready());
+            w.armControls();
+            try std.testing.expect(w.tick_armed and w.wake_armed);
+            try std.testing.expect(w.mayWait());
+        }
+    }.scenario);
+}
+
+test "a refused wake re-arm still observes shutdown and does not duplicate a queued wake" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.ringRefuses();
+            w.armWake();
+            try std.testing.expect(!w.wake_armed);
+            try std.testing.expect(!w.mayWait());
+            try fx.ringAccepts();
+            w.armWake();
+            try std.testing.expect(w.wake_armed);
+            const tail = w.ring.sq.sqe_tail;
+            w.armWake();
+            try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
+        }
+    }.scenario);
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.ringRefuses();
+            w.armWake();
+            try std.testing.expect(!w.wake_armed);
+            // Do not enable this ring: no successful wake, BADF completion,
+            // or forged CQE can rescue a missing per-lap stop observation.
+            fx.stop.store(true, .release);
+            try std.testing.expectEqual(Worker.RunEnd.drained, w.run());
+            try std.testing.expect(w.draining);
+            try std.testing.expect(!w.wake_armed);
+        }
+    }.scenario);
+}
+
+/// A worker over a real ring and buffer arena, assembled field by field like
+/// the fixtures above, with one listener whose backends nothing listens on.
+/// The relay queues real entries on the ring and nothing submits them unless
+/// the queue fills, so a test reads what the relay asked for off the ring and
+/// forges the completions. `pair` stands in for a connection's two sockets.
+const Fixture = struct {
+    stats: metrics.Stats = .{},
+    cfg: config.Config,
+    stop: std.atomic.Value(bool) = .init(false),
+    shared: Shared,
+    lc: config.Listener,
+    servers: [2]config.Server,
+    server_state: [2]upstream.ServerState = .{ .{}, .{} },
+    group: upstream.Group,
+    backend_sa: [2]posix.sockaddr.storage = undefined,
+    backend_salen: [2]linux.socklen_t = undefined,
+    connect_ts: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
+    listeners: [1]Listener,
+    buckets: [4]u32 = @splat(NIL),
+    w: Worker,
+    pair: [2]sys.fd_t = .{ -1, -1 },
+
+    const Options = struct {
+        proto: config.Proto = .tcp,
+        /// IORING_SETUP_R_DISABLED for a ring that refuses (`ringRefuses`).
+        ring_flags: u32 = 0,
+        backends: u16 = 1,
+    };
+
+    fn init(fx: *Fixture, opts: Options) !void {
+        const backends = [2]sys.Addr{
+            sys.Addr.parse("127.0.0.1:9") catch unreachable,
+            sys.Addr.parse("127.0.0.1:13") catch unreachable,
+        };
+        fx.* = .{
+            // Process exit, not std.testing's allocator leak check, reclaims
+            // successful fixtures whose kernel lifetimes are still outstanding.
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10 },
+            .shared = undefined,
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0 },
+            .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
+            .group = undefined,
+            .listeners = undefined,
+            .w = undefined,
+        };
+        errdefer fx.cfg.deinit();
+        fx.group = .{ .servers = fx.servers[0..opts.backends], .state = fx.server_state[0..opts.backends], .balance = .round_robin, .health = .{} };
+        for (backends, 0..) |addr, i| fx.backend_salen[i] = addr.toSockaddr(&fx.backend_sa[i]);
+        fx.shared = .{
+            .cfg = &fx.cfg,
+            .groups = (&fx.group)[0..1],
+            .backend_sa = &fx.backend_sa,
+            .backend_salen = &fx.backend_salen,
+            .connect_ts = &fx.connect_ts,
+            .stop = &fx.stop,
+            .stats = &.{},
+        };
+        fx.listeners = .{.{ .cfg = &fx.lc, .group = &fx.group, .arm = .{ .state = .armed } }};
+        fx.w = .{
+            .id = 0,
+            .cpu = 0,
+            .shared = &fx.shared,
+            .stats = &fx.stats,
+            .listeners = &fx.listeners,
+            .buckets = &fx.buckets,
+            .bucket_mask = fx.buckets.len - 1,
+            .rng = pool.Rng.init(1),
+        };
+        try fx.listeners[0].sel.init(&fx.group);
+        errdefer fx.listeners[0].sel.deinit();
+        fx.w.ring = linux.IoUring.init(16, opts.ring_flags) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => {
+                // Keep policy/unsupported setup distinct from a test failure.
+                // Required Linux coverage must still reject every named skip.
+                std.debug.print("worker fixture skip: io_uring setup flags=0x{x}: {s}\n", .{ opts.ring_flags, @errorName(err) });
+                return error.SkipZigTest;
+            },
+            else => return err,
+        };
+        errdefer fx.w.ring.deinit();
+        try fx.w.br.init(fx.w.ring.fd, 1, 64, 4096);
+        errdefer fx.w.br.deinit();
+        try fx.w.conns.init(2);
+        errdefer fx.w.conns.deinit();
+        try fx.w.sessions.init(2);
+        errdefer fx.w.sessions.deinit();
+        if (opts.proto == .tcp) try fx.w.sends.init(64);
+        errdefer fx.w.sends.deinit();
+        fx.w.now = sys.nowMs();
+        fx.w.wake_fd = try sys.eventFd();
+        errdefer sys.closeFd(fx.w.wake_fd);
+        try fx.w.conn_wheel.init(64, fx.cfg.tick_ms, fx.w.now);
+        errdefer fx.w.conn_wheel.deinit();
+        try fx.w.sess_wheel.init(64, fx.cfg.tick_ms, fx.w.now);
+        errdefer fx.w.sess_wheel.deinit();
+        fx.w.has_tcp = opts.proto == .tcp;
+        fx.w.has_udp = opts.proto == .udp;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fx.pair)) != .SUCCESS)
+            return error.Unexpected;
+    }
+
+    /// Fill the submission queue. On a ring set up with
+    /// IORING_SETUP_R_DISABLED every submit fails until the ring is enabled,
+    /// so `reserve` finds no room even after submitting: a ring that refuses.
+    fn ringRefuses(fx: *Fixture) void {
+        while (fx.w.ring.get_sqe()) |s| {
+            s.prep_nop();
+            s.user_data = (UD{ .op = .ignore }).pack();
+        } else |_| {}
+    }
+
+    /// Enable the ring: the next reservation submits the fillers and finds room.
+    fn ringAccepts(fx: *Fixture) !void {
+        if (linux.errno(linux.io_uring_register(fx.w.ring.fd, .REGISTER_ENABLE_RINGS, null, 0)) != .SUCCESS)
+            return error.Unexpected;
+    }
+
+    /// The worker's tick, as its timeout completes.
+    fn tick(fx: *Fixture) void {
+        fx.w.dispatch(posted(.{ .op = .tick }, negErrno(.TIME), 0));
+    }
+
+    /// The fixture is child-local and stays heap-resident through scenario
+    /// success or error unwinding. Real submissions and forged completions
+    /// do not prove quiescence; only process exit reclaims this backing.
+    fn inChild(opts: Options, comptime scenario: fn (*Fixture) anyerror!void) !void {
+        if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+        const pid = linux.fork();
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
+        if (pid == 0) {
+            const result = runScenario(opts, scenario);
+            if (result) |_| {
+                linux.exit_group(0);
+            } else |err| {
+                if (err == error.SkipZigTest) linux.exit_group(77);
+                std.debug.print("worker submission child: {s}\n", .{@errorName(err)});
+                linux.exit_group(1);
+            }
+        }
+        var status: i32 = undefined;
+        const deadline = sys.nowMs() + 15_000;
+        while (true) {
+            const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
+            if (linux.errno(rc) == .INTR) continue;
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+            if (rc != 0) break;
+            if (sys.nowMs() >= deadline) {
+                _ = linux.kill(@intCast(pid), .KILL);
+                while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+                return error.WorkerSubmissionTimedOut;
+            }
+            sys.sleepMs(1);
+        }
+        const st: u32 = @bitCast(status);
+        try std.testing.expect(linux.W.IFEXITED(st));
+        if (linux.W.EXITSTATUS(st) == 77) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
+    }
+
+    fn runScenario(opts: Options, comptime scenario: fn (*Fixture) anyerror!void) !void {
+        const fx = try std.heap.page_allocator.create(Fixture);
+        try fx.init(opts);
+        try scenario(fx);
+    }
+};
+
+/// Take the reference a forged completion answers, through the step every
+/// real submission takes, so no fixture writes `refs` itself (#129). The
+/// entry is a NOP: were anything to submit the ring, it would complete
+/// harmlessly.
+fn submitStandIn(w: *Worker, obj: anytype, ud: UD) !void {
+    var op: linux.io_uring_sqe = undefined;
+    op.prep_nop();
+    if (!w.submitFor(obj, ud, op)) return error.SubmissionQueueFull;
+}
+
+/// The entry `back` places behind the newest one queued on the ring: what the
+/// relay asked the kernel for, read where the kernel would read it.
+fn queued(w: *Worker, back: u32) *const linux.io_uring_sqe {
+    return &w.ring.sq.sqes[(w.ring.sq.sqe_tail -% 1 -% back) & w.ring.sq.mask];
+}
+
+test "a submission names its object and holds a reference to it" {
+    try Fixture.inChild(.{}, submissionNamesObject);
+}
+
+fn submissionNamesObject(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 5, .state = .active };
+    var recv: linux.io_uring_sqe = undefined;
+    recv.prep_rw(.RECV, fx.pair[0], 0, 0, 0);
+    const recv_ud = UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 5 };
+    try std.testing.expect(w.submitFor(c, recv_ud, recv));
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
+    try std.testing.expectEqual(recv_ud.pack(), queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.RECV, queued(w, 0).opcode);
+    try std.testing.expectEqual(fx.pair[0], queued(w, 0).fd);
+
+    // A session is named the same way, by the same step.
+    const si = w.sessions.alloc().?;
+    const s = w.sessions.at(si);
+    s.* = .{ .gen = 9, .state = .open };
+    var close: linux.io_uring_sqe = undefined;
+    close.prep_close(fx.pair[1]);
+    const close_ud = UD{ .op = .udp_close, .idx = @intCast(si), .gen = 9 };
+    try std.testing.expect(w.submitFor(s, close_ud, close));
+    try std.testing.expectEqual(@as(u16, 1), s.refs);
+    try std.testing.expectEqual(close_ud.pack(), queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.CLOSE, queued(w, 0).opcode);
+
+    // Preparation runs only after reserving exactly one entry and holding
+    // the real reference, and may replace only the aux part of its identity.
+    var held_during_prepare = false;
+    const Context = struct {
+        c: *tcp.Conn,
+        observed: *bool,
+        fd: sys.fd_t,
+        payload: []const u8,
+        ud: UD,
+
+        fn build(ctx: @This(), entry: *linux.io_uring_sqe) UD {
+            ctx.observed.* = ctx.c.refs == 2;
+            entry.prep_send(ctx.fd, ctx.payload, MSG_NOSIGNAL);
+            var ud = ctx.ud;
+            ud.aux = 3;
+            return ud;
+        }
+    };
+    const send_ud = UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 1, .gen = c.gen };
+    const before = w.ring.sq.sqe_tail;
+    try std.testing.expect(w.submitForPrepared(c, send_ud, Context{
+        .c = c,
+        .observed = &held_during_prepare,
+        .fd = fx.pair[0],
+        .payload = w.br.data(0)[0..1],
+        .ud = send_ud,
+    }, Context.build));
+    try std.testing.expect(held_during_prepare);
+    try std.testing.expectEqual(@as(u16, 2), c.refs);
+    try std.testing.expectEqual(before +% 1, w.ring.sq.sqe_tail);
+    try std.testing.expectEqual(linux.IORING_OP.SEND, queued(w, 0).opcode);
+    var final_ud = send_ud;
+    final_ud.aux = 3;
+    try std.testing.expectEqual(final_ud.pack(), queued(w, 0).user_data);
+}
+
+/// A completion as the kernel would post it.
+fn posted(ud: UD, res: i32, flags: u32) linux.io_uring_cqe {
+    return .{ .user_data = ud.pack(), .res = res, .flags = flags };
+}
+
+fn negErrno(e: linux.E) i32 {
+    return -@as(i32, @intCast(@backingInt(e)));
+}
+
+/// Write a client datagram into buffer `bid` as multishot recvmsg lays it out
+/// for the listener's template: the header, the client's address in the
+/// space reserved for it, then the payload. Returns the completion's length.
+fn datagram(w: *Worker, bid: u16, from: sys.Addr, payload: []const u8) u32 {
+    const buf = w.br.data(bid);
+    var sa: posix.sockaddr.storage = undefined;
+    const namelen = from.toSockaddr(&sa);
+    const hdr: *linux.io_uring_recvmsg_out = @ptrCast(@alignCast(buf.ptr));
+    hdr.* = .{ .namelen = namelen, .controllen = 0, .payloadlen = @intCast(payload.len), .flags = 0 };
+    const name_off = @sizeOf(linux.io_uring_recvmsg_out);
+    @memcpy(buf[name_off..][0..namelen], std.mem.asBytes(&sa)[0..namelen]);
+    const payload_off = name_off + @sizeOf(posix.sockaddr.in6);
+    @memcpy(buf[payload_off..][0..payload.len], payload);
+    return @intCast(payload_off + payload.len);
+}
+
+const F_MORE = linux.IORING_CQE_F_MORE;
+const F_BUFFER = linux.IORING_CQE_F_BUFFER;
+
+test "a connection is freed once every submission naming it has completed, and not before" {
+    try Fixture.inChild(.{}, connectionWaitsForEverySubmission);
+}
+
+fn connectionWaitsForEverySubmission(fx: *Fixture) !void {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 3, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+
+    tcp.armRecv(w, ci, 0);
+    tcp.armRecv(w, ci, 1);
+    const recv = [2]UD{
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 3 },
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 3 },
+    };
+    try std.testing.expectEqual(recv[0].pack(), queued(w, 1).user_data);
+    try std.testing.expectEqual(recv[1].pack(), queued(w, 0).user_data);
+    // A copying send of what the client has sent so far.
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 1, 64);
+    tcp.kick(w, ci, 0);
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 3, .aux = 0xFFFF };
+    try std.testing.expectEqual(send.pack(), queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.SEND, queued(w, 0).opcode);
+
+    // Teardown cancels both receives and the send, and closes both sockets.
+    tcp.beginClose(w, ci);
+    const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 3 };
+    try std.testing.expectEqual(close.pack(), queued(w, 0).user_data);
+    try std.testing.expectEqual(close.pack(), queued(w, 1).user_data);
+
+    // A receive that still owes completions holds on, and so does each
+    // final completion but the last.
+    const before_last = [_]linux.io_uring_cqe{
+        posted(recv[1], 64, F_MORE | F_BUFFER),
+        posted(send, negErrno(.CANCELED), 0),
+        posted(recv[0], negErrno(.CANCELED), 0),
+        posted(close, 0, 0),
+        posted(recv[1], negErrno(.CANCELED), 0),
+    };
+    for (before_last) |cqe| {
+        w.dispatch(cqe);
+        try std.testing.expectEqual(tcp.State.closing, c.state);
+        try std.testing.expectEqual(@as(u32, 1), w.conns.live);
+    }
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(tcp.State.free, c.state);
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+    // The backlog, and the buffer the closing receive delivered, went back
+    // to the ring.
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+test "a zero-copy send holds its connection until its notification arrives" {
+    try Fixture.inChild(.{}, zeroCopyWaitsForNotification);
+}
+
+fn zeroCopyWaitsForNotification(fx: *Fixture) !void {
+    fx.lc.zerocopy_min = 1;
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 4, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+
+    tcp.kick(w, ci, 0);
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 4, .aux = 0 };
+    try std.testing.expectEqual(send.pack(), queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.SEND_ZC, queued(w, 0).opcode);
+
+    // Every byte is sent, but the pages stay the kernel's until the
+    // notification, and so does the connection.
+    w.dispatch(posted(send, 128, F_MORE));
+    tcp.beginClose(w, ci);
+    const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 4 };
+    w.dispatch(posted(close, 0, 0));
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+
+    w.dispatch(posted(send, 0, linux.IORING_CQE_F_NOTIF));
+    try std.testing.expectEqual(tcp.State.free, c.state);
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+test "a connect holds its connection until it completes" {
+    try Fixture.inChild(.{}, connectHoldsConnection);
+}
+
+fn connectHoldsConnection(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    // An accepted client: the worker connects upstream at once, with the
+    // connect deadline linked behind it.
+    tcp.onAccept(w, 0, fx.pair[0]);
+    try std.testing.expectEqual(@as(u32, 1), w.conns.live);
+    const c = w.conns.at(0);
+    const connect = UD{ .op = .tcp_connect, .idx = 0, .gen = c.gen };
+    try std.testing.expectEqual(connect.pack(), queued(w, 1).user_data);
+    try std.testing.expect(queued(w, 1).flags & linux.IOSQE_IO_LINK != 0);
+    try std.testing.expectEqual(linux.IORING_OP.LINK_TIMEOUT, queued(w, 0).opcode);
+
+    // The only backend refuses, so there is nothing to retry: the
+    // connection closes, and is freed when its close completes.
+    w.dispatch(posted(connect, negErrno(.CONNREFUSED), 0));
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    try std.testing.expectEqual(@as(u32, 1), w.conns.live);
+    const close = UD{ .op = .tcp_close, .idx = 0, .gen = c.gen };
+    try std.testing.expectEqual(close.pack(), queued(w, 0).user_data);
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(tcp.State.free, c.state);
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+}
+
+test "a session is freed once every submission naming it has completed, and not before" {
+    try Fixture.inChild(.{ .proto = .udp }, sessionWaitsForEverySubmission);
+}
+
+fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    // A client's first datagram opens a session: its return receive and the
+    // datagram's send both name it.
+    const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    const s = w.sessions.at(0);
+    const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
+    const send = UD{ .op = .udp_send_up, .idx = 0, .gen = s.gen, .aux = 0 };
+    try std.testing.expectEqual(recv.pack(), queued(w, 1).user_data);
+    try std.testing.expectEqual(send.pack(), queued(w, 0).user_data);
+    // Even queued entries can become real I/O at a later reservation. The
+    // child's process exit retains and reclaims the descriptor, not a defer.
+    // The backend's reply goes back to the client, in a send that names the
+    // session as well.
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    const reply = UD{ .op = .udp_send_cli, .idx = 0, .gen = s.gen, .aux = 1 };
+    try std.testing.expectEqual(reply.pack(), queued(w, 0).user_data);
+
+    udp.closeSession(w, 0);
+    const close = UD{ .op = .udp_close, .idx = 0, .gen = s.gen };
+    try std.testing.expectEqual(close.pack(), queued(w, 0).user_data);
+    for ([_]linux.io_uring_cqe{
+        posted(send, 4, 0),
+        posted(reply, 4, 0),
+        posted(recv, negErrno(.CANCELED), 0),
+    }) |cqe| {
+        w.dispatch(cqe);
+        try std.testing.expectEqual(udp.State.closing, s.state);
+        try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    }
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(udp.State.free, s.state);
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+/// The entries queued since the last submit, oldest first.
+const Queued = struct {
+    w: *Worker,
+    at: u32,
+
+    fn next(q: *Queued) ?*const linux.io_uring_sqe {
+        if (q.at == q.w.ring.sq.sqe_tail) return null;
+        defer q.at +%= 1;
+        return &q.w.ring.sq.sqes[q.at & q.w.ring.sq.mask];
+    }
+};
+
+fn queuedEntries(w: *Worker) Queued {
+    return .{ .w = w, .at = w.ring.sq.sqe_head };
+}
+
+/// The entry queued since the last submit that carries `ud`, if any.
+fn queuedFor(w: *Worker, ud: UD) ?*const linux.io_uring_sqe {
+    var it = queuedEntries(w);
+    while (it.next()) |s| if (s.user_data == ud.pack()) return s;
+    return null;
+}
+
+test "a receive the ring refuses is armed at the next tick" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReceiveRetries);
+}
+
+fn refusedReceiveRetries(fx: *Fixture) !void {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 6, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+
+    fx.ringRefuses();
+    tcp.armRecv(w, ci, 0);
+    try std.testing.expect(!c.dirs[0].arm.inFlight());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.sq_full.get());
+
+    try fx.ringAccepts();
+    fx.tick();
+    try std.testing.expect(c.dirs[0].arm.inFlight());
+    try std.testing.expect(queuedFor(w, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 6 }) != null);
+    try std.testing.expectEqual(tcp.State.active, c.state);
+}
+
+/// The cancel queued since the last submit that targets `target`, if any.
+fn cancelQueuedFor(w: *Worker, target: UD) ?*const linux.io_uring_sqe {
+    var it = queuedEntries(w);
+    while (it.next()) |s| if (s.opcode == .ASYNC_CANCEL and s.addr == target.pack()) return s;
+    return null;
+}
+
+test "a send the ring refuses is made at the next tick, and the connection stays open" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSendRetries);
+}
+
+fn refusedSendRetries(fx: *Fixture) !void {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 7, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+
+    fx.ringRefuses();
+    tcp.kick(w, ci, 0);
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    try std.testing.expectEqual(send_pipeline.Status.ready, c.dirs[0].send.status());
+    try std.testing.expectEqual(@as(u32, 128), c.dirs[0].send.queued);
+
+    try fx.ringAccepts();
+    fx.tick();
+    try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
+    try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 7, .aux = 0xFFFF }) != null);
+}
+
+// The failed send has no notification debt. Its handler re-kicks against a
+// full ring: backoff must lift before refusal, without committing a selection,
+// reference, counter or context borrow. A later tick recovers the same backlog.
+test "a full-ring deferred kick lifts uncharged ENOMEM backoff before refusal and recovers at the tick" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUnchargedBackoffRecovers);
+}
+
+fn refusedUnchargedBackoffRecovers(fx: *Fixture) !void {
+    fx.lc.zerocopy_min = 1;
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 19, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    // Isolate the send retry: these receive arms must not add submissions.
+    c.dirs[0].arm.state = .retired;
+    c.dirs[1].arm.state = .retired;
+    const env = tcp.sendEnv(w, ci, 0);
+    const p = &c.dirs[0].send;
+    p.arrived(env, 0, 128);
+    p.arrived(env, 1, 64);
+    try std.testing.expectEqual(@as(u16, 0), try submitPipeline(w, ci, 0, fx.pair[1], 1));
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
+    try std.testing.expectEqual(@as(u32, 1), w.sends.contexts.live);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.zerocopy_sends.get());
+
+    var storage: [32]evidence.Record = undefined;
+    if (evidence_enabled) w.trace.recorder = evidence.Recorder.init(0, &storage);
+    fx.ringRefuses();
+    const tail = w.ring.sq.sqe_tail;
+    const sqes = fx.stats.sqes.get();
+    const send = UD{ .op = .tcp_send, .idx = @intCast(ci), .gen = c.gen, .aux = 0 };
+    w.dispatch(posted(send, negErrno(.NOMEM), 0));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.zc_enomem.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.sq_full.get());
+    try std.testing.expect(!p.flags.zc_backoff);
+    try std.testing.expectEqual(@as(u8, 0), p.snapshot().zc_pending);
+    try std.testing.expectEqual(@as(u8, 0), p.snapshot().zc_failed);
+    try std.testing.expectEqual(send_pipeline.Status.ready, p.status());
+    try std.testing.expectEqual(@as(u32, 192), p.queued);
+    try std.testing.expectEqual(@as(u16, 0), p.head);
+    try std.testing.expectEqual(@as(u16, 1), p.tail);
+    try std.testing.expectEqual(@as(u16, 0), c.refs);
+    try std.testing.expectEqual(@as(u32, 0), w.sends.contexts.live);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.zerocopy_sends.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.zc_no_slot.get());
+    try std.testing.expectEqual(sqes, fx.stats.sqes.get());
+    try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
+    try std.testing.expect(c.refused and w.retry_due);
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    if (evidence_enabled) {
+        for (w.trace.recorder.records()) |record| try std.testing.expect(record.event.kind != .send_selected);
+    }
+
+    try fx.ringAccepts();
+    fx.tick();
+    const selected = queuedFor(w, send) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(linux.IORING_OP.SENDMSG_ZC, selected.opcode);
+    try std.testing.expectEqual(fx.pair[1], selected.fd);
+    try std.testing.expectEqual(send_pipeline.Status.busy, p.status());
+    try std.testing.expectEqual(@as(?u16, 0), p.inFlight());
+    try std.testing.expectEqual(@as(u32, 192), p.queued);
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
+    try std.testing.expectEqual(@as(u32, 1), w.sends.contexts.live);
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.zerocopy_sends.get());
+    try std.testing.expect(!c.refused and !w.retry_due);
+    if (evidence_enabled) {
+        var selections: usize = 0;
+        for (w.trace.recorder.records()) |record| {
+            if (record.event.kind != .send_selected) continue;
+            selections += 1;
+            try std.testing.expectEqual(@as(?u16, 1), record.event.refs);
+            try std.testing.expectEqual(@as(?u8, 0), record.event.slot);
+            try std.testing.expectEqual(@as(?u32, 192), record.event.payload_bytes);
+            try std.testing.expectEqual(evidence.Opcode.sendmsg_zc, record.event.opcode.?);
+        }
+        try std.testing.expectEqual(@as(usize, 1), selections);
+        try std.testing.expect(w.trace.recorder.summary().loss_free);
+    }
+    const recovered_tail = w.ring.sq.sqe_tail;
+    fx.tick();
+    // A second tick queues only its control timeout, never another send.
+    try std.testing.expectEqual(recovered_tail +% 1, w.ring.sq.sqe_tail);
+    try std.testing.expectEqual(@as(u16, 1), c.refs);
+    try std.testing.expectEqual(@as(u32, 1), w.sends.contexts.live);
+}
+
+test "a connect the ring refuses is made at the next tick, to the backend and on the socket it chose" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED, .backends = 2 }, refusedConnectKeepsChoice);
+}
+
+fn refusedConnectKeepsChoice(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    fx.ringRefuses();
+    tcp.onAccept(w, 0, fx.pair[0]);
+    const c = w.conns.at(0);
+    try std.testing.expectEqual(tcp.State.connecting, c.state);
+    const backend = c.backend;
+    const socket = c.fd_u;
+    try std.testing.expect(socket >= 0);
+    // Retain the chosen socket through child exit even if a later reservation
+    // submits its connect.
+
+    // Round robin would pick the other backend if asked again: the tick
+    // makes the connect that was refused, it does not choose anew.
+    try fx.ringAccepts();
+    fx.tick();
+    const connect = queuedFor(w, .{ .op = .tcp_connect, .idx = 0, .gen = c.gen }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(socket, connect.fd);
+    try std.testing.expectEqual(@intFromPtr(&fx.backend_sa[fx.servers[backend].gid]), connect.addr);
+    try std.testing.expectEqual(backend, c.backend);
+    try std.testing.expectEqual(socket, c.fd_u);
+}
+
+test "a pause whose cancel the ring refuses is cancelled at the next tick" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedPauseCancelRetries);
+}
+
+fn refusedPauseCancelRetries(fx: *Fixture) !void {
+    fx.lc.recv_high = 64;
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 9, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    tcp.armRecv(w, ci, 0);
+    const recv = UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 9 };
+
+    // 64 bytes reach `recv_high`: the direction pauses, and the ring refuses
+    // both the cancel that stops its receive and the send of the backlog.
+    fx.ringRefuses();
+    w.dispatch(posted(recv, 64, F_MORE | F_BUFFER));
+    try std.testing.expect(c.dirs[0].flags.paused);
+    try std.testing.expect(c.dirs[0].arm.inFlight());
+    try std.testing.expectEqual(tcp.State.active, c.state);
+
+    try fx.ringAccepts();
+    fx.tick();
+    try std.testing.expect(cancelQueuedFor(w, recv) != null);
+    try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
+}
+
+// A synchronous close here could free a number that an entry still queued
+// names, for another worker's accept to take (ADR-0006), and a dropped
+// cancel left a receive armed on a socket nothing would close.
+test "a teardown the ring refuses keeps its sockets until the next tick closes them" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedTeardownKeepsSockets);
+}
+
+fn refusedTeardownKeepsSockets(fx: *Fixture) !void {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 8, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    tcp.armRecv(w, ci, 0);
+    const recv = UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 8 };
+
+    fx.ringRefuses();
+    tcp.beginClose(w, ci);
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    try std.testing.expectEqual(fx.pair[0], c.fd_c);
+    try std.testing.expectEqual(fx.pair[1], c.fd_u);
+
+    try fx.ringAccepts();
+    fx.tick();
+    const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 8 };
+    try std.testing.expect(cancelQueuedFor(w, recv) != null);
+    try std.testing.expect(queuedFor(w, close) != null);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), c.fd_c);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), c.fd_u);
+
+    for ([_]linux.io_uring_cqe{ posted(recv, negErrno(.CANCELED), 0), posted(close, 0, 0) }) |cqe| {
+        w.dispatch(cqe);
+        try std.testing.expectEqual(tcp.State.closing, c.state);
+    }
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(tcp.State.free, c.state);
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+}
+
+test "a connection whose closes the ring refused is not freed while it holds its sockets" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedClosesKeepConnection);
+}
+
+fn refusedClosesKeepConnection(fx: *Fixture) !void {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 10, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    tcp.armRecv(w, ci, 0);
+    const recv = UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 10 };
+
+    fx.ringRefuses();
+    tcp.beginClose(w, ci);
+    // The receive ends of its own accord: its last reference goes, but the
+    // sockets are still the connection's to close.
+    w.dispatch(posted(recv, 0, 0));
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    try std.testing.expectEqual(@as(u32, 1), w.conns.live);
+}
+
+test "a session's return receive the ring refuses is armed at the next tick" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReturnReceiveRetries);
+}
+
+fn refusedReturnReceiveRetries(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    // The first datagram opens a session on a ring that refuses: its return
+    // receive waits for the tick, and the datagram is shed.
+    fx.ringRefuses();
+    const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    const s = w.sessions.at(0);
+    try std.testing.expect(!s.arm.inFlight());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+
+    try fx.ringAccepts();
+    fx.tick();
+    try std.testing.expect(s.arm.inFlight());
+    try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }) != null);
+}
+
+test "a session teardown the ring refuses keeps its socket until the next tick closes it" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSessionTeardownKeepsSocket);
+}
+
+fn refusedSessionTeardownKeepsSocket(fx: *Fixture) !void {
+    const w = &fx.w;
+    const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const s = w.sessions.at(0);
+    const upstream_fd = s.fd_up;
+    const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
+    const send = UD{ .op = .udp_send_up, .idx = 0, .gen = s.gen, .aux = 0 };
+
+    fx.ringRefuses();
+    udp.closeSession(w, 0);
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(upstream_fd, s.fd_up);
+    // The datagram's send completes: the session still holds its socket.
+    w.dispatch(posted(send, 4, 0));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+
+    try fx.ringAccepts();
+    fx.tick();
+    const close = UD{ .op = .udp_close, .idx = 0, .gen = s.gen };
+    try std.testing.expect(cancelQueuedFor(w, recv) != null);
+    try std.testing.expect(queuedFor(w, close) != null);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), s.fd_up);
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(udp.State.free, s.state);
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+}
+
+/// How many ticks are queued since the last submit.
+fn queuedTicks(w: *Worker) u32 {
+    var n: u32 = 0;
+    var it = queuedEntries(w);
+    while (it.next()) |s| {
+        if (s.user_data == (UD{ .op = .tick }).pack()) n += 1;
+    }
+    return n;
+}
+
+// Every refused submission waits for the tick, so a refusal must not take the
+// tick itself: until now the tick re-armed only from its own completion, and a
+// refused re-arm stopped the worker's timer for good.
+test "a tick the ring refuses is armed again before the worker waits, and only then" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedTickRearmsOnce);
+}
+
+fn refusedTickRearmsOnce(fx: *Fixture) !void {
+    const w = &fx.w;
+
+    fx.ringRefuses();
+    fx.tick();
+    try fx.ringAccepts();
+    w.armTickIfLost();
+    try std.testing.expectEqual(@as(u32, 1), queuedTicks(w));
+    // A tick that is armed is left alone.
+    w.armTickIfLost();
+    fx.tick();
+    w.armTickIfLost();
+    try std.testing.expectEqual(@as(u32, 2), queuedTicks(w));
+}
+
+// #125/#129: headroom makes a parked return receive due even without an idle
+// deadline. If that flush's submission is refused, the tick must recover that
+// same Arm, not leave it stranded or resurrect a retired neighbor.
+test "a timeout-zero UDP headroom wake refused by the ring queues one return receive at the next tick" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUdpHeadroomWakeRetries);
+}
+
+fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
+    const w = &fx.w;
+    try std.testing.expectEqual(@as(u32, 0), fx.lc.idle_timeout_ms);
+    const si = w.sessions.alloc().?;
+    const s = w.sessions.at(si);
+    s.* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
+    const retired_si = w.sessions.alloc().?;
+    const retired = w.sessions.at(retired_si);
+    retired.* = .{ .gen = 18, .lid = 0, .state = .open, .fd_up = fx.pair[1] };
+    const recv = UD{ .op = .udp_recv_up, .idx = @intCast(si), .gen = s.gen };
+    const retired_recv = UD{ .op = .udp_recv_up, .idx = @intCast(retired_si), .gen = retired.gen };
+
+    // Model consumption in FIFO order before holding every arena buffer.
+    // take/release alone would leave the buffer ring's shadow head wrong.
+    for (0..64) |i| {
+        const bid: u16 = @intCast(i);
+        try std.testing.expect(w.br.noteConsumed(bid));
+        w.br.take(bid, 0, 1);
+    }
+    try std.testing.expectEqual(@as(u32, 0), w.br.available());
+    udp.armUpstreamRecv(w, si);
+    udp.armUpstreamRecv(w, retired_si);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, s.arm.state);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, retired.arm.state);
+    try std.testing.expect(!w.parked.retire(w, Worker.sessionArm(retired_si)));
+    try std.testing.expectEqual(Worker.sessionArm(si), w.parked.head);
+
+    // Below the flush threshold, even a dispatch tick leaves it parked.
+    for (0..7) |i| w.br.release(@intCast(i));
+    w.publishBuffers();
+    fx.tick();
+    try std.testing.expectEqual(rearm.State.short_of_buffers, s.arm.state);
+    try std.testing.expect(queuedFor(w, recv) == null);
+    try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
+
+    fx.ringRefuses();
+    const refused_before = fx.stats.sq_full.get();
+    w.br.release(7);
+    // This must traverse publishBuffers -> receiveDue -> submitFor: headroom
+    // removes the parked node, but the disabled/full SQ refuses its receive.
+    w.publishBuffers();
+    try std.testing.expectEqual(refused_before + 1, fx.stats.sq_full.get());
+    try std.testing.expectEqual(rearm.State.unarmed, s.arm.state);
+    try std.testing.expectEqual(rearm.NIL, w.parked.head);
+    try std.testing.expect(s.refused and w.retry_due);
+    try std.testing.expectEqual(@as(u16, 0), s.refs);
+    try std.testing.expect(queuedFor(w, recv) == null);
+    try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
+
+    try fx.ringAccepts();
+    fx.tick();
+    const receive = queuedFor(w, recv) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(linux.IORING_OP.RECV, receive.opcode);
+    try std.testing.expectEqual(fx.pair[0], receive.fd);
+    try std.testing.expectEqual(rearm.State.armed, s.arm.state);
+    try std.testing.expectEqual(@as(u16, 1), s.refs);
+    try std.testing.expect(!s.refused and !w.retry_due);
+    try std.testing.expectEqual(udp.State.open, s.state);
+    try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
+    try std.testing.expect(queuedFor(w, retired_recv) == null);
+
+    // Neither another tick nor another publication duplicates that receive.
+    fx.tick();
+    for (8..64) |i| w.br.release(@intCast(i));
+    w.publishBuffers();
+    var receives: u32 = 0;
+    var it = queuedEntries(w);
+    while (it.next()) |op| {
+        if (op.user_data == recv.pack()) receives += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), receives);
+    try std.testing.expectEqual(@as(u16, 1), s.refs);
+    try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
+    try std.testing.expect(queuedFor(w, retired_recv) == null);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    try std.testing.expectEqual(@as(u32, 0), w.br.held);
+    try std.testing.expectEqual(@as(u32, 64), w.br.khead);
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.bundle_desync.get());
 }

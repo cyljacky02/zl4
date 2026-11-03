@@ -33,8 +33,9 @@
 //! where the state they report changes; `Env` carries the connection's
 //! identity and the worker's recorder. A send holds one reference on its
 //! connection from its submission to its final completion (ADR-0006). The
-//! pipeline takes and drops it itself, so every record reads the count as it
-//! stood at that point. ADR-0028 records both choices.
+//! submission owner takes it before `submit`; dispatch drops it only after
+//! `completed` returns. The pipeline observes that count but never mutates
+//! it. ADR-0028 records the accepted integration contract.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -120,7 +121,7 @@ pub const Env = struct {
     stats: *metrics.Stats,
     /// The connection's reference count (ADR-0006): a send holds one from
     /// its submission to its final completion.
-    refs: *u16,
+    refs: *const u16,
     /// The connection's identity, which evidence records carry.
     connection: u32,
     generation: u16,
@@ -243,6 +244,12 @@ pub const SendPipeline = struct {
         return .ready;
     }
 
+    /// Preserve ADR-0017's escape clause at the relay's kick, before a ring
+    /// reservation can be refused. No notification remains to lift it.
+    pub fn resumeIfUncharged(self: *SendPipeline) void {
+        if (self.flags.zc_backoff and self.zc_pending == 0) self.flags.zc_backoff = false;
+    }
+
     /// Prepare the next send into `s`, a fresh SQE, for the relay to submit
     /// to `dst`; only while `status` is `ready`. It carries up to MAX_IOV
     /// buffers from the head of the backlog, adding none once MAX_SEND bytes
@@ -269,7 +276,7 @@ pub const SendPipeline = struct {
         // included — leaves every chain empty with its notification still
         // owed, and reading the chains lifted the backoff after one copying
         // send (#61).
-        if (self.flags.zc_backoff and self.zc_pending == 0) self.flags.zc_backoff = false;
+        self.resumeIfUncharged();
         const zc_eligible = zerocopy_min != 0 and !self.flags.zc_backoff and total >= zerocopy_min;
         var slot: u16 = COPYING;
         if (zc_eligible) {
@@ -353,7 +360,6 @@ pub const SendPipeline = struct {
         }
         self.send_aux = slot;
         self.flags.send_busy = true;
-        env.refs.* += 1;
         _ = self.record(env, .{
             .kind = .send_selected,
             .opcode = if (slot != COPYING)
@@ -474,7 +480,6 @@ pub const SendPipeline = struct {
         // backoff to the next real notification, or to `submit` once nothing
         // is owed on the direction.
         if (!failed) self.flags.zc_backoff = false;
-        if (!hasMore(cqe)) env.refs.* -= 1;
         _ = self.record(env, .{
             .kind = .notification_released,
             .buffer_id = notification_buffer,
@@ -500,7 +505,6 @@ pub const SendPipeline = struct {
             .cqe_flags = cqe.flags,
         });
         const more = hasMore(cqe);
-        if (!more) env.refs.* -= 1;
         // Any zero-copy completion that owes a notification — success, partial,
         // or error — keeps its slot busy until that notification arrives.
         if (slot < ZC_SLOTS and more) self.zc_pending |= bit(slot);
@@ -867,6 +871,9 @@ fn Fixture(comptime count: u16, comptime bsize: u32) type {
 
         /// Submit what `p` sends next and read the SQE back.
         fn send(f: *Self, p: *SendPipeline, dir: u1, zerocopy_min: u32) Sent {
+            // This ring-free adapter owns submissions as Worker does in the
+            // relay; the module under test only reads the held count.
+            f.refs += 1;
             const aux = p.submit(f.env(dir), &f.sqe, 7, zerocopy_min);
             var sent: Sent = .{
                 .aux = aux,
@@ -886,7 +893,11 @@ fn Fixture(comptime count: u16, comptime bsize: u32) type {
 
         /// The kernel completes `p`'s send on `slot`.
         fn complete(f: *Self, p: *SendPipeline, dir: u1, slot: u16, res: i32, flags: u32) Next {
-            return p.completed(f.env(dir), slot, .{ .user_data = 0, .res = res, .flags = flags });
+            const next = p.completed(f.env(dir), slot, .{ .user_data = 0, .res = res, .flags = flags });
+            // The completion's own submission remains held through every
+            // handler record, and the adapter drops it only on return.
+            if (flags & MORE == 0) f.refs -= 1;
+            return next;
         }
 
         fn publishedTo(f: *Self) u16 {
@@ -958,9 +969,8 @@ test "every record of a send carries its connection and the references it held a
     _ = f.send(&p, 1, 4096);
     _ = f.complete(&p, 1, COPYING, 10, 0);
 
-    // A send holds one reference from its submission to its final
-    // completion: that completion's own record still counts it, and what
-    // the completion releases does not.
+    // A send holds one reference from its submission through its handler;
+    // dispatch's drop follows all of the final handler's records.
     const expected = [_]struct { evidence.Kind, u16 }{
         .{ .buffer_owned, 0 },
         .{ .send_selected, 1 },
@@ -969,11 +979,11 @@ test "every record of a send carries its connection and the references it held a
         .{ .notification_completed, 1 },
         .{ .buffer_released, 1 },
         .{ .chain_released, 1 },
-        .{ .notification_released, 0 },
+        .{ .notification_released, 1 },
         .{ .buffer_owned, 0 },
         .{ .send_selected, 1 },
         .{ .send_completed, 1 },
-        .{ .buffer_released, 0 },
+        .{ .buffer_released, 1 },
     };
     const records = f.trace.recorder.records();
     try testing.expectEqual(expected.len, records.len);

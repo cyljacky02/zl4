@@ -42,44 +42,70 @@ moves the bookkeeping and its evidence together.
   with what each one carries: the connection's identity and reference
   count, and the pipeline's slot state. The receive side's records go
   through it too.
-- **References.** One completion changes `refs` between its records:
-  `send_completed` reads the count before the final completion drops its
-  reference, and `notification_released` reads it after. So the pipeline
-  takes and drops each send's reference itself, one from submission to
-  final completion, and ADR-0006's rule holds as written.
-- **What stays the same.** Every record keeps its kind, fields, values and
-  order.
+- **References.** `Env.refs` is `*const u16`: the pipeline reads the actual
+  count and never increments or decrements it. The worker takes one reference
+  for a successfully queued submission and dispatch keeps it through the
+  handler, drops it exactly once on the final CQE, then checks free. `MORE`
+  and an owed notification retain it (ADR-0006).
+- **Accepted compatibility change.** Records inside a final handler include
+  that handler's still-held reference, including receive/after-pause records
+  and `notification_released`; `connection_free` follows dispatch's drop.
+  Kinds and fields remain unchanged, not all reference values or their timing.
+  The obsolete cancel of a connect no longer in flight and its records
+  disappear. The in-repo analyzer does not interpret `refs`; fixture
+  expectations follow this timing. Historical artifacts keep their original
+  values. This is neither byte-identical output to original #136 nor a broad
+  external compatibility claim.
 - **The checks.**
-  - A pipeline test pins the reference count each record carries.
-  - The evidence fixtures in `src/worker.zig` keep their names and
-    assertions. Most now reach their starting state through the pipeline's
-    events instead of writing its fields.
-  - Two of those fixtures submit their later sends instead of forging them,
-    so they gain one `send_selected` record per send and are re-indexed for
-    it.
-  - The others forge a completion that no sequence of events leads to: on a
-    slot a submission would not pick, or carrying bytes the backlog never
-    held. They forge its in-flight send through one helper,
-    `forgeInFlight`. The Issue 77 slot-use mask fixtures are among them.
-- **The slot-use mask.** Its hook moved with `zc_bytes`.
+  - Pipeline tests pin identity and reference snapshots with an externally
+    owned submission lifecycle.
+  - Worker fixtures exercise the integrated submission/dispatch seam;
+    ring-free pipeline tests alone cannot establish refusal/recovery there.
+  - Forged in-flight states remain explicit fixture setup, not claims that
+    those completions establish production reachability.
+- **The slot-use mask.** Its hook moved with `zc_bytes` into the pipeline.
+
+**Decision 3: reserve before preparation; submission references stay in the
+worker.** `Worker.submitForPrepared` first reserves the SQE and takes the
+actual reference through its existing `fillNaming`, then invokes a synchronous,
+non-failing prepare callback. That callback must not reserve another SQE,
+enter the ring or publish the SQ: a reservation is not yet a prepared operation.
+`SendPipeline.submit` prepares the SQE, commits send state/counters/evidence
+and returns its aux word; the worker stamps the final `user_data` last,
+after preparation can no longer overwrite it. A failed reservation never
+invokes the callback, so it commits no send-preparation state, counter or
+evidence and borrows no scatter/gather context. The backlog remains
+recoverable; the separate pre-reservation backoff lift below still applies.
+
+This explicitly supersedes original #136's pipeline-owned-reference proposal.
+The user accepted the joint #127/#129 integration decisions before this
+adaptation, under the precommitted contract on
+[#127](https://github.com/cyljacky02/zl4/issues/127#issuecomment-6598187684) and
+[#129](https://github.com/cyljacky02/zl4/issues/129#issuecomment-6598188020).
+It is a new authorized decision, not a claim that original #136 already had
+this ownership model or authorization.
 
 **Layout.** `sctx` is 16 bits, and the context pool is capped at 4096 to
 match. A nested struct otherwise pads `Dir`, and `tcp.Conn` would grow from
 152/184 bytes to 160/192 (224/320 to 232/328 with evidence). The
-compile-time size test still holds all four sizes.
+compile-time size test requires all four sizes.
 
 **What this does not change.**
 - Four notification slots stay the production layout, and
   `-Dexperimental-zc-slots=8` stays experimental (ADR-0026).
 - ADR-0017 and ADR-0018 hold as written.
-- No counter or record changes, and nothing is measured.
-- One ordering moved, and nothing can observe it. `kick` lifted an expired
-  backoff before reserving its SQE, and `submit` lifts it after. Only a
-  failed reservation tells them apart, and that closes the connection.
+- Counters retain their meaning; no new measurement or capacity claim follows.
+- `kick` calls `resumeIfUncharged` **before** reserving an SQE. With no
+  notification owed, it lifts ENOMEM backoff even when that reservation is
+  refused, preserving ADR-0017's escape clause. A refusal now defers work for
+  retry rather than closing, so the ordering is observable and intentional.
+  A successful notification that actually held pages remains the other
+  backoff-lifting path; a refused send's notification does not lift it.
 
-This is the new issue AGENTS.md asks slot-lifecycle work to start from. It
-carries no precommitted contract because it measures nothing: it moves the
-code, not what the code does.
+This work starts from Issues #127/#129 and their accepted, precommitted
+bounded refactor/correctness contract. It does not reopen Issue 77, establish
+any of its stopped validation rows, or authorize new workloads, infrastructure,
+CI dispatch, defaults or slot-capacity changes.
 
 **Tests.** The pipeline's tests are event sequences at its interface. They
 cover behaviours that had no in-tree test before: the ENOMEM backoff and
@@ -87,11 +113,17 @@ both ways it lifts, the EINVAL downgrade, the 16-buffer and 1 MiB coalescing
 limits with the fallback when no context is free, and slot choice by
 `zc_pending`. They also pin the invariants above: busy until notification,
 `zc_failed` within `zc_pending`, `queued` until notification, the partial
-pin, and the cancel's aux word. Reintroducing any of the defects they guard
-against fails at least one of them. The evidence test skips in builds
-without the recorder, as `.github/expected-skips.tsv` lists.
+pin, and the cancel's aux word. Their integrated execution and mutation
+results require separate verification; no pass is inferred here from their
+presence. The evidence test skips in builds without the recorder, as
+`.github/expected-skips.tsv` lists.
 
-**Verified on writing (2026-11-02).**
+**Historical original-#136 verification (2026-11-02), not integrated proof.**
+The following receipts belong only to that original branch/source; its Linux
+lanes covered `09ce59b`, before integration with #137. They do not cover the
+adapted candidate. Integrated verification, exact final test inventory and
+source identity must be reported separately under the joint contract; no
+integrated pass or final count is asserted here.
 - **Host tests.** The pipeline's tests pass on a Windows host in both
   layouts, with and without the slot-use mask.
 - **Evidence builds.** In a throwaway copy whose clock read was stubbed for

@@ -28,8 +28,7 @@ jobs:
         # 2026-11-01). The others are kernel.org versions booted in a guest:
         # the kernel floor at the 6.12 line's latest stable sublevel, and the
         # recommended kernel. A bump is a one-line change here; the per-line
-        # skip allowances are on the step "Skips by name against the expected
-        # set".
+        # skip allowances are in .github/expected-skips.tsv.
         kernel: [runner, 6.12.115, 6.18.60]
         optimize: [debug, fast]
         include:
@@ -42,22 +41,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The complete accounting protocol's check, on synthetic fixtures:
-      # what it must accept and reject (.github/skip-check-test.sh). The second run
-      # adds a case it must fail, and must fail on that case alone: a
-      # self-test that cannot fail would otherwise pass unnoticed (#113).
-      - name: Skip check self-test
+      # The complete accounting protocol's check, on synthetic fixtures and on
+      # one lane captured from real Zig 0.17 output: what it must accept and
+      # reject (.github/account-lane-test.sh). The second run adds a case it
+      # must fail, and must fail on that case alone: a self-test that cannot
+      # fail would otherwise pass unnoticed (#113).
+      - name: Lane accounting self-test
         if: matrix.kernel == 'runner'
         shell: bash
         run: |
-          bash .github/skip-check-test.sh
-          canary="$RUNNER_TEMP/skip-check-canary.txt"
-          if SKIP_CHECK_TEST_CANARY=1 bash .github/skip-check-test.sh > "$canary" 2>&1; then
+          bash .github/account-lane-test.sh
+          canary="$RUNNER_TEMP/account-lane-canary.txt"
+          if ACCOUNT_LANE_TEST_CANARY=1 bash .github/account-lane-test.sh > "$canary" 2>&1; then
             sed 's/::error::/error: /' "$canary"
-            echo '::error::skip-check-test.sh passed with a case it must fail'
+            echo '::error::account-lane-test.sh passed with a case it must fail'
             exit 1
           fi
-          if ! grep -Fxq '::error::skip-check.sh self-test: 1 case(s) failed: canary' "$canary"; then
+          if ! grep -Fxq '::error::account-lane.sh self-test: 1 case(s) failed: canary' "$canary"; then
             sed 's/::error::/error: /' "$canary"
             echo '::error::the canary run failed, but not on the canary alone'
             exit 1
@@ -184,49 +184,26 @@ jobs:
       # suites it built run again directly on this lane's kernel, where every
       # test reports its own result. A test may not skip a kernel feature the
       # lane's kernel has (ADR-0027). So the lane's complete set of skips must
-      # equal exactly the build-disabled ones in .github/expected-skips.tsv,
-      # plus every occurrence of a test this kernel line is allowed to skip.
+      # equal exactly the expected set in .github/expected-skips.tsv: the
+      # build-disabled skips, plus every occurrence of a test this kernel line
+      # is allowed to skip.
       # A skip outside that set fails the lane. So does an expected skip that
       # no longer happens, and an allowance whose test never ran. The direct
-      # run must also match the build summary's totals.
+      # run must also match the build summary's totals. account-lane.sh does
+      # all of it, and writes the lane's step summary however it ends.
       - name: Skips by name against the expected set
         if: steps.all-suites.outcome == 'success'
         shell: bash
         env:
-          # Tests that must skip on a kernel line, keyed by major.minor,
-          # because the line predates the kernel feature they probe: one full
-          # test name per line. The required fixtures below need none: static
-          # NAPI tracking (6.13), the one optional kernel feature above the
-          # floor, is probed in src/sys.zig, which only All suites runs.
-          SKIP_ALLOW_6_12: |
-            sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back
-        run: |
-          set -o pipefail
-          export LC_ALL=C
-          dir="$RUNNER_TEMP/correctness"
-          status=0
-          bash .github/account-lane.sh "$dir" || status=$?
-          {
-            echo "### All suites, $LANE_KERNEL, ${{ matrix.optimize }}"
-            echo
-            if [ -f "$dir/all-suites.log" ]; then
-              grep -E '^Build Summary: ' "$dir/all-suites.log" || true
-            fi
-            echo
-            if [ -f "$dir/skip-check.txt" ]; then
-              grep -E '^Run directly: ' "$dir/skip-check.txt" || true
-            fi
-            echo
-            if [ -f "$dir/skips-lane.tsv" ]; then
-              cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY" || true
-          exit "$status"
+          LANE_OPTIMIZE: ${{ matrix.optimize }}
+        run: bash .github/account-lane.sh "$RUNNER_TEMP/correctness"
 
       # The build summary exposes aggregate skips (including intentionally
       # disabled evidence tests). Re-run required worker fixtures with evidence
       # enabled and ordinary per-test output: ring/buffer setup skips must fail,
-      # not silently turn absent Linux coverage into a green job.
+      # not silently turn absent Linux coverage into a green job. Each Required
+      # step reads its log with `account-lane.sh required`: every test must
+      # report OK, and the test runner's own count must agree.
       - name: Required Linux worker fixtures in both layouts
         if: ${{ !cancelled() }}
         shell: bash
@@ -240,7 +217,7 @@ jobs:
             .github/lane.sh zig test -O${{ matrix.optimize }} --dep build_options \
               -Mroot=src/main.zig -Mbuild_options="$options" \
               --test-filter worker.test. 2>&1 | tee "$log" || status=1
-            if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+            if ! bash .github/account-lane.sh required "$log"; then
               echo "::error::Required worker coverage failed, skipped, or absent for $slots slots"
               status=1
             fi
@@ -265,14 +242,11 @@ jobs:
               --test-filter 'slot-use mask' 2>&1 | tee "$log" || status=1
             # Exactly these four fixtures, each reporting OK: a renamed, lost
             # or swapped one fails here, not only a wrong count.
-            named=1
-            for t in 'metrics.test.the slot-use mask costs a normal build nothing' \
-                     'metrics.test.slot-use mask scrapes the bitwise OR of every worker' \
-                     'worker.test.slot-use mask records each zero-copy slot' \
-                     'worker.test.slot-use mask ignores copying sends'; do
-              grep -F "$t" "$log" | grep -q 'OK$' || named=0
-            done
-            if grep -q 'SKIP' "$log" || ! grep -Fxq 'All 4 tests passed.' "$log" || [ "$named" = 0 ]; then
+            if ! bash .github/account-lane.sh required "$log" --exactly \
+                'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line' \
+                'metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum' \
+                'worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification' \
+                'worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications'; then
               echo "::error::Required slot-use mask coverage failed, skipped, or absent for $slots slots"
               status=1
             fi
@@ -286,7 +260,7 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/correctness/benchmark.log"
           .github/lane.sh zig test bench/bench.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
-          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log"; then
+          if ! bash .github/account-lane.sh required "$log"; then
             echo '::error::Required benchmark coverage skipped or absent'
             exit 1
           fi
@@ -303,9 +277,8 @@ jobs:
           log="$RUNNER_TEMP/correctness/attempt-store.log"
           expected=21
           .github/lane.sh zig test bench/validation_store.zig -O${{ matrix.optimize }} 2>&1 | tee "$log"
-          ok=$(grep -cE '^[0-9]+/[0-9]+ validation_store\.test\..*\.\.\.OK$' "$log" || true)
-          if grep -q 'SKIP' "$log" || ! grep -Eq 'All [1-9][0-9]* tests passed\.' "$log" || [ "$ok" != "$expected" ]; then
-            echo "::error::Required attempt-store coverage failed, skipped, or absent ($ok of $expected store fixtures OK)"
+          if ! bash .github/account-lane.sh required "$log" --count validation_store.test. "$expected"; then
+            echo "::error::Required attempt-store coverage failed, skipped, or absent ($expected store fixtures must report OK)"
             exit 1
           fi
 

@@ -1,0 +1,6 @@
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+1/4 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+2/4 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...OK
+3/4 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+4/4 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+All 4 tests passed.

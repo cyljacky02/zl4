@@ -95,9 +95,8 @@ is in
      runtime's default.
 
 7. **Two existing silent fallbacks stay for now.**
-   - They are the basic-ring retry (`src/worker.zig:432-443`) and the
-     `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:542-559`
-     decides it, `src/tcp.zig:634-637` says so and resends;
+   - They are the basic-ring retry (`src/worker.zig:460-471`) and the
+     `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:546-563`,
      `zl4_zc_unreported`). *(Line references corrected 2026-11-01: #99
      moved both after this ADR was written, with the `sqpoll` removal and
      the unreachable-at-the-floor comments. `src/worker.zig:442-452` had
@@ -188,3 +187,30 @@ is in
 - B3: knob removal.
 
 This ADR is revalidated against the source when #99 lands.
+
+**Amended 2026-11-02 (#128).** Optional kernel features are now decided where
+the core ones are: once, by `kernel.check` (`src/kernel.zig`), on the main
+thread, on the probe ring, before any worker ring exists. Until then each
+worker refused `recv_bundle` and the NAPI knobs itself in `Worker.init`, after
+the worker threads had started, so every worker logged the same refusal.
+- The probe ring is set up with `kernel.ring_flags`, the flags every worker
+  ring uses. Workers add only `IORING_SETUP_CQSIZE`.
+- `recv_bundle` is decided by `IORING_FEAT_RECVSEND_BUNDLE` in the probe ring's
+  setup. A kernel answers the same `features` word for every ring.
+- `napi_busy_poll` and `napi_tracking` are decided by a trial
+  `IORING_REGISTER_NAPI` on the probe ring, with the struct every worker
+  registers. Its answer depends on the kernel's version and build
+  (`CONFIG_NET_RX_BUSY_POLL`; static tracking needs 6.13) and on the process's
+  policy, which the workers inherit. It does not depend on the ring's size or
+  on the setup flags zl4 uses, as long as the ring's own creator registers.
+  Closing the probe ring releases the registration
+  (`docs/research/2026-11-02-optional-kernel-feature-probe.md`).
+- Workers rely on the verdict and check no knob again. Each registers NAPI
+  through the same function as the trial (`kernel.registerNapi`). That
+  registration can still be refused, under a policy applied after the trial.
+  Then that worker fails to start, as on any failed syscall in
+  `Worker.init`, so no worker runs without the knob.
+- §4, §5 and §7 hold. Every check stays, refusals still happen at startup, and
+  nothing falls back. The basic-ring retry stays, and so does its refusal of
+  `recv_bundle` on the fallback ring: that refuses to run the knob on a ring
+  the verdict was not for, and checks no capability. #100 removes both.
