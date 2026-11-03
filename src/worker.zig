@@ -12,6 +12,7 @@ const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
+const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const tcp = @import("tcp.zig");
@@ -72,6 +73,10 @@ pub const MSG_NOSIGNAL: u32 = linux.MSG.NOSIGNAL;
 
 pub inline fn hasMore(cqe: linux.io_uring_cqe) bool {
     return (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
+}
+/// A receive that ended because the provided-buffer ring was empty.
+pub inline fn outOfBuffers(cqe: linux.io_uring_cqe) bool {
+    return cqe.res == -@as(i32, @backingInt(linux.E.NOBUFS));
 }
 pub inline fn bufferOf(cqe: linux.io_uring_cqe) ?u16 {
     if ((cqe.flags & linux.IORING_CQE_F_BUFFER) == 0) return null;
@@ -137,14 +142,15 @@ pub const Listener = struct {
     group: *upstream.Group,
     sel: upstream.Selector = .{},
     fd: sys.fd_t = -1,
-    armed: bool = false,
+    /// Its accept (TCP) or recvmsg (UDP); rearm.zig says when it is due.
+    arm: rearm.Arm = .{},
     /// The first listener also backs the worker's eventfd read. Unlike the
     /// owner-allocated Worker record, this mapping survives fatal retention.
     wake_buf: u64 = 0,
-    /// TCP only: when accept on this listener ran out of descriptors, files or
-    /// kernel memory, until a tick finds it armed again; null otherwise. One
-    /// warning per episode, however many ticks it lasts (#117).
-    exhausted_since: ?u64 = null,
+    /// TCP only: accept out of descriptors, files or kernel memory, from the
+    /// failure until a tick finds the arm standing again. One warning per
+    /// episode, however many ticks it lasts (#117).
+    episode: rearm.Episode = .{},
     /// Template read by the kernel for multishot recvmsg (UDP only).
     msg: linux.msghdr = undefined,
     iov_dummy: posix.iovec = undefined,
@@ -213,8 +219,9 @@ pub const Worker = struct {
     wake_fd: sys.fd_t = -1,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
 
-    /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
-    rearm_head: u32 = NIL,
+    /// Receives parked for want of a buffer: TCP directions, UDP sessions and
+    /// UDP listeners alike, named by `ArmPlace`.
+    parked: rearm.Parked = .{},
     /// `napi_tracking static`: the NAPI ids this worker has registered with
     /// its ring, deduped so each accept costs one array scan and no syscall
     /// once the box's queues are known. 32 slots outlasts any NIC the fleet
@@ -708,26 +715,26 @@ pub const Worker = struct {
 
     fn armAccept(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
-        if (l.armed or self.draining) return;
+        if (!l.arm.due()) return;
         const s = self.sqe() orelse return;
         // No address buffer: multishot completions would race on it. When the
         // peer address is actually needed we call getpeername once, on the
         // paths that need it.
         s.prep_multishot_accept(l.fd, null, null, linux.SOCK.CLOEXEC);
         s.user_data = (UD{ .op = .accept, .idx = lid }).pack();
-        l.armed = true;
+        l.arm.submitted();
     }
 
     fn armUdpRecv(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
-        if (l.armed or self.draining) return;
+        if (!self.receiveDue(listenerArm(lid))) return;
         const s = self.sqe() orelse return;
         s.prep_recvmsg(l.fd, &l.msg, 0);
         s.ioprio |= linux.IORING_RECV_MULTISHOT;
         s.flags |= linux.IOSQE_BUFFER_SELECT;
         s.buf_index = self.br.group;
         s.user_data = (UD{ .op = .udp_recv_listen, .idx = lid }).pack();
-        l.armed = true;
+        l.arm.submitted();
     }
 
     pub fn armListener(self: *Worker, lid: u16) void {
@@ -752,54 +759,75 @@ pub const Worker = struct {
     }
 
     // -----------------------------------------------------------------------
-    // buffer starvation parking
+    // the re-arm rule's view of this worker (rearm.zig)
     // -----------------------------------------------------------------------
 
-    pub fn parkForBuffers(self: *Worker, ci: u32, dir: u1) void {
-        const c = self.conns.at(ci);
-        if (c.dirs[dir].flags.in_rearm) return;
-        c.dirs[dir].flags.in_rearm = true;
-        c.rearm_next[dir] = self.rearm_head;
-        self.rearm_head = (ci << 1) | dir;
-        self.stats.buf_exhausted.inc();
+    /// Where an arm lives, as `rearm.Node` numbers it: a TCP connection's
+    /// direction 0 or 1 receive, a UDP session's return receive, or a
+    /// listener's accept or recvmsg.
+    const ArmPlace = packed struct(rearm.Node) {
+        kind: enum(u2) { dir0, dir1, session, listener },
+        idx: u27,
+    };
+
+    pub fn connArm(ci: u32, dir: u1) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = @fromBackingInt(@intCast(dir)), .idx = @intCast(ci) });
     }
 
-    /// Remove every parked entry naming `ci` before its slot is recycled.
-    /// The list is singly linked *through the connections themselves*, so a
-    /// freed slot's zeroed link would truncate the chain and strand every
-    /// entry behind it with `in_rearm` still set — never re-armed, never
-    /// re-parkable. ADR-0007 learned the same lesson for the timer wheel;
-    /// the close path is cold, so a walk is the cheap correct answer here.
-    pub fn unparkConn(self: *Worker, ci: u32) void {
-        var node = self.rearm_head;
-        var prev: u32 = NIL;
-        while (node != NIL) {
-            const nc = self.conns.at(node >> 1);
-            const ndir: u1 = @intCast(node & 1);
-            const next = nc.rearm_next[ndir];
-            if (node >> 1 == ci) {
-                nc.dirs[ndir].flags.in_rearm = false;
-                nc.rearm_next[ndir] = NIL;
-                if (prev == NIL)
-                    self.rearm_head = next
-                else
-                    self.conns.at(prev >> 1).rearm_next[@intCast(prev & 1)] = next;
-            } else prev = node;
-            node = next;
+    pub fn sessionArm(si: u32) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = .session, .idx = @intCast(si) });
+    }
+
+    pub fn listenerArm(lid: u16) rearm.Node {
+        return @bitCast(ArmPlace{ .kind = .listener, .idx = lid });
+    }
+
+    /// The arm `node` names; `rearm.Parked` reaches arms through this.
+    pub fn armOf(self: *Worker, node: rearm.Node) *rearm.Arm {
+        const at: ArmPlace = @bitCast(node);
+        return switch (at.kind) {
+            .dir0, .dir1 => &self.conns.at(at.idx).dirs[@backingInt(at.kind)].arm,
+            .session => &self.sessions.at(at.idx).arm,
+            .listener => &self.listeners[at.idx].arm,
+        };
+    }
+
+    /// Submit an arm the rule made due. Its kind's own arm function still
+    /// applies its relay's conditions (a paused or half-closed direction
+    /// stays unarmed) and parks it if no buffer is left.
+    fn submitArm(self: *Worker, node: rearm.Node) void {
+        const at: ArmPlace = @bitCast(node);
+        switch (at.kind) {
+            .dir0, .dir1 => tcp.armRecv(self, at.idx, @intCast(@backingInt(at.kind))),
+            .session => udp.armUpstreamRecv(self, at.idx),
+            .listener => self.armListener(@intCast(at.idx)),
         }
     }
 
-    fn drainRearm(self: *Worker) void {
-        var node = self.rearm_head;
-        self.rearm_head = NIL;
-        while (node != NIL) {
-            const ci = node >> 1;
-            const dir: u1 = @intCast(node & 1);
-            const c = self.conns.at(ci);
-            const next = c.rearm_next[dir];
-            c.dirs[dir].flags.in_rearm = false;
-            tcp.armRecv(self, ci, dir);
-            node = next;
+    /// Whether the receive `node` names is to be submitted now. One due while
+    /// userspace holds every buffer would fail ENOBUFS at once, because
+    /// io_uring picks the buffer before it looks for data: it parks instead,
+    /// until the flush that returns buffers (`publishBuffers`), and
+    /// `buf_exhausted` counts it.
+    pub fn receiveDue(self: *Worker, node: rearm.Node) bool {
+        switch (self.parked.admit(self, node, self.br.available())) {
+            .submit => return true,
+            .parked => self.stats.buf_exhausted.inc(),
+            .not_due => {},
+        }
+        return false;
+    }
+
+    /// A receive's completion without MORE: submit it again. An ENOBUFS
+    /// (`nobufs`) counts in `buf_exhausted` once, whether its re-arm parks,
+    /// which counts it there, or goes ahead because buffers came back in the
+    /// meantime; a retired receive's does not count.
+    pub fn receiveEnded(self: *Worker, node: rearm.Node, nobufs: bool) void {
+        self.submitArm(node);
+        if (!nobufs) return;
+        switch (self.armOf(node).state) {
+            .short_of_buffers, .retired => {},
+            else => self.stats.buf_exhausted.inc(),
         }
     }
 
@@ -844,19 +872,7 @@ pub const Worker = struct {
                 if (n < CQE_BATCH) break;
             }
 
-            // Publish reclaimed buffers once per iteration, then wake anyone
-            // that stalled waiting for them.
-            // Re-arm buffer-starved receives only once the ring has real
-            // headroom: re-arming into a still-dry arena completes ENOBUFS
-            // and re-parks, one no-op submission and completion per parked
-            // connection per loop — ~100k/s of pure spin derived from
-            // ADR-0017's exhaustion window (#28). `starved()` exists for
-            // exactly this judgement. Every availability increase passes
-            // through a flush, so a skipped re-arm is always retried on the
-            // flush that crosses the threshold; the wait is bounded by the
-            // holders' own recv_high pauses and, at worst, the idle reap
-            // releasing them.
-            if (self.br.flush() and self.rearm_head != NIL and !self.br.starved()) self.drainRearm();
+            self.publishBuffers();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel
@@ -870,6 +886,21 @@ pub const Worker = struct {
 
         _ = self.ring.submit() catch {};
         return .drained;
+    }
+
+    /// Publish the buffers this iteration released, once, then submit every
+    /// receive parked for want of one, if the ring now has headroom. Woken
+    /// into a still-dry arena, each would complete ENOBUFS and park again:
+    /// one no-op submission and completion per parked receive per loop,
+    /// ~100k/s of pure spin derived from ADR-0017's exhaustion window (#28).
+    /// Every availability increase passes through a flush, so a skipped wake
+    /// is retried on the flush that crosses the threshold; the wait is bounded
+    /// by the holders' own recv_high pauses and, at worst, the idle reap
+    /// releasing them.
+    pub fn publishBuffers(self: *Worker) void {
+        if (!self.br.flush()) return;
+        var due = self.parked.wake(self, self.br.available(), self.br.count);
+        while (due.next()) |node| self.submitArm(node);
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -950,7 +981,7 @@ pub const Worker = struct {
     fn onAccept(self: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         const lid: u16 = @intCast(ud.idx);
         const l = &self.listeners[lid];
-        if (!hasMore(cqe)) l.armed = false;
+        const more = hasMore(cqe);
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
@@ -962,12 +993,12 @@ pub const Worker = struct {
             // backlog, and `conns_rejected` does not count it. Re-armed now,
             // accept would fail the same way at once, client or no client,
             // for as long as the shortage lasts: one lap of the loop, one
-            // completion and one warning each time (#117). The listener stays
-            // unarmed instead and `onTick` re-arms it, so accepting resumes at
-            // most a tick after the shortage ends.
+            // completion and one warning each time (#117). The arm waits for
+            // the tick instead (rearm.zig), so accepting resumes at most a
+            // tick after the shortage ends.
             .MFILE, .NFILE, .NOMEM => |e| {
-                if (l.exhausted_since == null) {
-                    l.exhausted_since = self.now;
+                if (!more) l.arm.ranOut();
+                if (l.episode.begin(self.now)) {
                     sys.warn("worker {d}: accept: out of {s}; retrying every tick ({d} ms) while connections wait in the listen backlog", .{
                         self.id, shortage(e), self.shared.cfg.tick_ms,
                     });
@@ -982,7 +1013,10 @@ pub const Worker = struct {
             },
         }
 
-        if (!l.armed) self.armListener(lid);
+        if (!more) {
+            l.arm.ended();
+            self.armListener(lid);
+        }
     }
 
     /// What an accept that failed with `e` ran out of, for its warning.
@@ -1039,19 +1073,17 @@ pub const Worker = struct {
                 idx = next;
             }
         }
-        // A listener that lost its multishot arm (ENOBUFS, cancellation, an
-        // accept out of descriptors) is revived here rather than being
-        // silently dead. A re-arm still standing at the next tick found what
-        // its accept had run out of: that ends the episode.
-        for (self.listeners, 0..) |*l, i| {
-            if (self.draining) break;
-            if (!l.armed) {
-                self.armListener(@intCast(i));
-            } else if (l.exhausted_since) |since| {
-                l.exhausted_since = null;
-                sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, self.now - since });
-            }
-        }
+        // A listener whose accept ran out of descriptors, or that a full
+        // submission queue left unarmed, is armed again here. One waiting for
+        // buffers waits for the flush that returns them, and a drained one is
+        // retired (rearm.zig). A re-arm still standing at the next tick found
+        // what its accept had run out of: that ends the episode.
+        for (self.listeners, 0..) |*l, i| switch (l.arm.tick()) {
+            .submit => self.armListener(@intCast(i)),
+            .standing => if (l.episode.end(self.now)) |ms|
+                sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, ms }),
+            .waiting => {},
+        };
         // Connections that outlive the drain window are cut off.
         if (self.draining and self.now >= self.drain_deadline) self.forceClose();
         self.armTick();
@@ -1081,15 +1113,15 @@ pub const Worker = struct {
             // listening socket, so closing our descriptor does not stop the
             // port accepting, and an async close can be lost if this worker
             // finishes draining before io_uring issues it. shutdown(2) on a
-            // listening socket takes it out of service immediately.
-            if (l.armed) {
+            // listening socket takes it out of service immediately. Retired,
+            // the arm is never submitted again, whatever completes it.
+            if (self.parked.retire(self, listenerArm(@intCast(i)))) {
                 const op: Op = if (l.cfg.proto == .tcp) .accept else .udp_recv_listen;
                 self.cancelByUserData((UD{ .op = op, .idx = @intCast(i) }).pack());
             }
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
-            l.armed = true; // never re-arm
         }
         // Leaving the SO_REUSEPORT group promptly hands pending SYNs to the
         // remaining sockets in the group instead of resetting them.
@@ -1860,7 +1892,7 @@ test "dispatch preserves zero-copy snapshots across receive pause and cancellati
         .queued = 96,
         .zc_pending = 3,
         .zc_failed = 2,
-        .flags = .{ .recv_armed = true },
+        .arm = .{ .state = .armed },
     };
     c.dirs[1].zc_pin[0] = 4;
     c.dirs[1].evidence_prefix[0] = 32;
@@ -1965,7 +1997,8 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     // permits actual rearm SQE preparation; no receive is submitted to Linux.
     // The absent destination prevents kick from submitting another send.
     c.* = .{ .gen = 41, .lid = 0, .state = .active, .refs = 2, .fd_u = source };
-    c.dirs[1].flags = .{ .recv_armed = true, .send_busy = true };
+    c.dirs[1].flags = .{ .send_busy = true };
+    c.dirs[1].arm.state = .armed;
     var storage: [32]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
     const receive = (UD{ .op = .tcp_recv, .idx = @intCast(ci), .gen = c.gen, .dir = 1 }).pack();
@@ -1980,7 +2013,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     cqe.flags = 0;
     w.dispatch(cqe);
     try std.testing.expect(!c.dirs[1].flags.paused);
-    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    try std.testing.expectEqual(rearm.State.armed, c.dirs[1].arm.state);
     try std.testing.expectEqual(@as(u32, 0), c.dirs[1].queued);
 
     cqe.user_data = receive;
@@ -1992,7 +2025,7 @@ test "dispatch retains pause correlation through send-driven unpause until a new
     w.dispatch(cqe);
     // The terminal CQE rearms a genuinely new receive. Its arrival must not
     // inherit the old pause, even though the encoded user_data is identical.
-    try std.testing.expect(c.dirs[1].flags.recv_armed);
+    try std.testing.expectEqual(rearm.State.armed, c.dirs[1].arm.state);
     cqe.res = 32;
     cqe.flags = linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE | (2 << linux.IORING_CQE_BUFFER_SHIFT);
     w.dispatch(cqe);
@@ -2056,7 +2089,8 @@ test "closing paused receives retain per-buffer arrival evidence before release"
         const ci = w.conns.alloc().?;
         const c = w.conns.at(ci);
         c.* = .{ .gen = 4, .state = .closing, .refs = 2 };
-        c.dirs[0].flags = .{ .paused = true, .recv_armed = true };
+        c.dirs[0].flags = .{ .paused = true };
+        c.dirs[0].arm.state = .armed;
         var storage: [16]evidence.Record = undefined;
         w.trace.recorder = evidence.Recorder.init(0, &storage);
         const pause = w.recordEvidence(.{ .kind = .pause_requested, .connection = ci, .generation = c.gen, .direction = 0 }).?;
@@ -2103,7 +2137,7 @@ test "dispatch classifies a receive completion that arrives after pause" {
     const ci = w.conns.alloc().?;
     const c = w.conns.at(ci);
     c.* = .{ .gen = 33, .lid = 0, .state = .active, .refs = 1 };
-    c.dirs[1].flags.recv_armed = true;
+    c.dirs[1].arm.state = .armed;
     c.dirs[1].flags.paused = true;
     var storage: [2]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
@@ -2193,62 +2227,6 @@ test "accept shortage diagnostics do not infer which ENFILE resource ran out" {
     // the file: the errno alone does not establish that fs.file-max was hit.
     try std.testing.expectEqualStrings("files or socket memory (ENFILE: check fs.file-max and kernel memory)", Worker.shortage(.NFILE));
     try std.testing.expectEqualStrings("kernel memory (ENOMEM)", Worker.shortage(.NOMEM));
-}
-
-// #117. Accept out of descriptors refused no connection, and re-armed from its
-// completion it fails again at once, a lap of the loop each time. The listener
-// waits for the tick instead, one warning covers the episode, and the episode
-// ends at the first tick that finds the tick's re-arm still standing. Nothing
-// here is submitted: the queued entries are the re-arms.
-test "accept out of descriptors waits for the tick and warns once an episode" {
-    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .tick_ms = 10 };
-    defer cfg.deinit();
-    var stop = std.atomic.Value(bool).init(false);
-    var shared = Shared{ .cfg = &cfg, .groups = &.{}, .backend_sa = &.{}, .backend_salen = &.{}, .connect_ts = &.{}, .stop = &stop, .stats = &.{} };
-    var stats = metrics.Stats{};
-    const lc = config.Listener{};
-    var listeners = [_]Listener{.{ .cfg = &lc, .group = undefined, .armed = true }};
-    var w = Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &stats, .listeners = &listeners };
-    w.ring = linux.IoUring.init(64, 0) catch return error.SkipZigTest;
-    defer w.ring.deinit();
-    const l = &w.listeners[0];
-    const accept_out = linux.io_uring_cqe{ .user_data = (UD{ .op = .accept }).pack(), .res = -@as(i32, @backingInt(linux.E.MFILE)), .flags = 0 };
-    const tick = linux.io_uring_cqe{ .user_data = (UD{ .op = .tick }).pack(), .res = -@as(i32, @backingInt(linux.E.TIME)), .flags = 0 };
-
-    // Out: unarmed, and nothing re-armed until the tick.
-    w.now = 1000;
-    w.dispatch(accept_out);
-    try std.testing.expect(!l.armed);
-    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 0), w.ring.sq_ready());
-    // The tick re-arms accept, and itself; the re-armed accept fails again.
-    w.now = 1010;
-    w.dispatch(tick);
-    try std.testing.expect(l.armed);
-    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
-    w.dispatch(accept_out);
-    try std.testing.expect(!l.armed);
-    try std.testing.expectEqual(@as(u32, 2), w.ring.sq_ready());
-    // Still the first episode: no second warning, which is what resetting
-    // this would mean.
-    try std.testing.expectEqual(@as(?u64, 1000), l.exhausted_since);
-    // A re-arm that stands until the next tick ends the episode.
-    w.now = 1020;
-    w.dispatch(tick);
-    try std.testing.expectEqual(@as(u32, 4), w.ring.sq_ready());
-    w.now = 1030;
-    w.dispatch(tick);
-    try std.testing.expect(l.armed);
-    try std.testing.expectEqual(@as(?u64, null), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
-    // So the next shortage is a new episode, and warns again.
-    w.now = 1040;
-    w.dispatch(accept_out);
-    try std.testing.expectEqual(@as(?u64, 1040), l.exhausted_since);
-    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
-    // No connection was refused at any point.
-    try std.testing.expectEqual(@as(u64, 0), stats.conns_rejected.get());
 }
 
 // Issue 77 NIC payoff contract §3 part 4 and §5: the slot-use mask in the

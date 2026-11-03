@@ -283,12 +283,6 @@ pub const BufRing = struct {
     pub inline fn available(self: *const BufRing) u32 {
         return self.count - self.held;
     }
-
-    /// True when the kernel is running low on buffers, used to decide whether
-    /// re-arming a paused receiver is worthwhile yet.
-    pub inline fn starved(self: *const BufRing) bool {
-        return self.available() < self.count / 8;
-    }
 };
 
 test "span walks entries FIFO and degrades loudly on desync" {
