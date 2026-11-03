@@ -9,7 +9,8 @@
 //! is returned to the pool only once every SQE that named it has produced its
 //! final completion, which makes use-after-free structurally impossible even
 //! with multishot receives, zero-copy notifications and cancellations racing
-//! each other.
+//! each other. `Worker.submitFor` takes the reference as it submits, and
+//! `dispatch` drops it once the completion's handler has returned.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -151,6 +152,13 @@ pub const Conn = struct {
     state: State = .free,
     tries: u8 = 0,
     acquired: bool = false,
+    /// The ring refused a submission for this connection; the next tick
+    /// asks again for what its state still asks for (`retry`).
+    refused: bool = false,
+    /// A connect is in flight, its completion still to come. `.connecting`
+    /// cannot say so once teardown has begun, and a connect the ring refused
+    /// leaves a connection connecting with none.
+    connect_armed: bool = false,
 
     last_ms: u64 = 0,
     peer: sys.Addr = .{},
@@ -163,11 +171,11 @@ inline fn srcFd(c: *const Conn, dir: u1) sys.fd_t {
 inline fn dstFd(c: *const Conn, dir: u1) sys.fd_t {
     return if (dir == 0) c.fd_u else c.fd_c;
 }
-inline fn recvUd(ci: u32, dir: u1, gen: u16) u64 {
-    return (UD{ .op = .tcp_recv, .idx = @intCast(ci), .dir = dir, .gen = gen }).pack();
+inline fn recvUd(ci: u32, dir: u1, gen: u16) UD {
+    return .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = dir, .gen = gen };
 }
-inline fn sendUd(ci: u32, dir: u1, gen: u16, aux: u16) u64 {
-    return (UD{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = gen, .aux = aux }).pack();
+inline fn sendUd(ci: u32, dir: u1, gen: u16, aux: u16) UD {
+    return .{ .op = .tcp_send, .idx = @intCast(ci), .dir = dir, .gen = gen, .aux = aux };
 }
 /// The zero-copy hold gauge for this direction: 0 is client→upstream
 /// (`zc_held_up`). Semantics on the field docs in metrics.zig.
@@ -378,12 +386,15 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         .tcp_connect => onConnect(w, ci, cqe),
         .tcp_recv => onRecv(w, ci, ud.dir, cqe),
         .tcp_send => onSend(w, ci, ud.dir, ud.aux, cqe),
-        .tcp_close => {
-            if (!wrk.hasMore(cqe)) c.refs -= 1;
-            maybeFree(w, ci);
-        },
+        // A close changes no state: its completion only ends its reference.
+        .tcp_close => {},
         else => unreachable,
     }
+    // ADR-0006 in one place: the handlers above change state only. A final
+    // completion's reference is dropped here, after its handler, so nothing
+    // the handler calls can free the connection under it.
+    wrk.dropIfFinal(c, cqe);
+    maybeFree(w, ci);
 }
 
 // ---------------------------------------------------------------------------
@@ -440,9 +451,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     l.group.acquire(bi);
     c.acquired = true;
 
-    const gid = l.group.servers[bi].gid;
     const family = l.group.servers[bi].addr.family;
-
     const fd = sys.makeUpstreamSocket(family, true, .{
         .nodelay = l.cfg.nodelay,
         .keepalive = l.cfg.keepalive,
@@ -455,45 +464,34 @@ fn startConnect(w: *Worker, ci: u32) void {
         return;
     };
     c.fd_u = fd;
+    connectUpstream(w, ci);
+}
 
-    // The connect and its linked timeout come from one reservation:
-    // acquiring an entry can flush the ring, and a flush takes every entry
-    // handed out so far, whether or not it has been filled in (#54). The
-    // pair is all or nothing: a ring that cannot seat both fails the
-    // connection here, where it used to issue a connect with no deadline.
-    const pair: [2]?*linux.io_uring_sqe = if (l.cfg.connect_timeout_ms > 0)
-        (if (w.reserve(2)) |p| .{ p[0], p[1] } else .{ null, null })
+/// Connect the upstream socket to the backend `startConnect` chose. The
+/// connect deadline rides along as a linked timeout, so a black-holed backend
+/// costs no timer bookkeeping of our own. The pair is all or nothing (#54): a
+/// ring that cannot seat both leaves the socket and the choice as they are,
+/// and the next tick connects them (`retry`) rather than choosing anew.
+fn connectUpstream(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    std.debug.assert(c.fd_u >= 0 and !c.connect_armed);
+    const l = &w.listeners[c.lid];
+    const gid = l.group.servers[c.backend].gid;
+    var connect: linux.io_uring_sqe = undefined;
+    connect.prep_connect(c.fd_u, @ptrCast(&w.shared.backend_sa[gid]), w.shared.backend_salen[gid]);
+    const ud = UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen };
+    const submitted = if (l.cfg.connect_timeout_ms > 0)
+        w.submitForWithDeadline(c, ud, connect, &w.shared.connect_ts[c.lid])
     else
-        .{ w.sqe(), null };
-    const s = pair[0] orelse {
-        sys.closeFd(fd);
-        c.fd_u = -1;
-        w.stats.io_errors.inc();
-        beginClose(w, ci);
-        return;
-    };
-    const t = pair[1];
-
-    s.prep_connect(fd, @ptrCast(&w.shared.backend_sa[gid]), w.shared.backend_salen[gid]);
-    s.user_data = (UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack();
-    c.refs += 1;
-
-    // The connect deadline rides along as a linked timeout, so a black-holed
-    // backend costs no timer bookkeeping of our own.
-    if (t) |timeout_sqe| {
-        s.flags |= linux.IOSQE_IO_LINK;
-        timeout_sqe.prep_link_timeout(&w.shared.connect_ts[c.lid], 0);
-        timeout_sqe.user_data = (UD{ .op = .ignore }).pack();
-    }
+        w.submitFor(c, ud, connect);
+    if (submitted) c.connect_armed = true;
 }
 
 fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
     const c = w.conns.at(ci);
-    if (!wrk.hasMore(cqe)) c.refs -= 1;
-    if (c.state != .connecting) {
-        maybeFree(w, ci);
-        return;
-    }
+    // A connect completes once, so this is its final completion.
+    c.connect_armed = false;
+    if (c.state != .connecting) return;
 
     const l = &w.listeners[c.lid];
     if (cqe.res < 0) {
@@ -571,22 +569,20 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     const fd = srcFd(c, dir);
     if (fd < 0) return;
 
-    const s = w.sqe() orelse return;
     // Multishot receive with a provided-buffer ring: one submission serves an
     // unbounded number of arrivals, and no memory is committed to the socket
     // until bytes actually show up.
-    s.prep_rw(.RECV, fd, 0, 0, 0);
-    s.rw_flags = 0;
-    s.ioprio |= linux.IORING_RECV_MULTISHOT;
+    var op: linux.io_uring_sqe = undefined;
+    op.prep_rw(.RECV, fd, 0, 0, 0);
+    op.rw_flags = 0;
+    op.ioprio |= linux.IORING_RECV_MULTISHOT;
     // Opt-in (issue #43): one completion may then span several provided
     // buffers, FIFO from the ring head; onRecv attributes them via the
     // shadow head in BufRing.span. Feature-checked at startup (kernel.zig).
-    if (w.shared.cfg.recv_bundle) s.ioprio |= linux.IORING_RECVSEND_BUNDLE;
-    s.flags |= linux.IOSQE_BUFFER_SELECT;
-    s.buf_index = w.br.group;
-    s.user_data = recvUd(ci, dir, c.gen);
-    d.arm.submitted();
-    c.refs += 1;
+    if (w.shared.cfg.recv_bundle) op.ioprio |= linux.IORING_RECVSEND_BUNDLE;
+    op.flags |= linux.IOSQE_BUFFER_SELECT;
+    op.buf_index = w.br.group;
+    if (w.submitFor(c, recvUd(ci, dir, c.gen), op)) d.arm.submitted();
 }
 
 /// Correlation only: buffer_owned/released are the ownership mutations.
@@ -624,10 +620,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
     else
         null;
     const more = wrk.hasMore(cqe);
-    if (!more) {
-        d.arm.ended();
-        c.refs -= 1;
-    }
+    if (!more) d.arm.ended();
 
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
@@ -648,7 +641,6 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
                 });
             }
             beginClose(w, ci);
-            maybeFree(w, ci);
             return;
         };
         const n: u32 = @intCast(cqe.res);
@@ -744,7 +736,6 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_sequence = 0;
     }
     if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
-    maybeFree(w, ci);
 }
 
 fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
@@ -772,7 +763,7 @@ fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
     w.stats.backpressure.inc();
     // Stop the multishot receive so one slow destination cannot pin the whole
     // worker's buffer pool. It is re-armed once the backlog drains.
-    if (d.arm.inFlight()) w.cancelByUserData(recvUd(ci, dir, c.gen));
+    if (d.arm.inFlight()) w.cancelFor(c, recvUd(ci, dir, c.gen));
 }
 
 inline fn append(w: *Worker, ci: u32, dir: u1, d: *Dir, bid: u16, len: u32) void {
@@ -837,16 +828,12 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
         }
     }
 
-    const s = w.sqe() orelse {
-        w.stats.io_errors.inc();
-        beginClose(w, ci);
-        return;
-    };
-
-    var multi = false;
+    var op: linux.io_uring_sqe = undefined;
+    var sctx: u32 = NIL;
     var send_size = total;
     if (count > 1) {
         if (w.sendctx.alloc()) |sc| {
+            sctx = sc;
             const ctx = w.sendctx.at(sc);
             var i: usize = 0;
             var bb = d.head;
@@ -864,41 +851,44 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
                 .controllen = 0,
                 .flags = 0,
             };
-            d.sctx = sc;
-            multi = true;
             if (slot != 0xFFFF)
-                s.prep_sendmsg_zc(dst, &ctx.msg, wrk.MSG_NOSIGNAL)
+                op.prep_sendmsg_zc(dst, &ctx.msg, wrk.MSG_NOSIGNAL)
             else
-                s.prep_sendmsg(dst, &ctx.msg, wrk.MSG_NOSIGNAL);
+                op.prep_sendmsg(dst, &ctx.msg, wrk.MSG_NOSIGNAL);
         }
     }
+    const multi = sctx != NIL;
     if (!multi) {
         const p = w.br.payload(d.head);
         send_size = p.len;
         if (slot != 0xFFFF)
-            s.prep_send_zc(dst, p, wrk.MSG_NOSIGNAL, 0)
+            op.prep_send_zc(dst, p, wrk.MSG_NOSIGNAL, 0)
         else
-            s.prep_send(dst, p, wrk.MSG_NOSIGNAL);
+            op.prep_send(dst, p, wrk.MSG_NOSIGNAL);
     }
 
-    s.user_data = sendUd(ci, dir, c.gen, slot);
-    d.flags.zc_reported = false;
+    // Ask the notification to say whether the kernel actually sent from our
+    // pages: without scatter-gather on the route (`sk_route_caps &
+    // NETIF_F_SG`) tcp_sendmsg copies anyway, a packet delivered to a local
+    // socket is copied at delivery (all of loopback), and both still post
+    // the notification; nothing else tells us. The bit is also set without a
+    // copy, for a notification linked behind the previous send's
+    // (`zc_copied`'s doc in metrics.zig has the reading; ADR-0023 measured
+    // it on a NIC). Counted by `zc_copied`. Linux 6.2; an older kernel
+    // refuses the flag with EINVAL and `onSend` drops it for the worker,
+    // after which `zc_unreported` counts the sends that could not ask.
+    const report = slot != 0xFFFF and w.zc_report;
+    if (report) op.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
+    if (!w.submitFor(c, sendUd(ci, dir, c.gen, slot), op)) {
+        // Refused: nothing moved and the backlog is intact. The tick kicks
+        // again (`retry`).
+        if (multi) w.sendctx.free(sctx);
+        return;
+    }
+    if (multi) d.sctx = sctx;
+    d.flags.zc_reported = report;
     if (slot != 0xFFFF) {
-        // Ask the notification to say whether the kernel actually sent
-        // from our pages: without scatter-gather on the route
-        // (`sk_route_caps & NETIF_F_SG`) tcp_sendmsg copies anyway, a
-        // packet delivered to a local socket is copied at delivery (all of
-        // loopback), and both still post the notification; nothing else
-        // tells us. The bit is also set without a copy, for a notification
-        // linked behind the previous send's (`zc_copied`'s doc in
-        // metrics.zig has the reading; ADR-0023 measured it on a NIC).
-        // Counted by `zc_copied`. Linux 6.2; an older kernel refuses the
-        // flag with EINVAL and `onSend` drops it for the worker, after
-        // which `zc_unreported` counts the sends that could not ask.
-        if (w.zc_report) {
-            s.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
-            d.flags.zc_reported = true;
-        } else w.stats.zc_unreported.inc();
+        if (!report) w.stats.zc_unreported.inc();
         w.stats.recordZcSend(.zerocopy, send_size);
     } else if (zc_eligible) {
         // Every slot still has a notification owed, so this otherwise
@@ -907,7 +897,6 @@ pub fn kick(w: *Worker, ci: u32, dir: u1) void {
     }
     d.send_aux = slot;
     d.flags.send_busy = true;
-    c.refs += 1;
     _ = w.recordEvidence(.{
         .kind = .send_selected,
         .opcode = if (slot != 0xFFFF)
@@ -1015,7 +1004,6 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
         // backoff to the next real notification, or to `kick` once nothing
         // is owed on the direction.
         if (!failed) d.flags.zc_backoff = false;
-        if (!wrk.hasMore(cqe)) c.refs -= 1;
         _ = w.recordEvidence(.{
             .kind = .notification_released,
             .buffer_id = notification_buffer,
@@ -1035,12 +1023,10 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
         // not just a slot-reuse one.
         maybeUnpause(w, ci, dir);
         kick(w, ci, dir);
-        maybeFree(w, ci);
         return;
     }
 
     const more = wrk.hasMore(cqe);
-    if (!more) c.refs -= 1;
     // Any zero-copy completion that owes a notification — success, partial,
     // or error — keeps its slot busy until that notification arrives.
     if (slot < ZC_SLOTS and more) d.zc_pending |= @as(u8, 1) << @intCast(slot);
@@ -1118,7 +1104,6 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
                 beginClose(w, ci);
             },
         }
-        maybeFree(w, ci);
         return;
     }
 
@@ -1140,7 +1125,6 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
 
     maybeUnpause(w, ci, dir);
     kick(w, ci, dir);
-    maybeFree(w, ci);
 }
 
 /// The one home for the un-pause policy: re-arm a paused receive once the
@@ -1245,42 +1229,45 @@ pub fn beginClose(w: *Worker, ci: u32) void {
     if (c.state == .closing or c.state == .free) return;
     const was_active = c.state == .active;
     c.state = .closing;
+    // Retire both receives before teardown: parked arms must leave the list,
+    // and an in-flight arm keeps its cancellation debt until its final CQE.
+    _ = w.parked.retire(w, Worker.connArm(ci, 0));
+    _ = w.parked.retire(w, Worker.connArm(ci, 1));
+    w.conn_wheel.remove(w.conns.items, ci);
+    if (was_active) w.stats.conns_active.add(-1);
+    w.stats.conns_closed.inc();
+    teardown(w, ci);
+    maybeFree(w, ci);
+}
 
+/// Ask the ring for what closing still owes: a cancel for each operation in
+/// flight and a close for each socket still open. What the ring refuses
+/// marks the connection, and the next tick asks again (`retry`).
+fn teardown(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
     // Cancel by user_data rather than by descriptor: it is independent of the
     // order in which the cancels and closes are issued, and it leaves the
     // zero-copy notifications (which must still arrive) untouched. The send
     // cancel echoes the send's recorded aux word — a zero-copy send carries
     // its slot there, and a cancel guessing 0xFFFF never matched one, which
     // left the connection hostage to the peer draining the send (#21).
-    // Retiring a receive owes a cancel if it is in flight, and takes it off
-    // the buffer-starvation list if it is parked there (rearm.zig).
-    if (w.parked.retire(w, Worker.connArm(ci, 0))) w.cancelByUserData(recvUd(ci, 0, c.gen));
-    if (w.parked.retire(w, Worker.connArm(ci, 1))) w.cancelByUserData(recvUd(ci, 1, c.gen));
-    if (c.dirs[0].flags.send_busy) w.cancelByUserData(sendUd(ci, 0, c.gen, c.dirs[0].send_aux));
-    if (c.dirs[1].flags.send_busy) w.cancelByUserData(sendUd(ci, 1, c.gen, c.dirs[1].send_aux));
-    if (!was_active)
-        w.cancelByUserData((UD{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen }).pack());
-
-    w.conn_wheel.remove(w.conns.items, ci);
+    if (c.dirs[0].arm.inFlight()) w.cancelFor(c, recvUd(ci, 0, c.gen));
+    if (c.dirs[1].arm.inFlight()) w.cancelFor(c, recvUd(ci, 1, c.gen));
+    if (c.dirs[0].flags.send_busy) w.cancelFor(c, sendUd(ci, 0, c.gen, c.dirs[0].send_aux));
+    if (c.dirs[1].flags.send_busy) w.cancelFor(c, sendUd(ci, 1, c.gen, c.dirs[1].send_aux));
+    if (c.connect_armed) w.cancelFor(c, .{ .op = .tcp_connect, .idx = @intCast(ci), .gen = c.gen });
 
     const close_ud = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = c.gen };
-    if (c.fd_c >= 0) {
-        if (w.closeFdAsync(c.fd_c, close_ud)) c.refs += 1;
-        c.fd_c = -1;
-    }
-    if (c.fd_u >= 0) {
-        if (w.closeFdAsync(c.fd_u, close_ud)) c.refs += 1;
-        c.fd_u = -1;
-    }
-
-    if (was_active) w.stats.conns_active.add(-1);
-    w.stats.conns_closed.inc();
-    maybeFree(w, ci);
+    if (c.fd_c >= 0 and w.closeFor(c, c.fd_c, close_ud)) c.fd_c = -1;
+    if (c.fd_u >= 0 and w.closeFor(c, c.fd_u, close_ud)) c.fd_u = -1;
 }
 
 fn maybeFree(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state != .closing or c.refs != 0) return;
+    // A socket whose close the ring refused is still this connection's: the
+    // next tick closes it (`teardown`), and that close's completion frees.
+    if (c.fd_c >= 0 or c.fd_u >= 0) return;
 
     // Safe now, and only now: no submission still names this object, so no
     // buffer it holds can still be under kernel control.
@@ -1357,6 +1344,29 @@ fn maybeFree(w: *Worker, ci: u32) void {
     w.conns.free(ci);
 }
 
+/// Ask again for what the ring refused this connection (`Worker.submitFor`),
+/// from what its state still asks for. The tick after a refusal calls this.
+/// Asking again for a cancel the ring accepted earlier is harmless: one that
+/// finds its target already gone completes `ENOENT`, and that is ignored.
+pub fn retry(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    switch (c.state) {
+        .free => {},
+        .closing => teardown(w, ci),
+        .connecting => if (!c.connect_armed) connectUpstream(w, ci),
+        .active => for (0..2) |i| {
+            // A kick that finishes the relay begins closing it.
+            if (c.state != .active) break;
+            const dir: u1 = @intCast(i);
+            const d = &c.dirs[dir];
+            // A pause whose cancel was refused still has its receive armed.
+            if (d.flags.paused and d.arm.inFlight()) w.cancelFor(c, recvUd(ci, dir, c.gen));
+            armRecv(w, ci, dir);
+            kick(w, ci, dir);
+        },
+    }
+}
+
 pub fn onTimeout(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .free or c.state == .closing) return;
@@ -1408,10 +1418,10 @@ const TestRelay = struct {
     backend: sys.fd_t,
 
     fn recv(r: TestRelay, dir: u1) u64 {
-        return recvUd(r.ci, dir, r.gen);
+        return recvUd(r.ci, dir, r.gen).pack();
     }
     fn send(r: TestRelay, dir: u1, aux: u16) u64 {
-        return sendUd(r.ci, dir, r.gen, aux);
+        return sendUd(r.ci, dir, r.gen, aux).pack();
     }
     fn close(r: TestRelay) u64 {
         return (UD{ .op = .tcp_close, .idx = @intCast(r.ci), .gen = r.gen }).pack();
@@ -1530,7 +1540,7 @@ test "relay: an accepted client connects upstream with its deadline linked, then
     for ([_]sys.fd_t{ client, connect.fd }, [_]u1{ 0, 1 }) |fd, dir| {
         const s = try t.expectSqe(.RECV);
         try std.testing.expectEqual(fd, s.fd);
-        try std.testing.expectEqual(recvUd(ud.idx, dir, ud.gen), s.user_data);
+        try std.testing.expectEqual(recvUd(ud.idx, dir, ud.gen).pack(), s.user_data);
         try std.testing.expect(s.ioprio & linux.IORING_RECV_MULTISHOT != 0);
         try std.testing.expect(s.flags & linux.IOSQE_BUFFER_SELECT != 0);
         try std.testing.expectEqual(t.w.br.group, s.buf_index);
@@ -1898,24 +1908,21 @@ test "relay: a refused connect retries the other backend, then closes the client
     const first = try t.expectSqe(.CONNECT);
     _ = try t.expectSqe(.LINK_TIMEOUT);
     t.fail(first.user_data, .CONNREFUSED, 0);
-    const retry = try t.expectSqe(.CONNECT);
+    const retried = try t.expectSqe(.CONNECT);
     _ = try t.expectSqe(.LINK_TIMEOUT);
-    try std.testing.expectEqual(first.user_data, retry.user_data);
-    try std.testing.expect(retry.addr != first.addr);
+    try std.testing.expectEqual(first.user_data, retried.user_data);
+    try std.testing.expect(retried.addr != first.addr);
     try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_retried.get());
 
-    // Out of retries: the client is closed. A connection that never became
-    // active cancels its connect whatever its state, and this one has none
-    // left to cancel.
-    t.fail(retry.user_data, .CONNREFUSED, 0);
+    // Out of retries: the client is closed. The connect's final completion
+    // ends its in-flight state, so no obsolete connect cancel is queued.
+    t.fail(retried.user_data, .CONNREFUSED, 0);
     try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_failed.get());
-    const cancel = try expectCancel(&t, first.user_data);
     const close = try t.expectSqe(.CLOSE);
     try std.testing.expectEqual(client, close.fd);
     try t.expectNoSqe();
 
-    // Nothing left to cancel; the close is the last completion.
-    t.fail(cancel.user_data, .NOENT, 0);
+    // The close is the last completion; until then the object stays live.
     try std.testing.expectEqual(@as(u32, 1), t.w.conns.live);
     t.complete(close.user_data, 0, 0);
     try std.testing.expectEqual(@as(u32, 0), t.w.conns.live);

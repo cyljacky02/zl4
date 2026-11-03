@@ -43,6 +43,9 @@ pub const State = enum(u3) {
     /// Never submitted again: its listener drains, or its connection or
     /// session closes.
     retired,
+    /// Retired, but its last CQE has not arrived. Cancellation can still be
+    /// owed after a full-ring refusal; retirement must not erase that debt.
+    retired_armed,
 };
 
 /// One multishot arm.
@@ -59,7 +62,7 @@ pub const Arm = packed struct(u32) {
 
     /// Whether it is in flight: what a cancel would find.
     pub fn inFlight(self: Arm) bool {
-        return self.state == .armed;
+        return self.state == .armed or self.state == .retired_armed;
     }
 
     /// The worker submitted it.
@@ -70,15 +73,21 @@ pub const Arm = packed struct(u32) {
 
     /// A completion without MORE ended it, for any reason but `ranOut`'s.
     pub fn ended(self: *Arm) void {
-        std.debug.assert(self.state == .armed or self.state == .retired);
-        if (self.state != .retired) self.state = .unarmed;
+        std.debug.assert(self.inFlight() or self.state == .retired);
+        self.state = switch (self.state) {
+            .retired, .retired_armed => .retired,
+            else => .unarmed,
+        };
     }
 
     /// Its accept ended for want of a descriptor, a file or kernel memory:
     /// submitted again, it would fail the same way at once.
     pub fn ranOut(self: *Arm) void {
-        std.debug.assert(self.state == .armed or self.state == .retired);
-        if (self.state != .retired) self.state = .short_of_descriptors;
+        std.debug.assert(self.inFlight() or self.state == .retired);
+        self.state = switch (self.state) {
+            .retired, .retired_armed => .retired,
+            else => .short_of_descriptors,
+        };
     }
 
     pub const Tick = enum {
@@ -101,7 +110,7 @@ pub const Arm = packed struct(u32) {
                 return .submit;
             },
             .armed => return .standing,
-            .short_of_buffers, .retired => return .waiting,
+            .short_of_buffers, .retired, .retired_armed => return .waiting,
         }
     }
 };
@@ -152,9 +161,9 @@ pub const Parked = struct {
     pub fn retire(self: *Parked, host: anytype, node: Node) bool {
         const a = host.armOf(node);
         const was = a.state;
-        a.state = .retired;
+        a.state = if (a.inFlight()) .retired_armed else .retired;
         switch (was) {
-            .armed => return true,
+            .armed, .retired_armed => return true,
             .short_of_buffers => self.unlink(host, node),
             else => {},
         }
@@ -334,7 +343,15 @@ test "a retired arm is never due again, and leaves the parked list whole" {
     // In flight: the cancel is owed, and neither its final completion nor a
     // shortage it reports makes it due, nor does a tick.
     try testing.expect(parked.retire(&arms, 0));
+    // A refused cancel still has a target at the next retry. Retirement
+    // never makes the receive due, and its final CQE alone clears the debt.
+    try testing.expect(arms.armOf(0).inFlight());
+    try testing.expect(!arms.armOf(0).due());
+    try testing.expectEqual(Arm.Tick.waiting, arms.armOf(0).tick());
+    try testing.expect(parked.retire(&arms, 0));
     arms.armOf(0).ended();
+    try testing.expect(!arms.armOf(0).inFlight());
+    try testing.expect(!parked.retire(&arms, 0));
     try testing.expect(!arms.armOf(0).due());
     try testing.expectEqual(Arm.Tick.waiting, arms.armOf(0).tick());
     try testing.expect(parked.retire(&arms, 1));

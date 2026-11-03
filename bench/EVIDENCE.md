@@ -120,6 +120,26 @@ An unpin's pin count, bitmap, and ownership reflect the post-unpin state, while
 its prefix length identifies the pin just removed. A notification's completion
 snapshot precedes its buffer releases; per-buffer chain releases precede the
 aggregate `chain_released`, then unpin and `notification_released` follow.
+A snapshot's `refs` counts the submissions still naming its connection.
+**Accepted 2026-11-03 (#127/#129):** the submission owner increments only
+when the operation is successfully queued. Dispatch validates generation/free
+state, calls the handler while its submission still holds the object, then
+uses `dropIfFinal` and checks free. `MORE` and owed notifications retain the
+reference. Records inside a final handler therefore include its own still-held
+submission, including receive/after-pause records and notification release;
+`connection_free` follows dispatch's final drop. Kinds and fields stay
+unchanged, but these reference values and their ordering relative to release
+are an explicit evidence compatibility change, not byte-identical output.
+The obsolete cancel of a connect that is no longer in flight, and its
+request/submission/completion records, disappear. The in-repo analyzer keeps
+accepting the same schema and does not interpret `refs`; producer fixture
+expectations follow the new timing. Historical artifacts keep their original
+values and are not reinterpreted as newly collected evidence. No broad external compatibility is
+claimed. Authority is the accepted joint contract precommitted on
+[#127](https://github.com/cyljacky02/zl4/issues/127#issuecomment-6598187684) and
+[#129](https://github.com/cyljacky02/zl4/issues/129#issuecomment-6598188020),
+not the initial branch's prior-authorization claim. These are implementation
+semantics, not a new validation row or a claim that integrated fixtures passed.
 
 The tracker's `bytes` fields are sums of the latest payload snapshots, not
 physical retained arena bytes or exact continuously updated queued-byte gauges.

@@ -221,6 +221,25 @@ holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
 entirely if the worker finishes draining before io_uring issues it.
 
+One submission owner stamps the `user_data` and takes a reference only when
+an operation naming a connection or session is successfully queued. Dispatch
+validates the object's generation/free state, invokes its handler while that
+reference still holds it, drops exactly once on the final completion, then
+checks whether it can be freed. Multishot `MORE` and an owed zero-copy
+notification keep the reference; handlers change state, not reference counts.
+**When the ring refuses object work, the next tick asks again** for whatever
+its state still needs: connect, receive, send, cancel or close. A refused
+connect keeps its chosen backend and socket, and its linked deadline is
+reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
+counted, not retained for retry. A refused close leaves descriptor ownership
+with the object; a refused cancel leaves cancellation debt. Recovery can take
+multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
+The worker re-arms tick/wake controls before entering the ring, does not block
+waiting for completions while a required control is missing, and checks stop
+on every run lap. Receive retirement retains in-flight cancellation state
+until the final CQE without re-arming; buffer headroom still wakes parked
+receives only through a flush (ADR-0006).
+
 ### UDP
 
 Each flow gets a session keyed on the client address, in a worker-private
@@ -672,7 +691,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, no session, backlogged, or lost to a signal on send. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
-| `zl4_sq_full` | Submissions that could not get a ring slot. Should always be zero. |
+| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
