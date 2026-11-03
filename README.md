@@ -69,13 +69,16 @@ adding `--watch` repeats that on each save.
 ### Shared-nothing workers
 
 The worker lifecycle owner is `Workers` in `src/workers.zig`:
-`Workers.start` returns after readiness and configured steering. A worker
-whose `init` fails has its listening sockets closed as soon as the readiness
-barrier settles, so a partial start serves from running workers only. On
-error, `start` stops, joins and releases everything it started; a rejection
-after readiness, such as an unmet steering precondition, drains live workers
-as a shutdown does. Shutdown calls `stopAndJoin`, then main joins its
-auxiliary threads, then `finish` releases worker ownership. The borrowed
+`Workers.start` returns after readiness and configured steering. Each worker
+releases its ring, its memory and its listening sockets on its own thread,
+once its event loop has stopped or its `init` has failed. A worker whose
+`init` fails closes its listening sockets before it reports the failure, so
+a partial start serves from running workers only. On error, `start` stops, joins and releases everything
+it started; a rejection after readiness, such as an unmet steering
+precondition, drains live workers as a shutdown does. Shutdown calls
+`stopAndJoin`, which returns once every worker has stopped and released
+them, then main joins its auxiliary threads, then `finish` releases what
+the owner made before the handover: each worker's eventfd. The borrowed
 `Shared` and stats remain main-owned through that sequence; main also
 retains signals and auxiliaries. Lifecycle tests exercise the same
 `start`/`stopAndJoin`/`finish` seam.
@@ -114,9 +117,9 @@ processing out of IPI/softirq context and into the worker's own
 It also means the ring must be created by the thread that will submit to it,
 so each worker builds its own ring (and all of its memory, for NUMA
 first-touch locality) on its own thread. The kernel also refuses
-`io_uring_register` on the ring from any other thread, so the owner, which
-releases workers from the main thread, never unregisters anything: closing a
-worker's ring releases what the worker registered on it. Both flags are core kernel features:
+`io_uring_register` on the ring from any other thread, so each worker
+releases its ring there too: it unregisters its provided-buffer ring, then
+closes the ring, which releases anything else registered on it. Both flags are core kernel features:
 before any worker starts, zl4 checks that the kernel accepts them and refuses
 to start if it does not (see *Kernel requirements*).
 

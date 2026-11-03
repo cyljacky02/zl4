@@ -125,9 +125,10 @@ pub const TestWorker = struct {
         self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats[0] };
         try self.w.prepare(&self.listener_fds);
         self.w.init() catch |e| {
-            // `init` has unwound its ring and buffer ring; the rest is the
-            // owner's, as in `Workers.finish`.
-            self.w.deinitFailedInit();
+            // Match `workerMain`: release even a partial init on the ring's
+            // creator thread. This harness also owns what `prepare` made.
+            self.w.deinit();
+            sys.closeFd(self.w.wake_fd);
             if (wrk.evidence_enabled) self.w.trace.finish();
             return e;
         };
@@ -150,6 +151,7 @@ pub const TestWorker = struct {
             if (c.fd_u >= 0) sys.closeFd(c.fd_u);
         }
         self.w.deinit();
+        sys.closeFd(self.w.wake_fd);
         if (wrk.evidence_enabled) self.w.trace.finish();
         self.removeEvidence();
         self.cfg.deinit();

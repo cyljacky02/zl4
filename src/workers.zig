@@ -2,8 +2,9 @@
 //!
 //! Shared configuration, backend state, counters and the stop flag are borrowed
 //! until finish and until main has joined its auxiliary threads. Worker records
-//! never move after spawning; rings and worker-touched memory are still created
-//! on the worker threads. No relay behavior lives here.
+//! never move after spawning. Each worker creates its ring and every allocation
+//! it touches on its own thread, and releases them there too; the owner keeps
+//! only what it made before the handover. No relay behavior lives here.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -69,7 +70,11 @@ pub const Workers = struct {
         // its `Listener` and leaves -1 behind, on the worker's own thread, so
         // by then the read races the worker and would intermittently attach to
         // nothing. The attach happens only once every started worker is
-        // running, so worker 0 still holds these descriptors when it does.
+        // running, so worker 0 still holds these descriptors when it does,
+        // unless a ring failure has stopped it since. That path sets the stop
+        // flag and closes them, so the proxy is shutting down either way: the
+        // attach lands on a socket about to close, or fails, because no socket
+        // opened later is in a reuseport group.
         const steer_fds: []sys.fd_t = if (cfg.reuseport_steer == .cpu)
             try self.allocator.alloc(sys.fd_t, nlisteners)
         else
@@ -108,7 +113,9 @@ pub const Workers = struct {
 
         // Wait for every worker to finish binding its ring before declaring the
         // proxy up, so a startup failure is reported as one instead of as
-        // traffic errors later.
+        // traffic errors later. A worker that failed has already closed its
+        // listening sockets (`workerMain`), so a partial start serves from
+        // running workers only.
         var live: usize = 0;
         while (true) {
             var pending = false;
@@ -122,15 +129,6 @@ pub const Workers = struct {
             }
             if (!pending) break;
             sys.sleepMs(1);
-        }
-        // A worker whose init failed still holds the sockets `prepare` bound
-        // for it, and they are still in every SO_REUSEPORT group: the kernel
-        // would go on handing them connections and datagrams that nobody
-        // accepts or reads. Close them as soon as the barrier settles, so a
-        // partial start serves from running workers only. The eventfd stays
-        // open for stopAndJoin, and `finish` releases the rest.
-        for (self.threads[0..self.started]) |*t| {
-            if (t.worker.ready.load(.acquire) == 2) t.worker.closeListeners();
         }
         if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
             self.stopAndJoin();
@@ -170,8 +168,8 @@ pub const Workers = struct {
             // Every worker that bound a socket must still be running.
             // `started` counts workers whose sockets joined the group, and it
             // is the modulus the program divides by; a worker that bound and
-            // then failed `init` has had its sockets closed at the barrier
-            // above, leaving a group smaller than that modulus. The kernel
+            // then failed `init` closed its sockets before the barrier saw
+            // it fail, leaving a group smaller than that modulus. The kernel
             // answers an index past the end of a group by falling back to the
             // 4-tuple hash — so the proxy would run with steering configured,
             // no error anywhere, and a share of connections quietly not
@@ -210,7 +208,9 @@ pub const Workers = struct {
 
     /// Signal the same stop flag auxiliary threads observe, wake every spawned
     /// worker, and join it. Repeatable while the owned handle remains valid.
-    /// This preserves the worker's existing graceful-drain behavior.
+    /// This preserves the worker's existing graceful-drain behavior. Each
+    /// worker has released what its `init` made, on its own thread, before
+    /// its join returns.
     pub fn stopAndJoin(self: *Workers) void {
         if (self.joined) return;
         self.shared.stop.store(true, .release);
@@ -219,18 +219,16 @@ pub const Workers = struct {
         self.joined = true;
     }
 
-    /// Consume the handle, after main has joined auxiliary borrowers. Always
-    /// releases worker ownership; completion reporting remains main's concern.
+    /// Consume the handle, after main has joined auxiliary borrowers. Each
+    /// worker released what its `init` made, on its own thread, before it was
+    /// joined, so what is left is what the owner made: each worker's eventfd,
+    /// and the owner's own arrays. Completion reporting remains main's concern.
     pub fn finish(self: *Workers) Completion {
         self.stopAndJoin();
         var completion = Completion{};
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
-            if (t.worker.ready.load(.acquire) == 1) {
-                t.worker.deinit();
-            } else {
-                t.worker.deinitFailedInit();
-            }
+            sys.closeFd(t.worker.wake_fd);
         }
         const allocator = self.allocator;
         allocator.free(self.listener_fds);
@@ -240,11 +238,21 @@ pub const Workers = struct {
     }
 };
 
+/// A worker's thread. Whether `init` failed or `run` returned, the worker
+/// releases what `init` made here, on its own thread, through `Worker.deinit`:
+/// a failed worker before it publishes the failure, a stopped one before its
+/// thread is joined. The evidence trace is exported as the thread ends.
 fn workerMain(w: *wrk.Worker) void {
     defer if (wrk.evidence_enabled) w.trace.finish();
     w.init() catch |e| {
         sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });
         w.recordTerminal(.worker_init_failed);
+        // Until they are closed, its listening sockets stay in their
+        // SO_REUSEPORT groups, and the kernel goes on handing them
+        // connections and datagrams that nobody accepts or reads. Released
+        // before the failure is published, they are gone by the time the
+        // readiness barrier settles.
+        w.deinit();
         w.ready.store(2, .release);
         return;
     };
@@ -252,6 +260,7 @@ fn workerMain(w: *wrk.Worker) void {
     w.ready.store(1, .release);
     w.run();
     w.recordTerminal(.worker_stopped);
+    w.deinit();
 }
 
 /// Warn when this host has been doing its receive processing somewhere other
@@ -648,14 +657,46 @@ fn ownerReleasesWithoutRegistering() !void {
     _ = owned.finish();
     finished = true;
     try std.testing.expectEqual(@as(u32, 0), owner_registers.load(.monotonic));
-    // Leaving the registration to the ring's close must still unmap every
-    // mapping the worker made, the buffer ring's own included.
+    // Whichever thread releases it, every mapping the worker made must be
+    // gone, the buffer ring's own included.
     try std.testing.expectEqual(before, try descriptorCount());
     try std.testing.expectEqual(before_mapped, try mappedBytes());
 }
 
 test "the owner releases a live worker without io_uring_register on its ring" {
     try inChild(ownerReleasesWithoutRegistering);
+}
+
+/// The owner's arrays, in memory the process maps already, so that
+/// `mappedBytes` sees only what the worker maps.
+var owner_memory: [64 * 1024]u8 = undefined;
+
+fn joinedWorkerLeavesOwnerItsEventfd() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var owner = std.heap.FixedBufferAllocator.init(&owner_memory);
+    const before = try descriptorCount();
+    const before_mapped = try mappedBytes();
+    const owned = try Workers.start(owner.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    owned.stopAndJoin();
+    // The worker released what it made before it was joined: its ring, its
+    // buffer ring, its tables and its sockets. What is left is what the
+    // owner made before the handover, the eventfd stopAndJoin posted to.
+    try std.testing.expectEqual(before + 1, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+    _ = owned.finish();
+    finished = true;
+    try std.testing.expectEqual(before, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+}
+
+test "a joined worker leaves the owner only its eventfd" {
+    try inChild(joinedWorkerLeavesOwnerItsEventfd);
 }
 
 fn rejectedSteeringReleasesWorkers() !void {
@@ -777,6 +818,12 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
         _ = owned.finish();
     };
     const stats = &fixture.stats[0];
+    // The worker arms accept in its first submission, where io_uring takes a
+    // descriptor and gives it back because no connection is waiting yet. Let
+    // its loop come round once before the fill below: a fill that runs out of
+    // numbers while that one is held would leave it free for the client.
+    const armed_by = sys.nowMs() + 5_000;
+    while (stats.loop_iterations.get() < 2 and sys.nowMs() < armed_by) sys.sleepMs(1);
     const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
     var client_open = true;
     defer if (client_open) sys.closeFd(client);
