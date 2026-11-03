@@ -157,11 +157,12 @@ in that directory reproduces it from the archived logs, whose input hashes it
 pins, and refuses a rerun or appended row. The README there records each row,
 the descriptive drift and CPU figures, and the E/F tally.
 
-The source agrees with the account above. `src/tcp.zig:893-896` is the
+The current source agrees with the mechanism above.
+`src/send_pipeline.zig:356-359` is the
 copying fallback: an eligible chain with every slot owed goes out copying and
-is counted in `zc_no_slot`. `ZC_SLOTS` (`src/tcp.zig:49`) comes from
+is counted in `zc_no_slot`. `ZC_SLOTS` (`src/send_pipeline.zig:72`) comes from
 `build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
-6-10). The mask bit is set at `src/tcp.zig:1120`, and only for a positive
+6-10). The mask bit is set at `src/send_pipeline.zig:530`, and only for a positive
 data completion that still owes a notification. `src/metrics.zig:51` defines
 the per-worker `SlotUseMask`, which `/metrics` ORs across workers.
 

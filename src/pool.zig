@@ -27,9 +27,16 @@ pub fn Pool(comptime T: type) type {
             const bytes = @as(usize, capacity) * @sizeOf(T);
             self.mem = try sys.mapAnon(bytes);
             const ptr: [*]T = @ptrCast(@alignCast(self.mem.ptr));
-            self.items = ptr[0..capacity];
+            self.initBuffer(ptr[0..capacity]);
+        }
+
+        /// Pool `items`, which the caller owns: what `init` does once it has
+        /// mapped them. `deinit` unmaps nothing it did not map.
+        pub fn initBuffer(self: *Self, items: []T) void {
+            const capacity: u32 = @intCast(items.len);
+            self.items = items;
             self.cap = capacity;
-            self.free_head = 0;
+            self.free_head = if (capacity == 0) NIL else 0;
             var i: u32 = 0;
             while (i < capacity) : (i += 1) {
                 self.items[i] = std.mem.zeroes(T);

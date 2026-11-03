@@ -141,6 +141,18 @@ claimed. Authority is the accepted joint contract precommitted on
 not the initial branch's prior-authorization claim. These are implementation
 semantics, not a new validation row or a claim that integrated fixtures passed.
 
+`SendPipeline` owns the send-side state and evidence hooks, operating directly
+on `BufRing`; its `Env.refs` is read-only. `Worker.submitForPrepared` reserves
+an SQE and takes the reference via `fillNaming` before invoking the synchronous,
+non-failing prepare callback. The callback must not reserve, enter or publish
+the SQ. Pipeline preparation returns the aux word, then the worker stamps the
+final `user_data` last. A refused reservation never calls preparation, so it
+commits no send-preparation state/counter/evidence and borrows no send context.
+`kick` calls `resumeIfUncharged` before reservation to retain ADR-0017's
+no-notification escape clause even when work is deferred for retry. This is
+the accepted integration decision (ADR-0028), not original #136's proposed
+pipeline-owned reference lifecycle.
+
 The tracker's `bytes` fields are sums of the latest payload snapshots, not
 physical retained arena bytes or exact continuously updated queued-byte gauges.
 A partially sent buffer retains its whole arena allocation even when its
@@ -643,8 +655,8 @@ evidence for one bounded sitting, not lifecycle evidence.
 per-worker `SlotUseMask` (`src/metrics.zig`). Bit `n` is set only at the
 data completion of a SEND_ZC/SENDMSG_ZC submission in slot `n` that moved
 bytes (`res > 0`) and still owes its notification (F_MORE). The hook sits
-beside `zc_bytes` in `src/tcp.zig`. Selection, copying sends, errors,
-zero-byte completions and notifications never set a bit.
+beside `zc_bytes` in `src/send_pipeline.zig`. Selection, copying sends,
+errors, zero-byte completions and notifications never set a bit.
 
 `/metrics` renders `zl4_zc_slot_used_mask` as the bitwise OR of every worker,
 never a sum. The `ops` scrape prints it as `zc_slot_used_mask=0xNN`, or as
@@ -652,10 +664,12 @@ never a sum. The `ops` scrape prints it as `zc_slot_used_mask=0xNN`, or as
 `zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask`.
 
 The option is independent of `-Devidence-events`. The sitting's artifacts
-therefore carry the mask without the event recorder's cost. Off, the field is
-`void`: the Linux ReleaseFast normal builds are byte-identical to `main`'s in
-both layouts (four-slot `5cf2027b...`, eight-slot `39e2a1f7...`), and
-`Stats` stays 512 bytes either way (a compile-time check).
+therefore carry the mask without the event recorder's cost. Historically,
+when this instrumentation was introduced, off made the field `void` and the
+Linux ReleaseFast normal builds were byte-identical to that revision of
+`main` in both layouts (four-slot `5cf2027b...`, eight-slot `39e2a1f7...`),
+with `Stats` remaining 512 bytes either way (a compile-time check). Those
+original hashes are not an integrated-candidate equivalence claim.
 
 The mask proves that an added slot carried a send. It says nothing about copy
 avoidance, simultaneous occupancy, notification release or lifecycle safety.

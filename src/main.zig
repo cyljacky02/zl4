@@ -5,7 +5,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const kernel = @import("kernel.zig");
 const config = @import("config.zig");
-const tcp = @import("tcp.zig");
+const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
@@ -157,7 +157,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 fn summarise(cfg: *const config.Config) void {
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
-    sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{tcp.ZC_SLOTS});
+    sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{send_pipeline.ZC_SLOTS});
     if (metrics.SLOT_USED_MASK)
         sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
@@ -323,6 +323,7 @@ comptime {
     _ = @import("worker.zig");
     _ = @import("workers.zig");
     _ = @import("tcp.zig");
+    _ = @import("send_pipeline.zig");
     _ = @import("udp.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");

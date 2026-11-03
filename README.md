@@ -152,6 +152,10 @@ connections costing a few megabytes and costing a read buffer each.
 
 Buffers arriving for a direction are chained by buffer id (the chain links
 live in side arrays indexed by id, so the chain itself costs no allocation).
+Each direction's `SendPipeline` owns that backlog, zero-copy slot state,
+buffer releases and send-side evidence, using `BufRing` directly. The worker
+alone owns submission references; the pipeline observes but never changes
+them (ADR-0028).
 When it is time to write, up to 16 chunks are coalesced into a single
 `sendmsg`, or a plain `send` when there is only one — the common case. Partial
 writes adjust an offset into the head buffer and re-issue.
@@ -716,6 +720,7 @@ rather than only under external CPU sampling.
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |
+| `src/send_pipeline.zig` | A relay direction's send side: backlog, zero-copy slots, releases |
 | `src/udp.zig` | UDP session relay and flow table |
 | `src/bufring.zig` | Relay arena and provided-buffer ring |
 | `src/pool.zig` | Slab pool, timing wheel, PRNG |

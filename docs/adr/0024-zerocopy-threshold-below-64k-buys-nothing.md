@@ -120,7 +120,8 @@ clean. `zl4zc16` / `zl4zc32` / `zl4zc` are the generated zl4 config plus
   before a row ran (it ran no 64 KiB bulk, so the smoke could not show
   the fall against 64 KiB; the note committing it called those shares a
   first look at P1 and not scored, which is why they were not). The cap
-  is in `src/tcp.zig`'s `kick`: a direction has `ZC_SLOTS = 4` zero-copy
+  is now in `src/send_pipeline.zig`'s `submit` (called from TCP's `kick`):
+  a direction has `ZC_SLOTS = 4` zero-copy
   sends in flight at most, a slot is free only when its notification has
   arrived, and a chain that finds all four owed is sent copying whatever
   its size. On a link-bound relay the notification of a send arrives after
@@ -193,15 +194,16 @@ has causal evidence, but no product decision); a 16-slot build; coalescing;
 zcrx and a physical NIC (#38); churn.
 
 **Revalidated on writing (2026-09-04; intervention addendum checked
-2026-09-05):** the slot mechanism was read at
-`src/tcp.zig` `kick` (the `zc_pending` scan over `ZC_SLOTS`, `slot`
-staying `0xFFFF` and the send going `prep_sendmsg` / `prep_send` when no
-bit is clear; `ZC_SLOTS` is the allowlisted build option at line 46, four by
-default and eight only for #65's amended mechanism program). Issue #72
-subsequently names that eligibility predicate in `kick` and records
-either `zerocopy` or `no_slot`
-with the payload length prepared on the send SQE; the ENOMEM backoff remains
-outside the predicate. Every figure in the original tables and bullets is
+2026-09-05):** the slot mechanism then lived in TCP's `kick`. Its current
+home is `SendPipeline.submit` (`src/send_pipeline.zig:280-298`, the
+`zc_pending` scan over `ZC_SLOTS`; `:323-335`, `slot` staying `COPYING`
+(`0xFFFF`) and the send going `prep_sendmsg` / `prep_send` when no bit is
+clear). `ZC_SLOTS` is the allowlisted build option at
+`src/send_pipeline.zig:72`, four by default and eight experimental only
+(ADR-0026). Issue #72's eligibility predicate and its `zerocopy` / `no_slot`
+accounting now live at `src/send_pipeline.zig:280` and `:355-359`, with the
+payload length prepared on the send SQE; the ENOMEM backoff remains outside
+the predicate. Every figure in the original tables and bullets is
 quoted from `2026-09-04b-linode/tw-bulk.log`'s `AGG RESULTEFF` lines and
 `tw-bulk-full.log`'s per-round `RESULT`, `RESULTEFF` and `ops` lines, and
 `tw-rr256.log`; the ratios (mean send, partial and copied shares, per-round
