@@ -275,6 +275,14 @@ pub const TestWorker = struct {
     }
 };
 
+test "a test worker releases its own eventfd as well as the worker's descriptors" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    const fds = [_]sys.fd_t{ t.w.wake_fd, t.w.ring.fd, t.w.listeners[0].fd };
+    t.deinit();
+    for (fds) |fd| try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+}
+
 // What a test reads in place is what the kernel runs. A NOP read before
 // submission completes under the user_data the read reported. A real
 // receive fills the buffer `nextFill` named, as `arrive` assumes. Once that
