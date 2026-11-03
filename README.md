@@ -46,7 +46,10 @@ Tagged releases are x86_64-linux archives on the repository's GitHub releases;
 [`docs/releases/`](docs/releases/) has each version's notes and how a release
 is cut.
 
-`zig build test` runs the unit tests.
+`zig build test` runs the unit tests. The relay's own (`relay:` in `src/tcp.zig`)
+build their worker through `init`, feed it completions, and read back the entries
+it queues on its ring and the buffers it gives back (`src/test_worker.zig`). They
+run in every build, with or without evidence capture.
 
 While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
 the eight Linux test artifacts compiled in Debug and rebuilds on each save. Those are
@@ -66,15 +69,23 @@ adding `--watch` repeats that on each save.
 ### Shared-nothing workers
 
 The worker lifecycle owner is `Workers` in `src/workers.zig`:
-`Workers.start` returns after readiness and configured steering. A worker
-whose `init` fails has its listening sockets closed as soon as the readiness
-barrier settles, so a partial start serves from running workers only. On
-error, `start` stops, joins and releases everything it started; a rejection
-after readiness, such as an unmet steering precondition, drains live workers
-as a shutdown does. Shutdown calls `stopAndJoin`, then main joins its
-auxiliary threads, then `finish` releases worker ownership. The borrowed
-`Shared` and stats remain main-owned through that sequence; main also
-retains signals and auxiliaries. Lifecycle tests exercise the same
+`Workers.start` returns after readiness and configured steering. Each worker
+releases its ring, its memory and its listening sockets on its own thread
+only after a drained event-loop return or an `init` failure. A worker whose
+`init` fails closes its listening sockets before it reports the failure, so
+a partial start serves from running workers only. On error, `start` stops and
+joins everything it started; a rejection after readiness, such as an unmet
+steering precondition, drains usable workers as a shutdown does. Shutdown
+calls `stopAndJoin`, which returns once every worker has stopped, then main
+joins its auxiliary threads, then `finish` closes the owner's eventfds and
+releases the owner's arrays and handle. The fatal-ring exception is bounded
+to process shutdown: the worker requests shared stop, synchronously shuts down
+and closes its listeners, and retains its ring and all worker backing until
+process exit, without claiming a completed drain. Pending eventfd reads use
+that retained listener mapping, not owner records, so `finish` may release all
+owner arrays but never cleans up retained worker resources from the owner
+task. The borrowed `Shared` and stats remain main-owned through that sequence;
+main also retains signals and auxiliaries. Lifecycle tests exercise the same
 `start`/`stopAndJoin`/`finish` seam.
 
 One thread per CPU, pinned, each owning:
@@ -111,9 +122,16 @@ processing out of IPI/softirq context and into the worker's own
 It also means the ring must be created by the thread that will submit to it,
 so each worker builds its own ring (and all of its memory, for NUMA
 first-touch locality) on its own thread. The kernel also refuses
-`io_uring_register` on the ring from any other thread, so the owner, which
-releases workers from the main thread, never unregisters anything: closing a
-worker's ring releases what the worker registered on it. Both flags are core kernel features:
+`io_uring_register` on the ring from any other thread, so each worker
+releases its ring there too after initialization failure or a drained return:
+it unregisters its provided-buffer ring, then closes the ring, which releases
+anything else registered on it. A fatal ring return instead withdraws listeners
+and retains the ring and worker backing until process exit (ADR-0003, Issue
+124 review fix). Ordinary in-flight sends and receives may still access payload
+virtual addresses: registering the provided-buffer ring does not pin the
+payload arena, and closing a ring alone does not prove quiescence. This is a
+shutdown-only lifetime exception, not a cancellation shortcut or completed
+drain. Both flags are core kernel features:
 before any worker starts, zl4 checks that the kernel accepts them and refuses
 to start if it does not (see *Kernel requirements*).
 
@@ -157,9 +175,12 @@ Two independent mechanisms, both necessary:
   slow zero-copy receiver hold 5x what the bound admitted. One slow
   destination cannot pin the worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
-  with `ENOBUFS`. Those connections are parked on an intrusive list and
-  re-armed the moment buffers are published back to the ring, which happens
-  once per event-loop iteration rather than once per buffer.
+  with `ENOBUFS`, and a receive submitted into the empty ring fails the same
+  way at once. So a receive due while every buffer is held, a TCP
+  connection's or a UDP session's or listener's, is parked on an intrusive
+  list instead. Buffers are published back to the ring once per event-loop
+  iteration rather than once per buffer, and the first publish that leaves
+  an eighth of the ring free re-arms everything parked (#28, #125).
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
@@ -200,18 +221,24 @@ holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
 entirely if the worker finishes draining before io_uring issues it.
 
-One step makes every submission that names a connection or session: it
-stamps the `user_data` and takes the reference together, and dispatch drops
-the reference only after the completion's handler returns, so nothing a
-handler does can free the object under it. **When the ring refuses a
-submission made for a connection or session, the next tick asks again.** If
-the ring is still full after the worker has submitted (`zl4_sq_full`), the
-object is marked, and the next tick asks for whatever its state still asks
-for: a connect, a receive, a send, a cancel or a close. A datagram is the
-exception: it is dropped rather than held. A descriptor whose close was
-refused stays with its object until a close is accepted: closing it
-synchronously at that moment, with the ring full of entries not yet
-submitted, could free a number one of them still names.
+One submission owner stamps the `user_data` and takes a reference only when
+an operation naming a connection or session is successfully queued. Dispatch
+validates the object's generation/free state, invokes its handler while that
+reference still holds it, drops exactly once on the final completion, then
+checks whether it can be freed. Multishot `MORE` and an owed zero-copy
+notification keep the reference; handlers change state, not reference counts.
+**When the ring refuses object work, the next tick asks again** for whatever
+its state still needs: connect, receive, send, cancel or close. A refused
+connect keeps its chosen backend and socket, and its linked deadline is
+reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
+counted, not retained for retry. A refused close leaves descriptor ownership
+with the object; a refused cancel leaves cancellation debt. Recovery can take
+multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
+The worker re-arms tick/wake controls before entering the ring, does not block
+waiting for completions while a required control is missing, and checks stop
+on every run lap. Receive retirement retains in-flight cancellation state
+until the final CQE without re-arming; buffer headroom still wakes parked
+receives only through a flush (ADR-0006).
 
 ### UDP
 
@@ -297,6 +324,10 @@ At startup, before any worker exists, zl4 checks what the kernel's io_uring can
 do; it does not read the version string. It sets up a ring with the flags every
 worker ring uses, lists the opcodes, and submits one NOP and waits for it, so a
 policy that refuses `io_uring_enter` or `io_uring_register` is caught there too.
+On the same ring it checks each optional kernel feature a knob turns on: the
+opcodes for `zerocopy_min`, the setup's feature bit for `recv_bundle`, and for
+`napi_busy_poll` a registration with the settings every worker will use. The
+workers rely on that check and do not repeat it.
 
 - If a core kernel feature is missing, or io_uring is refused, zl4 refuses to
   start and says which one, with the errno and the fix.
@@ -653,14 +684,14 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 |---|---|
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
-| `zl4_buf_exhausted` | Receives parked for want of a buffer. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. Under sustained exhaustion the re-arm loop also inflates it (issue #28). |
+| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for the ring to have headroom rather than failing again (#28, #125). |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, no session, backlogged, or lost to a signal on send. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
-| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. A refused connect, receive, send, cancel or close for a connection or session is retried at the next tick, so this counts stalls of up to a tick, not lost connections; a refused datagram is dropped and counted in `zl4_udp_dropped`. |
+| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |

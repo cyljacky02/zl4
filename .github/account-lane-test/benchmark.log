@@ -1,0 +1,43 @@
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
+1/41 bench.test.latency samples retain u64 values and report overflow...OK
+2/41 bench.test.portable request evidence regressions...OK
+3/41 bench.test.steady timing and accounting precede writable readiness...OK
+4/41 bench.test.ordinary rr options never arm verification...OK
+5/41 bench.test.verification is armed only by the complete explicit option set...OK
+6/41 bench.test.admission assigns wire identity and fills the payload once per request...OK
+7/41 bench.test.unarmed admission leaves the verifier and identity untouched...OK
+8/41 bench.test.linux: a correct echo completes only once every byte is verified...OK
+9/41 bench.test.linux: a corrupt echo is a mismatch at its offset and never a completion...OK
+10/41 bench.test.linux: bytes beyond the response are excess whether they arrive with it or are already queued...OK
+11/41 bench.test.linux: peer EOF truncates the response and a clean close after completion is not a failure...OK
+12/41 bench.test.linux: a stale prior echo is rejected by the new request identity...OK
+13/41 bench.test.evidence rearm errors terminate the request instead of silently waiting...OK
+14/41 bench.test.slow completion clusters use a transitive 100ms gap...OK
+15/41 request_evidence.test.admission cutoff drains an active request instead of clipping it early...OK
+16/41 request_evidence.test.drain keeps independent deadlines and prefers observed terminal outcomes...OK
+17/41 request_evidence.test.deadline waits do not oversleep intentionally or underflow when overdue...OK
+18/41 request_evidence.test.drain footer cannot claim completeness after an early outstanding result...OK
+19/41 request_evidence.test.late exact completion and failure survive run cutoff...OK
+20/41 request_evidence.test.64 byte completion boundary differs from outstanding deadline...OK
+21/41 request_evidence.test.an early 64 byte failure violates the completion objective...OK
+22/41 request_evidence.test.contract sizes clip measurement at deadline but retain exact late results above u32...OK
+23/41 request_evidence.test.run cutoff rejects new requests without IDs and shutdown uses actual lower bound...OK
+24/41 request_evidence.test.request lifecycle is unique and overflow does not lose terminal accounting...OK
+25/41 request_evidence.test.disabled trace does no lifecycle or writer work...OK
+26/41 request_evidence.test.timestamp and counter overflow return errors without starting a request...OK
+27/41 request_evidence.test.checked output retries interruptions and short writes and rejects zero and errors...OK
+28/41 request_evidence.test.serialization keeps health unobserved and requires checked records and terminal flush...OK
+29/41 request_evidence.test.unarmed output is version 2 and carries no verification vocabulary...OK
+30/41 request_evidence.test.armed completion requires the whole response verified...OK
+31/41 request_evidence.test.corruption truncation and excess are retained failures and never completions...OK
+32/41 request_evidence.test.armed output survives every required size and reports overflow with terminal integrity totals...OK
+33/41 request_payload.test.block layout pins every field, endianness and the absolute offset...OK
+34/41 request_payload.test.run identifiers are exactly 32 hexadecimal digits and round-trip...OK
+35/41 request_payload.test.every required validation size fills whole blocks with advancing offsets...OK
+36/41 request_payload.test.fragmented reads verify at the running offset across block and field boundaries...OK
+37/41 request_payload.test.first, middle and final byte corruption is a mismatch at its exact offset...OK
+38/41 request_payload.test.stale, foreign and misframed echoes are mismatches...OK
+39/41 request_payload.test.a truncated response is incomplete, never complete...OK
+40/41 request_payload.test.bytes beyond the expected length are excess and are never accepted...OK
+41/41 request_payload.test.verification is deterministic across identical inputs and reset clears state...OK
+All 41 tests passed.
