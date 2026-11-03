@@ -137,6 +137,9 @@ pub const Listener = struct {
     sel: upstream.Selector = .{},
     fd: sys.fd_t = -1,
     armed: bool = false,
+    /// The first listener also backs the worker's eventfd read. Unlike the
+    /// owner-allocated Worker record, this mapping survives fatal retention.
+    wake_buf: u64 = 0,
     /// TCP only: when accept on this listener ran out of descriptors, files or
     /// kernel memory, until a tick finds it armed again; null otherwise. One
     /// warning per episode, however many ticks it lasts (#117).
@@ -210,7 +213,6 @@ pub const Worker = struct {
     /// main thread, `stopAndJoin` posts to it, and `Workers.finish` closes it
     /// once the worker is joined.
     wake_fd: sys.fd_t = -1,
-    wake_buf: u64 = 0,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
 
     /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
@@ -563,10 +565,30 @@ pub const Worker = struct {
         return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
+    /// Full cleanup is safe only after initialization failed or run drained.
+    /// A ring failure does not establish that in-flight I/O has stopped.
+    pub const RunEnd = enum { drained, ring_unusable };
+
+    /// Withdraw listeners after `run` requested process stop on an unusable
+    /// ring. Do not unregister, close the ring, or release any worker backing:
+    /// ordinary sends/receives can still access payload virtual addresses;
+    /// registering the provided-buffer ring does not pin the payload arena.
+    /// Ring close alone is not quiescence, nor can zero-copy notifications be
+    /// synchronously cancelled as a shortcut. Retain everything until process
+    /// exit; no callbacks or further ring operations run on this worker.
+    pub fn retainAfterRingFailure(self: *Worker) void {
+        for (self.listeners) |*l| {
+            if (l.fd < 0) continue;
+            _ = linux.shutdown(l.fd, SHUT_RDWR);
+            sys.closeFd(l.fd);
+            l.fd = -1;
+        }
+    }
+
     /// Release what `init` made, on this worker's own thread: all of it once
-    /// `run` has returned, or whatever `init` made before it failed, each step
-    /// skipping what was never made. `workerMain` calls it either way, before
-    /// the owner can see the outcome, and exports the evidence trace itself.
+    /// `run` returned `.drained`, or whatever `init` made before it failed,
+    /// skipping what was never made. Never call after `.ring_unusable`.
+    /// `workerMain` exports the evidence trace itself.
     /// The eventfd is not released here: `prepare` made it for the owner.
     ///
     /// The buffer ring is unregistered while its ring is still open, by this
@@ -574,8 +596,7 @@ pub const Worker = struct {
     /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
     /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
-        // Drain has closed these already, unless `run` stopped on a ring it
-        // could no longer use, or never ran.
+        // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
             l.fd = -1;
@@ -745,7 +766,7 @@ pub const Worker = struct {
 
     fn armWake(self: *Worker) void {
         const s = self.sqe() orelse return;
-        const buf: []u8 = std.mem.asBytes(&self.wake_buf);
+        const buf: []u8 = std.mem.asBytes(&self.listeners[0].wake_buf);
         s.prep_read(self.wake_fd, buf, 0);
         s.user_data = (UD{ .op = .wake }).pack();
     }
@@ -806,7 +827,7 @@ pub const Worker = struct {
     // main loop
     // -----------------------------------------------------------------------
 
-    pub fn run(self: *Worker) void {
+    pub fn run(self: *Worker) RunEnd {
         var cqes: [CQE_BATCH]linux.io_uring_cqe = undefined;
 
         for (self.listeners, 0..) |_, i| self.armListener(@intCast(i));
@@ -828,7 +849,7 @@ pub const Worker = struct {
                     if (enter_errors > 64) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
                         self.shared.stop.store(true, .release);
-                        return;
+                        return .ring_unusable;
                     }
                     sys.sleepMs(5);
                 },
@@ -868,6 +889,7 @@ pub const Worker = struct {
         }
 
         _ = self.ring.submit() catch {};
+        return .drained;
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every

@@ -3,8 +3,9 @@
 //! Shared configuration, backend state, counters and the stop flag are borrowed
 //! until finish and until main has joined its auxiliary threads. Worker records
 //! never move after spawning. Each worker creates its ring and every allocation
-//! it touches on its own thread, and releases them there too; the owner keeps
-//! only what it made before the handover. No relay behavior lives here.
+//! it touches on its own thread, and normally releases them there too. An
+//! unusable ring instead retains its backing until process exit. The owner
+//! keeps only what it made before handover. No relay behavior lives here.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -29,6 +30,7 @@ pub const Workers = struct {
     const WorkerThread = struct {
         worker: wrk.Worker,
         thread: std.Thread = undefined,
+        end: wrk.Worker.RunEnd = .drained,
     };
 
     /// Core kernel features must already be checked (`sys.checkKernel`,
@@ -36,10 +38,11 @@ pub const Workers = struct {
     /// blocked, all before any thread exists. Success means every started
     /// worker has crossed the readiness barrier and configured steering is
     /// attached; outside evidence builds that includes a partial start, where
-    /// at least one worker runs. On error everything started is stopped,
-    /// joined and released: a rejection after readiness drains live workers as
-    /// a shutdown does, so connections that already arrived get up to
-    /// `drain_timeout` to finish before the error returns.
+    /// at least one worker runs. On error everything started is stopped and
+    /// joined; initialized workers release on drained return only, retaining
+    /// backing until process exit on ring failure. A rejection after readiness
+    /// drains usable workers as a shutdown does, so connections that already
+    /// arrived get up to `drain_timeout` to finish before the error returns.
     pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
         const nworkers = shared.cfg.workers;
         if (nworkers > max_workers) return error.TooManyWorkers;
@@ -99,7 +102,7 @@ pub const Workers = struct {
                 break;
             };
             if (i == 0 and steer_fds.len > 0) @memcpy(steer_fds, self.listener_fds[0..nlisteners]);
-            t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&t.worker}) catch |e| {
+            t.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{t}) catch |e| {
                 sys.err("worker {d} thread spawn failed: {s}", .{ i, @errorName(e) });
                 // This worker is not in threads[0..started], so `finish` will
                 // never release it: release what prepare bound here, or the
@@ -208,9 +211,9 @@ pub const Workers = struct {
 
     /// Signal the same stop flag auxiliary threads observe, wake every spawned
     /// worker, and join it. Repeatable while the owned handle remains valid.
-    /// This preserves the worker's existing graceful-drain behavior. Each
-    /// worker has released what its `init` made, on its own thread, before
-    /// its join returns.
+    /// This preserves graceful drain on usable rings. Before join returns,
+    /// each worker either released what `init` made on its own thread or
+    /// withdrew listeners and retained backing after a fatal ring failure.
     pub fn stopAndJoin(self: *Workers) void {
         if (self.joined) return;
         self.shared.stop.store(true, .release);
@@ -219,10 +222,12 @@ pub const Workers = struct {
         self.joined = true;
     }
 
-    /// Consume the handle, after main has joined auxiliary borrowers. Each
-    /// worker released what its `init` made, on its own thread, before it was
-    /// joined, so what is left is what the owner made: each worker's eventfd,
-    /// and the owner's own arrays. Completion reporting remains main's concern.
+    /// Consume the handle, after main has joined auxiliary borrowers. Never
+    /// clean up a worker's ring or backing here: usable workers released it
+    /// before join; unusable rings retain it until process exit. Close the
+    /// owner's eventfds and free its arrays and handle. Pending wake reads
+    /// target the retained listener mapping, not these owner-allocated records.
+    /// Completion reporting remains main's concern.
     pub fn finish(self: *Workers) Completion {
         self.stopAndJoin();
         var completion = Completion{};
@@ -238,11 +243,12 @@ pub const Workers = struct {
     }
 };
 
-/// A worker's thread. Whether `init` failed or `run` returned, the worker
-/// releases what `init` made here, on its own thread, through `Worker.deinit`:
-/// a failed worker before it publishes the failure, a stopped one before its
-/// thread is joined. The evidence trace is exported as the thread ends.
-fn workerMain(w: *wrk.Worker) void {
+/// A worker releases initialization failures and drained runs on its own
+/// thread. A fatal ring return only withdraws listeners, retaining all backing
+/// until process exit. The terminal evidence is recorded exactly as before;
+/// the trace is exported as the thread ends, with no later worker callbacks.
+fn workerMain(t: *Workers.WorkerThread) void {
+    const w = &t.worker;
     defer if (wrk.evidence_enabled) w.trace.finish();
     w.init() catch |e| {
         sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });
@@ -258,9 +264,12 @@ fn workerMain(w: *wrk.Worker) void {
     };
     _ = w.recordEvidence(.{ .kind = .worker_ready });
     w.ready.store(1, .release);
-    w.run();
+    t.end = w.run();
     w.recordTerminal(.worker_stopped);
-    w.deinit();
+    switch (t.end) {
+        .drained => w.deinit(),
+        .ring_unusable => w.retainAfterRingFailure(),
+    }
 }
 
 /// Warn when this host has been doing its receive processing somewhere other
@@ -610,6 +619,105 @@ fn usableWorkersReleaseOwnership() !void {
 
 test "worker ownership survives repeated shutdown and auxiliary borrowers" {
     try inChild(usableWorkersReleaseOwnership);
+}
+
+fn expectBackingMapped(memory: []const u8) !void {
+    try std.testing.expect(memory.len > 0);
+    var resident: [1]u8 = undefined;
+    const first = std.mem.alignBackward(usize, @intFromPtr(memory.ptr), sys.page_size);
+    const last = std.mem.alignBackward(usize, @intFromPtr(memory.ptr) + memory.len - 1, sys.page_size);
+    for ([_]usize{ first, last }) |address| {
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mincore(@ptrFromInt(address), sys.page_size, &resident)));
+    }
+}
+
+fn fatalRingRetainsInFlightBacking() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // One page of provided-buffer descriptors, not registered payload pages:
+    // keep the existing fixture's small ring compatible with 8-MiB memlock.
+    fixture.listeners[0].proto = .udp;
+    // Freeing this allocator after finish must not release any kernel-facing
+    // backing, even the pending eventfd read's payload (main uses an arena).
+    var owner = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var owner_released = false;
+    defer if (!owner_released) owner.deinit();
+    const owned = try Workers.start(owner.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const w = &owned.threads[0].worker;
+    const stats = &fixture.stats[0];
+    const submitted_by = sys.nowMs() + 5_000;
+    while (stats.loop_iterations.get() < 2 and sys.nowMs() < submitted_by) sys.sleepMs(1);
+    // The first enter submitted the multishot provided-buffer UDP receive
+    // and returned before the second iteration incremented this counter.
+    try std.testing.expect(stats.loop_iterations.get() >= 2);
+    try std.testing.expect(!fixture.stop.load(.acquire));
+    const arena = w.br.arena; // Immutable after the readiness barrier.
+    const queue = w.ring.sq.mmap;
+    const sqes = w.ring.sq.mmap_sqes;
+    const listener_fd = w.listeners[0].fd;
+    const wake_fd = w.wake_fd;
+    const ring_fd = w.ring.fd;
+    const listener_memory = w.listeners_mem;
+    const wake_memory = std.mem.asBytes(&w.listeners[0].wake_buf);
+    const loops_before = stats.loop_iterations.get();
+
+    const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    const filter = [_]Filter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.io_uring_enter)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.AGAIN)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = Program{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    // TSYNC reaches the already-running worker. A positive TID is failure,
+    // despite errno() reporting SUCCESS: require the raw return to be zero.
+    try std.testing.expectEqual(@as(usize, 0), linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, linux.SECCOMP.FILTER_FLAG.TSYNC, &program));
+    const stopped_by = sys.nowMs() + 5_000;
+    while (!fixture.stop.load(.acquire) and sys.nowMs() < stopped_by) sys.sleepMs(1);
+    // Prove the fault, not owner shutdown, set stop. Only now may we join.
+    try std.testing.expect(fixture.stop.load(.acquire));
+    owned.stopAndJoin();
+    try std.testing.expectEqual(wrk.Worker.RunEnd.ring_unusable, owned.threads[0].end);
+    // The first refusal may be in the iteration already counted above.
+    try std.testing.expect(stats.loop_iterations.get() >= loops_before + 64);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(listener_fd, linux.F.GETFD, 0)));
+    try std.testing.expectEqual(arena.len, w.br.arena.len);
+    try std.testing.expectEqual(arena.ptr, w.br.arena.ptr);
+    try std.testing.expect(w.br.meta.len > 0);
+    try std.testing.expect(w.listeners_mem.len > 0);
+    try std.testing.expect(w.sessions.mem.len > 0);
+    try std.testing.expect(w.sess_wheel.mem.len > 0);
+    try std.testing.expect(w.buckets_mem.len > 0);
+    try expectBackingMapped(arena);
+    try expectBackingMapped(queue);
+    try expectBackingMapped(sqes);
+    const completion = owned.finish();
+    finished = true;
+    owner.deinit();
+    owner_released = true;
+    try std.testing.expect(!completion.evidence_incomplete);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(wake_fd, linux.F.GETFD, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(ring_fd, linux.F.GETFD, 0)));
+    // No dereference of the consumed owner or worker records after finish.
+    // mincore checks mappings, not a reproduction of actual data corruption.
+    try expectBackingMapped(arena);
+    try expectBackingMapped(queue);
+    try expectBackingMapped(sqes);
+    try expectBackingMapped(listener_memory);
+    try expectBackingMapped(wake_memory);
+    // inChild exits immediately, reclaiming this shutdown-only retention.
+}
+
+test "fatal ring shutdown retains in-flight backing through owner finish" {
+    try inChild(fatalRingRetainsInFlightBacking);
 }
 
 /// The owner thread's trapped `io_uring_register` calls; see below.
