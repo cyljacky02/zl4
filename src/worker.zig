@@ -2530,11 +2530,20 @@ test "a refused wake re-arm still observes shutdown and does not duplicate a que
             const tail = w.ring.sq.sqe_tail;
             w.armWake();
             try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
-            // A failed eventfd read is still a completion. stop is also
-            // checked directly on every run lap, before any blocking wait.
+        }
+    }.scenario);
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.ringRefuses();
+            w.armWake();
+            try std.testing.expect(!w.wake_armed);
+            // Do not enable this ring: no successful wake, BADF completion,
+            // or forged CQE can rescue a missing per-lap stop observation.
             fx.stop.store(true, .release);
             try std.testing.expectEqual(Worker.RunEnd.drained, w.run());
             try std.testing.expect(w.draining);
+            try std.testing.expect(!w.wake_armed);
         }
     }.scenario);
 }
@@ -2626,6 +2635,8 @@ const Fixture = struct {
         try fx.w.sessions.init(2);
         errdefer fx.w.sessions.deinit();
         fx.w.now = sys.nowMs();
+        fx.w.wake_fd = try sys.eventFd();
+        errdefer sys.closeFd(fx.w.wake_fd);
         try fx.w.conn_wheel.init(64, fx.cfg.tick_ms, fx.w.now);
         errdefer fx.w.conn_wheel.deinit();
         try fx.w.sess_wheel.init(64, fx.cfg.tick_ms, fx.w.now);
