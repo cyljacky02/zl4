@@ -137,6 +137,9 @@ pub const Listener = struct {
     sel: upstream.Selector = .{},
     fd: sys.fd_t = -1,
     armed: bool = false,
+    /// The first listener also backs the worker's eventfd read. Unlike the
+    /// owner-allocated Worker record, this mapping survives fatal retention.
+    wake_buf: u64 = 0,
     /// TCP only: when accept on this listener ran out of descriptors, files or
     /// kernel memory, until a tick finds it armed again; null otherwise. One
     /// warning per episode, however many ticks it lasts (#117).
@@ -168,7 +171,9 @@ pub const Worker = struct {
     stats: *metrics.Stats,
     trace: if (evidence_enabled) evidence_linux.Trace else void = if (evidence_enabled) .{} else {},
 
-    ring: linux.IoUring = undefined,
+    /// Its `fd` stays -1 until `init` sets the ring up, which is how `deinit`
+    /// tells a ring that was never made.
+    ring: linux.IoUring = .{ .sq = undefined, .cq = undefined, .flags = 0, .features = 0 },
     /// `io_uring_params.features` as reported at ring setup; consulted for
     /// opt-in knobs that need a capability the kernel must confirm.
     features: u32 = 0,
@@ -194,17 +199,20 @@ pub const Worker = struct {
 
     listeners: []Listener = &.{},
     listeners_mem: []align(sys.page_size) u8 = &.{},
-    /// Listening sockets bound by `prepare` on the main thread, handed to
-    /// `init` here. Each entry is moved into its `Listener.fd` and reset to
-    /// -1, so ownership afterwards sits where it always did; anything still
-    /// set belongs to a worker that never finished starting, and `deinit`
-    /// closes it.
+    /// The row of listening sockets `prepare` binds on the main thread, which
+    /// serves only to hand them over: before anything that can fail, `init`
+    /// moves each socket into its `Listener.fd` and leaves -1 here, so from
+    /// then on a socket's one home is its `Listener`. Anything still set
+    /// belongs to a worker whose thread never started, and the owner's
+    /// `closePrepared` closes it.
     listener_fds: []sys.fd_t = &.{},
 
     rng: pool.Rng = undefined,
     now: u64 = 0,
+    /// The owner's, for the worker's whole life: `prepare` makes it on the
+    /// main thread, `stopAndJoin` posts to it, and `Workers.finish` closes it
+    /// once the worker is joined.
     wake_fd: sys.fd_t = -1,
-    wake_buf: u64 = 0,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
 
     /// Receivers parked on buffer exhaustion, keyed by (conn_idx << 1 | dir).
@@ -230,7 +238,9 @@ pub const Worker = struct {
     has_udp: bool = false,
     draining: bool = false,
     drain_deadline: u64 = 0,
-    /// Set by the worker thread once `init` has run (or failed).
+    /// Published by the worker thread once `init` has settled: 1 when it
+    /// succeeded, 2 when it failed, and then only once `deinit` has run, so
+    /// the worker's listening sockets are already closed.
     ready: std.atomic.Value(u8) = .init(0),
     /// Set by `init` to whether this worker's pin to `cpu` succeeded. Only
     /// meaningful once `ready` has been observed, and only consulted when
@@ -292,13 +302,18 @@ pub const Worker = struct {
         }
     }
 
-    /// Undo `prepare` for a worker whose thread never started. Safe to call
-    /// twice, and safe after `init` has taken the descriptors.
+    /// Undo `prepare` for a worker whose thread never started: close its
+    /// eventfd and the sockets in its row. Safe to call twice.
     pub fn closePrepared(self: *Worker) void {
         if (self.wake_fd >= 0) {
             sys.closeFd(self.wake_fd);
             self.wake_fd = -1;
         }
+        self.closeRow();
+    }
+
+    /// Close every socket still in the row, leaving -1 behind.
+    fn closeRow(self: *Worker) void {
         for (self.listener_fds) |*fd| {
             if (fd.* >= 0) sys.closeFd(fd.*);
             fd.* = -1;
@@ -308,7 +323,8 @@ pub const Worker = struct {
     /// Called on the worker's own thread. IORING_SETUP_SINGLE_ISSUER binds the
     /// ring to the task that created it, and DEFER_TASKRUN requires the waiter
     /// to be that same task — so the ring, and every allocation it will touch,
-    /// is set up here rather than by the parent.
+    /// is set up here rather than by the parent. On error, what `init` made
+    /// stays with the worker, for `deinit` to release on this same thread.
     pub fn init(self: *Worker) !void {
         const cfg = self.shared.cfg;
         // Recorded, not just attempted. `reuseport_steer` needs worker i to be
@@ -316,8 +332,12 @@ pub const Worker = struct {
         // see `sys.pinToCpu`. `Workers` reads this after the readiness barrier and
         // refuses to attach a steering program if any worker did not land.
         if (cfg.affinity) self.pinned.store(@intFromBool(sys.pinToCpu(self.cpu)), .release);
+        // Before anything else can fail: from here on, `deinit` finds every
+        // socket in its `Listener`.
+        try self.takeListeners();
         // Pre-fault evidence on the assigned CPU, just like the receive arena.
-        // `workerMain` (workers.zig) exports it even when a later step fails.
+        // `workerMain` (workers.zig) exports it even when a later step fails;
+        // a failure in `takeListeners`, before it, leaves no artifact.
         if (comptime evidence_enabled) {
             self.trace = try evidence_linux.Trace.init(self.shared.evidence_dir.?, self.id, evidence_capacity);
             self.trace.recorder.run_id = self.shared.run_id;
@@ -328,7 +348,6 @@ pub const Worker = struct {
         }
 
         try self.initRing();
-        errdefer self.ring.deinit();
         // Opt-in, so a kernel that cannot do it is a startup failure rather
         // than a fallback: a knob that silently did not apply would make two
         // runs of the same configuration read as a measured difference.
@@ -364,7 +383,6 @@ pub const Worker = struct {
         }
 
         try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers), cfg.buffer_size);
-        errdefer self.br.deinit();
 
         const per_worker = perWorkerCap(cfg);
         if (self.has_tcp) {
@@ -383,6 +401,20 @@ pub const Worker = struct {
             self.bucket_mask = nbuckets - 1;
         }
 
+        for (self.listeners) |*l| try l.sel.init(l.group);
+
+        self.rng = pool.Rng.init(@as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ sys.nowMs());
+        self.now = sys.nowMs();
+    }
+
+    /// The handover, which `init` makes once pinned and before anything that
+    /// can fail: each socket `prepare` bound moves out of the owner's row into
+    /// its `Listener`, and drain or `deinit` closes it there. Once the
+    /// `Listener` array exists nothing here can fail; if it cannot be made,
+    /// the sockets are closed in the row instead.
+    fn takeListeners(self: *Worker) !void {
+        const cfg = self.shared.cfg;
+        errdefer self.closeRow();
         // The descriptors come from `prepare`, on another thread, so the
         // contract is worth enforcing rather than assuming: ReleaseFast drops
         // bounds checks, and an unprepared worker would otherwise read past
@@ -394,19 +426,12 @@ pub const Worker = struct {
         self.listeners = lp[0..cfg.listeners.len];
 
         // `mapAnon` returns zeroed pages, and a zeroed Listener has fd 0 — a
-        // real descriptor, not the -1 the field defaults to. Give every entry
-        // its defaults before anything below can fail, so an error partway
-        // through cannot leave `deinit` closing stdin.
-        for (self.listeners, 0..) |*l, i| {
-            l.* = .{ .cfg = &cfg.listeners[i], .group = &self.shared.groups[i] };
-        }
-
+        // real descriptor, not the -1 the field defaults to. Each entry gets
+        // its defaults and its socket together, so `deinit` never closes
+        // stdin.
         for (cfg.listeners, 0..) |*lc, i| {
             const l = &self.listeners[i];
-            try l.sel.init(l.group);
-            // Bound by `prepare` on the main thread. Take ownership, so drain
-            // and deinit keep releasing it through `Listener.fd` as before.
-            l.fd = self.listener_fds[i];
+            l.* = .{ .cfg = lc, .group = &self.shared.groups[i], .fd = self.listener_fds[i] };
             self.listener_fds[i] = -1;
             l.local = sys.localAddr(l.fd) catch lc.addr;
             l.needs_peer = lc.proxy_protocol != .none or lc.balance == .hash;
@@ -421,9 +446,6 @@ pub const Worker = struct {
                 .flags = 0,
             };
         }
-
-        self.rng = pool.Rng.init(@as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ sys.nowMs());
-        self.now = sys.nowMs();
     }
 
     fn initRing(self: *Worker) !void {
@@ -543,52 +565,56 @@ pub const Worker = struct {
         return .{ .fd = fd, .sq = sq, .cq = cq, .flags = p.flags, .features = p.features };
     }
 
-    /// The owner releases a live worker here, on the main thread, after joining
-    /// it. The main thread is not the ring's submitter, and the kernel refuses
-    /// `io_uring_register` on a SINGLE_ISSUER ring from any other task, so
-    /// nothing here unregisters (Issue 118). Closing the ring releases what
-    /// the worker registered on it, the buffer ring and NAPI included, and the
-    /// buffer ring's memory is unmapped after that.
+    /// Full cleanup is safe only after initialization failed or run drained.
+    /// A ring failure does not establish that in-flight I/O has stopped.
+    pub const RunEnd = enum { drained, ring_unusable };
+
+    /// Withdraw listeners after `run` requested process stop on an unusable
+    /// ring. Do not unregister, close the ring, or release any worker backing:
+    /// ordinary sends/receives can still access payload virtual addresses;
+    /// registering the provided-buffer ring does not pin the payload arena.
+    /// Ring close alone is not quiescence, nor can zero-copy notifications be
+    /// synchronously cancelled as a shortcut. Retain everything until process
+    /// exit; no callbacks or further ring operations run on this worker.
+    pub fn retainAfterRingFailure(self: *Worker) void {
+        for (self.listeners) |*l| {
+            if (l.fd < 0) continue;
+            _ = linux.shutdown(l.fd, SHUT_RDWR);
+            sys.closeFd(l.fd);
+            l.fd = -1;
+        }
+    }
+
+    /// Release what `init` made, on this worker's own thread: all of it once
+    /// `run` returned `.drained`, or whatever `init` made before it failed,
+    /// skipping what was never made. Never call after `.ring_unusable`.
+    /// `workerMain` exports the evidence trace itself.
+    /// The eventfd is not released here: `prepare` made it for the owner.
+    ///
+    /// The buffer ring is unregistered while its ring is still open, by this
+    /// thread: a SINGLE_ISSUER ring refuses `io_uring_register` from any other
+    /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
+    /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
-        self.deinitResources();
-        self.ring.deinit();
-        self.br.deinitAfterRingClose();
-    }
-
-    /// After a failed init, its errdefers have already unwound the ring and
-    /// completed buffer ring. The owner calls this only after joining the
-    /// worker; never touch an absent or already-deinitialized IoUring here.
-    pub fn deinitFailedInit(self: *Worker) void {
-        self.deinitResources();
-    }
-
-    /// Close every listening socket this worker still holds, wherever `init`
-    /// left it: moved into its `Listener`, or still in the row `prepare`
-    /// filled because `init` failed or never ran. Leaves -1 behind, so it is
-    /// safe to call again. The owner calls it for a worker whose `init`
-    /// failed, once that is observed, to take the sockets out of service.
-    pub fn closeListeners(self: *Worker) void {
+        // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
             l.fd = -1;
+            l.sel.deinit();
         }
-        for (self.listener_fds) |*fd| {
-            if (fd.* >= 0) sys.closeFd(fd.*);
-            fd.* = -1;
-        }
-    }
-
-    fn deinitResources(self: *Worker) void {
-        self.closeListeners();
-        for (self.listeners) |*l| l.sel.deinit();
         if (self.listeners_mem.len > 0) sys.unmap(self.listeners_mem);
+        self.listeners = &.{};
+        self.listeners_mem = &.{};
         if (self.buckets_mem.len > 0) sys.unmap(self.buckets_mem);
-        if (self.wake_fd >= 0) sys.closeFd(self.wake_fd);
+        self.buckets = &.{};
+        self.buckets_mem = &.{};
         self.conns.deinit();
         self.sessions.deinit();
         self.sendctx.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
+        self.br.deinit();
+        if (self.ring.fd >= 0) self.ring.deinit();
     }
 
     fn perWorkerCap(cfg: *const config.Config) u32 {
@@ -740,7 +766,7 @@ pub const Worker = struct {
 
     fn armWake(self: *Worker) void {
         const s = self.sqe() orelse return;
-        const buf: []u8 = std.mem.asBytes(&self.wake_buf);
+        const buf: []u8 = std.mem.asBytes(&self.listeners[0].wake_buf);
         s.prep_read(self.wake_fd, buf, 0);
         s.user_data = (UD{ .op = .wake }).pack();
     }
@@ -801,7 +827,7 @@ pub const Worker = struct {
     // main loop
     // -----------------------------------------------------------------------
 
-    pub fn run(self: *Worker) void {
+    pub fn run(self: *Worker) RunEnd {
         var cqes: [CQE_BATCH]linux.io_uring_cqe = undefined;
 
         for (self.listeners, 0..) |_, i| self.armListener(@intCast(i));
@@ -823,7 +849,7 @@ pub const Worker = struct {
                     if (enter_errors > 64) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
                         self.shared.stop.store(true, .release);
-                        return;
+                        return .ring_unusable;
                     }
                     sys.sleepMs(5);
                 },
@@ -863,6 +889,7 @@ pub const Worker = struct {
         }
 
         _ = self.ring.submit() catch {};
+        return .drained;
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every

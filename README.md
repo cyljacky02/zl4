@@ -69,15 +69,23 @@ adding `--watch` repeats that on each save.
 ### Shared-nothing workers
 
 The worker lifecycle owner is `Workers` in `src/workers.zig`:
-`Workers.start` returns after readiness and configured steering. A worker
-whose `init` fails has its listening sockets closed as soon as the readiness
-barrier settles, so a partial start serves from running workers only. On
-error, `start` stops, joins and releases everything it started; a rejection
-after readiness, such as an unmet steering precondition, drains live workers
-as a shutdown does. Shutdown calls `stopAndJoin`, then main joins its
-auxiliary threads, then `finish` releases worker ownership. The borrowed
-`Shared` and stats remain main-owned through that sequence; main also
-retains signals and auxiliaries. Lifecycle tests exercise the same
+`Workers.start` returns after readiness and configured steering. Each worker
+releases its ring, its memory and its listening sockets on its own thread
+only after a drained event-loop return or an `init` failure. A worker whose
+`init` fails closes its listening sockets before it reports the failure, so
+a partial start serves from running workers only. On error, `start` stops and
+joins everything it started; a rejection after readiness, such as an unmet
+steering precondition, drains usable workers as a shutdown does. Shutdown
+calls `stopAndJoin`, which returns once every worker has stopped, then main
+joins its auxiliary threads, then `finish` closes the owner's eventfds and
+releases the owner's arrays and handle. The fatal-ring exception is bounded
+to process shutdown: the worker requests shared stop, synchronously shuts down
+and closes its listeners, and retains its ring and all worker backing until
+process exit, without claiming a completed drain. Pending eventfd reads use
+that retained listener mapping, not owner records, so `finish` may release all
+owner arrays but never cleans up retained worker resources from the owner
+task. The borrowed `Shared` and stats remain main-owned through that sequence;
+main also retains signals and auxiliaries. Lifecycle tests exercise the same
 `start`/`stopAndJoin`/`finish` seam.
 
 One thread per CPU, pinned, each owning:
@@ -114,9 +122,16 @@ processing out of IPI/softirq context and into the worker's own
 It also means the ring must be created by the thread that will submit to it,
 so each worker builds its own ring (and all of its memory, for NUMA
 first-touch locality) on its own thread. The kernel also refuses
-`io_uring_register` on the ring from any other thread, so the owner, which
-releases workers from the main thread, never unregisters anything: closing a
-worker's ring releases what the worker registered on it. Both flags are core kernel features:
+`io_uring_register` on the ring from any other thread, so each worker
+releases its ring there too after initialization failure or a drained return:
+it unregisters its provided-buffer ring, then closes the ring, which releases
+anything else registered on it. A fatal ring return instead withdraws listeners
+and retains the ring and worker backing until process exit (ADR-0003, Issue
+124 review fix). Ordinary in-flight sends and receives may still access payload
+virtual addresses: registering the provided-buffer ring does not pin the
+payload arena, and closing a ring alone does not prove quiescence. This is a
+shutdown-only lifetime exception, not a cancellation shortcut or completed
+drain. Both flags are core kernel features:
 before any worker starts, zl4 checks that the kernel accepts them and refuses
 to start if it does not (see *Kernel requirements*).
 

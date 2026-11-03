@@ -125,9 +125,10 @@ pub const TestWorker = struct {
         self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats[0] };
         try self.w.prepare(&self.listener_fds);
         self.w.init() catch |e| {
-            // `init` has unwound its ring and buffer ring; the rest is the
-            // owner's, as in `Workers.finish`.
-            self.w.deinitFailedInit();
+            // Match `workerMain`: release even a partial init on the ring's
+            // creator thread. This harness also owns what `prepare` made.
+            self.w.deinit();
+            sys.closeFd(self.w.wake_fd);
             if (wrk.evidence_enabled) self.w.trace.finish();
             return e;
         };
@@ -150,6 +151,7 @@ pub const TestWorker = struct {
             if (c.fd_u >= 0) sys.closeFd(c.fd_u);
         }
         self.w.deinit();
+        sys.closeFd(self.w.wake_fd);
         if (wrk.evidence_enabled) self.w.trace.finish();
         self.removeEvidence();
         self.cfg.deinit();
@@ -272,6 +274,14 @@ pub const TestWorker = struct {
         try std.testing.expectEqualSlices(u16, want[0..expected.len], got[0..n]);
     }
 };
+
+test "a test worker releases its own eventfd as well as the worker's descriptors" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    const fds = [_]sys.fd_t{ t.w.wake_fd, t.w.ring.fd, t.w.listeners[0].fd };
+    t.deinit();
+    for (fds) |fd| try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+}
 
 // What a test reads in place is what the kernel runs. A NOP read before
 // submission completes under the user_data the read reported. A real
