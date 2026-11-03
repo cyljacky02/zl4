@@ -1844,12 +1844,29 @@ test "relay: an end of stream half-closes the other side, and the relay closes o
     defer t.deinit();
     const r = try openRelay(&t);
 
+    // The other tests inspect queued I/O without submitting it. Half-close
+    // is synchronous, so give both relay descriptors real connected peers
+    // and observe EOF there, not just the absence of an SQE.
+    var peers: [2]sys.fd_t = .{ -1, -1 };
+    defer for (peers) |fd| sys.closeFd(fd);
+    for ([_]sys.fd_t{ r.client, r.backend }, 0..) |fd, i| {
+        var pair: [2]sys.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair)));
+        defer sys.closeFd(pair[0]);
+        peers[i] = pair[1];
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(pair[0], fd)));
+    }
+    var byte: [1]u8 = undefined;
+
     // shutdown(2) is synchronous (ADR-0006), so the first end queues nothing.
     t.complete(r.recv(0), 0, 0);
     try t.expectNoSqe();
     try std.testing.expectEqual(State.active, r.state(&t));
+    try std.testing.expectEqual(@as(usize, 0), linux.read(peers[1], &byte, 1));
+    try std.testing.expectEqual(linux.E.AGAIN, linux.errno(linux.read(peers[0], &byte, 1)));
 
     t.complete(r.recv(1), 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), linux.read(peers[0], &byte, 1));
     const queued = [_]Sqe{
         try expectClose(&t, r, r.client),
         try expectClose(&t, r, r.backend),
