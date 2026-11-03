@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
@@ -174,9 +175,6 @@ pub const Worker = struct {
     /// Its `fd` stays -1 until `init` sets the ring up, which is how `deinit`
     /// tells a ring that was never made.
     ring: linux.IoUring = .{ .sq = undefined, .cq = undefined, .flags = 0, .features = 0 },
-    /// `io_uring_params.features` as reported at ring setup; consulted for
-    /// opt-in knobs that need a capability the kernel must confirm.
-    features: u32 = 0,
     /// The modern-flags setup was rejected and the ring runs the basic
     /// fallback. Opt-in knobs refuse this configuration outright: the
     /// feature bits alone cannot distinguish it (a 6.10+ kernel still
@@ -348,37 +346,27 @@ pub const Worker = struct {
         }
 
         try self.initRing();
-        // Opt-in, so a kernel that cannot do it is a startup failure rather
-        // than a fallback: a knob that silently did not apply would make two
-        // runs of the same configuration read as a measured difference.
-        if (cfg.recv_bundle and (self.features & sys.IORING_FEAT_RECVSEND_BUNDLE) == 0) {
-            sys.err("worker {d}: recv_bundle needs IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10+)", .{self.id});
-            return error.Sys;
-        }
+        // `kernel.check` decided every knob below before any worker started,
+        // on a probe ring with this ring's flags, so nothing here asks the
+        // kernel whether it can. The basic-ring fallback is not such a ring,
+        // and recv_bundle was measured only against the other one.
         if (cfg.recv_bundle and self.ring_fallback) {
             sys.err("worker {d}: recv_bundle refused on the basic-ring fallback: measured only against SINGLE_ISSUER|DEFER_TASKRUN", .{self.id});
             return error.Sys;
         }
         if (cfg.recv_bundle and self.id == 0)
             sys.info("recv bundles: multishot receives may span multiple buffers per completion", .{});
-        if (cfg.napi_busy_poll_us != 0) {
-            switch (cfg.napi_tracking) {
-                .dynamic => sys.registerNapi(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                    sys.err("worker {d}: napi_busy_poll needs IORING_REGISTER_NAPI (Linux 6.9+ with CONFIG_NET_RX_BUSY_POLL)", .{self.id});
-                    return e;
-                },
-                .static => {
-                    sys.registerNapiStatic(self.ring.fd, cfg.napi_busy_poll_us, cfg.napi_prefer_busy_poll) catch |e| {
-                        sys.err("worker {d}: napi_tracking static needs IO_URING_NAPI_TRACKING_STATIC (Linux 6.13+)", .{self.id});
-                        return e;
-                    };
-                    self.napi_static = true;
-                },
-            }
+        if (kernel.Needs.of(cfg).napi) |napi| {
+            // The registration the probe ring took, through the same function.
+            // Refused here even so, it fails this worker's start, as any failed
+            // syscall in `init` does: no worker runs without the knob.
+            const rc = kernel.registerNapi(self.ring.fd, napi);
+            if (linux.errno(rc) != .SUCCESS) return sys.fail("io_uring_register(NAPI)", rc);
+            self.napi_static = napi.tracking == .static;
             if (self.id == 0) sys.info("napi busy poll: {d} us per ring, prefer_busy_poll={s}, tracking={s}", .{
-                cfg.napi_busy_poll_us,
-                if (cfg.napi_prefer_busy_poll) "on" else "off",
-                @tagName(cfg.napi_tracking),
+                napi.busy_poll_us,
+                if (napi.prefer) "on" else "off",
+                @tagName(napi.tracking),
             });
         }
 
@@ -450,21 +438,15 @@ pub const Worker = struct {
 
     fn initRing(self: *Worker) !void {
         const cfg = self.shared.cfg;
-        var flags: u32 = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL;
-        // SINGLE_ISSUER + DEFER_TASKRUN move completion processing into our own
-        // io_uring_enter() instead of running it from IPI/softirq context: far
-        // less scheduler noise and measurably better tail latency.
-        flags |= linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
-
+        // The flags `kernel.check` set its probe ring up with.
         var params = std.mem.zeroInit(linux.io_uring_params, .{
-            .flags = flags,
+            .flags = kernel.ring_flags | linux.IORING_SETUP_CQSIZE,
             // A CQ twice the SQ absorbs multishot bursts without overflow.
             .cq_entries = @as(u32, cfg.sq_entries) * 2,
         });
-        params.flags |= linux.IORING_SETUP_CQSIZE;
 
         self.ring = self.setupRing(cfg.sq_entries, &params) catch |e| {
-            // Unreachable on a kernel that passed sys.checkKernel at startup
+            // Unreachable on a kernel that passed kernel.check at startup
             // (DEFER_TASKRUN is Linux 6.1; ADR-0027). Removing it is #100:
             // ADR-0025's evidence layout reserves this second setup attempt.
             sys.warn("io_uring setup with modern flags failed ({s}), retrying", .{@errorName(e)});
@@ -472,11 +454,9 @@ pub const Worker = struct {
                 .flags = linux.IORING_SETUP_CLAMP,
             });
             self.ring = try self.setupRing(cfg.sq_entries, &basic);
-            self.features = basic.features;
             self.ring_fallback = true;
             return;
         };
-        self.features = params.features;
     }
 
     /// Mirrors std's `IoUring.init_params` (Zig 0.17.0): only the syscall/outcome
@@ -1179,7 +1159,7 @@ test "setup seam matches std constructor and records validation and raw setup ou
 
 test "setup seam modern and basic queues are mapped usable and equivalent to std" {
     if (@import("builtin").target.os.tag != .linux or !evidence_enabled) return error.SkipZigTest;
-    const modern = linux.IORING_SETUP_CLAMP | linux.IORING_SETUP_SUBMIT_ALL | linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+    const modern = kernel.ring_flags;
     for ([_]u32{ modern, linux.IORING_SETUP_CLAMP }) |flags| {
         var reference_params = std.mem.zeroInit(linux.io_uring_params, .{ .flags = flags });
         var reference = linux.IoUring.init_params(8, &reference_params) catch |err| switch (err) {

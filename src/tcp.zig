@@ -583,7 +583,7 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     s.ioprio |= linux.IORING_RECV_MULTISHOT;
     // Opt-in (issue #43): one completion may then span several provided
     // buffers, FIFO from the ring head; onRecv attributes them via the
-    // shadow head in BufRing.span. Feature-checked at worker init.
+    // shadow head in BufRing.span. Feature-checked at startup (kernel.zig).
     if (w.shared.cfg.recv_bundle) s.ioprio |= linux.IORING_RECVSEND_BUNDLE;
     s.flags |= linux.IOSQE_BUFFER_SELECT;
     s.buf_index = w.br.group;

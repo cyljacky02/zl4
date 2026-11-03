@@ -302,6 +302,10 @@ At startup, before any worker exists, zl4 checks what the kernel's io_uring can
 do; it does not read the version string. It sets up a ring with the flags every
 worker ring uses, lists the opcodes, and submits one NOP and waits for it, so a
 policy that refuses `io_uring_enter` or `io_uring_register` is caught there too.
+On the same ring it checks each optional kernel feature a knob turns on: the
+opcodes for `zerocopy_min`, the setup's feature bit for `recv_bundle`, and for
+`napi_busy_poll` a registration with the settings every worker will use. The
+workers rely on that check and do not repeat it.
 
 - If a core kernel feature is missing, or io_uring is refused, zl4 refuses to
   start and says which one, with the errno and the fix.
