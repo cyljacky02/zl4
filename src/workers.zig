@@ -687,10 +687,13 @@ fn fatalRingRetainsInFlightBacking() !void {
     try std.testing.expectEqual(wrk.Worker.RunEnd.ring_unusable, owned.threads[0].end);
     // The first refusal may be in the iteration already counted above.
     try std.testing.expect(stats.loop_iterations.get() >= loops_before + 64);
-    try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
-    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(listener_fd, linux.F.GETFD, 0)));
+    // Check retained storage before indexing it, so premature cleanup fails
+    // as a lifetime assertion rather than an out-of-bounds panic.
     try std.testing.expectEqual(arena.len, w.br.arena.len);
     try std.testing.expectEqual(arena.ptr, w.br.arena.ptr);
+    try std.testing.expect(w.listeners.len > 0);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(listener_fd, linux.F.GETFD, 0)));
     try std.testing.expect(w.br.meta.len > 0);
     try std.testing.expect(w.listeners_mem.len > 0);
     try std.testing.expect(w.sessions.mem.len > 0);
