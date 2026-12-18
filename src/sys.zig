@@ -6,6 +6,7 @@
 //! helpers.
 
 const std = @import("std");
+const pktinfo = @import("pktinfo.zig");
 
 pub const linux = std.os.linux;
 pub const posix = std.posix;
@@ -294,10 +295,12 @@ pub const Addr = extern struct {
     }
 
     /// The wildcard, 0.0.0.0 or ::, which a listener binds to take datagrams
-    /// and connections for every address the host has.
+    /// and connections for every address the host has. ::ffff:0.0.0.0 is one
+    /// too: 0.0.0.0 on an IPv6 socket, which then takes IPv4 only.
     pub fn isUnspecified(self: Addr) bool {
-        const n: usize = if (self.family == AF_INET) 4 else 16;
-        return std.mem.allEqual(u8, self.ip[0..n], 0);
+        if (self.family == AF_INET) return std.mem.allEqual(u8, self.ip[0..4], 0);
+        const mapped_any = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+        return std.mem.allEqual(u8, &self.ip, 0) or std.mem.eql(u8, &self.ip, &mapped_any);
     }
 
     pub fn sockLen(self: Addr) linux.socklen_t {
@@ -704,6 +707,9 @@ pub const ListenOpts = struct {
     transparent: bool = false,
     freebind: bool = false,
     notsent_lowat: u32 = 0,
+    /// How a datagram socket learns where each datagram was sent: a UDP
+    /// listener bound to the wildcard asks the kernel (pktinfo.zig).
+    reach: pktinfo.Reach = .bound,
 };
 
 /// One listening socket per worker, all in the same SO_REUSEPORT group: the
@@ -723,6 +729,10 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     if (opts.transparent) setOptSoft(fd, IPPROTO_IP, IP_TRANSPARENT, 1);
     if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
     if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+
+    // Before the bind: a datagram the socket takes earlier is queued without
+    // the answer, and its session would reply from the route's address.
+    try opts.reach.ask(fd);
 
     if (opts.stream) {
         // TCP_NODELAY and the keepalive settings are inherited by accepted
@@ -902,6 +912,8 @@ test "an address is read from kernel form at any offset, aligned or not" {
 test "the wildcard address is recognised in both families, and nothing else is" {
     try std.testing.expect((try Addr.parse("0.0.0.0:53")).isUnspecified());
     try std.testing.expect((try Addr.parse("[::]:53")).isUnspecified());
+    try std.testing.expect((try Addr.parse("[::ffff:0.0.0.0]:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("[::ffff:127.0.0.1]:53")).isUnspecified());
     try std.testing.expect(!(try Addr.parse("127.0.0.1:53")).isUnspecified());
     try std.testing.expect(!(try Addr.parse("[::1]:53")).isUnspecified());
     try std.testing.expect(!(try Addr.parse("10.0.0.0:53")).isUnspecified());
