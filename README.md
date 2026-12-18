@@ -305,15 +305,23 @@ names it as the source of every reply (ADR-0029, #149):
   and in IPv6 for whichever of a host's addresses the kernel does not prefer.
 - A client that reaches two of the host's addresses has two sessions, and the
   backend sees two clients.
-- A datagram sent to a broadcast or multicast address is still answered from
-  the route's address: no reply can come from a group.
+- A datagram sent to a broadcast or multicast address that reaches the
+  listener is still answered from the route's address: no reply can come from
+  a group (matching plain sockets, `[::]` does not receive IPv4 multicast).
 - Once an address is removed from the host, a reply still owed to it is not
   sent from another. Over IPv4 the send fails and counts in `zl4_io_errors`;
-  over IPv6 the reply leaves from the address the host no longer has.
-- It is not free: on a loopback rate check a wildcard listener's reply took
-  0.6 to 3.4% more CPU, and its longest request is shorter, as in the table
-  above. A listener bound to one address pays neither.
-- zl4 does not start if the kernel refuses a socket option this needs.
+  over IPv6 the reply leaves from the address the host no longer has (and
+  replies keep refreshing the session's idle timer until `idle_timeout`).
+- It is not free: in the recorded loopback rate checks, a wildcard listener
+  relayed 0.6 to 3.4% fewer replies per second of CPU (0.6 to 3.6% more CPU
+  per reply; 14 of 18 interquartile ranges spanned zero), and its longest
+  request is shorter, as in the table above. A listener bound to one address
+  pays neither.
+- No wildcard listener runs without the answer. A worker whose socket the
+  kernel refuses one of these options does not start; when that is the first
+  worker, zl4 does not start. A refusal affecting a later worker alone leaves
+  zl4 running with the workers started before it, as any worker that fails to
+  start does (see *Shared-nothing workers*; #151).
 
 A listener bound to one address is as it was: the kernel answers from that
 address, the reply is a plain send, and nothing more is reserved. TCP

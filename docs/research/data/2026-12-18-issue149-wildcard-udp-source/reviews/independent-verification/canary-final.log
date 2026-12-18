@@ -1,0 +1,42 @@
++ set -euo pipefail
++ cd /tmp/d149_HlG8it
+++ readlink /proc/self/ns/mnt
+++ readlink /proc/1/ns/mnt
++ test 'mnt:[4026532445]' '!=' 'mnt:[4026531841]'
+++ readlink /proc/self/ns/net
+++ readlink /proc/1/ns/net
++ test 'net:[4026532446]' '!=' 'net:[4026531840]'
++ mount --make-rprivate /
++ mount -t tmpfs -o mode=755,size=8m dummy-z149 /run
++ mkdir /run/netns
+++ findmnt --target /run -n -o SOURCE
+++ tail -1
++ test dummy-z149 = dummy-z149
+++ realpath /var/run/netns
++ test /run/netns = /run/netns
++ ip netns add z149h
++ ip -n z149h link set lo up
++ ip -n z149h addr add 192.0.2.149/32 dev lo
++ exec
+++ stat -Lc %i /proc/self/fd/9
+isolated-before=4026532506
++ before=4026532506
++ echo isolated-before=4026532506
++ ip -n z149h -br addr show lo
+lo               UNKNOWN        127.0.0.1/8 192.0.2.149/32 ::1/128 
++ python3 -IB netlab.py
+++ stat -Lc %i /run/netns/z149h
+isolated-after=4026532566
++ after=4026532566
++ echo isolated-after=4026532566
++ ip -n z149h -br addr show lo
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
++ nsenter --net=/proc/self/fd/9 ip -br addr show lo
+lo               UNKNOWN        127.0.0.1/8 192.0.2.149/32 ::1/128 
++ test 4026532506 '!=' 4026532566
++ python3 -IB netlab.py down
+++ ip netns list
+++ wc -l
+sandbox registry after probe teardown: 0
++ echo 'sandbox registry after probe teardown: 0'
+outer guest registry after: 0

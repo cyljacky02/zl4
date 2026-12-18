@@ -277,9 +277,9 @@ def main():
     if os.geteuid() != 0:
         sys.exit("needs root")
     zl4 = os.path.abspath(a.zl4)
-    netlab.up()
     p = None
     try:
+        netlab.up()
         backend()
         # zl4 joins no group. Another socket on the host does, as mDNS or a routing daemon would,
         # and a wildcard socket on any port is then handed that group's datagrams too.
@@ -304,10 +304,16 @@ def main():
         part6()
         alive = p.poll() is None
         p.send_signal(signal.SIGTERM)
-        print("zl4 still running at the end: %s; exit status after SIGTERM: %s" % ("yes" if alive else "NO", p.wait(timeout=20)))
+        try:
+            rc = p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = "TIMEOUT (killed: %s)" % p.wait()
+        print("zl4 still running at the end: %s; exit status after SIGTERM: %s" % ("yes" if alive else "NO", rc))
     finally:
         if p and p.poll() is None:
             p.kill()
+            p.wait()
         netlab.down()
 
 

@@ -25,7 +25,7 @@ tags, is in
    sigmask work in `io_cqring_wait` too. The timeout that would live in a
    region entry is zl4's permanently armed `IORING_OP_TIMEOUT` tick
    (ADR-0019's retained design), not an enter argument. There is nothing
-   to remove. *(Line reference corrected 2026-11-01: `src/worker.zig:674`
+   to remove. *(Line reference corrected 2026-11-01: `src/worker.zig:641`
    had drifted onto the evidence branch of `Worker.cancelByUserData`,
    pushed down mostly by the Issue 77 evidence instrumentation
    (2026-09-07/08); the loop's `submit_and_wait(1)` in `Worker.run` is at

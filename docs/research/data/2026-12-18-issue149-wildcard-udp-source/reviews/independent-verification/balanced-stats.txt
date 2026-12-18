@@ -1,0 +1,28 @@
+units: 24 blocks x 8 paired proxy exits, 2 plain controls/block. Delta = candidate - baseline, 95% block-resample interval.
+plain runs 48 affected 0 initial missing 0 of 576 retry missing 0 late first 0
+old visible before burst 0 miss with old absent 0 old queue positive 0 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 0.0095 0.0167 0.0405 0.0458
+first_ms q50,q90,q99,max 0.1012 0.1732 0.2189 0.2253
+exit→absence lower scan ms q50,q90,q99,max 0.0 0.0 0.0 0
+exit→absence upper scan ms q50,q90,q99,max 0.0987 0.1698 0.2128 0.2163
+baseline runs 192 affected 144 initial missing 1551 of 2304 retry missing 0 late first 0
+old visible before burst 155 miss with old absent 0 old queue positive 139 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 1.2642 4.5713 15.543 24.7119
+first_ms q50,q90,q99,max 0.2534 0.3853 0.7528 1.5043
+exit→absence lower scan ms q50,q90,q99,max 0.4692 1.6987 3.5195 6.3274
+exit→absence upper scan ms q50,q90,q99,max 1.1464 2.4675 7.6855 9.3541
+candidate runs 192 affected 139 initial missing 1495 of 2304 retry missing 0 late first 0
+old visible before burst 143 miss with old absent 0 old queue positive 132 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 1.2609 5.9524 14.0709 17.0592
+first_ms q50,q90,q99,max 0.2607 0.3757 0.7729 0.9328
+exit→absence lower scan ms q50,q90,q99,max 0.4123 1.7785 3.418 6.4233
+exit→absence upper scan ms q50,q90,q99,max 1.1313 2.4393 7.3521 10.5586
+all 192 per-build missing 1551 1495 delta pp (mean,low,high) (-2.4306, -11.3715, 6.684)
+v4 96 per-build missing 651 596 delta pp (mean,low,high) (-4.7743, -18.1424, 8.6806)
+v6-mapped 96 per-build missing 900 899 delta pp (mean,low,high) (-0.0868, -12.5, 12.066)
+baseline-first 96 per-build missing 730 793 delta pp (mean,low,high) (5.4688, -5.9028, 17.1007)
+candidate-first 96 per-build missing 821 702 delta pp (mean,low,high) (-10.3299, -21.875, 1.8251)
+delta % affected trials (-2.6042, -11.9792, 6.7708)
+delta first_tx ms (0.0, -0.0168, 0.0147)
+delta mean exit→absence upper scan ms (-0.0227, -0.3612, 0.3137)
+observed post-send queue bytes / missing (when measurable) [(960.0, 269), (160.0, 1), (320.0, 1)]

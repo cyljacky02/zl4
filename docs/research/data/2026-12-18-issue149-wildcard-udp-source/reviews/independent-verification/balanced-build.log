@@ -1,0 +1,11 @@
+6.18.68-061868-generic
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+1671a84fe6afb8e5e678dad05bd8ec9eb604648b9e0955d44ffcc9c26029945f  baseline.tar
+13f5dc25b6de2014bea4245ade5970813147697e40946fc40025d9be36546d0e  candidate.tar
+0.17.0
+zl4 1.0.0-beta.1 (f942a8b) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+zl4 1.0.0-beta.1 (77d1c36) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+0023f58f99bed51537100225c27f1d9e9d4c29a2011110d6a49a07a5c136ffc7  baseline/zig-out/bin/zl4
+5487a5102388e81267408af893fff9e53f888a736cf5467b68d629b6e687aaaa  candidate/zig-out/bin/zl4

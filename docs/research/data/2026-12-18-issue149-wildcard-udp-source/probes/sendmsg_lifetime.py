@@ -21,8 +21,8 @@ def main():
     if os.geteuid() != 0:
         sys.exit("needs root")
     exe = os.path.abspath(sys.argv[1])
-    netlab.up()
     try:
+        netlab.up()
         # A token bucket slow enough that the fillers queue; any qdisc that holds packets would do.
         netlab.ns("H", "tc qdisc add dev ha root tbf rate 8kbit burst 1540 latency 60s")
         print("# kernel=%s  named source %s, other source %s, destination port %d\n" % (os.uname().release, NAMED, OTHER, PORT))

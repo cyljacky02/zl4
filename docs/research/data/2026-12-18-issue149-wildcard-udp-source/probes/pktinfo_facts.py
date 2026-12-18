@@ -241,8 +241,8 @@ def part3(srvs):
 def main():
     if os.geteuid() != 0:
         sys.exit("needs root")
-    netlab.up()
     try:
+        netlab.up()
         print("# kernel=%s\n" % os.uname().release)
         srvs = servers()
         part1(srvs)

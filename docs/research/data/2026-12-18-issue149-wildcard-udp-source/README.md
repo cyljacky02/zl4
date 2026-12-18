@@ -21,7 +21,12 @@ machine that ran them, with Zig 0.17.0: `zig build --release -Dcommit=<name>`.
 
 ## Probes
 
-All need root and Python 3.12 or newer, and `ip`. Run each from `probes/`.
+All need root and Python 3.12 or newer, and `ip`. Run each from `probes/`
+inside an isolated host or disposable VM (or a private mount/network
+namespace). `netlab.py` scopes its namespaces to each invocation and removes
+only the namespaces it created; the older unchanged archive probe
+`vip_probe.sh` below still uses fixed namespace names (`zc`, `vzh`) and must
+not be run on a shared host namespace registry.
 
 | Probe | What it answers | Also needs |
 |---|---|---|
@@ -45,7 +50,12 @@ One directory per kernel, each holding the same files:
 - `lifetime.md`: `sendmsg_lifetime.py`.
 - `vip-base.txt`, `vip-fix.txt`: the issue's probe.
 - `e2e-base-w1.md`, `e2e-fix-w1.md`, `e2e-fix-w4.md`: `wildcard_e2e.py` for
-  the unpatched build, and for the fix with one worker and with four.
+  the unpatched build, and for the fix with one worker and with four. Logs
+  are preserved verbatim from the runs: in Part 3, sequential rounds can
+  reuse an ephemeral port and continue an earlier session (9,553 sessions
+  opened for 9,600 answered clients across the six post-fix logs, with zero
+  same-round port sharing), and in Part 1 `[::]` receives no IPv4 multicast
+  (18 of 90 group rows `nothing`, matching plain sockets).
 - `reply-pressure.md`: `reply_pressure.py`, three runs.
 - `neighbour-flush.md`: `neighbour_flush.py`.
 - `suite.log`: the repository's full suite and its own lane accounting
@@ -71,6 +81,11 @@ note's "Tests" section.
   cut off before it reported. Raw: its harness and what it printed.
 - `reviews/explorer-2/`: the second adversarial pass: its report, its 30
   mutations and their results, and the tests it proposed.
+- `reviews/independent-verification/`: post-implementation independent review
+  and empirical verification on Linux arm64 (`6.12.115` and `6.18.68`), with
+  fresh compiles from `git archive`, fault injection, cost check, probe
+  safety checks, and the two-round post-exit UDP handover investigation
+  tracked under #142.
 
 ## How to read the e2e tables
 

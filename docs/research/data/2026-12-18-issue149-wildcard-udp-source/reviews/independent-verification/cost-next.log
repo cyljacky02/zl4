@@ -1,0 +1,32 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.18.68-061868-generic
+self median replies per cpu change % -0.125 Q123 [-2.369, -0.125, 1.429] median cost % 0.127 median cpu/wall [0.987, 0.984]
+bound median replies per cpu change % -0.447 Q123 [-1.598, -0.447, 1.881] median cost % 0.449 median cpu/wall [0.986, 0.988]
+any4 median replies per cpu change % 0.866 Q123 [-2.554, 0.866, 2.765] median cost % -0.858 median cpu/wall [0.985, 0.993]
+dual median replies per cpu change % -3.497 Q123 [-5.225, -3.497, 1.364] median cost % 3.624 median cpu/wall [0.988, 0.99]
+timing0.log:[info ] zl4_udp_packets_down 1376256
+timing0.log:[info ] zl4_udp_dropped 0
+timing0.log:[info ] zl4_io_errors 0
+timing1.log:[info ] zl4_udp_packets_down 1376256
+timing1.log:[info ] zl4_udp_dropped 0
+timing1.log:[info ] zl4_io_errors 0
+timing2.log:[info ] zl4_udp_packets_down 1376256
+timing2.log:[info ] zl4_udp_dropped 0
+timing2.log:[info ] zl4_io_errors 0
+timing3.log:[info ] zl4_udp_packets_down 1376256
+timing3.log:[info ] zl4_udp_dropped 0
+timing3.log:[info ] zl4_io_errors 0
+timing4.log:[info ] zl4_udp_packets_down 1376256
+timing4.log:[info ] zl4_udp_dropped 0
+timing4.log:[info ] zl4_io_errors 0
+timing5.log:[info ] zl4_udp_packets_down 1376256
+timing5.log:[info ] zl4_udp_dropped 0
+timing5.log:[info ] zl4_io_errors 0
+timing6.log:[info ] zl4_udp_packets_down 1376256
+timing6.log:[info ] zl4_udp_dropped 0
+timing6.log:[info ] zl4_io_errors 0
+timing7.log:[info ] zl4_udp_packets_down 1376256
+timing7.log:[info ] zl4_udp_dropped 0
+timing7.log:[info ] zl4_io_errors 0

@@ -1,0 +1,6 @@
+setsockopt(5, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+setsockopt(5, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+setsockopt(5, SOL_IP, IP_TRANSPARENT, [1], 4) = -1 EPERM (Operation not permitted)
+setsockopt(5, SOL_IP, IP_PKTINFO, [1], 4) = 0
+bind(5, {sa_family=AF_INET, sin_port=htons(23706), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
++++ exited with 0 +++

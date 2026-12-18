@@ -16,9 +16,11 @@ This note is the record behind it.
   address unanswered. The seventh fails only once a real link backs up.
 - **The fix was run on 6.12.115, 6.18.68 and 7.0.0-38,** against the
   unpatched build, with the same result on each.
-- **Cost:** a wildcard listener's reply takes 0.6 to 3.4% more CPU on a
-  loopback rate check, and a listener bound to one address nothing
-  measurable. A wildcard listener's longest request is 28 or 68 bytes
+- **Cost:** a wildcard listener relays 0.6 to 3.4% fewer replies per second
+  of CPU (0.6 to 3.6% more CPU per reply) on a loopback rate check across 12
+  fix-against-baseline and 6 fix-wildcard-against-bound comparisons (14 of 18
+  interquartile ranges span zero), and a listener bound to one address shows
+  nothing measurable. A wildcard listener's longest request is 28 or 68 bytes
   shorter. A session record is 32 bytes larger.
 
 Every probe, its output and the commands are in
@@ -150,12 +152,17 @@ three kernels, one worker and four):
 - Every unicast row: the reply came from the address the client sent to,
   and the connected client received it. That includes the DNAT rule and the
   TPROXY rule, neither of which the issue asked about.
-- Broadcast and multicast rows: answered from 10.9.0.1 or the link-local
-  address, exactly as before.
+- Broadcast and multicast rows that reached the listener: answered from
+  10.9.0.1 or the link-local address, as before. IPv4 multicast (`224.0.0.1`,
+  `239.1.2.3`) to `[::]` was not delivered before or after (18 of 90 group
+  rows `nothing` across the nine `e2e-*.md` logs), matching plain sockets.
 - One client socket to two addresses: two sessions, two upstream ports, each
   reply from its own address.
 - 5 rounds of 64 new connected clients to each of five destinations: 320 of
-  320 answered in every row, `zl4_udp_dropped` 0, `zl4_io_errors` 0.
+  320 answered in every row (9,600 of 9,600 across the six post-fix logs;
+  9,553 sessions opened because sequential rounds can reuse an ephemeral port
+  and continue an earlier session, with zero same-round port sharing),
+  `zl4_udp_dropped` 0, `zl4_io_errors` 0.
 - 40 replies of 1,200 bytes through a 64 kbit/s link with the smallest send
   buffer, so that most sends wait in the ring: all 40 arrived at a client
   connected to `10.9.0.100`. With two clients at once, one at each address,
@@ -272,11 +279,14 @@ before these, on 6.12.115, read −2.5%, −2.6% and −2.8% in the last three
 columns; its pair lines were not kept.
 
 - **A listener bound to one address costs nothing this can measure.** Its
-  six comparisons range from −0.7% to +2.5%, and a build against itself from
-  −0.5% to +0.8%. That is also how far any one figure here can be trusted.
-- **A wildcard listener's reply costs CPU: all eighteen comparisons are
-  slower, by 0.6% to 3.4%.** That is the control data on the way in and
-  `SENDMSG` with one control message on the way out.
+  six comparisons range from −0.7% to +2.5% replies per second of CPU, and a
+  build against itself from −0.5% to +0.8%. That is also how far any one
+  figure here can be trusted.
+- **A wildcard listener's reply costs CPU: all eighteen comparisons (12 fix
+  against `77d1c36`, 6 fix `0.0.0.0` against bound) relayed 0.6% to 3.4%
+  fewer replies per second of CPU (0.6% to 3.6% more CPU per reply), with 14
+  of 18 interquartile ranges spanning zero.** That is the control data on the
+  way in and `SENDMSG` with one control message on the way out.
 - Before any run the prediction was written down: 3 to 8% on a wildcard
   listener, nothing on a bound one, and more than 10% meaning a cost not
   understood. It came out at the bottom of that range or below it.
@@ -365,6 +375,35 @@ against kernel source from 6.1 to 6.18 and ran 30 mutations and a fuzzer on
   reserved bytes and its limits are unchanged. Its session record is 32
   bytes larger. Section 6 measures what that costs.
 - The README's memory line left out the reply headers. Added.
+
+**Post-implementation independent verification**
+(`data/2026-12-18-issue149-wildcard-udp-source/reviews/independent-verification/`).
+A separate reviewer rebuilt `77d1c36` and `f942a8b` from `git archive` on
+Linux arm64 (`6.12.115` and `6.18.68`) and ran an independent harness:
+
+- **Unicast & bounds**: 720/768 wrong sources on `77d1c36` → 0/768 on
+  `f942a8b` per kernel (4 workers, reverse-order replies, 1 → 4 upstream
+  ports); exact limits at `buffer_size 4097` (4053 / 4025 / 3985 B); mapped
+  TCP `[::ffff:0.0.0.0]` PROXY v1/v2 fixed (`0.0.0.0` → `10.9.0.100`).
+- **Startup fault injection**: `strace` `ENOPROTOOPT` on `IP_PKTINFO`,
+  `IPV6_RECVPKTINFO`, and `IP_FREEBIND` exited 1 on worker 0 (8/8) and ran a
+  partial start with no degraded listener on worker 1 (8/8), prompting the
+  contract clarification in README and ADR-0029 (partial-start policy and log
+  denominator stay with #151).
+- **Independent CPU check (`6.18.68`, 20 pairs)** and recomputation of the
+  18×60 pairs above: IPv4 wildcard +0.87%, dual-stack −3.50% replies/CPU-s
+  (both IQRs spanning zero); reciprocal CPU/reply range 0.6–3.6%.
+- **Probe safety & oracle fixes**: caught fixed-name namespace clobbering in
+  `netlab.py` and `SKIP`-as-`FAIL` classification in `mutations.py` (all 15
+  existing runs in `logs/mutations.log` had 0 skips); both probes were fixed
+  afterwards.
+- **Pre-existing post-exit UDP listener capture (not a #149 regression)**:
+  after a graceful `SIGTERM` exit, old UDP listener inodes can briefly stay
+  visible in `/proc/net/udp` and absorb datagrams sent to a fresh same-port
+  `SO_REUSEPORT` successor on both `77d1c36` and `f942a8b` (balanced 6.18.68
+  handover: 144/192 baseline vs 139/192 branch affected, diff −2.43 pp, 95%
+  block bootstrap CI `[−11.37, +6.68]` pp; plain→plain 0/48; 125 ms second
+  batch 0/2304 misses). Tracked separately on #142.
 
 ## 10. A mistake in the probes, and what it looked like
 

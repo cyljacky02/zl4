@@ -49,7 +49,7 @@ three kernels.
 |---|---|---|
 | The address, with interface index zero: the route picks where the reply leaves. | Send back the `in_pktinfo` received, index and all. | The IPv4 reply was lost when the route back left by another interface. The send reports success. |
 | An IPv6 link-local address keeps its interface, which is also in the key. | Index zero everywhere. | `EINVAL` when the client's own address is global. |
-| A broadcast or multicast destination is not named. Such a session's replies leave as before, from the route's address. | Name the header's destination (`ipi_addr`, `ipi6_addr`). | `EINVAL` or `ENETUNREACH` for both broadcasts and both families' multicast, all of which are answered today. |
+| A broadcast or multicast destination is not named. Such a session's replies leave as before, from the route's address. | Name the header's destination (`ipi_addr`, `ipi6_addr`). | `EINVAL` or `ENETUNREACH` for both broadcasts and both families' multicast, all of which (where delivered to the listener; `[::]` receives no IPv4 multicast, matching plain sockets) are answered today. |
 | IPv4 takes the kernel's verdict: named only when the address that received the datagram (`ipi_spec_dst`) is the header's destination. | Tell a group address by its bits. | A subnet's broadcast address looks like any other. |
 | `[::]` asks for `IP_PKTINFO` too. | `IPV6_RECVPKTINFO` alone. | An IPv4 datagram then reports only its header's destination, as `::ffff:10.9.0.255`, and the previous row cannot be applied. |
 | `[::]` sets `IP_FREEBIND`. | Leave it. | `IPV6_PKTINFO` refuses an address no interface carries with `EINVAL`: every address of a routed IPv6 prefix. IPv4 accepts those as they are. |
@@ -57,11 +57,16 @@ three kernels.
 A datagram for which the kernel reports no destination is dropped and
 counted in `zl4_udp_dropped`, and the worker says so once for the listener.
 Relayed, its reply would leave from a guessed address, which is the defect.
-A socket option the kernel refuses fails the listener, and so the start:
-there is no configuration in which a wildcard listener runs without the
-answer (ADR-0027 §5). The control data is read only as far as the kernel
-reported for this datagram: a relay buffer is reused, and beyond that point
-it still holds what was written about an earlier one.
+A socket option the kernel refuses fails the listener and its worker's start
+(closing that worker's whole listener row and stopping further worker starts).
+Because the kernel's answer does not depend on the worker, in practice that
+fails worker 0 and so the whole start. A refusal reaching a later worker alone
+leaves a partial start with already running workers serving (and no listener
+without the answer), matching *Shared-nothing workers*, ADR-0027's amendment
+of 2026-11-02, and #151: there is no configuration in which a wildcard
+listener runs without the answer (ADR-0027 §5). The control data is read only
+as far as the kernel reported for this datagram: a relay buffer is reused,
+and beyond that point it still holds what was written about an earlier one.
 
 `[::ffff:0.0.0.0]` is a wildcard too, and `Addr.isUnspecified` now says so.
 That also gives a TCP listener bound there the PROXY destination the review
@@ -154,11 +159,16 @@ In brackets, the quartiles of the 60 pairs. The first column is the
 method's own noise: the machine was shared.
 
 - A listener bound to one address: nothing this can measure. Its six
-  comparisons range from −0.7% to +2.5%, as wide as the noise.
-- A wildcard listener: all eighteen comparisons are slower, by 0.6% to 3.4%.
+  comparisons range from −0.7% to +2.5% replies per second of CPU (noise
+  column: −0.5% to +0.8%).
+- A wildcard listener: all eighteen comparisons (12 fix against `77d1c36`,
+  6 fix `0.0.0.0` against bound) relayed 0.6% to 3.4% fewer replies per
+  second of CPU (0.6% to 3.6% more CPU per reply), with 14 of 18
+  interquartile ranges spanning zero.
 - Memory: a session record grows from 112 to 144 bytes, for every UDP
   listener's sessions. A worker with a wildcard UDP listener keeps 72 bytes
-  per submission entry, 288 KiB at the default, in the flow table's mapping.
+  per submission entry, 288 KiB logical at the default, inside `buckets_mem`
+  (mapped via `sys.mapAnon`, which aligns lengths up to 2 MiB).
 
 **What changes for an operator.**
 - A wildcard `listen udp` works on a host with several addresses. The
@@ -169,7 +179,9 @@ method's own noise: the machine was shared.
 - Once an address is removed from the host, a reply still owed to it is not
   sent from another one. Over IPv4 the send fails and is counted in
   `zl4_io_errors`. Over IPv6 the reply leaves from the address the host no
-  longer has, as an open TCP connection's segments would.
+  longer has, as an open TCP connection's segments would (and replies refresh
+  `s.last_ms` in `udp.reply`, so a backend that keeps answering keeps that
+  session alive until `idle_timeout`).
 
 **What this does not do.**
 - **VRF.** A socket that takes datagrams from several VRFs
@@ -184,9 +196,11 @@ method's own noise: the machine was shared.
   (#155).
 - **Counting a failed send.** It is `zl4_io_errors`, not `zl4_udp_dropped`
   (#153).
-- **Groups and workers.** The kernel hands a broadcast or multicast
-  datagram to every socket of the group, so it is relayed once per worker:
-  eight such requests opened 32 sessions on four workers. As before.
+- **Groups and workers.** Where a broadcast or multicast datagram reaches a
+  wildcard listener, the kernel hands it to every socket of the group, so it
+  is relayed once per worker: eight delivered group requests opened 32
+  sessions on four workers. `[::]` does not receive IPv4 multicast, matching
+  plain sockets. As before.
 - **Kernels below the floor.** On 6.1.y below 6.1.36, every 6.2.y and 6.3.y
   below 6.3.13, a `SENDMSG` that waits fails `EFAULT`, so a wildcard
   listener's waiting reply is lost. zl4 starts there with a warning that the

@@ -1,0 +1,24 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+UDP shutdown errno 107 [Errno 107] Transport endpoint is not connected
+old IPv4 socket rx queue with retained reference, before {'28206': 0}
+after first {'28206': 960}
+successor did not get first
+old IPv4 queue after last reference {}
+successor after last close b'X2'
+baseline status 0
+3719  shutdown(5<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3720  shutdown(7<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3719  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3720  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3721  shutdown(9<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3722  shutdown(11<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3721  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3722  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+candidate status 0
+3728  shutdown(5<UDP:[0.0.0.0:30036]>, SHUT_RDWR) = -1 ENOTCONN (Transport endpoint is not connected)
+3729  shutdown(7<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3729  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3731  shutdown(12<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3731  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3730  shutdown(10<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3730  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)

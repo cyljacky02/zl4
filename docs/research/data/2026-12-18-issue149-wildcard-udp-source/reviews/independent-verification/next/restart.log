@@ -1,0 +1,10 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.18.68-061868-generic uid 501 ns net:[4026532537]
+baseline 0.0.0.0->[::] sameport {'rounds': 12, 'residue': 11, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->0.0.0.0 sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->[::] delayed {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->[::] newport {'rounds': 12, 'residue': 11, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->0.0.0.0 sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] delayed {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] newport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}

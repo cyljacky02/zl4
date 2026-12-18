@@ -10,7 +10,7 @@ armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:878-887`) — one SQE, CQE
 dispatch per `tick_ms` per worker gone, an empty wait's ETIME standing in for
 the tick at idle. *(Line reference corrected 2026-09-02: `:497` was exact
 when written, pushed down by the recv-bundle work for issue #43; `armTick`
-itself is unchanged.)* *(Line reference corrected 2026-09-03: `src/worker.zig:551` was exact when written or when last corrected and had drifted 20 lines by the time `Worker.reserve` (#54) moved code above it; re-verified at `src/worker.zig:589`.)* *(Line reference corrected 2026-11-01: `src/worker.zig:589` had drifted onto `self.sessions.deinit()` in `Worker.deinit`, pushed down mostly by the Issue 77 evidence instrumentation (2026-09-07/08); `armTick` is at `:702`, unchanged.)*
+itself is unchanged.)* *(Line reference corrected 2026-09-03: `src/worker.zig:519` was exact when written or when last corrected and had drifted 20 lines by the time `Worker.reserve` (#54) moved code above it; re-verified at `src/worker.zig:557`.)* *(Line reference corrected 2026-11-01: `src/worker.zig:557` had drifted onto `self.sessions.deinit()` in `Worker.deinit`, pushed down mostly by the Issue 77 evidence instrumentation (2026-09-07/08); `armTick` is at `:702`, unchanged.)*
 
 **Decision: rejected.** The mechanism works exactly as designed — that was
 never the question after the kernel profile. It fails because the syscalls it

@@ -80,6 +80,67 @@ MUTATIONS = [
 ]
 
 
+def parse_test_output(log, returncode):
+    """Parse Zig 0.17 test runner output without treating SKIP or build errors as kills."""
+    # The test runner prints "N/M <test>..." as a test starts and its result after it, on the
+    # same line unless the test wrote something in between. No result before the next test or
+    # end of a non-zero exit is a crash, never a pass.
+    started, status, pending = [], {}, None
+    for line in log.splitlines():
+        m = re.match(r"\d+/\d+ (.+?)\.\.\.(.*)$", line)
+        if m:
+            if pending is not None and pending not in status:
+                status[pending] = "CRASH" if returncode != 0 else "INCOMPLETE"
+            pending = m.group(1)
+            started.append(pending)
+            line = m.group(2)
+        if pending is not None:
+            vm = re.match(r"(OK|SKIP|FAIL|LEAK)\b", line)
+            if vm:
+                status[pending] = vm.group(1)
+                pending = None
+    if pending is not None and pending not in status:
+        status[pending] = "CRASH" if returncode != 0 else "INCOMPLETE"
+
+    sm = re.findall(r"^(?:(\d+) passed; (\d+) skipped; (\d+) failed\.|All (\d+) tests passed\.)$", log, re.M)
+    summary_failed = None
+    summary_skipped = 0
+    if sm:
+        last = sm[-1]
+        if last[3]:
+            summary = "All %s tests passed." % last[3]
+            summary_failed = 0
+        else:
+            summary = "%s passed; %s skipped; %s failed." % (last[0], last[1], last[2])
+            summary_skipped = int(last[1])
+            summary_failed = int(last[2])
+    else:
+        tail = log.strip().splitlines()
+        summary = "no summary: " + (tail[-1] if tail else "(empty output)")
+
+    failed = [t for t in started if status.get(t) in ("FAIL", "LEAK", "CRASH")]
+    skipped = [t for t in started if status.get(t) == "SKIP"]
+    incomplete = [t for t in started if status.get(t) == "INCOMPLETE"]
+    # A genuine kill requires at least one started test to FAIL, LEAK, or CRASH
+    # with a non-zero exit status (and if a summary printed, failed > 0 or a crash).
+    killed = bool(failed) and returncode != 0 and (
+        summary_failed is None or summary_failed > 0 or any(status.get(t) == "CRASH" for t in failed)
+    )
+    if not started:
+        reason = "BUILD OR FILTER ERROR (no tests ran; exit=%d)" % returncode
+        killed = False
+    elif incomplete and not killed:
+        reason = "INCONCLUSIVE (missing test verdict; exit=%d)" % returncode
+    elif not killed:
+        if skipped or summary_skipped:
+            reason = "NOT NOTICED (%d skipped, 0 failed)" % max(len(skipped), summary_skipped)
+        else:
+            reason = "NOT NOTICED by any test"
+    else:
+        reason = None
+    return started, status, failed, skipped, summary, killed, reason
+
+
 def main():
     src = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else subprocess.run(
         ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip())
@@ -108,27 +169,15 @@ def main():
             cmd += ["--test-filter", f]
         out = subprocess.run(cmd, cwd=tree, capture_output=True, text=True)
         log = out.stdout + out.stderr
-        # The test runner prints "N/M <test>..." as a test starts and its result after it, on the
-        # same line unless the test wrote something in between. No result is a test that crashed.
-        started, ok, pending = [], set(), None
-        for line in log.splitlines():
-            m = re.match(r"\d+/\d+ (.+?)\.\.\.(.*)$", line)
-            if m:
-                pending = m.group(1)
-                started.append(pending)
-                line = m.group(2)
-            if pending and re.match(r"(OK|SKIP|FAIL|LEAK)", line):
-                if line.startswith("OK"):
-                    ok.add(pending)
-                pending = None
-        failed = [t for t in started if t not in ok]
-        summary = (re.findall(r"^(?:\d+ passed; \d+ skipped; \d+ failed\.|All \d+ tests passed\.)$", log, re.M) or ["no summary: " + log.strip().splitlines()[-1]])[-1]
+        started, status, failed, skipped, summary, killed, reason = parse_test_output(log, out.returncode)
         print()
         for t in started:
-            print("    %s  %s" % ("red  " if t in failed else "green", t))
+            st = status.get(t, "?")
+            tag = "red  " if st in ("FAIL", "LEAK", "CRASH") else ("skip " if st == "SKIP" else ("green" if st == "OK" else "unk  "))
+            print("    %s  %s" % (tag, t))
         print("\n    %s" % summary)
-        if not failed:
-            print("    NOT NOTICED by any test")
+        if not killed:
+            print("    %s" % reason)
             missed += 1
         shutil.rmtree(tree)
     print("\n%d of %d mutations turned at least one test red." % (len(MUTATIONS) - missed, len(MUTATIONS)))

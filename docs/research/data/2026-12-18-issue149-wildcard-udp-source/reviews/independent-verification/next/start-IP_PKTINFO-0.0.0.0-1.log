@@ -1,0 +1,10 @@
+[info ] fd table presized to 2176 descriptors
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen udp 0.0.0.0:23149  balance=p2c servers=1
+[info ]     datagrams are relayed whole up to 4025 bytes from clients and 4097 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
+[info ]     bound to the wildcard: each reply leaves from the address its client sent to
+[info ]     server 127.0.0.1:45181 weight=1
+[info ] zl4 1.0.0-beta.1 (f942a8b) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3: 2 workers, 128 x 4097B buffers per worker, max 1024 conns, nofile=524288
+[error] setsockopt: NOPROTOOPT
+[error] worker 0 failed to start: Sys
+[error] fatal: NoWorkers

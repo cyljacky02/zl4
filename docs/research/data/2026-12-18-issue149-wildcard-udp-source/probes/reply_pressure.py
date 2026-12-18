@@ -42,9 +42,9 @@ def main():
     if os.geteuid() != 0:
         sys.exit("needs root")
     zl4 = os.path.abspath(sys.argv[1])
-    netlab.up()
     p = None
     try:
+        netlab.up()
         backend()
         d = tempfile.mkdtemp(prefix="zl4-pressure-")
         conf = os.path.join(d, "zl4.conf")
@@ -88,7 +88,11 @@ def main():
     finally:
         if p and p.poll() is None:
             p.send_signal(signal.SIGTERM)
-            p.wait(timeout=20)
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
         netlab.down()
 
 

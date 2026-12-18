@@ -16,9 +16,11 @@ multicast and link-local datagrams.
 
 Needs root and Python 3.12 (os.setns).
 """
-import os, socket, subprocess
+import os, secrets, socket, subprocess, time
 
-NS = {"H": "z149h", "R": "z149r", "C": "z149c"}
+_TAG = "z149-%d-%s" % (os.getpid(), secrets.token_hex(4))
+NS = {"H": _TAG + "-h", "R": _TAG + "-r", "C": _TAG + "-c"}
+_OWNED = []
 
 
 def sh(cmd, check=True):
@@ -30,55 +32,62 @@ def ns(name, cmd, check=True):
 
 
 def down():
-    for n in NS.values():
+    while _OWNED:
+        n = _OWNED.pop()
         sh("ip netns del %s" % n, check=False)
 
 
 def up():
-    down()
     for n in NS.values():
-        sh("ip netns add %s" % n)
-        sh("ip netns exec %s ip link set lo up" % n)
-    sh("ip link add ha netns %s type veth peer name ra netns %s" % (NS["H"], NS["R"]))
-    sh("ip link add hb netns %s type veth peer name rb netns %s" % (NS["H"], NS["R"]))
-    sh("ip link add c0 netns %s type veth peer name rc netns %s" % (NS["C"], NS["R"]))
-    for n in NS:
-        for k in ("all", "default"):
-            ns(n, "sysctl -qw net.ipv4.conf.%s.rp_filter=0" % k)
-            ns(n, "sysctl -qw net.ipv6.conf.%s.accept_dad=0" % k)
-    ns("R", "sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1")
-    plan = [
-        ("H", "ha", ["10.9.0.1/24", "10.9.0.100/24"], ["fd00:9::1/64", "fd00:9::100/64"]),
-        ("H", "hb", ["10.8.0.1/24"], ["fd00:8::1/64"]),
-        ("R", "ra", ["10.9.0.254/24"], ["fd00:9::254/64"]),
-        ("R", "rb", ["10.8.0.254/24"], ["fd00:8::254/64"]),
-        ("R", "rc", ["10.7.0.254/24"], ["fd00:7::254/64"]),
-        ("C", "c0", ["10.7.0.2/24"], ["fd00:7::2/64"]),
-    ]
-    for n, dev, v4, v6 in plan:
-        ns(n, "sysctl -qw net.ipv4.conf.%s.rp_filter=0" % dev)
-        for a in v4:
-            ns(n, "ip addr add %s brd + dev %s" % (a, dev))
-        for a in v6:
-            ns(n, "ip -6 addr add %s dev %s nodad" % (a, dev))
-        ns(n, "ip link set %s up" % dev)
-    ns("C", "ip route add default via 10.7.0.254")
-    ns("C", "ip -6 route add default via fd00:7::254")
-    ns("H", "ip route add 10.7.0.0/24 via 10.9.0.254 dev ha")
-    ns("H", "ip -6 route add fd00:7::/64 via fd00:9::254 dev ha")
-    # AnyIP: a whole prefix is local to H, and no interface carries an address in it.
-    ns("H", "ip route add local 10.99.0.0/24 dev lo")
-    ns("H", "ip -6 route add local fd00:99::/64 dev lo")
-    ns("R", "ip route add 10.99.0.0/24 via 10.9.0.1")
-    ns("R", "ip -6 route add fd00:99::/64 via fd00:9::1")
-    # Let the link-local addresses and the neighbour tables settle.
-    for _ in range(50):
-        if "tentative" not in ns("H", "ip -6 addr") + ns("R", "ip -6 addr") + ns("C", "ip -6 addr"):
-            break
-        import time
-        time.sleep(0.1)
-    ns("C", "ping -c1 -W1 10.9.0.1", check=False)
-    ns("C", "ping -6 -c1 -W1 fd00:9::1", check=False)
+        if os.path.exists("/run/netns/%s" % n):
+            raise RuntimeError("namespace %s already exists; refusing to clobber unowned namespace" % n)
+    try:
+        for n in NS.values():
+            sh("ip netns add %s" % n)
+            _OWNED.append(n)
+            sh("ip netns exec %s ip link set lo up" % n)
+        sh("ip link add ha netns %s type veth peer name ra netns %s" % (NS["H"], NS["R"]))
+        sh("ip link add hb netns %s type veth peer name rb netns %s" % (NS["H"], NS["R"]))
+        sh("ip link add c0 netns %s type veth peer name rc netns %s" % (NS["C"], NS["R"]))
+        for n in NS:
+            for k in ("all", "default"):
+                ns(n, "sysctl -qw net.ipv4.conf.%s.rp_filter=0" % k)
+                ns(n, "sysctl -qw net.ipv6.conf.%s.accept_dad=0" % k)
+        ns("R", "sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1")
+        plan = [
+            ("H", "ha", ["10.9.0.1/24", "10.9.0.100/24"], ["fd00:9::1/64", "fd00:9::100/64"]),
+            ("H", "hb", ["10.8.0.1/24"], ["fd00:8::1/64"]),
+            ("R", "ra", ["10.9.0.254/24"], ["fd00:9::254/64"]),
+            ("R", "rb", ["10.8.0.254/24"], ["fd00:8::254/64"]),
+            ("R", "rc", ["10.7.0.254/24"], ["fd00:7::254/64"]),
+            ("C", "c0", ["10.7.0.2/24"], ["fd00:7::2/64"]),
+        ]
+        for n, dev, v4, v6 in plan:
+            ns(n, "sysctl -qw net.ipv4.conf.%s.rp_filter=0" % dev)
+            for a in v4:
+                ns(n, "ip addr add %s brd + dev %s" % (a, dev))
+            for a in v6:
+                ns(n, "ip -6 addr add %s dev %s nodad" % (a, dev))
+            ns(n, "ip link set %s up" % dev)
+        ns("C", "ip route add default via 10.7.0.254")
+        ns("C", "ip -6 route add default via fd00:7::254")
+        ns("H", "ip route add 10.7.0.0/24 via 10.9.0.254 dev ha")
+        ns("H", "ip -6 route add fd00:7::/64 via fd00:9::254 dev ha")
+        # AnyIP: a whole prefix is local to H, and no interface carries an address in it.
+        ns("H", "ip route add local 10.99.0.0/24 dev lo")
+        ns("H", "ip -6 route add local fd00:99::/64 dev lo")
+        ns("R", "ip route add 10.99.0.0/24 via 10.9.0.1")
+        ns("R", "ip -6 route add fd00:99::/64 via fd00:9::1")
+        # Let the link-local addresses and the neighbour tables settle.
+        for _ in range(50):
+            if "tentative" not in ns("H", "ip -6 addr") + ns("R", "ip -6 addr") + ns("C", "ip -6 addr"):
+                break
+            time.sleep(0.1)
+        ns("C", "ping -c1 -W1 10.9.0.1", check=False)
+        ns("C", "ping -6 -c1 -W1 fd00:9::1", check=False)
+    except BaseException:
+        down()
+        raise
 
 
 def enter(name):
@@ -123,7 +132,9 @@ def linklocal(name, dev):
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] == ["down"]:
-        down()
-    else:
+        sys.exit("refusing blind cross-process teardown: netlab.py creates per-run owned namespaces and removes only those it created")
+    try:
         up()
         print(ns("H", "ip -br addr"), ns("H", "ip route"), ns("H", "ip -6 route"), sep="\n")
+    finally:
+        down()

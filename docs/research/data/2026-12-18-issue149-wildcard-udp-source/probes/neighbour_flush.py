@@ -13,7 +13,7 @@ question. The second half repeats it with strict reverse-path filtering on
 the router, which then refuses an ARP request from an address it routes
 elsewhere.
 """
-import os, signal, sys, tempfile, time
+import os, signal, subprocess, sys, tempfile, time
 import netlab
 import wildcard_e2e as e2e
 
@@ -32,9 +32,9 @@ def main():
     if os.geteuid() != 0:
         sys.exit("needs root")
     zl4 = os.path.abspath(sys.argv[1])
-    netlab.up()
     p = None
     try:
+        netlab.up()
         e2e.backend()
         p = e2e.start(zl4, 1, tempfile.mkdtemp(prefix="zl4-nd-"))
         print("# kernel=%s\n" % os.uname().release)
@@ -52,7 +52,11 @@ def main():
     finally:
         if p and p.poll() is None:
             p.send_signal(signal.SIGTERM)
-            p.wait(timeout=20)
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
         netlab.down()
 
 
