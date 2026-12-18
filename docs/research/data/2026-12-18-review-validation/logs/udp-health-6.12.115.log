@@ -1,0 +1,3 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aarc
+health off: 40 new flows -> backend 1 (also accepts TCP): 20, backend 2 (UDP only): 20, answered 40; log: no backend marked down
+health on : 40 new flows -> backend 1 (also accepts TCP): 40, backend 2 (UDP only):  0, answered 40; log: [warn ] backend 127.0.0.1:47114 is DOWN

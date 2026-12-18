@@ -15,11 +15,13 @@ def port(kind):
     s = socket.socket(socket.AF_INET, kind); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
-def start(name, body):
+def start(name, body, may_refuse=False):
     conf = os.path.join(D, name + ".conf"); log = os.path.join(D, name + ".log")
     open(conf, "w").write("workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\n" + body)
     p = subprocess.Popen([ZL4, "-c", conf], stdout=open(log, "w"), stderr=subprocess.STDOUT)
     time.sleep(0.6)
+    if p.poll() is not None and may_refuse:
+        return None, log
     assert p.poll() is None, open(log).read()
     return p, log
 
@@ -71,7 +73,11 @@ def parse_v2(d):
 def proxy_udp(listen_host, send_to):
     be = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); be.bind(("127.0.0.1", 0)); be.settimeout(0.5)
     lp = port(socket.SOCK_DGRAM)
-    p, log = start("ppudp", "listen udp %s:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n" % (listen_host, lp, be.getsockname()[1]))
+    p, log = start("ppudp", "listen udp %s:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n" % (listen_host, lp, be.getsockname()[1]), may_refuse=True)
+    if p is None:
+        said = [l for l in open(log).read().splitlines() if "proxy_protocol" in l]
+        print("PROXY v2 over UDP, listener %s: zl4 refuses to start: %s" % (listen_host, (said or ["(no message)"])[0][:118]))
+        return
     c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for m in (b"A", b"B"): c.sendto(m, (send_to, lp)); time.sleep(0.05)
     got = []

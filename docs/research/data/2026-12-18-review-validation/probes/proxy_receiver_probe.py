@@ -54,12 +54,19 @@ open(D + "/dnsdist.conf", "w").write(
     'setLocal("127.0.0.1:%d")\nsetACL({"0.0.0.0/0"})\nsetProxyProtocolACL({"127.0.0.0/8"})\n'
     'addAction(AllRule(), LuaAction(function(dq) return DNSAction.Spoof, dq.remoteaddr:toString() end))\n' % DNS_PORT)
 dd = subprocess.Popen(["dnsdist", "--supervised", "--disable-syslog", "-C", D + "/dnsdist.conf"], stdout=open(D + "/dnsdist.log", "w"), stderr=subprocess.STDOUT)
-open(D + "/zl4.conf", "w").write(
-    "workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\n"
-    "listen udp 127.0.0.1:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n"
-    "listen tcp 127.0.0.1:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n" % (UDP_PORT, DNS_PORT, TCP_PORT, DNS_PORT))
+HEAD = "workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\n"
+UDP = "listen udp 127.0.0.1:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n" % (UDP_PORT, DNS_PORT)
+TCP = "listen tcp 127.0.0.1:%d {\n  proxy_protocol v2\n  server 127.0.0.1:%d\n}\n" % (TCP_PORT, DNS_PORT)
+open(D + "/zl4.conf", "w").write(HEAD + UDP + TCP)
 zl = subprocess.Popen([ZL4, "-c", D + "/zl4.conf"], stdout=open(D + "/zl4.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(1.5)
+refused = None
+if zl.poll() is not None:
+    # A build that refuses proxy_protocol on a UDP listener: say so, and go on with TCP alone.
+    refused = ([l for l in open(D + "/zl4.log").read().splitlines() if "proxy_protocol" in l] or ["(no message)"])[0]
+    open(D + "/zl4.conf", "w").write(HEAD + TCP)
+    zl = subprocess.Popen([ZL4, "-c", D + "/zl4.conf"], stdout=open(D + "/zl4.log", "w"), stderr=subprocess.STDOUT)
+    time.sleep(1.0)
 try:
     assert dd.poll() is None, open(D + "/dnsdist.log").read()
     assert zl.poll() is None, open(D + "/zl4.log").read()
@@ -68,8 +75,11 @@ try:
     print("dnsdist requires a PROXY header from 127.0.0.0/8 and answers with the client address it believes.")
     print("UDP control, header and query in one datagram, announcing 198.51.100.7:  answer = %s" % answer_address(udp_ask(DNS_PORT, v2_header("198.51.100.7", 4242, "127.0.0.1", DNS_PORT) + QUERY)))
     print("UDP control, bare query with no header:                                  answer = %s" % answer_address(udp_ask(DNS_PORT, QUERY)))
-    got = [answer_address(udp_ask(UDP_PORT, QUERY)) for _ in range(5)]
-    print("UDP through zl4 with proxy_protocol v2, five queries:                     answers = %s" % got)
+    if refused:
+        print("UDP through zl4 with proxy_protocol v2:                                   zl4 refuses to start: %s" % refused[:110])
+    else:
+        got = [answer_address(udp_ask(UDP_PORT, QUERY)) for _ in range(5)]
+        print("UDP through zl4 with proxy_protocol v2, five queries:                     answers = %s" % got)
     print("TCP control, header then query, announcing 198.51.100.7:                 answer = %s" % answer_address(tcp_ask(DNS_PORT, v2_header("198.51.100.7", 4242, "127.0.0.1", DNS_PORT, dgram=False))))
     print("TCP through zl4 with proxy_protocol v2:                                   answer = %s" % answer_address(tcp_ask(TCP_PORT)))
 finally:

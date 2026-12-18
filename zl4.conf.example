@@ -101,6 +101,8 @@ listen tcp 0.0.0.0:8080 {
 # VIP) give each address its own block instead: see "UDP" in the README.
 listen udp 0.0.0.0:5300 {
     balance       hash        # source-IP affinity via a consistent-hash table
+    # proxy_protocol is refused here: zl4 does not yet send the header in
+    # every datagram, as the specification requires for UDP.
     idle_timeout  60s         # session lifetime after the last packet
     server 10.0.0.9:53
     server 10.0.0.10:53

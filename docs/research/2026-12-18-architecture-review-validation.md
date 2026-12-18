@@ -133,7 +133,7 @@ restart a unit that exits 0.
 | A | **A drain relays nothing for UDP and still waits the whole `drain_timeout`.** Replies leave on the listening socket, which the drain closes first. A reply owed at the stop is lost, yet counted in `zl4_udp_packets_down`. | Run: five stops with one live session took 4.05 to 4.10 s at `drain_timeout 4s`; a TCP connection got its reply and stopped in 0.30 s | Fixed: sessions close with the listener, and the same five stops took 1 to 4 ms. The owed reply is still lost; see ADR-0008's amendment |
 | B | **A UDP listener on the wildcard answers from the wrong address** on a host with more than one. A connected client never gets the reply. `zl4.conf.example` uses `listen udp 0.0.0.0:5300`. | Run: network namespace, primary 10.9.0.1 plus secondary 10.9.0.100; reply to a `.100` request came from `.1` | Documented, said at start. Not fixed |
 | C | **The PROXY header's destination is `0.0.0.0`** on a wildcard listener, TCP and UDP. | Run | Fixed for TCP. UDP needs B's fix |
-| D | **PROXY over UDP sends the header as its own datagram**, once per session. The specification's 2026-04-27 revision requires header and payload in the same datagram, every datagram. A real receiver drops everything zl4 relays this way. | Run: dnsdist 2.0.2, requiring the header, answered 0 of 5 queries through zl4 and answered the same query sent with its header in one datagram. zl4's TCP form it accepted | Documented, warned about at start. Not fixed |
+| D | **PROXY over UDP sends the header as its own datagram**, once per session. The specification's 2026-04-27 revision requires header and payload in the same datagram, every datagram. A real receiver drops everything zl4 relays this way. | Run: dnsdist 2.0.2, requiring the header, answered 0 of 5 queries through zl4 and answered the same query sent with its header in one datagram. zl4's TCP form it accepted | Refused at start since the owner's decision of 2026-12-18. The specified form is not implemented |
 | E | **Other starts that degrade without stopping.** A taken `stats` port logs one error and serves on. A health or stats thread that fails to spawn logs nothing. With one of two workers failing to spawn the log says "1/1 workers running". | Stats port: Run. Thread spawns: Verifier. Log line: Read | Not changed |
 | F | **`SIGHUP` kills with no drain**, and a second `SIGTERM`, `SIGINT` or `SIGQUIT` during a drain does nothing. | Run | Not changed |
 | G | **A Debug build panics on the second UDP request** when `buffer_size` is not a multiple of four: the receive header is read through an aligned cast. A release build relies on the same cast. | Run: `buffer_size 4097` and `4098` abort with "incorrect alignment"; 4096 and 4100 do not | Fixed |
@@ -146,16 +146,18 @@ Smaller items, none changed:
   succeeded (Read; visible in A).
 - A session's key ignores the destination address, so one client reaching two
   local addresses shares a session (Verifier; Read).
-- Active health checks are TCP connects, also for a UDP listener's backends
-  (Read; not tested).
+- Active health checks are TCP connects, also for a UDP listener's backends.
+  With `health on`, a backend that answers UDP and accepts no TCP is marked
+  DOWN: of 40 new flows over two such backends, all 40 went to the one that
+  also had a TCP listener on its port, against 20 and 20 with health off
+  (Run, `udp_health_probe.py`).
 - `/metrics` stops answering when the drain begins (Read).
 - An empty datagram ends a multishot receive in either direction, so each one
   costs a re-arm (Run, `trunc_semantics.c`).
 
 ## What the branch changes
 
-On `origin/main`, in the order the changes were made. Commits after these
-five only add to this record.
+On `origin/main`, in the order the changes were made.
 
 1. **UDP, signals, exit status.**
    - `udp.zig`: `MSG_TRUNC` on the return receive; oversized datagrams dropped
@@ -176,16 +178,20 @@ five only add to this record.
    - `main.zig`: `StopSignals.open` also proves the poll works and restores
      the signal mask it found. `wait` no longer spins on a poll error, and a
      failed read no longer keeps it waiting.
-4. **After the later checks.** `main.zig` warns at start when a UDP listener
-   sets `proxy_protocol` (D), and this record gains those checks.
+4. **After the later checks.** `main.zig` warned at start when a UDP listener
+   set `proxy_protocol` (D), and this record gained those checks.
 5. **Line references.** The edits above moved 28 of the 82 line references
    the ADRs make into the seven changed files. They are refreshed: 27 by
    mapping through the diff, each checked to name the same line of code as
    before, and one by hand (ADR-0005).
+6. **The owner's decision on D.** `config.zig` refuses `proxy_protocol` on a
+   `listen udp` block, and `udp.zig` no longer has the code that sent the
+   standalone header. The warning of step 4 goes with it.
 
-Eleven tests are new. Six were also run against a build with the one change
-they cover reverted, and failed there: the oversized reply, the empty reply,
-the drain, the PROXY destination, the queued reply and the unaligned address.
+Twelve tests are new. Seven were also run against the code without the one
+change they cover, and failed there: the oversized reply, the empty reply,
+the drain, the PROXY destination, the queued reply, the unaligned address and
+the refused UDP `proxy_protocol`.
 For the signal reader and the exit status, the failing case is the unpatched
 binary in `lifecycle_probe.sh`.
 
@@ -193,15 +199,23 @@ Full suite, Debug and ReleaseFast, on arm64:
 
 | Kernel | `a3e0009` | Branch |
 |---|---|---|
-| 6.12.115 (Debian 13), the floor's pinned sublevel | 1111 of 1209 passed, 98 skipped | 1177 of 1275 passed, 98 skipped |
-| 6.18.68 (kernel.org build), the recommended line | 1117 of 1209, 92 skipped | 1183 of 1275, 92 skipped |
-| 7.0.0-38 (Ubuntu 26.04) | not run | 1183 of 1275, 92 skipped |
+| 6.12.115 (Debian 13), the floor's pinned sublevel | 1111 of 1209 passed, 98 skipped | 1183 of 1281 passed, 98 skipped |
+| 6.18.68 (kernel.org build), the recommended line | 1117 of 1209, 92 skipped | 1189 of 1281, 92 skipped |
+| 7.0.0-38 (Ubuntu 26.04) | not run | 1189 of 1281, 92 skipped |
 
 35 of 35 steps succeeded in every run and no suite was reported from cache.
-The 66 added tests are 11 tests in each of the six `src/main.zig` suites. The
+The 72 added tests are 12 tests in each of the six `src/main.zig` suites. The
 baseline was run in Debug only. The branch figures are for its final tree.
 
+**GitHub Actions**, once jobs started again on 2026-12-18: `test.yml` passed
+on all six lanes, x86_64, for the branch as it stood before step 6 below
+(run 50282147043: runner, 6.12.115 and 6.18.60, each in debug and fast). The
+pull request carries the run for the final tree.
+
 ## Six checks made after the fixes, each against something the fixes had not met
+
+These were made on the branch before step 6 above. The twelfth test, and the
+refusal it covers, came after them.
 
 - **x86_64.** The six `src/main.zig` suites were cross-compiled for
   `x86_64-linux` and run in an emulated x86_64 guest on Debian's
@@ -259,8 +273,8 @@ baseline was run in Debug only. The branch figures are for its final tree.
      28. Once the client's address is parsed, the header is written over the
      receive header, flush against the payload, and the existing send covers
      both. v1 cannot describe UDP and would be refused on a UDP listener.
-   - Until D is done, refusing `proxy_protocol` on `listen udp` at startup
-     would be more honest than the warning the branch adds.
+   - Decided 2026-12-18: until D is done, `proxy_protocol` on `listen udp`
+     is refused at startup (`docs/agents/decisions.md`).
 4. **E and F** are product choices: whether a taken `stats` port or a failed
    auxiliary thread refuses the start, and what `SIGHUP` and a second stop
    signal do.
@@ -269,8 +283,9 @@ baseline was run in Debug only. The branch figures are for its final tree.
 
 ## What was not tested
 
-- **x86_64 on real hardware.** The x86_64 runs above are emulated. CI and the
-  release artifact are x86_64.
+- **The x86_64 release artifact itself.** The suite ran on x86_64 under
+  emulation and then in GitHub Actions. The probes in this record ran on
+  arm64 only.
 - **Load at scale.** The repository has no UDP benchmark, and the rate check
   above is one saturated worker on loopback.
 - **A real NIC.** Everything ran on loopback or a veth pair.

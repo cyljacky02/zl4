@@ -24,7 +24,6 @@ const pool = @import("pool.zig");
 const bufring = @import("bufring.zig");
 const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
-const proxyproto = @import("proxyproto.zig");
 const metrics = @import("metrics.zig");
 const wrk = @import("worker.zig");
 
@@ -322,8 +321,6 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     l.group.acquire(bi);
     s.acquired = true;
 
-    if (l.cfg.proxy_protocol != .none) sendProxyHeader(w, si);
-
     hashInsert(w, si);
     armUpstreamRecv(w, si);
     if (l.cfg.idle_timeout_ms > 0)
@@ -332,22 +329,6 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     w.stats.udp_sessions_opened.inc();
     w.stats.udp_sessions_active.add(1);
     return si;
-}
-
-/// PROXY protocol for UDP is a single datagram prepended to the flow, per the
-/// spec's connectionless guidance.
-fn sendProxyHeader(w: *Worker, si: u32) void {
-    const s = w.sessions.at(si);
-    const l = &w.listeners[s.lid];
-    var buf: [proxyproto.MAX_LEN]u8 = undefined;
-    const hdr = proxyproto.encode(
-        &buf,
-        if (l.cfg.proxy_protocol == .v1) .v1 else .v2,
-        .dgram,
-        s.key,
-        l.local,
-    );
-    _ = linux.sendto(s.fd_up, hdr.ptr, hdr.len, wrk.MSG_NOSIGNAL, null, 0);
 }
 
 // ---------------------------------------------------------------------------

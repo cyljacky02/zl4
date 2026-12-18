@@ -39,8 +39,9 @@ shell ones need bash 4 or newer.
 | `probes/ci_probe.sh <checkout>` | Runs the real `.github/account-lane.sh` on synthetic build summaries and stand-in suites whose per-suite counts differ. | |
 | `probes/mixed_probe.py <zl4> [workers]` | Bulk TCP echo with `recv_bundle on` while UDP replies of every kind arrive on the same workers. Checks every TCP byte, `zl4_bundle_desync`, and the stop time with sessions live. | |
 | `probes/udp_rate.sh <zl4-base> <zl4-fix> [reply-bytes]` | Alternates the two builds under a closed-loop request/reply load that saturates one worker. Reports replies per second and per zl4 CPU-second. A sanity check, not a benchmark. Builds `udp_rate.c`. | `cc` |
-| `probes/proxy_receiver_probe.py <zl4>` | zl4's PROXY output against dnsdist, which is told to require the header and to answer with the client address it believes. | `dnsdist` |
+| `probes/proxy_receiver_probe.py <zl4>` | zl4's PROXY output against dnsdist, which is told to require the header and to answer with the client address it believes. A build that refuses `proxy_protocol` on a UDP listener is reported as refusing, and the TCP part still runs. | `dnsdist` |
 | `probes/supervisor_probe.sh <zl4-base> <zl4-fix>` | Runs each build as a transient systemd unit with `Restart=on-failure`, makes its ring fail, and reads what systemd did. | root, `strace` |
+| `probes/udp_health_probe.py <zl4>` | Two UDP backends, one of which also accepts TCP on its port. Where do 40 new flows go with `health on`, and with it off? | |
 | `probes/proxy_v6_wildcard_probe.py <zl4>` | The PROXY v2 header a TCP listener on `[::]` sends, for clients arriving over IPv6 and over IPv4. | |
 | `probes/lane_receipt.sh <vm> <LANE_KERNEL>` | On a Lima VM that already runs the lane's kernel: `zig build test --summary all`, then the repository's `.github/account-lane.sh`, in Debug and ReleaseFast. Replaces only `.github/lane.sh`, in the VM's copy, with a local exec. | Lima, the tree at `~/w/fix` in the VM |
 | `probes/required_steps.sh <vm>` | `test.yml`'s four Required steps as written there, each read by `account-lane.sh required`. | as above |
@@ -68,7 +69,11 @@ shell ones need bash 4 or newer.
 
 - `logs/mixed-6.18.68.log`, `logs/udp-rate-6.18.68.log`,
   `logs/proxy-receiver-6.18.68.log`, `logs/supervisor-6.18.68.log`: the four
-  probes of those names, on 6.18.68. In the mixed log, `lost_fitting` counts
+  probes of those names, on 6.18.68. The receiver log is for `zl4-base`,
+  which sends the standalone header, and then for `fix`, which refuses the
+  setting. The other three, the x86_64 log, and the lane-accounting and
+  required-steps logs were made on the branch one step before it refused
+  `proxy_protocol` on UDP; that step touches none of what they exercise. In the mixed log, `lost_fitting` counts
   replies that fit a buffer and did not arrive: at `a3e0009` those are the 150
   empty ones.
 - `logs/x86_64-6.12.122.log`: the six `src/main.zig` test binaries,
@@ -80,6 +85,7 @@ shell ones need bash 4 or newer.
 
 - `logs/proxy-v6-wildcard-6.12.115.log`: that probe, for `zl4-base` and then
   `fix`.
+- `logs/udp-health-6.12.115.log`: `udp_health_probe.py` on the branch.
 - `logs/lane-accounting-*.log`, `logs/required-steps-*.log`: the two scripts
   of those names on the three kernels, for the branch.
 
