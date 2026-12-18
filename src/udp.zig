@@ -598,14 +598,15 @@ test "recvmsg layout matches the kernel ABI" {
 
 /// One worker relaying UDP between real loopback sockets: a client, the
 /// worker's listener, and a backend the test answers for, over a 64-buffer
-/// arena. Nothing runs the loop: `run` turns it for a bounded time as
+/// arena. A second backend is bound and stays out of the group until a test
+/// asks for it (`twoBackends`). Nothing runs the loop: `run` turns it for a bounded time as
 /// `Worker.run` would, and a test can also take completions as they come and
 /// dispatch them itself. Laid out in place, because the worker points into it.
 const Relay = struct {
     cfg: config.Config,
     lc: config.Listener,
-    servers: [1]config.Server,
-    states: [1]upstream.ServerState,
+    servers: [2]config.Server,
+    states: [2]upstream.ServerState,
     group: upstream.Group,
     stop: std.atomic.Value(bool),
     shared: wrk.Shared,
@@ -615,6 +616,7 @@ const Relay = struct {
     w: Worker,
     client: sys.fd_t,
     backend: sys.fd_t,
+    backend2: sys.fd_t,
 
     const timer_ud: u64 = 0x7E57_0000_0000_0001;
 
@@ -625,6 +627,8 @@ const Relay = struct {
         errdefer sys.closeFd(listen_fd);
         const backend = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
         errdefer sys.closeFd(backend);
+        const backend2 = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
+        errdefer sys.closeFd(backend2);
         const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
         errdefer sys.closeFd(client);
         const local = try sys.localAddr(listen_fd);
@@ -633,8 +637,8 @@ const Relay = struct {
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
             .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms },
-            .servers = .{.{ .addr = try sys.localAddr(backend) }},
-            .states = .{.{}},
+            .servers = .{ .{ .addr = try sys.localAddr(backend) }, .{ .addr = try sys.localAddr(backend2) } },
+            .states = .{ .{}, .{} },
             .group = undefined,
             .stop = .init(false),
             .shared = undefined,
@@ -644,9 +648,10 @@ const Relay = struct {
             .w = undefined,
             .client = client,
             .backend = backend,
+            .backend2 = backend2,
         };
-        self.lc.servers = &self.servers;
-        self.group = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
+        self.lc.servers = self.servers[0..1];
+        self.group = .{ .servers = self.servers[0..1], .state = self.states[0..1], .balance = .p2c, .health = .{} };
         self.shared = .{
             .cfg = &self.cfg,
             .groups = (&self.group)[0..1],
@@ -683,6 +688,19 @@ const Relay = struct {
         self.w.bucket_mask = self.buckets.len - 1;
         self.w.rng = pool.Rng.init(1);
         self.w.now = sys.nowMs();
+    }
+
+    /// Put the second backend in the group, round robin: the first session
+    /// goes to the first backend. With `health_fall 2` for the data path.
+    fn twoBackends(self: *Relay) !void {
+        self.lc.servers = &self.servers;
+        self.group.servers = &self.servers;
+        self.group.state = &self.states;
+        self.group.balance = .round_robin;
+        self.group.passive_fail = 2;
+        const l = &self.listeners[0];
+        l.sel.deinit();
+        try l.sel.init(&self.group);
     }
 
     /// Run a real-ring scenario in a bounded child. It deliberately keeps the
@@ -848,6 +866,86 @@ const Relay = struct {
         return .{ .count = count, .len = len };
     }
 };
+
+// #156. A session lasts as long as its client keeps sending, so it outlived
+// its backend: marked DOWN, the backend still got every datagram of every
+// established flow (57 of 57 on the floor).
+test "a session whose backend is DOWN moves on its client's next datagram, and stays when nothing is up" {
+    try Relay.inChild(60_000, sessionMovesOffADownBackend);
+}
+
+fn sessionMovesOffADownBackend(r: *Relay) !void {
+    try r.twoBackends();
+    _ = try r.open(); // the first backend read "hello": the session is its
+    var buf: [16]u8 = undefined;
+
+    r.group.setUp(0, false, "test");
+    try std.testing.expectEqual(@as(usize, 5), linux.write(r.client, "again", 5));
+    try r.settle();
+    const moved = (try Relay.receiveOne(r.backend2, 1000, &buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("again", buf[0..moved]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend, 20, &buf));
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
+
+    // Every backend down: the view fails open, there is nowhere better to
+    // go, and the session stays where it is.
+    r.group.setUp(1, false, "test");
+    try std.testing.expectEqual(@as(usize, 5), linux.write(r.client, "third", 5));
+    try r.settle();
+    const stayed = (try Relay.receiveOne(r.backend2, 1000, &buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("third", buf[0..stayed]);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+}
+
+// #156. The ICMP error for a relayed datagram is the socket's pending error,
+// and the kernel hands it to whichever call comes next. On the floor 10 of 13
+// came back on a send, where they were counted as I/O errors and never
+// reached the backend's run of failures.
+test "a refusal on a send to the backend counts once and ends the session; on a reply to the client it is an I/O error" {
+    try Relay.inChild(60_000, refusalOnASendCounts);
+}
+
+fn refusalOnASendCounts(r: *Relay) !void {
+    try r.twoBackends();
+    _ = try r.open();
+    const si = lookup(&r.w, 0, try sys.localAddr(r.client)) orelse return error.TestUnexpectedResult;
+    const refused: linux.io_uring_cqe = .{ .user_data = 0, .res = -@as(i32, @intFromEnum(linux.E.CONNREFUSED)), .flags = 0 };
+
+    // The reply's send goes out on the listener, to the client: its failure
+    // says nothing about the backend.
+    onSendDone(&r.w, si, NILB, refused, false);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_refused.get());
+    try std.testing.expectEqual(State.open, r.w.sessions.at(si).state);
+    try std.testing.expectEqual(@as(u32, 0), r.states[0].consec_fail.load(.monotonic));
+
+    // The same error on a send to the backend is the backend refusing.
+    onSendDone(&r.w, si, NILB, refused, true);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_refused.get());
+    try std.testing.expectEqual(@as(u64, 1), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u32, 1), r.states[0].consec_fail.load(.monotonic));
+    try std.testing.expectEqual(State.closing, r.w.sessions.at(si).state);
+
+    // A later send of the same burst completes on the closed session: the
+    // one refusal is not counted twice.
+    onSendDone(&r.w, si, NILB, refused, true);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_refused.get());
+    try std.testing.expectEqual(@as(u32, 1), r.states[0].consec_fail.load(.monotonic));
+    try std.testing.expect(r.group.isUp(0));
+    try r.settle();
+}
+
+test "the errors that mean a backend refused a datagram" {
+    // What the kernel reports to a connected UDP socket for an ICMP error:
+    // a closed port, an administrative reject over IPv4 and over IPv6, and
+    // the unreachables it treats as fatal.
+    for ([_]linux.E{ .CONNREFUSED, .HOSTUNREACH, .ACCES, .NETUNREACH, .HOSTDOWN, .NONET, .NOPROTOOPT }) |e|
+        try std.testing.expect(isRefusal(e));
+    // The path's MTU, this host's own shortages, a cancelled request.
+    for ([_]linux.E{ .MSGSIZE, .AGAIN, .NOBUFS, .NOMEM, .PERM, .CANCELED, .INTR }) |e|
+        try std.testing.expect(!isRefusal(e));
+}
 
 // #125. io_uring picks a provided buffer before it looks for data, so a
 // receive submitted while the ring is empty fails ENOBUFS at once. A UDP
