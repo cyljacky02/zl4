@@ -12,8 +12,15 @@ const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
 const linux = sys.linux;
 
+/// How the run ended, read from the worker records before `finish` frees
+/// them: afterwards nothing else says why the workers stopped. What it means
+/// for the process's exit status is main's to decide.
 pub const Completion = struct {
     evidence_incomplete: bool = false,
+    /// Workers whose `run` returned on an unusable ring instead of draining.
+    /// Any such worker also set the stop flag, so the others drained because
+    /// of it and not because a signal asked.
+    ring_unusable: u32 = 0,
 };
 
 pub const Workers = struct {
@@ -234,6 +241,8 @@ pub const Workers = struct {
         var completion = Completion{};
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
+            // A worker that never became ready kept the default: it did not run.
+            if (t.end == .ring_unusable) completion.ring_unusable += 1;
             sys.closeFd(t.worker.wake_fd);
         }
         const allocator = self.allocator;
@@ -613,6 +622,8 @@ fn usableWorkersReleaseOwnership() !void {
     const completion = owned.finish();
     finished = true;
     try std.testing.expect(!completion.evidence_incomplete);
+    // A drained run is not a failed one.
+    try std.testing.expectEqual(@as(u32, 0), completion.ring_unusable);
     try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
@@ -708,6 +719,10 @@ fn fatalRingRetainsInFlightBacking() !void {
     owner.deinit();
     owner_released = true;
     try std.testing.expect(!completion.evidence_incomplete);
+    // The cause outlives the records `finish` freed: main turns it into a
+    // failing exit status. Until it was carried here the run ended like a
+    // requested shutdown, status 0.
+    try std.testing.expectEqual(@as(u32, 1), completion.ring_unusable);
     try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(wake_fd, linux.F.GETFD, 0)));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(ring_fd, linux.F.GETFD, 0)));
     // No dereference of the consumed owner or worker records after finish.

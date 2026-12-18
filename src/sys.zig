@@ -293,6 +293,13 @@ pub const Addr = extern struct {
         return h ^ (h >> 29);
     }
 
+    /// The wildcard, 0.0.0.0 or ::, which a listener binds to take datagrams
+    /// and connections for every address the host has.
+    pub fn isUnspecified(self: Addr) bool {
+        const n: usize = if (self.family == AF_INET) 4 else 16;
+        return std.mem.allEqual(u8, self.ip[0..n], 0);
+    }
+
     pub fn sockLen(self: Addr) linux.socklen_t {
         return if (self.family == AF_INET)
             @sizeOf(posix.sockaddr.in)
@@ -875,6 +882,14 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "the wildcard address is recognised in both families, and nothing else is" {
+    try std.testing.expect((try Addr.parse("0.0.0.0:53")).isUnspecified());
+    try std.testing.expect((try Addr.parse("[::]:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("127.0.0.1:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("[::1]:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("10.0.0.0:53")).isUnspecified());
 }
 
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {

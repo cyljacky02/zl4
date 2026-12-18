@@ -9,6 +9,7 @@ const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
+const udp = @import("udp.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 
@@ -170,6 +171,18 @@ fn summarise(cfg: *const config.Config) void {
         // could be a plain row under another name (issue #59).
         if (kernel.sendsZeroCopy(l))
             sys.info("    zero-copy transmit: coalesced sends of {d}+ bytes go SEND_ZC/SENDMSG_ZC, usage reporting requested (Linux 6.2; refused once per worker below it)", .{l.zerocopy_min});
+        if (l.proto == .udp) {
+            // What `buffer_size` means for this listener, said once at start
+            // rather than discovered from a counter. 65,527 bytes is the
+            // longest payload an IPv6 datagram carries; IPv4's is 65,507.
+            if (udp.requestRoom(cfg.buffer_size) < 65_527)
+                sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` carries any UDP datagram)", .{
+                    udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size),
+                });
+            // Not yet fixed, so said: see "UDP" in the README.
+            if (l.addr.isUnspecified())
+                sys.info("    bound to the wildcard: a reply leaves from the address the route to the client selects, not necessarily the one the client sent to. On a host with several addresses, listen on each address instead", .{});
+        }
         for (l.servers) |s| {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
         }
@@ -242,16 +255,10 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
     };
 
     // --- signals ------------------------------------------------------------
-    // Blocked before any thread exists, so every thread inherits the mask and
-    // only this one ever observes the signal.
-    var mask = linux.sigemptyset();
-    linux.sigaddset(&mask, linux.SIG.INT);
-    linux.sigaddset(&mask, linux.SIG.TERM);
-    linux.sigaddset(&mask, linux.SIG.QUIT);
-    _ = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
-    const sfd_rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
-    const sfd: sys.fd_t = if (linux.errno(sfd_rc) == .SUCCESS) @intCast(sfd_rc) else -1;
-    defer if (sfd >= 0) sys.closeFd(sfd);
+    // Before any thread exists, and before any listener is bound: a start
+    // that could not be stopped again is refused here (`StopSignals`).
+    const signals = try StopSignals.open();
+    defer signals.close();
 
     // --- workers ------------------------------------------------------------
     summarise(cfg);
@@ -285,7 +292,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         null;
 
     // --- wait for a signal --------------------------------------------------
-    waitForSignal(sfd);
+    _ = signals.wait(&g_stop);
 
     sys.info("shutting down", .{});
     owned_workers.stopAndJoin();
@@ -295,21 +302,157 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
 
     metrics.logFinalCounters(&registry);
     if (completion.evidence_incomplete) return error.EvidenceIncomplete;
+    // A worker that stopped on an unusable ring stopped the proxy: nobody
+    // asked for this exit. It drained what it could, like a shutdown, but it
+    // must not also look like one, or a supervisor that restarts on failure
+    // leaves the service down (`Restart=on-failure` sees status 0).
+    if (completion.ring_unusable > 0) return error.WorkerRingUnusable;
 }
 
-fn waitForSignal(sfd: sys.fd_t) void {
-    if (sfd < 0) {
-        while (!g_stop.load(.acquire)) sys.sleepMs(200);
-        return;
+/// The signals that stop zl4, and the descriptor that reads them.
+///
+/// SIGINT, SIGTERM and SIGQUIT are blocked before any thread exists, so every
+/// thread inherits the mask and only main ever observes one, by reading a
+/// `signalfd`. That makes the descriptor the only way a signal can stop the
+/// process. Blocked with nothing reading them, the three would stay pending
+/// for good: the proxy would serve, and only SIGKILL, which drains nothing,
+/// would end it. So `open` either returns a working reader or fails with the
+/// signals unblocked again, and main refuses the start before a listener is
+/// bound. There is no mode that waits without one.
+const StopSignals = struct {
+    fd: sys.fd_t,
+
+    const Cause = enum { signal, stop_flag };
+
+    fn set() linux.sigset_t {
+        var mask = linux.sigemptyset();
+        linux.sigaddset(&mask, linux.SIG.INT);
+        linux.sigaddset(&mask, linux.SIG.TERM);
+        linux.sigaddset(&mask, linux.SIG.QUIT);
+        return mask;
     }
-    var buf: [128]u8 = undefined;
-    while (!g_stop.load(.acquire)) {
-        var pfd = [_]linux.pollfd{.{ .fd = sfd, .events = 0x0001, .revents = 0 }};
-        const rc = linux.poll(&pfd, 1, 200);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) continue;
-        _ = linux.read(sfd, &buf, buf.len);
-        return;
+
+    fn open() !StopSignals {
+        const mask = set();
+        const blocked = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, null));
+        if (blocked != .SUCCESS) {
+            sys.err("the stop signals could not be blocked: sigprocmask answered {s} (errno {d})", .{ errnoName(blocked), @backingInt(blocked) });
+            return error.StopSignalsUnavailable;
+        }
+        const rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+        const refused = linux.errno(rc);
+        if (refused != .SUCCESS) {
+            _ = linux.sigprocmask(linux.SIG.UNBLOCK, &mask, null);
+            sys.err("signalfd was refused with {s} (errno {d}): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits", .{ errnoName(refused), @backingInt(refused) });
+            return error.StopSignalsUnavailable;
+        }
+        return .{ .fd = @intCast(rc) };
     }
+
+    /// Returns when a stop signal arrives, or when `stop` is set: a worker
+    /// whose ring became unusable sets it (worker.zig). The flag is looked at
+    /// every 200 ms.
+    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool)) Cause {
+        var info: [128]u8 = undefined; // one signalfd_siginfo
+        while (!stop.load(.acquire)) {
+            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.poll(&pfd, 1, 200);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) continue;
+            const n = linux.read(self.fd, &info, info.len);
+            if (linux.errno(n) == .SUCCESS and n > 0) return .signal;
+        }
+        return .stop_flag;
+    }
+
+    fn close(self: StopSignals) void {
+        sys.closeFd(self.fd);
+    }
+};
+
+fn errnoName(e: linux.E) []const u8 {
+    return std.enums.tagName(linux.E, e) orelse "an unnamed errno";
+}
+
+/// Runs `body` in a forked child and requires it to succeed: a seccomp filter
+/// and a signal mask cannot be undone, and neither may reach the test runner.
+fn inChild(comptime body: fn () anyerror!void) !void {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const pid = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
+    if (pid == 0) {
+        body() catch |e| {
+            if (e == error.SkipZigTest) linux.exit_group(77);
+            std.debug.print("stop signal child: {s}\n", .{@errorName(e)});
+            linux.exit_group(1);
+        };
+        linux.exit_group(0);
+    }
+    var status: i32 = undefined;
+    const deadline = sys.nowMs() + 15_000;
+    while (true) {
+        const rc = linux.waitpid(@intCast(pid), &status, linux.W.NOHANG);
+        if (linux.errno(rc) == .INTR) continue;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc != 0) break;
+        if (sys.nowMs() >= deadline) {
+            _ = linux.kill(@intCast(pid), .KILL);
+            while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+            return error.StopSignalChildTimedOut;
+        }
+        sys.sleepMs(1);
+    }
+    const st: u32 = @bitCast(status);
+    try std.testing.expect(linux.W.IFEXITED(st));
+    if (linux.W.EXITSTATUS(st) == 77) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
+}
+
+fn stopSignalsBlocked() !bool {
+    var now = linux.sigemptyset();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigprocmask(linux.SIG.BLOCK, null, &now)));
+    return linux.sigismember(&now, linux.SIG.TERM) and linux.sigismember(&now, linux.SIG.INT) and linux.sigismember(&now, linux.SIG.QUIT);
+}
+
+// Until this was required, a refused signalfd left the three signals blocked
+// and the wait watching the stop flag alone: the proxy reported its workers
+// running and SIGTERM stayed pending for good. EMFILE is one way to be
+// refused; a seccomp profile that omits signalfd4 answers EPERM or ENOSYS the
+// same way.
+test "a refused signal reader refuses the start and leaves the stop signals deliverable" {
+    try inChild(refusedReaderRefusesTheStart);
+}
+
+fn refusedReaderRefusesTheStart() !void {
+    try std.testing.expect(!try stopSignalsBlocked());
+    const filter = [_]sys.SockFilter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.signalfd4)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.MFILE)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = sys.SockFprog{ .len = filter.len, .filter = &filter };
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) != .SUCCESS) return error.SkipZigTest;
+    try std.testing.expectError(error.StopSignalsUnavailable, StopSignals.open());
+    try std.testing.expect(!try stopSignalsBlocked());
+}
+
+test "a stop signal ends the wait, and so does the stop flag" {
+    try inChild(signalOrFlagEndsTheWait);
+}
+
+fn signalOrFlagEndsTheWait() !void {
+    const signals = try StopSignals.open();
+    defer signals.close();
+    try std.testing.expect(try stopSignalsBlocked());
+    var stop = std.atomic.Value(bool).init(false);
+    for ([_]linux.SIG{ .TERM, .INT, .QUIT }) |sig| {
+        // Blocked, it stays pending until the wait reads it.
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(linux.getpid(), sig)));
+        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop));
+    }
+    stop.store(true, .release);
+    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop));
 }
 
 comptime {

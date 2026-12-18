@@ -261,6 +261,30 @@ address once in kernel form, in the 28 bytes it actually needs rather than a
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
 
+A datagram is relayed whole or not at all, in both directions, and an empty
+datagram is relayed as an empty datagram. UDP keeps message boundaries, so the
+first `buffer_size` bytes of a longer datagram are a different message and the
+peer cannot tell. One relay buffer holds one datagram:
+
+| Direction | Longest datagram relayed | At the default `buffer_size 32k` |
+|---|---|---|
+| client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| server to client | `buffer_size` | 32,768 bytes |
+
+A longer one is dropped and counted in `zl4_udp_oversized`, and zl4 says the
+two limits for each UDP listener when it starts. `buffer_size 65k` carries any
+UDP datagram (65,507 bytes of payload over IPv4, 65,527 over IPv6); it doubles
+the arena, so halve `buffers` to keep the memory.
+
+**A listener bound to the wildcard answers from the route's address.** Replies
+are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
+their source address from the route back to the client. On a host with one
+address that is the address the client used. On a host with several (a
+secondary address, a keepalived VIP) it need not be, and a client that
+connected its socket, or a stateful firewall on the path, drops such a reply.
+Until zl4 learns the datagram's destination address (`IP_PKTINFO`), give each
+address its own `listen udp` block. TCP listeners are not affected.
+
 ### Load balancing
 
 | Algorithm | Behaviour |
@@ -307,14 +331,31 @@ points at it.
 
 ### Graceful shutdown
 
-On `SIGTERM`/`SIGINT` (delivered via `signalfd` to the main thread, with the
-signal blocked in every other thread so only one observes it):
+On `SIGTERM`/`SIGINT`/`SIGQUIT` (delivered via `signalfd` to the main thread,
+with the signal blocked in every other thread so only one observes it):
 
 1. Listening sockets are shut down and closed. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established connections keep running until they finish.
 3. Anything still alive after `drain_timeout` is closed.
+
+The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
+without one: with the signals blocked and nothing reading them, only `SIGKILL`
+could end the process, and that drains nothing. A seccomp profile written for
+zl4 must allow `signalfd4`.
+
+### Exit status
+
+| Status | Meaning | A supervisor should |
+|---|---|---|
+| 0 | Stopped by a signal, after the drain above. | leave it stopped |
+| 1 | The start was refused (kernel, io_uring policy, bind, signals), or a worker's ring became unusable while running. The log's `fatal:` line names which. | restart it |
+| 2 | The command line or the configuration is wrong. | not restart it |
+
+A worker whose ring becomes unusable stops the whole proxy: the other workers
+drain as for a signal, and the process then exits 1, not 0. Under systemd that
+is `Restart=on-failure` with `RestartPreventExitStatus=2`.
 
 ---
 
@@ -693,7 +734,8 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, no session, backlogged, or lost to a signal on send. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
+| `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |

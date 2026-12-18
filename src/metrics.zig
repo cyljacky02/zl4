@@ -116,6 +116,11 @@ pub const Stats = struct {
     udp_packets_up: Counter = .{},
     udp_packets_down: Counter = .{},
     udp_dropped: Counter = .{},
+    /// Datagrams longer than their relay buffer had room for, in either
+    /// direction: dropped whole, because a datagram's prefix is a different
+    /// message. Also in `udp_dropped`. Counted apart because the remedy is a
+    /// larger `buffer_size`, not less load (udp.zig).
+    udp_oversized: Counter = .{},
 
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
@@ -261,12 +266,12 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 41 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 472 bytes, and the evidence-only slot-use
+    // 42 scalar counter/gauge fields plus the histogram's 18 counter words —
+    // this pad excluded — occupy 480 bytes, and the evidence-only slot-use
     // mask 8 more when compiled in. The count is by hand because the struct
     // cannot introspect itself mid-definition; the size tests below are the
     // guard against a missed update.
-    _pad: [(64 - ((59 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((60 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {

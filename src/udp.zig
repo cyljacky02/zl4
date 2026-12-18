@@ -8,6 +8,14 @@
 //! Each session owns a connected upstream socket. Connecting it means the
 //! return path is an ordinary multishot receive — no demultiplexing, and the
 //! kernel drops replies from anyone but the chosen backend.
+//!
+//! One rule holds in both directions: a datagram is relayed whole, an empty
+//! one included, or it is dropped whole and counted. UDP keeps message
+//! boundaries, so the first `buffer_size` bytes of a longer datagram are a
+//! different message, and the peer cannot tell it from the one that was sent.
+//! Each direction reads the kernel's own verdict on whether the datagram fit
+//! its buffer (`forward`, `onUpstreamRecv`); a datagram that did not is
+//! `zl4_udp_oversized`.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -34,6 +42,29 @@ const MAX_INFLIGHT: u16 = 64;
 const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
+
+/// The longest datagram a client can send through a `buffer_size` buffer:
+/// the listener's receive writes its header and the client's address ahead of
+/// the payload.
+pub fn requestRoom(buffer_size: u32) u32 {
+    return buffer_size -| (RECVMSG_HDR + NAME_RESERVED);
+}
+
+/// The longest datagram a server can answer with: the return receive is on a
+/// connected socket and needs no header, so the whole buffer is payload.
+pub fn replyRoom(buffer_size: u32) u32 {
+    return buffer_size;
+}
+
+/// A datagram that did not fit its buffer: dropped whole, never relayed as
+/// its prefix. `udp_dropped` counts it with every other shed datagram, and
+/// `udp_oversized` by itself, because the remedy differs: a larger
+/// `buffer_size`, not less load.
+inline fn dropOversized(w: *Worker, bid: u16) void {
+    w.stats.udp_oversized.inc();
+    w.stats.udp_dropped.inc();
+    dropBuffer(w, bid);
+}
 
 pub const State = enum(u8) { free = 0, open, closing };
 
@@ -196,7 +227,13 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     }
 
     const out: *const linux.io_uring_recvmsg_out = @ptrCast(@alignCast(buf.ptr));
-    if ((out.flags & MSG_TRUNC) != 0 or out.namelen == 0 or out.namelen > NAME_RESERVED) {
+    // The kernel's verdict for this direction: recvmsg reports a datagram
+    // longer than the room left after the header and the address.
+    if ((out.flags & MSG_TRUNC) != 0) {
+        dropOversized(w, bid);
+        return;
+    }
+    if (out.namelen == 0 or out.namelen > NAME_RESERVED) {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
         return;
@@ -323,11 +360,53 @@ pub fn armUpstreamRecv(w: *Worker, si: u32) void {
     if (s.state != .open or !w.receiveDue(Worker.sessionArm(si))) return;
     var op: linux.io_uring_sqe = undefined;
     op.prep_rw(.RECV, s.fd_up, 0, 0, 0);
-    op.rw_flags = 0;
+    // The kernel's verdict for this direction. A plain receive completes
+    // with the bytes it copied, so a datagram longer than the buffer looks
+    // exactly like one of the buffer's size. With MSG_TRUNC a datagram socket
+    // reports the datagram's real length instead (recv(2)); the copy is
+    // still bounded by the buffer, and one buffer is consumed either way. A
+    // result above the buffer's size is therefore a datagram that did not
+    // fit. This file's own test pins that reading against the lane's kernel.
+    //
+    // It holds for a ring whose buffers are consumed whole (`.inc = false`,
+    // bufring.zig). Incremental consumption (#102) commits by the reported
+    // length and would take the following buffers too: this receive must move
+    // to recvmsg, as the listener's, before that is adopted.
+    op.rw_flags = MSG_TRUNC;
     op.ioprio |= linux.IORING_RECV_MULTISHOT;
     op.flags |= linux.IOSQE_BUFFER_SELECT;
     op.buf_index = w.br.group;
     if (w.submitFor(s, recvUd(si, s.gen), op)) s.arm.submitted();
+}
+
+/// Send one whole reply to the session's client: `len` bytes of buffer
+/// `bid`, or an empty datagram when there is no buffer (`NILB`).
+fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
+    const s = w.sessions.at(si);
+    if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
+        w.stats.udp_dropped.inc();
+        if (bid != NILB) dropBuffer(w, bid);
+        return;
+    }
+    var op: linux.io_uring_sqe = undefined;
+    // An empty datagram has no payload to point at; the address only has to
+    // be a valid one, and the session's own outlives the send.
+    const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
+    op.prep_send(w.listeners[s.lid].fd, payload, wrk.MSG_NOSIGNAL);
+    // Send-with-address: the reply goes back to the client on the
+    // shared listening socket without a msghdr round trip.
+    op.off = @intFromPtr(&s.sa);
+    op.splice_fd_in = @intCast(s.sa_len);
+    if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
+        w.stats.udp_dropped.inc();
+        if (bid != NILB) dropBuffer(w, bid);
+        return;
+    }
+    if (bid != NILB) w.br.take(bid, 0, len);
+    s.inflight += 1;
+    s.last_ms = w.now;
+    w.stats.udp_packets_down.inc();
+    w.stats.bytes_down.add(len);
 }
 
 fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
@@ -341,31 +420,26 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
             closeSession(w, si);
             return;
         };
-        // This receive never sets the bundle flag, so exactly one buffer.
+        // This receive never sets the bundle flag, so exactly one buffer,
+        // whatever length it reports.
         if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
+        // The datagram's real length (`armUpstreamRecv`): above the
+        // buffer's size, the buffer holds only its prefix.
         const len: u32 = @intCast(cqe.res);
-        if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
-            w.stats.udp_dropped.inc();
+        if (len > replyRoom(w.br.bsize)) dropOversized(w, bid) else reply(w, si, bid, len);
+    } else if (cqe.res == 0) {
+        // An empty datagram: the only thing a zero result means on a
+        // connected datagram socket, which has no end of stream and is never
+        // shut down here. The kernel takes it off the socket, ends the
+        // multishot, which is armed again below, and hands back the buffer
+        // it had picked, so normally there is none. One that came anyway is
+        // consumed all the same.
+        if (wrk.bufferOf(cqe)) |bid| {
+            if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
             dropBuffer(w, bid);
-        } else {
-            var op: linux.io_uring_sqe = undefined;
-            op.prep_send(w.listeners[s.lid].fd, w.br.data(bid)[0..len], wrk.MSG_NOSIGNAL);
-            // Send-with-address: the reply goes back to the client on the
-            // shared listening socket without a msghdr round trip.
-            op.off = @intFromPtr(&s.sa);
-            op.splice_fd_in = @intCast(s.sa_len);
-            if (w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
-                w.br.take(bid, 0, len);
-                s.inflight += 1;
-                s.last_ms = w.now;
-                w.stats.udp_packets_down.inc();
-                w.stats.bytes_down.add(len);
-            } else {
-                w.stats.udp_dropped.inc();
-                dropBuffer(w, bid);
-            }
         }
-    } else if (cqe.res < 0) {
+        reply(w, si, NILB, 0);
+    } else {
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
@@ -388,7 +462,8 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
 
 fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
-    if (bid != 0xFFFF) w.br.release(bid);
+    // An empty reply was sent without one (`reply`).
+    if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
     if (cqe.res < 0) {
         switch (cqe.err()) {
@@ -589,7 +664,7 @@ const Relay = struct {
                 linux.exit_group(0);
             } else |err| {
                 if (err == error.SkipZigTest) linux.exit_group(77);
-                std.debug.print("UDP re-arm child: {s}\n", .{@errorName(err)});
+                std.debug.print("UDP relay child: {s}\n", .{@errorName(err)});
                 linux.exit_group(1);
             }
         }
@@ -679,6 +754,39 @@ const Relay = struct {
             self.w.publishBuffers();
             if (done) return dispatched;
         }
+    }
+
+    /// Where the backend answers the client's session: the session's upstream
+    /// socket.
+    const Peer = struct { sa: posix.sockaddr.storage, len: linux.socklen_t };
+
+    /// Arm the listener and open the client's session with one datagram,
+    /// which the backend reads.
+    fn open(self: *Relay) !Peer {
+        try std.testing.expectEqual(@as(usize, 5), linux.write(self.client, "hello", 5));
+        self.w.armListener(0);
+        _ = try self.run(50);
+        var peer: Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
+        var hello: [8]u8 = undefined;
+        var pfd = [_]linux.pollfd{.{ .fd = self.backend, .events = linux.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 1000));
+        try std.testing.expectEqual(@as(usize, 5), linux.recvfrom(self.backend, &hello, hello.len, 0, @ptrCast(&peer.sa), &peer.len));
+        return peer;
+    }
+
+    /// One datagram from the backend to the session, an empty one included.
+    fn answer(self: *Relay, peer: *const Peer, bytes: []const u8) !void {
+        try std.testing.expectEqual(bytes.len, linux.sendto(self.backend, bytes.ptr, bytes.len, 0, @ptrCast(&peer.sa), peer.len));
+    }
+
+    /// One datagram waiting on `fd` within `ms`, read into `into`: its
+    /// length, zero for an empty one, or null when none came.
+    fn receiveOne(fd: sys.fd_t, ms: i32, into: []u8) !?usize {
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&pfd, 1, ms) != 1) return null;
+        const rc = linux.recvfrom(fd, into.ptr, into.len, 0, null, null);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        return rc;
     }
 
     /// Datagrams waiting on `fd` within `ms`, read and counted; the last one
@@ -795,4 +903,113 @@ fn sessionWakesOnFlush(r: *Relay) !void {
     try std.testing.expectEqual(@as(usize, 65), replies.count);
     try std.testing.expectEqualStrings("reply 64", last[0..replies.len]);
     try std.testing.expectEqual(@as(u64, 1), r.stats.buf_exhausted.get());
+}
+
+// The whole-datagram rule, on real sockets and a real ring. A reply is read by
+// a plain receive, whose completion is the bytes it copied: a datagram longer
+// than the buffer used to reach the client as its first `buffer_size` bytes,
+// with no counter moving. The receive now asks the kernel for the datagram's
+// real length (MSG_TRUNC), and this test is also what pins that reading: on a
+// kernel that answered with the copied length instead, the oversized reply
+// would arrive here as a third datagram.
+test "a reply longer than its buffer is dropped whole and counted, and the replies around it arrive whole" {
+    try Relay.inChild(60_000, oversizedReplyIsDroppedWhole);
+}
+
+fn patterned(comptime n: usize) [n]u8 {
+    var bytes: [n]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    return bytes;
+}
+
+fn oversizedReplyIsDroppedWhole(r: *Relay) !void {
+    const peer = try r.open();
+    const room = replyRoom(r.w.br.bsize);
+    try std.testing.expectEqual(@as(u32, 4096), room);
+    const big = patterned(4097);
+
+    // Exactly the buffer's size is whole. One byte more is not, and must not
+    // arrive as its first 4096 bytes. The reply after it is untouched.
+    try r.answer(&peer, big[0..room]);
+    try r.answer(&peer, big[0 .. room + 1]);
+    try r.answer(&peer, "after");
+    _ = try r.run(100);
+
+    var got: [8192]u8 = undefined;
+    const first = (try Relay.receiveOne(r.client, 1000, &got)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, big[0..room], got[0..first]);
+    const second = (try Relay.receiveOne(r.client, 1000, &got)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("after", got[0..second]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.client, 50, &got));
+
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_oversized.get());
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_packets_down.get());
+    // One buffer per completion, the oversized one too, and all of them back.
+    try std.testing.expectEqual(@as(u64, 0), r.stats.bundle_desync.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+}
+
+// An empty datagram is a message (RFC 768 allows a zero-length payload), and
+// some protocols use one as a keepalive or an end marker. The return receive
+// completes it with a zero result and no buffer, and ends; that used to be
+// read as nothing at all.
+test "an empty reply reaches the client as an empty datagram, and the reply after it follows" {
+    try Relay.inChild(60_000, emptyReplyIsRelayed);
+}
+
+fn emptyReplyIsRelayed(r: *Relay) !void {
+    const peer = try r.open();
+    try r.answer(&peer, "");
+    try r.answer(&peer, "next");
+    try r.answer(&peer, "");
+    _ = try r.run(100);
+
+    var got: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 0), try Relay.receiveOne(r.client, 1000, &got));
+    const second = (try Relay.receiveOne(r.client, 1000, &got)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("next", got[0..second]);
+    try std.testing.expectEqual(@as(?usize, 0), try Relay.receiveOne(r.client, 1000, &got));
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.client, 50, &got));
+
+    try std.testing.expectEqual(@as(u64, 3), r.stats.udp_packets_down.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_oversized.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.bundle_desync.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+}
+
+// The same rule towards the backend, where the listener's recvmsg already
+// reported a datagram that did not fit: whole up to the buffer's room after
+// the header and the client's address, empty ones included, and beyond it
+// dropped whole and counted as oversized.
+test "a request is relayed whole up to the buffer's room, empty ones included, and dropped whole beyond it" {
+    try Relay.inChild(60_000, requestsAreWholeOrDropped);
+}
+
+fn requestsAreWholeOrDropped(r: *Relay) !void {
+    const room = requestRoom(r.w.br.bsize);
+    try std.testing.expectEqual(@as(u32, 4096 - 44), room);
+    const big = patterned(4096);
+    for ([_][]const u8{ big[0..room], big[0 .. room + 1], "", "after" }) |datagram| {
+        try std.testing.expectEqual(datagram.len, linux.sendto(r.client, datagram.ptr, datagram.len, 0, null, 0));
+    }
+    r.w.armListener(0);
+    _ = try r.run(100);
+
+    var got: [8192]u8 = undefined;
+    const first = (try Relay.receiveOne(r.backend, 1000, &got)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, big[0..room], got[0..first]);
+    try std.testing.expectEqual(@as(?usize, 0), try Relay.receiveOne(r.backend, 1000, &got));
+    const third = (try Relay.receiveOne(r.backend, 1000, &got)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("after", got[0..third]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend, 50, &got));
+
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_oversized.get());
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 3), r.stats.udp_packets_up.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.bundle_desync.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
 }
