@@ -30,6 +30,11 @@ pub const Server = struct {
     weight: u16 = 1,
     /// Address probed by the health checker (defaults to `addr`).
     check_addr: Addr = .{},
+    /// The `server` line named `check=`: the operator's statement that a TCP
+    /// connect to `check_addr` stands for this server's health. A UDP
+    /// listener cannot assume it (#156), so it has to be told apart from the
+    /// default, even when the two addresses are equal.
+    check_set: bool = false,
     /// Index into the flat global server table.
     gid: u16 = 0,
 };
@@ -40,7 +45,28 @@ pub const Health = struct {
     timeout_ms: u32 = 1000,
     rise: u8 = 2,
     fall: u8 = 3,
+    /// `health_send`, UDP listeners only: the datagram the checker sends to
+    /// each server's own address. The server is up when a datagram comes
+    /// back. Empty means none was configured.
+    send: []const u8 = &.{},
 };
+
+/// The longest `health_send` payload: what fits one packet at the IPv6
+/// minimum MTU (1280 less the IPv6 and UDP headers), so one limit serves both
+/// families and a probe is never fragmented.
+pub const MAX_HEALTH_SEND = 1232;
+
+/// `5a4c0100...`: an even number of hex digits, 1 to `MAX_HEALTH_SEND` bytes.
+fn parseHex(alloc: std.mem.Allocator, txt: []const u8) ParseError![]const u8 {
+    if (txt.len == 0 or txt.len % 2 != 0 or txt.len / 2 > MAX_HEALTH_SEND) return error.BadValue;
+    const out = try alloc.alloc(u8, txt.len / 2);
+    for (out, 0..) |*b, i| {
+        const hi = std.fmt.charToDigit(txt[2 * i], 16) catch return error.BadValue;
+        const lo = std.fmt.charToDigit(txt[2 * i + 1], 16) catch return error.BadValue;
+        b.* = hi << 4 | lo;
+    }
+    return out;
+}
 
 pub const Listener = struct {
     id: u16 = 0,
@@ -325,7 +351,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             }
 
             const first_server = nservers;
-            try parseListenerBlock(&lx, &l, servers, &nservers, &gid);
+            try parseListenerBlock(alloc, &lx, &l, servers, &nservers, &gid);
             l.servers = servers[first_server..nservers];
             if (l.servers.len == 0) {
                 sys.err("listen block on line {d} has no servers", .{lx.line});
@@ -399,6 +425,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
 }
 
 fn parseListenerBlock(
+    alloc: std.mem.Allocator,
     lx: *Lexer,
     l: *Listener,
     servers: []Server,
@@ -427,6 +454,7 @@ fn parseListenerBlock(
                         if (s.weight == 0) s.weight = 1;
                     } else if (std.mem.eql(u8, key, "check")) {
                         s.check_addr = Addr.parse(value) catch return error.BadAddress;
+                        s.check_set = true;
                     } else {
                         return error.BadSyntax;
                     }
@@ -506,6 +534,12 @@ fn parseListenerBlock(
             l.health.rise = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
         } else if (std.mem.eql(u8, tok, "health_fall")) {
             l.health.fall = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "health_send")) {
+            l.health.send = parseHex(alloc, val) catch |e| {
+                if (e == error.BadValue)
+                    sys.err("health_send near line {d}: the datagram is written as hex digits, two per byte, 1 to {d} bytes", .{ lx.line, MAX_HEALTH_SEND });
+                return e;
+            };
         } else {
             sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -548,10 +582,51 @@ fn validate(cfg: *Config) ParseError!void {
             sys.err("proxy_protocol is not supported on a UDP listener (listen udp {s}): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block", .{l.addr.str(&addr)});
             return error.BadValue;
         }
+        try validateHealth(l);
         if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
         if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
     }
     return;
+}
+
+/// What a listener's health check may be (#156, ADR-0029). A TCP listener's
+/// check is a TCP connect, as before. A UDP listener has no check zl4 can
+/// assume: a TCP connect says nothing about a UDP service, and a datagram
+/// that draws no ICMP error says nothing either, because a silent port, a
+/// missing host and a rate-limited error all look the same. So `health on`
+/// on a UDP listener has to name its evidence, and each form is refused
+/// where it would do nothing or mean two things.
+fn validateHealth(l: *const Listener) ParseError!void {
+    var buf: [64]u8 = undefined;
+    const at = l.addr.str(&buf);
+    const probes = l.health.send.len > 0;
+    if (l.proto == .tcp) {
+        if (probes) {
+            sys.err("health_send is for a UDP listener (listen tcp {s}): a TCP listener's check is a TCP connect. Remove health_send from this block", .{at});
+            return error.BadValue;
+        }
+        return;
+    }
+    if (!l.health.enabled) {
+        if (probes) {
+            sys.err("health_send needs health on (listen udp {s}): without it nothing would be sent", .{at});
+            return error.BadValue;
+        }
+        return;
+    }
+    var named: usize = 0;
+    for (l.servers) |s| named += @intFromBool(s.check_set);
+    if (probes) {
+        if (named != 0) {
+            sys.err("health_send and check= together (listen udp {s}): a server is checked one way. Keep health_send to probe every server with a datagram it answers, or remove it and name check=host:port on every server", .{at});
+            return error.BadValue;
+        }
+        return;
+    }
+    if (named != l.servers.len) {
+        sys.err("health on cannot check a UDP backend by itself (listen udp {s}): a TCP connect says nothing about a UDP service. Set health_send <hex> to probe each server with a datagram it answers, or name check=host:port on every server for a TCP port that tracks it ({d} of {d} servers have one)", .{ at, named, l.servers.len });
+        return error.BadValue;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +720,68 @@ test "proxy_protocol on a UDP listener is refused, in either version, and `off` 
     var both = try parse(std.testing.allocator, "listen tcp :1 {\n proxy_protocol v2\n server 127.0.0.1:2\n}\nlisten udp :1 {\n server 127.0.0.1:2\n}");
     defer both.deinit();
     try std.testing.expectEqual(ProxyProtocol.v2, both.listeners[0].proxy_protocol);
+}
+
+fn expectRefused(text: []const u8) !void {
+    if (parse(std.testing.allocator, text)) |parsed| {
+        var cfg = parsed;
+        cfg.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| try std.testing.expectEqual(error.BadValue, e);
+}
+
+// #156: the active check was a TCP connect whatever the listener's protocol,
+// so `health on` marked a healthy backend that speaks only UDP as DOWN. A UDP
+// listener now has to say what its check is, and is refused when it does not.
+test "health on a UDP listener must name its evidence" {
+    // Nothing named: this is the configuration that ejected healthy backends.
+    try expectRefused("listen udp :1 {\n health on\n server 127.0.0.1:2\n}");
+    // `health_interval` turns health on, so it is refused the same way.
+    try expectRefused("listen udp :1 {\n health_interval 2s\n server 127.0.0.1:2\n}");
+    // `check=` on some servers only leaves the others with no check.
+    try expectRefused("listen udp :1 {\n health on\n server 127.0.0.1:2 check=127.0.0.1:3\n server 127.0.0.1:4\n}");
+
+    // A TCP port named on every server, even the server's own address.
+    var named = try parse(std.testing.allocator, "listen udp :1 {\n health on\n server 127.0.0.1:2 check=127.0.0.1:2\n server 127.0.0.1:4 check=127.0.0.1:5\n}");
+    defer named.deinit();
+    try std.testing.expect(named.listeners[0].servers[0].check_set);
+    try std.testing.expectEqual(@as(usize, 0), named.listeners[0].health.send.len);
+
+    // A datagram to send: every server is probed at its own address.
+    var probed = try parse(std.testing.allocator, "listen udp :1 {\n health on\n health_send 00fF10\n server 127.0.0.1:2\n}");
+    defer probed.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0xff, 0x10 }, probed.listeners[0].health.send);
+    try std.testing.expect(!probed.listeners[0].servers[0].check_set);
+
+    // Without health nothing changes: no check, no refusal, `check=` or not.
+    var off = try parse(std.testing.allocator, "listen udp :1 {\n server 127.0.0.1:2\n server 127.0.0.1:4 check=127.0.0.1:5\n}");
+    defer off.deinit();
+    try std.testing.expect(!off.listeners[0].health.enabled);
+
+    // A TCP listener's check is unchanged: a connect to the server, or to `check=`.
+    var tcp = try parse(std.testing.allocator, "listen tcp :1 {\n health on\n server 127.0.0.1:2\n server 127.0.0.1:4 check=127.0.0.1:5\n}");
+    defer tcp.deinit();
+    try std.testing.expect(tcp.listeners[0].health.enabled);
+}
+
+test "health_send is refused where it would do nothing or mean two things" {
+    // Two checks for one server.
+    try expectRefused("listen udp :1 {\n health on\n health_send 00\n server 127.0.0.1:2 check=127.0.0.1:3\n}");
+    // A TCP listener's check is a connect.
+    try expectRefused("listen tcp :1 {\n health on\n health_send 00\n server 127.0.0.1:2\n}");
+    // Health off: nothing would be sent.
+    try expectRefused("listen udp :1 {\n health_send 00\n server 127.0.0.1:2\n}");
+    try expectRefused("listen udp :1 {\n health_send 00\n health off\n server 127.0.0.1:2\n}");
+    // Not a datagram: half a byte, not hex, and longer than one packet holds.
+    try expectRefused("listen udp :1 {\n health on\n health_send 0\n server 127.0.0.1:2\n}");
+    try expectRefused("listen udp :1 {\n health on\n health_send zz\n server 127.0.0.1:2\n}");
+    var long: [2 * (MAX_HEALTH_SEND + 1) + 80]u8 = undefined;
+    const head = "listen udp :1 {\n health on\n health_send ";
+    @memcpy(long[0..head.len], head);
+    @memset(long[head.len..][0 .. 2 * (MAX_HEALTH_SEND + 1)], 'a');
+    const tail = "\n server 127.0.0.1:2\n}";
+    @memcpy(long[head.len + 2 * (MAX_HEALTH_SEND + 1) ..][0..tail.len], tail);
+    try expectRefused(long[0 .. head.len + 2 * (MAX_HEALTH_SEND + 1) + tail.len]);
 }
 
 test "static tracking without a poll is refused" {

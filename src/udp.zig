@@ -85,6 +85,11 @@ pub const Session = struct {
     /// The ring refused a submission for this session; the next tick asks
     /// again for what its state still asks for (`retry`).
     refused: bool = false,
+    /// The backend has answered on this session. Its first answer ends the
+    /// backend's run of refusals (`Group.reportSuccess`), once per session:
+    /// asking on every datagram would put a shared cache line on the reply
+    /// path.
+    replied: bool = false,
     /// The return receive; rearm.zig says when it is due.
     arm: rearm.Arm = .{},
 
@@ -166,7 +171,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
     }
     switch (ud.op) {
         .udp_recv_up => onUpstreamRecv(w, si, cqe),
-        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe),
+        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe, ud.op == .udp_send_up),
         // A close changes no state: its completion only ends its reference.
         .udp_close => {},
         else => unreachable,
@@ -249,7 +254,21 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse {
+    // A session outlives its backend for as long as its client keeps
+    // sending: every datagram restarts the idle timer, and a backend that is
+    // gone, or whose ICMP errors are rate-limited away, never ends it. So a
+    // session whose backend has left the healthy set ends here, and this
+    // datagram opens the next one on a backend that is up (#156). With every
+    // backend down the set holds them all, and nothing moves.
+    var found = lookup(w, lid, key);
+    if (found) |old| {
+        if (!w.listeners[lid].sel.serves(w.sessions.at(old).backend)) {
+            closeSession(w, old);
+            w.stats.udp_sessions_moved.inc();
+            found = null;
+        }
+    }
+    const si = found orelse openSession(w, lid, key) orelse {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
         return;
@@ -312,7 +331,7 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
         sys.closeFd(fd);
         w.sessions.free(si);
         w.stats.connect_failed.inc();
-        l.group.reportFailure(bi);
+        l.group.reportFailure(bi, "connects failed");
         return null;
     };
     s.fd_up = fd;
@@ -393,10 +412,42 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     w.stats.bytes_down.add(len);
 }
 
+/// Whether an error on a session's upstream socket is an ICMP error for a
+/// datagram sent to the backend: the backend's address is refusing what is
+/// relayed to it. These are the errors the kernel reports to a connected UDP
+/// socket, by the name each arrives under (`icmp_err_convert` and
+/// `icmpv6_err_convert`): a closed port is ECONNREFUSED, an administrative
+/// reject EHOSTUNREACH over IPv4 and EACCES over IPv6. EMSGSIZE is left out:
+/// it reports the path's MTU, not the backend.
+fn isRefusal(e: linux.E) bool {
+    return switch (e) {
+        .CONNREFUSED, .HOSTUNREACH, .NETUNREACH, .ACCES, .HOSTDOWN, .NONET, .NOPROTOOPT => true,
+        else => false,
+    };
+}
+
+/// The backend refused a relayed datagram. The error is the socket's, and
+/// the kernel hands it to whichever call comes next, a send as readily as
+/// the receive, so both completions end here. It ends the session: the
+/// client's next datagram picks again.
+fn onRefused(w: *Worker, si: u32) void {
+    const s = w.sessions.at(si);
+    if (s.state != .open) return;
+    w.stats.udp_refused.inc();
+    w.listeners[s.lid].group.reportFailure(s.backend, "relayed datagrams were refused");
+    closeSession(w, si);
+}
+
 fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
     const more = wrk.hasMore(cqe);
     if (!more) s.arm.ended();
+
+    // A datagram from the backend, of any length: it is serving.
+    if (cqe.res >= 0 and !s.replied) {
+        s.replied = true;
+        w.listeners[s.lid].group.reportSuccess(s.backend);
+    }
 
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
@@ -428,13 +479,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
             .NOBUFS, .CANCELED, .INTR => {},
-            // ECONNREFUSED on a connected UDP socket means an ICMP port
-            // unreachable came back: the backend is not listening.
-            .CONNREFUSED => {
-                w.listeners[s.lid].group.reportFailure(s.backend);
-                closeSession(w, si);
-            },
-            else => {
+            else => |e| if (isRefusal(e)) onRefused(w, si) else {
                 w.stats.io_errors.inc();
                 closeSession(w, si);
             },
@@ -444,7 +489,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     if (!more) w.receiveEnded(Worker.sessionArm(si), wrk.outOfBuffers(cqe));
 }
 
-fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
+fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe, upstream_send: bool) void {
     const s = w.sessions.at(si);
     // An empty reply was sent without one (`reply`).
     if (bid != NILB) w.br.release(bid);
@@ -455,7 +500,13 @@ fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
             // A datagram lost to a signal is a shed datagram like any
             // other: UDP's honest answer is to count it, not retry (#30).
             .INTR => w.stats.udp_dropped.inc(),
-            else => w.stats.io_errors.inc(),
+            // A send to the backend that came back with the ICMP error for
+            // an earlier one: this datagram was not sent, and the refusal
+            // counts as it would on the receive.
+            else => |e| if (upstream_send and isRefusal(e)) {
+                w.stats.udp_dropped.inc();
+                onRefused(w, si);
+            } else w.stats.io_errors.inc(),
         }
     }
 }
