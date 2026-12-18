@@ -12,9 +12,10 @@
 # .github/expected-skips.tsv): its build-disabled skips, plus every
 # occurrence of each test the lane's kernel line must skip (LANE_KERNEL=
 # 6.12.115 is on line 6.12). Exits nonzero, after an ::error:: line per
-# problem, on any other skip, on an expected skip that did not happen, on an
-# allowance no suite ran, on a test whose result was not recognised, and on
-# totals that differ from All suites'.
+# problem, on an expected set it could not read in full, on any other skip,
+# on an expected skip that did not happen, on an allowance no suite ran, on a
+# test whose result was not recognised, and on totals that differ from All
+# suites'.
 #
 #   bash .github/account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]
 # checks one Required step's `zig test` log (see required() below).
@@ -206,6 +207,16 @@ if ! awk '$2 + $3 != $4 { bad = 1 } END { exit bad }' "$dir/all-suites-counts.tx
 fi
 read -r tests skipped < <(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
 
+# The expected set's rows, read in full before any is consumed: a reader
+# that fails part way through leaves a prefix of the set, which a lane could
+# match, and a process substitution would not report the failure. awk exits
+# 0 on a set with no rows, and nonzero when it could not read the set or
+# write its rows; it ends a last row that has no newline.
+if ! awk '!/^#/' "$expected" > "$dir/skips-policy.tsv"; then
+  echo "::error::the expected set could not be read from $expected into $dir/skips-policy.tsv"
+  exit 1
+fi
+
 # Keep the existing cache selection: executable suites, not LLVM objects.
 binaries=()
 cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
@@ -250,9 +261,9 @@ check_skips() {
   # build-disabled skip, "<binary>\t<test>", on every lane; and a kernel
   # line's allowance, "*\t<test>\t<major.minor>", for every suite that ran
   # the test on that line's lanes, of which there must be at least one. Every
-  # lane checks the form of every row. mapfile reads awk to the end, so a
-  # large table cannot end the search early with a SIGPIPE that pipefail
-  # would report as a missing test.
+  # lane checks the form of every row, as read in full before the replay.
+  # mapfile reads awk to the end, so a large table cannot end the search
+  # early with a SIGPIPE that pipefail would report as a missing test.
   while IFS=$'\t' read -r binary test kernel_line; do
     if [ "$binary" = '*' ] && [ -z "$kernel_line" ]; then
       echo "::error::a row of $expected with binary * must name a kernel line: $test"
@@ -270,7 +281,7 @@ check_skips() {
       fi
       allowed+=("${pairs[@]}")
     fi
-  done < <(grep -v '^#' "$expected")
+  done < "$dir/skips-policy.tsv"
   printf '%s\n' "${disabled[@]}" "${allowed[@]}" | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"
 
   ran=$(wc -l < "$dir/results.tsv")
