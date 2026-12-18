@@ -237,6 +237,13 @@ accounting (`.github/account-lane.sh`, exit 0 in all six runs). The
 | 6.18.68 | 1189 of 1281 | 1339 of 1431 | 92: 92 build-disabled, 0 allowed on this line |
 | 7.0.0-38 | 1189 of 1281 | 1339 of 1431 | 92: 92 build-disabled, 0 allowed on this line |
 
+**x86_64.** `test.yml`, dispatched on `e0e3ecc`, passed on all six lanes
+([run 50314971684](https://github.com/cyljacky02/zl4/actions/runs/50314971684)):
+Debug and ReleaseFast on 6.12.115 and 6.18.60 in KVM guests and on the
+runner's own 7.0.0-1020-azure. Each lane ran 1,431 tests with exactly the
+expected skips, 98 on the 6.12 line and 92 on the others, so none of the new
+tests was skipped there.
+
 ## 6. Cost
 
 `rate.sh` keeps one worker saturated with request/reply round trips of
@@ -378,12 +385,13 @@ The probe now sets no such option and counts clients that share a port.
 
 - **A real NIC, and load.** Everything ran on veth links in one virtual
   machine. The repository has no UDP benchmark.
-- **x86_64.** The control messages have the same layout on both
-  architectures (Read); nothing ran on x86_64. `test.yml` runs there.
+- **The probes on x86_64.** The suite ran there (section 5). The
+  network-namespace probes and the rate check ran on arm64 only.
 - **VRF**, and **TPROXY to a different port**. The second cannot work with
   this or any control message: none carries a port.
 - **A listener with `transparent on` and no capability**, which starts
   without being transparent.
-- **6.18.60**, the recommended kernel's stated minimum. 6.18.68 ran.
+- **The probes on 6.18.60**, the recommended kernel's stated minimum. The
+  suite ran there in CI; the probes ran on 6.18.68.
 - **Kernels below the floor.** One reviewer's socket runs were on 6.8 and
   agreed; zl4 itself was not run there.

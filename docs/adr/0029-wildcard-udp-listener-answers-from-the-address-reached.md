@@ -214,6 +214,10 @@ accounting (exit 0 in all six runs); the `77d1c36` column is from the
 | 6.18.68 | 1189 of 1281 | 1339 of 1431 | 92: 92 build-disabled, 0 allowed on this line |
 | 7.0.0-38 | 1189 of 1281 | 1339 of 1431 | 92: 92 build-disabled, 0 allowed on this line |
 
+On x86_64, `test.yml` passed on all six lanes for `e0e3ecc` (run
+50314971684): 6.12.115 and 6.18.60 in guests and the runner's 7.0, Debug and
+ReleaseFast, 1,431 tests each with exactly the expected skips.
+
 What loopback cannot show is in the network-namespace probes: IPv6 with two
 addresses, a route back on another interface, a routed prefix, link-local,
 a send buffer that fills, a NAT rule, TPROXY. They ran on the three
