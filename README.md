@@ -276,6 +276,16 @@ two limits for each UDP listener when it starts. `buffer_size 65k` carries any
 UDP datagram (65,507 bytes of payload over IPv4, 65,527 over IPv6); it doubles
 the arena, so halve `buffers` to keep the memory.
 
+**PROXY protocol on UDP does not follow the specification yet.**
+`proxy_protocol` on a `listen udp` block sends the header once, as a datagram
+of its own, when the session opens. The specification (2026-04-27 revision)
+requires the header and the payload in the same datagram, and a receiver to
+parse the header in every datagram it gets. No receiver has been run against
+zl4's UDP form; one that follows the specification would not find a header in
+the payload datagrams. On a wildcard listener the header's destination is also
+`0.0.0.0`: the same missing destination address as below. For TCP the header
+names the address the client reached, wildcard or not.
+
 **A listener bound to the wildcard answers from the route's address.** Replies
 are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
 their source address from the route back to the client. On a host with one
@@ -337,8 +347,13 @@ with the signal blocked in every other thread so only one observes it):
 1. Listening sockets are shut down and closed. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
-2. Established connections keep running until they finish.
+2. Established TCP connections keep running until they finish.
 3. Anything still alive after `drain_timeout` is closed.
+
+UDP sessions end when the drain begins. Their replies leave on the listening
+socket, which step 1 closes, so a session kept open would relay nothing and
+only hold the stop until `drain_timeout`. A reply still owed at that moment is
+not delivered: see ADR-0008.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`

@@ -1013,3 +1013,32 @@ fn requestsAreWholeOrDropped(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), r.stats.bundle_desync.get());
     try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
 }
+
+// A drain used to keep UDP sessions until `drain_timeout`, as it keeps TCP
+// connections. But a session's replies leave on the listening socket, which
+// the drain closes first: nothing could be relayed in either direction, a
+// reply that arrived was sent on the closed descriptor and counted as
+// relayed, and one live session made every stop take the whole timeout.
+test "a drain closes UDP sessions with their listener instead of holding them until drain_timeout" {
+    try Relay.inChild(60_000, drainClosesSessions);
+}
+
+fn drainClosesSessions(r: *Relay) !void {
+    const peer = try r.open();
+    try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 10_000), r.cfg.drain_timeout_ms);
+
+    // A reply the backend sends as the stop arrives: it must not be sent on
+    // the closed listener and counted as delivered.
+    try r.answer(&peer, "owed");
+    r.stop.store(true, .release);
+    const began = sys.nowMs();
+    try std.testing.expectEqual(Worker.RunEnd.drained, r.w.run());
+    try std.testing.expect(sys.nowMs() - began < 2_000);
+
+    try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
+    try std.testing.expectEqual(@as(i64, 0), r.stats.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_packets_down.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}

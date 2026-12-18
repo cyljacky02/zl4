@@ -14,3 +14,11 @@ On SIGTERM, listeners stop accepting, established connections run to completion,
 One detail worth knowing that the original entry omitted: `beginDrain` submits immediately so the worker leaves the `SO_REUSEPORT` group promptly, handing pending SYNs to the remaining sockets in the group instead of resetting them.
 
 **Amended 2026-11-02 (#125).** The never-re-arm mark is now the listener arm's retired state (`src/rearm.zig`), set by `Parked.retire` where `beginDrain` decides whether a cancel is owed, so it comes first instead of after the close. It used to be said three ways: `beginDrain` set `armed = true`, `armAccept` and `armUdpRecv` checked `draining`, and `onTick` stopped at its listener loop. The retired state alone says it now: neither an arm's last completion nor the tick submits a retired arm. The drain order is unchanged: cancel, `shutdown(2)`, close.
+
+**Amended 2026-12-18.** The drain is for TCP. UDP sessions now close in `beginDrain`, after the listeners. Until this, the run loop also waited for `sessions.live == 0`, and nothing ended a session before its `idle_timeout` (60 s by default) or `forceClose` at the deadline. So one live session made a stop take the whole `drain_timeout`. Nothing was relayed in that time:
+- A session's replies are sent on its listener's socket, which `beginDrain` has closed. A reply that arrived was submitted on descriptor -1 and failed with `EBADF`. It counted in `zl4_udp_packets_down` and in `zl4_io_errors`.
+- No request could arrive: the port was closed.
+
+Measured on 6.12.115 with `drain_timeout 4s` and one session: the stop took 4.24 s and the reply owed was lost. A TCP connection in the same test got its reply and the stop took 0.30 s. With the change the UDP stop takes under a second.
+
+A reply owed when the drain begins is still not delivered. Delivering it needs a socket bound to the listening port that stays open while it sends. Such a socket stays in the `SO_REUSEPORT` group, where the kernel keeps handing it new flows that nobody reads, which defeats the prompt handoff this ADR closes the listener for. That is a design of its own, not attempted here.

@@ -1249,7 +1249,7 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        sys.info("worker {d}: draining {d} connections, {d} udp sessions", .{
+        sys.info("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
         for (self.listeners, 0..) |*l, i| {
@@ -1267,6 +1267,18 @@ pub const Worker = struct {
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
+        }
+        // UDP has nothing left to drain. A session's replies leave on its
+        // listener's socket, which is now closed, and no further request can
+        // reach it. Held open, a session relays nothing: a reply that arrived
+        // was sent on the closed descriptor, failed, and still counted as
+        // relayed, and every session kept the worker here until
+        // `drain_timeout` cut it. So the sessions close with their listener.
+        if (self.has_udp) {
+            var i: u32 = 0;
+            while (i < self.sessions.cap) : (i += 1) {
+                if (self.sessions.at(i).state == .open) udp.closeSession(self, i);
+            }
         }
         // Leaving the SO_REUSEPORT group promptly hands pending SYNs to the
         // remaining sockets in the group instead of resetting them.
