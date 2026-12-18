@@ -1,0 +1,82 @@
+cached-suite lines in fix3 logs: fix3-test-rel-false.log:0 fix3-test-rel-true.log:0 
+=================== zl4-base on 6.12.115+deb13.1-cloud-arm64
+# zl4-base kernel=6.12.115+deb13.1-cloud-arm64 family=v4 buffer_size=32768(default) zl4=zl4 1.0.0-beta.1 (a3e000
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+0                 ok           ok           ok         LOST
+32725             ok         LOST           ok           ok
+32751             ok         LOST           ok           ok
+32752             ok         LOST           ok           ok
+32753             ok         LOST           ok           ok
+32767             ok         LOST           ok           ok
+32768             ok         LOST           ok           ok
+32769             ok         LOST           ok  SHORT 32768
+49152             ok         LOST           ok  SHORT 32768
+65507             ok         LOST           ok  SHORT 32768
+counters: udp_packets_up=21 udp_packets_down=14 udp_dropped=9 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaus
+udp counters: udp_sessions_active=21 udp_sessions_opened=21
+summary: not-intact requests=9 replies=4 of 15 sizes; delivered-short=3
+zl4 exit=0
+counters: udp_packets_up=21 udp_packets_down=14 udp_dropped=9 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaus
+udp counters: udp_sessions_active=21 udp_sessions_opened=21
+summary: not-intact requests=9 replies=4 of 15 sizes; delivered-short=3
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4=zl4 1.0.0-beta.1 (a3e0009) -Dtarget=aarc dir=/tmp/zl4life-EZ9k
+control            SIGTERM -> exit=0  shutting_down_logged=1 final_counters=1
+signalfd4=EMFILE   workers_running_logged=1  1.5s after SIGTERM: alive=yes ShdPnd=0000000000004000 shutting_down_logged=0  startup_error_logged=0
+signalfd4=EPERM   workers_running_logged=1  1.5s after SIGTERM: alive=yes ShdPnd=0000000000004000 shutting_down_logged=0  startup_error_logged=0
+signalfd4=ENOSYS   workers_running_logged=1  1.5s after SIGTERM: alive=yes ShdPnd=0000000000004000 shutting_down_logged=0  startup_error_logged=0
+ring unusable      exit=0  fatal_logged=1 running_logged=1 final_counters=1 fatal_line_from_main=0
+SIGHUP             exit=129 (129 = killed by signal 1)  shutting_down_logged=0 final_counters=0
+stats port taken   still_serving=yes exit=0  log: [error] stats endpoint disabled: cannot bind
+drain, 2nd signal  draining_after_1st=yes still_draining_2s_after_TERM+INT+QUIT=yes exit_once_client_closed=0
+UDP drain (drain_timeout 4s): reply before stop=b'reply-before', reply owed at stop=None, exit=0 after 4.25s; final packets_down=2 io_errors=1 udp_dropped=0
+TCP drain control           : reply owed at stop=b'reply-during-drain', exit=0 after 0.30s
+PROXY v2 over UDP, listener 127.0.0.1, client sent 2 datagrams (A, B) to 127.0.0.1: backend received 3 datagrams:
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:47327', 'dst': '127.0.0.1:53083'} payload=b''
+      1 bytes: no PROXY header, payload=b'A'
+      1 bytes: no PROXY header, payload=b'B'
+PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:55113 -> header says dst=127.0.0.1:55113 (src=127.0.0.1:51856)
+PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:46589 -> header says dst=0.0.0.0:46589 (src=127.0.0.1:57418)
+PROXY v2 over UDP, listener 0.0.0.0, client sent 2 datagrams (A, B) to 127.0.0.2: backend received 3 datagrams:
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:60369', 'dst': '0.0.0.0:55601'} payload=b''
+      1 bytes: no PROXY header, payload=b'A'
+      1 bytes: no PROXY header, payload=b'B'
+=================== fix on 6.12.115+deb13.1-cloud-arm64
+# fix kernel=6.12.115+deb13.1-cloud-arm64 family=v4 buffer_size=32768(default) zl4=zl4 1.0.0-beta.1 (fix) -Dtarg
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+32725             ok         LOST           ok           ok
+32751             ok         LOST           ok           ok
+32752             ok         LOST           ok           ok
+32753             ok         LOST           ok           ok
+32767             ok         LOST           ok           ok
+32768             ok         LOST           ok           ok
+32769             ok         LOST           ok         LOST
+49152             ok         LOST           ok         LOST
+65507             ok         LOST           ok         LOST
+counters: udp_packets_up=21 udp_packets_down=12 udp_dropped=12 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhau
+udp counters: udp_oversized=12 udp_sessions_active=21 udp_sessions_opened=21
+summary: not-intact requests=9 replies=3 of 15 sizes; delivered-short=0
+zl4 exit=0
+counters: udp_packets_up=21 udp_packets_down=12 udp_dropped=12 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhau
+udp counters: udp_oversized=12 udp_sessions_active=21 udp_sessions_opened=21
+summary: not-intact requests=9 replies=3 of 15 sizes; delivered-short=0
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aarch64- dir=/tmp/zl4life-6hMo
+control            SIGTERM -> exit=0  shutting_down_logged=1 final_counters=1
+signalfd4=EMFILE   workers_running_logged=0  1.5s after SIGTERM: alive=no ShdPnd= shutting_down_logged=0  startup_error_logged=2
+signalfd4=EPERM   workers_running_logged=0  1.5s after SIGTERM: alive=no ShdPnd= shutting_down_logged=0  startup_error_logged=2
+signalfd4=ENOSYS   workers_running_logged=0  1.5s after SIGTERM: alive=no ShdPnd= shutting_down_logged=0  startup_error_logged=2
+ring unusable      exit=1  fatal_logged=1 running_logged=1 final_counters=1 fatal_line_from_main=1
+SIGHUP             exit=129 (129 = killed by signal 1)  shutting_down_logged=0 final_counters=0
+stats port taken   still_serving=yes exit=0  log: [error] stats endpoint disabled: cannot bind
+drain, 2nd signal  draining_after_1st=yes still_draining_2s_after_TERM+INT+QUIT=yes exit_once_client_closed=0
+UDP drain (drain_timeout 4s): reply before stop=b'reply-before', reply owed at stop=None, exit=0 after 1.01s; final packets_down=1 io_errors=0 udp_dropped=0
+TCP drain control           : reply owed at stop=b'reply-during-drain', exit=0 after 0.30s
+PROXY v2 over UDP, listener 127.0.0.1, client sent 2 datagrams (A, B) to 127.0.0.1: backend received 3 datagrams:
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:41049', 'dst': '127.0.0.1:50873'} payload=b''
+      1 bytes: no PROXY header, payload=b'A'
+      1 bytes: no PROXY header, payload=b'B'
+PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:34675 -> header says dst=127.0.0.1:34675 (src=127.0.0.1:36144)
+PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:47993 -> header says dst=127.0.0.2:47993 (src=127.0.0.1:40926)
+PROXY v2 over UDP, listener 0.0.0.0, client sent 2 datagrams (A, B) to 127.0.0.2: backend received 3 datagrams:
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:51083', 'dst': '0.0.0.0:48788'} payload=b''
+      1 bytes: no PROXY header, payload=b'A'
+      1 bytes: no PROXY header, payload=b'B'

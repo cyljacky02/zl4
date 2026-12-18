@@ -226,7 +226,10 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         return;
     }
 
-    const out: *const linux.io_uring_recvmsg_out = @ptrCast(@alignCast(buf.ptr));
+    // A buffer starts at a multiple of `buffer_size`, which need not be a
+    // multiple of four: read the header where it lies. An aligned cast
+    // panicked a Debug build on the second datagram at `buffer_size 4097`.
+    const out: *align(1) const linux.io_uring_recvmsg_out = @ptrCast(buf.ptr);
     // The kernel's verdict for this direction: recvmsg reports a datagram
     // longer than the room left after the header and the address.
     if ((out.flags & MSG_TRUNC) != 0) {
@@ -774,6 +777,14 @@ const Relay = struct {
         return peer;
     }
 
+    /// Turn the loop until what was received has also been sent. `run`
+    /// returns with its timer: on a stalled machine that can be the batch
+    /// that only queued a send, and a second turn submits it.
+    fn settle(self: *Relay) !void {
+        _ = try self.run(100);
+        _ = try self.run(10);
+    }
+
     /// One datagram from the backend to the session, an empty one included.
     fn answer(self: *Relay, peer: *const Peer, bytes: []const u8) !void {
         try std.testing.expectEqual(bytes.len, linux.sendto(self.backend, bytes.ptr, bytes.len, 0, @ptrCast(&peer.sa), peer.len));
@@ -933,7 +944,7 @@ fn oversizedReplyIsDroppedWhole(r: *Relay) !void {
     try r.answer(&peer, big[0..room]);
     try r.answer(&peer, big[0 .. room + 1]);
     try r.answer(&peer, "after");
-    _ = try r.run(100);
+    try r.settle();
 
     var got: [8192]u8 = undefined;
     const first = (try Relay.receiveOne(r.client, 1000, &got)) orelse return error.TestUnexpectedResult;
@@ -964,7 +975,7 @@ fn emptyReplyIsRelayed(r: *Relay) !void {
     try r.answer(&peer, "");
     try r.answer(&peer, "next");
     try r.answer(&peer, "");
-    _ = try r.run(100);
+    try r.settle();
 
     var got: [64]u8 = undefined;
     try std.testing.expectEqual(@as(?usize, 0), try Relay.receiveOne(r.client, 1000, &got));
@@ -997,7 +1008,7 @@ fn requestsAreWholeOrDropped(r: *Relay) !void {
         try std.testing.expectEqual(datagram.len, linux.sendto(r.client, datagram.ptr, datagram.len, 0, null, 0));
     }
     r.w.armListener(0);
-    _ = try r.run(100);
+    try r.settle();
 
     var got: [8192]u8 = undefined;
     const first = (try Relay.receiveOne(r.backend, 1000, &got)) orelse return error.TestUnexpectedResult;
@@ -1040,5 +1051,36 @@ fn drainClosesSessions(r: *Relay) !void {
     try std.testing.expectEqual(@as(i64, 0), r.stats.udp_sessions_active.get());
     try std.testing.expectEqual(@as(u64, 0), r.stats.udp_packets_down.get());
     try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}
+
+// A reply the worker has already taken off the backend's socket when the stop
+// arrives has its send queued on the listener's descriptor. The drain submits
+// the queue before it closes that descriptor: closed first, the send was
+// refused, or went to whatever socket another thread had opened under the
+// same number in between.
+test "a reply already queued when the stop arrives is sent before its listener closes" {
+    try Relay.inChild(60_000, queuedReplyIsSentBeforeTheClose);
+}
+
+fn queuedReplyIsSentBeforeTheClose(r: *Relay) !void {
+    const peer = try r.open();
+    try r.answer(&peer, "queued");
+    // Its completion, dispatched but not submitted: the send waits in the
+    // submission queue, naming the listener's descriptor.
+    var cqes: [8]linux.io_uring_cqe = undefined;
+    const got = try r.collect(50, &cqes);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    r.w.dispatchBatch(got);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_packets_down.get());
+
+    r.stop.store(true, .release);
+    try std.testing.expectEqual(Worker.RunEnd.drained, r.w.run());
+
+    var reply_buf: [64]u8 = undefined;
+    const n = (try Relay.receiveOne(r.client, 1000, &reply_buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("queued", reply_buf[0..n]);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
     try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
 }

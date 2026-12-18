@@ -176,7 +176,7 @@ fn summarise(cfg: *const config.Config) void {
             // rather than discovered from a counter. 65,527 bytes is the
             // longest payload an IPv6 datagram carries; IPv4's is 65,507.
             if (udp.requestRoom(cfg.buffer_size) < 65_527)
-                sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` carries any UDP datagram)", .{
+                sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)", .{
                     udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size),
                 });
             // Not yet fixed, so said: see "UDP" in the README.
@@ -312,13 +312,13 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
 /// The signals that stop zl4, and the descriptor that reads them.
 ///
 /// SIGINT, SIGTERM and SIGQUIT are blocked before any thread exists, so every
-/// thread inherits the mask and only main ever observes one, by reading a
-/// `signalfd`. That makes the descriptor the only way a signal can stop the
-/// process. Blocked with nothing reading them, the three would stay pending
-/// for good: the proxy would serve, and only SIGKILL, which drains nothing,
-/// would end it. So `open` either returns a working reader or fails with the
-/// signals unblocked again, and main refuses the start before a listener is
-/// bound. There is no mode that waits without one.
+/// thread inherits the mask and only main ever observes one, by polling and
+/// reading a `signalfd`. That makes the descriptor the only way a signal can
+/// stop the process. Blocked with nothing reading them, the three would stay
+/// pending for good: the proxy would serve, and only SIGKILL, which drains
+/// nothing, would end it. So `open` either returns a reader it has seen work
+/// or fails with the signal mask as it found it, and main refuses the start
+/// before a listener is bound. There is no mode that waits without one.
 const StopSignals = struct {
     fd: sys.fd_t,
 
@@ -334,19 +334,33 @@ const StopSignals = struct {
 
     fn open() !StopSignals {
         const mask = set();
-        const blocked = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, null));
+        var before = linux.sigemptyset();
+        const blocked = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &before));
         if (blocked != .SUCCESS) {
             sys.err("the stop signals could not be blocked: sigprocmask answered {s} (errno {d})", .{ errnoName(blocked), @backingInt(blocked) });
             return error.StopSignalsUnavailable;
         }
+        // On any refusal below: the mask as it was found, not merely the
+        // three unblocked, since one may have been blocked on purpose.
+        errdefer _ = linux.sigprocmask(linux.SIG.SETMASK, &before, null);
         const rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
         const refused = linux.errno(rc);
         if (refused != .SUCCESS) {
-            _ = linux.sigprocmask(linux.SIG.UNBLOCK, &mask, null);
             sys.err("signalfd was refused with {s} (errno {d}): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits", .{ errnoName(refused), @backingInt(refused) });
             return error.StopSignalsUnavailable;
         }
-        return .{ .fd = @intCast(rc) };
+        const fd: sys.fd_t = @intCast(rc);
+        errdefer sys.closeFd(fd);
+        // `wait` polls the descriptor. A policy that allows signalfd4 and
+        // refuses the poll would leave the same process nobody can stop, so
+        // the poll is asked once here, where a refusal can still be one.
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        const polled = linux.errno(linux.poll(&pfd, 1, 0));
+        if (polled != .SUCCESS and polled != .INTR) {
+            sys.err("poll on the signalfd was refused with {s} (errno {d}): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll", .{ errnoName(polled), @backingInt(polled) });
+            return error.StopSignalsUnavailable;
+        }
+        return .{ .fd = fd };
     }
 
     /// Returns when a stop signal arrives, or when `stop` is set: a worker
@@ -357,13 +371,27 @@ const StopSignals = struct {
         while (!stop.load(.acquire)) {
             var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
             const rc = linux.poll(&pfd, 1, 200);
-            if (linux.errno(rc) != .SUCCESS or rc == 0) continue;
-            const n = linux.read(self.fd, &info, info.len);
-            if (linux.errno(n) == .SUCCESS and n > 0) return .signal;
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) continue,
+                .INTR => continue,
+                // `open` saw this poll work, so it is a shortage that
+                // passes. Waited out, never spun on.
+                else => {
+                    sys.sleepMs(200);
+                    continue;
+                },
+            }
+            // Ready: a stop signal is pending, or the descriptor is broken.
+            // Either way the wait is over. Only an interrupted read is
+            // asked again; any other answer cannot un-ask the stop.
+            if (linux.errno(linux.read(self.fd, &info, info.len)) == .INTR) continue;
+            return .signal;
         }
         return .stop_flag;
     }
 
+    /// The signals stay blocked: unblocked here, one that arrived during the
+    /// drain would kill the process on the way to its exit status.
     fn close(self: StopSignals) void {
         sys.closeFd(self.fd);
     }
@@ -407,10 +435,34 @@ fn inChild(comptime body: fn () anyerror!void) !void {
     try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
 }
 
-fn stopSignalsBlocked() !bool {
+/// Which of SIGINT, SIGTERM and SIGQUIT the calling thread has blocked.
+fn blockedStopSignals() ![3]bool {
     var now = linux.sigemptyset();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigprocmask(linux.SIG.BLOCK, null, &now)));
-    return linux.sigismember(&now, linux.SIG.TERM) and linux.sigismember(&now, linux.SIG.INT) and linux.sigismember(&now, linux.SIG.QUIT);
+    return .{ linux.sigismember(&now, linux.SIG.INT), linux.sigismember(&now, linux.SIG.TERM), linux.sigismember(&now, linux.SIG.QUIT) };
+}
+
+/// `open` under a seccomp filter that answers `errno` to `denied`, which must
+/// refuse and leave the signal mask exactly as it was: here SIGINT blocked
+/// beforehand, as a parent may leave it, and the other two not.
+fn refusedOpenRestoresTheMask(denied: linux.SYS, errno: linux.E) !void {
+    var int_only = linux.sigemptyset();
+    linux.sigaddset(&int_only, linux.SIG.INT);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &int_only, null)));
+    const before = try blockedStopSignals();
+    try std.testing.expectEqual([3]bool{ true, false, false }, before);
+
+    const filter = [_]sys.SockFilter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(denied)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(errno)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = sys.SockFprog{ .len = filter.len, .filter = &filter };
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) != .SUCCESS) return error.SkipZigTest;
+    try std.testing.expectError(error.StopSignalsUnavailable, StopSignals.open());
+    try std.testing.expectEqual(before, try blockedStopSignals());
 }
 
 // Until this was required, a refused signalfd left the three signals blocked
@@ -418,41 +470,48 @@ fn stopSignalsBlocked() !bool {
 // running and SIGTERM stayed pending for good. EMFILE is one way to be
 // refused; a seccomp profile that omits signalfd4 answers EPERM or ENOSYS the
 // same way.
-test "a refused signal reader refuses the start and leaves the stop signals deliverable" {
-    try inChild(refusedReaderRefusesTheStart);
+test "a refused signal reader refuses the start and leaves the signal mask as it was" {
+    try inChild(struct {
+        fn body() !void {
+            try refusedOpenRestoresTheMask(.signalfd4, .MFILE);
+        }
+    }.body);
 }
 
-fn refusedReaderRefusesTheStart() !void {
-    try std.testing.expect(!try stopSignalsBlocked());
-    const filter = [_]sys.SockFilter{
-        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
-        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.signalfd4)) },
-        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.MFILE)) },
-        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
-    };
-    const program = sys.SockFprog{ .len = filter.len, .filter = &filter };
-    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return error.SkipZigTest;
-    if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) != .SUCCESS) return error.SkipZigTest;
-    try std.testing.expectError(error.StopSignalsUnavailable, StopSignals.open());
-    try std.testing.expect(!try stopSignalsBlocked());
+// A reader that opens but cannot be polled is the same process nobody can
+// stop. Zig's `poll` is `ppoll` where the architecture has no `poll`.
+test "a signal reader that cannot be polled refuses the start too" {
+    try inChild(struct {
+        fn body() !void {
+            const polling: linux.SYS = if (@hasField(linux.SYS, "poll")) .poll else .ppoll;
+            try refusedOpenRestoresTheMask(polling, .PERM);
+        }
+    }.body);
 }
 
-test "a stop signal ends the wait, and so does the stop flag" {
+test "a stop signal ends the wait, and so does the stop flag set while it waits" {
     try inChild(signalOrFlagEndsTheWait);
 }
 
 fn signalOrFlagEndsTheWait() !void {
     const signals = try StopSignals.open();
     defer signals.close();
-    try std.testing.expect(try stopSignalsBlocked());
+    try std.testing.expectEqual([3]bool{ true, true, true }, try blockedStopSignals());
     var stop = std.atomic.Value(bool).init(false);
     for ([_]linux.SIG{ .TERM, .INT, .QUIT }) |sig| {
         // Blocked, it stays pending until the wait reads it.
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(linux.getpid(), sig)));
         try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop));
     }
-    stop.store(true, .release);
+    // No signal now: only the flag, set by another thread as a worker would.
+    const setter = try std.Thread.spawn(.{}, struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            sys.sleepMs(20);
+            flag.store(true, .release);
+        }
+    }.run, .{&stop});
     try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop));
+    setter.join();
 }
 
 comptime {

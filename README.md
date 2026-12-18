@@ -271,10 +271,11 @@ peer cannot tell. One relay buffer holds one datagram:
 | client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
 | server to client | `buffer_size` | 32,768 bytes |
 
-A longer one is dropped and counted in `zl4_udp_oversized`, and zl4 says the
-two limits for each UDP listener when it starts. `buffer_size 65k` carries any
-UDP datagram (65,507 bytes of payload over IPv4, 65,527 over IPv6); it doubles
-the arena, so halve `buffers` to keep the memory.
+A longer one is dropped and counted in `zl4_udp_oversized`. zl4 says the two
+limits for each UDP listener when it starts, unless `buffer_size` already has
+room for the longest datagram there is. `buffer_size 65k` has that room
+(65,507 bytes of payload over IPv4, 65,527 over IPv6); it doubles the arena,
+so halve `buffers` to keep the memory.
 
 **PROXY protocol on UDP does not follow the specification yet.**
 `proxy_protocol` on a `listen udp` block sends the header once, as a datagram
@@ -352,8 +353,8 @@ with the signal blocked in every other thread so only one observes it):
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
-only hold the stop until `drain_timeout`. A reply still owed at that moment is
-not delivered: see ADR-0008.
+only hold the stop until `drain_timeout`. A reply zl4 has already received is
+sent first. One the server sends afterwards is not delivered: see ADR-0008.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
@@ -364,7 +365,7 @@ zl4 must allow `signalfd4`.
 
 | Status | Meaning | A supervisor should |
 |---|---|---|
-| 0 | Stopped by a signal, after the drain above. | leave it stopped |
+| 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
 | 1 | The start was refused (kernel, io_uring policy, bind, signals), or a worker's ring became unusable while running. The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong. | not restart it |
 

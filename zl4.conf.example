@@ -34,7 +34,7 @@ buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer; also the longest UDP
                              # datagram relayed (less 44 bytes from clients):
                              # a longer one is dropped whole and counted in
-                             # zl4_udp_oversized. 65k carries any datagram.
+                             # zl4_udp_oversized. 65k has room for any.
 sq_entries     4096          # io_uring submission queue depth per worker
 # io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.9+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it

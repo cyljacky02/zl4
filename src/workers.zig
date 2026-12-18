@@ -1066,8 +1066,10 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
         try std.testing.expect(n > 0);
         got += n;
     }
+    try std.testing.expectEqualSlices(u8, "\r\n\r\n\x00\r\nQUIT\n", header[0..12]);
     try std.testing.expectEqual(@as(u8, 0x21), header[12]);
     try std.testing.expectEqual(@as(u8, 0x11), header[13]);
+    try std.testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, header[14..16], .big));
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, header[20..24]);
     try std.testing.expectEqual(bound.port, std.mem.readInt(u16, header[26..28], .big));
 

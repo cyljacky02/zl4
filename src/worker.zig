@@ -1252,6 +1252,13 @@ pub const Worker = struct {
         sys.info("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
+        // Entries queued so far may name a listening socket: a UDP reply is
+        // sent on one. Submitted now, each takes its file while the
+        // descriptor still names that socket, and the reply goes out. Left
+        // queued past the close below, the kernel would resolve the number
+        // afterwards: refused if it is still free, and sent on whatever
+        // another thread has opened under it if it is not.
+        _ = self.ring.submit() catch {};
         for (self.listeners, 0..) |*l, i| {
             if (l.fd < 0) continue;
             // The armed multishot accept holds its own reference to the

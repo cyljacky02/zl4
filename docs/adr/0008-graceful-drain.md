@@ -19,6 +19,8 @@ One detail worth knowing that the original entry omitted: `beginDrain` submits i
 - A session's replies are sent on its listener's socket, which `beginDrain` has closed. A reply that arrived was submitted on descriptor -1 and failed with `EBADF`. It counted in `zl4_udp_packets_down` and in `zl4_io_errors`.
 - No request could arrive: the port was closed.
 
-Measured on 6.12.115 with `drain_timeout 4s` and one session: the stop took 4.24 s and the reply owed was lost. A TCP connection in the same test got its reply and the stop took 0.30 s. With the change the UDP stop takes under a second.
+Measured on 6.12.115 with `drain_timeout 4s` and one live session, five stops each: 4.05 to 4.10 s before, with the reply owed lost; 1 to 4 ms after. A TCP connection in the same setup got its reply and the stop took 0.30 s (`docs/research/data/2026-12-18-review-validation/`).
 
-A reply owed when the drain begins is still not delivered. Delivering it needs a socket bound to the listening port that stays open while it sends. Such a socket stays in the `SO_REUSEPORT` group, where the kernel keeps handing it new flows that nobody reads, which defeats the prompt handoff this ADR closes the listener for. That is a design of its own, not attempted here.
+`beginDrain` also submits the ring before it closes the listeners. A reply the worker has already received has its send queued on the listener's descriptor. Submitted first, it goes out. Left queued past the close, it was refused, or was sent on whatever socket another thread had opened under the same number in between.
+
+A reply the backend sends after the drain begins is still not delivered. Delivering it needs a socket bound to the listening port that stays open while it sends. Such a socket stays in the `SO_REUSEPORT` group, where the kernel keeps handing it new flows that nobody reads, which defeats the prompt handoff this ADR closes the listener for. That is a design of its own, not attempted here.
