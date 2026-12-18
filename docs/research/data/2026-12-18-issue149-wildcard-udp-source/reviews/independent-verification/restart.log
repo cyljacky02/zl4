@@ -1,0 +1,7 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.12.115+deb13.1-cloud-arm64 uid 501 ns net:[4026532445]
+Traceback (most recent call last):
+  File "/tmp/d149_HlG8it/restart.py", line 25, in <module>
+    assert sendbatch(b,[warm],port,b'before')==0
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

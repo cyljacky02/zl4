@@ -1,0 +1,23 @@
+M25_bound_asks_pktinfo: SURVIVED
+M26_ask_after_bind: SURVIVED
+M20b_from_unset_on_open: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M20b_from_unset_on_open/o/e4e8dfce44d3ab1c507b8674721b83ef/root --seed=0xf85ff47e
+M27_unreported_relayed_unnamed: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M27_unreported_relayed_unnamed/o/75708d712d3452d7331f83ccc71e01fc/root --seed=0xd2a1e2c
+M28_linklocal_slash9: SURVIVED
+M31_hashremove_ignores_from: SURVIVED

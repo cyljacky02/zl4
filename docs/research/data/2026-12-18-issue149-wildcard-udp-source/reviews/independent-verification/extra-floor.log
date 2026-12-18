@@ -1,0 +1,27 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.12.115+deb13.1-cloud-arm64 uid 501 ns net:[4026532382]
+baseline v1 backend header mapped destination 0.0.0.0 23701 reached 10.9.0.100 23701
+baseline v2 backend header mapped destination 0.0.0.0 23702 reached 10.9.0.100 23702
+baseline no-caps, transparent ['setsockopt(5, SOL_IP, IP_TRANSPARENT, [1], 4) = -1 EPERM (Operation not permitted)'] ['[error] setsockopt: PERM', '[info ] 1/1 workers running'] received@127.0.0.1
+candidate v1 backend header mapped destination 10.9.0.100 23704 reached 10.9.0.100 23704
+candidate v2 backend header mapped destination 10.9.0.100 23705 reached 10.9.0.100 23705
+candidate no-caps, transparent ['setsockopt(5, SOL_IP, IP_TRANSPARENT, [1], 4) = -1 EPERM (Operation not permitted)'] ['[error] setsockopt: PERM', '[info ] 1/1 workers running'] received@127.0.0.1
+IPv4 to 0.0.0.0 plain 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 plain 224.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 plain 239.1.2.3 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] plain 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] plain 224.0.0.1 received by backend or plain: False reply none
+IPv4 to [::] plain 239.1.2.3 received by backend or plain: False reply none
+IPv4 to 0.0.0.0 baseline 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 baseline 224.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 baseline 239.1.2.3 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] baseline 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] baseline 224.0.0.1 received by backend or plain: False reply none
+IPv4 to [::] baseline 239.1.2.3 received by backend or plain: False reply none
+IPv4 to 0.0.0.0 candidate 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 candidate 224.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to 0.0.0.0 candidate 239.1.2.3 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] candidate 127.0.0.1 received by backend or plain: True reply 127.0.0.1
+IPv4 to [::] candidate 224.0.0.1 received by backend or plain: False reply none
+IPv4 to [::] candidate 239.1.2.3 received by backend or plain: False reply none
+sequential fresh sockets same tuple, peers [('127.0.0.1', 39543), ('127.0.0.1', 39543), ('127.0.0.1', 39543)] sessions ['[info ] # TYPE zl4_udp_sessions_opened counter', '[info ] zl4_udp_sessions_opened 1']

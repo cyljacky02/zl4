@@ -1,0 +1,19 @@
+# kernel=6.18.68-061868-generic arch=aarch64 LANE_KERNEL=6.18.68 zig=0.17.0 expected-skips rows=93
+## debug: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1339/1431 tests passed (92 skipped)
+failed command: ./.zig-cache/o/612b9d4e9bb62f978fd1b8c6353b4991/test-zc-slots-4-evidence-0 --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+failed command: ./.zig-cache/o/c651971ea296796f0c70bae52ba05e6f/test-zc-slots-4-slot-mask --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+failed command: ./.zig-cache/o/bfa9320b76e8906824e2d68f3703c572/test-zc-slots-4-evidence-256 --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+failed command: ./.zig-cache/o/0280a3121be66ab29f8ed2e0f9a4fdd8/test-zc-slots-8-slot-mask --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+failed command: ./.zig-cache/o/9bf60266f9a56fb4020a0079316023dc/test-zc-slots-8-evidence-0 --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+failed command: ./.zig-cache/o/bb7384766eed5e142a42517a5c363388/test-zc-slots-8-evidence-256 --cache-dir=./.zig-cache --seed=0xb33a0c0c --listen=-
+Run directly: 1431 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+## debug: account-lane.sh exit=0
+## fast: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1339/1431 tests passed (92 skipped)
+failed command: ./.zig-cache/o/2881e94335c1d05749f46a82906d7299/test-zc-slots-4-slot-mask --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+failed command: ./.zig-cache/o/b78d996b739f2072183522a76347b094/test-zc-slots-8-evidence-0 --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+failed command: ./.zig-cache/o/0cd68853d5e1bc745340f5a30ad42306/test-zc-slots-8-evidence-256 --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+failed command: ./.zig-cache/o/693ed65525cc5bc54d8448d9bf0470b9/test-zc-slots-4-evidence-0 --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+failed command: ./.zig-cache/o/661b4d9dcc1bb9490c287786629a4c9d/test-zc-slots-8-slot-mask --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+failed command: ./.zig-cache/o/7ef51c2491c71bbaedf4b45eb259fbd5/test-zc-slots-4-evidence-256 --cache-dir=./.zig-cache --seed=0xb5983889 --listen=-
+Run directly: 1431 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+## fast: account-lane.sh exit=0

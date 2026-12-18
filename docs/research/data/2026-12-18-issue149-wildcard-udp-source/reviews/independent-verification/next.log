@@ -1,0 +1,49 @@
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+1671a84fe6afb8e5e678dad05bd8ec9eb604648b9e0955d44ffcc9c26029945f  baseline.tar
+13f5dc25b6de2014bea4245ade5970813147697e40946fc40025d9be36546d0e  candidate.tar
+0.17.0
+zl4 1.0.0-beta.1 (f942a8b) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+zl4 1.0.0-beta.1 (77d1c36) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+0023f58f99bed51537100225c27f1d9e9d4c29a2011110d6a49a07a5c136ffc7  baseline/zig-out/bin/zl4
+5487a5102388e81267408af893fff9e53f888a736cf5467b68d629b6e687aaaa  candidate/zig-out/bin/zl4
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.18.68-061868-generic
+plain->python6 {'rounds': 6, 'old_present': 0, 'old_rx': 0, 'still_old': 0, 'first_lost': 0, 'retry_lost': 0, 'late_first': 0}
+plain->python4 {'rounds': 6, 'old_present': 0, 'old_rx': 0, 'still_old': 0, 'first_lost': 0, 'retry_lost': 0, 'late_first': 0}
+baseline->python6 {'rounds': 6, 'old_present': 3, 'old_rx': 3, 'still_old': 0, 'first_lost': 36, 'retry_lost': 0, 'late_first': 0}
+baseline->python4 {'rounds': 6, 'old_present': 4, 'old_rx': 4, 'still_old': 0, 'first_lost': 30, 'retry_lost': 0, 'late_first': 0}
+candidate->python6 {'rounds': 6, 'old_present': 6, 'old_rx': 6, 'still_old': 0, 'first_lost': 72, 'retry_lost': 0, 'late_first': 0}
+candidate->python4 {'rounds': 6, 'old_present': 5, 'old_rx': 4, 'still_old': 0, 'first_lost': 44, 'retry_lost': 0, 'late_first': 0}
+baseline 0.0.0.0->[::] sameport {'rounds': 12, 'residue': 11, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->0.0.0.0 sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->[::] delayed {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+baseline 0.0.0.0->[::] newport {'rounds': 12, 'residue': 11, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->0.0.0.0 sameport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] delayed {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+candidate 0.0.0.0->[::] newport {'rounds': 12, 'residue': 12, 'extra_at_ready': 0, 'miss_round': 0, 'missing': 0, 'retry_missing': 0}
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.18.68-061868-generic uid 501 ns net:[4026532346]
+plain sockets 0.0.0.0 False unique clients 128 worker hits [132, 132, 132, 116] clients split across destinations 0
+plain sockets :: False unique clients 128 worker hits [132, 132, 124, 124] clients split across destinations 0
+plain sockets :: True unique clients 128 worker hits [144, 180, 96, 92] clients split across destinations 0
+baseline-0.0.0.0-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__-True total 192 wrong 144 [('2001:db8:149::1', '::1'), ('2001:db8:149::2', '::1'), ('2001:db8:249::71', '::1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__ffff_0.0.0.0-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-10.9.0.100-False total 48 wrong 0 [] upstream ports 1 per dst [1] connected received@10.9.0.100 max ok 0 max+1 n/a
+candidate-0.0.0.0-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 4025 max+1 not forwarded
+candidate-__-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 3985 max+1 not forwarded
+candidate-__-True total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@2001:db8:149::2 max ok 3985 max+1 not forwarded
+candidate-__ffff_0.0.0.0-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 3985 max+1 not forwarded
+candidate-10.9.0.100-False total 48 wrong 0 [] upstream ports 1 per dst [1] connected received@10.9.0.100 max ok 4053 max+1 not forwarded
+baseline one broadcast, workers 1 upstream ports 1 replies 1 src {('127.0.0.1', 23160)}
+baseline one broadcast, workers 4 upstream ports 4 replies 4 src {('127.0.0.1', 23161)}
+candidate one broadcast, workers 1 upstream ports 1 replies 1 src {('127.0.0.1', 23162)}
+candidate one broadcast, workers 4 upstream ports 4 replies 4 src {('127.0.0.1', 23163)}

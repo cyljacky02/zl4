@@ -16,6 +16,11 @@
 //! Each direction reads the kernel's own verdict on whether the datagram fit
 //! its buffer (`forward`, `onUpstreamRecv`); a datagram that did not is
 //! `zl4_udp_oversized`.
+//!
+//! A reply leaves from the address its client sent to. A listener bound to
+//! one address gets that from the kernel. One bound to the wildcard has to
+//! ask where each datagram was sent, keep the answer in the session's key,
+//! and name it on every reply: pktinfo.zig, ADR-0029.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -25,6 +30,7 @@ const bufring = @import("bufring.zig");
 const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
+const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 
 const linux = sys.linux;
@@ -42,11 +48,20 @@ const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
 
-/// The longest datagram a client can send through a `buffer_size` buffer:
-/// the listener's receive writes its header and the client's address ahead of
-/// the payload.
-pub fn requestRoom(buffer_size: u32) u32 {
-    return buffer_size -| (RECVMSG_HDR + NAME_RESERVED);
+/// Where the payload of a client's datagram starts in its buffer: the
+/// listener's receive writes its header first, then leaves the space its
+/// template reserved for the client's address and, on a wildcard listener,
+/// for the control data that says where the datagram was sent. The reserved
+/// sizes, whatever the kernel wrote into them.
+inline fn payloadOffset(reach: pktinfo.Reach) u32 {
+    return RECVMSG_HDR + NAME_RESERVED + reach.controlRoom();
+}
+
+/// The longest datagram a client can send a listener through a `buffer_size`
+/// buffer: what `payloadOffset` leaves. 44 bytes less than the buffer on a
+/// listener bound to one address, 72 less on `0.0.0.0`, 112 less on `[::]`.
+pub fn requestRoom(buffer_size: u32, reach: pktinfo.Reach) u32 {
+    return buffer_size -| payloadOffset(reach);
 }
 
 /// The longest datagram a server can answer with: the return receive is on a
@@ -91,12 +106,29 @@ pub const Session = struct {
     fd_up: sys.fd_t = -1,
     last_ms: u64 = 0,
 
-    /// Flow key.
+    /// Flow key: the client's address, and with it `from`.
     key: sys.Addr = .{},
     /// Same address in kernel form: the destination of every reply, and it
     /// must stay put for as long as a send references it.
     sa: [28]u8 align(8) = @splat(0),
     sa_len: u32 = 0,
+    /// Where the client sent its datagrams, on a wildcard listener: the other
+    /// half of the flow key, and the source every reply names. Unnamed on a
+    /// listener bound to one address, and for a destination no reply can come
+    /// from (pktinfo.zig). Like `sa` it stays put while a send references it,
+    /// and this one the kernel does read again after the submission.
+    from: pktinfo.Source = .{},
+};
+
+/// What a named reply's SENDMSG reads at its submission and not again: the
+/// header and its one iovec. The worker keeps one beside every submission
+/// entry (`Worker.replyMsg`), so it lives exactly as long as the entry does
+/// and a reply allocates nothing. What the kernel reads later, the client's
+/// address aside, is the control message and the payload: the session and
+/// the relay buffer hold those until the completion.
+pub const ReplyMsg = extern struct {
+    msg: linux.msghdr_const,
+    iov: posix.iovec_const,
 };
 
 inline fn recvUd(si: u32, gen: u16) UD {
@@ -107,15 +139,15 @@ inline fn recvUd(si: u32, gen: u16) UD {
 // flow table
 // ---------------------------------------------------------------------------
 
-inline fn bucketOf(w: *Worker, lid: u16, key: sys.Addr) u32 {
-    return @intCast((key.hash() ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
+inline fn bucketOf(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) u32 {
+    return @intCast((key.hash() ^ from.hash() ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
 }
 
-fn lookup(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
-    var idx = w.buckets[bucketOf(w, lid, key)];
+fn lookup(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) ?u32 {
+    var idx = w.buckets[bucketOf(w, lid, key, from)];
     while (idx != NIL) {
         const s = w.sessions.at(idx);
-        if (s.state == .open and s.lid == lid and s.key.eql(key)) return idx;
+        if (s.state == .open and s.lid == lid and s.key.eql(key) and s.from.eql(from)) return idx;
         idx = s.hash_next;
     }
     return null;
@@ -123,14 +155,14 @@ fn lookup(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
 
 fn hashInsert(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
-    const b = bucketOf(w, s.lid, s.key);
+    const b = bucketOf(w, s.lid, s.key, &s.from);
     s.hash_next = w.buckets[b];
     w.buckets[b] = si;
 }
 
 fn hashRemove(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
-    const b = bucketOf(w, s.lid, s.key);
+    const b = bucketOf(w, s.lid, s.key, &s.from);
     var idx = w.buckets[b];
     var prev: u32 = NIL;
     while (idx != NIL) {
@@ -217,8 +249,9 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
 }
 
 fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
+    const l = &w.listeners[lid];
     const buf = w.br.data(bid);
-    const payload_off: u32 = RECVMSG_HDR + NAME_RESERVED;
+    const payload_off = payloadOffset(l.reach);
     if (total < payload_off) {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
@@ -247,9 +280,26 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         dropBuffer(w, bid);
         return;
     }
+    // Where it was sent, on a listener that takes datagrams for more than
+    // one address. The kernel always says; a datagram it said nothing for is
+    // dropped, because its reply would come from a guessed address.
+    var from: pktinfo.Source = .{};
+    if (l.reach != .bound) {
+        const control = buf[RECVMSG_HDR + NAME_RESERVED ..][0..@min(out.controllen, l.reach.controlRoom())];
+        from = pktinfo.Source.learn(l.reach, control) orelse {
+            if (!l.said_unreported) {
+                l.said_unreported = true;
+                var b: [64]u8 = undefined;
+                sys.warn("worker {d}: listen udp {s}: the kernel did not say where a datagram was sent ({d} bytes of control data, flags 0x{x}). It is dropped and counted in zl4_udp_dropped, as each one like it will be: its reply would leave from a guessed address. Something has changed this socket's options, or asked it for other control data", .{ w.id, l.local.str(&b), out.controllen, out.flags });
+            }
+            w.stats.udp_dropped.inc();
+            dropBuffer(w, bid);
+            return;
+        };
+    }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse {
+    const si = lookup(w, lid, key, &from) orelse openSession(w, lid, key, &from) orelse {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
         return;
@@ -276,7 +326,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     w.stats.bytes_up.add(len);
 }
 
-fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
+fn openSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) ?u32 {
     if (w.draining) return null;
     const si = w.sessions.alloc() orelse {
         w.stats.conns_rejected.inc();
@@ -289,6 +339,7 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     s.lid = lid;
     s.key = key;
     s.sa_len = key.toRaw(&s.sa);
+    s.from = from.*;
 
     const l = &w.listeners[lid];
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
@@ -372,16 +423,26 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
         if (bid != NILB) dropBuffer(w, bid);
         return;
     }
-    var op: linux.io_uring_sqe = undefined;
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
-    op.prep_send(w.listeners[s.lid].fd, payload, wrk.MSG_NOSIGNAL);
-    // Send-with-address: the reply goes back to the client on the
-    // shared listening socket without a msghdr round trip.
-    op.off = @intFromPtr(&s.sa);
-    op.splice_fd_in = @intCast(s.sa_len);
-    if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
+    const ud: UD = .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid };
+    const fd = w.listeners[s.lid].fd;
+    const queued = if (s.from.named())
+        // A wildcard listener's reply names its source, which takes a
+        // control message and so a SENDMSG.
+        w.submitForPrepared(s, ud, NamedReply{ .w = w, .s = s, .fd = fd, .payload = payload, .ud = ud }, NamedReply.prepare)
+    else sent: {
+        // Send-with-address: the reply goes back to the client on the
+        // shared listening socket without a msghdr round trip, from the one
+        // address the socket has or, with nothing to name, the route's.
+        var op: linux.io_uring_sqe = undefined;
+        op.prep_send(fd, payload, wrk.MSG_NOSIGNAL);
+        op.off = @intFromPtr(&s.sa);
+        op.splice_fd_in = @intCast(s.sa_len);
+        break :sent w.submitFor(s, ud, op);
+    };
+    if (!queued) {
         w.stats.udp_dropped.inc();
         if (bid != NILB) dropBuffer(w, bid);
         return;
@@ -392,6 +453,33 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     w.stats.udp_packets_down.inc();
     w.stats.bytes_down.add(len);
 }
+
+/// A reply that names its source: the header and iovec go beside the entry,
+/// and point at the session's address and control message and at the payload.
+const NamedReply = struct {
+    w: *Worker,
+    s: *Session,
+    fd: sys.fd_t,
+    payload: []const u8,
+    ud: UD,
+
+    fn prepare(r: NamedReply, e: *linux.io_uring_sqe) UD {
+        const m = r.w.replyMsg(e);
+        const control = r.s.from.control();
+        m.iov = .{ .base = r.payload.ptr, .len = r.payload.len };
+        m.msg = .{
+            .name = @ptrCast(&r.s.sa),
+            .namelen = r.s.sa_len,
+            .iov = @ptrCast(&m.iov),
+            .iovlen = 1,
+            .control = control.ptr,
+            .controllen = control.len,
+            .flags = 0,
+        };
+        e.prep_sendmsg(r.fd, &m.msg, wrk.MSG_NOSIGNAL);
+        return r.ud;
+    }
+};
 
 fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
@@ -536,8 +624,12 @@ pub fn onTimeout(w: *Worker, si: u32) void {
 // tests
 // ---------------------------------------------------------------------------
 
+// 112 bytes until a wildcard listener's sessions had to say where their
+// replies come from: 36 of these are `Session.from`, and every slot pays for
+// them, whatever its listener.
 test "session record stays compact" {
-    try std.testing.expect(@sizeOf(Session) <= 128);
+    try std.testing.expect(@sizeOf(Session) <= 144);
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(ReplyMsg));
 }
 
 test "recvmsg layout matches the kernel ABI" {
@@ -550,6 +642,10 @@ test "recvmsg layout matches the kernel ABI" {
 /// arena. Nothing runs the loop: `run` turns it for a bounded time as
 /// `Worker.run` would, and a test can also take completions as they come and
 /// dispatch them itself. Laid out in place, because the worker points into it.
+///
+/// The listener's socket and its receive template are made by the calls a
+/// running worker makes (`sys.makeListener`, `Listener.initReceive`), so a
+/// wildcard listener here asks the kernel what a real one asks.
 const Relay = struct {
     cfg: config.Config,
     lc: config.Listener,
@@ -561,23 +657,50 @@ const Relay = struct {
     stats: metrics.Stats,
     listeners: [1]wrk.Listener,
     buckets: [16]u32,
+    reply_msgs: [ring_entries]ReplyMsg,
     w: Worker,
     client: sys.fd_t,
     backend: sys.fd_t,
+    /// Where the client sends: `Where.to`, at the listener's port.
+    to: sys.Addr,
 
     const timer_ud: u64 = 0x7E57_0000_0000_0001;
+    const ring_entries = 128;
 
-    fn init(self: *Relay, idle_timeout_ms: u32) !void {
+    /// The address the listener binds, and the one the client connects to.
+    /// On loopback every 127.x.y.z is the host's, and the route back to a
+    /// client there selects 127.0.0.1: a client that connects to 127.0.0.2
+    /// gets a wildcard listener's replies only if they are sent from
+    /// 127.0.0.2.
+    const Where = struct {
+        listen: []const u8 = "127.0.0.1:0",
+        to: []const u8 = "127.0.0.1:0",
+        /// Submission entries. Eight make every few replies wrap the queue.
+        ring: u16 = ring_entries,
+
+        const any4: Where = .{ .listen = "0.0.0.0:0", .to = "127.0.0.2:0" };
+        /// An IPv6 wildcard socket takes IPv4 too.
+        const any6_from_v4: Where = .{ .listen = "[::]:0", .to = "127.0.0.2:0" };
+        const any6: Where = .{ .listen = "[::]:0", .to = "[::1]:0" };
+        /// 0.0.0.0 as an IPv6 socket spells it.
+        const mapped_any4: Where = .{ .listen = "[::ffff:0.0.0.0]:0", .to = "127.0.0.2:0" };
+    };
+
+    fn init(self: *Relay, idle_timeout_ms: u32, where: Where) !void {
         if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
         const loopback = sys.Addr.parse("127.0.0.1:0") catch unreachable;
-        const listen_fd = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
+        const bind = try sys.Addr.parse(where.listen);
+        const listen_fd = try sys.makeListener(bind, .{ .stream = false, .reuseport = false, .reach = .of(.udp, bind) });
         errdefer sys.closeFd(listen_fd);
         const backend = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
         errdefer sys.closeFd(backend);
-        const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
-        errdefer sys.closeFd(client);
         const local = try sys.localAddr(listen_fd);
-        _ = try sys.connectNow(client, local);
+        var to = try sys.Addr.parse(where.to);
+        to.port = local.port;
+        const client = try sys.makeUpstreamSocket(to.family, false, .{});
+        errdefer sys.closeFd(client);
+        // A machine with IPv6 switched off has no ::1 to connect to.
+        _ = sys.connectNow(client, to) catch |e| return if (to.isV4()) e else error.SkipZigTest;
 
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
@@ -590,9 +713,11 @@ const Relay = struct {
             .stats = .{},
             .listeners = undefined,
             .buckets = @splat(NIL),
+            .reply_msgs = undefined,
             .w = undefined,
             .client = client,
             .backend = backend,
+            .to = to,
         };
         self.lc.servers = &self.servers;
         self.group = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
@@ -607,21 +732,12 @@ const Relay = struct {
         };
         self.listeners[0] = .{ .cfg = &self.lc, .group = &self.group, .fd = listen_fd, .local = local };
         const l = &self.listeners[0];
-        l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
-        l.msg = .{
-            .name = null,
-            .namelen = @sizeOf(posix.sockaddr.in6),
-            .iov = @ptrCast(&l.iov_dummy),
-            .iovlen = 0,
-            .control = null,
-            .controllen = 0,
-            .flags = 0,
-        };
+        l.initReceive();
         try l.sel.init(&self.group);
         errdefer l.sel.deinit();
 
         self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats, .listeners = &self.listeners, .has_udp = true };
-        self.w.ring = linux.IoUring.init(128, 0) catch return error.SkipZigTest;
+        self.w.ring = linux.IoUring.init(where.ring, 0) catch return error.SkipZigTest;
         errdefer self.w.ring.deinit();
         self.w.br.init(self.w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
         errdefer self.w.br.deinit();
@@ -630,6 +746,7 @@ const Relay = struct {
         try self.w.sess_wheel.init(64, self.cfg.tick_ms, sys.nowMs());
         self.w.buckets = &self.buckets;
         self.w.bucket_mask = self.buckets.len - 1;
+        self.w.reply_msgs = self.reply_msgs[0..where.ring];
         self.w.rng = pool.Rng.init(1);
         self.w.now = sys.nowMs();
     }
@@ -639,11 +756,16 @@ const Relay = struct {
     /// observation, not the lifetime of the multishot I/O still in flight.
     /// Even a failed assertion must not unmap backing the kernel may access.
     fn inChild(idle_timeout_ms: u32, comptime scenario: fn (*Relay) anyerror!void) !void {
+        return inChildOn(.{}, idle_timeout_ms, scenario);
+    }
+
+    /// `inChild`, with the listener and the client at the addresses of `where`.
+    fn inChildOn(where: Where, idle_timeout_ms: u32, comptime scenario: fn (*Relay) anyerror!void) !void {
         if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
         const pid = linux.fork();
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
         if (pid == 0) {
-            const result = runScenario(idle_timeout_ms, scenario);
+            const result = runScenario(where, idle_timeout_ms, scenario);
             if (result) |_| {
                 linux.exit_group(0);
             } else |err| {
@@ -672,12 +794,12 @@ const Relay = struct {
         try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
     }
 
-    fn runScenario(idle_timeout_ms: u32, comptime scenario: fn (*Relay) anyerror!void) !void {
+    fn runScenario(where: Where, idle_timeout_ms: u32, comptime scenario: fn (*Relay) anyerror!void) !void {
         // Not stack storage: it must survive the scenario returning, including
         // error unwinding, until inChild exits the process. The parent never
         // owns or releases this child-local fixture.
         const r = try std.heap.page_allocator.create(Relay);
-        try r.init(idle_timeout_ms);
+        try r.init(idle_timeout_ms, where);
         try scenario(r);
     }
 
@@ -779,6 +901,76 @@ const Relay = struct {
         const rc = linux.recvfrom(fd, into.ptr, into.len, 0, null, null);
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
         return rc;
+    }
+
+    /// One datagram from `fd`, which is not connected, to `to`.
+    fn sendTo(fd: sys.fd_t, to: sys.Addr, bytes: []const u8) !void {
+        var sa: posix.sockaddr.storage = undefined;
+        const len = to.toSockaddr(&sa);
+        try std.testing.expectEqual(bytes.len, linux.sendto(fd, bytes.ptr, bytes.len, 0, @ptrCast(&sa), len));
+    }
+
+    const Received = struct { len: usize, from: sys.Addr };
+
+    /// One datagram waiting on `fd` within `ms`, read into `into`, and the
+    /// address it came from: what a socket that is not connected is told.
+    fn receiveFrom(fd: sys.fd_t, ms: i32, into: []u8) !?Received {
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&pfd, 1, ms) != 1) return null;
+        var sa: posix.sockaddr.storage = undefined;
+        var len: linux.socklen_t = @sizeOf(posix.sockaddr.storage);
+        const rc = linux.recvfrom(fd, into.ptr, into.len, 0, @ptrCast(&sa), &len);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        return .{ .len = rc, .from = sys.Addr.fromSockaddr(&sa) };
+    }
+
+    /// The backend reads one request and says which session's socket sent it.
+    fn request(self: *Relay, into: []u8) !struct { len: usize, peer: Peer } {
+        var peer: Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
+        var pfd = [_]linux.pollfd{.{ .fd = self.backend, .events = linux.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 1000));
+        const rc = linux.recvfrom(self.backend, into.ptr, into.len, 0, @ptrCast(&peer.sa), &peer.len);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        return .{ .len = rc, .peer = peer };
+    }
+
+    /// A socket option as the kernel holds it.
+    fn option(fd: sys.fd_t, level: i32, name: u32) !i32 {
+        var value: i32 = -1;
+        var len: linux.socklen_t = @sizeOf(i32);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, level, name, @ptrCast(&value), &len)));
+        return value;
+    }
+
+    /// Whether session `si` is in any bucket's chain.
+    fn inFlowTable(self: *Relay, si: u32) bool {
+        for (self.w.buckets) |head| {
+            var idx = head;
+            while (idx != NIL) : (idx = self.w.sessions.at(idx).hash_next) {
+                if (idx == si) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Entries of opcode `op` the worker has queued and not yet submitted.
+    fn queued(self: *Relay, op: linux.IORING_OP) usize {
+        const sq = &self.w.ring.sq;
+        var n: usize = 0;
+        var at = sq.sqe_head;
+        while (at != sq.sqe_tail) : (at +%= 1) {
+            if (sq.sqes[at & sq.mask].opcode == op) n += 1;
+        }
+        return n;
+    }
+
+    /// The one open session.
+    fn session(self: *Relay) !*Session {
+        try std.testing.expectEqual(@as(u32, 1), self.w.sessions.live);
+        for (self.w.sessions.items) |*s| {
+            if (s.state == .open) return s;
+        }
+        return error.TestUnexpectedResult;
     }
 
     /// Datagrams waiting on `fd` within `ms`, read and counted; the last one
@@ -982,8 +1174,13 @@ test "a request is relayed whole up to the buffer's room, empty ones included, a
 }
 
 fn requestsAreWholeOrDropped(r: *Relay) !void {
-    const room = requestRoom(r.w.br.bsize);
-    try std.testing.expectEqual(@as(u32, 4096 - 44), room);
+    const reach = r.listeners[0].reach;
+    const room = requestRoom(r.w.br.bsize, reach);
+    try std.testing.expectEqual(@as(u32, 4096) - @as(u32, switch (reach) {
+        .bound => 44,
+        .any4 => 72,
+        .any6 => 112,
+    }), room);
     const big = patterned(4096);
     for ([_][]const u8{ big[0..room], big[0 .. room + 1], "", "after" }) |datagram| {
         try std.testing.expectEqual(datagram.len, linux.sendto(r.client, datagram.ptr, datagram.len, 0, null, 0));
@@ -1063,5 +1260,350 @@ fn queuedReplyIsSentBeforeTheClose(r: *Relay) !void {
     try std.testing.expectEqualStrings("queued", reply_buf[0..n]);
     try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
     try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}
+
+// #149. Replies leave on the listening socket. Bound to the wildcard, that
+// socket has no address of its own, and the kernel gave every reply the
+// source the route back to the client selects: on loopback 127.0.0.1,
+// whatever address the client had sent to. A client that connected its socket
+// to another of the host's addresses, as most do, never saw a reply. The
+// listener now asks where each datagram was sent and names that address on
+// the reply. These clients are connected to 127.0.0.2: receiving anything at
+// all is the proof.
+test "a wildcard listener answers from the address the client sent to, not the one the route selects" {
+    try Relay.inChildOn(.any4, 60_000, answersFromTheAddressReached);
+}
+
+// An IPv6 wildcard socket takes IPv4 datagrams too, and reports their
+// destination in a second control message.
+test "an IPv6 wildcard listener answers an IPv4 client from the address it sent to" {
+    try Relay.inChildOn(.any6_from_v4, 60_000, answersFromTheAddressReached);
+}
+
+// Loopback has one IPv6 address, so this cannot tell the right source from
+// the route's: it shows that a reply naming an IPv6 source is sent and
+// arrives. wildcard_e2e.py runs the case with two addresses.
+test "an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to" {
+    try Relay.inChildOn(.any6, 60_000, answersFromTheAddressReached);
+}
+
+fn answersFromTheAddressReached(r: *Relay) !void {
+    // What the socket was asked for, read back from the kernel.
+    const fd = r.listeners[0].fd;
+    try std.testing.expectEqual(@as(i32, 1), try Relay.option(fd, sys.IPPROTO_IP, linux.IP.PKTINFO));
+    if (r.listeners[0].reach == .any6) {
+        try std.testing.expectEqual(@as(i32, 1), try Relay.option(fd, sys.IPPROTO_IPV6, linux.IPV6.RECVPKTINFO));
+        try std.testing.expectEqual(@as(i32, 1), try Relay.option(fd, sys.IPPROTO_IP, sys.IP_FREEBIND));
+    }
+    const peer = try r.open();
+    try std.testing.expect((try r.session()).from.named());
+
+    // Forty replies and an empty one, taken off the backend's socket as one
+    // batch: forty-one sends queued before any is submitted, each with its
+    // own header beside its submission entry.
+    var text: [16]u8 = undefined;
+    for (0..40) |i| try r.answer(&peer, try std.fmt.bufPrint(&text, "reply {d}", .{i}));
+    try r.answer(&peer, "");
+    var cqes: [64]linux.io_uring_cqe = undefined;
+    const got = try r.collect(100, &cqes);
+    try std.testing.expectEqual(@as(usize, 41), got.len);
+    r.w.dispatchBatch(got);
+    try std.testing.expectEqual(@as(u64, 41), r.stats.udp_packets_down.get());
+    // Each is a SENDMSG whose control message is exactly one pktinfo, the
+    // length the kernel keeps on its stack: 28 bytes for IPv4, 36 for IPv6.
+    try std.testing.expectEqual(@as(usize, 41), r.queued(.SENDMSG));
+    try std.testing.expectEqual(@as(usize, 0), r.queued(.SEND));
+    const sq = &r.w.ring.sq;
+    var at = sq.sqe_head;
+    while (at != sq.sqe_tail) : (at +%= 1) {
+        const e = &sq.sqes[at & sq.mask];
+        if (e.opcode != .SENDMSG) continue;
+        const want: usize = if (r.listeners[0].reach == .any4) 28 else 36;
+        try std.testing.expectEqual(want, r.w.replyMsg(e).msg.controllen);
+    }
+    try r.settle();
+
+    var buf: [64]u8 = undefined;
+    for (0..40) |i| {
+        const n = (try Relay.receiveOne(r.client, 1000, &buf)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&text, "reply {d}", .{i}), buf[0..n]);
+    }
+    try std.testing.expectEqual(@as(?usize, 0), try Relay.receiveOne(r.client, 1000, &buf));
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.client, 50, &buf));
+
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}
+
+// `[::ffff:0.0.0.0]` binds every IPv4 address through an IPv6 socket: a
+// wildcard under another spelling, which used not to be recognised as one.
+test "a listener bound to the IPv4-mapped wildcard answers from the address the client sent to" {
+    try Relay.inChildOn(.mapped_any4, 60_000, answersFromTheAddressReached);
+}
+
+// The issue left listeners bound to one address on the path they had: their
+// socket has one address, and the kernel answers from it.
+test "a listener bound to one address still answers with a plain send, and reserves nothing more" {
+    try Relay.inChild(60_000, boundListenerKeepsItsSend);
+}
+
+fn boundListenerKeepsItsSend(r: *Relay) !void {
+    try std.testing.expectEqual(pktinfo.Reach.bound, r.listeners[0].reach);
+    try std.testing.expectEqual(@as(usize, 0), r.listeners[0].msg.controllen);
+    // Its socket was asked for nothing, so its datagrams cost the kernel
+    // nothing more either.
+    try std.testing.expectEqual(@as(i32, 0), try Relay.option(r.listeners[0].fd, sys.IPPROTO_IP, linux.IP.PKTINFO));
+    try std.testing.expectEqual(@as(i32, 0), try Relay.option(r.listeners[0].fd, sys.IPPROTO_IP, sys.IP_FREEBIND));
+    const peer = try r.open();
+    try std.testing.expect(!(try r.session()).from.named());
+    for (0..3) |_| try r.answer(&peer, "pong");
+    var cqes: [8]linux.io_uring_cqe = undefined;
+    const got = try r.collect(100, &cqes);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    r.w.dispatchBatch(got);
+    try std.testing.expectEqual(@as(usize, 3), r.queued(.SEND));
+    try std.testing.expectEqual(@as(usize, 0), r.queued(.SENDMSG));
+    try r.settle();
+    var buf: [8]u8 = undefined;
+    for (0..3) |_| try std.testing.expectEqual(@as(?usize, 4), try Relay.receiveOne(r.client, 1000, &buf));
+}
+
+// The promise rests on the kernel saying where each datagram was sent. One it
+// says nothing for is dropped and counted: relayed, its reply would leave
+// from the route's address, which is the defect itself.
+test "a wildcard listener drops a datagram whose destination the kernel did not report" {
+    try Relay.inChildOn(.any4, 60_000, unknownDestinationIsDropped);
+}
+
+fn unknownDestinationIsDropped(r: *Relay) !void {
+    // What a socket that had never asked delivers: the datagram, and no
+    // control data.
+    try sys.setOpt(r.listeners[0].fd, sys.IPPROTO_IP, linux.IP.PKTINFO, 0);
+    try std.testing.expectEqual(@as(usize, 5), linux.write(r.client, "hello", 5));
+    r.w.armListener(0);
+    _ = try r.run(50);
+    try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_packets_up.get());
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend, 50, &buf));
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}
+
+// A session's key was the client's address alone, so a client that reached
+// two of the host's addresses from one socket had one session, one socket
+// towards the backend, and no way to tell which address a reply belonged to.
+// Where the datagram was sent is now half of the key.
+test "one client reaching two addresses of a wildcard listener has a session for each, answered from each" {
+    try Relay.inChildOn(.any4, 60_000, twoAddressesTwoSessions);
+}
+
+fn twoAddressesTwoSessions(r: *Relay) !void {
+    // One bucket for the whole flow table: the two sessions share a chain,
+    // and only comparing where each was sent tells them apart.
+    r.w.bucket_mask = 0;
+    // One socket that is not connected: one client address and port.
+    const c = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
+    var first = r.to;
+    first.ip[0..4].* = .{ 127, 0, 0, 1 };
+    const second = r.to;
+    try std.testing.expect(!first.eql(second));
+    try Relay.sendTo(c, first, "to-1");
+    try Relay.sendTo(c, second, "to-2");
+    r.w.armListener(0);
+    _ = try r.run(50);
+    try std.testing.expectEqual(@as(u32, 2), r.w.sessions.live);
+
+    // The backend sees two clients, and echoes each its own request.
+    var req: [2][8]u8 = undefined;
+    var peers: [2]Relay.Peer = undefined;
+    for (&req, &peers) |*bytes, *peer| {
+        const got = try r.request(bytes);
+        try std.testing.expectEqual(@as(usize, 4), got.len);
+        peer.* = got.peer;
+    }
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&peers[0].sa)[0..peers[0].len], std.mem.asBytes(&peers[1].sa)[0..peers[1].len]));
+    for (&req, &peers) |*bytes, *peer| try r.answer(peer, bytes[0..4]);
+    try r.settle();
+
+    // Each reply comes from the address its request was sent to.
+    var seen: u2 = 0;
+    for (0..2) |_| {
+        var buf: [8]u8 = undefined;
+        const got = (try Relay.receiveFrom(c, 1000, &buf)) orelse return error.TestUnexpectedResult;
+        const to_first = std.mem.eql(u8, buf[0..got.len], "to-1");
+        try std.testing.expect(to_first or std.mem.eql(u8, buf[0..got.len], "to-2"));
+        try std.testing.expect(got.from.eql(if (to_first) first else second));
+        seen |= if (to_first) 1 else 2;
+    }
+    try std.testing.expectEqual(@as(u2, 3), seen);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+}
+
+// A wildcard socket also takes datagrams sent to a broadcast address, and no
+// reply can come from one. The kernel says which destinations those are, a
+// subnet's broadcast address included, and such a session's replies leave as
+// they always did, from the address the route selects. Naming the
+// destination regardless fails every such reply with EINVAL.
+test "a datagram sent to a broadcast address is still answered, from the address the route selects" {
+    try Relay.inChildOn(.any4, 60_000, broadcastIsStillAnswered);
+}
+
+fn broadcastIsStillAnswered(r: *Relay) !void {
+    const c = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
+    try sys.setOpt(c, linux.SOL.SOCKET, linux.SO.BROADCAST, 1);
+    var everyone = r.to;
+    everyone.ip[0..4].* = .{ 127, 255, 255, 255 };
+    try Relay.sendTo(c, everyone, "anyone?");
+    r.w.armListener(0);
+    _ = try r.run(50);
+    try std.testing.expect(!(try r.session()).from.named());
+
+    var req: [8]u8 = undefined;
+    const got = try r.request(&req);
+    try std.testing.expectEqualStrings("anyone?", req[0..got.len]);
+    try r.answer(&got.peer, "here");
+    try r.settle();
+
+    var buf: [8]u8 = undefined;
+    const reply_got = (try Relay.receiveFrom(c, 1000, &buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("here", buf[0..reply_got.len]);
+    var own = r.to;
+    own.ip[0..4].* = .{ 127, 0, 0, 1 };
+    try std.testing.expect(reply_got.from.eql(own));
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_dropped.get());
+}
+
+// What a wildcard listener learns about a datagram shares the buffer with
+// its payload, so its room for a request is its own: 72 bytes less than the
+// buffer on 0.0.0.0, 112 less on [::]. The rule is unchanged, whole or not at
+// all, and so is everything else the relay does with a reply.
+test "a wildcard listener relays requests whole up to its own room, and drops them whole beyond it" {
+    try Relay.inChildOn(.any4, 60_000, requestsAreWholeOrDropped);
+    try Relay.inChildOn(.any6_from_v4, 60_000, requestsAreWholeOrDropped);
+}
+
+test "a wildcard listener's replies keep the relay's other rules: whole or dropped, empty ones, a full arena, the drain" {
+    try Relay.inChildOn(.any4, 60_000, oversizedReplyIsDroppedWhole);
+    try Relay.inChildOn(.any4, 60_000, emptyReplyIsRelayed);
+    try Relay.inChildOn(.any4, 0, sessionWakesOnFlush);
+    try Relay.inChildOn(.any4, 60_000, drainClosesSessions);
+    try Relay.inChildOn(.any4, 60_000, queuedReplyIsSentBeforeTheClose);
+}
+
+// A relay buffer is used again and again, and what the kernel wrote about one
+// datagram stays in it. An IPv4 datagram on `[::]` leaves 68 bytes of control
+// data; the IPv6 datagram that gets the buffer next writes 40 and says so.
+// Read past what the kernel reported for this datagram, the buffer still
+// holds the last one's IPv4 address, and the IPv6 client's replies would name
+// it. Found by an independent review: nothing failed without the bound.
+test "what the kernel wrote about an earlier datagram in the same buffer is never read" {
+    try Relay.inChildOn(.any6_from_v4, 60_000, staleControlIsNotRead);
+}
+
+fn staleControlIsNotRead(r: *Relay) !void {
+    // More IPv4 datagrams than there are buffers: every buffer has held one.
+    r.w.armListener(0);
+    for (0..70) |_| {
+        try std.testing.expectEqual(@as(usize, 2), linux.write(r.client, "v4", 2));
+        _ = try r.run(5);
+    }
+    var buf: [8]u8 = undefined;
+    while (try Relay.receiveOne(r.backend, 20, &buf)) |_| {}
+    try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
+
+    const c6 = try sys.makeUpstreamSocket(sys.Addr.AF_INET6, false, .{});
+    var to = try sys.Addr.parse("[::1]:0");
+    to.port = r.to.port;
+    var sa: posix.sockaddr.storage = undefined;
+    const len = to.toSockaddr(&sa);
+    // A machine with IPv6 switched off has no ::1 to send to.
+    if (linux.errno(linux.sendto(c6, "v6", 2, 0, @ptrCast(&sa), len)) != .SUCCESS) return error.SkipZigTest;
+    _ = try r.run(50);
+
+    try std.testing.expectEqual(@as(u32, 2), r.w.sessions.live);
+    const loopback6 = pktinfo.Source.v6(to.ip, 0);
+    var named_loopback6: usize = 0;
+    for (r.w.sessions.items) |*s| {
+        if (s.state == .open and s.from.eql(&loopback6)) named_loopback6 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), named_loopback6);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_dropped.get());
+}
+
+// A session is taken out of the bucket it was put in, and that bucket depends
+// on where its datagrams were sent. Looked for in another, it stays in its
+// chain after it is freed, and the next session to get its slot joins two
+// chains into one.
+test "a closed session of a wildcard listener is in no bucket of the flow table" {
+    try Relay.inChildOn(.any4, 60_000, closedSessionLeavesTheFlowTable);
+}
+
+fn closedSessionLeavesTheFlowTable(r: *Relay) !void {
+    _ = try r.open();
+    const s = try r.session();
+    try std.testing.expect(s.from.named());
+    const si: u32 = @intCast((@intFromPtr(s) - @intFromPtr(r.w.sessions.items.ptr)) / @sizeOf(Session));
+    try std.testing.expect(r.inFlowTable(si));
+    closeSession(&r.w, si);
+    try r.settle();
+    try std.testing.expect(!r.inFlowTable(si));
+    try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
+}
+
+// One client address sending to every address of a routed prefix must not
+// land all of its sessions in one bucket: the hash takes the address too.
+test "the flow table spreads one client's sessions by the address each was sent to" {
+    var w: Worker = undefined;
+    w.bucket_mask = 0xffff;
+    const client = try sys.Addr.parse("192.0.2.7:4242");
+    var seen: std.bit_set.Static(0x10000) = .empty;
+    for (0..256) |host| {
+        const from = pktinfo.Source.v4(.{ 10, 99, 0, @intCast(host) });
+        seen.set(bucketOf(&w, 0, client, &from));
+    }
+    // 256 keys into 65,536 buckets: a handful of collisions at most.
+    try std.testing.expect(seen.count() >= 250);
+}
+
+// The header and iovec of a named reply live beside its submission entry and
+// are rewritten when the entry is handed out again. With eight entries, 200
+// replies make the worker submit early some thirty times and rewrite every
+// pair as often. Each reply must still arrive whole, in order, and from the
+// address the client connected to.
+test "a wildcard listener's replies survive a submission queue that wraps under them" {
+    try Relay.inChildOn(.{ .listen = "0.0.0.0:0", .to = "127.0.0.2:0", .ring = 8 }, 60_000, repliesSurviveAWrappingQueue);
+}
+
+fn repliesSurviveAWrappingQueue(r: *Relay) !void {
+    try std.testing.expectEqual(@as(usize, 8), r.w.ring.sq.sqes.len);
+    try std.testing.expectEqual(@as(usize, 8), r.w.reply_msgs.len);
+    const peer = try r.open();
+    var text: [64]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    var sent: usize = 0;
+    var read: usize = 0;
+    for (0..5) |_| {
+        for (0..40) |_| {
+            try r.answer(&peer, try std.fmt.bufPrint(&text, "reply {d:0>6} of a wrapping queue", .{sent}));
+            sent += 1;
+        }
+        var cqes: [64]linux.io_uring_cqe = undefined;
+        r.w.dispatchBatch(try r.collect(100, &cqes));
+        try r.settle();
+        while (read < sent) : (read += 1) {
+            const n = (try Relay.receiveOne(r.client, 1000, &buf)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&text, "reply {d:0>6} of a wrapping queue", .{read}), buf[0..n]);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 200), read);
+    // Every reply took an entry of its own, 25 times as many as the queue has.
+    try std.testing.expect(r.stats.sqes.get() >= 200);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.sq_full.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_dropped.get());
     try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
 }

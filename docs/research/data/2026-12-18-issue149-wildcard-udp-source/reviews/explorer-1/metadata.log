@@ -1,0 +1,33 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+kernel 6.8.0-117-generic
+initial sent 4 received 4 [b'metadata/initial/0/0', b'metadata/initial/0/1', b'metadata/initial/0/2', b'metadata/initial/0/3']
+missing sent 400 received 0 []
+restored sent 4 received 4 [b'metadata/restored/0/0', b'metadata/restored/0/1', b'metadata/restored/0/2', b'metadata/restored/0/3']
+extra sent 400 received 0 []
+restored2 sent 4 received 4 [b'metadata/restored2/0/0', b'metadata/restored2/0/1', b'metadata/restored2/0/2', b'metadata/restored2/0/3']
+[info ] zl4_udp_sessions_opened 1
+[info ] zl4_udp_sessions_active 0
+[info ] zl4_udp_packets_up 12
+[info ] zl4_udp_packets_down 12
+[info ] zl4_udp_dropped 800
+[info ] zl4_udp_oversized 0
+[info ] zl4_sq_full 0
+[info ] zl4_buf_exhausted 0
+[info ] zl4_io_errors 0
+upstream count 12
+up 20 6d657461646174612f696e697469616c2f302f30 32784
+up 20 6d657461646174612f696e697469616c2f302f31 32784
+up 20 6d657461646174612f696e697469616c2f302f32 32784
+up 20 6d657461646174612f696e697469616c2f302f33 32784
+up 21 6d657461646174612f726573746f7265642f302f30 32784
+up 21 6d657461646174612f726573746f7265642f302f31 32784
+up 21 6d657461646174612f726573746f7265642f302f32 32784
+up 21 6d657461646174612f726573746f7265642f302f33 32784
+up 22 6d657461646174612f726573746f726564322f302f30 32784
+up 22 6d657461646174612f726573746f726564322f302f31 32784
+up 22 6d657461646174612f726573746f726564322f302f32 32784
+up 22 6d657461646174612f726573746f726564322f302f33 32784

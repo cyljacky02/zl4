@@ -1,0 +1,54 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+kernel 6.8.0-117-generic
+192.0.2.1 from 192.0.1.99 via 192.0.3.1 dev cp2 uid 0 
+    cache 
+
+192.0.1.99 from 192.0.2.1 dev hp uid 0 
+    cache 
+
+fd9f:2::1 from fd9f:1::99 via fd9f:3::1 dev cp2 src fd9f:3::99 metric 1024 pref medium
+
+fd9f:1::99 from fd9f:2::1 dev hp proto kernel src fd9f:1::12 metric 256 pref medium
+
+base 0 v4 192.0.2.1 TimeoutError
+v6 192.0.2.1 TimeoutError
+v6 fd9f:2::1 TimeoutError
+base 1 v4 192.0.2.1 TimeoutError
+v6 192.0.2.1 TimeoutError
+v6 fd9f:2::1 TimeoutError
+[info ] zl4_udp_sessions_opened 6
+[info ] zl4_udp_sessions_active 0
+[info ] zl4_udp_packets_up 6
+[info ] zl4_udp_packets_down 6
+[info ] zl4_udp_dropped 0
+[info ] zl4_udp_oversized 0
+[info ] zl4_io_errors 0
+patched 0 v4 192.0.2.1 True ('192.0.2.1', 29040)
+v6 192.0.2.1 True ('192.0.2.1', 29060)
+v6 fd9f:2::1 True ('fd9f:2::1', 29060, 0, 0)
+patched 1 v4 192.0.2.1 True ('192.0.2.1', 29040)
+v6 192.0.2.1 True ('192.0.2.1', 29060)
+v6 fd9f:2::1 True ('fd9f:2::1', 29060, 0, 0)
+[info ] zl4_udp_sessions_opened 6
+[info ] zl4_udp_sessions_active 0
+[info ] zl4_udp_packets_up 6
+[info ] zl4_udp_packets_down 6
+[info ] zl4_udp_dropped 0
+[info ] zl4_udp_oversized 0
+[info ] zl4_io_errors 0
+up 17 6173796d2d76342d3139322e302e322e31 49045
+up 17 6173796d2d76362d3139322e302e322e31 36861
+up 17 6173796d2d76362d666439663a323a3a31 56707
+up 17 6173796d2d76342d3139322e302e322e31 36807
+up 17 6173796d2d76362d3139322e302e322e31 49003
+up 17 6173796d2d76362d666439663a323a3a31 48249
+up 17 6173796d2d76342d3139322e302e322e31 36303
+up 17 6173796d2d76362d3139322e302e322e31 34569
+up 17 6173796d2d76362d666439663a323a3a31 50121
+up 17 6173796d2d76342d3139322e302e322e31 41296
+up 17 6173796d2d76362d3139322e302e322e31 33634
+up 17 6173796d2d76362d666439663a323a3a31 41257

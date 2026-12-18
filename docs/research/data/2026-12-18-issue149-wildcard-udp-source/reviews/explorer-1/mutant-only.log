@@ -1,0 +1,75 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+6.8.0-117-generic
+1/17 workers.test.a wildcard listener's PROXY header names the address the client reached...[warn ] kernel 6.8.0-117-generic is older than the supported floor 6.12: zl4 starts because its io_uring has every core kernel feature, but this kernel is not tested (ADR-0027)
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+OK
+2/17 udp.test.a wildcard listener answers from the address the client sent to, not the one the route selects...OK
+3/17 udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to...OK
+4/17 udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to...OK
+5/17 udp.test.a listener bound to the IPv4-mapped wildcard answers from the address the client sent to...OK
+6/17 udp.test.a listener bound to one address still answers with a plain send, and reserves nothing more...OK
+7/17 udp.test.a wildcard listener drops a datagram whose destination the kernel did not report...OK
+8/17 udp.test.one client reaching two addresses of a wildcard listener has a session for each, answered from each...OK
+9/17 udp.test.a wildcard listener relays requests whole up to its own room, and drops them whole beyond it...OK
+10/17 udp.test.a wildcard listener's replies keep the relay's other rules: whole or dropped, empty ones, a full arena, the drain...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+11/17 pktinfo.test.the control messages match the kernel ABI, and one of either kind fits the kernel's stack...OK
+12/17 pktinfo.test.only a UDP listener bound to the wildcard asks where its datagrams were sent...OK
+13/17 pktinfo.test.an IPv4 datagram is answered from the address it was sent to, whatever interface it came in on...OK
+14/17 pktinfo.test.an IPv6 datagram is answered from its destination, with the interface only for a link-local one...OK
+15/17 pktinfo.test.an IPv4 datagram on an IPv6 socket is answered from its IPv4 destination, mapped...OK
+16/17 pktinfo.test.control data that does not say where the datagram was sent is refused, not guessed from...OK
+17/17 pktinfo.test.control data is read where it lies, at any offset...OK
+All 17 tests passed.
+kernel 6.8.0-117-generic
+192.0.2.1 from 192.0.1.99 via 192.0.3.1 dev cp2 uid 0 
+    cache 
+
+192.0.1.99 from 192.0.2.1 dev hp uid 0 
+    cache 
+
+fd9f:2::1 from fd9f:1::99 via fd9f:3::1 dev cp2 src fd9f:3::99 metric 1024 pref medium
+
+fd9f:1::99 from fd9f:2::1 dev hp proto kernel src fd9f:1::12 metric 256 pref medium
+
+base v4 192.0.2.1 TimeoutError
+v6 192.0.2.1 TimeoutError
+v6 fd9f:2::1 TimeoutError
+patched v4 192.0.2.1 True ('192.0.2.1', 29040)
+v6 192.0.2.1 True ('192.0.2.1', 29060)
+v6 fd9f:2::1 TimeoutError
+mutant v4 192.0.2.1 True ('192.0.2.1', 29040)
+v6 192.0.2.1 True ('192.0.2.1', 29060)
+v6 fd9f:2::1 True ('fd9f:2::1', 29060, 0, 0)
+mutant scope cp TimeoutError

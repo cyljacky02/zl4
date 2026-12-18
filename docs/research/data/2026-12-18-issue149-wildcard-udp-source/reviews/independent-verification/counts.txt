@@ -1,0 +1,36 @@
+floor baseline wildcard wrong/total 720 768 ports each [1, 1, 1, 1]
+floor candidate wildcard wrong/total 0 768 ports each [4, 4, 4, 4]
+floor worker0 refused, failed: 4 worker1 refused, served: 4
+floor baseline sameport first missing / sent 137 288 missing batches 15 second missing 0
+floor baseline delayed first missing / sent 0 144 missing batches 0 second missing 0
+floor baseline newport first missing / sent 0 144 missing batches 0 second missing 0
+floor candidate sameport first missing / sent 133 288 missing batches 15 second missing 0
+floor candidate delayed first missing / sent 0 144 missing batches 0 second missing 0
+floor candidate newport first missing / sent 0 144 missing batches 0 second missing 0
+floor old at ready: 31 batches missing with old: 30 batches missing without old: 0
+floor plain -> Python missing / sent 0 144 second missing 0 first late 0 retired queues nonempty / affected rounds 0 0
+floor baseline -> Python missing / sent 126 144 second missing 0 first late 0 retired queues nonempty / affected rounds 12 12
+floor candidate -> Python missing / sent 132 144 second missing 0 first late 0 retired queues nonempty / affected rounds 12 12
+floor queue bytes per missing packet, directly observed rows only {896.0}
+next baseline wildcard wrong/total 720 768 ports each [1, 1, 1, 1]
+next candidate wildcard wrong/total 0 768 ports each [4, 4, 4, 4]
+next worker0 refused, failed: 4 worker1 refused, served: 4
+next baseline sameport first missing / sent 0 288 missing batches 0 second missing 0
+next baseline delayed first missing / sent 0 144 missing batches 0 second missing 0
+next baseline newport first missing / sent 0 144 missing batches 0 second missing 0
+next candidate sameport first missing / sent 0 288 missing batches 0 second missing 0
+next candidate delayed first missing / sent 0 144 missing batches 0 second missing 0
+next candidate newport first missing / sent 0 144 missing batches 0 second missing 0
+next old at ready: 0 batches missing with old: 0 batches missing without old: 0
+next plain -> Python missing / sent 0 144 second missing 0 first late 0 retired queues nonempty / affected rounds 0 0
+next baseline -> Python missing / sent 66 144 second missing 0 first late 0 retired queues nonempty / affected rounds 7 7
+next candidate -> Python missing / sent 116 144 second missing 0 first late 0 retired queues nonempty / affected rounds 10 11
+next queue bytes per missing packet, directly observed rows only {960.0}
+self median change in replies/CPU, CPU/reply (%): -0.125 0.127
+bound median change in replies/CPU, CPU/reply (%): -0.447 0.449
+any4 median change in replies/CPU, CPU/reply (%): 0.866 -0.858
+dual median change in replies/CPU, CPU/reply (%): -3.497 3.624
+committed wildcard sets 18 rate % -3.4453531773101176 -0.644558766297676 cost % 0.6487547140210825 3.568294042150555
+stress received/opened 9600 9553 same-round port sharing 0
+group no reply/total 18 90
+pressure delivered/sent 1620 1620

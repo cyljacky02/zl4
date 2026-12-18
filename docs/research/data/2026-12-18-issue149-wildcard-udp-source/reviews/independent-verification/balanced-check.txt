@@ -1,0 +1,18 @@
+baseline N 192 total missed / sent 1551 / 2304 affected 144
+seen on old inode despite inspecting after burst: 139
+old socket positive at/after delay ms (lower bound): {0: 155, 0.25: 133, 0.5: 87, 1: 52, 2: 10, 5: 1, 10: 0, 30: 0}
+before → after first burst: missing Counter({(True, True, True): 139, (False, False, False): 37, (True, False, False): 11, (True, False, True): 5})
+candidate N 192 total missed / sent 1495 / 2304 affected 139
+seen on old inode despite inspecting after burst: 132
+old socket positive at/after delay ms (lower bound): {0: 143, 0.25: 126, 0.5: 91, 1: 58, 2: 8, 5: 1, 10: 0, 30: 0}
+before → after first burst: missing Counter({(True, True, True): 132, (False, False, False): 49, (True, False, True): 7, (True, False, False): 4})
+plain N 48 total missed / sent 0 / 576 affected 0
+seen on old inode despite inspecting after burst: 0
+old socket positive at/after delay ms (lower bound): {0: 0, 0.25: 0, 0.5: 0, 1: 0, 2: 0, 5: 0, 10: 0, 30: 0}
+before → after first burst: missing Counter({(False, False, False): 48})
+dual None rate delta points -2.4306 24 block t interval -12.185 7.324 positive blocks 10 negative blocks 12
+ordered means in quarters [-0.17, -6.94, -10.94, 8.33]
+dual False rate delta points -4.7743 24 block t interval -19.226 9.677 positive blocks 11 negative blocks 12
+ordered means in quarters [-21.18, -12.15, 1.74, 12.5]
+dual True rate delta points -0.0868 24 block t interval -13.316 13.142 positive blocks 7 negative blocks 8
+ordered means in quarters [20.83, -1.74, -23.61, 4.17]

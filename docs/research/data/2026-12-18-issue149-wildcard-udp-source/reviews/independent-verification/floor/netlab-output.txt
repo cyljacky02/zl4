@@ -1,0 +1,14 @@
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+ha@if2           UP             10.9.0.1/24 10.9.0.100/24 fd00:9::100/64 fd00:9::1/64 fe80::417:84ff:fee9:1d3a/64 
+hb@if3           UP             10.8.0.1/24 fd00:8::1/64 fe80::28b2:72ff:fe16:42c/64 
+
+10.7.0.0/24 via 10.9.0.254 dev ha 
+10.8.0.0/24 dev hb proto kernel scope link src 10.8.0.1 
+10.9.0.0/24 dev ha proto kernel scope link src 10.9.0.1 
+
+fd00:7::/64 via fd00:9::254 dev ha metric 1024 pref medium
+fd00:8::/64 dev hb proto kernel metric 256 pref medium
+fd00:9::/64 dev ha proto kernel metric 256 pref medium
+fe80::/64 dev ha proto kernel metric 256 pref medium
+fe80::/64 dev hb proto kernel metric 256 pref medium
+

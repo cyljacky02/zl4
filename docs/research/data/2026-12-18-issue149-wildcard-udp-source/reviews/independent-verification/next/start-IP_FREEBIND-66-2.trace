@@ -1,0 +1,13 @@
+setsockopt(5, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+setsockopt(5, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+setsockopt(5, SOL_IPV6, IPV6_V6ONLY, [0], 4) = 0
+setsockopt(5, SOL_IPV6, IPV6_RECVPKTINFO, [1], 4) = 0
+setsockopt(5, SOL_IP, IP_PKTINFO, [1], 4) = 0
+setsockopt(5, SOL_IP, IP_FREEBIND, [1], 4) = 0
+bind(5, {sa_family=AF_INET6, sin6_port=htons(23149), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+setsockopt(7, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+setsockopt(7, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+setsockopt(7, SOL_IPV6, IPV6_V6ONLY, [0], 4) = 0
+setsockopt(7, SOL_IPV6, IPV6_RECVPKTINFO, [1], 4) = 0
+setsockopt(7, SOL_IP, IP_PKTINFO, [1], 4) = 0
+setsockopt(7, SOL_IP, IP_FREEBIND, [1], 4) = -1 ENOPROTOOPT (Protocol not available) (INJECTED)

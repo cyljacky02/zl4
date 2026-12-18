@@ -1,0 +1,46 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.12.115+deb13.1-cloud-arm64 uid 501 ns net:[4026532445]
+start-IP_PKTINFO-0.0.0.0-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-0.0.0.0-1 refused_call= 3 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-0.0.0.0-2 refused_call= 6 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-1 refused_call= 4 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IPV6_RECVPKTINFO-66-2 refused_call= 10 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-1 refused_call= 5 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-66-2 refused_call= 11 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-1 refused_call= 6 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_FREEBIND-66-2 refused_call= 12 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+plain sockets 0.0.0.0 False unique clients 128 worker hits [128, 88, 168, 128] clients split across destinations 0
+plain sockets :: False unique clients 128 worker hits [132, 140, 124, 116] clients split across destinations 0
+plain sockets :: True unique clients 128 worker hits [160, 100, 104, 148] clients split across destinations 0
+baseline-0.0.0.0-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__-True total 192 wrong 144 [('2001:db8:149::1', '::1'), ('2001:db8:149::2', '::1'), ('2001:db8:249::71', '::1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-__ffff_0.0.0.0-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+baseline-10.9.0.100-False total 48 wrong 0 [] upstream ports 1 per dst [1] connected received@10.9.0.100 max ok 0 max+1 n/a
+candidate-0.0.0.0-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 4025 max+1 not forwarded
+candidate-__-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 3985 max+1 not forwarded
+candidate-__-True total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@2001:db8:149::2 max ok 3985 max+1 not forwarded
+candidate-__ffff_0.0.0.0-False total 192 wrong 0 [] upstream ports 4 per dst [1, 1, 1, 1] connected received@10.9.0.100 max ok 3985 max+1 not forwarded
+candidate-10.9.0.100-False total 48 wrong 0 [] upstream ports 1 per dst [1] connected received@10.9.0.100 max ok 4053 max+1 not forwarded
+baseline one broadcast, workers 1 upstream ports 1 replies 1 src {('127.0.0.1', 23160)}
+baseline one broadcast, workers 4 upstream ports 4 replies 4 src {('127.0.0.1', 23161)}
+candidate one broadcast, workers 1 upstream ports 1 replies 1 src {('127.0.0.1', 23162)}
+candidate one broadcast, workers 4 upstream ports 4 replies 4 src {('127.0.0.1', 23163)}
+candidate-0.0.0.0-False.log:[info ] zl4_udp_dropped 1
+candidate-0.0.0.0-False.log:[info ] zl4_udp_oversized 1
+candidate-0.0.0.0-False.log:[info ] zl4_io_errors 0
+candidate-10.9.0.100-False.log:[info ] zl4_udp_dropped 1
+candidate-10.9.0.100-False.log:[info ] zl4_udp_oversized 1
+candidate-10.9.0.100-False.log:[info ] zl4_io_errors 0
+candidate-__-False.log:[info ] zl4_udp_dropped 1
+candidate-__-False.log:[info ] zl4_udp_oversized 1
+candidate-__-False.log:[info ] zl4_io_errors 0
+candidate-__-True.log:[info ] zl4_udp_dropped 1
+candidate-__-True.log:[info ] zl4_udp_oversized 1
+candidate-__-True.log:[info ] zl4_io_errors 0
+candidate-__ffff_0.0.0.0-False.log:[info ] zl4_udp_dropped 1
+candidate-__ffff_0.0.0.0-False.log:[info ] zl4_udp_oversized 1
+candidate-__ffff_0.0.0.0-False.log:[info ] zl4_io_errors 0
