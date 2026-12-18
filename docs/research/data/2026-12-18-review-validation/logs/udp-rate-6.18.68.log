@@ -1,0 +1,15 @@
+# kernel=6.18.68-061868-generic reply=1200 bytes, 4 flows x window 16, one worker, default buffers
+# cpu = seconds of CPU the whole zl4 process used during the 5 s; the last column is replies per zl4 CPU-second
+warm-up (discarded): 519256 replies/s direct
+round 1 base 388554 replies/s  zl4 cpu 4.98s  390118 replies per cpu-second
+round 1 fix  381761 replies/s  zl4 cpu 4.98s  383302 replies per cpu-second
+round 2 fix  384016 replies/s  zl4 cpu 4.98s  385560 replies per cpu-second
+round 2 base 385528 replies/s  zl4 cpu 4.99s  386305 replies per cpu-second
+round 3 base 388548 replies/s  zl4 cpu 4.98s  390109 replies per cpu-second
+round 3 fix  386119 replies/s  zl4 cpu 4.99s  386894 replies per cpu-second
+round 4 fix  382317 replies/s  zl4 cpu 4.98s  383854 replies per cpu-second
+round 4 base 380611 replies/s  zl4 cpu 4.98s  382140 replies per cpu-second
+round 5 base 387491 replies/s  zl4 cpu 4.98s  389052 replies per cpu-second
+round 5 fix  385783 replies/s  zl4 cpu 4.97s  388113 replies per cpu-second
+round 6 fix  388448 replies/s  zl4 cpu 4.99s  389228 replies per cpu-second
+round 6 base 385417 replies/s  zl4 cpu 4.99s  386191 replies per cpu-second

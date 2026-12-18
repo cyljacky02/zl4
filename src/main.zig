@@ -179,7 +179,11 @@ fn summarise(cfg: *const config.Config) void {
                 sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)", .{
                     udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size),
                 });
-            // Not yet fixed, so said: see "UDP" in the README.
+            // Not yet fixed, so said: see "UDP" in the README. dnsdist 2.0.2,
+            // told to require the header, answered none of the queries
+            // relayed this way (docs/research, 2026-12-18).
+            if (l.proxy_protocol != .none)
+                sys.warn("    proxy_protocol on a UDP listener sends the header once, as a datagram of its own. The specification requires it in front of the payload in every datagram, and a receiver that follows it drops every datagram zl4 relays", .{});
             if (l.addr.isUnspecified())
                 sys.info("    bound to the wildcard: a reply leaves from the address the route to the client selects, not necessarily the one the client sent to. On a host with several addresses, listen on each address instead", .{});
         }

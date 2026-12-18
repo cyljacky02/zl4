@@ -133,7 +133,7 @@ restart a unit that exits 0.
 | A | **A drain relays nothing for UDP and still waits the whole `drain_timeout`.** Replies leave on the listening socket, which the drain closes first. A reply owed at the stop is lost, yet counted in `zl4_udp_packets_down`. | Run: five stops with one live session took 4.05 to 4.10 s at `drain_timeout 4s`; a TCP connection got its reply and stopped in 0.30 s | Fixed: sessions close with the listener, and the same five stops took 1 to 4 ms. The owed reply is still lost; see ADR-0008's amendment |
 | B | **A UDP listener on the wildcard answers from the wrong address** on a host with more than one. A connected client never gets the reply. `zl4.conf.example` uses `listen udp 0.0.0.0:5300`. | Run: network namespace, primary 10.9.0.1 plus secondary 10.9.0.100; reply to a `.100` request came from `.1` | Documented, said at start. Not fixed |
 | C | **The PROXY header's destination is `0.0.0.0`** on a wildcard listener, TCP and UDP. | Run | Fixed for TCP. UDP needs B's fix |
-| D | **PROXY over UDP sends the header as its own datagram**, once per session. The specification's 2026-04-27 revision requires header and payload in the same datagram, every datagram. | Run for the wire format; specification read from the primary source. No real receiver run | Documented. Not fixed |
+| D | **PROXY over UDP sends the header as its own datagram**, once per session. The specification's 2026-04-27 revision requires header and payload in the same datagram, every datagram. A real receiver drops everything zl4 relays this way. | Run: dnsdist 2.0.2, requiring the header, answered 0 of 5 queries through zl4 and answered the same query sent with its header in one datagram. zl4's TCP form it accepted | Documented, warned about at start. Not fixed |
 | E | **Other starts that degrade without stopping.** A taken `stats` port logs one error and serves on. A health or stats thread that fails to spawn logs nothing. With one of two workers failing to spawn the log says "1/1 workers running". | Stats port: Run. Thread spawns: Verifier. Log line: Read | Not changed |
 | F | **`SIGHUP` kills with no drain**, and a second `SIGTERM`, `SIGINT` or `SIGQUIT` during a drain does nothing. | Run | Not changed |
 | G | **A Debug build panics on the second UDP request** when `buffer_size` is not a multiple of four: the receive header is read through an aligned cast. A release build relies on the same cast. | Run: `buffer_size 4097` and `4098` abort with "incorrect alignment"; 4096 and 4100 do not | Fixed |
@@ -154,7 +154,7 @@ Smaller items, none changed:
 
 ## What the branch changes
 
-Three commits on `origin/main`.
+Four commits on `origin/main`.
 
 1. **UDP, signals, exit status.**
    - `udp.zig`: `MSG_TRUNC` on the return receive; oversized datagrams dropped
@@ -175,6 +175,8 @@ Three commits on `origin/main`.
    - `main.zig`: `StopSignals.open` also proves the poll works and restores
      the signal mask it found. `wait` no longer spins on a poll error, and a
      failed read no longer keeps it waiting.
+4. **After the later checks.** `main.zig` warns at start when a UDP listener
+   sets `proxy_protocol` (D), and this record gains those checks.
 
 Eleven tests are new. Six were also run against a build with the one change
 they cover reverted, and failed there: the oversized reply, the empty reply,
@@ -192,7 +194,39 @@ Full suite, Debug and ReleaseFast, on arm64:
 
 35 of 35 steps succeeded in every run and no suite was reported from cache.
 The 66 added tests are 11 tests in each of the six `src/main.zig` suites. The
-baseline was run in Debug only.
+baseline was run in Debug only. The branch figures are for its final tree.
+
+## Five checks made after the fixes, each against something the fixes had not met
+
+- **x86_64.** The six `src/main.zig` suites were cross-compiled for
+  `x86_64-linux` and run in an emulated x86_64 guest on Debian's
+  6.12.122 amd64 kernel, as an ordinary user. In Debug and in ReleaseFast
+  the branch passed 946 tests, skipped 98 and failed none. `a3e0009` in Debug
+  passed 880 and skipped the same 98, by name, in every binary. So none of
+  the eleven new tests was skipped there.
+- **TCP bundles and UDP on the same ring, two workers.** `mixed_probe.py`
+  echoes 4 × 12 MiB over TCP with `recv_bundle on` while 1,050 UDP replies
+  arrive: whole, empty, exactly the buffer's size, and longer. On the branch
+  all four streams were byte-exact, `zl4_bundle_desync` stayed 0 across 222
+  bundles, 300 oversized replies were dropped and none delivered as a prefix,
+  and all 150 empty replies arrived. The stop then took 0.23 s with 8 live
+  sessions on 2 workers. At `a3e0009` the same run delivered 300 prefixes,
+  lost the 150 empty replies and took 6.12 s to stop at `drain_timeout 6s`.
+- **Cost on the reply path.** `udp_rate.sh` keeps one worker saturated with
+  request/reply round trips of 1,200-byte replies and alternates the two
+  builds. Over six paired 5 s rounds the median was 387,679 replies per zl4
+  CPU-second at `a3e0009` and 386,227 on the branch: 0.4% lower, inside each
+  build's own spread of 2.1% and 1.5%. An earlier sitting of the same check,
+  whose log was not kept, gave 0.5% lower. That rules out a gross cost and
+  cannot tell a cost of half a percent from none. It is one VM on loopback,
+  not a benchmark.
+- **D against a real receiver.** See the table above:
+  `proxy_receiver_probe.py`.
+- **04 under a real supervisor.** `supervisor_probe.sh` runs each build as a
+  systemd unit with `Restart=on-failure` and makes its ring fail. Ten seconds
+  later the `a3e0009` unit was dead with `Result=success` and no restart: the
+  service stays down. The branch's unit had `Result=exit-code`, status 1, and
+  four restarts.
 
 ## Decisions this leaves with the owner
 
@@ -202,10 +236,18 @@ baseline was run in Debug only.
    listener closes. Delivering replies still owed needs a socket that stays
    bound to the port, and that socket stays in the `SO_REUSEPORT` group and
    keeps being handed new flows. That is a design of its own.
-3. **B and D** each need a design: `IP_PKTINFO` on wildcard listeners with a
-   `SENDMSG` reply, and a PROXY header in front of every datagram. Until D is
-   done, refusing `proxy_protocol` on `listen udp` at startup would be more
-   honest than sending a form the specification forbids.
+3. **B and D** each need a design.
+   - B: `IP_PKTINFO` on wildcard listeners, with a `SENDMSG` reply that names
+     the source address.
+   - D: a PROXY header in front of every datagram. One way needs no copy and
+     no second send. A listener with `proxy_protocol` reserves 8 more bytes
+     ahead of the payload, 52 in all, by asking for 8 bytes of control data
+     it never receives. That is exactly a v2 IPv6 header; a v2 IPv4 header is
+     28. Once the client's address is parsed, the header is written over the
+     receive header, flush against the payload, and the existing send covers
+     both. v1 cannot describe UDP and would be refused on a UDP listener.
+   - Until D is done, refusing `proxy_protocol` on `listen udp` at startup
+     would be more honest than the warning the branch adds.
 4. **E and F** are product choices: whether a taken `stats` port or a failed
    auxiliary thread refuses the start, and what `SIGHUP` and a second stop
    signal do.
@@ -214,14 +256,12 @@ baseline was run in Debug only.
 
 ## What was not tested
 
-- **x86_64 at run time.** The release binary and every test binary compile
-  for `x86_64-linux`; none was run. CI and the release artifact are x86_64.
-- **Load and throughput.** The repository has no UDP benchmark. The reply path
-  gains one flag and one comparison.
+- **x86_64 on real hardware.** The x86_64 runs above are emulated. CI and the
+  release artifact are x86_64.
+- **Load at scale.** The repository has no UDP benchmark, and the rate check
+  above is one saturated worker on loopback.
 - **A real NIC.** Everything ran on loopback or a veth pair.
-- **A real PROXY protocol receiver.**
-- **More than one worker in the drain and wildcard cases**, and an IPv6
-  wildcard.
+- **More than one worker in the wildcard case**, and an IPv6 wildcard.
 - **The lane's check of skips by name.** `account-lane.sh` needs the lane
   adapter. Skip counts equal the baseline's on both kernels that have one.
 - **6.18.60 and the runner's `7.0.0-azure`.** The nearest available builds ran

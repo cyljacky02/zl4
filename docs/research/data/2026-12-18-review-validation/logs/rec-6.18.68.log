@@ -1,4 +1,4 @@
-cached-suite lines in fix3 logs: fix3-test-rel-false.log:0 fix3-test-rel-true.log:0 
+cached-suite lines in the final suite logs: fix4-test-rel-false.log:0 fix4-test-rel-true.log:0 
 =================== zl4-base on 6.18.68-061868-generic
 # zl4-base kernel=6.18.68-061868-generic family=v4 buffer_size=32768(default) zl4=zl4 1.0.0-beta.1 (a3e0009) -Dt
 bytes     direct-req    proxy-req   direct-rep    proxy-rep
@@ -19,7 +19,7 @@ zl4 exit=0
 counters: udp_packets_up=21 udp_packets_down=14 udp_dropped=9 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaus
 udp counters: udp_sessions_active=21 udp_sessions_opened=21
 summary: not-intact requests=9 replies=4 of 15 sizes; delivered-short=3
-# kernel=6.18.68-061868-generic zl4=zl4 1.0.0-beta.1 (a3e0009) -Dtarget=aarc dir=/tmp/zl4life-xhE6
+# kernel=6.18.68-061868-generic zl4=zl4 1.0.0-beta.1 (a3e0009) -Dtarget=aarc dir=/tmp/zl4life-tsvB
 control            SIGTERM -> exit=0  shutting_down_logged=1 final_counters=1
 signalfd4=EMFILE   workers_running_logged=1  1.5s after SIGTERM: alive=yes ShdPnd=0000000000004000 shutting_down_logged=0  startup_error_logged=0
 signalfd4=EPERM   workers_running_logged=1  1.5s after SIGTERM: alive=yes ShdPnd=0000000000004000 shutting_down_logged=0  startup_error_logged=0
@@ -28,16 +28,16 @@ ring unusable      exit=0  fatal_logged=1 running_logged=1 final_counters=1 fata
 SIGHUP             exit=129 (129 = killed by signal 1)  shutting_down_logged=0 final_counters=0
 stats port taken   still_serving=yes exit=0  log: [error] stats endpoint disabled: cannot bind
 drain, 2nd signal  draining_after_1st=yes still_draining_2s_after_TERM+INT+QUIT=yes exit_once_client_closed=0
-UDP drain (drain_timeout 4s): reply before stop=b'reply-before', reply owed at stop=None, exit=0 after 4.23s; final packets_down=2 io_errors=1 udp_dropped=0
-TCP drain control           : reply owed at stop=b'reply-during-drain', exit=0 after 0.30s
+UDP drain (drain_timeout 4s): reply before stop=b'reply-before', reply owed at stop=None, exit=0 after 4.30s; final packets_down=2 io_errors=1 udp_dropped=0
+TCP drain control           : reply owed at stop=b'reply-during-drain', exit=0 after 0.31s
 PROXY v2 over UDP, listener 127.0.0.1, client sent 2 datagrams (A, B) to 127.0.0.1: backend received 3 datagrams:
-     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:43714', 'dst': '127.0.0.1:47797'} payload=b''
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:46567', 'dst': '127.0.0.1:52810'} payload=b''
       1 bytes: no PROXY header, payload=b'A'
       1 bytes: no PROXY header, payload=b'B'
-PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:44859 -> header says dst=127.0.0.1:44859 (src=127.0.0.1:58742)
-PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:56197 -> header says dst=0.0.0.0:56197 (src=127.0.0.1:43086)
+PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:34931 -> header says dst=127.0.0.1:34931 (src=127.0.0.1:47526)
+PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:36981 -> header says dst=0.0.0.0:36981 (src=127.0.0.1:35830)
 PROXY v2 over UDP, listener 0.0.0.0, client sent 2 datagrams (A, B) to 127.0.0.2: backend received 3 datagrams:
-     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:49230', 'dst': '0.0.0.0:38494'} payload=b''
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:50587', 'dst': '0.0.0.0:41556'} payload=b''
       1 bytes: no PROXY header, payload=b'A'
       1 bytes: no PROXY header, payload=b'B'
 =================== fix on 6.18.68-061868-generic
@@ -59,7 +59,7 @@ zl4 exit=0
 counters: udp_packets_up=21 udp_packets_down=12 udp_dropped=12 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhau
 udp counters: udp_oversized=12 udp_sessions_active=21 udp_sessions_opened=21
 summary: not-intact requests=9 replies=3 of 15 sizes; delivered-short=0
-# kernel=6.18.68-061868-generic zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aarch64- dir=/tmp/zl4life-tK6B
+# kernel=6.18.68-061868-generic zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aarch64- dir=/tmp/zl4life-39R2
 control            SIGTERM -> exit=0  shutting_down_logged=1 final_counters=1
 signalfd4=EMFILE   workers_running_logged=0  1.5s after SIGTERM: alive=no ShdPnd= shutting_down_logged=0  startup_error_logged=2
 signalfd4=EPERM   workers_running_logged=0  1.5s after SIGTERM: alive=no ShdPnd= shutting_down_logged=0  startup_error_logged=2
@@ -71,12 +71,12 @@ drain, 2nd signal  draining_after_1st=yes still_draining_2s_after_TERM+INT+QUIT=
 UDP drain (drain_timeout 4s): reply before stop=b'reply-before', reply owed at stop=None, exit=0 after 1.01s; final packets_down=1 io_errors=0 udp_dropped=0
 TCP drain control           : reply owed at stop=b'reply-during-drain', exit=0 after 0.30s
 PROXY v2 over UDP, listener 127.0.0.1, client sent 2 datagrams (A, B) to 127.0.0.1: backend received 3 datagrams:
-     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:38221', 'dst': '127.0.0.1:43319'} payload=b''
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:51271', 'dst': '127.0.0.1:33313'} payload=b''
       1 bytes: no PROXY header, payload=b'A'
       1 bytes: no PROXY header, payload=b'B'
-PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:44619 -> header says dst=127.0.0.1:44619 (src=127.0.0.1:35604)
-PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:40735 -> header says dst=127.0.0.2:40735 (src=127.0.0.1:52538)
+PROXY v2 over TCP, listener 127.0.0.1, client connected to 127.0.0.1:41939 -> header says dst=127.0.0.1:41939 (src=127.0.0.1:57386)
+PROXY v2 over TCP, listener 0.0.0.0, client connected to 127.0.0.2:51149 -> header says dst=127.0.0.2:51149 (src=127.0.0.1:43874)
 PROXY v2 over UDP, listener 0.0.0.0, client sent 2 datagrams (A, B) to 127.0.0.2: backend received 3 datagrams:
-     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:58255', 'dst': '0.0.0.0:49357'} payload=b''
+     28 bytes: header {'proto': 'DGRAM', 'src': '127.0.0.1:34490', 'dst': '0.0.0.0:48299'} payload=b''
       1 bytes: no PROXY header, payload=b'A'
       1 bytes: no PROXY header, payload=b'B'

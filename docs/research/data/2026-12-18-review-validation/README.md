@@ -37,6 +37,11 @@ shell ones need bash 4 or newer.
 | `probes/wildcard_probe.py <zl4>` | The same question on loopback, with 127.0.0.2. | |
 | `probes/odd_buffer_size.py <zl4> <buffer_size>` | Four UDP requests at a `buffer_size` that need not be a multiple of four. Meant for a Debug build (`zig build -Drelease=false`). | |
 | `probes/ci_probe.sh <checkout>` | Runs the real `.github/account-lane.sh` on synthetic build summaries and stand-in suites whose per-suite counts differ. | |
+| `probes/mixed_probe.py <zl4> [workers]` | Bulk TCP echo with `recv_bundle on` while UDP replies of every kind arrive on the same workers. Checks every TCP byte, `zl4_bundle_desync`, and the stop time with sessions live. | |
+| `probes/udp_rate.sh <zl4-base> <zl4-fix> [reply-bytes]` | Alternates the two builds under a closed-loop request/reply load that saturates one worker. Reports replies per second and per zl4 CPU-second. A sanity check, not a benchmark. Builds `udp_rate.c`. | `cc` |
+| `probes/proxy_receiver_probe.py <zl4>` | zl4's PROXY output against dnsdist, which is told to require the header and to answer with the client address it believes. | `dnsdist` |
+| `probes/supervisor_probe.sh <zl4-base> <zl4-fix>` | Runs each build as a transient systemd unit with `Restart=on-failure`, makes its ring fail, and reads what systemd did. | root, `strace` |
+| `probes/run-x86-guest.sh <label> <binary>...` | Boots an emulated x86_64 guest (QEMU, no acceleration) on Debian's amd64 cloud kernel and runs each static test binary in it as uid 1000, with `guest-init` as its init. | `qemu-system-x86`, the kernel and `busybox-static` packages for amd64 |
 
 `lifecycle_probe.sh` and `vip_probe.sh` use fixed ports between 24301 and
 24954.
@@ -57,6 +62,18 @@ shell ones need bash 4 or newer.
 - `logs/drain-time-65k-and-odd-sizes-6.12.115.log`: `drain_time.py` for both
   builds; `udp_probe.py` at `buffer_size 65k` in both families, for `zl4-base`
   and then for `fix`; `odd_buffer_size.py` against Debug builds of both.
+
+- `logs/mixed-6.18.68.log`, `logs/udp-rate-6.18.68.log`,
+  `logs/proxy-receiver-6.18.68.log`, `logs/supervisor-6.18.68.log`: the four
+  probes of those names, on 6.18.68. In the mixed log, `lost_fitting` counts
+  replies that fit a buffer and did not arrive: at `a3e0009` those are the 150
+  empty ones.
+- `logs/x86_64-6.12.122.log`: the six `src/main.zig` test binaries,
+  cross-compiled for `x86_64-linux` with
+  `zig build test-compile -Dtarget=x86_64-linux`, run in the emulated guest:
+  `a3e0009` in Debug, then the branch in Debug and in ReleaseFast. Run this
+  way the test runner prints only skipped and failed tests, the tests' own log
+  lines, and each binary's totals.
 
 ## How to read the UDP table
 

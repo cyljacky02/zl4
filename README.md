@@ -281,11 +281,13 @@ so halve `buffers` to keep the memory.
 `proxy_protocol` on a `listen udp` block sends the header once, as a datagram
 of its own, when the session opens. The specification (2026-04-27 revision)
 requires the header and the payload in the same datagram, and a receiver to
-parse the header in every datagram it gets. No receiver has been run against
-zl4's UDP form; one that follows the specification would not find a header in
-the payload datagrams. On a wildcard listener the header's destination is also
-`0.0.0.0`: the same missing destination address as below. For TCP the header
-names the address the client reached, wildcard or not.
+parse the header in every datagram it gets. dnsdist 2.0.2, told to require the
+header, answered none of five queries relayed this way, and answered the same
+query when header and query shared a datagram. zl4 warns at start when a UDP
+listener sets `proxy_protocol`. On a wildcard listener the header's
+destination is also `0.0.0.0`: the same missing destination address as below.
+For TCP the header names the address the client reached, wildcard or not, and
+dnsdist accepts it.
 
 **A listener bound to the wildcard answers from the route's address.** Replies
 are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks

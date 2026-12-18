@@ -1,0 +1,10 @@
+# zl4-base kernel=6.18.68-061868-generic workers=2 buffer_size=4096 recv_bundle=on, 4 TCP conns x 12 MiB echoed while 1050 UDP replies arrived (60.8s)
+TCP: 4 of 4 streams byte-exact
+UDP replies: whole=600 empty_ok=0 dropped_oversize=0 PREFIX_DELIVERED=300 lost_fitting=150 wrong=0
+counters: recv_bundles=218 recv_bundle_bufs=24558 bundle_desync=0 udp_oversized=None udp_dropped=0 udp_packets_down=900 io_errors=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=51 udp_sessions_active=8
+stop with 8 live UDP sessions on 2 workers: exit=0 after 6.12s (drain_timeout 6s)
+# fix kernel=6.18.68-061868-generic workers=2 buffer_size=4096 recv_bundle=on, 4 TCP conns x 12 MiB echoed while 1050 UDP replies arrived (121.5s)
+TCP: 4 of 4 streams byte-exact
+UDP replies: whole=600 empty_ok=150 dropped_oversize=300 PREFIX_DELIVERED=0 lost_fitting=0 wrong=0
+counters: recv_bundles=222 recv_bundle_bufs=24566 bundle_desync=0 udp_oversized=300 udp_dropped=300 udp_packets_down=750 io_errors=0 stale_gen=0 stale_free=0 bufs_held=0 buf_exhausted=31 udp_sessions_active=8
+stop with 8 live UDP sessions on 2 workers: exit=0 after 0.23s (drain_timeout 6s)

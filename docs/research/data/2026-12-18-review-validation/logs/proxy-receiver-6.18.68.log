@@ -1,0 +1,11 @@
+# kernel=6.18.68-061868-generic receiver=dnsdist 2.0.2  zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aa
+dnsdist requires a PROXY header from 127.0.0.0/8 and answers with the client address it believes.
+UDP control, header and query in one datagram, announcing 198.51.100.7:  answer = 198.51.100.7
+UDP control, bare query with no header:                                  answer = no answer
+UDP through zl4 with proxy_protocol v2, five queries:                     answers = ['no answer', 'no answer', 'no answer', 'no answer', 'no answer']
+TCP control, header then query, announcing 198.51.100.7:                 answer = 198.51.100.7
+TCP through zl4 with proxy_protocol v2:                                   answer = 127.0.0.1
+--- zl4 startup lines for the UDP listener:
+[info ] listen udp 127.0.0.1:24972  balance=p2c servers=1
+[info ]     datagrams are relayed whole up to 4052 bytes from clients and 4096 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
+[warn ]     proxy_protocol on a UDP listener sends the header once, as a datagram of its own. The specification requires it in front of the payload in every datagram, and a receiver that follows it drops every datagram zl4 relays
