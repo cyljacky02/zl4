@@ -1,0 +1,8 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36)
+both listening:        40 of 40 answered, backend 1 took 20, backend 2 took 20, health lines []
+backend 2 not listening: 40 of 40 answered, backend 1 took 40, backend 2 took 0, health lines ['backend 127.0.0.1']
+backend 2 listening again: 40 of 40 answered, backend 1 took 20, backend 2 took 20, health lines ['backend 127.0.0.1', 'backend 127.0.0.1']
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9)
+both listening:        40 of 40 answered, backend 1 took 20, backend 2 took 20, health lines []
+backend 2 not listening: 40 of 40 answered, backend 1 took 40, backend 2 took 0, health lines ['backend 127.0.0.1']
+backend 2 listening again: 40 of 40 answered, backend 1 took 20, backend 2 took 20, health lines ['backend 127.0.0.1', 'backend 127.0.0.1']

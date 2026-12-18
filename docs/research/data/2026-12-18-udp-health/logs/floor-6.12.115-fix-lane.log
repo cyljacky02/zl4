@@ -1,0 +1,9 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 arch=aarch64 LANE_KERNEL=6.12.115 zig=0.17.0 expected-skips rows=93
+## debug: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1219/1317 tests passed (98 skipped)
+Run directly: 1317 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+## debug: account-lane.sh exit=0
+## debug: this change's tests in results.tsv: 36 OK of 36 rows
+## fast: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1219/1317 tests passed (98 skipped)
+Run directly: 1317 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+## fast: account-lane.sh exit=0
+## fast: this change's tests in results.tsv: 36 OK of 36 rows

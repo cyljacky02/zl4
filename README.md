@@ -364,9 +364,10 @@ because it tested a different port. That leaves one case to know about: when
 a server's UDP port fails and its `check=` port stays up, refused datagrams
 take it out and the passing check puts it back, again and again. Each `is
 DOWN` and `is UP` line says what decided it, so the log shows the two taking
-turns. That shows the fault and saves little traffic: every time the server
-is put back, the next flows sent to it are refused. Only `health_send` sees a
-UDP port fail by itself. Without `health on` nothing is ejected, as on TCP.
+turns. The server is out for part of each cycle, so fewer flows are lost
+than if it stayed in, but each time it is put back the next `health_fall`
+flows sent to it are refused. Only `health_send` sees a UDP port fail by
+itself. Without `health on` nothing is ejected, as on TCP.
 
 **A DOWN backend loses its established flows too.** A UDP session lasts as
 long as its client keeps sending, so it does not end when its backend dies:
