@@ -249,9 +249,12 @@ receives only through a flush (ADR-0006).
 Each flow gets a session keyed on the client address, in a worker-private
 chained hash table. The session owns a **connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
-and the kernel drops replies from anyone but the chosen backend. An ICMP port
-unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
-health machinery.
+and the kernel drops replies from anyone but the chosen backend. An ICMP error
+for a relayed datagram (the backend's port closed, its firewall rejecting)
+surfaces as an error on that socket, on whichever of its sends or receives
+completes next. It ends the session, is counted in `zl4_udp_refused`, and
+with `health on` counts towards the backend's ejection (see "Health
+checking").
 
 Replies go back to the client with send-with-address on the shared listening
 socket, so no `msghdr` round trip is needed. Each session stores the client
@@ -318,16 +321,72 @@ fixed size and rebuilt only when the healthy set changes, so lookups are O(1).
 
 ### Health checking
 
-One thread probes every backend concurrently — all connects issued, then a
+One thread probes every backend concurrently — all probes issued, then a
 single poll set — so a group of dead backends costs one timeout, not N. Rise
 and fall thresholds are configurable. Workers notice through one atomic
 version counter and rebuild their local view lazily.
 
-Passive health runs alongside: a run of connect failures ejects a backend
-without waiting for the active checker.
+On a TCP listener the probe is a TCP connect to the server, or to its
+`check=` address. Passive health runs alongside: a run of connect failures
+ejects a backend without waiting for the active checker.
 
 If every backend is down the selector fails open rather than blackholing, and
 lets the connect attempt decide. This matches haproxy and nginx.
+
+**A UDP listener has to say what its check is** (ADR-0029). A TCP connect
+says nothing about a UDP service, and zl4 has no datagram it could send to a
+protocol it does not know. So `health on` in a `listen udp` block is refused
+at startup unless the block names one of two kinds of evidence:
+
+| You write | The check | Up means | It cannot see |
+|---|---|---|---|
+| `health_send <hex>` | That datagram, sent to each server's own address every `health_interval` | A datagram came back within `health_timeout`. Its content is not read: a server that answers is up. | Nothing a client would not also see. |
+| `check=host:port` on every server | A TCP connect to that address | The handshake completed | The UDP service itself. The TCP port must be one that goes away when the UDP service does. |
+
+`health_send` is for a protocol with a request that is safe to send and is
+always answered. For DNS, `health_send 5a4c010000010000000000000000020001`
+asks for the root's NS records. A protocol that never answers (syslog,
+statsd, WireGuard) has no such request: give its servers a TCP port to check,
+or leave `health` off. The two are not combined, and `health_send` is refused
+on a TCP listener or without `health on`.
+
+There is deliberately no check that passes when nothing comes back. A
+datagram that draws no ICMP error has reached an open port, or a host that is
+gone, or a firewall that drops, or a closed port whose host had used up its
+ICMP allowance (Linux sends about one error a second to each destination).
+A sender cannot tell these apart.
+
+Relayed traffic is evidence as well. With `health on`, `health_fall` ICMP
+errors in a row for datagrams relayed to a server take it out without waiting
+for the checker; only the checker puts it back. A `health_send` answer, or the
+first answer on a session, ends the run. A passing TCP `check=` does not,
+because it tested a different port. That leaves one case to know about: when
+a server's UDP port fails and its `check=` port stays up, refused datagrams
+take it out and the passing check puts it back, again and again. Each `is
+DOWN` and `is UP` line says what decided it, so the log shows the two taking
+turns. The server is out for part of each cycle, so fewer flows are lost
+than if it stayed in, but each time it is put back the next `health_fall`
+flows sent to it are refused. Only `health_send` sees a UDP port fail by
+itself. Without `health on` nothing is ejected, as on TCP.
+
+**A DOWN backend loses its established flows too.** A UDP session lasts as
+long as its client keeps sending, so it does not end when its backend dies:
+over a real link only about one flow a second even learns that the port has
+closed. When a client's next datagram finds its session's backend out of the
+healthy set, zl4 closes that session and opens one on a backend that is up
+(`zl4_udp_sessions_moved`). The new backend sees a new flow, so a protocol
+with state at the backend starts again there. While every backend is down
+nothing is moved.
+
+A `health_send` probe is one more datagram to its backend, and a backend
+with more than it can serve drops probes with the rest. `health_fall` of them
+in a row mark it DOWN though it is alive, and its flows move. Where another
+backend has room, that is what you want: 92% of datagrams answered against
+63% in one measured case. Where every backend is overloaded, the flows go
+from one to the next every few seconds and fewer datagrams are answered than
+if they had stayed: about a third against two thirds, with two backends. And
+when the load is back to normal the flows stay where the last move left them
+until they end. ADR-0029 has the figures.
 
 ### Timers
 
@@ -752,6 +811,8 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
+| `zl4_udp_refused` | ICMP errors that came back for datagrams relayed to a backend: port closed, firewall rejecting, no route. Each ends its session and, with `health on`, counts towards the backend's ejection. Not in `zl4_io_errors`. |
+| `zl4_udp_sessions_moved` | Sessions closed because their backend had left the healthy set when the client next sent; that datagram opened a session on a backend that is up. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |

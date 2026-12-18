@@ -1,0 +1,26 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36)
+mixed          | health on; both answer UDP, only backend 1 accepts TCP; 40 new flows
+               |   saw: backend 1: 40, backend 2 (UDP only): 0, answered 40/40, DOWN lines 1
+               |   => BUG (#156): a healthy UDP backend is out of rotation
+all_udp_only   | health on; neither accepts TCP; 40 new flows; then backend 2's port closes; 40 more
+               |   saw: healthy: backend 1: 20, backend 2: 20, answered 40/40, DOWN lines 2. after backend 2 died: answered 20/40 (backend 1 took 20), DOWN lines 2
+               |   => BUG: every healthy backend is logged DOWN, the selector fails open, and a backend that then dies keeps its share of new flows
+health_off     | no health; backend 2's port is closed (ICMP for every datagram); 40 new flows
+               |   saw: answered 20/40, backend 1 took 20, DOWN lines 0
+               |   => as documented when health is off: no ejection
+twin_flap      | health on (interval 200 ms, fall 2); both accept TCP; backend 2's UDP port closes, its TCP stays; new flows as fast as they go for 5 s
+               |   saw: new flows sent 37098, unanswered 25, DOWN lines 12, UP lines 12
+               |   => BUG: passive ejects, the TCP check readmits: 12 DOWN / 12 UP in 5 s
+twin_slow      | health on (interval 200 ms, fall 2); both accept TCP; backend 2's UDP port closes, its TCP stays; a new flow every 250 ms or so for 5 s
+               |   saw: new flows sent 17, unanswered 8, DOWN lines 0, UP lines 0
+               |   => BUG: each passing TCP check clears the failure run, so the dead UDP backend is never ejected
+twin_slow_ctl  | health on (interval 60 s, fall 2); both accept TCP; backend 2's UDP port closes, its TCP stays; a new flow every 250 ms or so for 5 s
+               |   saw: new flows sent 19, unanswered 2, DOWN lines 1, UP lines 0
+               |   => OK: ejected and it stays out
+sticky_silent  | health on; one client socket sending every 50 ms; its backend stops answering and stops accepting TCP (port still open: no ICMP)
+               |   saw: backend marked DOWN: yes. the established flow, 3 s after: sent 57, answered 0 (by the live backend: no), datagrams still delivered to the dead one: 57. 10 new flows answered: 10. io_errors 0
+               |   => BUG: new flows avoid the dead backend, the established flow stays on it for as long as the client keeps sending
+sticky_refused | health on; one client socket sending every 50 ms; its backend's UDP and TCP ports close (ICMP comes back)
+               |   saw: backend marked DOWN: yes. the established flow, 3 s after: sent 57, answered 56 (by the live backend: yes), datagrams still delivered to the dead one: 0. 10 new flows answered: 10. io_errors 0
+               |   => OK: the flow moved to the live backend
+# 5 case(s) not OK

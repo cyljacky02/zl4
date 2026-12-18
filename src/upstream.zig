@@ -44,16 +44,21 @@ pub const Group = struct {
         return self.state[i].up.load(.monotonic) != 0;
     }
 
-    pub fn setUp(self: *Group, i: u16, up: bool) void {
+    /// `why` is what decided it, and goes in the log line. The checker and
+    /// the data path can both take a backend down, and when they test
+    /// different things (a TCP `check=` for a UDP service) they undo each
+    /// other: the line that names its source is how that is told apart from
+    /// a backend that really comes and goes (#156).
+    pub fn setUp(self: *Group, i: u16, up: bool, why: []const u8) void {
         const prev = self.state[i].up.swap(@intFromBool(up), .release);
         if ((prev != 0) != up) {
             _ = self.version.fetchAdd(1, .release);
             var buf: [64]u8 = undefined;
             if (up) {
-                sys.info("backend {s} is UP", .{self.servers[i].addr.str(&buf)});
+                sys.info("backend {s} is UP: {s}", .{ self.servers[i].addr.str(&buf), why });
                 self.state[i].consec_fail.store(0, .monotonic);
             } else {
-                sys.warn("backend {s} is DOWN", .{self.servers[i].addr.str(&buf)});
+                sys.warn("backend {s} is DOWN: {s}", .{ self.servers[i].addr.str(&buf), why });
             }
         }
     }
@@ -72,13 +77,16 @@ pub const Group = struct {
             self.state[i].consec_fail.store(0, .monotonic);
     }
 
-    /// Passive health: a run of connect failures ejects the backend until the
-    /// active checker (or the next successful connect) brings it back.
-    pub fn reportFailure(self: *Group, i: u16) void {
+    /// Passive health: a run of failures on the data path ejects the backend
+    /// until the active checker brings it back. `what` names the failures
+    /// for the log line: "connects failed", "relayed datagrams were refused".
+    pub fn reportFailure(self: *Group, i: u16, what: []const u8) void {
         _ = self.state[i].fails.fetchAdd(1, .monotonic);
         const n = self.state[i].consec_fail.fetchAdd(1, .monotonic) + 1;
-        if (self.passive_fail != 0 and n >= self.passive_fail and self.isUp(i))
-            self.setUp(i, false);
+        if (self.passive_fail != 0 and n >= self.passive_fail and self.isUp(i)) {
+            var buf: [96]u8 = undefined;
+            self.setUp(i, false, std.mem.print(&buf, "{d} {s} in a row", .{ n, what }) catch what);
+        }
     }
 
     pub fn anyUp(self: *const Group) bool {
@@ -101,6 +109,8 @@ pub const Selector = struct {
     credits: []i32 = &.{},
     total_weight: u32 = 0,
     uniform: bool = true,
+    /// Whether each server is in `healthy`, indexed like `group.servers`.
+    listed: []bool = &.{},
 
     table: []u16 = &.{},
     mem: []align(sys.page_size) u8 = &.{},
@@ -108,7 +118,7 @@ pub const Selector = struct {
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
         const table_len: usize = if (group.balance == .hash) TABLE_SIZE else 0;
-        const bytes = n * @sizeOf(u16) + n * @sizeOf(i32) + table_len * @sizeOf(u16) + 64;
+        const bytes = n * @sizeOf(u16) + n * @sizeOf(i32) + table_len * @sizeOf(u16) + n + 64;
         self.mem = try sys.mapAnon(bytes);
 
         var p: usize = 0;
@@ -123,7 +133,11 @@ pub const Selector = struct {
         if (table_len > 0) {
             const table_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
             self.table = table_ptr[0..table_len];
+            p += table_len * @sizeOf(u16);
         }
+        const listed_ptr: [*]bool = @ptrCast(self.mem.ptr + p);
+        self.listed = listed_ptr[0..n];
+        @memset(self.listed, false);
         self.version = 0;
         self.refresh();
     }
@@ -143,7 +157,9 @@ pub const Selector = struct {
         self.uniform = true;
         for (self.group.servers, 0..) |s, i| {
             self.credits[i] = 0;
+            self.listed[i] = false;
             if (!self.group.isUp(@intCast(i))) continue;
+            self.listed[i] = true;
             self.healthy[self.n_healthy] = @intCast(i);
             self.n_healthy += 1;
             self.total_weight += s.weight;
@@ -153,6 +169,7 @@ pub const Selector = struct {
         // connect attempt itself decide. Mirrors haproxy/nginx behaviour.
         if (self.n_healthy == 0) {
             for (self.group.servers, 0..) |s, i| {
+                self.listed[i] = true;
                 self.healthy[self.n_healthy] = @intCast(i);
                 self.n_healthy += 1;
                 self.total_weight += s.weight;
@@ -190,6 +207,16 @@ pub const Selector = struct {
             }
             slot.* = best_idx;
         }
+    }
+
+    /// Whether `pick` could still choose this backend: it is up, or every
+    /// backend is down and the view has failed open. A UDP session asks
+    /// before each datagram it relays to its backend, because nothing else
+    /// ends a session whose client keeps sending (#156). Costs one load of
+    /// the group's version, which only a health change writes.
+    pub fn serves(self: *Selector, si: u16) bool {
+        self.refresh();
+        return self.listed[si];
     }
 
     inline fn load(self: *Selector, si: u16) u64 {
@@ -335,7 +362,7 @@ test "hash balance is stable and consistent under removal" {
     // stable
     for (0..256) |i| try std.testing.expectEqual(before[i], sel.pick(&rng, i, NO_SERVER).?);
 
-    g.setUp(2, false);
+    g.setUp(2, false, "test");
     var moved: u32 = 0;
     for (0..256) |i| {
         const now = sel.pick(&rng, i, NO_SERVER).?;
@@ -344,6 +371,33 @@ test "hash balance is stable and consistent under removal" {
     }
     // Only keys that hashed to the removed backend should move.
     try std.testing.expect(moved <= 100);
+}
+
+// #156: a UDP session outlives its backend for as long as its client keeps
+// sending, so the session asks whether its backend is still served.
+test "serves follows the healthy view, and fails open with it" {
+    var s: [3]cfg.Server = undefined;
+    var st: [3]ServerState = undefined;
+    var g = testGroup(3, .hash, &s, &st);
+    var sel: Selector = .{};
+    try sel.init(&g);
+    defer sel.deinit();
+    for (0..3) |i| try std.testing.expect(sel.serves(@intCast(i)));
+
+    g.setUp(1, false, "test");
+    try std.testing.expect(sel.serves(0));
+    try std.testing.expect(!sel.serves(1));
+    try std.testing.expect(sel.serves(2));
+
+    // Every backend down: nowhere better to go, so nothing is moved.
+    g.setUp(0, false, "test");
+    g.setUp(2, false, "test");
+    for (0..3) |i| try std.testing.expect(sel.serves(@intCast(i)));
+
+    g.setUp(1, true, "test");
+    try std.testing.expect(!sel.serves(0));
+    try std.testing.expect(sel.serves(1));
+    try std.testing.expect(!sel.serves(2));
 }
 
 test "least_conn and p2c prefer idle backends" {

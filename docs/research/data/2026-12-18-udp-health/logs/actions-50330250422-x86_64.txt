@@ -1,0 +1,47 @@
+# GitHub Actions run 50330250422, workflow test, on 8b7c5a4 (the pull request's head), dispatched 2026-12-18T15:46:15Z.
+# https://github.com/cyljacky02/zl4/actions/runs/50330250422
+# Runners are ubuntu-24.04 on x86_64. From each job's log: its kernel, the build summary and the direct run.
+# From each lane's artifact (correctness-<kernel>-<optimize>, results.tsv): every row's result, and the rows of
+# the nine tests this change adds, which each of the six suites built from src/main.zig runs (54 rows).
+
+== test (runner, debug)
+# lane kernel: 7.0.0-1020-azure (runner)
+Build Summary: 35/35 steps succeeded; 1243/1335 tests passed (92 skipped)
+Run directly: 1335 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+results.tsv: OK 1243, SKIP 92, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows
+
+== test (6.18.60, debug)
+# lane kernel: 6.18.60-061860-generic (virtme-ng guest, 4 CPUs)
+Build Summary: 35/35 steps succeeded; 1243/1335 tests passed (92 skipped)
+Run directly: 1335 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+results.tsv: OK 1243, SKIP 92, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows
+
+== test (6.18.60, fast)
+# lane kernel: 6.18.60-061860-generic (virtme-ng guest, 4 CPUs)
+Build Summary: 35/35 steps succeeded; 1243/1335 tests passed (92 skipped)
+Run directly: 1335 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+results.tsv: OK 1243, SKIP 92, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows
+
+== test (runner, fast)
+# lane kernel: 7.0.0-1018-aws (runner)
+Build Summary: 35/35 steps succeeded; 1243/1335 tests passed (92 skipped)
+Run directly: 1335 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+results.tsv: OK 1243, SKIP 92, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows
+
+== test (6.12.115, fast)
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 4 CPUs)
+Build Summary: 35/35 steps succeeded; 1237/1335 tests passed (98 skipped)
+Run directly: 1335 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+results.tsv: OK 1237, SKIP 98, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows
+
+== test (6.12.115, debug)
+# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 4 CPUs)
+Build Summary: 35/35 steps succeeded; 1237/1335 tests passed (98 skipped)
+Run directly: 1335 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+results.tsv: OK 1237, SKIP 98, FAIL 0, LEAK 0, unrecognised 0
+this change's tests: 54 OK of 54 rows

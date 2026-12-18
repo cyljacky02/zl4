@@ -1,0 +1,62 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685); shape all: capacities in the overload 150 and 150 datagrams/s; load 400/s over 100 flows
+phase         t | answered of sent  | flows on 1 / 2 | DOWN / UP | moved
+normal        5 |  2001 of  2001 100% |    50 / 50    |    0 / 0  | 0
+normal       10 |  1999 of  2000  99% |    50 / 50    |    0 / 0  | 0
+normal       15 |  2000 of  2000 100% |    50 / 50    |    0 / 0  | 0
+overload     20 |  1342 of  2001  67% |    50 / 50    |    0 / 0  | 0
+overload     25 |  1334 of  2000  66% |    50 / 50    |    0 / 0  | 0
+overload     30 |  1327 of  2000  66% |    50 / 50    |    0 / 0  | 0
+overload     35 |  1327 of  2000  66% |    50 / 50    |    0 / 0  | 0
+overload     40 |  1328 of  2001  66% |    50 / 50    |    0 / 0  | 0
+overload     45 |  1336 of  1999  66% |    50 / 50    |    0 / 0  | 0
+overload     50 |  1342 of  2000  67% |    50 / 50    |    0 / 0  | 0
+overload     55 |  1310 of  2000  65% |    50 / 50    |    0 / 0  | 0
+overload     60 |  1305 of  2001  65% |    50 / 50    |    0 / 0  | 0
+overload     65 |  1314 of  2000  65% |    50 / 50    |    0 / 0  | 0
+overload     70 |   984 of  2000  49% |   100 / 0     |    1 / 1  | 50
+overload     75 |   665 of  2000  33% |     0 / 100   |    2 / 2  | 150
+recovery     80 |  1704 of  2001  85% |   100 / 0     |    3 / 3  | 250
+recovery     85 |  1662 of  2000  83% |   100 / 0     |    3 / 3  | 250
+recovery     90 |  1690 of  2001  84% |   100 / 0     |    3 / 3  | 250
+recovery     95 |  1722 of  2000  86% |   100 / 0     |    3 / 3  | 250
+recovery    100 |  1726 of  1999  86% |   100 / 0     |    3 / 3  | 250
+recovery    105 |  1702 of  2000  85% |   100 / 0     |    3 / 3  | 250
+recovery    110 |  1725 of  2000  86% |   100 / 0     |    3 / 3  | 250
+recovery    115 |  1711 of  2000  85% |   100 / 0     |    3 / 3  | 250
+recovery    120 |  1684 of  2001  84% |   100 / 0     |    3 / 3  | 250
+# normal   answered  6000 of  6001: 99%
+# overload answered 14914 of 24002: 62%
+# recovery answered 15326 of 18002: 85%
+# health lines: backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is UP: 2 health_send datagrams answered in a row | backend 1 is DOWN: 3 health_send datagrams unanswered in a row | backend 1 is UP: 2 health_send datagrams answered in a row | backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is UP: 2 health_send datagrams answered in a row
+
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685-ONEMOVE); shape all: capacities in the overload 150 and 150 datagrams/s; load 400/s over 100 flows
+phase         t | answered of sent  | flows on 1 / 2 | DOWN / UP | moved
+normal        5 |  2001 of  2001 100% |    50 / 50    |    0 / 0  | 0
+normal       10 |  1999 of  2000  99% |    50 / 50    |    0 / 0  | 0
+normal       15 |  2000 of  2000 100% |    50 / 50    |    0 / 0  | 0
+overload     20 |  1095 of  2002  54% |   100 / 0     |    1 / 1  | 50
+overload     25 |  1124 of  1999  56% |    50 / 50    |    2 / 1  | 100
+overload     30 |  1296 of  2001  64% |    50 / 50    |    2 / 1  | 100
+overload     35 |  1297 of  1999  64% |    50 / 50    |    4 / 3  | 100
+overload     40 |  1301 of  2000  65% |    50 / 50    |    4 / 4  | 100
+overload     45 |  1305 of  2001  65% |    50 / 50    |    5 / 4  | 100
+overload     50 |  1299 of  1999  64% |    50 / 50    |    6 / 6  | 100
+overload     55 |  1308 of  2001  65% |    50 / 50    |    6 / 6  | 100
+overload     60 |  1297 of  1999  64% |    50 / 50    |    6 / 6  | 100
+overload     65 |  1308 of  2000  65% |    50 / 50    |    8 / 7  | 100
+overload     70 |  1307 of  2000  65% |    50 / 50    |    8 / 8  | 100
+overload     75 |  1309 of  2000  65% |    50 / 50    |    8 / 8  | 100
+recovery     80 |  2059 of  2001 102% |    50 / 50    |    8 / 8  | 100
+recovery     85 |  2000 of  2000 100% |    50 / 50    |    8 / 8  | 100
+recovery     90 |  2000 of  2000 100% |    50 / 50    |    8 / 8  | 100
+recovery     95 |  2000 of  2000 100% |    50 / 50    |    8 / 8  | 100
+recovery    100 |  2001 of  2001 100% |    50 / 50    |    8 / 8  | 100
+recovery    105 |  1999 of  1999 100% |    50 / 50    |    8 / 8  | 100
+recovery    110 |  2000 of  2000 100% |    50 / 50    |    8 / 8  | 100
+recovery    115 |  2000 of  2000 100% |    50 / 50    |    8 / 8  | 100
+recovery    120 |  2001 of  2001 100% |    50 / 50    |    8 / 8  | 100
+# normal   answered  6000 of  6001: 99%
+# overload answered 15246 of 24001: 63%
+# recovery answered 18060 of 18002: 100%
+# health lines: backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is UP: 2 health_send datagrams answered in a row | backend 1 is DOWN: 3 health_send datagrams unanswered in a row | backend 1 is UP: 2 health_send datagrams answered in a row | backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 1 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is UP: 2 health_send datagrams answered in a row | backend 1 is UP: 2 health_send datagrams answered in a row | backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is UP: 2 health_send datagrams answered in a row | backend 1 is DOWN: 3 health_send datagrams unanswered in a row | backend 1 is UP: 2 health_send datagrams answered in a row | backend 1 is DOWN: 3 health_send datagrams unanswered in a row | backend 2 is DOWN: 3 health_send datagrams unanswered in a row | backend 1 is U
+

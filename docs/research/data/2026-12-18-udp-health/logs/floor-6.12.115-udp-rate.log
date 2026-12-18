@@ -1,0 +1,15 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 reply=1200 bytes, 4 flows x window 16, one worker, default buffers
+# cpu = seconds of CPU the whole zl4 process used during the 5 s; the last column is replies per zl4 CPU-second
+warm-up (discarded): 511024 replies/s direct
+round 1 base 319431 replies/s  zl4 cpu 4.88s  327287 replies per cpu-second
+round 1 fix  244866 replies/s  zl4 cpu 4.33s  282775 replies per cpu-second
+round 2 fix  221833 replies/s  zl4 cpu 4.25s  260982 replies per cpu-second
+round 2 base 311445 replies/s  zl4 cpu 4.82s  323078 replies per cpu-second
+round 3 base 297447 replies/s  zl4 cpu 4.75s  313104 replies per cpu-second
+round 3 fix  279934 replies/s  zl4 cpu 4.71s  297172 replies per cpu-second
+round 4 fix  330538 replies/s  zl4 cpu 4.92s  335913 replies per cpu-second
+round 4 base 294112 replies/s  zl4 cpu 4.73s  310904 replies per cpu-second
+round 5 base 202545 replies/s  zl4 cpu 3.94s  257037 replies per cpu-second
+round 5 fix  319154 replies/s  zl4 cpu 4.69s  340251 replies per cpu-second
+round 6 fix  337708 replies/s  zl4 cpu 4.81s  351049 replies per cpu-second
+round 6 base 324983 replies/s  zl4 cpu 4.96s  327604 replies per cpu-second

@@ -1,0 +1,2 @@
+zl4 earlier filtered TCP checks=255; last target accepts=7; DOWN logs=255
+zl4 earlier filtered TCP checks=256; last target accepts=0; DOWN logs=256

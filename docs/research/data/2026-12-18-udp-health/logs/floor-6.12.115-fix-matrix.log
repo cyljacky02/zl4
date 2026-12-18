@@ -1,0 +1,35 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685)
+refuses       | health on, no health_send, no check=: the configuration that took healthy UDP backends out
+              |   saw: exit status 2; [error] health on cannot check a UDP backend by itself (listen udp 127.0.0.1:59485): a TCP connect says nothing about a UDP service. Set health_send <
+              |   => OK
+probe_healthy | probe form; both answer UDP, only backend 1 accepts TCP; 40 new flows
+              |   saw: backend 1: 20, backend 2 (UDP only): 20, answered 40/40, DOWN lines 0
+              |   => OK
+probe_closed  | probe form; backend 2's port closes; 40 new flows; it comes back on the same port; 40 more
+              |   saw: DOWN logged: True (2 health_send datagrams unanswered in a row). while down: answered 40/40. UP logged: True. after: answered 40/40, the returned backend took 20
+              |   => OK
+probe_silent  | probe form; backend 2 stops answering, its port stays open (no ICMP); 40 new flows
+              |   saw: DOWN logged: True. answered 40/40
+              |   => OK
+probe_moves   | probe form; one client socket sending every 50 ms; its backend goes silent
+              |   saw: DOWN logged: True. the flow, 3 s after: sent 57, answered 57 by the live backend, 0 still delivered to the dead one; zl4_udp_sessions_moved 1
+              |   => OK
+fail_open     | probe form; both backends go silent; an established flow keeps sending and 20 new flows arrive
+              |   saw: both logged DOWN: True. client datagrams sent 39, delivered to a backend 39; zl4_udp_sessions_moved 0
+              |   => OK: with nothing up the selector fails open and no flow is moved
+check_slow    | check form; backend 2's UDP port closes, its TCP port stays; a new flow every 250 ms or so for 5 s
+              |   saw: new flows sent 17, unanswered 7; DOWN lines 3, naming refused datagrams: 3; UP lines 3, naming the TCP check: 3
+              |   => OK: as specified: refused datagrams take the server out, the passing TCP check puts it back, and each line says which. The flows lost are not fewer for it at these timings; only health_send sees a UDP port fail by itself
+check_fast    | check form; backend 2's UDP port closes, its TCP port stays; new flows as fast as they go for 5 s
+              |   saw: new flows sent 39854, unanswered 25; DOWN lines 12, naming refused datagrams: 12; UP lines 12, naming the TCP check: 12
+              |   => OK: as specified: refused datagrams take the server out, the passing TCP check puts it back, and each line says which. The flows lost are not fewer for it at these timings; only health_send sees a UDP port fail by itself
+send_error    | check form, fall 3, no check inside the run; backend 2's port closed; six new flows, 8 datagrams back to back each
+              |   saw: DOWN lines 1; zl4_udp_refused 3; zl4_io_errors 0
+              |   => OK: every refusal counts, whichever completion carried it
+prohibited    | check form, fall 3; backend 2's firewall rejects UDP with icmp-host-prohibited; 40 new flows
+              |   saw: answered 37/40, DOWN lines 1, zl4_udp_refused 3, zl4_io_errors 0
+              |   => OK: three flows refused, then the backend is out
+prohibited6   | check form, fall 3; backend 2's firewall rejects UDP with icmp6-adm-prohibited; 40 new flows
+              |   saw: answered 37/40, DOWN lines 1, zl4_udp_refused 3, zl4_io_errors 0
+              |   => OK: three flows refused, then the backend is out
+# 0 case(s) not OK

@@ -1,0 +1,8 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36-DEBUG156)
+send_error     | health on, fall 3, no active check after the first; backend 2's port closed; pairs of new flows, 8 datagrams back to back each
+               |   saw: backend 2 marked DOWN after 4 pairs; io_errors 10; sessions opened 9; completions by errno: {'recv:CONNREFUSED': 3, 'send:CONNREFUSED': 10}
+               |   => which completion carried the error is in the tally; io_errors alone does not say
+prohibited     | health on, fall 3; backend 2's host firewall rejects UDP with icmp-host-prohibited (firewalld's default reject); 40 new flows
+               |   saw: answered 20/40, DOWN lines 0, io_errors 20; completions by errno: {'recv:HOSTUNREACH': 20}
+               |   => GAP: 20 flows rejected by the backend's firewall, no ejection; the errno is in the tally
+# 1 case(s) not OK

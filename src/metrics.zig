@@ -121,6 +121,15 @@ pub const Stats = struct {
     /// message. Also in `udp_dropped`. Counted apart because the remedy is a
     /// larger `buffer_size`, not less load (udp.zig).
     udp_oversized: Counter = .{},
+    /// ICMP errors that came back for datagrams relayed to a backend: its
+    /// port closed, its firewall rejecting, no host at its address. Each one
+    /// ends its session and, with `health on`, counts towards the backend's
+    /// ejection. Not in `io_errors`: a refusal is the backend's state, and
+    /// that counter is for failures of the proxy's own I/O.
+    udp_refused: Counter = .{},
+    /// Sessions closed because their backend left the healthy set, so that
+    /// the client's next datagram went to one that is up.
+    udp_sessions_moved: Counter = .{},
 
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
@@ -266,12 +275,12 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 42 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 480 bytes, and the evidence-only slot-use
+    // 44 scalar counter/gauge fields plus the histogram's 18 counter words —
+    // this pad excluded — occupy 496 bytes, and the evidence-only slot-use
     // mask 8 more when compiled in. The count is by hand because the struct
     // cannot introspect itself mid-definition; the size tests below are the
     // guard against a missed update.
-    _pad: [(64 - ((60 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((62 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {

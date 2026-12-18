@@ -1,0 +1,6 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685); Dnsmasq version 2.91  Copyright (c) 2000-2025 Simon Kelley
+the README's DNS datagram, sent straight to dnsmasq: 1 answer, 17 bytes, same id: True, QR bit set: True, rcode 5
+both servers running, 2 s of checks: 20 of 20 queries through zl4 answered, DOWN lines 0
+one dnsmasq stopped: backend 127.0.0.1:35731 is DOWN: 2 health_send datagrams unanswered in a row; 20 of 20 queries answered
+it is started again: backend 127.0.0.1:35731 is UP: 2 health_send datagrams answered in a row; 20 of 20 queries answered
+# OK

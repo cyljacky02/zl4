@@ -1,0 +1,12 @@
+# part 1: one empty datagram, 5 s wait
+target    | plain connected socket       | with IP_RECVERR
+open      | silence (5.00 s)             | silence (5.01 s)
+closed    | ECONNREFUSED (0.00 s)        | ECONNREFUSED (0.00 s)
+rejected  | EHOSTUNREACH (0.00 s)        | EHOSTUNREACH (0.00 s)
+dropped   | silence (5.01 s)             | silence (5.01 s)
+no_host   | silence (5.00 s)             | EHOSTUNREACH (3.08 s)
+no_route  | silence (5.01 s)             | ENETUNREACH (0.00 s)
+# part 2: ICMP rate limiting at the backend host (icmp_ratelimit there: 1000 ms)
+one probe a second, alone          | probes that learned the port is closed: 10 of 10
+the same beside 2,000 datagrams/s  | probes that learned the port is closed: 4 of 10, flood sent 20666
+# kernel=6.12.115+deb13.1-cloud-arm64
