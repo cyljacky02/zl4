@@ -154,7 +154,8 @@ Smaller items, none changed:
 
 ## What the branch changes
 
-Five commits on `origin/main`.
+On `origin/main`, in the order the changes were made. Commits after these
+five only add to this record.
 
 1. **UDP, signals, exit status.**
    - `udp.zig`: `MSG_TRUNC` on the return receive; oversized datagrams dropped
