@@ -1,0 +1,16 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zig=0.17.0 tree=worktree+working-changes
+matrix exit=0
+flows exit=0
+dns exit=0
+# kernel=6.12.115+deb13.1-cloud-arm64 arch=aarch64 LANE_KERNEL=6.12.115 zig=0.17.0 expected-skips rows=93
+## debug: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1237/1335 tests passed (98 skipped)
+Run directly: 1335 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+## debug: account-lane.sh exit=0
+## debug: this change's tests in results.tsv: 54 OK of 54 rows
+## fast: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1237/1335 tests passed (98 skipped)
+Run directly: 1335 tests, 98 skips; 92 build-disabled, 6 allowed for this kernel line.
+## fast: account-lane.sh exit=0
+## fast: this change's tests in results.tsv: 54 OK of 54 rows
+tcp exit=0
+flows4 exit=0
+cap exit=0

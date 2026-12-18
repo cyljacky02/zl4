@@ -1,4 +1,4 @@
-# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9); backends UDP only; health: health_send; backend 2 dies: closed
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685); backends UDP only; health: health_send; backend 2 dies: closed
 before: 100 flows answered by backend 1, 100 by backend 2, 0 by nobody; DOWN lines so far 0
  1 s after backend 2 closed its port: 100 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 1, UP lines 0
  2 s after backend 2 closed its port: 100 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 1, UP lines 0
@@ -6,7 +6,7 @@ before: 100 flows answered by backend 1, 100 by backend 2, 0 by nobody; DOWN lin
 10 s after backend 2 closed its port: 100 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 1, UP lines 0
 20 s after backend 2 closed its port: 100 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 1, UP lines 0
 zl4 log, health lines: backend 10.9.1.2:7102 is DOWN: 2 relayed datagrams were refused in a row
-# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9); backends UDP only; health: health_send; backend 2 dies: silent
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (9bbc685); backends UDP only; health: health_send; backend 2 dies: silent
 before: 100 flows answered by backend 1, 100 by backend 2, 0 by nobody; DOWN lines so far 0
  1 s after backend 2 went silent:   0 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 0, UP lines 0
  2 s after backend 2 went silent: 100 of its 100 flows are answered again; backend 1's own flows still answered: 100 of 100; DOWN lines 1, UP lines 0

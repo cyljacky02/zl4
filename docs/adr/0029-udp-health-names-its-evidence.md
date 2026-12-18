@@ -21,7 +21,8 @@ Two more rules make DOWN mean what an operator expects on UDP:
 The record is
 [`docs/research/data/2026-12-18-udp-health/`](../research/data/2026-12-18-udp-health/README.md).
 Every figure below is from the kernel floor, 6.12.115, unless it says
-otherwise.
+otherwise. The recommended kernel, 6.18.68, gave the same results for the
+change.
 
 ## Why (#156)
 
@@ -107,7 +108,7 @@ the log shows the cause. How much traffic that saves depends on the timings:
 | The same, refusals not counted (the rule a reviewer proposed; throwaway build) | 42 of 84 |
 | The same, the build before this change | 17 of 93 |
 | Default timings, a flow every 2 s for 30 s: this change; refusals not counted; before | 6 of 15; 7 of 15; 7 of 15 |
-| `health_interval 200ms`, a flow every 0.3 s or so for 5 s: this change | 7 and 8 of 17 in two runs |
+| `health_interval 200ms`, a flow every 0.3 s or so for 5 s: this change | 7 or 8 of 17 over three runs |
 | The same, the build before this change | 8 of 17 |
 
 At default timings and the fast pace the server is out for most of each
@@ -139,7 +140,7 @@ holds them all and nothing moves.
 Over the same veth pair, with backends that accept no TCP and
 `health_send`: after the port closed, 100 of 100 flows were answered again
 within 1 s (before: 6). After the backend went silent, 0 were at 1 s and 100
-of 100 by 5 s in both runs made, once two probes a second apart had gone
+of 100 by 5 s in every run made, once two probes a second apart had gone
 unanswered (before: 0 at 20 s).
 
 **The cost, accepted:** a wrong DOWN now costs live flows their backend, and
