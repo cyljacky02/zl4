@@ -101,7 +101,7 @@ is in
      moved both after this ADR was written, with the `sqpoll` removal and
      the unreachable-at-the-floor comments. `src/worker.zig:442-452` had
      drifted to begin on the second line of the retry's new comment, inside
-     its `catch`; `src/tcp.zig:1066-1084` had drifted to end on the
+     its `catch`; `src/tcp.zig:1071-1089` had drifted to end on the
      `sys.debug` of `onSend`'s genuine-EINVAL branch. Re-verified at the new
      lines.)*
    - Both are unreachable at the floor, but both are tied to Issue 77

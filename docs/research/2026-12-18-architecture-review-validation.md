@@ -154,7 +154,7 @@ Smaller items, none changed:
 
 ## What the branch changes
 
-Four commits on `origin/main`.
+Five commits on `origin/main`.
 
 1. **UDP, signals, exit status.**
    - `udp.zig`: `MSG_TRUNC` on the return receive; oversized datagrams dropped
@@ -177,6 +177,10 @@ Four commits on `origin/main`.
      failed read no longer keeps it waiting.
 4. **After the later checks.** `main.zig` warns at start when a UDP listener
    sets `proxy_protocol` (D), and this record gains those checks.
+5. **Line references.** The edits above moved 28 of the 82 line references
+   the ADRs make into the seven changed files. They are refreshed: 27 by
+   mapping through the diff, each checked to name the same line of code as
+   before, and one by hand (ADR-0005).
 
 Eleven tests are new. Six were also run against a build with the one change
 they cover reverted, and failed there: the oversized reply, the empty reply,
@@ -196,7 +200,7 @@ Full suite, Debug and ReleaseFast, on arm64:
 The 66 added tests are 11 tests in each of the six `src/main.zig` suites. The
 baseline was run in Debug only. The branch figures are for its final tree.
 
-## Five checks made after the fixes, each against something the fixes had not met
+## Six checks made after the fixes, each against something the fixes had not met
 
 - **x86_64.** The six `src/main.zig` suites were cross-compiled for
   `x86_64-linux` and run in an emulated x86_64 guest on Debian's
@@ -222,6 +226,14 @@ baseline was run in Debug only. The branch figures are for its final tree.
   not a benchmark.
 - **D against a real receiver.** See the table above:
   `proxy_receiver_probe.py`.
+- **The repository's own CI steps.** With Actions down, `test.yml`'s steps
+  were run by hand on each lane's kernel line: All suites, the accounting of
+  skips by name in `account-lane.sh`, and the four Required steps. All passed
+  in Debug and ReleaseFast on 6.12.115, 6.18.68 and 7.0. The accounting found
+  1,275 tests and exactly the expected skips: 92 build-disabled on every
+  lane, plus the 6 allowed on the 6.12 line. Only the lane adapter was
+  replaced, by a local exec, because each machine already ran its lane's
+  kernel. They ran on arm64; the lanes are x86_64.
 - **04 under a real supervisor.** `supervisor_probe.sh` runs each build as a
   systemd unit with `Restart=on-failure` and makes its ring fail. Ten seconds
   later the `a3e0009` unit was dead with `Result=success` and no restart: the
@@ -262,8 +274,6 @@ baseline was run in Debug only. The branch figures are for its final tree.
   above is one saturated worker on loopback.
 - **A real NIC.** Everything ran on loopback or a veth pair.
 - **More than one worker in the wildcard case**, and an IPv6 wildcard.
-- **The lane's check of skips by name.** `account-lane.sh` needs the lane
-  adapter. Skip counts equal the baseline's on both kernels that have one.
 - **6.18.60 and the runner's `7.0.0-azure`.** The nearest available builds ran
   instead.
 
