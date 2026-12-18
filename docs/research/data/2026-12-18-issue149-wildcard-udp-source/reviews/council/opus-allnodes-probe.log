@@ -1,0 +1,6 @@
+allnodes: 0.0.0.0 listener, client->224.0.0.1 (no socket joined): cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '224.0.0.1', 12)] reply=sendto     sent         client sees got b'r' from 10.9.0.1
+allnodes: 0.0.0.0 listener, client->224.0.0.1 (no socket joined): cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '224.0.0.1', 12)] reply=header_dst errno EINVAL client sees nothing
+allnodes: 0.0.0.0 listener, client->224.0.0.1 (no socket joined): cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '224.0.0.1', 12)] reply=no_source  sent         client sees got b'r' from 10.9.0.1
+allnodes: [::] listener, client->ff02::1 (no socket joined): cmsg=[('IPV6_PKTINFO', 4, 'ff02::1', 20)] reply=sendto     sent         client sees got b'r' from fd00:9::100
+allnodes: [::] listener, client->ff02::1 (no socket joined): cmsg=[('IPV6_PKTINFO', 4, 'ff02::1', 20)] reply=header_dst errno EINVAL client sees nothing
+allnodes: [::] listener, client->ff02::1 (no socket joined): cmsg=[('IPV6_PKTINFO', 4, 'ff02::1', 20)] reply=no_source  sent         client sees got b'r' from fd00:9::100

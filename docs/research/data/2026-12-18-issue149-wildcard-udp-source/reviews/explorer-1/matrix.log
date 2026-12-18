@@ -1,0 +1,348 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+kernel 6.8.0-117-generic
+base matrix
+v4/192.0.1.1/open len=17 same=True src=192.0.1.1:29040
+v4/192.0.1.1/connected len=22 same=True src=192.0.1.1:29040
+v4/192.0.1.12/open len=18 same=True src=192.0.1.1:29040
+v4/192.0.1.12/connected TimeoutError None
+v4/192.0.2.1/open len=17 same=True src=192.0.1.1:29040
+v4/192.0.2.1/connected TimeoutError None
+v4/198.19.0.32/open len=19 same=True src=192.0.1.1:29040
+v4/198.19.0.32/connected TimeoutError None
+v6/192.0.1.12/open len=18 same=True src=192.0.1.1:29060
+v6/192.0.1.12/connected TimeoutError None
+v6/192.0.2.1/open len=17 same=True src=192.0.1.1:29060
+v6/192.0.2.1/connected TimeoutError None
+v6/198.19.0.32/open len=19 same=True src=192.0.1.1:29060
+v6/198.19.0.32/connected TimeoutError None
+v6/fd9f:1::1/open len=17 same=True src=fd9f:1::12:29060
+v6/fd9f:1::1/connected TimeoutError None
+v6/fd9f:1::12/open len=18 same=True src=fd9f:1::12:29060
+v6/fd9f:1::12/connected len=23 same=True src=fd9f:1::12:29060
+v6/fd9f:2::1/open len=17 same=True src=fd9f:1::12:29060
+v6/fd9f:2::1/connected TimeoutError None
+v6/fd9f:149::32/open len=20 same=True src=fd9f:1::12:29060
+v6/fd9f:149::32/connected TimeoutError None
+v6/fe80::149/open len=17 same=True src=fe80::149:29060
+v6/fe80::149/connected len=22 same=True src=fe80::149:29060
+m4/192.0.1.12/open len=18 same=True src=192.0.1.1:29042
+m4/192.0.1.12/connected TimeoutError None
+m4/198.19.0.32/open len=19 same=True src=192.0.1.1:29042
+m4/198.19.0.32/connected TimeoutError None
+b4/192.0.1.12/open len=18 same=True src=192.0.1.12:29041
+b4/192.0.1.12/connected len=23 same=True src=192.0.1.12:29041
+b6/fd9f:1::12/open len=18 same=True src=fd9f:1::12:29061
+b6/fd9f:1::12/connected len=23 same=True src=fd9f:1::12:29061
+group/v4/192.0.1.255 len=20 same=True src=192.0.1.1:29040
+group/v4/255.255.255.255 len=24 same=True src=192.0.1.1:29040
+group/v4/239.192.149.4 len=22 same=True src=192.0.1.1:29040
+group/v6/192.0.1.255 len=20 same=True src=192.0.1.1:29060
+group/v6/239.192.149.4 TimeoutError None
+group/v6/ff02::149 len=18 same=True src=fe80::149:29060
+limit/v4/192.0.1.1/0 len=0 same=True src=192.0.1.1:29040
+limit/v4/192.0.1.1/4025 len=4025 same=True src=192.0.1.1:29040
+limit/v4/192.0.1.1/4026 len=4026 same=True src=192.0.1.1:29040
+limit/v4/192.0.1.1/4053 len=4053 same=True src=192.0.1.1:29040
+reply-limit/v4/192.0.1.1/4097 len=4097 same=True src=192.0.1.1:29040
+reply-limit/v4/192.0.1.1/4098 TimeoutError None
+limit/v6/192.0.1.1/0 len=0 same=True src=192.0.1.1:29060
+limit/v6/192.0.1.1/3985 len=3985 same=True src=192.0.1.1:29060
+limit/v6/192.0.1.1/3986 len=3986 same=True src=192.0.1.1:29060
+limit/v6/192.0.1.1/4053 len=4053 same=True src=192.0.1.1:29060
+reply-limit/v6/192.0.1.1/4097 len=4097 same=True src=192.0.1.1:29060
+reply-limit/v6/192.0.1.1/4098 TimeoutError None
+limit/v6/fd9f:1::1/0 TimeoutError None
+limit/v6/fd9f:1::1/3985 TimeoutError None
+limit/v6/fd9f:1::1/3986 TimeoutError None
+limit/v6/fd9f:1::1/4053 TimeoutError None
+reply-limit/v6/fd9f:1::1/4097 TimeoutError None
+reply-limit/v6/fd9f:1::1/4098 TimeoutError None
+limit/b4/192.0.1.12/0 len=0 same=True src=192.0.1.12:29041
+limit/b4/192.0.1.12/4053 len=4053 same=True src=192.0.1.12:29041
+limit/b4/192.0.1.12/4054 TimeoutError None
+reply-limit/b4/192.0.1.12/4097 len=4097 same=True src=192.0.1.12:29041
+reply-limit/b4/192.0.1.12/4098 TimeoutError None
+limit/b6/fd9f:1::12/0 len=0 same=True src=fd9f:1::12:29061
+limit/b6/fd9f:1::12/4053 len=4053 same=True src=fd9f:1::12:29061
+limit/b6/fd9f:1::12/4054 TimeoutError None
+reply-limit/b6/fd9f:1::12/4097 len=4097 same=True src=fd9f:1::12:29061
+reply-limit/b6/fd9f:1::12/4098 TimeoutError None
+base same socket
+pair v4 total 16 got 16 wrong [(b'pair/v4/192.0.1.12/0', ('192.0.1.1', 29040)), (b'pair/v4/192.0.2.1/0', ('192.0.1.1', 29040)), (b'pair/v4/198.19.0.32/0', ('192.0.1.1', 29040)), (b'pair/v4/192.0.1.12/1', ('192.0.1.1', 29040)), (b'pair/v4/192.0.2.1/1', ('192.0.1.1', 29040)), (b'pair/v4/198.19.0.32/1', ('192.0.1.1', 29040)), (b'pair/v4/192.0.1.12/2', ('192.0.1.1', 29040)), (b'pair/v4/192.0.2.1/2', ('192.0.1.1', 29040)), (b'pair/v4/198.19.0.32/2', ('192.0.1.1', 29040)), (b'pair/v4/192.0.1.12/3', ('192.0.1.1', 29040)), (b'pair/v4/192.0.2.1/3', ('192.0.1.1', 29040)), (b'pair/v4/198.19.0.32/3', ('192.0.1.1', 29040))]
+pair v6 total 16 got 16 wrong [(b'pair/v6/fd9f:1::1/0', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:2::1/0', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:149::32/0', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:1::1/1', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:2::1/1', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:149::32/1', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:1::1/2', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:2::1/2', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:149::32/2', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:1::1/3', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:2::1/3', ('fd9f:1::12', 29060, 0, 0)), (b'pair/v6/fd9f:149::32/3', ('fd9f:1::12', 29060, 0, 0))]
+pair v6 total 8 got 8 wrong [(b'pair/v6/192.0.1.12/0', ('192.0.1.1', 29060)), (b'pair/v6/192.0.1.12/1', ('192.0.1.1', 29060)), (b'pair/v6/192.0.1.12/2', ('192.0.1.1', 29060)), (b'pair/v6/192.0.1.12/3', ('192.0.1.1', 29060))]
+base scope cp same True src ('fe80::149', 29060, 0, 3)
+base scope cq same True src ('fe80::149', 29060, 0, 5)
+base backend sessions {'pair/v4/192.0.1.1': {48510}, 'pair/v4/192.0.1.12': {48510}, 'pair/v4/192.0.2.1': {48510}, 'pair/v4/198.19.0.32': {48510}, 'pair/v6/fd9f:1::1': {45142}, 'pair/v6/fd9f:1::12': {45142}, 'pair/v6/fd9f:2::1': {45142}, 'pair/v6/fd9f:149::32': {45142}, 'pair/v6/192.0.1.1': {46228}, 'pair/v6/192.0.1.12': {46228}}
+patched matrix
+v4/192.0.1.1/open len=17 same=True src=192.0.1.1:29040
+v4/192.0.1.1/connected len=22 same=True src=192.0.1.1:29040
+v4/192.0.1.12/open len=18 same=True src=192.0.1.12:29040
+v4/192.0.1.12/connected len=23 same=True src=192.0.1.12:29040
+v4/192.0.2.1/open len=17 same=True src=192.0.2.1:29040
+v4/192.0.2.1/connected len=22 same=True src=192.0.2.1:29040
+v4/198.19.0.32/open len=19 same=True src=198.19.0.32:29040
+v4/198.19.0.32/connected len=24 same=True src=198.19.0.32:29040
+v6/192.0.1.12/open len=18 same=True src=192.0.1.12:29060
+v6/192.0.1.12/connected len=23 same=True src=192.0.1.12:29060
+v6/192.0.2.1/open len=17 same=True src=192.0.2.1:29060
+v6/192.0.2.1/connected len=22 same=True src=192.0.2.1:29060
+v6/198.19.0.32/open len=19 same=True src=198.19.0.32:29060
+v6/198.19.0.32/connected len=24 same=True src=198.19.0.32:29060
+v6/fd9f:1::1/open len=17 same=True src=fd9f:1::1:29060
+v6/fd9f:1::1/connected len=22 same=True src=fd9f:1::1:29060
+v6/fd9f:1::12/open len=18 same=True src=fd9f:1::12:29060
+v6/fd9f:1::12/connected len=23 same=True src=fd9f:1::12:29060
+v6/fd9f:2::1/open len=17 same=True src=fd9f:2::1:29060
+v6/fd9f:2::1/connected len=22 same=True src=fd9f:2::1:29060
+v6/fd9f:149::32/open len=20 same=True src=fd9f:149::32:29060
+v6/fd9f:149::32/connected len=25 same=True src=fd9f:149::32:29060
+v6/fe80::149/open len=17 same=True src=fe80::149:29060
+v6/fe80::149/connected len=22 same=True src=fe80::149:29060
+m4/192.0.1.12/open len=18 same=True src=192.0.1.12:29042
+m4/192.0.1.12/connected len=23 same=True src=192.0.1.12:29042
+m4/198.19.0.32/open len=19 same=True src=198.19.0.32:29042
+m4/198.19.0.32/connected len=24 same=True src=198.19.0.32:29042
+b4/192.0.1.12/open len=18 same=True src=192.0.1.12:29041
+b4/192.0.1.12/connected len=23 same=True src=192.0.1.12:29041
+b6/fd9f:1::12/open len=18 same=True src=fd9f:1::12:29061
+b6/fd9f:1::12/connected len=23 same=True src=fd9f:1::12:29061
+group/v4/192.0.1.255 len=20 same=True src=192.0.1.1:29040
+group/v4/255.255.255.255 len=24 same=True src=192.0.1.1:29040
+group/v4/239.192.149.4 len=22 same=True src=192.0.1.1:29040
+group/v6/192.0.1.255 len=20 same=True src=192.0.1.1:29060
+group/v6/239.192.149.4 TimeoutError None
+group/v6/ff02::149 len=18 same=True src=fe80::149:29060
+limit/v4/192.0.1.1/0 len=0 same=True src=192.0.1.1:29040
+limit/v4/192.0.1.1/4025 len=4025 same=True src=192.0.1.1:29040
+limit/v4/192.0.1.1/4026 TimeoutError None
+limit/v4/192.0.1.1/4053 TimeoutError None
+reply-limit/v4/192.0.1.1/4097 len=4097 same=True src=192.0.1.1:29040
+reply-limit/v4/192.0.1.1/4098 TimeoutError None
+limit/v6/192.0.1.1/0 len=0 same=True src=192.0.1.1:29060
+limit/v6/192.0.1.1/3985 len=3985 same=True src=192.0.1.1:29060
+limit/v6/192.0.1.1/3986 TimeoutError None
+limit/v6/192.0.1.1/4053 TimeoutError None
+reply-limit/v6/192.0.1.1/4097 len=4097 same=True src=192.0.1.1:29060
+reply-limit/v6/192.0.1.1/4098 TimeoutError None
+limit/v6/fd9f:1::1/0 len=0 same=True src=fd9f:1::1:29060
+limit/v6/fd9f:1::1/3985 len=3985 same=True src=fd9f:1::1:29060
+limit/v6/fd9f:1::1/3986 TimeoutError None
+limit/v6/fd9f:1::1/4053 TimeoutError None
+reply-limit/v6/fd9f:1::1/4097 len=4097 same=True src=fd9f:1::1:29060
+reply-limit/v6/fd9f:1::1/4098 TimeoutError None
+limit/b4/192.0.1.12/0 len=0 same=True src=192.0.1.12:29041
+limit/b4/192.0.1.12/4053 len=4053 same=True src=192.0.1.12:29041
+limit/b4/192.0.1.12/4054 TimeoutError None
+reply-limit/b4/192.0.1.12/4097 len=4097 same=True src=192.0.1.12:29041
+reply-limit/b4/192.0.1.12/4098 TimeoutError None
+limit/b6/fd9f:1::12/0 len=0 same=True src=fd9f:1::12:29061
+limit/b6/fd9f:1::12/4053 len=4053 same=True src=fd9f:1::12:29061
+limit/b6/fd9f:1::12/4054 TimeoutError None
+reply-limit/b6/fd9f:1::12/4097 len=4097 same=True src=fd9f:1::12:29061
+reply-limit/b6/fd9f:1::12/4098 TimeoutError None
+patched same socket
+pair v4 total 16 got 16 wrong []
+pair v6 total 16 got 16 wrong []
+pair v6 total 8 got 8 wrong []
+patched scope cp same True src ('fe80::149', 29060, 0, 3)
+patched scope cq same True src ('fe80::149', 29060, 0, 5)
+State  Recv-Q Send-Q    Local Address:Port  Peer Address:Port                                                     
+UNCONN 0      0      [::ffff:0.0.0.0]:29042            *:*   
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0                     *:29060            *:*   
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0          [fd9f:1::12]:29061         [::]:*   
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port                                                      
+ESTAB  0      0          127.0.0.1:50603    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:58813    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:58839    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:54822    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50746    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:54857    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:38494    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:46691    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50809    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:46793    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:46862    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:34787    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:59384    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:38993    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:35182    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:39288    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:51634    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:35261    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:55771    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:59891    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:47625    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:35406    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:60000    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:35485    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:43737    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:51944    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:47910    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:48010    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:56352    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:39980    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:35898    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:48212    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:52337    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:48393    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:48434    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:52588    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:56733    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:44491    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:36402    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:36413    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:36437    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:44666    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:44688    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:56996    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:40835    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:36903    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:32840    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:37021    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:57583    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0            0.0.0.0:29040      0.0.0.0:*    
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0         192.0.1.12:29041      0.0.0.0:*    
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0            0.0.0.0:29043      0.0.0.0:*    
+	 skmem:(r0,rb212992,t0,tb4608,f0,w0,o0,bl0,d0)     
+ESTAB  0      0          127.0.0.1:33140    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:37248    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:41517    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:57961    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:41710    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:49907    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:58217    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:37746    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:54183    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50105    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:33762    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:46130    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:37966    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:54355    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50426    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:54575    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+UNCONN 0      0          127.0.0.1:29999      0.0.0.0:*    
+	 skmem:(r0,rb425984,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50493    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:34115    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:38243    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+ESTAB  0      0          127.0.0.1:50585    127.0.0.1:29999
+	 skmem:(r0,rb212992,t0,tb212992,f4096,w0,o0,bl0,d0)
+
+pressure 0 expected 48 got 48 wrong []
+pressure 1 expected 48 got 48 wrong []
+pressure 2 expected 48 got 48 wrong []
+pressure 3 expected 48 got 48 wrong []
+pressure 4 expected 48 got 48 wrong []
+pressure 5 expected 48 got 48 wrong []
+pressure 6 expected 48 got 48 wrong []
+pressure 7 expected 48 got 48 wrong []
+pressure 8 expected 48 got 48 wrong []
+pressure 9 expected 48 got 48 wrong []
+pressure 10 expected 48 got 48 wrong []
+pressure 11 expected 48 got 48 wrong []
+pressure 12 expected 48 got 48 wrong []
+pressure 13 expected 48 got 48 wrong []
+pressure 14 expected 48 got 48 wrong []
+pressure 15 expected 48 got 48 wrong []
+pressure 16 expected 48 got 48 wrong []
+pressure 17 expected 48 got 48 wrong []
+pressure 18 expected 48 got 48 wrong []
+pressure 19 expected 48 got 48 wrong []
+pressure 20 expected 48 got 48 wrong []
+pressure 21 expected 48 got 48 wrong []
+pressure 22 expected 48 got 48 wrong []
+pressure 23 expected 48 got 48 wrong []
+pressure 24 expected 48 got 48 wrong []
+pressure 25 expected 48 got 48 wrong []
+pressure 26 expected 48 got 48 wrong []
+pressure 27 expected 48 got 48 wrong []
+pressure 28 expected 48 got 48 wrong []
+pressure 29 expected 48 got 48 wrong []
+pressure 30 expected 48 got 48 wrong []
+pressure 31 expected 48 got 48 wrong []
+pressure 32 expected 48 got 48 wrong []
+pressure 33 expected 48 got 48 wrong []
+qdisc tbf 8006: root refcnt 5 rate 3Mbit burst 1799b lat 5s 
+ Sent 1537430 bytes 1633 pkt (dropped 0, overlimits 3262 requeues 0) 
+ backlog 0b 0p requeues 0
+
+patched backend sessions {'pair/v4/192.0.1.1': {35406}, 'pair/v4/192.0.1.12': {60000}, 'pair/v4/192.0.2.1': {38494}, 'pair/v4/198.19.0.32': {50493}, 'pair/v6/fd9f:1::1': {46691}, 'pair/v6/fd9f:1::12': {57583}, 'pair/v6/fd9f:2::1': {51944}, 'pair/v6/fd9f:149::32': {40835}, 'pair/v6/192.0.1.1': {56733}, 'pair/v6/192.0.1.12': {41517}}
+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

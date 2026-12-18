@@ -1,0 +1,147 @@
+# kernel 6.8.0-117-generic
+layout: 0.0.0.0 v4info=1 v6info=0 dst=10.9.0.100   reserved controllen=32: res=83 namelen=16 controllen=32 payloadlen=7 flags=0 payload@76="PAYLOAD" cmsgs=[IP_PKTINFO len=28 if=4 spec_dst=10.9.0.100 addr=10.9.0.100] 
+layout: 0.0.0.0 v4info=1 v6info=0 dst=10.9.0.100   reserved controllen=16: res=67 namelen=16 controllen=16 payloadlen=7 flags=MSG_CTRUNC payload@60="PAYLOAD" cmsgs=[level=0 type=8 len=16] 
+layout: 0.0.0.0 v4info=1 v6info=0 dst=10.9.0.100   reserved controllen= 0: res=51 namelen=16 controllen=0 payloadlen=7 flags=MSG_CTRUNC payload@44="PAYLOAD" cmsgs=
+layout: [::] v4info=0 v6info=1 dst=10.9.0.100   reserved controllen=40: res=91 namelen=28 controllen=40 payloadlen=7 flags=0 payload@84="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=::ffff:10.9.0.100] 
+layout: [::] v4info=0 v6info=1 dst=10.9.0.100   reserved controllen=36: res=87 namelen=28 controllen=36 payloadlen=7 flags=0 payload@80="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=::ffff:10.9.0.100] 
+layout: [::] v4info=0 v6info=1 dst=fd00:9::100  reserved controllen=40: res=91 namelen=28 controllen=40 payloadlen=7 flags=0 payload@84="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=fd00:9::100] 
+layout: [::] v4info=1 v6info=1 dst=10.9.0.100   reserved controllen=72: res=123 namelen=28 controllen=72 payloadlen=7 flags=0 payload@116="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=::ffff:10.9.0.100] [IP_PKTINFO len=28 if=4 spec_dst=10.9.0.100 addr=10.9.0.100] 
+layout: [::] v4info=1 v6info=1 dst=10.9.0.100   reserved controllen=40: res=91 namelen=28 controllen=40 payloadlen=7 flags=MSG_CTRUNC payload@84="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=::ffff:10.9.0.100] 
+layout: [::] v4info=1 v6info=1 dst=fd00:9::100  reserved controllen=72: res=123 namelen=28 controllen=40 payloadlen=7 flags=0 payload@116="PAYLOAD" cmsgs=[IPV6_PKTINFO len=36 if=4 addr=fd00:9::100] 
+lifetime: mode SENDMSG+IP_PKTINFO
+lifetime: inline completion ud=100 res=1200 
+lifetime: inline completion ud=101 res=1200 
+lifetime: inline completion ud=102 res=1200 
+lifetime: inline completion ud=103 res=1200 
+lifetime: inline completion ud=104 res=1200 
+lifetime: submitted 24, 5 completed inline; then scribbled msghdr+iovec+name and changed cmsg source .100 -> .1
+lifetime: later completion ud=123 res=1200
+lifetime: later completion ud=122 res=1200
+lifetime: later completion ud=121 res=1200
+lifetime: later completion ud=105 res=1200
+lifetime: later completion ud=106 res=1200
+lifetime: later completion ud=107 res=1200
+lifetime: later completion ud=120 res=1200
+lifetime: later completion ud=119 res=1200
+lifetime: later completion ud=118 res=1200
+lifetime: later completion ud=108 res=1200
+lifetime: later completion ud=109 res=1200
+lifetime: later completion ud=110 res=1200
+lifetime: later completion ud=117 res=1200
+lifetime: later completion ud=116 res=1200
+lifetime: later completion ud=115 res=1200
+lifetime: later completion ud=111 res=1200
+lifetime: later completion ud=112 res=1200
+lifetime: later completion ud=113 res=1200
+lifetime: later completion ud=114 res=1200
+lifetime: client got dgram-00 from 10.9.0.100 intact
+lifetime: client got dgram-01 from 10.9.0.100 intact
+lifetime: client got dgram-02 from 10.9.0.100 intact
+lifetime: client got dgram-03 from 10.9.0.100 intact
+lifetime: client got dgram-04 from 10.9.0.100 intact
+lifetime: client got dgram-23 from 10.9.0.1 intact
+lifetime: client got dgram-22 from 10.9.0.1 intact
+lifetime: client got dgram-21 from 10.9.0.1 intact
+lifetime: client got dgram-05 from 10.9.0.1 intact
+lifetime: client got dgram-06 from 10.9.0.1 intact
+lifetime: client got dgram-07 from 10.9.0.1 intact
+lifetime: client got dgram-20 from 10.9.0.1 intact
+lifetime: client got dgram-19 from 10.9.0.1 intact
+lifetime: client got dgram-18 from 10.9.0.1 intact
+lifetime: client got dgram-08 from 10.9.0.1 intact
+lifetime: client got dgram-09 from 10.9.0.1 intact
+lifetime: client got dgram-10 from 10.9.0.1 intact
+lifetime: client got dgram-17 from 10.9.0.1 intact
+lifetime: client got dgram-16 from 10.9.0.1 intact
+lifetime: client got dgram-15 from 10.9.0.1 intact
+lifetime: client got dgram-11 from 10.9.0.1 intact
+lifetime: client got dgram-12 from 10.9.0.1 intact
+lifetime: client got dgram-13 from 10.9.0.1 intact
+lifetime: client got dgram-14 from 10.9.0.1 intact
+lifetime: client received 24 of 24: 5 from .100 (cmsg before), 19 from .1 (cmsg after), 24 intact
+lifetime: mode SEND with address (zl4 today)
+lifetime: inline completion ud=100 res=1200 
+lifetime: inline completion ud=101 res=1200 
+lifetime: inline completion ud=102 res=1200 
+lifetime: inline completion ud=103 res=1200 
+lifetime: inline completion ud=104 res=1200 
+lifetime: submitted 24, 5 completed inline; then scribbled msghdr+iovec+name and changed cmsg source .100 -> .1
+lifetime: later completion ud=123 res=1200
+lifetime: later completion ud=122 res=1200
+lifetime: later completion ud=121 res=1200
+lifetime: later completion ud=105 res=1200
+lifetime: later completion ud=106 res=1200
+lifetime: later completion ud=107 res=1200
+lifetime: later completion ud=120 res=1200
+lifetime: later completion ud=119 res=1200
+lifetime: later completion ud=118 res=1200
+lifetime: later completion ud=108 res=1200
+lifetime: later completion ud=109 res=1200
+lifetime: later completion ud=110 res=1200
+lifetime: later completion ud=117 res=1200
+lifetime: later completion ud=116 res=1200
+lifetime: later completion ud=115 res=1200
+lifetime: later completion ud=111 res=1200
+lifetime: later completion ud=112 res=1200
+lifetime: later completion ud=113 res=1200
+lifetime: later completion ud=114 res=1200
+lifetime: client got dgram-00 from 10.9.0.1 intact
+lifetime: client got dgram-01 from 10.9.0.1 intact
+lifetime: client got dgram-02 from 10.9.0.1 intact
+lifetime: client got dgram-03 from 10.9.0.1 intact
+lifetime: client got dgram-04 from 10.9.0.1 intact
+lifetime: client got dgram-23 from 10.9.0.1 intact
+lifetime: client got dgram-22 from 10.9.0.1 intact
+lifetime: client got dgram-21 from 10.9.0.1 intact
+lifetime: client got dgram-05 from 10.9.0.1 intact
+lifetime: client got dgram-06 from 10.9.0.1 intact
+lifetime: client got dgram-07 from 10.9.0.1 intact
+lifetime: client got dgram-20 from 10.9.0.1 intact
+lifetime: client got dgram-19 from 10.9.0.1 intact
+lifetime: client got dgram-18 from 10.9.0.1 intact
+lifetime: client got dgram-08 from 10.9.0.1 intact
+lifetime: client got dgram-09 from 10.9.0.1 intact
+lifetime: client got dgram-10 from 10.9.0.1 intact
+lifetime: client got dgram-17 from 10.9.0.1 intact
+lifetime: client got dgram-16 from 10.9.0.1 intact
+lifetime: client got dgram-15 from 10.9.0.1 intact
+lifetime: client got dgram-11 from 10.9.0.1 intact
+lifetime: client got dgram-12 from 10.9.0.1 intact
+lifetime: client got dgram-13 from 10.9.0.1 intact
+lifetime: client got dgram-14 from 10.9.0.1 intact
+lifetime: client received 24 of 24: 0 from .100 (cmsg before), 24 from .1 (cmsg after), 24 intact
+lifetime: mode SENDMSG+IP_PKTINFO+MSG_DONTWAIT
+lifetime: inline completion ud=100 res=1200 
+lifetime: inline completion ud=101 res=1200 
+lifetime: inline completion ud=102 res=1200 
+lifetime: inline completion ud=103 res=1200 
+lifetime: inline completion ud=104 res=1200 
+lifetime: inline completion ud=105 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=106 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=107 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=108 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=109 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=110 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=111 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=112 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=113 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=114 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=115 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=116 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=117 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=118 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=119 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=120 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=121 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=122 res=-11 Resource temporarily unavailable
+lifetime: inline completion ud=123 res=-11 Resource temporarily unavailable
+lifetime: submitted 24, 24 completed inline; then scribbled msghdr+iovec+name and changed cmsg source .100 -> .1
+lifetime: client got dgram-00 from 10.9.0.100 intact
+lifetime: client got dgram-01 from 10.9.0.100 intact
+lifetime: client got dgram-02 from 10.9.0.100 intact
+lifetime: client got dgram-03 from 10.9.0.100 intact
+lifetime: client got dgram-04 from 10.9.0.100 intact
+lifetime: client received 5 of 24: 5 from .100 (cmsg before), 0 from .1 (cmsg after), 5 intact
+qdisc tbf 8005: root refcnt 5 rate 96Kbit burst 1599b lat 16.5s 
+ Sent 66560 bytes 62 pkt (dropped 0, overlimits 162 requeues 0) 
+ backlog 0b 0p requeues 0

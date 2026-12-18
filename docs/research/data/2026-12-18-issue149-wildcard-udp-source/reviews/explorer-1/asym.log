@@ -1,0 +1,22 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+kernel 6.8.0-117-generic
+192.0.2.1 from 192.0.1.99 via 192.0.3.1 dev cp2 uid 0 
+    cache 
+
+192.0.1.99 from 192.0.2.1 dev hp uid 0 
+    cache 
+
+fd9f:2::1 from fd9f:1::99 via fd9f:3::1 dev cp2 src fd9f:3::99 metric 1024 pref medium
+
+fd9f:1::99 from fd9f:2::1 dev hp proto kernel src fd9f:1::12 metric 256 pref medium
+
+base v4 192.0.2.1 TimeoutError
+v6 192.0.2.1 TimeoutError
+v6 fd9f:2::1 TimeoutError
+patched v4 192.0.2.1 True ('192.0.2.1', 29040)
+v6 192.0.2.1 True ('192.0.2.1', 29060)
+v6 fd9f:2::1 TimeoutError

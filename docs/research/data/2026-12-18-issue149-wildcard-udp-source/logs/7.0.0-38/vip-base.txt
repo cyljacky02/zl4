@@ -1,0 +1,3 @@
+# kernel=7.0.0-38-generic host addresses on veth: 10.9.0.1 (primary) 10.9.0.100 (VIP); listener=0.0.0.0:24853
+client -> 10.9.0.1    reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): received b'pong:ping'
+client -> 10.9.0.100  reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): TIMEOUT

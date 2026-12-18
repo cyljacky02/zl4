@@ -1,0 +1,144 @@
+M01_one_replymsg_slot: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M01_one_replymsg_slot/o/ac97554d215660667163c7cc2455b396/root --seed=0x72531c10
+M02_no_ip_pktinfo_on_v6: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        27 passed; 0 skipped; 3 failed.
+        error: the following test command failed with exit code 1:
+        27 passed; 0 skipped; 3 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M02_no_ip_pktinfo_on_v6/o/97df6d0057cf40f23ef00208afe19b1b/root --seed=0x1e31d987
+M03_no_freebind_v6: SURVIVED
+M04_no_specdst_check: KILLED by all
+    all -> src/pktinfo.zig:222:19: error: unused local constant
+        src/pktinfo.zig:222:19: error: unused local constant
+                    const spec_dst = d[4..8].*;
+                          ^~~~~~~~
+M05_no_zero_dst_check: SURVIVED
+M06_linklocal_exact_fe80: SURVIVED
+M07_no_min_controllen: SURVIVED
+M08_init_no_replymsgs: SURVIVED
+M09_ask_after_bind: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        22 passed; 0 skipped; 8 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M09_ask_after_bind/o/a451b75a617f54ca659eccf5fa3351f1/root --seed=0xd7947abf
+M10_mapped_prefix_accepted: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M10_mapped_prefix_accepted/o/0aac62ebe3762f1d85a598a2000fd8c0/root --seed=0xff6bf15e
+M11_v4_room_too_small_any6: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        26 passed; 0 skipped; 4 failed.
+        error: the following test command failed with exit code 1:
+        26 passed; 0 skipped; 4 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M11_v4_room_too_small_any6/o/27c7f24daff18f828383eb2d28476af2/root --seed=0xfd0aea66
+M12_controllen_padded: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M12_controllen_padded/o/cf9d9f832913fc2e258b1434713e0345/root --seed=0x74289497
+M13_v4_echo_ifindex: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M13_v4_echo_ifindex/o/89f86c0bcb16ba13641df5e439b77bff/root --seed=0xade6752f
+M14_lookup_ignores_from: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M14_lookup_ignores_from/o/7e1a9d42046d394b6d87c2553bb0200b/root --seed=0xffc19dd8
+M15_hash_ignores_from: SURVIVED
+M16_isunspec_no_mapped: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        30/30 sys.test.the wildcard address is recognised in both families, and nothing else is...FAIL (TestUnexpectedResult)
+        27 passed; 0 skipped; 3 failed.
+        error: the following test command failed with exit code 1:
+        27 passed; 0 skipped; 3 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M16_isunspec_no_mapped/o/6555a55eeebf996435ae128528275181/root --seed=0x21ac7df0
+M17_multicast6_named: KILLED by all
+    all -> 24/30 pktinfo.test.a datagram sent to a broadcast or multicast address leaves its replies unnamed...FAIL (TestUnexpectedResult)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M17_multicast6_named/o/41b1d4624b07b4d0386c47fa89c41cca/root --seed=0x6115b133
+M18_last_info4_wins_first: SURVIVED
+M19_v4mapped_from_v6info: SURVIVED
+M20_from_unset_on_open: KILLED by all
+    all -> src/udp.zig:329:53: error: unused function parameter
+        src/udp.zig:329:53: error: unused function parameter
+        fn openSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) ?u32 {
+                                                            ^~~~
+M21_reply_stack_msg: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        24 passed; 0 skipped; 6 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M21_reply_stack_msg/o/7dc1cb8aed4c8985a032023d6823b212/root --seed=0x6aef1bd1
+M22_payload_offset_bound: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        FAIL (TestExpectedEqual)
+        22 passed; 0 skipped; 8 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M22_payload_offset_bound/o/0ac75c98c6c6dfdc6cb50d3a88f048f6/root --seed=0x298f42ae
+M23_linklocal_ifindex_zero: KILLED by all
+    all -> 25/30 pktinfo.test.an IPv6 datagram is answered from its destination, with the interface only for a link-local one...FAIL (TestUnexpectedResult)
+        FAIL (TestExpectedEqual)
+        28 passed; 0 skipped; 2 failed.
+        error: the following test command failed with exit code 1:
+        28 passed; 0 skipped; 2 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M23_linklocal_ifindex_zero/o/fa10cfe51d1e4885e816f30567121793/root --seed=0xb5d0cfd5
+M24_tcp_wildcard_reach: KILLED by all
+    all -> FAIL (TestExpectedEqual)
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        29 passed; 0 skipped; 1 failed.
+        error: the following test command failed with exit code 1:
+        /w/cache/M24_tcp_wildcard_reach/o/c937c416d655cf4db93720c89a35271c/root --seed=0xbda10b9d
