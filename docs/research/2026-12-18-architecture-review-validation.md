@@ -255,6 +255,25 @@ refusal it covers, came after them.
   service stays down. The branch's unit had `Result=exit-code`, status 1, and
   four restarts.
 
+## Where each open item is tracked
+
+Filed on 2026-12-18, after the owner's decision
+(`docs/agents/decisions.md`).
+
+| Item | Issue |
+|---|---|
+| B: wildcard UDP listener answers from the wrong address; session key; PROXY destination for UDP | #149 |
+| D: PROXY header in every datagram | #150 |
+| E: starts that go ahead degraded | #151 |
+| F: `SIGHUP`, a second stop signal, `/metrics` during a drain | #152 |
+| Kernel drops and failed sends that the counters miss | #153 |
+| A reply the backend sends after a drain begins | #154 |
+| The three drain risks the code review raised | #155 |
+| TCP health checks on UDP backends | #156 |
+| 02: the relay fixture's settings | comment on #132 |
+| 05: suites compared by totals | comment on #131 |
+| `MSG_TRUNC` and incremental buffer consumption | comment on #102 |
+
 ## Decisions this leaves with the owner
 
 1. **Exit status after a ring failure.** The branch uses 1, the status every

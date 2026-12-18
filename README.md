@@ -284,7 +284,7 @@ used to send the header once, as a datagram of its own, when the session
 opened. dnsdist 2.0.2, told to require the header, answered none of five
 queries relayed that way, and answered the same query when header and query
 shared a datagram. So zl4 does not start with the setting until it sends the
-specified form. For TCP the header names the address the client reached,
+specified form (#150). For TCP the header names the address the client reached,
 wildcard or not, and dnsdist accepts it.
 
 **A listener bound to the wildcard answers from the route's address.** Replies
@@ -293,8 +293,8 @@ their source address from the route back to the client. On a host with one
 address that is the address the client used. On a host with several (a
 secondary address, a keepalived VIP) it need not be, and a client that
 connected its socket, or a stateful firewall on the path, drops such a reply.
-Until zl4 learns the datagram's destination address (`IP_PKTINFO`), give each
-address its own `listen udp` block. TCP listeners are not affected.
+Until zl4 learns the datagram's destination address (`IP_PKTINFO`, #149),
+give each address its own `listen udp` block. TCP listeners are not affected.
 
 ### Load balancing
 

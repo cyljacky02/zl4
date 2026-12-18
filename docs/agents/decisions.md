@@ -14,7 +14,8 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
   (`docs/research/2026-12-18-architecture-review-validation.md`).
 - **Scope.** UDP listeners only. `proxy_protocol` on a TCP listener is
   unchanged.
-- **Reopen when** zl4 sends the specified form: the header in every datagram.
+- **Reopen when** zl4 sends the specified form, the header in every datagram:
+  #150.
 
 ## 2026-12-18: the review's unfixed findings are filed as issues
 
@@ -22,6 +23,7 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
   `fix/whole-datagrams-and-honest-lifecycle` does not fix are filed as GitHub
   issues, and the branch is opened as a pull request as it stands. Merging it
   stays the owner's step.
+- **Done.** Issues #149 to #156, and comments on #102, #131, #132 and #147.
 - **Scope.** That review and that branch. It is not a general permission to
   file issues or open pull requests.
 - **Reopen when** a later review produces findings: ask again.
