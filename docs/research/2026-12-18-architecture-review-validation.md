@@ -273,7 +273,9 @@ baseline was run in Debug only. The branch figures are for its final tree.
 - **Load at scale.** The repository has no UDP benchmark, and the rate check
   above is one saturated worker on loopback.
 - **A real NIC.** Everything ran on loopback or a veth pair.
-- **More than one worker in the wildcard case**, and an IPv6 wildcard.
+- **More than one worker in the wildcard case**, and B on an IPv6 wildcard.
+  C's fix was run on `[::]`: the header names `::1`, `::ffff:127.0.0.1` and
+  `::ffff:127.0.0.2` where `a3e0009` said `::` for all three.
 - **6.18.60 and the runner's `7.0.0-azure`.** The nearest available builds ran
   instead.
 

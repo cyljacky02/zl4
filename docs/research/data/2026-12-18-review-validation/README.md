@@ -41,6 +41,7 @@ shell ones need bash 4 or newer.
 | `probes/udp_rate.sh <zl4-base> <zl4-fix> [reply-bytes]` | Alternates the two builds under a closed-loop request/reply load that saturates one worker. Reports replies per second and per zl4 CPU-second. A sanity check, not a benchmark. Builds `udp_rate.c`. | `cc` |
 | `probes/proxy_receiver_probe.py <zl4>` | zl4's PROXY output against dnsdist, which is told to require the header and to answer with the client address it believes. | `dnsdist` |
 | `probes/supervisor_probe.sh <zl4-base> <zl4-fix>` | Runs each build as a transient systemd unit with `Restart=on-failure`, makes its ring fail, and reads what systemd did. | root, `strace` |
+| `probes/proxy_v6_wildcard_probe.py <zl4>` | The PROXY v2 header a TCP listener on `[::]` sends, for clients arriving over IPv6 and over IPv4. | |
 | `probes/lane_receipt.sh <vm> <LANE_KERNEL>` | On a Lima VM that already runs the lane's kernel: `zig build test --summary all`, then the repository's `.github/account-lane.sh`, in Debug and ReleaseFast. Replaces only `.github/lane.sh`, in the VM's copy, with a local exec. | Lima, the tree at `~/w/fix` in the VM |
 | `probes/required_steps.sh <vm>` | `test.yml`'s four Required steps as written there, each read by `account-lane.sh required`. | as above |
 | `probes/run-x86-guest.sh <label> <binary>...` | Boots an emulated x86_64 guest (QEMU, no acceleration) on Debian's amd64 cloud kernel and runs each static test binary in it as uid 1000, with `guest-init` as its init. | `qemu-system-x86`, the kernel and `busybox-static` packages for amd64 |
@@ -77,6 +78,8 @@ shell ones need bash 4 or newer.
   way the test runner prints only skipped and failed tests, the tests' own log
   lines, and each binary's totals.
 
+- `logs/proxy-v6-wildcard-6.12.115.log`: that probe, for `zl4-base` and then
+  `fix`.
 - `logs/lane-accounting-*.log`, `logs/required-steps-*.log`: the two scripts
   of those names on the three kernels, for the branch.
 

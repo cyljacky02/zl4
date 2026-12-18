@@ -1,0 +1,8 @@
+# zl4-base kernel=6.12.115+deb13.1-cloud-arm64 listener=[::]:54063
+client connected to ::1        header: TCP6 src=::1:36446 dst=:::54063
+client connected to 127.0.0.1  header: TCP6 src=::ffff:127.0.0.1:50576 dst=:::54063
+client connected to 127.0.0.2  header: TCP6 src=::ffff:127.0.0.1:38756 dst=:::54063
+# fix kernel=6.12.115+deb13.1-cloud-arm64 listener=[::]:52851
+client connected to ::1        header: TCP6 src=::1:57684 dst=::1:52851
+client connected to 127.0.0.1  header: TCP6 src=::ffff:127.0.0.1:38158 dst=::ffff:127.0.0.1:52851
+client connected to 127.0.0.2  header: TCP6 src=::ffff:127.0.0.1:51822 dst=::ffff:127.0.0.2:52851
