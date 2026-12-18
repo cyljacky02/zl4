@@ -539,6 +539,15 @@ fn validate(cfg: *Config) ParseError!void {
         return error.BadValue;
     }
     for (cfg.listeners) |*l| {
+        // Refused rather than sent wrong. The specification (2026-04-27)
+        // puts the header in front of the payload in every datagram. zl4
+        // sent it once per session, as a datagram of its own, and a receiver
+        // that follows the specification then drops every datagram.
+        if (l.proto == .udp and l.proxy_protocol != .none) {
+            var addr: [64]u8 = undefined;
+            sys.err("proxy_protocol is not supported on a UDP listener (listen udp {s}): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block", .{l.addr.str(&addr)});
+            return error.BadValue;
+        }
         if (l.recv_high < cfg.buffer_size * 2) l.recv_high = cfg.buffer_size * 2;
         if (l.retries > l.servers.len) l.retries = @intCast(l.servers.len);
     }
@@ -612,6 +621,30 @@ test "prefer without a poll is refused" {
     };
     cfg.deinit();
     return error.TestUnexpectedResult;
+}
+
+// The specification (2026-04-27) requires the PROXY header in front of the
+// payload in every datagram. zl4 used to send it once, as a datagram of its
+// own, and a receiver that follows the specification then drops everything:
+// dnsdist answered none of the queries relayed that way. Until zl4 sends the
+// specified form, the setting is refused instead of accepted and wrong.
+test "proxy_protocol on a UDP listener is refused, in either version, and `off` is not" {
+    for ([_][]const u8{ "v2", "v1", "on" }) |version| {
+        var text: [128]u8 = undefined;
+        const config = try std.mem.print(&text, "listen udp :1 {{\n proxy_protocol {s}\n server 127.0.0.1:2\n}}", .{version});
+        if (parse(std.testing.allocator, config)) |parsed| {
+            var cfg = parsed;
+            cfg.deinit();
+            return error.TestUnexpectedResult;
+        } else |e| try std.testing.expectEqual(error.BadValue, e);
+    }
+    var off = try parse(std.testing.allocator, "listen udp :1 {\n proxy_protocol off\n server 127.0.0.1:2\n}");
+    defer off.deinit();
+    try std.testing.expectEqual(ProxyProtocol.none, off.listeners[0].proxy_protocol);
+    // A TCP listener beside a UDP one keeps its header.
+    var both = try parse(std.testing.allocator, "listen tcp :1 {\n proxy_protocol v2\n server 127.0.0.1:2\n}\nlisten udp :1 {\n server 127.0.0.1:2\n}");
+    defer both.deinit();
+    try std.testing.expectEqual(ProxyProtocol.v2, both.listeners[0].proxy_protocol);
 }
 
 test "static tracking without a poll is refused" {

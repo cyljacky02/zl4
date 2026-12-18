@@ -1,0 +1,357 @@
+######## a3e0009, Debug
+GUEST kernel=6.12.122+deb13-cloud-amd64 arch=x86_64 io_uring_disabled=0 cpus=2
+== test-zc-slots-4-evidence-0
+26/162 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+33/162 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+34/162 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+35/162 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+36/162 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+37/162 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+38/162 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+39/162 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+40/162 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+41/162 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+42/162 worker.test.dispatch records notification completion and release separately...SKIP
+43/162 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+44/162 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+45/162 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+46/162 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+47/162 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+48/162 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+49/162 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+50/162 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+51/162 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+52/162 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+53/162 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+104/162 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+123/162 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+138 passed; 24 skipped; 0 failed.
+== end test-zc-slots-4-evidence-0 status=0
+== test-zc-slots-4-evidence-256
+26/165 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+123/165 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+163 passed; 2 skipped; 0 failed.
+== end test-zc-slots-4-evidence-256 status=0
+== test-zc-slots-4-slot-mask
+33/162 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+34/162 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+35/162 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+36/162 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+37/162 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+38/162 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+39/162 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+40/162 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+41/162 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+42/162 worker.test.dispatch records notification completion and release separately...SKIP
+43/162 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+44/162 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+45/162 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+46/162 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+47/162 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+48/162 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+49/162 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+50/162 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+51/162 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+52/162 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+53/162 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+104/162 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+123/162 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+139 passed; 23 skipped; 0 failed.
+== end test-zc-slots-4-slot-mask status=0
+== test-zc-slots-8-evidence-0
+26/162 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+33/162 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+34/162 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+35/162 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+36/162 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+37/162 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+38/162 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+39/162 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+40/162 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+41/162 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+42/162 worker.test.dispatch records notification completion and release separately...SKIP
+43/162 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+44/162 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+45/162 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+46/162 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+47/162 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+48/162 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+49/162 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+50/162 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+51/162 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+52/162 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+53/162 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+104/162 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+123/162 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+138 passed; 24 skipped; 0 failed.
+== end test-zc-slots-8-evidence-0 status=0
+== test-zc-slots-8-evidence-256
+26/165 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+123/165 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+163 passed; 2 skipped; 0 failed.
+== end test-zc-slots-8-evidence-256 status=0
+== test-zc-slots-8-slot-mask
+33/162 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+34/162 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+35/162 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+36/162 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+37/162 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+38/162 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+39/162 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+40/162 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+41/162 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+42/162 worker.test.dispatch records notification completion and release separately...SKIP
+43/162 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+44/162 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+45/162 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+46/162 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+47/162 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+48/162 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+49/162 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+50/162 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+51/162 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+52/162 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+53/162 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+104/162 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+123/162 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+139 passed; 23 skipped; 0 failed.
+== end test-zc-slots-8-slot-mask status=0
+GUEST_DONE
+######## branch, Debug
+GUEST kernel=6.12.122+deb13-cloud-amd64 arch=x86_64 io_uring_disabled=0 cpus=2
+== test-zc-slots-4-evidence-0
+29/173 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+149 passed; 24 skipped; 0 failed.
+== end test-zc-slots-4-evidence-0 status=0
+== test-zc-slots-4-evidence-256
+29/176 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+134/176 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+174 passed; 2 skipped; 0 failed.
+== end test-zc-slots-4-evidence-256 status=0
+== test-zc-slots-4-slot-mask
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+150 passed; 23 skipped; 0 failed.
+== end test-zc-slots-4-slot-mask status=0
+== test-zc-slots-8-evidence-0
+29/173 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+149 passed; 24 skipped; 0 failed.
+== end test-zc-slots-8-evidence-0 status=0
+== test-zc-slots-8-evidence-256
+29/176 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+134/176 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+174 passed; 2 skipped; 0 failed.
+== end test-zc-slots-8-evidence-256 status=0
+== test-zc-slots-8-slot-mask
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+150 passed; 23 skipped; 0 failed.
+== end test-zc-slots-8-slot-mask status=0
+GUEST_DONE
+######## branch, ReleaseFast
+GUEST kernel=6.12.122+deb13-cloud-amd64 arch=x86_64 io_uring_disabled=0 cpus=2
+== test-zc-slots-4-evidence-0
+29/173 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+149 passed; 24 skipped; 0 failed.
+== end test-zc-slots-4-evidence-0 status=0
+== test-zc-slots-4-evidence-256
+29/176 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+134/176 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+174 passed; 2 skipped; 0 failed.
+== end test-zc-slots-4-evidence-256 status=0
+== test-zc-slots-4-slot-mask
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+150 passed; 23 skipped; 0 failed.
+== end test-zc-slots-4-slot-mask status=0
+== test-zc-slots-8-evidence-0
+29/173 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+149 passed; 24 skipped; 0 failed.
+== end test-zc-slots-8-evidence-0 status=0
+== test-zc-slots-8-evidence-256
+29/176 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+134/176 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+174 passed; 2 skipped; 0 failed.
+== end test-zc-slots-8-evidence-256 status=0
+== test-zc-slots-8-slot-mask
+36/173 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+37/173 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+38/173 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+39/173 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+40/173 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+41/173 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+42/173 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+43/173 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+44/173 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+45/173 worker.test.dispatch records notification completion and release separately...SKIP
+46/173 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+47/173 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+48/173 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+49/173 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+50/173 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+51/173 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+52/173 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+53/173 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+54/173 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+55/173 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+56/173 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+108/173 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+134/173 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+150 passed; 23 skipped; 0 failed.
+== end test-zc-slots-8-slot-mask status=0
+GUEST_DONE

@@ -1,0 +1,13 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 arch=aarch64
+Debug worker fixtures, 4 slots: 46 tests passed in worker-4.log.
+Debug slot-use mask fixtures, 4 slots: 4 tests passed in slot-mask-4.log.
+Debug worker fixtures, 8 slots: 46 tests passed in worker-8.log.
+Debug slot-use mask fixtures, 8 slots: 4 tests passed in slot-mask-8.log.
+Debug benchmark fixtures: 41 tests passed in benchmark.log.
+Debug attempt-store fixtures: 70 tests passed in attempt-store.log.
+ReleaseFast worker fixtures, 4 slots: 46 tests passed in worker-4.log.
+ReleaseFast slot-use mask fixtures, 4 slots: 4 tests passed in slot-mask-4.log.
+ReleaseFast worker fixtures, 8 slots: 46 tests passed in worker-8.log.
+ReleaseFast slot-use mask fixtures, 8 slots: 4 tests passed in slot-mask-8.log.
+ReleaseFast benchmark fixtures: 41 tests passed in benchmark.log.
+ReleaseFast attempt-store fixtures: 70 tests passed in attempt-store.log.

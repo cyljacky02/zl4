@@ -1249,9 +1249,16 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        sys.info("worker {d}: draining {d} connections, {d} udp sessions", .{
+        sys.info("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
+        // Entries queued so far may name a listening socket: a UDP reply is
+        // sent on one. Submitted now, each takes its file while the
+        // descriptor still names that socket, and the reply goes out. Left
+        // queued past the close below, the kernel would resolve the number
+        // afterwards: refused if it is still free, and sent on whatever
+        // another thread has opened under it if it is not.
+        _ = self.ring.submit() catch {};
         for (self.listeners, 0..) |*l, i| {
             if (l.fd < 0) continue;
             // The armed multishot accept holds its own reference to the
@@ -1267,6 +1274,18 @@ pub const Worker = struct {
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
+        }
+        // UDP has nothing left to drain. A session's replies leave on its
+        // listener's socket, which is now closed, and no further request can
+        // reach it. Held open, a session relays nothing: a reply that arrived
+        // was sent on the closed descriptor, failed, and still counted as
+        // relayed, and every session kept the worker here until
+        // `drain_timeout` cut it. So the sessions close with their listener.
+        if (self.has_udp) {
+            var i: u32 = 0;
+            while (i < self.sessions.cap) : (i += 1) {
+                if (self.sessions.at(i).state == .open) udp.closeSession(self, i);
+            }
         }
         // Leaving the SO_REUSEPORT group promptly hands pending SYNs to the
         // remaining sockets in the group instead of resetting them.

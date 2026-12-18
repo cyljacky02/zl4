@@ -293,6 +293,13 @@ pub const Addr = extern struct {
         return h ^ (h >> 29);
     }
 
+    /// The wildcard, 0.0.0.0 or ::, which a listener binds to take datagrams
+    /// and connections for every address the host has.
+    pub fn isUnspecified(self: Addr) bool {
+        const n: usize = if (self.family == AF_INET) 4 else 16;
+        return std.mem.allEqual(u8, self.ip[0..n], 0);
+    }
+
     pub fn sockLen(self: Addr) linux.socklen_t {
         return if (self.family == AF_INET)
             @sizeOf(posix.sockaddr.in)
@@ -350,15 +357,17 @@ pub const Addr = extern struct {
     pub fn fromRaw(ptr: [*]const u8, len: usize) Addr {
         var out: Addr = .{};
         if (len < 8) return out;
-        const generic: *const posix.sockaddr = @ptrCast(@alignCast(ptr));
+        // `ptr` is wherever the kernel wrote the address, inside a relay
+        // buffer at any offset: nothing here may assume it is aligned.
+        const generic: *align(1) const posix.sockaddr = @ptrCast(ptr);
         if (generic.family == AF_INET) {
-            const in: *const posix.sockaddr.in = @ptrCast(@alignCast(ptr));
+            const in: *align(1) const posix.sockaddr.in = @ptrCast(ptr);
             out.family = AF_INET;
             out.port = std.mem.bigToNative(u16, in.port);
             const raw = std.mem.toBytes(in.addr); // sin_addr is network order: the bytes, not a number
             @memcpy(out.ip[0..4], &raw);
         } else if (generic.family == AF_INET6 and len >= @sizeOf(posix.sockaddr.in6)) {
-            const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(ptr));
+            const in6: *align(1) const posix.sockaddr.in6 = @ptrCast(ptr);
             out.family = AF_INET6;
             out.port = std.mem.bigToNative(u16, in6.port);
             out.ip = in6.addr;
@@ -875,6 +884,27 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "an address is read from kernel form at any offset, aligned or not" {
+    var raw: [28]u8 align(8) = undefined;
+    var room: [64]u8 align(8) = undefined;
+    for ([_][]const u8{ "192.0.2.7:5300", "[2001:db8::7]:5300" }) |text| {
+        const addr = try Addr.parse(text);
+        const len = addr.toRaw(&raw);
+        for (0..8) |offset| {
+            @memcpy(room[offset..][0..len], raw[0..len]);
+            try std.testing.expect(addr.eql(Addr.fromRaw(room[offset..].ptr, len)));
+        }
+    }
+}
+
+test "the wildcard address is recognised in both families, and nothing else is" {
+    try std.testing.expect((try Addr.parse("0.0.0.0:53")).isUnspecified());
+    try std.testing.expect((try Addr.parse("[::]:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("127.0.0.1:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("[::1]:53")).isUnspecified());
+    try std.testing.expect(!(try Addr.parse("10.0.0.0:53")).isUnspecified());
 }
 
 test "IORING_REGISTER_NAPI takes microseconds, or the kernel predates it" {

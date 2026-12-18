@@ -1,0 +1,37 @@
+zl4-base kernel=6.12.115+deb13.1-cloud-arm64 drain_timeout=4s, one live UDP session, 5 stops: min 4.041s max 4.103s exit=0
+fix kernel=6.12.115+deb13.1-cloud-arm64 drain_timeout=4s, one live UDP session, 5 stops: min 0.001s max 0.004s exit=0
+--- zl4-base at buffer_size 65k (IPv4, then IPv6); rows where all four columns read ok are left out
+# base-65k kernel=6.12.115+deb13.1-cloud-arm64 family=v4 buffer_size=66560(explicit) zl4=zl4 1.0.0-beta.1 (a3e00
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+0                 ok           ok           ok         LOST
+counters: udp_packets_up=10 udp_packets_down=4 udp_dropped=0 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaust
+udp counters: udp_sessions_active=10 udp_sessions_opened=10
+summary: not-intact requests=0 replies=1 of 5 sizes; delivered-short=0
+zl4 exit=0
+# base-65k kernel=6.12.115+deb13.1-cloud-arm64 family=v6 buffer_size=66560(explicit) zl4=zl4 1.0.0-beta.1 (a3e00
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+0                 ok           ok           ok         LOST
+counters: udp_packets_up=10 udp_packets_down=4 udp_dropped=0 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaust
+udp counters: udp_sessions_active=10 udp_sessions_opened=10
+summary: not-intact requests=0 replies=1 of 5 sizes; delivered-short=0
+zl4 exit=0
+--- fix at buffer_size 65k (IPv4, then IPv6)
+# fix-65k kernel=6.12.115+deb13.1-cloud-arm64 family=v4 buffer_size=66560(explicit) zl4=zl4 1.0.0-beta.1 (fix) -
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+counters: udp_packets_up=10 udp_packets_down=5 udp_dropped=0 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaust
+udp counters: udp_oversized=0 udp_sessions_active=10 udp_sessions_opened=10
+summary: not-intact requests=0 replies=0 of 5 sizes; delivered-short=0
+zl4 exit=0
+# fix-65k kernel=6.12.115+deb13.1-cloud-arm64 family=v6 buffer_size=66560(explicit) zl4=zl4 1.0.0-beta.1 (fix) -
+bytes     direct-req    proxy-req   direct-rep    proxy-rep
+counters: udp_packets_up=10 udp_packets_down=5 udp_dropped=0 io_errors=0 bundle_desync=0 bufs_held=0 buf_exhaust
+udp counters: udp_oversized=0 udp_sessions_active=10 udp_sessions_opened=10
+summary: not-intact requests=0 replies=0 of 5 sizes; delivered-short=0
+zl4 exit=0
+--- Debug builds, buffer_size not a multiple of four
+base-debug: buffer_size 4096: 4 of 4 requests relayed, alive after=True exit=0 panic=[]
+base-debug: buffer_size 4097: 1 of 4 requests relayed, alive after=False exit=-6 panic=['thread 16757 panic: incorrect alignment']
+base-debug: buffer_size 4098: 1 of 4 requests relayed, alive after=False exit=-6 panic=['thread 16761 panic: incorrect alignment']
+fix-debug: buffer_size 4096: 4 of 4 requests relayed, alive after=True exit=0 panic=[]
+fix-debug: buffer_size 4097: 4 of 4 requests relayed, alive after=True exit=0 panic=[]
+fix-debug: buffer_size 4098: 4 of 4 requests relayed, alive after=True exit=0 panic=[]

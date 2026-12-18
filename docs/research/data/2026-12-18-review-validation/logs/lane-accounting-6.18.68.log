@@ -1,0 +1,7 @@
+# kernel=6.18.68-061868-generic arch=aarch64 LANE_KERNEL=6.18.68 zig=0.17.0 expected-skips rows=93
+## debug: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1183/1275 tests passed (92 skipped)
+Run directly: 1275 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+## debug: account-lane.sh exit=0
+## fast: zig build test exit=0  Build Summary: 35/35 steps succeeded; 1183/1275 tests passed (92 skipped)
+Run directly: 1275 tests, 92 skips; 92 build-disabled, 0 allowed for this kernel line.
+## fast: account-lane.sh exit=0

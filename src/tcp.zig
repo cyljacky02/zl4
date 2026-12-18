@@ -378,12 +378,17 @@ fn sendProxyHeader(w: *Worker, ci: u32) bool {
     const c = w.conns.at(ci);
     const l = &w.listeners[c.lid];
     var buf: [proxyproto.MAX_LEN]u8 = undefined;
+    // The header's destination is the address the client reached. A listener
+    // bound to the wildcard has none of its own to announce (`l.local` is
+    // 0.0.0.0 or ::, which is what the backend used to be told), so the
+    // accepted socket is asked: one getsockname, on such listeners only.
+    const reached = if (l.local.isUnspecified()) sys.localAddr(c.fd_c) catch l.local else l.local;
     const hdr = proxyproto.encode(
         &buf,
         if (l.cfg.proxy_protocol == .v1) .v1 else .v2,
         .stream,
         c.peer,
-        l.local,
+        reached,
     );
     var off: usize = 0;
     while (off < hdr.len) {

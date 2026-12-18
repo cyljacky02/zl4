@@ -1,0 +1,13 @@
+zl4 1.0.0-beta.1 (fix) -Dtarget=aarch64-
+## zl4-base, listener on the wildcard
+# kernel=6.12.115+deb13.1-cloud-arm64 host addresses on veth: 10.9.0.1 (primary) 10.9.0.100 (VIP); listener=0.0.0.0:24853
+client -> 10.9.0.1    reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): received b'pong:ping'
+client -> 10.9.0.100  reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): TIMEOUT
+## fix, listener on the wildcard
+# kernel=6.12.115+deb13.1-cloud-arm64 host addresses on veth: 10.9.0.1 (primary) 10.9.0.100 (VIP); listener=0.0.0.0:24853
+client -> 10.9.0.1    reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): received b'pong:ping'
+client -> 10.9.0.100  reply source seen: 10.9.0.1:24853     connected client (dig/QUIC/most apps): TIMEOUT
+## fix, listener bound to the secondary address
+# kernel=6.12.115+deb13.1-cloud-arm64 host addresses on veth: 10.9.0.1 (primary) 10.9.0.100 (VIP); listener=10.9.0.100:24853
+client -> 10.9.0.1    reply source seen: nothing            connected client (dig/QUIC/most apps): error [Errno 111] Connection refused
+client -> 10.9.0.100  reply source seen: 10.9.0.100:24853   connected client (dig/QUIC/most apps): received b'pong:ping'

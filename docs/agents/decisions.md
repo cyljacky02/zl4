@@ -1,0 +1,29 @@
+# Standing decisions
+
+Decisions the owner has made, newest first. Check here before asking again.
+Each entry gives the date, the decision, its scope, and what would reopen it.
+
+## 2026-12-18: `proxy_protocol` is refused on a UDP listener
+
+- **Decision.** zl4 does not start when a `listen udp` block sets
+  `proxy_protocol`. It says why and exits with status 2.
+- **Why.** The specification's 2026-04-27 revision requires the header in
+  front of the payload in every datagram. zl4 sent it once per session, as a
+  datagram of its own, and dnsdist 2.0.2 then answered none of the queries
+  relayed that way
+  (`docs/research/2026-12-18-architecture-review-validation.md`).
+- **Scope.** UDP listeners only. `proxy_protocol` on a TCP listener is
+  unchanged.
+- **Reopen when** zl4 sends the specified form, the header in every datagram:
+  #150.
+
+## 2026-12-18: the review's unfixed findings are filed as issues
+
+- **Decision.** The findings of the 2026-12-18 review validation that
+  `fix/whole-datagrams-and-honest-lifecycle` does not fix are filed as GitHub
+  issues, and the branch is opened as a pull request as it stands. Merging it
+  stays the owner's step.
+- **Done.** Issues #149 to #156, and comments on #102, #131, #132 and #147.
+- **Scope.** That review and that branch. It is not a general permission to
+  file issues or open pull requests.
+- **Reopen when** a later review produces findings: ask again.

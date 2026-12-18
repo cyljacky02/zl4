@@ -12,8 +12,15 @@ const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
 const linux = sys.linux;
 
+/// How the run ended, read from the worker records before `finish` frees
+/// them: afterwards nothing else says why the workers stopped. What it means
+/// for the process's exit status is main's to decide.
 pub const Completion = struct {
     evidence_incomplete: bool = false,
+    /// Workers whose `run` returned on an unusable ring instead of draining.
+    /// Any such worker also set the stop flag, so the others drained because
+    /// of it and not because a signal asked.
+    ring_unusable: u32 = 0,
 };
 
 pub const Workers = struct {
@@ -234,6 +241,8 @@ pub const Workers = struct {
         var completion = Completion{};
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
+            // A worker that never became ready kept the default: it did not run.
+            if (t.end == .ring_unusable) completion.ring_unusable += 1;
             sys.closeFd(t.worker.wake_fd);
         }
         const allocator = self.allocator;
@@ -613,6 +622,8 @@ fn usableWorkersReleaseOwnership() !void {
     const completion = owned.finish();
     finished = true;
     try std.testing.expect(!completion.evidence_incomplete);
+    // A drained run is not a failed one.
+    try std.testing.expectEqual(@as(u32, 0), completion.ring_unusable);
     try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
@@ -708,6 +719,10 @@ fn fatalRingRetainsInFlightBacking() !void {
     owner.deinit();
     owner_released = true;
     try std.testing.expect(!completion.evidence_incomplete);
+    // The cause outlives the records `finish` freed: main turns it into a
+    // failing exit status. Until it was carried here the run ended like a
+    // requested shutdown, status 0.
+    try std.testing.expectEqual(@as(u32, 1), completion.ring_unusable);
     try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(wake_fd, linux.F.GETFD, 0)));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(ring_fd, linux.F.GETFD, 0)));
     // No dereference of the consumed owner or worker records after finish.
@@ -1000,6 +1015,74 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
 
 test "a worker out of descriptors retries accept on its tick, then accepts the connection that waited" {
     try inChild(exhaustedDescriptorsPaceAcceptByTheTick);
+}
+
+// The PROXY header tells the backend which address the client reached. A
+// listener bound to the wildcard announced its own bound address instead,
+// 0.0.0.0, whichever of the host's addresses the connection arrived on.
+fn wildcardListenerAnnouncesTheAddressReached() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // A backend that accepts, in place of the fixture's port nothing listens on.
+    const backend = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = true, .backlog = 4, .reuseport = false });
+    defer sys.closeFd(backend);
+    fixture.servers[0].addr = try sys.localAddr(backend);
+    fixture.address_lengths[0] = fixture.servers[0].addr.toSockaddr(&fixture.addresses[0]);
+    fixture.listeners[0].addr = try sys.Addr.parse("0.0.0.0:0");
+    fixture.listeners[0].proxy_protocol = .v2;
+    const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const bound = owned.threads[0].worker.listeners[0].local;
+    try std.testing.expect(bound.isUnspecified());
+
+    // Any 127/8 address is the host's: the client reaches the listener on one
+    // that is neither the wildcard nor the address the backend is on.
+    var reached = try sys.Addr.parse("127.0.0.2:0");
+    reached.port = bound.port;
+    const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
+    var open = true;
+    defer if (open) sys.closeFd(client);
+    _ = try sys.connectNow(client, reached);
+
+    var pfd = [_]linux.pollfd{.{ .fd = backend, .events = linux.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    const rc = linux.accept4(backend, null, null, linux.SOCK.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const upstream_fd: sys.fd_t = @intCast(rc);
+    defer if (open) sys.closeFd(upstream_fd);
+    // A v2 header for TCP over IPv4: 16 bytes, then source address,
+    // destination address, source port, destination port.
+    var header: [28]u8 = undefined;
+    var got: usize = 0;
+    while (got < header.len) {
+        pfd[0] = .{ .fd = upstream_fd, .events = linux.POLL.IN, .revents = 0 };
+        try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+        const n = linux.read(upstream_fd, header[got..].ptr, header.len - got);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        try std.testing.expect(n > 0);
+        got += n;
+    }
+    try std.testing.expectEqualSlices(u8, "\r\n\r\n\x00\r\nQUIT\n", header[0..12]);
+    try std.testing.expectEqual(@as(u8, 0x21), header[12]);
+    try std.testing.expectEqual(@as(u8, 0x11), header[13]);
+    try std.testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, header[14..16], .big));
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, header[20..24]);
+    try std.testing.expectEqual(bound.port, std.mem.readInt(u16, header[26..28], .big));
+
+    // Both ends gone before the stop, so the drain has nothing to wait for.
+    sys.closeFd(client);
+    sys.closeFd(upstream_fd);
+    open = false;
+    _ = owned.finish();
+    finished = true;
+}
+
+test "a wildcard listener's PROXY header names the address the client reached" {
+    try inChild(wildcardListenerAnnouncesTheAddressReached);
 }
 
 fn mappedBytes() !usize {

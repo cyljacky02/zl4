@@ -1,0 +1,18 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+ip link set lo up
+echo "GUEST kernel=$(uname -r) arch=$(uname -m) io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null) cpus=$(grep -c ^processor /proc/cpuinfo)"
+chmod 1777 /tmp
+cd /tmp
+for t in /tests/*; do
+  n=$(basename $t)
+  echo "== $n"
+  su -s /bin/sh runner -c "cd /tmp && ulimit -l && timeout -s KILL 900 $t" 2>&1
+  echo "== end $n status=$?"
+done
+echo GUEST_DONE
+poweroff -f

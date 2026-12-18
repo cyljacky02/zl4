@@ -1,0 +1,16 @@
+######## zl4-base
+# kernel=6.18.68-061868-generic receiver=dnsdist 2.0.2  zl4=zl4 1.0.0-beta.1 (a3e0009) -Dtarge
+dnsdist requires a PROXY header from 127.0.0.0/8 and answers with the client address it believes.
+UDP control, header and query in one datagram, announcing 198.51.100.7:  answer = 198.51.100.7
+UDP control, bare query with no header:                                  answer = no answer
+UDP through zl4 with proxy_protocol v2, five queries:                     answers = ['no answer', 'no answer', 'no answer', 'no answer', 'no answer']
+TCP control, header then query, announcing 198.51.100.7:                 answer = 198.51.100.7
+TCP through zl4 with proxy_protocol v2:                                   answer = 127.0.0.1
+######## fix
+# kernel=6.18.68-061868-generic receiver=dnsdist 2.0.2  zl4=zl4 1.0.0-beta.1 (fix) -Dtarget=aa
+dnsdist requires a PROXY header from 127.0.0.0/8 and answers with the client address it believes.
+UDP control, header and query in one datagram, announcing 198.51.100.7:  answer = 198.51.100.7
+UDP control, bare query with no header:                                  answer = no answer
+UDP through zl4 with proxy_protocol v2:                                   zl4 refuses to start: [error] proxy_protocol is not supported on a UDP listener (listen udp 127.0.0.1:24972): the specification requ
+TCP control, header then query, announcing 198.51.100.7:                 answer = 198.51.100.7
+TCP through zl4 with proxy_protocol v2:                                   answer = 127.0.0.1

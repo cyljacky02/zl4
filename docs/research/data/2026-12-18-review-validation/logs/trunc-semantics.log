@@ -1,0 +1,75 @@
+# kernel 6.12.115+deb13.1-cloud-arm64, provided buffers of 64 bytes
+control: RECV, flags 0 (today)
+  sent  10: res=  10 buffer= 0 more=1
+  sent  63: res=  63 buffer= 1 more=1
+  sent  64: res=  64 buffer= 2 more=1
+  sent  65: res=  64 buffer= 3 more=1  -> indistinguishable from a 64-byte datagram
+  sent 200: res=  64 buffer= 4 more=1  -> indistinguishable from a 64-byte datagram
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer= 5 more=1
+A: RECV + MSG_TRUNC
+  sent  10: res=  10 buffer= 6 more=1
+  sent  63: res=  63 buffer= 7 more=1
+  sent  64: res=  64 buffer= 8 more=1
+  sent  65: res=  65 buffer= 9 more=1  -> truncation visible: res > 64
+  sent 200: res= 200 buffer=10 more=1  -> truncation visible: res > 64
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer=11 more=1
+B: RECVMSG multishot, namelen 0
+  sent  10: res=  26 buffer=12 more=1  hdr: payloadlen=10 flags=0
+  sent  63: res=  64 buffer=13 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  64: res=  64 buffer=14 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  65: res=  64 buffer=15 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent 200: res=  64 buffer= 0 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent   0: res=  16 buffer= 1 more=0  hdr: payloadlen=0 flags=0
+  sent   5: res=  21 buffer= 2 more=1  hdr: payloadlen=5 flags=0
+# kernel 6.18.68-061868-generic, provided buffers of 64 bytes
+control: RECV, flags 0 (today)
+  sent  10: res=  10 buffer= 0 more=1
+  sent  63: res=  63 buffer= 1 more=1
+  sent  64: res=  64 buffer= 2 more=1
+  sent  65: res=  64 buffer= 3 more=1  -> indistinguishable from a 64-byte datagram
+  sent 200: res=  64 buffer= 4 more=1  -> indistinguishable from a 64-byte datagram
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer= 5 more=1
+A: RECV + MSG_TRUNC
+  sent  10: res=  10 buffer= 6 more=1
+  sent  63: res=  63 buffer= 7 more=1
+  sent  64: res=  64 buffer= 8 more=1
+  sent  65: res=  65 buffer= 9 more=1  -> truncation visible: res > 64
+  sent 200: res= 200 buffer=10 more=1  -> truncation visible: res > 64
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer=11 more=1
+B: RECVMSG multishot, namelen 0
+  sent  10: res=  26 buffer=12 more=1  hdr: payloadlen=10 flags=0
+  sent  63: res=  64 buffer=13 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  64: res=  64 buffer=14 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  65: res=  64 buffer=15 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent 200: res=  64 buffer= 0 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent   0: res=  16 buffer= 1 more=0  hdr: payloadlen=0 flags=0
+  sent   5: res=  21 buffer= 2 more=1  hdr: payloadlen=5 flags=0
+# kernel 7.0.0-38-generic, provided buffers of 64 bytes
+control: RECV, flags 0 (today)
+  sent  10: res=  10 buffer= 0 more=1
+  sent  63: res=  63 buffer= 1 more=1
+  sent  64: res=  64 buffer= 2 more=1
+  sent  65: res=  64 buffer= 3 more=1  -> indistinguishable from a 64-byte datagram
+  sent 200: res=  64 buffer= 4 more=1  -> indistinguishable from a 64-byte datagram
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer= 5 more=1
+A: RECV + MSG_TRUNC
+  sent  10: res=  10 buffer= 6 more=1
+  sent  63: res=  63 buffer= 7 more=1
+  sent  64: res=  64 buffer= 8 more=1
+  sent  65: res=  65 buffer= 9 more=1  -> truncation visible: res > 64
+  sent 200: res= 200 buffer=10 more=1  -> truncation visible: res > 64
+  sent   0: res=   0 buffer=-1 more=0
+  sent   5: res=   5 buffer=11 more=1
+B: RECVMSG multishot, namelen 0
+  sent  10: res=  26 buffer=12 more=1  hdr: payloadlen=10 flags=0
+  sent  63: res=  64 buffer=13 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  64: res=  64 buffer=14 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent  65: res=  64 buffer=15 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent 200: res=  64 buffer= 0 more=1  hdr: payloadlen=48 flags=0x20 (MSG_TRUNC)
+  sent   0: res=  16 buffer= 1 more=0  hdr: payloadlen=0 flags=0
+  sent   5: res=  21 buffer= 2 more=1  hdr: payloadlen=5 flags=0
