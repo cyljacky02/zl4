@@ -378,6 +378,16 @@ healthy set, zl4 closes that session and opens one on a backend that is up
 with state at the backend starts again there. While every backend is down
 nothing is moved.
 
+A `health_send` probe is one more datagram to its backend, and a backend
+with more than it can serve drops probes with the rest. `health_fall` of them
+in a row mark it DOWN though it is alive, and its flows move. Where another
+backend has room, that is what you want: 92% of datagrams answered against
+63% in one measured case. Where every backend is overloaded, the flows go
+from one to the next every few seconds and fewer datagrams are answered than
+if they had stayed: about a third against two thirds, with two backends. And
+when the load is back to normal the flows stay where the last move left them
+until they end. ADR-0029 has the figures.
+
 ### Timers
 
 A lazy hashed timing wheel. Objects are inserted once and only touched again

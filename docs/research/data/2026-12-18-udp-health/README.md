@@ -88,15 +88,75 @@ passed while rerunning test binaries from a cache that older builds had used
 collected at all until `a54acd9` listed the file in `src/main.zig`. Both
 showed only when the tests were looked for by name.
 
+## A wrong DOWN under overload
+
+`udp_overload.py`, floor kernel, `9bbc685` against two throwaway variants of
+it: `nomove`, in which sessions never leave a DOWN backend (`mutate.py
+move`), and `onemove`, in which a session moves at most once
+(`onemove_patch.py`). Two backends, each a process that serves a set number
+of datagrams a second from a small receive buffer; 100 established flows
+sending 400 datagrams a second in all; `health_send`, `health_interval 1s`,
+`health_fall 3`. 15 s at capacity 450 each, 60 s of overload, 45 s at 450
+each again. Datagrams answered, and where the flows were at the end:
+
+| Overload | Build | Overload | After it | Flows on 1 / 2 at the end | DOWN / UP lines | Sessions moved |
+|---|---|---|---|---|---|---|
+| Backend 2 at 60, backend 1 at 450 | `9bbc685` | 92% | 94% | 100 / 0 | 1 / 1 | 50 |
+| | `nomove` | 63% | 100% | 50 / 50 | 1 / 1 | 0 |
+| | `onemove` | 93% | 91% | 100 / 0 | 1 / 1 | 50 |
+| Both at 150 | `9bbc685` | 43%: 66% for 15 s, then about 33% | 94% | 100 / 0 | 6 / 6 | 550 |
+| | `9bbc685`, second run | 62%: 66% for 50 s, then 49% and 33% | 85% | 100 / 0 | 3 / 3 | 250 |
+| | `nomove` | 66% | 100% | 50 / 50 | 1 / 1 | 0 |
+| | `onemove` | 59% | 100% | 50 / 50 | 8 / 8 | 100 |
+| | `onemove`, second run | 63% | 100% | 50 / 50 | 8 / 8 | 100 |
+
+Logs: `floor-6.12.115-overload.log`, `-overload-onemove.log`,
+`-overload-repeat.log`. How to read them:
+
+- A backend set to 450 served about 380 a second and one set to 150 about
+  130: the sleep per datagram costs more than its nominal time. So "after it"
+  is under 100% wherever all 100 flows (400 a second) sit on one backend. The
+  split of the flows is the proxy's doing; that percentage is the harness's.
+- With both overloaded, nothing happens until the first wrong DOWN, and when
+  that comes is chance. From then on `9bbc685` has every flow on one backend
+  at a time and answers a third.
+- One run per row. Two backends, one worker, loopback.
+
+## The relay rate
+
+The change adds a check to every client datagram relayed: is the session's
+backend still in the healthy set. `udp_rate.sh` of the 2026-12-18 review
+validation, six alternating rounds of 5 s, one worker, loopback
+(`floor-6.12.115-udp-rate.log`), in replies per zl4 CPU-second: `77d1c36`
+257k to 328k, mean 310k; `9bbc685` 261k to 351k, mean 311k. The rounds of the
+two builds overlap entirely, so this rig cannot show a difference in either
+direction; it is a sanity check, not a benchmark.
+
+## x86_64
+
+The test suites ran on x86_64 in GitHub Actions, run 50330250422 of
+`test.yml` on `8b7c5a4`: `logs/actions-50330250422-x86_64.txt`. All six
+lanes passed: the runner's kernel (7.0.0, azure and aws), 6.12.115 and
+6.18.60 in KVM guests, Debug and ReleaseFast. Each ran 1,335 tests with 0
+failed, 0 leaked and 0 unrecognised, and its skips (98 on 6.12, 92 on the
+others) were the expected set. The nine tests this change adds are 54 OK of
+54 rows in every lane's `results.tsv`. That file is in the lane's artifact;
+a job's console log names no test. `8b7c5a4` differs from `9bbc685`, the
+commit the VMs ran, in `docs/` only (`git diff --name-only 9bbc685 8b7c5a4`:
+20 files, all under `docs/`).
+
 ## Not tested
 
-- x86_64, and any kernel but these two. One early pass of the loopback
-  cases on 6.8.0-117 (below the floor) agreed with the floor and is not kept
-  here. On the recommended kernel the `base` build, the TCP comparison, the
-  four-worker flows and the check-form comparison were not run.
+- The probes on x86_64: only the test suites ran there. And any kernel but
+  the two above for the probes. One early pass of the loopback cases on
+  6.8.0-117 (below the floor) agreed with the floor and is not kept here. On
+  the recommended kernel the `base` build, the TCP comparison, the
+  four-worker flows, the check-form comparison and the overload cases were
+  not run.
+- Overload with more than two backends, with a higher `health_fall`, or with
+  a real server in place of the harness.
 - A physical NIC or a routed network. The veth pair stands in for one: its
   ICMP limiter is the kernel's default (`icmp_ratelimit` 1000 ms).
-- GitHub Actions. `test.yml` was not dispatched.
 - A refusal carried by a receive completion, and every refusal other than
   ECONNREFUSED, have no unit test of the completion path: `isRefusal` is
   tested as a function, and the matrix covers them on the real binary
@@ -123,5 +183,6 @@ where they reject.
 | `probes/tcp_health_probe.py <zl4>` | A TCP listener's health check, to compare the two builds. | |
 | `probes/check_default_timings.py <zl4> [pace] [both]` | The check form at default health timings: flows lost in 30 s after a server's UDP port closes, with its TCP port up or closed with it. `nopassive_patch.py` makes the throwaway variant it is compared with. | |
 | `probes/checker_cap_probe.py` | A reviewer's probe. Its `cap_trial` puts 255 and then 256 check targets that never answer ahead of one that does, and counts the connections the last one gets: `logs/floor-6.12.115-fix-probe-cap.log`, 7 and then 0. That is the checker's 256-probe cutoff, older than this change and not part of it. It ran from the reviewer's working copy; the file is the same. | root |
-| `probes/mutate.py <copy of udp.zig> move\|send` | Undoes one part of the change in a copy, to show that the relay test for it fails. | |
+| `probes/mutate.py <copy of udp.zig> move\|send` | Undoes one part of the change in a copy, to show that the relay test for it fails. `move` also makes the `nomove` build of the overload cases. | |
+| `probes/udp_overload.py <zl4> one\|all` | A wrong DOWN under overload: datagrams answered, where the flows are, and the health lines, through 15 s of normal load, 60 s of overload and 45 s after it. `onemove_patch.py` makes the `onemove` build; `floor_overload.sh` is the order of the runs. | |
 | `probes/floor_fix.sh`, `floor_lane.sh`, `floor_extra.sh`, `floor_check_form.sh` | The order the runs were made in, by `floor.sh` (`ZL4_VM`, `LOGPFX` and `LANE` choose the machine, the log names and the kernel line). Paths are the machine's own. | |

@@ -143,11 +143,48 @@ within 1 s (before: 6). After the backend went silent, 0 were at 1 s and 100
 of 100 by 5 s in every run made, once two probes a second apart had gone
 unanswered (before: 0 at 20 s).
 
-**The cost, accepted:** a wrong DOWN now costs live flows their backend, and
-a protocol with state there starts again on another. There is no knob. One
-way to a wrong DOWN is new with `health_send`: a backend that is dropping
-datagrams under load can drop `health_fall` probes in a row, and its flows
-then land on the others. Not measured here.
+**The cost of a wrong DOWN, measured.** A wrong DOWN costs live flows their
+backend, and a protocol with state there starts again on another. There is no
+knob. One way to a wrong DOWN is new with `health_send`: a backend that has
+more datagrams than it can serve drops probes with the rest, and
+`health_fall` of them in a row mark it DOWN though it is alive.
+
+Two backends, 100 established flows sending 400 datagrams a second in all,
+`health_interval 1s`, `health_fall 3`, and 60 s of overload
+(`udp_overload.py`). Datagrams answered:
+
+| During the overload | Sessions move (this change) | Sessions stay (a throwaway build) |
+|---|---|---|
+| One backend can serve under a third of its share; the other has room | 92% | 63% |
+| Both overloaded: together they can serve about two thirds of the load | 66% until the first wrong DOWN, about 33% after it | 66% throughout |
+| Where the 100 flows are once the overload has ended | all on one backend, in every run | 50 and 50 |
+
+- With room elsewhere, moving is what an operator wants.
+- With every backend overloaded, the first wrong DOWN puts every flow on the
+  other backend. That one then fails its probes, while the first, now idle,
+  passes them and comes back, and the flows go from one to the other every
+  few seconds: each moved five or six times in 45 s in one run. At any moment
+  one backend is serving them all. When the first wrong DOWN comes is chance,
+  after 15 s of overload in one run and 50 s in another, so the 60 s averaged
+  43% and 62%.
+- When the overload ends, both backends pass their probes and are UP within
+  seconds. The flows do not go back: they stay where the last move left them
+  until they end, because nothing rebalances an established flow.
+
+A second throwaway build, in which a session moves at most once in its life,
+was run as a diagnostic. It kept the gain in the first row (93%). In the
+second the flows changed places once and then stayed: 59% and 63% over the 60
+s in two runs, ending 50 and 50. It gives up moving a flow whose second
+backend then dies. It is not adopted: whether to bound the move, and how, is
+open.
+
+Single runs unless two figures are given. Each backend is a process that
+sleeps for every datagram it serves, which comes out about 15% under the
+capacity it is set to.
+
+The owner accepted this cost on 2026-12-18 before it was measured
+(`docs/agents/decisions.md`), and asked for the measurement before merging.
+With these figures it is in front of the owner again.
 
 ## What an existing configuration sees
 

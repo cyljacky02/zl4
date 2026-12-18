@@ -3,6 +3,23 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-18: UDP idle semantics are not changed for one-way protocols; #162 waits for its validation
+
+- **Decision.** What "idle" means for a UDP session is not changed in the
+  pull request for #156 (#162): a legitimate one-way protocol may never
+  produce a backend response. The gap it leaves, a session to a backend that
+  never answers living as long as its client sends, is filed on its own as
+  #163.
+- **Also decided.** #162 is not merged and #156 is not closed until the
+  owner has seen: the overload experiment (a wrong DOWN's effect on
+  established flows, and recovery), x86_64 and GitHub Actions receipts, and
+  that the pull request's head differs from the tested commit in no runtime
+  change. The follow-ups #158 to #161 stay out of #162 unless testing finds a
+  defect that blocks the merge.
+- **Scope.** #162 and #163.
+- **Reopen when** the owner has decided on the overload result
+  (ADR-0029, "The cost of a wrong DOWN, measured").
+
 ## 2026-12-18: `health on` on a UDP listener must name its check, and a DOWN backend loses its flows
 
 - **Decision.** The owner accepted both recommendations of ADR-0029 as
