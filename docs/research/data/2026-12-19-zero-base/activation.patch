@@ -1,0 +1,21 @@
+--- a/src/workers.zig
++++ b/src/workers.zig
+@@ -38,2 +38,4 @@
+         worker: wrk.Worker,
++        // Diagnostic only. No worker enters run() before launch succeeds.
++        allow: std.atomic.Value(bool) = .init(false),
+         thread: std.Thread = undefined,
+@@ -69,2 +71,3 @@
+         try self.launch();
++        for (self.threads[0..self.started]) |*t| t.allow.store(true, .release);
+         return self;
+@@ -276,2 +279,9 @@
+     w.ready.store(1, .release);
++    while (!t.allow.load(.acquire)) {
++        if (w.shared.stop.load(.acquire)) {
++            w.deinit();
++            return;
++        }
++        sys.sleepMs(1);
++    }
+     t.end = w.run();

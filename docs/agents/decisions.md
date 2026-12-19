@@ -3,6 +3,16 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-19: design from zero installed base
+
+- **Decision.** The owner confirms there are no production users. For the
+  architecture proposal, challenge existing assumptions and ADRs, including
+  dropping older kernels or replacing the implementation entirely. Backward
+  compatibility is not a design requirement for this evaluation.
+- **Scope.** Design alternatives only. This does not select a replacement
+  kernel policy, approve a rewrite or change a release or issue decision.
+- **Reopen when** a deployment or compatibility commitment needs preserving.
+
 ## 2026-12-18: `proxy_protocol` is refused on a UDP listener
 
 - **Decision.** zl4 does not start when a `listen udp` block sets

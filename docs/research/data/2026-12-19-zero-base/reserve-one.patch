@@ -1,0 +1,12 @@
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -367,7 +367,8 @@
+ /// `bid`, or an empty datagram when there is no buffer (`NILB`).
+ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
+     const s = w.sessions.at(si);
+-    if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
++    // Diagnostic only: don't let UDP replies retain the last worker buffer.
++    if (s.state != .open or s.inflight >= MAX_INFLIGHT or (bid != NILB and w.br.available() <= 1)) {
+         w.stats.udp_dropped.inc();
+         if (bid != NILB) dropBuffer(w, bid);
+         return;
