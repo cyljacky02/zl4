@@ -231,11 +231,16 @@ for lane in ('floor', 'next'):
         order = r['receipt_order']
         assert len(order) == len({tuple(p) for p in order}) == r['final']['udp_packets_down']
         assert all(g in (0, 1) and 0 <= i < 48 for g, i in order)
+        # Tags identify batches. Only a move changes the session between them.
+        assert Counter(g for g, _ in order) == {0: 48, 1: 48 if r['mode'] == 'move' else 26}
         first_new = next(idx for idx, (g, _) in enumerate(order) if g == 1)
         old_after = sum(g == 0 for g, _ in order[first_new + 1:])
         assert old_after == r['old_after_first_new'] == 39
         assert r['before_held'] >= 30 and r['prior_received'] == 8
         assert r['sample']['udp_sessions_active'] == r['final']['udp_sessions_active'] == 1
+        for key in ('udp_sessions_opened', 'udp_sessions_moved', 'udp_packets_down', 'udp_dropped'):
+            assert r['sample'][key] == r['final'][key]
+        assert r['sample']['udp_packets_up'] == r['final']['udp_packets_up'] == 2
         assert r['final']['bufs_held'] == 0
         assert all(r['final'][k] == 0 for k in ('io_errors', 'sq_full', 'cq_overflow', 'udp_refused', 'buf_exhausted'))
         if r['mode'] == 'stay':
@@ -246,8 +251,8 @@ for lane in ('floor', 'next'):
             assert r['sample']['bufs_held'] == 86 and r['final']['udp_dropped'] == 0
             assert r['final']['udp_packets_down'] == 96 and r['final']['udp_sessions_moved'] == 1
             assert r['final']['udp_sessions_opened'] == 2
-            assert sum(g == 0 for g, _ in order) == 48 and sum(g == 1 for g, _ in order) == 48
-print('follow-up overlap: stay 64 held / 22 shed, move 86 held / 0 shed / 39 old-after-new (both kernels, bound+wild)')
+print('follow-up overlap: stay 64 held / 22 shed, move 86 held / 0 shed; '
+      '39 first-batch replies after second batch began arriving in BOTH modes (both kernels, bound+wild)')
 
 fair_done = Counter()
 fair_seen = Counter()

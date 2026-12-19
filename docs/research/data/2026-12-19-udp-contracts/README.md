@@ -32,7 +32,7 @@ Use a fresh directory and a clone with all four objects (fetch the PR heads by n
 
 ```bash
 set -euo pipefail
-for x in 77d1c36 293dd2f 91636a3 trial progress joint barrier/candidate fault; do
+for x in 77d1c36 293dd2f 91636a3 trial progress joint barrier/candidate fault lifo fifo; do
   id=$x
   case $x in fault) id=293dd2f-fault;; progress) id=293dd2f-single-wake;; joint) id=joint-trial;; barrier/candidate) id=293dd2f-listener-only;; esac
   (cd "$x"; zig build --release -Dcommit="$id"; sha256sum zig-out/bin/zl4)
@@ -85,8 +85,26 @@ mkdir next; cp balanced.jsonl next/; python3 analyse_balanced.py
 
 Added after the initial archive to isolate four narrower questions on the same two arm64 guests (`6.12.115+deb13.1-cloud-arm64` and `6.18.68-061868-generic`). All diagnostic patches remain throwaway inputs, not production fixes.
 
-- **`build-{floor,next}.log`**: release builds (`zig build --release -Dcommit="$target"`) for `91636a3`, `293dd2f`, `lifo` (`293dd2f` + `single-wake.patch`), and `fifo` (`293dd2f` + `single-wake.patch` + `follow-up/fifo.patch`), plus SHA-256 digests of `zig-out/bin/zl4`, `src/worker.zig`, and `src/rearm.zig`. `91636a3` and `293dd2f` match `logs/binaries-{floor,next}.txt` identically. `lifo` differs from `progress` only in `-Dcommit` string.
+`prepare.sh` stages the four drivers under `follow-up/` and creates separate `lifo` and `fifo` trees. From the prepared directory, after the build loop above, run the following once per guest. Capture output separately from the archived logs. `--reverse` changes the worker order only in combination with `--local`.
+
+```bash
+bin=./91636a3/zig-out/bin/zl4
+lo follow-up/second.py "$bin"
+lo follow-up/local.py "$bin" --local
+lo follow-up/local.py "$bin" --local --reverse
+for mode in stay move; do
+  ns follow-up/overlap.py "$bin" bound "$mode"
+  ns follow-up/overlap.py ./joint/zig-out/bin/zl4 wild "$mode"
+done
+for x in 293dd2f lifo fifo fifo lifo; do
+  for first in short long; do
+    ns follow-up/fair.py "./$x/zig-out/bin/zl4" "$first"
+  done
+done
+```
+
+- **`build-{floor,next}.log`**: release builds (`zig build --release -Dcommit="$x"`) for `91636a3`, `293dd2f`, `lifo` (`293dd2f` + `single-wake.patch`), and `fifo` (`293dd2f` + `single-wake.patch` + `follow-up/fifo.patch`), plus SHA-256 digests of `zig-out/bin/zl4`, `src/worker.zig`, and `src/rearm.zig`. `91636a3` and `293dd2f` match `logs/binaries-{floor,next}.txt` identically. `lifo` differs from `progress` only in `-Dcommit` string.
 - **`second.py`, `second-{floor,next}.log`**: `lo follow-up/second.py ./91636a3/zig-out/bin/zl4`. Unmodified PR 162 with native UDP `health_send` only (no TCP `check=`, no SIGSTOP, default `idle_timeout`), one worker, two sequential genuine backend silences (`0` then `1`) with recovery between them, at `(live, spare)` = `(16, 1)`, `(16, 0)`, `(128, 0)`, `(128, 1)`. Across both kernels: 8/8 full-pool first post-DOWN datagrams lost (`udp_sessions_moved=1`, `udp_dropped=1`, `conns_rejected=1`, `udp_sessions_opened=0`, `udp_packets_up=0`, `udp_sessions_active=-1`), 0/8 lost with one spare; every retry reached the live peer.
 - **`local.py`, `local-{floor,next}.log`, `reverse-{floor,next}.log`**: `lo follow-up/local.py ./91636a3/zig-out/bin/zl4 --local` (and with `--reverse`). Two workers, `max_conns 32` (`perWorkerCap` = 16 per worker), native UDP `health_send`, six runs per kernel per order (24 pairs total). Reads `/proc/<pid>/fdinfo` pending `RECV` (`op=27`) counts on each worker's `io_uring` fd to stop as soon as one worker reaches 16 while the process still has 1–11 spare slots (median 5). Tests the nonfull worker then the full worker (`local`), and the reverse order (`reverse`), on the same PID after one `DOWN`. Across both orders and both kernels: 24/24 full-worker misses and 24/24 nonfull-worker deliveries; `udp_sessions_moved=1` every time.
-- **`overlap.py`, `overlap-{floor,next}.log`**: `ns follow-up/overlap.py <binary> bound|wild move|stay` using unmodified `91636a3` for `bound` (`10.59.0.40:27910`) and `joint` for `wild` (`0.0.0.0:27910`). One worker, one logical client/VIP, `sndbuf 1`, `buffers 256`, `256 kbit/s` TBF on the client veth (`0` qdisc drops). Sends 48 × 1,200-byte replies on generation 0, waits for `DOWN` (in `move`) or equivalent delay (in `stay`), sends a second request creating generation 1, then sends 48 × 1,200-byte replies on generation 1. On both kernels and both `bound` and `wild`: `stay` capped at 64 held buffers (74 accepted, 22 shed), while `move` held 86 buffers simultaneously with `udp_sessions_active=1` (96 accepted, 0 shed) and delivered 39 generation-0 replies after the first generation-1 reply. Demonstrates that `MAX_INFLIGHT` (64) bounds each session generation, not the logical flow.
-- **`fair.py`, `fifo.patch`, `fair-{floor,next}.log`**: `ns follow-up/fair.py ./<build>/zig-out/bin/zl4 short|long` on `293dd2f`, `lifo`, and `fifo`. One worker, 64 buffers, 100 ms tick, `idle_timeout 0`, slow path holding 61/64 buffers (3 free), no SIGSTOP, competing listeners with 6 (`short`) vs 150 (`long`) datagrams plus a live control listener. Each build runs both park orders (`short` first vs `long` first; `lifo` and `fifo` repeat each order twice per kernel). `293dd2f` stalled both at 3/3 (0/4 short complete). `lifo` left `short` at 3/6 at ~562–571 ms whenever `short` parked first (0/4 complete, `long` drained 18) and completed 4/4 when `long` parked first (`short_complete_ms` 83.97–96.26). `fifo` completed 8/8 in both orders (`short_complete_ms` 81.92–96.91 when first, 191.03–209.62 when second). `fifo.patch` uses a linear tail walk and is strictly diagnostic; production needs an O(1) FIFO queue with O(1) unlink on retire.
+- **`overlap.py`, `overlap-{floor,next}.log`**: `ns follow-up/overlap.py <binary> bound|wild move|stay` using unmodified `91636a3` for `bound` (`10.59.0.40:27910`) and `joint` for `wild` (`0.0.0.0:27910`). One worker, one logical client/VIP, `sndbuf 1`, `buffers 256`, `256 kbit/s` TBF on the client veth (`0` qdisc drops). Sends two batches of 48 × 1,200-byte replies separated by a second request, after `DOWN` (`move`) or a comparable delay (`stay`). Only `move` changes backend and upstream socket. On both kernels and both `bound` and `wild`, `stay` sampled 64 held buffers (74 accepted, 22 shed), while `move` sampled 86 with `udp_sessions_active=1` (96 accepted, 0 shed). `MAX_INFLIGHT` (64) bounds each session generation, not the logical flow. In **both** modes 39 first-batch replies arrived after the first second-batch reply. The batch labels in `receipt_order` identify different generations only in `move`; reordering alone does not identify a migration.
+- **`fair.py`, `fifo.patch`, `fair-{floor,next}.log`**: `ns follow-up/fair.py ./<build>/zig-out/bin/zl4 short|long` on `293dd2f`, `lifo`, and `fifo`. One worker, 64 buffers, 100 ms tick, `idle_timeout 0`, slow path holding 61/64 buffers (3 free), no SIGSTOP, competing listeners with 6 (`short`) vs 150 (`long`) datagrams plus a live control listener. Each build runs both park orders (`short` first vs `long` first; `lifo` and `fifo` repeat each order twice per kernel). `293dd2f` forwarded only 3/6 short and 3/150 long before relief (0/4 short complete). `lifo` left `short` at 3/6 at ~562–571 ms whenever `short` parked first (0/4 complete, `long` drained 18) and completed 4/4 when `long` parked first (`short_complete_ms` 83.97–96.26). `fifo` completed 8/8 in both orders (`short_complete_ms` 81.92–96.91 when first, 191.03–209.62 when second). `fifo.patch` uses a linear tail walk and is strictly diagnostic; production needs an O(1) FIFO queue with O(1) unlink on retire.
