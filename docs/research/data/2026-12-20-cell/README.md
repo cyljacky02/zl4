@@ -1,6 +1,6 @@
 # Cell lab: reproduction and scope
 
-[Design and decisions](../../2026-12-20-first-principles-l4.md) · [papers](../../2026-12-20-systems-papers.md). One arm64 Linux `6.18.68-061868-generic` guest, Zig 0.17.0, Python 3.14.4. Native release processes unless noted. [Identity](build.log) · [guest and final driver hashes](guest.log). No binaries, privileged host changes, rented equipment or production claims. Six experimental patches against main, **not a stack or shipping fixes**. They are constrained to the fixtures; they were not put through the product suite. No Issue 77 work.
+[Design and decisions](../../2026-12-20-first-principles-l4.md) · [papers](../../2026-12-20-systems-papers.md). One arm64 Linux `6.18.68-061868-generic` guest, Zig 0.17.0, Python 3.14.4. Native release processes unless noted. [Identity](build.log) · [guest and final driver hashes](guest.log). No binaries, privileged host changes, rented equipment or production claims. Six experimental patches against main plus a later independent diagnostic against #162, **not a stack or shipping fixes**. They are constrained to the fixtures; they were not put through the product suite. No Issue 77 work.
 
 ## Check the historical record
 
@@ -10,7 +10,7 @@ shasum -a 256 -c SHA256SUMS
 python3 -B derive.py
 ```
 
-`derive.py` checks internal consistency including known failures, not readiness to ship. Some scripts report unexpected outcomes with exit zero; inspect the rows. The 154 JSON rows include individual reply sizes and controls, not 154 independent experiments. Numbers of requests are not numbers of independent trials. Match kernel, configuration, offered traffic, ordering and binary, not just process name. No inferred production incidence or latency percentiles from individual sparse probes.
+`derive.py` checks internal consistency including known failures, not readiness to ship. Some scripts report unexpected outcomes with exit zero; inspect the rows. The 186 JSON rows include individual reply sizes and controls, not 186 independent experiments. Numbers of requests are not numbers of independent trials. Match kernel, configuration, offered traffic, ordering and binary, not just process name. No inferred production incidence or latency percentiles from individual sparse probes.
 
 ## Prepare
 
@@ -20,7 +20,7 @@ Use Bash, Git and `patch` in a checkout containing `77d1c36fa171df031169a385d0b8
 bash docs/research/data/2026-12-20-cell/prepare.sh /tmp/new-cell-lab
 ```
 
-This reconstructs and verifies the recorded Zig source hashes. Copy that directory into a disposable, trusted Linux VM supporting io_uring, namespaces, iproute2 with TBF, nftables and util-linux. Work only inside the VM, from the prepared directory. Require non-root user with passwordless sudo for namespace setup, hard nofile ≥65536, four vCPUs with IDs 1 and 2 available. Ubuntu arm64 packages were downloaded using the VM's configured APT indexes and extracted locally, **not installed**. If the exact versions are gone, a replacement is a different run. Compare package and executable digests with `build.log` before attributing outcomes to the same builds.
+This reconstructs and verifies the recorded Zig source hashes, including the separate #162 `rotating` diagnostic. Copy that directory into a disposable, trusted Linux VM supporting io_uring, namespaces, iproute2 with TBF, nftables and util-linux. Work only inside the VM, from the prepared directory. Require non-root user with passwordless sudo for namespace setup, hard nofile ≥65536, four vCPUs with IDs 1 and 2 available. Ubuntu arm64 packages were downloaded using the VM's configured APT indexes and extracted locally, **not installed**. If the exact versions are gone, a replacement is a different run. Compare package and executable digests with `build.log` before attributing outcomes to the same builds.
 
 ```bash
 set -euo pipefail
@@ -29,7 +29,7 @@ apt-get download nginx=1.28.3-2ubuntu1.16 libnginx-mod-stream=1.28.3-2ubuntu1.16
 mkdir pkg
 for d in *.deb; do dpkg-deb -x "$d" pkg; done
 sha256sum *.deb pkg/usr/sbin/nginx pkg/usr/lib/nginx/modules/ngx_stream_module.so
-for x in 77d1c36 91636a3 checked groups budget total compact packed; do
+for x in 77d1c36 91636a3 checked groups budget total compact packed rotating; do
   (cd "$x"; zig build --release -Dcommit="$x")
   sha256sum "$x/zig-out/bin/zl4"
 done
@@ -57,5 +57,15 @@ Review the code first. The replay uses isolated network namespaces for each invo
 | `timing` | At 323, request `sndbuf 262144` on the two busy listeners (zl4 also applies the setting to upstream sockets), then default. Separate order main, packed, NGINX, NGINX, packed, main. `by_ms` counts observations by wall time from burst start, not protocol-specific deadlines or post-hoc throughput percentiles. Read time includes harness delay. No inference of effective socket allocation from requested size. |
 
 `isolation.py` evolved by adding independent profiles (`--two`, `--large`, NGINX, `--stock-send`, longer bursts, `--tune`, and `by_ms`). Earlier rows retain the smaller output schemas. The archived checks use only fields in the actual logs. The qdisc, default socket and client counts all matter. The pressure probes are finite conditional outcomes, not an unbiased sweep.
+
+## Follow-up: health competes for the same return-path capacity
+
+`freshness.py`, `freshness.sh`, `health.log`, `rotating.patch`. New .68 boot; native #162 SHA matches `build.log`. In **each row** a fresh private namespace, non-root proxy, one worker, 31 established UDP bindings, `max_conns 128`, 250 ms probe interval, 90 ms probe timeout, fall/rise 2. Two backends receive and identify both application payloads and health datagrams. A always replies. B starts healthy, stops replying but keeps recording, then recovers. Test both server declaration orders. The listener has ample object capacity. Hold unrelated ports explicitly to leave room for 31 bindings plus the stated headroom (before probes). Use either 36 automatic ports or the guest's real 28,232 port range; the latter has many unrelated test sockets, **not** 28k clients in this experiment. All test client/server ports are outside that range.
+
+After both peers see at least two warm-up checks and all 31 clients receive their echoes, sample a healthy window and then 1.6 s of B silence. Record probe counts at each backend. Send a tagged datagram on an established B binding immediately after observing the next B probe (A if B was not probed), or after waiting 135 ms. `issued_ms` measures that interval in the observer, not scheduler time. Observe the first request separately (240 ms receive window). Release up to four unrelated sockets while B stays silent, allow another 1.3 s, send a distinct tag on the same client and observe again. Only then restore B and check the UP transition. `during`/`after` report backend receipt, not necessarily a reply: B records but stays silent at both points. A receipt at A requires the correct echo too. Counters, log transitions and both peer observations are different witnesses; the kernel's exact per-operation timeline is not traced.
+
+`freshness.jsonl` and `rotating.jsonl` hold one spare and use stock #162 or its diagnostic, respectively; the diagnostic changes which backend is probed first, **not** admission or the port count. `free-2.jsonl` and `free-3.jsonl` keep stock order and leave two and three spares. One row per order × phase × range per profile. The pilot required every tagged request to reach a backend and stopped on the first missed request; the complete matrix instead records misses as null. The later two profiles added the optional `free` argument and JSON field. `health.log` preserves both driver digests; the final two lines identify the archived drivers. This is a synchronized counterexample, not a timing probability or a recommended reservation size.
+
+## Other observations
 
 **`cost.py`, `cost.jsonl`.** Separate unshaped closed-loop sanity check, one process per run, proxy on vCPU 1 (including helpers), client/backend harness on 2. Twelve persistent clients per batch; wait for all echoes. 100 warm-up + 4,000 measured rounds. `user+system` is child time **including** process start/exit and warm-up, divided by all 49,200 exchanges; excludes separate kernel threads and controller, not cycles or fleet cost. `round_p99_us` is a within-process batch statistic, not client request p99. Max RSS is from `getrusage` for the child including pre-exec and is not a comparable working set. Three rotated runs per implementation × size. No saturation, NIC or billable performance result.

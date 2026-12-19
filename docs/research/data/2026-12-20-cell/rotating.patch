@@ -1,0 +1,19 @@
+--- a/src/health.zig
++++ b/src/health.zig
+@@ -53,0 +54 @@
++    first: [config.MAX_LISTENERS_HINT]usize = @splat(0),
+@@ -73 +74,2 @@
+-                probeGroup(&self.shared.groups[i], l);
++                probeFrom(&self.shared.groups[i], l, self.first[i]);
++                self.first[i] = (self.first[i] + 1) % l.servers.len;
+@@ -92,0 +95,5 @@
++    probeFrom(group, l, 0);
++}
++
++// Two-peer diagnostic, not a general deadline scheduler.
++fn probeFrom(group: *upstream.Group, l: *const config.Listener, first: usize) void {
+@@ -99 +106,3 @@
+-    for (group.servers, 0..) |srv, i| {
++    for (0..group.servers.len) |offset| {
++        const i = (first + offset) % group.servers.len;
++        const srv = group.servers[i];

@@ -12,6 +12,11 @@ for x in checked groups budget total compact packed; do
   cp -R "$out/77d1c36" "$out/$x"
   patch -d "$out/$x" -p1 < "$bundle/$x.patch"
 done
+cp -R "$out/91636a3" "$out/rotating"
+patch -d "$out/rotating" -p1 < "$bundle/rotating.patch"
+for x in 91636a3 rotating; do
+  cp "$bundle"/freshness.{py,sh} "$out/$x/"
+done
 cp "$bundle"/{ports,packing,nat,inherit,reference,isolation,cost}.py "$bundle"/{ports,replay}.sh "$out/"
 python3 -B - "$bundle/build.log" "$out" <<'PY'
 import hashlib,sys
@@ -21,5 +26,11 @@ for row in Path(sys.argv[1]).read_text().splitlines():
         sha, name=row.split()
         if hashlib.sha256((Path(sys.argv[2])/name).read_bytes()).hexdigest()!=sha:
             raise SystemExit('wrong source: '+name)
+health = Path(sys.argv[1]).with_name('health.log').read_text().splitlines()
+for line in health:
+    if line.endswith('health.zig'):
+        sha, name = line.split()
+        path = Path(sys.argv[2])/name if name.startswith('rotating/') else Path(sys.argv[2])/'91636a3'/name
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == sha, path
 print('recorded source digests matched')
 PY

@@ -25,6 +25,13 @@ counts = dict(ports=6, order=8, checked=2, inherit=4, packing=6, nat=2, referenc
               isolation=16, budget=8, two=4, compact=5, packed=9, compare=4,
               deeper=12, timing=12, cost=18)
 counts['default-send'] = 6
+profiles_health = ('freshness','rotating','free-2','free-3')
+counts.update({name:8 for name in profiles_health})
+health_log=(root/'health.log').read_text().splitlines()
+assert health_log[0]==boot and health_log[2].split()[0]==builds['91636a3']
+for line in health_log[-2:]:
+    digest, filename=line.split()
+    assert sha256((root/filename).read_bytes()).hexdigest()==digest
 assert {p.stem for p in root.glob('*.jsonl')} == set(counts)
 records = {}
 for name, n in counts.items():
@@ -32,9 +39,53 @@ for name, n in counts.items():
     assert len(rows) == n
     for r in rows:
         assert r['kernel'] == boot
-        if 'sha' in r:
+        if name in profiles_health:
+            assert r['sha']==health_log[4 if name=='rotating' else 2].split()[0]
+        elif 'sha' in r:
             assert r['sha'] == builds[r.get('build',r.get('mode'))]
 print('rows', sum(counts.values()), 'including individual reply sizes, NOT independent repetitions')
+
+for name in profiles_health:
+    runs=records[name]
+    assert {(r['width'],r['order'],r['phase']) for r in runs}=={
+        (w,o,p) for w in (36,28232) for o in ('AB','BA') for p in ('probe','gap')}
+    outcomes=Counter()
+    for r in runs:
+        free=r.get('free',1)
+        assert free=={'free-2':2,'free-3':3}.get(name,1)
+        assert min(r['warm'].values())>=2 and not r['healthy']['downs']
+        assert r['outage']['elapsed_ms']>=1600 and r['relief']['elapsed_ms']>=1300
+        assert r['before']['udp_sessions_active']==r['before']['udp_packets_up']==31
+        assert r['original'][0]=='B' and not r['before']['udp_sessions_moved']
+        assert r['relief']['downs']==r['recovery']['ups']==1 and r['recovery']['downs']==1
+        assert len(r['transitions'])==2 and all('127.0.0.1:62002' in s for s in r['transitions'])
+        assert (' is DOWN' in r['transitions'][0] and ' is UP' in r['transitions'][1])
+        assert r['issued_ms']<10 if r['phase']=='probe' else 135<=r['issued_ms']<200
+        a,b=(r['outage']['probes'][k] for k in 'AB')
+        if name=='freshness':
+            assert (a,b)==((6,0) if r['order']=='AB' else (0,6))
+        elif name=='rotating':
+            assert (a,b)==(3,3)
+        else:
+            assert (a,b)==(6,6)
+        assert r['outage']['downs']==int(b>0) and r['monitored']==('B' if b else 'A')
+        path=r['during'][0] if r['during'] else 'miss'
+        recovered=r['after'][0] if r['after'] else 'miss'
+        outcomes[r['phase'],path,recovered]+=1
+        assert r['interim']['udp_sessions_moved']==int(b>0)
+        assert r['final']['udp_sessions_moved']==1 and r['final']['udp_packets_up']==33
+        assert not any(r['final'][k] for k in ('udp_dropped','conns_rejected','sq_full','cq_overflow'))
+        if not b:
+            assert r['during']==r['original'] and recovered=='A'
+        elif path=='miss':
+            assert recovered=='miss' and r['final']['io_errors']>=1
+        else:
+            assert path=='A' and r['after']==r['during']
+    if name=='freshness':
+        assert outcomes=={('gap','A','A'):2,('gap','B','A'):2,('probe','B','A'):2,('probe','miss','miss'):2}
+    else:
+        assert outcomes=={('gap','A','A'):4, ('probe','A','A') if name=='free-3' else ('probe','miss','miss'):4}
+    print('health',name,sorted(outcomes.items()))
 
 for name in ('ports','checked','order'):
     profiles = Counter()

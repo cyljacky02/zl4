@@ -53,3 +53,8 @@ for size in 64 1200; do
     lo cost.py "$x" "$size"
   done
 done > "$out/cost.jsonl"
+(cd 91636a3 && bash freshness.sh 1) > "$out/freshness.jsonl"
+(cd rotating && bash freshness.sh 1) > "$out/rotating.jsonl"
+for free in 2 3; do
+  (cd 91636a3 && bash freshness.sh "$free") > "$out/free-$free.jsonl"
+done
