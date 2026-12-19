@@ -1,0 +1,22 @@
+kernel 6.18.68-061868-generic arch aarch64 test policy binary zl4 1.0.0-beta.1 (293dd2f)
+table=100 nonlocal_bind=0 privileged=False ordinary setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=0 privileged=False freebind setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=0 privileged=False transparent setup=EPERM send=ENETUNREACH
+table=100 nonlocal_bind=0 privileged=True ordinary setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=0 privileged=True freebind setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=0 privileged=True transparent setup=ok send=received-correct
+table=100 nonlocal_bind=1 privileged=False ordinary setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=1 privileged=False freebind setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=1 privileged=False transparent setup=EPERM send=ENETUNREACH
+table=100 nonlocal_bind=1 privileged=True ordinary setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=1 privileged=True freebind setup=ok send=ENETUNREACH
+table=100 nonlocal_bind=1 privileged=True transparent setup=ok send=received-correct
+table=local+100 nonlocal_bind=0 privileged=False ordinary setup=ok send=received-correct
+table=local+100 nonlocal_bind=0 privileged=False freebind setup=ok send=received-correct
+table=local+100 nonlocal_bind=0 privileged=False transparent setup=EPERM send=received-correct
+table=local+100 nonlocal_bind=0 privileged=True ordinary setup=ok send=received-correct
+table=local+100 nonlocal_bind=0 privileged=True freebind setup=ok send=received-correct
+table=local+100 nonlocal_bind=0 privileged=True transparent setup=ok send=received-correct
+unchanged flow local backend_ports [50279, 42928, 60259] reply_sources [('192.0.2.123', 27801), ('192.0.2.123', 27802), ('192.0.2.123', 27803)] delta {'udp_sessions_opened': 3, 'udp_packets_up': 3, 'udp_packets_down': 3, 'io_errors': 0}
+unchanged flow custom-only backend_ports [50279, 42928, 60259] reply_sources [None, None, None] delta {'udp_sessions_opened': 0, 'udp_packets_up': 3, 'udp_packets_down': 3, 'io_errors': 3}
+unchanged flow local-restored backend_ports [50279, 42928, 60259] reply_sources [('192.0.2.123', 27801), ('192.0.2.123', 27802), ('192.0.2.123', 27803)] delta {'udp_sessions_opened': 0, 'udp_packets_up': 3, 'udp_packets_down': 3, 'io_errors': 0}

@@ -1,0 +1,18 @@
+6.18.68-061868-generic 293dd2f paced held 57 free 7 before_release 12 of 12 window_ms 28 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 29, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic 293dd2f live held 8185 free 7 before_release 7 of 12 window_ms 1110 control ok rx_queue 4800 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic 293dd2f paced held 8185 free 7 before_release 12 of 12 window_ms 34 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic 77d1c36 live held 8185 free 7 before_release 7 of 12 window_ms 1103 control ok rx_queue 4800 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic 77d1c36 paced held 8185 free 7 before_release 12 of 12 window_ms 27 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic trial live held 8185 free 7 before_release 7 of 12 window_ms 1111 control ok rx_queue 4800 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic trial paced held 8185 free 7 before_release 12 of 12 window_ms 28 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic progress live held 8185 free 7 before_release 12 of 12 window_ms 259 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 7, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic progress paced held 8185 free 7 before_release 12 of 12 window_ms 36 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)

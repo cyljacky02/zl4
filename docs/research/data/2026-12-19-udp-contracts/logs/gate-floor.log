@@ -1,0 +1,19 @@
+{"arch": "aarch64", "binary": "293dd2f", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 67, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 257, "expected": 324, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 321, "sha256": "ef03c1124cb6d090d3d732b1473b15657657417d2db05218384cd253ec77b0ac"}
+delivery gate failed
+small 293dd2f rc=1
+{"arch": "aarch64", "binary": "trial", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 321, "sha256": "f56d086fc8567a268fcb4a2ff8a0f7b8204efb9f708669e02d8af280b50d6942"}
+small trial rc=0
+{"arch": "aarch64", "binary": "77d1c36", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 321, "sha256": "d6ee6d54476eab103fbbbc31fffef595fa7217fabfc00ffff4daa87afb307cac"}
+small 77d1c36 rc=0
+{"arch": "aarch64", "binary": "293dd2f", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 1228, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 6452, "expected": 7680, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 7523, "sha256": "ef03c1124cb6d090d3d732b1473b15657657417d2db05218384cd253ec77b0ac"}
+delivery gate failed
+defaults 293dd2f rc=1
+{"arch": "aarch64", "binary": "trial", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 7680, "expected": 7680, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 7532, "sha256": "f56d086fc8567a268fcb4a2ff8a0f7b8204efb9f708669e02d8af280b50d6942"}
+defaults trial rc=0
+{"arch": "aarch64", "binary": "77d1c36", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 7680, "expected": 7680, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 7527, "sha256": "d6ee6d54476eab103fbbbc31fffef595fa7217fabfc00ffff4daa87afb307cac"}
+defaults 77d1c36 rc=0
+{"arch": "aarch64", "binary": "293dd2f", "case": "vip", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 67, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 257, "expected": 324, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 321, "sha256": "ef03c1124cb6d090d3d732b1473b15657657417d2db05218384cd253ec77b0ac"}
+delivery gate failed
+vip 293dd2f rc=1
+{"arch": "aarch64", "binary": "trial", "case": "vip", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.12.115+deb13.1-cloud-arm64", "sampled_held": 321, "sha256": "f56d086fc8567a268fcb4a2ff8a0f7b8204efb9f708669e02d8af280b50d6942"}
+vip trial rc=0

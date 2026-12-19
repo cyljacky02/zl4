@@ -1,0 +1,18 @@
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (91636a3)
+capacity=17 live=16 first=B second=B first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 1, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 1}
+capacity=16 live=16 first=none second=B first_delta={'udp_sessions_active': -1, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_dropped': 1, 'conns_rejected': 1, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 1}
+capacity=16 live=15 first=B second=B first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 1, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 1}
+capacity=16 live=16 first=none second=B first_delta={'udp_sessions_active': -1, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_dropped': 1, 'conns_rejected': 1, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 1}
+capacity=17 live=16 first=B second=B first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 1, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 1}
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36)
+capacity=17 live=16 first=A second=A first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0}
+capacity=16 live=16 first=A second=A first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0}
+capacity=16 live=15 first=A second=A first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0}
+capacity=16 live=16 first=A second=A first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0}
+capacity=17 live=16 first=A second=A first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 1, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0}
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (joint-trial)
+paired capacity=24 live=16 B_received=8/8 other_vip=all first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 8, 'udp_packets_up': 8, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 8}
+paired capacity=16 live=16 B_received=0/8 other_vip=all first_delta={'udp_sessions_active': -8, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_dropped': 8, 'conns_rejected': 8, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 8}
+paired capacity=17 live=16 B_received=1/8 other_vip=all first_delta={'udp_sessions_active': -7, 'udp_sessions_opened': 1, 'udp_packets_up': 1, 'udp_dropped': 7, 'conns_rejected': 7, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 8}
+paired capacity=20 live=16 B_received=4/8 other_vip=all first_delta={'udp_sessions_active': -4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_dropped': 4, 'conns_rejected': 4, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 8}
+paired capacity=24 live=16 B_received=8/8 other_vip=all first_delta={'udp_sessions_active': 0, 'udp_sessions_opened': 8, 'udp_packets_up': 8, 'udp_dropped': 0, 'conns_rejected': 0, 'io_errors': 0, 'sq_full': 0, 'cq_overflow': 0, 'udp_sessions_moved': 8}

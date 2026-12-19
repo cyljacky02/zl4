@@ -1,0 +1,5 @@
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (91636a3)
+groups 1 answer False TERM_to_wait_ms 453 probes(group,ms,drain_logged) [(0, 0, False)]
+groups 5 answer False TERM_to_wait_ms 2081 probes(group,ms,drain_logged) [(0, 0, False), (1, 400, True), (2, 805, True), (3, 1214, True), (4, 1618, True)]
+groups 5 answer True TERM_to_wait_ms 59 probes(group,ms,drain_logged) [(0, 0, False), (1, 0, True), (2, 0, True), (3, 0, True), (4, 0, True)]
+groups 3 answer False TERM_to_wait_ms 1257 probes(group,ms,drain_logged) [(0, 0, False), (1, 400, True), (2, 801, True)]

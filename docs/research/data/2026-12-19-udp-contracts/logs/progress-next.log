@@ -1,0 +1,9 @@
+14531848d2653be4e4816b3fdf4fb7ba6b0e81740a119c7d1663027c1a379020  zig-out/bin/zl4
+6.18.68-061868-generic progress batched held 57 free 7 before_release 12 of 12 window_ms 39 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic progress batched held 56 free 8 before_release 12 of 12 window_ms 31 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic progress batched held 60 free 4 before_release 12 of 12 window_ms 81 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 3, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 12, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.18.68-061868-generic progress batched held 61 free 3 before_release 12 of 12 window_ms 116 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 4, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 15, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)

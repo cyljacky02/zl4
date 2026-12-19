@@ -1,0 +1,12 @@
+6.18.68-061868-generic zl4 1.0.0-beta.1 (77d1c36)
+groups 1 TERM_to_wait_ms 453 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2054 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 404, True), (2, 804, True), (3, 1203, True), (4, 1609, True)]
+groups 3 TERM_to_wait_ms 1257 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 402, True), (2, 803, True)]
+6.18.68-061868-generic zl4 1.0.0-beta.1 (293dd2f)
+groups 1 TERM_to_wait_ms 455 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2079 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 400, True), (2, 803, True), (3, 1209, True), (4, 1612, True)]
+groups 3 TERM_to_wait_ms 1269 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 412, True), (2, 818, True)]
+6.18.68-061868-generic zl4 1.0.0-beta.1 (91636a3)
+groups 1 TERM_to_wait_ms 462 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2053 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 401, True), (2, 800, True), (3, 1202, True), (4, 1604, True)]
+groups 3 TERM_to_wait_ms 1254 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 402, True), (2, 801, True)]

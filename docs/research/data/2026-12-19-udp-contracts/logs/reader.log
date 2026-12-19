@@ -1,0 +1,38 @@
+mainci
+61
+::error::account-lane.sh self-test: 1 case(s) failed: canary
+row=OK fault=0 verdict=0
+result: test	sample.test.case	OK
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN fault=0 verdict=1
+result: test	sample.test.case	?
+output: ::error::no recognised result on runner: sample.test.case (test)
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN fault=1 verdict=0
+result: test	sample.test.case	?
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=FAIL fault=0 verdict=0
+result: test	sample.test.case	FAIL
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=LEAK fault=0 verdict=0
+result: test	sample.test.case	LEAK
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+141
+65
+::error::account-lane.sh self-test: 1 case(s) failed: canary
+row=OK fault=0 verdict=0
+result: test	sample.test.case	OK
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN fault=0 verdict=1
+result: test	sample.test.case	?
+output: ::error::no recognised result on runner: sample.test.case (test)
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN fault=1 verdict=0
+result: test	sample.test.case	?
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=FAIL fault=0 verdict=0
+result: test	sample.test.case	FAIL
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=LEAK fault=0 verdict=0
+result: test	sample.test.case	LEAK
+output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.

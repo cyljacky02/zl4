@@ -1,0 +1,5 @@
+kernel 6.12.115+deb13.1-cloud-arm64 aarch64
+SQ=512 N=324 sndbuf=4608 O_NONBLOCK=1 opcode=SEND CQE_ok=324 EAGAIN=0 other=0 verified 324 rc 0
+SQ=512 N=324 sndbuf=4608 O_NONBLOCK=1 opcode=SENDMSG CQE_ok=257 EAGAIN=67 other=0 verified 257 rc 0
+SQ=512 N=324 sndbuf=4608 O_NONBLOCK=1 opcode=SENDMSG+pktinfo CQE_ok=257 EAGAIN=67 other=0 verified 257 rc 0
+SQ=512 N=324 sndbuf=4608 O_NONBLOCK=0 opcode=SENDMSG+pktinfo CQE_ok=324 EAGAIN=0 other=0 verified 324 rc 0

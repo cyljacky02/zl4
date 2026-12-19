@@ -1,0 +1,12 @@
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36)
+groups 1 TERM_to_wait_ms 455 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2070 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 407, True), (2, 817, True), (3, 1217, True), (4, 1620, True)]
+groups 3 TERM_to_wait_ms 1257 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 405, True), (2, 805, True)]
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (293dd2f)
+groups 1 TERM_to_wait_ms 453 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2071 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 402, True), (2, 803, True), (3, 1208, True), (4, 1612, True)]
+groups 3 TERM_to_wait_ms 1268 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 405, True), (2, 804, True)]
+6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (91636a3)
+groups 1 TERM_to_wait_ms 461 SYN_SENT(group,ms,drain_logged) [(0, 0, False)]
+groups 5 TERM_to_wait_ms 2068 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 404, True), (2, 804, True), (3, 1206, True), (4, 1610, True)]
+groups 3 TERM_to_wait_ms 1262 SYN_SENT(group,ms,drain_logged) [(0, 0, False), (1, 400, True), (2, 806, True)]

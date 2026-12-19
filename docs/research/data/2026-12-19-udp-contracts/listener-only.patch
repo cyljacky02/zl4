@@ -1,0 +1,12 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -1050 +1050,8 @@
+-            if (self.draining and self.conns.live == 0 and self.sessions.live == 0) break;
++            if (self.draining and self.conns.live == 0 and self.sessions.live == 0) {
++                // Diagnostic only: observe final listener CQEs, without a sleep.
++                // Deliberately incomplete: no cancel-refusal recovery, tick/wake
++                // quiescence or internal fail-stop deadline. External watchdog.
++                for (self.listeners) |*l| {
++                    if (l.arm.inFlight()) break;
++                } else break;
++            }

@@ -1,0 +1,4 @@
+928737f7f8c931fdf7d4683dac09926ed197728fc869a1b36dad03c409d3d60e  zig-out/bin/zl4
+6.18.68-061868-generic barrier/candidate refusals 0 observation_ms 1 exit 0
+6.18.68-061868-generic fault refusals 1 observation_ms 1008 exit None
+external watchdog killed the test process

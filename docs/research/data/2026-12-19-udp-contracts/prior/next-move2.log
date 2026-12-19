@@ -1,0 +1,44 @@
+kernel 6.18.68-061868-generic arch aarch64 test move binary zl4 1.0.0-beta.1 (77d1c36)
+client original rp_filters ['2', '2', '2']
+client paths 192.0.2.77 from 198.51.100.55 via 10.60.0.1 dev pold uid 0  2001:db8:77::7 from 2001:db8:55::5 via fd10::1 dev pold src fd10::2 metric 1024 pref medium
+client local tuples [('v4', ('198.51.100.55', 38218)), ('v4-transparent', ('198.51.100.55', 50754)), ('v6', ('2001:db8:55::5', 55051)), ('v4-over-v6', ('198.51.100.55', 52439))]
+OLD observed backend peers {'v4': ('127.0.0.1', 39657), 'v4-transparent': ('127.0.0.1', 50515), 'v6': ('127.0.0.1', 51285), 'v4-over-v6': ('127.0.0.1', 39092)}
+old after removal lo               UNKNOWN        127.0.0.1/8 ::1/128
+new after assignment lo               UNKNOWN        127.0.0.1/8 192.0.2.77/32 2001:db8:77::7/128 ::1/128
+client paths 192.0.2.77 from 198.51.100.55 via 10.61.0.1 dev pnew uid 0  2001:db8:77::7 from 2001:db8:55::5 via fd11::1 dev pnew src fd11::2 metric 1024 pref medium
+NEW observed backend peers {'v4': ('127.0.0.1', 51614), 'v4-transparent': ('127.0.0.1', 56054), 'v6': ('127.0.0.1', 47295), 'v4-over-v6': ('127.0.0.1', 53063)}
+t=0.155 received {'v4': {}, 'v4-transparent': {}, 'v6': {}, 'v4-over-v6': {}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 4, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 26, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 4, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 26, 'sq_full': 0, 'cq_overflow': 0}
+t=0.751 received {'v4': {}, 'v4-transparent': {}, 'v6': {}, 'v4-over-v6': {}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 20, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 69, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 20, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 69, 'sq_full': 0, 'cq_overflow': 0}
+t=1.501 received {'v4': {}, 'v4-transparent': {}, 'v6': {}, 'v4-over-v6': {}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 123, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 122, 'sq_full': 0, 'cq_overflow': 0}
+after silence old {'udp_sessions_active': 0, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 4, 'sqes': 164, 'sq_full': 0, 'cq_overflow': 0}
+after silence new {'udp_sessions_active': 0, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 4, 'sqes': 163, 'sq_full': 0, 'cq_overflow': 0}
+exit 0
+exit 0
+kernel 6.18.68-061868-generic arch aarch64 test move binary zl4 1.0.0-beta.1 (293dd2f)
+client original rp_filters ['2', '2', '2']
+client paths 192.0.2.77 from 198.51.100.55 via 10.60.0.1 dev pold uid 0  2001:db8:77::7 from 2001:db8:55::5 via fd10::1 dev pold src fd10::2 metric 1024 pref medium
+client local tuples [('v4', ('198.51.100.55', 51730)), ('v4-transparent', ('198.51.100.55', 55153)), ('v6', ('2001:db8:55::5', 47645)), ('v4-over-v6', ('198.51.100.55', 53573))]
+OLD observed backend peers {'v4': ('127.0.0.1', 36920), 'v4-transparent': ('127.0.0.1', 48772), 'v6': ('127.0.0.1', 36475), 'v4-over-v6': ('127.0.0.1', 55394)}
+old after removal lo               UNKNOWN        127.0.0.1/8 ::1/128
+new after assignment lo               UNKNOWN        127.0.0.1/8 192.0.2.77/32 2001:db8:77::7/128 ::1/128
+client paths 192.0.2.77 from 198.51.100.55 via 10.61.0.1 dev pnew uid 0  2001:db8:77::7 from 2001:db8:55::5 via fd11::1 dev pnew src fd11::2 metric 1024 pref medium
+NEW observed backend peers {'v4': ('127.0.0.1', 37537), 'v4-transparent': ('127.0.0.1', 51917), 'v6': ('127.0.0.1', 49745), 'v4-over-v6': ('127.0.0.1', 44617)}
+t=0.151 received {'v4': {'NEW': 1}, 'v4-transparent': {'OLD': 1, 'NEW': 1}, 'v6': {'OLD': 1, 'NEW': 1}, 'v4-over-v6': {'NEW': 1}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 4, 'io_errors': 2, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 26, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 4, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 25, 'sq_full': 0, 'cq_overflow': 0}
+t=0.751 received {'v4': {'NEW': 5}, 'v4-transparent': {'OLD': 5, 'NEW': 5}, 'v6': {'OLD': 5, 'NEW': 5}, 'v4-over-v6': {'NEW': 5}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 20, 'io_errors': 10, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 69, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 20, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 68, 'sq_full': 0, 'cq_overflow': 0}
+t=1.505 received {'v4': {'NEW': 10}, 'v4-transparent': {'OLD': 10, 'NEW': 10}, 'v6': {'OLD': 10, 'NEW': 10}, 'v4-over-v6': {'NEW': 10}}
+old {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 20, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 123, 'sq_full': 0, 'cq_overflow': 0}
+new {'udp_sessions_active': 4, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 121, 'sq_full': 0, 'cq_overflow': 0}
+after silence old {'udp_sessions_active': 0, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 20, 'udp_dropped': 0, 'timeouts': 4, 'sqes': 165, 'sq_full': 0, 'cq_overflow': 0}
+after silence new {'udp_sessions_active': 0, 'udp_sessions_opened': 4, 'udp_packets_up': 4, 'udp_packets_down': 40, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 4, 'sqes': 162, 'sq_full': 0, 'cq_overflow': 0}
+exit 0
+exit 0

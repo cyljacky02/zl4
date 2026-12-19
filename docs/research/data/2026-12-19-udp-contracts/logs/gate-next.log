@@ -1,0 +1,16 @@
+{"arch": "aarch64", "binary": "77d1c36", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.18.68-061868-generic", "sampled_held": 321, "sha256": "0023f58f99bed51537100225c27f1d9e9d4c29a2011110d6a49a07a5c136ffc7"}
+small 77d1c36 rc=0
+{"arch": "aarch64", "binary": "trial", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.18.68-061868-generic", "sampled_held": 321, "sha256": "c68e9304dc3a1d0f42fabe9710a20e5ebe631f491ab8ea640168a25b1243ec71"}
+small trial rc=0
+{"arch": "aarch64", "binary": "293dd2f", "case": "small", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.18.68-061868-generic", "sampled_held": 321, "sha256": "2d917ad74f03e9e65b7abaa19df2e11213e4e476f6f4b5ac971e5569905e61f2"}
+small 293dd2f rc=0
+{"arch": "aarch64", "binary": "77d1c36", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 7680, "expected": 7680, "kernel": "6.18.68-061868-generic", "sampled_held": 7513, "sha256": "0023f58f99bed51537100225c27f1d9e9d4c29a2011110d6a49a07a5c136ffc7"}
+defaults 77d1c36 rc=0
+{"arch": "aarch64", "binary": "trial", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 7680, "expected": 7680, "kernel": "6.18.68-061868-generic", "sampled_held": 7522, "sha256": "c68e9304dc3a1d0f42fabe9710a20e5ebe631f491ab8ea640168a25b1243ec71"}
+defaults trial rc=0
+{"arch": "aarch64", "binary": "293dd2f", "case": "defaults", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 7680, "udp_sessions_active": 0}, "drops": 0, "exact": 7680, "expected": 7680, "kernel": "6.18.68-061868-generic", "sampled_held": 7526, "sha256": "2d917ad74f03e9e65b7abaa19df2e11213e4e476f6f4b5ac971e5569905e61f2"}
+defaults 293dd2f rc=0
+{"arch": "aarch64", "binary": "trial", "case": "vip", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.18.68-061868-generic", "sampled_held": 321, "sha256": "c68e9304dc3a1d0f42fabe9710a20e5ebe631f491ab8ea640168a25b1243ec71"}
+vip trial rc=0
+{"arch": "aarch64", "binary": "293dd2f", "case": "vip", "delta": {"buf_exhausted": 0, "bufs_held": 0, "cq_overflow": 0, "io_errors": 0, "sq_full": 0, "udp_dropped": 0, "udp_packets_down": 324, "udp_sessions_active": 0}, "drops": 0, "exact": 324, "expected": 324, "kernel": "6.18.68-061868-generic", "sampled_held": 321, "sha256": "2d917ad74f03e9e65b7abaa19df2e11213e4e476f6f4b5ac971e5569905e61f2"}
+vip 293dd2f rc=0

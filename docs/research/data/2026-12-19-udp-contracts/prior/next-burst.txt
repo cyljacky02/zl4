@@ -1,0 +1,12 @@
+kernel 6.18.68-061868-generic arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 60 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 7680 exact 7680 missing 0 bad {} elapsed_s 8.101 peak observed polled sends 7514 unavailable samples 17
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 7680, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 7712, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 800f: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 9539098 bytes 7687 pkt (dropped 0, overlimits 23034 requeues 0) ', ' backlog 0b 0p requeues 0']
+exit 0
+kernel 6.18.68-061868-generic arch aarch64 test burst binary zl4 1.0.0-beta.1 (77d1c36)
+geometry default flows 128 num 60 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 7680 exact 7680 missing 0 bad {} elapsed_s 8.215 peak observed polled sends 7522 unavailable samples 3
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 7680, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 7712, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8010: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 9539098 bytes 7687 pkt (dropped 0, overlimits 23028 requeues 0) ', ' backlog 0b 0p requeues 0']
+exit 0

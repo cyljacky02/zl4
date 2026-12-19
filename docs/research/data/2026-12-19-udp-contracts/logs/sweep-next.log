@@ -1,0 +1,5 @@
+6.18.68-061868-generic zl4 1.0.0-beta.1 (91636a3)
+groups 1 answer False TERM_to_wait_ms 461 probes(group,ms,drain_logged) [(0, 0, True)]
+groups 5 answer False TERM_to_wait_ms 2089 probes(group,ms,drain_logged) [(0, 0, False), (1, 408, True), (2, 817, True), (3, 1218, True), (4, 1625, True)]
+groups 5 answer True TERM_to_wait_ms 61 probes(group,ms,drain_logged) [(0, 0, False), (1, 0, True), (2, 0, True), (3, 0, True), (4, 1, True)]
+groups 3 answer False TERM_to_wait_ms 1260 probes(group,ms,drain_logged) [(0, 0, False), (1, 402, True), (2, 802, True)]

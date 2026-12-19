@@ -1,0 +1,28 @@
+units: 24 blocks x 8 paired proxy exits, 2 plain controls/block. Delta = candidate - baseline, 95% block-resample interval.
+plain runs 48 affected 0 initial missing 0 of 576 retry missing 0 late first 0
+old visible before burst 0 miss with old absent 0 old queue positive 0 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 0.0123 0.0166 0.0216 0.0227
+first_ms q50,q90,q99,max 0.1572 0.1937 0.2406 0.2436
+exit→absence lower scan ms q50,q90,q99,max 0.0 0.0 0.0 0
+exit→absence upper scan ms q50,q90,q99,max 0.1538 0.1901 0.2365 0.2391
+baseline runs 192 affected 192 initial missing 2110 of 2304 retry missing 0 late first 0
+old visible before burst 192 miss with old absent 0 old queue positive 192 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 1.2211 3.354 3.8483 4.7219
+first_ms q50,q90,q99,max 0.2124 0.3173 0.4465 0.5214
+exit→absence lower scan ms q50,q90,q99,max 6.4547 10.3223 11.4197 11.658
+exit→absence upper scan ms q50,q90,q99,max 6.799 10.6569 11.7885 12.0002
+candidate runs 192 affected 0 initial missing 0 of 2304 retry missing 0 late first 0
+old visible before burst 0 miss with old absent 0 old queue positive 0 censored 0
+sigterm_to_wait_ms q50,q90,q99,max 1.2285 3.3201 3.7702 4.204
+first_ms q50,q90,q99,max 0.207 0.2875 0.4653 0.548
+exit→absence lower scan ms q50,q90,q99,max 0.0 0.0 0.0 0
+exit→absence upper scan ms q50,q90,q99,max 0.2041 0.2844 0.4614 0.5416
+all 192 per-build missing 2110 0 delta pp (mean,low,high) (-91.5799, -92.6649, -90.4948)
+v4 96 per-build missing 958 0 delta pp (mean,low,high) (-83.1597, -85.3299, -80.9896)
+v6-mapped 96 per-build missing 1152 0 delta pp (mean,low,high) (-100.0, -100.0, -100.0)
+baseline-first 96 per-build missing 1044 0 delta pp (mean,low,high) (-90.625, -92.2743, -88.9757)
+candidate-first 96 per-build missing 1066 0 delta pp (mean,low,high) (-92.5347, -93.8368, -91.1458)
+delta % affected trials (-100, -100.0, -100.0)
+delta first_tx ms (-0.0074, -0.0189, 0.0037)
+delta mean exit→absence upper scan ms (-6.817, -7.2007, -6.4363)
+observed post-send queue bytes / missing (when measurable) [(896.0, 192)]

@@ -1,0 +1,9 @@
+729e6e29ab99d95dd36c2874b8968e424de69a8ba564040b9e77b01577468f27  zig-out/bin/zl4
+6.12.115+deb13.1-cloud-arm64 progress batched held 57 free 7 before_release 12 of 12 window_ms 45 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 9, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 progress batched held 56 free 8 before_release 12 of 12 window_ms 29 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 progress batched held 60 free 4 before_release 12 of 12 window_ms 62 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 3, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 12, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 progress batched held 61 free 3 before_release 12 of 12 window_ms 75 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 4, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 15, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)

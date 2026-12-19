@@ -1,0 +1,30 @@
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 40 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 5120 exact 5120 missing 0 bad {} elapsed_s 5.545 peak observed polled sends 4974 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 5120, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 5142, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8032: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 6359508 bytes 5126 pkt (dropped 0, overlimits 15360 requeues 0) ', ' backlog 0b 0p requeues 0']
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 50 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 6400 exact 6352 missing 48 bad {} elapsed_s 7.748 peak observed polled sends 6250 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 6400, 'io_errors': 48, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 6430, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8033: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 7889722 bytes 6359 pkt (dropped 0, overlimits 19059 requeues 0) ', ' backlog 0b 0p requeues 0']
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 46 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 5888 exact 5888 missing 0 bad {} elapsed_s 6.349 peak observed polled sends 5745 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 5888, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 5913, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8034: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 7313434 bytes 5895 pkt (dropped 0, overlimits 17666 requeues 0) ', ' backlog 0b 0p requeues 0']
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 52 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 6656 exact 6359 missing 297 bad {} elapsed_s 7.834 peak observed polled sends 6509 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 6656, 'io_errors': 297, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 6687, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8035: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 7898416 bytes 6366 pkt (dropped 0, overlimits 19078 requeues 0) ', ' backlog 0b 0p requeues 0']
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 54 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 6912 exact 6390 missing 522 bad {} elapsed_s 7.88 peak observed polled sends 6766 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 6912, 'io_errors': 522, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 6943, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8036: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 7936918 bytes 6397 pkt (dropped 0, overlimits 19172 requeues 0) ', ' backlog 0b 0p requeues 0']
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 48 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 6144 exact 6144 missing 0 bad {} elapsed_s 6.568 peak observed polled sends 6003 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 6144, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 6170, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8037: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 7631386 bytes 6151 pkt (dropped 0, overlimits 18432 requeues 0) ', ' backlog 0b 0p requeues 0']

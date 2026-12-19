@@ -1,0 +1,18 @@
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (trial)
+geometry default flows 128 num 60 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 7680 exact 7680 missing 0 bad {} elapsed_s 7.742 peak observed polled sends 7521 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 7680, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 7710, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8004: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 9539098 bytes 7687 pkt (dropped 0, overlimits 23010 requeues 0) ', ' backlog 0b 0p requeues 0']
+exit 0
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (293dd2f)
+geometry default flows 128 num 60 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 7680 exact 6498 missing 1182 bad {} elapsed_s 7.495 peak observed polled sends 7532 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 7680, 'io_errors': 1182, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 7710, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8005: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 8071054 bytes 6505 pkt (dropped 0, overlimits 19500 requeues 0) ', ' backlog 0b 0p requeues 0']
+exit 0
+kernel 6.12.115+deb13.1-cloud-arm64 arch aarch64 test burst binary zl4 1.0.0-beta.1 (77d1c36)
+geometry default flows 128 num 60 payload 1200 rate-Mbit 10 egress-MTU 1500
+expected 7680 exact 7680 missing 0 bad {} elapsed_s 7.751 peak observed polled sends 7531 unavailable samples 0
+metrics delta {'udp_sessions_active': 0, 'udp_sessions_opened': 0, 'udp_packets_up': 0, 'udp_packets_down': 7680, 'io_errors': 0, 'udp_dropped': 0, 'timeouts': 0, 'sqes': 7711, 'sq_full': 0, 'cq_overflow': 0}
+egress ['qdisc tbf 8006: root refcnt 5 rate 10Mbit burst 1600b lat 45s ', ' Sent 9539098 bytes 7687 pkt (dropped 0, overlimits 23020 requeues 0) ', ' backlog 0b 0p requeues 0']
+exit 0

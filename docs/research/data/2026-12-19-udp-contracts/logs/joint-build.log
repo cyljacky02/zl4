@@ -1,0 +1,85 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+828f73974a65dc9bf7b0c30cdb35310e67c431de427be45fe96ed011251a2aeb  zig-out/bin/zl4
+2421cbbc4d5462f985f83defca1a5c2c5349c50c809403755585b969bed51a77  src/udp.zig
+1/38 health.test.a passing check forgets relay failures only when it tested what the relay uses...[warn ] backend 127.0.0.1:9 is DOWN: 2 relayed datagrams were refused in a row
+OK
+2/38 health.test.rise and fall count results in a row, and a probe that never left counts for nothing...[warn ] backend 127.0.0.1:9 is DOWN: 2 health_send datagrams unanswered in a row
+[info ] backend 127.0.0.1:9 is UP: 2 health_send datagrams answered in a row
+OK
+3/38 health.test.a health_send probe passes on an answer and on nothing else...[warn ] backend 127.0.0.1:35657 is DOWN: 1 health_send datagrams unanswered in a row
+[warn ] backend 127.0.0.1:55325 is DOWN: 1 health_send datagrams unanswered in a row
+OK
+4/38 udp.test.session record stays compact...OK
+5/38 udp.test.recvmsg layout matches the kernel ABI...OK
+6/38 udp.test.a session whose backend is DOWN moves on its client's next datagram, and stays when nothing is up...[warn ] backend 127.0.0.1:41963 is DOWN: test
+[warn ] backend 127.0.0.1:36683 is DOWN: test
+OK
+7/38 udp.test.a refusal on a send to the backend counts once and ends the session; on a reply to the client it is an I/O error...OK
+8/38 udp.test.the errors that mean a backend refused a datagram...OK
+9/38 udp.test.a UDP listener out of buffers waits for headroom instead of re-arming into an empty ring...OK
+10/38 udp.test.a UDP session's return receive is armed again by the flush that returns buffers, idle_timeout 0 too...OK
+11/38 udp.test.a reply longer than its buffer is dropped whole and counted, and the replies around it arrive whole...OK
+12/38 udp.test.an empty reply reaches the client as an empty datagram, and the reply after it follows...OK
+13/38 udp.test.a request is relayed whole up to the buffer's room, empty ones included, and dropped whole beyond it...OK
+14/38 udp.test.a drain closes UDP sessions with their listener instead of holding them until drain_timeout...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+15/38 udp.test.a reply already queued when the stop arrives is sent before its listener closes...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+16/38 udp.test.a wildcard listener answers from the address the client sent to, not the one the route selects...OK
+17/38 udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to...OK
+18/38 udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to...OK
+19/38 udp.test.a listener bound to the IPv4-mapped wildcard answers from the address the client sent to...OK
+20/38 udp.test.a listener bound to one address still answers with a plain send, and reserves nothing more...OK
+21/38 udp.test.a wildcard listener drops a datagram whose destination the kernel did not report...[warn ] worker 0: listen udp 0.0.0.0:44593: the kernel did not say where a datagram was sent (0 bytes of control data, flags 0x0). It is dropped and counted in zl4_udp_dropped, as each one like it will be: its reply would leave from a guessed address. Something has changed this socket's options, or asked it for other control data
+OK
+22/38 udp.test.one client reaching two addresses of a wildcard listener has a session for each, answered from each...OK
+23/38 udp.test.a datagram sent to a broadcast address is still answered, from the address the route selects...OK
+24/38 udp.test.a wildcard listener relays requests whole up to its own room, and drops them whole beyond it...OK
+25/38 udp.test.a wildcard listener's replies keep the relay's other rules: whole or dropped, empty ones, a full arena, the drain...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+26/38 udp.test.what the kernel wrote about an earlier datagram in the same buffer is never read...OK
+27/38 udp.test.a closed session of a wildcard listener is in no bucket of the flow table...OK
+28/38 udp.test.the flow table spreads one client's sessions by the address each was sent to...OK
+29/38 udp.test.a wildcard listener's replies survive a submission queue that wraps under them...OK
+30/38 pktinfo.test.the control messages match the kernel ABI, and one of either kind fits the kernel's stack...OK
+31/38 pktinfo.test.only a UDP listener bound to the wildcard asks where its datagrams were sent...OK
+32/38 pktinfo.test.an IPv4 datagram is answered from the address it was sent to, whatever interface it came in on...OK
+33/38 pktinfo.test.a datagram sent to a broadcast or multicast address leaves its replies unnamed...OK
+34/38 pktinfo.test.an IPv6 datagram is answered from its destination, with the interface only for a link-local one...OK
+35/38 pktinfo.test.a reply's control message is the kernel's struct, byte for byte...OK
+36/38 pktinfo.test.an IPv4 datagram on an IPv6 socket is answered from its IPv4 destination, mapped...OK
+37/38 pktinfo.test.control data that does not say where the datagram was sent is refused, not guessed from...OK
+38/38 pktinfo.test.control data is read where it lies, at any offset...OK
+All 38 tests passed.

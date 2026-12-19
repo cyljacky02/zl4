@@ -1,0 +1,4 @@
+e4b29c2b36b0641d16704014b63ebdeafa0dde28ed793dea246c79225726f38c  zig-out/bin/zl4
+6.12.115+deb13.1-cloud-arm64 barrier/candidate refusals 0 observation_ms 2 exit 0
+6.12.115+deb13.1-cloud-arm64 fault refusals 1 observation_ms 1001 exit None
+external watchdog killed the test process

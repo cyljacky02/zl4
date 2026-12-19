@@ -1,0 +1,7 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -810,0 +811,4 @@
++        if (UD.unpack(ud).op == .udp_recv_listen) {
++            sys.warn("diagnostic: refused listener cancel", .{});
++            return false;
++        }

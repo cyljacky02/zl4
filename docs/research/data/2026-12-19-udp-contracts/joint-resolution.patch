@@ -1,0 +1,42 @@
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -307,3 +306,0 @@
+-<<<<<<< 293dd2f
+-    const si = lookup(w, lid, key, &from) orelse openSession(w, lid, key, &from) orelse {
+-=======
+@@ -316 +313 @@
+-    var found = lookup(w, lid, key);
++    var found = lookup(w, lid, key, &from);
+@@ -324,2 +321 @@
+-    const si = found orelse openSession(w, lid, key) orelse {
+->>>>>>> 91636a3
++    const si = found orelse openSession(w, lid, key, &from) orelse {
+@@ -480 +475,0 @@
+-<<<<<<< 293dd2f
+@@ -507 +502 @@
+-=======
++
+@@ -533 +527,0 @@
+->>>>>>> 91636a3
+@@ -722 +715,0 @@
+-<<<<<<< 293dd2f
+@@ -725 +717,0 @@
+-=======
+@@ -727 +718,0 @@
+->>>>>>> 91636a3
+@@ -759,2 +749,0 @@
+-<<<<<<< 293dd2f
+-=======
+@@ -763,3 +751,0 @@
+-        const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
+-        errdefer sys.closeFd(client);
+->>>>>>> 91636a3
+@@ -789 +774,0 @@
+-<<<<<<< 293dd2f
+@@ -791 +775,0 @@
+-=======
+@@ -793 +776,0 @@
+->>>>>>> 91636a3
+@@ -1121 +1104 @@
+-    const si = lookup(&r.w, 0, try sys.localAddr(r.client)) orelse return error.TestUnexpectedResult;
++    const si = lookup(&r.w, 0, try sys.localAddr(r.client), &.{}) orelse return error.TestUnexpectedResult;

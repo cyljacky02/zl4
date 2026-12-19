@@ -1,0 +1,166 @@
+1	PR	MERGED		0dbbbc44d19d9642edcbb3f4c813a93218caa39b	docs: convert DECISIONS.md into revalidated ADRs
+2	PR	MERGED		b5831bcfc61ba99aad1656cf281aa90212ef7b87	chore: reconcile repo layout, and take a median of three for bulk
+3	PR	MERGED		55e20634fb1201091af89ba658924085a287bbaa	ci: build with --release, and let the 0.17-dev entry fail
+4	PR	MERGED		235eee06c5dc9daade4facd488f70d27e9b0cc63	docs: record the first CI benchmark results
+5	PR	MERGED		789c63b34f4850deb41de4612a938e6f1ea17222	metrics: count peer aborts apart from io_errors
+6	PR	MERGED		c2559d934f0bb91e0c3683997b71935643398d21	ADR-0002: the shared-nothing premise is verified
+7	PR	MERGED		a6a8b2e10b02c350e69083c742bdafc7ff8bc572	bench: generalise the scaling harness, and answer ADR-0002's open questions
+8	PR	MERGED		a20c0d114210c416d728adee05ba10212185117b	worker: bind listeners in worker order, so reuseport slots are addressable
+9	PR	MERGED		22f097b603b41a1f0aa02648cae9cb24232c1a83	Real-NIC run: answer ADR-0002's third open question, and measure ADR-0016's steering
+10	PR	MERGED		6a9bbc7bc3619175d62749478d85db8928c2d6a2	Put the +32.6% where operators will find it, and warn when it is missing
+11	PR	MERGED		8e74f8673716c7bef214c7a24754230eefd4e284	ADR-0016: mark the 2026-08-28 revalidation superseded
+12	PR	MERGED		9584d9bb423d43ece8832608170d9031cf610768	Research: virtio-net receive steering without RSS, and what the run logs already say
+13	PR	MERGED		22d6a80ad968b820aab6a3b45de6e954e43748d5	ADR-0016: the imbalance is not RSS, and the evidence belongs in the tree
+14	PR	MERGED		2c9f717c7b1ba3d77645eb0ef00a4c67fc8863ef	Measure virtio-net receive steering, and narrow the NIC-tuning headline to what was measured
+15	PR	MERGED		9d3fcd50be029b559c909ce3abdf7d5bf31b83f1	docs: re-verify every ADR source line reference; ten had drifted
+16	PR	CLOSED			Build IORING_REGISTER_NAPI busy polling behind a knob, off by default, for the next rental to measure
+17	PR	MERGED		6ecdc2a9ff696c47d6937414f36d3fec64927779	Build IORING_REGISTER_NAPI busy polling behind a knob, off by default, for the next rental to measure
+18	PR	MERGED		00d8ce480ed12b164b53eeb7046a4ab4a2df590e	bench: add the `rpsrfs` case, RFS with the RPS mask beside it, for the next rental
+19	PR	MERGED		55e3c7b56dbd2b200ea7d420d6fdf0bd7f0d681a	docs,data: the fourth rental — deferral above the turnaround wins; busy poll, rpsrfs and the wider mask measured
+20	issue	CLOSED	bug		Zero-copy held buffers escape recv_high backpressure accounting
+21	issue	CLOSED	bug		In-flight zero-copy sends are never cancelled at teardown; possible conns_active drift on dead receivers
+22	issue	CLOSED	enhancement		ZC slot reservation is implicit in send_busy serialization — add an assertion before it can alias
+23	PR	MERGED		8afa33d382c57dbd6637e9d0797e3ccc9a434d11	Observability: stale-completion counters, zero-copy hold gauges, per-worker conns_active
+24	issue	CLOSED	bug		Partially-sent zero-copy buffer can be recycled while the kernel still references its pages
+25	PR	MERGED		5fc77e96edc1b267179b75f85366c6fc5b8c6a38	Research: first kernel-side profile (A2) — the 87% decomposed, by load
+26	issue	CLOSED	bug		Zero-copy send failing with ENOMEM (optmem_max exhaustion) is treated as fatal and kills the connection
+27	PR	MERGED		0076b682d0e963a19bfb831d015bfeb81b07c33d	The zero-copy defect rig: byte-verified slow readers, four phases, two new instruments
+28	issue	CLOSED	bug		Buffer-starvation parking re-arms every parked receive each loop iteration: ~100k no-op ENOBUFS completions/s under sustained exhaustion
+29	PR	MERGED		f4c709b7f0c09d9de7e6e03305cde71d36d78eca	Zero-copy pins count against recv_high; ENOMEM backs off instead of killing the connection
+30	issue	CLOSED	bug		A send completing -EINTR is dropped without a re-kick, stalling the direction until the next event
+31	PR	MERGED		5767302c4ef630b25fc6199d7674e6f0bb3710cc	Teardown cancels finally reach zero-copy sends
+32	PR	MERGED		7036831048daa8f9414f9556f91b9db30fb8b7fe	Two zero-copy corruption mechanisms closed: pin the partial prefix, and a slot is busy until its notification
+33	PR	MERGED		c2d92b56333c93693e2718198d4421608cc8590d	Gate the starvation re-arm on headroom; unlink parked connections at free; stop swallowing INTR
+34	PR	MERGED		d1b94a3636d4bb726c1bc55d3a7d2ae4a186a3b2	Doc corrections: A1's real constraint, A4's load point, A5's upstream date-stamp
+35	PR	MERGED		7130cf0a6d69d458b026d011981fd6e129074301	IPv6 end to end, proven in CI
+36	issue	CLOSED			Min-timeout two-stage wait (6.12): replace the armed tick, measure cqes/enters vs p99
+37	PR	MERGED		0790e9bca9a0fe303e217e6b855a88969b1949c1	docs: ADR-0019 — reject the 6.12 two-stage min-wait (issue #36)
+38	issue	OPEN	enhancement		Physical-NIC measurements deferred: Vultr bare metal blocked by account monthly-fee limit
+39	issue	CLOSED	enhancement		Linode rental: A3 connection-distribution, the knobs-pass leftovers, and the 6.12 vs 7.1.8 kernel A/B
+40	issue	CLOSED	enhancement		The three-way: latest zl4 vs nginx (stream) vs haproxy (mode tcp), fair by construction
+41	PR	MERGED		cc7244019261ee415ac692529d289b4e9a7390ce	Three-way harness, A3 conn-distribution scrape, and the Vultr outcome
+42	PR	MERGED		21621ff7a5e1bf80217426a6a4240fb91de5f718	The Linode session: three-way verdict, A3, knobs leftovers, kernel A/B
+43	issue	CLOSED	enhancement		Recv bundles (IORING_RECVSEND_BUNDLE, 6.10): span multiple provided buffers per completion; predictions and rig
+44	PR	MERGED		0c940ede03cc1402fe5984dccd3f76896a94db37	Recv bundles behind recv_bundle, default off (issue #43: criterion met on three CI runs)
+45	issue	CLOSED	enhancement		Past-knee tail: zl4's 100-600 ms p99 accrues at 53-78% CPU, not at saturation - profile it
+46	PR	MERGED		7c0983f0828eca74bd2e0f407cc72b32ecb4ac89	bench: past-knee tail rig for issue #45; doc sweep from its first measurement
+47	issue	CLOSED	enhancement		NAPI static tracking (6.13): same busy-poll loop, no per-event bookkeeping — knob, mechanics tests, rental A/B
+48	PR	MERGED		c1945582b80854dd3052a98c55df4805c5e5694a	Track C 6.13 closure: wait regions rejected on paper (ADR-0021); napi_tracking static behind an opt-in knob (#47)
+49	PR	MERGED		bc20905d9cfd8019051b735d6639459b76cdf643	Build on 0.17-dev too: shim std.Build renames, drop `**` and the Type.Struct walk
+50	issue	CLOSED			2026-09-03 rental: four programs in one rotation — predictions before the first instance
+51	PR	MERGED		3dff7ba14d481b812810c4ff2923694b5d3f4652	2026-09-03 rental: rig hooks, four programs measured, docs swept
+52	issue	CLOSED	enhancement		Connection setup under a burst: every first exchange waits for the batch — two thirds of it was fd-table growth (ADR-0022); the rest is CQ order
+53	PR	MERGED		5dae1fd92aa098cd6e377d1081f7e3362d304585	bench: split each connection's first exchange out of rr; the p99.9 mode was that cohort (#45)
+54	issue	CLOSED	bug		A second SQE reservation can flush the first one unfilled: a connection that never answers and never drains (c4096 burst)
+55	PR	MERGED		f3388de9bed310a2ac147d7d29242b9521a79d6c	Burst rig for #52: the setup cost was the fd table growing under RCU; presize it before the first thread (ADR-0022)
+56	PR	MERGED		3c317b24d161414099c1dd43bfa047f4ccbedbec	#54: reserve a connect and its linked timeout in one call, so a submit-on-full cannot flush a blank SQE
+57	PR	MERGED		2e9717f9cfcc41c382d08d4e994a1caf63a6628e	tail rig: rep-major variant order (ORDER=rep, default); the fd-table A/B with pairs adjacent (#52 P23, P24)
+58	PR	MERGED		b0aef66e0025eef137e40d526a391ef980d148c5	burst rig: rep-major target order (ORDER=rep, default), as tail.sh; its first run in that order (#52 P25)
+59	issue	CLOSED	enhancement		Bulk per core on the next rental: zero-copy transmit against the send copy — zl4zc / zl4zcb / zl4b / haproxy in one rotation, predictions before the instance
+60	PR	MERGED		949e1dcc51cb0477f24fd60f5b9e8be367cf50ce	#59 rig: zc_bytes/zc_copied behind zero-copy sends, zl4zc/zl4zcb in the three-way, the ENOMEM's limit corrected; loopback never delivers zero-copy
+61	issue	CLOSED	enhancement		Zero-copy ENOMEM backoff lasts one send: the refused send's own notification (F_MORE on the failure CQE) and kick's chain-based slot test both clear zc_backoff; zc_enomem counts attempts, not episodes
+62	PR	MERGED		c77e1964275876866e2270b05fb0a58c8be22383	2026-09-04 rental: zero-copy transmit measured on the NIC (ADR-0023), #45's split program, the data directory
+63	issue	CLOSED	enhancement		Rig: nic-proxy.sh start overwrites zl4's per-run log on the proxy; archive it per run so a dropped row carries the proxy's own account
+64	issue	CLOSED	enhancement		Rig: the rr generator should timestamp its slow samples — the rr c256 whole-run p99.9 on the Linode rig is a 230–243 ms steady mode that TCP counters and the ss sampler do not explain
+65	issue	CLOSED	enhancement		Zero-copy share on the bulk shape: 64 KiB carried half the bytes (ADR-0023); the next program measures the threshold below it or a coalescing rule, predictions first
+66	PR	MERGED		b3d9d48458aaa04749975cee7f9b52448b777d03	rig: archive the proxy's per-run log (#63); bench rr timestamps and clusters its slow samples (#64)
+67	issue	CLOSED	bug		sys.info's 2 KiB line buffer truncates the final counters block: the zc rig's per-phase exit counters read <message truncated>
+68	PR	MERGED		40ce690a537508c5cf959275769cb98df349c5fc	#61: the zero-copy ENOMEM backoff outlasts one send — a refused send's notification neither lifts it nor counts as a copy, kick tests zc_pending; the zc rig's phase F makes the refusal reachable and prints the identity
+69	PR	MERGED		69bd08581201c887503693aa6739bbfb93fad7be	threeway rig: zl4zc16 and zl4zc32 contenders for #65's threshold rows; every zero-copy row proved at its own threshold; the five P2 gaps
+70	PR	MERGED		a1b5361d9db7393f2ba5ff2fe0f6ab7ad4002d9e	#65's threshold rows: zerocopy_min 32k and 16k buy nothing per core and carry fewer zero-copy bytes; ADR-0024 keeps the README at 64k
+71	PR	MERGED		9dc5a44e528548714732e50a1da81d7ed832f564	Fix final counter log truncation
+72	issue	CLOSED	enhancement		Count the eligible zero-copy send that copies because all four ZC_SLOTS are owed: ADR-0024's reading of the falling share has no counter behind it
+73	PR	MERGED		5295ad8575ad3a88aa0b3c161d6ce72da39458de	feat: count eligible zero-copy sends copied without a slot
+74	PR	MERGED		96220d64b50218e3905ddf321d431b506315374f	docs: record mixed zero-copy slot-cap NIC reading
+75	PR	MERGED		593000f8401e5f3b81c713359f3f59eaece91644	bench: controlled four-versus-eight zero-copy slot probe
+76	PR	MERGED		906d5bd475443c71a091a8a021db849c17273ff2	docs: record issue 65 slot intervention
+77	issue	CLOSED	question		Decide the production response to zero-copy slot pressure
+78	PR	MERGED		6f5676e722b9fd217922bf8086c004a2a7dcb340	issue77: off-rental evidence instrumentation for the retained-buffer headroom gate
+79	PR	MERGED		8f7ba23b7d9bb6dc9e243f7b2c41e251ef2a3195	issue77: contract review record, amendments B1-B8, discoverability
+80	PR	MERGED		0ec60cace7729bf49dee97026b9da101f8fcf40f	bench: rr payload byte verification (Step 2B A8, for #77)
+81	PR	MERGED		2fc51a6197d1df3af5f4bd6cba94b6829a99dee6	bench: validation attempt store foundation (Step 2B A7, for #77)
+82	PR	CLOSED			bench: add strict FIN EOF producer for Step 2B (for #77)
+83	PR	CLOSED			bench: deterministic opcode and refcount evidence (for #77)
+84	PR	CLOSED			bench: add kernel qualification prerequisite (for #77)
+85	PR	CLOSED			bench: add bounded external actor observations (for #77)
+86	PR	CLOSED			bench: attempt-scoped raw evidence freeze
+87	PR	CLOSED			Step 2B: integrate zero-copy validation tooling
+88	PR	MERGED		3cadb40d0ec8ecbba7b0d976a822edca4254d507	issue77: payoff-first execution order and NIC payoff contract (for #77)
+89	issue	CLOSED	bug		bench: four-slot zero-copy rig rows run an unhashed binary (2026-09-05 provenance gap)
+90	PR	MERGED		8f76588f1100a9f358de656b6886a4313af71bb9	bench: NIC payoff rig slice 1: contenders, artifacts and independent pairs (for #77)
+91	issue	CLOSED			bench: complete NIC payoff slot-use and boot observations (part 4, for #77)
+92	PR	MERGED		f14a467da416e4a7776a60caa2fce5c26d2ff8bc	bench: NIC payoff part 4, slot-use mask and per-run boot identity (for #91, #77)
+93	PR	MERGED		c3881fffb5f08ee12eca715fba16e018d9e7cb70	docs: retain the 2026-09-05 deploy driver; qualify the four-slot rows' binary identity (for #89)
+94	PR	MERGED		746e38120509a404b8f8443c367228858e3d1b45	docs: record the 2026-10-30 NIC payoff sitting, branch 5 payoff failed (for #77)
+95	PR	MERGED		1f60e5edb66abaa7270fc9ff7c63690e523cdc1f	docs: ADR-0026 retains four zero-copy notification slots (for #77)
+96	issue	CLOSED	bug		bench: the validation attempt store's raw "freeze at collected" is not enforced
+97	PR	MERGED		06f02d94d7ac484df29ed53636e47265c9a0520e	bench: enforce the attempt store's raw freeze at collected (for #96)
+98	issue	CLOSED	enhancement		Move the toolchain to Zig 0.17.0 and drop 0.16
+99	issue	CLOSED	enhancement		Kernel support policy: floor 6.12, recommended 6.18.60+, capability probes instead of uname
+100	issue	OPEN	enhancement		Remove the two fallbacks the 6.12 floor makes unreachable (basic-ring retry, REPORT_USAGE downgrade), under Issue 77's process
+101	issue	OPEN	enhancement		Rig: move NIC measurements to the recommended kernel (6.18.60+) and re-baseline the three-way comparison
+102	issue	OPEN	question		Incremental provided-buffer consumption (IOU_PBUF_RING_INC): paper analysis before any code
+103	PR	MERGED		d54a70150943426dd5df2755c73caeecf79ef020	docs: Zig 0.17.0 and kernel support research, ADR-0027, CONTEXT.md (for #98, #99)
+104	PR	MERGED		87199028784ec634f3314f20135ab294a5b54a0c	build: move to Zig 0.17.0 and drop 0.16 (for #98)
+105	PR	MERGED		ddc9eb583bda4615df3abb1b80602e47f64a4ebd	src: Zig 0.17 simplifications: cqe.err(), std ABI constants, sin_addr bytes, @divCeil (for #98)
+106	PR	MERGED		f6d9da8eb489ce91a5c3e43acbcbb4b61b3ae542	kernel: startup capability check for the 6.12 floor; remove sqpoll and share_wq; correct version figures (for #99)
+107	PR	MERGED		e17811eb087e917f92ed0b9b913cf3ec82379cf1	ci: test.yml boots the kernel floor (6.12.115) and recommended kernel (6.18.60) in VM lanes (for #99)
+108	PR	MERGED		93038b26b65de6129d44b7829e3f742b61f7b113	docs: ADR line references re-checked against the source (2026-11-01)
+109	issue	CLOSED	bug		stats endpoint: one idle client stalls every scrape and keeps zl4 from exiting after SIGTERM
+110	issue	CLOSED	enhancement		First test release, 1.0.0-beta.1: version string, release workflow and notes, license
+111	PR	MERGED		5b9af9d5c9adbc985d8a8a74063a25847140780b	stats endpoint: bound each client's reads and writes, so a silent client cannot stall scrapes or shutdown (for #109)
+112	PR	MERGED		58145d39f5cec20f8216841b6f9237943d372e6b	release: version 1.0.0-beta.1 with the binary's identity in -V; release workflow, notes and Apache-2.0 license (for #110)
+113	issue	CLOSED	bug		ci: skip-check-test.sh cannot fail: its piped case_ calls count failures in a subshell
+114	PR	MERGED		c042539a32c0f794a63314dbff7c729eea16fca3	ci: skip-check-test.sh can fail again, and test.yml proves it with a canary on every run (for #113)
+115	PR	MERGED		c634a3d734dddca4f515c41e42c9306e600db7df	src: Workers owns each worker from bind to release
+116	PR	MERGED		045c2135ef962a9cf9d133e9976344a55c80972f	ci: one command accounts for each lane's All suites build
+117	issue	CLOSED	bug		worker: out of descriptors, accept re-arms at once and spins: one EMFILE completion, warning and conns_rejected per lap
+118	issue	CLOSED	bug		shutdown: releasing a worker from the main thread cannot unregister its buffer ring (EEXIST), and Debug builds print a stack trace per worker
+119	issue	CLOSED	bug		ci: account-lane.sh fails a lane without saying why when it cannot write its artifacts, and can blame a suite that passed
+120	issue	OPEN	bug		ci: account-lane.sh's other write failures stop a lane without an ::error:: line, and a log cut off mid-line hides a suite's annotation
+121	PR	MERGED		164dcdab6416a7e11f4e8263cb32ed5d097a2b56	ci: account-lane.sh names an artifact it cannot write, and blames no suite that passed
+122	PR	MERGED		5bb2f4ad37c6e1d07d177194e20dafda6e7a625c	fix: the owner releases a worker without the io_uring_register its ring refuses
+123	PR	MERGED		7b5e74fd8af558bcaf54d5861914bdf2ca4a39da	src: a worker out of descriptors re-arms accept on its tick and warns once an episode
+124	issue	CLOSED	enhancement		workers: release each worker on its own thread, not split between it and the owner
+125	issue	CLOSED	enhancement		worker, udp: one re-arm rule for every multishot arm that runs short of descriptors or buffers
+126	issue	CLOSED	enhancement		ci: one accounting module reads Zig's test output; five places parse it today
+127	issue	CLOSED	enhancement		tcp: one send pipeline per relay direction, instead of a dozen Dir fields shared by five functions
+128	issue	CLOSED	enhancement		startup: decide every optional kernel feature once, before any worker starts
+129	issue	CLOSED	enhancement		tcp, udp: let dispatch own the reference count, not every handler
+130	issue	OPEN	enhancement		tests: relay tests that run without evidence capture
+131	issue	OPEN	enhancement		build: let build.zig declare every test configuration, so test.yml stops writing build options
+132	issue	OPEN	enhancement		main: build the run's shared state from Config in one place
+133	PR	MERGED		3d654ce25d9e0f3785cdb5c8c2def616993d1da2	src: each worker releases what it made on its own thread
+134	PR	MERGED		b682c03aae5797373c81a3458fcd5b27e11bbef7	test: relay tests that build their worker through init and read its ring (for #130)
+135	PR	MERGED		ea87e564485c6674cf85e6c4e37009e6f2261548	src: one re-arm rule for every multishot arm; UDP receives out of buffers wait for headroom
+136	PR	MERGED		487a61829d6eba1cae29934991a93c70bb3807f2	src: one send pipeline per relay direction, instead of a dozen Dir fields shared by five functions
+137	PR	MERGED		0f2d785e04385e470f6c7de378dd35a10a558f89	src: one submit step takes the reference, dispatch drops it, and a refused submission is retried at the next tick
+138	PR	MERGED		e8a8172a79fb7d052d98b20ad4ed267ca05c0575	ci: one accounting module reads Zig's test output
+139	PR	MERGED		5d4ef7e5377ab6a2e9e1990646207786e6751240	src: decide every optional kernel feature once, on the probe ring, before any worker starts
+140	issue	OPEN	bug		ci: fail closed when reading the expected skip policy fails mid-stream
+141	PR	OPEN			ci: fail closed when the expected skip policy cannot be read in full
+142	issue	OPEN	bug		worker: prove control-I/O quiescence before drained cleanup
+143	issue	OPEN	bug		rearm: guarantee parked-receive progress below the 1/8 buffer wake threshold
+144	issue	OPEN	enhancement		napi: expose static NAPI add-id registration failures per worker
+145	issue	OPEN	enhancement		worker: measure and bound full-SQ retry scans and warning amplification
+146	issue	OPEN	enhancement		send_pipeline: clarify and test the 1 MiB coalescing cap
+147	issue	OPEN	enhancement		ci: publish reproducible test receipts while GitHub Actions is unavailable
+148	issue	OPEN	documentation		docs: replace fragile source line references in lifecycle and evidence notes
+149	issue	OPEN	bug		udp: a listener bound to the wildcard answers from the route's address, not the one the client sent to
+150	issue	OPEN	enhancement		udp: send the PROXY header in every datagram, as the specification requires (refused on UDP until then)
+151	issue	OPEN	bug		startup: a taken stats port or a failed auxiliary thread starts a degraded proxy
+152	issue	OPEN	question		shutdown: SIGHUP kills without a drain, a second stop signal does nothing, and /metrics is gone for the whole drain
+153	issue	OPEN	enhancement		udp: datagrams the kernel drops, and sends that fail, are invisible or counted as relayed
+154	issue	OPEN	enhancement		udp: a reply the backend sends after a drain begins is lost
+155	issue	OPEN	bug		drain: three ways a drain can fail to end (read from the code, not reproduced)
+156	issue	OPEN	bug		health: active checks are TCP connects, so `health on` takes healthy UDP-only backends out of rotation
+157	PR	MERGED		77d1c36fa171df031169a385d0b85199323d1426	udp, main, workers: datagrams whole or not at all; a start that can be stopped; a failure that exits 1
+158	issue	OPEN	enhancement		metrics: a backend's health state is not on /metrics
+159	issue	OPEN	bug		config: `health_rise 0` and `health_fall 0` are accepted, and `health_fall 0` means two opposite things
+160	issue	OPEN	enhancement		upstream: entering and leaving fail-open is not logged
+161	issue	OPEN	bug		health: the checker stops at 256 pending probes in a listener, and servers past them are never checked
+162	PR	OPEN			health: a UDP listener names its health check; refused datagrams count; a DOWN backend loses its flows
+163	issue	OPEN	enhancement		udp: a session to a backend that never answers lives as long as its client keeps sending
+164	PR	OPEN			udp, pktinfo, worker, sys: a wildcard listener answers from the address its client sent to
+165	issue	OPEN	bug		udp: delivered broadcast or multicast datagrams are relayed once per worker
+166	issue	OPEN	bug		startup: `transparent on` applies IP_TRANSPARENT softly and starts non-transparent on EPERM

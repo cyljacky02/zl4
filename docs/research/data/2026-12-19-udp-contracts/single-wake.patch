@@ -1,0 +1,13 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -1243,0 +1244,10 @@
++        }
++        // Diagnostic only: try a single parked arm on a tick with spare
++        // buffers. Tests one waiter; this LIFO choice does not prove fairness.
++        if (!self.draining and self.br.available() > 0 and self.parked.head != rearm.NIL) {
++            const node = self.parked.head;
++            const a = self.armOf(node);
++            std.debug.assert(a.state == .short_of_buffers);
++            self.parked.head = a.next;
++            a.* = .{};
++            self.submitArm(node);

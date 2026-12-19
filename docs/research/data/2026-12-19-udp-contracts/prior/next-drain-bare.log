@@ -1,0 +1,27 @@
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (77d1c36)
+stats disabled; signal timing early
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.48 rc 0 delivered 3 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 321']
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (293dd2f)
+stats disabled; signal timing early
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.58 rc 0 delivered 3 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 321']
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (293dd2f-test-only-no-nb)
+stats disabled; signal timing early
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.16 rc 0 delivered 3 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 321']
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (77d1c36)
+stats disabled; signal timing late
+before TERM received 255
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.34 rc 0 delivered 257 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 67']
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (293dd2f)
+stats disabled; signal timing late
+before TERM received 255
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.42 rc 0 delivered 257 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 67']
+kernel 6.18.68-061868-generic arch aarch64 test drain binary zl4 1.0.0-beta.1 (293dd2f-test-only-no-nb)
+stats disabled; signal timing late
+before TERM received 255
+armed pending 321 drain_timeout_ms 100 exit ms upper (observed) 5.41 rc 0 delivered 257 of 324
+final ['[info ] worker 0: draining 0 connections, closing 6 udp sessions', '[info ] zl4_udp_sessions_active 0', '[info ] zl4_udp_packets_down 324', '[info ] zl4_udp_dropped 0', '[info ] zl4_io_errors 67']

@@ -1,0 +1,34 @@
+mainci
+row=OK eacces=0 verdict=0
+  result: test	sample.test.case	OK
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN eacces=0 verdict=1
+  result: test	sample.test.case	?
+  output: ::error::no recognised result on runner: sample.test.case (test)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN eacces=1 verdict=0
+  result: test	sample.test.case	?
+  output: awk: cannot open "TMP/lane/results.tsv" (Permission denied)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=OK eacces=1 verdict=0
+  result: test	sample.test.case	OK
+  output: awk: cannot open "TMP/lane/results.tsv" (Permission denied)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+idiom: reader-ok status=1; reader-failed status=0 exit=0
+141
+row=OK eacces=0 verdict=0
+  result: test	sample.test.case	OK
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN eacces=0 verdict=1
+  result: test	sample.test.case	?
+  output: ::error::no recognised result on runner: sample.test.case (test)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=UNKNOWN eacces=1 verdict=0
+  result: test	sample.test.case	?
+  output: awk: cannot open "TMP/lane/results.tsv" (Permission denied)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+row=OK eacces=1 verdict=0
+  result: test	sample.test.case	OK
+  output: awk: cannot open "TMP/lane/results.tsv" (Permission denied)
+  output: Run directly: 1 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.
+idiom: reader-ok status=1; reader-failed status=0 exit=0

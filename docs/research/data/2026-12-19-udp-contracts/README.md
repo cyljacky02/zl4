@@ -1,0 +1,82 @@
+# Replaying the UDP contract review (2026-12-19)
+
+This is a measurement archive, not a change to a shipping binary. [Findings and recommendations](../../2026-12-19-udp-contracts.md) and [kernel sources](../../2026-12-19-sendmsg-kernel-contract.md). The probes launch real release processes unless explicitly marked synthetic. The `*.patch` files are **diagnostic inputs**, not production fixes. In particular, do not ship `listener-only.patch`: it can wait for a cancel that never got submitted.
+
+## Read the record first
+
+```sh
+# From this directory
+shasum -a 256 -c SHA256SUMS
+python3 -B derive.py
+```
+
+`derive.py` checks this sitting, including its failures. Passing it means the data are internally consistent, **not** that the software passed. `pressure.py`, by contrast, returns nonzero on loss. A timed-out, skipped, interrupted, wrong-kernel or unpressured row is not a passing row. Do not turn the outer loop's exit status into the verdict of its children.
+
+| Input | Identity |
+|---|---|
+| `77d1c36` | main `77d1c36fa171df031169a385d0b85199323d1426` |
+| `293dd2f` | PR 164 `293dd2f29fcb8364c652a1db7362f39c34c4c8d8` |
+| `91636a3` | PR 162 `91636a389c9dae92f398624e6c4c4028c24d46e2` |
+| `da6b855` | PR 141 `da6b855901e8a8f3df73a39f82f31958fe43f272` |
+| `trial` | `293dd2f` plus `wildcard-mode.patch` only; **not** the listener barrier |
+| `progress` | stock `293dd2f` plus `single-wake.patch`, one waiter per tick (diagnostic LIFO, not a fairness solution) |
+| `barrier/baseline` / `barrier/candidate` | stock `293dd2f` / `293dd2f` plus `listener-only.patch` only; **not** `77d1c36` vs `293dd2f` |
+| `joint` | diagnostic three-way source integration of `293dd2f` and `91636a3` with `joint-resolution.patch` over Git's conflict output, then `wildcard-mode.patch`. Not a GitHub head. `src/udp.zig` SHA-256 `2421cbbc4d5462f985f83defca1a5c2c5349c50c809403755585b969bed51a77`. |
+| `floor` / `next` | arm64 Linux `6.12.115+deb13.1-cloud-arm64` / `6.18.68-061868-generic`, Zig 0.17.0, Python 3.13.5 / 3.14.4. **Not** x86_64 or Linux 6.18.60. |
+
+`tracker.tsv` contains number, kind, state, labels, merge object if any, title. It is a point-in-time index, not a dump of private comments. Query: `gh issue list --state all --limit 1000 --json number,title,state,labels,body,comments` and `gh pr list --state all --limit 1000 --json number,title,state,labels,mergeCommit,body`, plus open-PR refs, reviews and checks. GitHub IDs 1–166 occur exactly once. The full histories of the PRs are not duplicated here.
+
+## Rebuild
+
+Use a fresh directory and a clone with all four objects (fetch the PR heads by number if necessary). At its root run `bash docs/research/data/2026-12-19-udp-contracts/prepare.sh /tmp/zl4-contracts-NEW`. This only assembles throwaway source trees; the script checks the conflict resolution against the exact UDP blob. Git 2.56.1, ordinary merge conflict markers, short labels as written. In a disposable Linux VM, from that new directory as an ordinary user:
+
+```bash
+set -euo pipefail
+for x in 77d1c36 293dd2f 91636a3 trial progress joint barrier/candidate fault; do
+  id=$x
+  case $x in fault) id=293dd2f-fault;; progress) id=293dd2f-single-wake;; joint) id=joint-trial;; barrier/candidate) id=293dd2f-listener-only;; esac
+  (cd "$x"; zig build --release -Dcommit="$id"; sha256sum zig-out/bin/zl4)
+done
+ns() { sudo -n timeout 30s unshare -n python3 -IuB "$@"; }
+lo() { sudo -n timeout 90s unshare -n bash -ec '
+  ip link set lo up
+  exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs python3 -IuB "$@"
+' _ "$@"; }
+```
+
+Require `io_uring`, iproute2 including `tc` with TBF, veth support, `util-linux`, sudo and unprivileged access to the compiled executable. **Never run on a shared production network.** `ns` runs the network setup and client driver as root in a new network namespace; it starts the proxy with the original UID/GID and no supplementary groups. `lo` drops privileges before running the probes. Use outer watchdogs; don't disable Python assertions.
+
+## Receipts and negative controls
+
+- **`logs/{floor,next}-uring.log`**: `cc -O2 -Wall -Wextra uring.c -o uring -luring`, then `sudo -n timeout 38s unshare -n python3 -IuB uring.py` in the disposable VM. Add `liburing-dev` and a C compiler. This standalone comparison reuses the prior review's program; no zl4 code. The driver launches that local test executable as root in its isolated namespace; review the source first. Exit 0 means the experiment ran: compare `CQE_ok`, `EAGAIN`, `other` and `verified`, not exit alone.
+- **`logs/gate-{floor,next}.log`**: `ns pressure.py ./293dd2f/zig-out/bin/zl4 small` is the shortest red on the floor. Repeat separately for `defaults` and `vip` and for `trial`; run `small` and `defaults` on `77d1c36`. The latter collapses the six VIPs, so it is not a matched VIP control. The new tests used unconnected clients, compared every byte, recipient, address and port, rejected duplicates and foreign frames, and sampled retained buffers. The `rc=` lines are individual child statuses. A sampled minimum of 256/4096 held is a **test setup check**, not a kernel threshold. `small` and `vip`: 6 × 54 replies, 1,200 bytes, 1,024 kbit/s, `sndbuf 1`, 128 SQ, 512 buffers. `defaults`: 128 × 60, 10 Mbit/s, no socket, buffer or SQ override. The cases do not require delivery order. `vip` uses one client socket to six different IPv4 destinations. This is separate from the original review's connected-client burst.
+- **`logs/cross-kernel.log`**: take the very same `293dd2f` and `trial` Linux arm64 binaries built on the floor and place each under `<floor-head|floor-trial>/zig-out/bin/zl4` on the 6.18.68 VM. Run the `small` and `defaults` pressure tests there. Compare SHA-256 with the floor, not just `-V`. `logs/binaries-*.txt` records the two guests' native build hashes. No binaries are published.
+- **`prior/`**: selected evidence from the preceding review, not this sitting. The `*.log` files are unchanged; `*-policy.txt` retains the `test policy`, `table=` and `unchanged flow` lines, `*-burst*.txt` the result, geometry and accounting lines, and `mutations.txt` the runner headers and final summaries rather than local stack traces. The `lab.py` and `burst.py` files are that review's original diagnostic scripts.
+- **`logs/replayed-burst-floor.log` and `logs/dose-floor.log`**: previous review's connected-client diagnostic, distinct from the new gate. From `prior/`, in a disposable VM with **trusted locally built executables only** (this earlier script runs the proxy as root in the private namespace): `ns burst.py ../293dd2f/zig-out/bin/zl4 128 60 1200 10`. Order at 60: trial, PR, main; only the kernel, geometry, count, metrics, qdisc and exit lines are retained. Then PR alone with 40, 50, 46, 52, 54 and 48 instead of 60, one sitting, retaining kernel, geometry, result, metrics, qdisc lines. Script exit 0 checks error reconciliation, **not** delivery. Do not use as a release gate.
+- **`logs/geo-*.log`**: `ns headroom.py ./293dd2f/zig-out/bin/zl4 57 --live --paced`, then `ns headroom.py ./$x/zig-out/bin/zl4 8185 --defaults --live` without and with `--paced` for `293dd2f`, `77d1c36`, `trial`, `progress`. `--defaults` keeps the default arena, SQ, tick, pool size and socket buffers, but still uses one worker, three listeners, stats, `idle_timeout 0`, a near-full arena and an intentionally extreme 1 kbit/s veth. It uses 144 slow-path clients rather than one. `--paced` spaces the twelve unrelated sends 3 ms apart, before the observation window. No SIGSTOP. The earlier `steady`/`progress` runs predate the addition of these options.
+- **`logs/steady-*.log`**: `ns headroom.py ./293dd2f/zig-out/bin/zl4 57 --require-progress` fails if the second port still has a backlog when checked. The observation runs omitted that final assertion. Run held counts 57, 56 and 60 against `293dd2f`, `77d1c36`, `trial`. The default coalesces a burst by stopping and immediately resuming the proxy. `--live` does neither; floor `293dd2f` held counts in order: 57, 56, 60, 61, 58, 57, 56, 60. A third listener must progress, `bufs_held` must be stable at both observations, and the second must deliver all twelve after removing the first path's TBF. Removing a qdisc can discard its queued traffic: **only the unrelated port is the delivery oracle**. `steady-next.log` extracts the observation and recovery lines from the combined Linux 6.18 run.
+- **`logs/progress-*.log`**: run `ns headroom.py ./progress/zig-out/bin/zl4 57 --require-progress`, then 56, 60 and 61. The window includes an extra control exchange and 25 ms settle. The first successful variant is not a fairness proof or a production latency bound.
+- **`logs/interop-*.log`**: `lo interop.py ./77d1c36/zig-out/bin/zl4` in a fresh directory with a copy of the script and a path to the executable. Ordinary TCP copying, concurrent reads, only the backend FIN timing changes. No socket stall is induced. Temporary VM directory names in those logs are run-specific.
+- **`logs/new-handoff-*.log`**: `bash handoff-run.sh joint` runs both unmodified heads (`91636a3`, `77d1c36`) and the temporary integration. A's TCP check is closed while both UDP endpoints remain able to reply. No receive on either backend within 350 ms is paired with `udp_packets_up`, `udp_dropped`, `conns_rejected` and the next request, not just a timeout. One spare, none, one (fewer clients), none, one. `lo handoff.py ./91636a3/zig-out/bin/zl4 --require-handoff` makes a miss red. `lo handoff.py ./joint/zig-out/bin/zl4 --paired-burst --require-handoff` batches 8 moves from 8 clients × 2 VIPs; only this burst uses a controlled SIGSTOP/SIGCONT. Verify all unaffected siblings still reply from their VIP. The observed spare-slot relation is not a general capacity law. `logs/joint-build.log` includes the focused floor test: `zig test --dep build_options -Mroot=src/main.zig -Mbuild_options=testopts.zig --test-filter udp.test --test-filter health.test --test-filter pktinfo.test` inside `joint`, in a non-root loopback namespace. `testopts.zig` used the `OPTIONS` literal from `293dd2f`'s Issue 149 `probes/mutations.py` (version `dev`, evidence disabled, ordinary defaults). `tar` warnings concern ignored macOS extended attributes, not test results.
+- **`logs/sweep-*.log`**, **`logs/check-tcp-*.log`**: `lo sweep.py ./91636a3/zig-out/bin/zl4` uses UDP health requests; `lo sweep_tcp.py ./$x/zig-out/bin/zl4` uses `check=` with occupied local listen queues, on `77d1c36`, `293dd2f`, `91636a3`. Send TERM at first probe or first `SYN_SENT`, respectively. Time is monotonic to observed exit; `drain_logged` only says the worker had logged its drain when sampled. No relayed sessions or stats thread. `drain_timeout` is a connection-drain setting, not a documented process deadline.
+- **`logs/reader.log`**, synthetic: `(cd ci-da6b855; bash ../reader.sh)`, repeat with `ci-77d1c36` (`mainci` in log). Observe a good test, an unknown result, then the same unknown with only its reader failing. Two further controls return a zero process status while printing `FAIL` and `LEAK` independently. The counts before each case set are successful fixtures from `bash .github/account-lane-test.sh`; `ACCOUNT_LANE_TEST_CANARY=1 bash .github/account-lane-test.sh` must fail on the canary alone. The second implementation `reader-eacces.sh` (same invocation, non-root, `logs/reader-eacces.log`) injects a permissions failure after the count so the real `awk` reads a now-unreadable file. No real CI corruption is asserted.
+
+### Listener release: two different successors
+
+**Negative control**: `lo refusal.py` compares `barrier/candidate` with the same build plus `refuse-cancel.patch` (`fault`). It returns false in the listener cancellation path on every request; the current worker made exactly one attempt per run. `logs/refusal-*.log` record the deliberate fault and watchdog. An `exit None` means alive at the observation, not a diagnosed infinite wait. The script kills and reaps only its child. This does not simulate a real SQ filling or establish the frequency of a refusal.
+
+In `barrier/`, use the **unmodified** scripts extracted from `293dd2f` by `prepare.sh`. Each invocation uses its own namespace:
+
+```bash
+cd barrier
+old() { sudo -n timeout 150s unshare -n bash -ec '
+  ip link set lo up; ip addr add 10.9.0.100/32 dev lo
+  export SANDBOX_NETNS=$(readlink /proc/self/ns/net)
+  exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs python3 -IuB "$1"
+' _ "$1"; }
+old balanced.py
+old restart.py
+mkdir next; cp balanced.jsonl next/; python3 analyse_balanced.py
+```
+
+`logs/barrier-*.jsonl` and `.txt` use the **plain-socket** successor, 24 balanced blocks with 8 pairs and 2 plain controls per block. The historical analysis script expects a directory literally named `next` even for the floor. Its intervals resample blocks, not packets. `first_ms` starts at the parent's return from `wait`, not at TERM. In `logs/restart-*.jsonl` the old proxy has processed a request and the new one is a real four-worker proxy. The latter's acceptance point is backend receipt, after successor startup. Compare like with like, not the two probes' absolute rates. Upper scan times and a zero count in a finite trial are not lifetime proofs.

@@ -1,0 +1,18 @@
+6.12.115+deb13.1-cloud-arm64 293dd2f paced held 57 free 7 before_release 12 of 12 window_ms 30 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 29, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 293dd2f live held 8185 free 7 before_release 7 of 12 window_ms 1108 control ok rx_queue 4480 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 293dd2f paced held 8185 free 7 before_release 12 of 12 window_ms 27 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 77d1c36 live held 8185 free 7 before_release 7 of 12 window_ms 1103 control ok rx_queue 4480 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 77d1c36 paced held 8185 free 7 before_release 12 of 12 window_ms 26 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 trial live held 8185 free 7 before_release 7 of 12 window_ms 1105 control ok rx_queue 4480 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 8, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 8, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 trial paced held 8185 free 7 before_release 12 of 12 window_ms 30 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 progress live held 8185 free 7 before_release 12 of 12 window_ms 259 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 1, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 7, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
+6.12.115+deb13.1-cloud-arm64 progress paced held 8185 free 7 before_release 12 of 12 window_ms 27 control ok rx_queue 0 rx_drops 0 delta {'bufs_held': 0, 'buf_exhausted': 0, 'udp_packets_up': 13, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 26, 'cq_overflow': 0, 'sq_full': 0}
+after_release 12 of 12 rx_queue_and_drops (0, 0)
