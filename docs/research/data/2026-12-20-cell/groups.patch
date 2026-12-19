@@ -1,0 +1,81 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -194,0 +195,2 @@
++    datagrams: bufring.BufRing = .{},
++    udp_wait: rearm.Parked = .{},
+@@ -385 +387,4 @@
+-        try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers), cfg.buffer_size);
++        // Throwaway mixed listener release build only. Same total payload bytes.
++        if (!self.has_tcp or !self.has_udp or evidence_enabled) return error.MixedOnly;
++        try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers / 2), cfg.buffer_size);
++        try self.datagrams.init(self.ring.fd, 2, @intCast(cfg.buffers / 2), cfg.buffer_size);
+@@ -607,0 +613 @@
++        self.datagrams.deinit();
+@@ -827 +833 @@
+-        s.buf_index = self.br.group;
++        s.buf_index = self.datagrams.group;
+@@ -933 +939,5 @@
+-        switch (self.parked.admit(self, node, self.br.available())) {
++        const at: ArmPlace = @bitCast(node);
++        const dgram = at.kind == .listener or at.kind == .session;
++        const list = if (dgram) &self.udp_wait else &self.parked;
++        const arena = if (dgram) &self.datagrams else &self.br;
++        switch (list.admit(self, node, arena.available())) {
+@@ -1000 +1010 @@
+-            self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
++            self.stats.bufs_held.add(@as(i64, self.br.held + self.datagrams.held) - self.stats.bufs_held.get());
+@@ -1024,0 +1035,4 @@
++        if (self.datagrams.flush()) {
++            var d = self.udp_wait.wake(self, self.datagrams.available(), self.datagrams.count);
++            while (d.next()) |node| self.submitArm(node);
++        }
+@@ -1270 +1284,2 @@
+-            if (self.parked.retire(self, listenerArm(@intCast(i)))) {
++            const list = if (l.cfg.proto == .udp) &self.udp_wait else &self.parked;
++            if (list.retire(self, listenerArm(@intCast(i)))) {
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -162 +162 @@
+-            if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
++            if (!w.datagrams.noteConsumed(bid)) w.stats.bundle_desync.inc();
+@@ -181,2 +181,2 @@
+-    w.br.take(bid, 0, 0);
+-    w.br.release(bid);
++    w.datagrams.take(bid, 0, 0);
++    w.datagrams.release(bid);
+@@ -214 +214 @@
+-    if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
++    if (!w.datagrams.noteConsumed(bid)) w.stats.bundle_desync.inc();
+@@ -220 +220 @@
+-    const buf = w.br.data(bid);
++    const buf = w.datagrams.data(bid);
+@@ -266 +266 @@
+-    op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
++    op.prep_send(s.fd_up, w.datagrams.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
+@@ -272 +272 @@
+-    w.br.take(bid, payload_off, len);
++    w.datagrams.take(bid, payload_off, len);
+@@ -362 +362 @@
+-    op.buf_index = w.br.group;
++    op.buf_index = w.datagrams.group;
+@@ -378 +378 @@
+-    const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
++    const payload: []const u8 = if (bid != NILB) w.datagrams.data(bid)[0..len] else s.sa[0..0];
+@@ -389 +389 @@
+-    if (bid != NILB) w.br.take(bid, 0, len);
++    if (bid != NILB) w.datagrams.take(bid, 0, len);
+@@ -409 +409 @@
+-        if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
++        if (!w.datagrams.noteConsumed(bid)) w.stats.bundle_desync.inc();
+@@ -413 +413 @@
+-        if (len > replyRoom(w.br.bsize)) dropOversized(w, bid) else reply(w, si, bid, len);
++        if (len > replyRoom(w.datagrams.bsize)) dropOversized(w, bid) else reply(w, si, bid, len);
+@@ -422 +422 @@
+-            if (!w.br.noteConsumed(bid)) w.stats.bundle_desync.inc();
++            if (!w.datagrams.noteConsumed(bid)) w.stats.bundle_desync.inc();
+@@ -450 +450 @@
+-    if (bid != NILB) w.br.release(bid);
++    if (bid != NILB) w.datagrams.release(bid);
+@@ -473 +473 @@
+-    _ = w.parked.retire(w, Worker.sessionArm(si));
++    _ = w.udp_wait.retire(w, Worker.sessionArm(si));

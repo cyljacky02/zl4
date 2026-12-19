@@ -1,0 +1,4 @@
+{"kernel": "6.18.68-061868-generic", "action": "close", "accepting": 1, "after": "echo"}
+{"kernel": "6.18.68-061868-generic", "action": "shutdown", "accepting": 0, "after": 111}
+{"kernel": "6.18.68-061868-generic", "action": "shutdown", "accepting": 0, "after": 111}
+{"kernel": "6.18.68-061868-generic", "action": "close", "accepting": 1, "after": "echo"}

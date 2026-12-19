@@ -1,0 +1,31 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -149,0 +150 @@
++    reply_holds: u32 = 0, // Only for the bounded UDP reply experiment.
+@@ -193,0 +195 @@
++    bulk_held: u32 = 0, // Diagnostic aggregate for the two bulk listeners.
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -169 +169 @@
+-        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe),
++        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe, ud.op == .udp_send_cli),
+@@ -370 +370,3 @@
+-    if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
++    const listener = &w.listeners[s.lid];
++    const denied = listener.reply_holds >= 48 or (s.lid < 2 and w.bulk_held >= 48);
++    if (s.state != .open or s.inflight >= MAX_INFLIGHT or (bid != NILB and denied)) {
+@@ -389 +391,5 @@
+-    if (bid != NILB) w.br.take(bid, 0, len);
++    if (bid != NILB) {
++        listener.reply_holds += 1;
++        if (s.lid < 2) w.bulk_held += 1;
++        w.br.take(bid, 0, len);
++    }
+@@ -447 +453 @@
+-fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
++fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe, reply_send: bool) void {
+@@ -448,0 +455,4 @@
++    if (reply_send and bid != NILB) {
++        w.listeners[s.lid].reply_holds -= 1;
++        if (s.lid < 2) w.bulk_held -= 1;
++    }

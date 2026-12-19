@@ -1,0 +1,6 @@
+{"kernel": "6.18.68-061868-generic", "kind": "connected", "shape": "one", "ports": 64, "clients": 192, "counts": [64, 0, 0, 0], "exact_replies": 128}
+{"kernel": "6.18.68-061868-generic", "kind": "connected", "shape": "four", "ports": 64, "clients": 192, "counts": [16, 16, 16, 16], "exact_replies": 128}
+{"kernel": "6.18.68-061868-generic", "kind": "connected", "shape": "skew", "ports": 64, "clients": 192, "counts": [58, 6, 0, 0], "exact_replies": 128}
+{"kernel": "6.18.68-061868-generic", "kind": "pool", "shape": "one", "ports": 64, "clients": 192, "counts": [64, 0, 0, 0], "exact_replies": 128}
+{"kernel": "6.18.68-061868-generic", "kind": "pool", "shape": "four", "ports": 48, "clients": 192, "counts": [48, 48, 48, 48], "exact_replies": 384}
+{"kernel": "6.18.68-061868-generic", "kind": "pool", "shape": "skew", "ports": 64, "clients": 192, "counts": [64, 19, 0, 0], "exact_replies": 166}

@@ -1,0 +1,17 @@
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -310,3 +310,3 @@
+     // for the return path.
+-    _ = sys.connectNow(fd, server.addr) catch {
++    const connected = sys.connectNow(fd, server.addr) catch {
+         sys.closeFd(fd);
+@@ -317,2 +317,9 @@
+     };
++    // Diagnostic only: do not publish an unconnected UDP association.
++    if (!connected) {
++        sys.closeFd(fd);
++        w.sessions.free(si);
++        w.stats.conns_rejected.inc();
++        return null;
++    }
+     s.fd_up = fd;

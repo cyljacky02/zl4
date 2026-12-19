@@ -1,0 +1,75 @@
+--- a/src/worker.zig
++++ b/src/worker.zig
+@@ -194,0 +195,5 @@
++    // Diagnostic: fixed 64 x 4096 envelope, two bulk listeners at most.
++    spill: [256 * 512]u8 = undefined,
++    free_spill: u256 = ~@as(u256, 0),
++    bulk_direct: u32 = 0,
++    bulk_count: u32 = 0,
+@@ -385 +390,3 @@
+-        try self.br.init(self.ring.fd, 1, @intCast(cfg.buffers), cfg.buffer_size);
++        if (cfg.buffers != 64 or cfg.buffer_size != 4096 or evidence_enabled) return error.Geometry;
++        self.bulk_count = @intCast(cfg.listeners.len - 2);
++        try self.br.init(self.ring.fd, 1, 32, cfg.buffer_size);
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -169 +169 @@
+-        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe),
++        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe, ud.op == .udp_send_cli),
+@@ -378 +378,19 @@
+-    const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
++    var payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
++    var tag = bid;
++    if (s.lid < w.bulk_count and bid != NILB) {
++        // Find a contiguous 512 B run. The completion tag contains its size and offset.
++        const n: u8 = @intCast(@max(1, (len + 511) / 512));
++        var fits = w.free_spill;
++        for (1..n) |i| fits &= w.free_spill >> @intCast(i);
++        if (fits != 0) {
++            const index: u8 = @intCast(@ctz(fits));
++            const off = @as(usize, index) * 512;
++            @memcpy(w.spill[off..][0..len], payload);
++            payload = w.spill[off..][0..len];
++            tag = 32768 + (@as(u16, n) << 8) + @as(u16, index);
++        } else if (w.bulk_direct == 16) {
++            w.stats.udp_dropped.inc();
++            dropBuffer(w, bid);
++            return;
++        }
++    }
+@@ -384 +402 @@
+-    if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
++    if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = tag }, op)) {
+@@ -389 +407,11 @@
+-    if (bid != NILB) w.br.take(bid, 0, len);
++    if (bid != NILB) {
++        if (tag != bid) {
++            const mask = ((@as(u256, 1) << @intCast((tag >> 8) & 15)) - 1) << @intCast(tag & 255);
++            w.free_spill &= ~mask;
++            w.stats.spill_held.add(1);
++            dropBuffer(w, bid);
++        } else {
++            if (s.lid < w.bulk_count) w.bulk_direct += 1;
++            w.br.take(bid, 0, len);
++        }
++    }
+@@ -447 +475 @@
+-fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
++fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe, reply_send: bool) void {
+@@ -449,2 +477,10 @@
+-    // An empty reply was sent without one (`reply`).
+-    if (bid != NILB) w.br.release(bid);
++    if (bid != NILB) {
++        if (reply_send and bid >= 32768) {
++            const mask = ((@as(u256, 1) << @intCast((bid >> 8) & 15)) - 1) << @intCast(bid & 255);
++            w.free_spill |= mask;
++            w.stats.spill_held.add(-1);
++        } else {
++            if (reply_send and s.lid < w.bulk_count) w.bulk_direct -= 1;
++            w.br.release(bid);
++        }
++    }
+--- a/src/metrics.zig
++++ b/src/metrics.zig
+@@ -252,0 +253 @@
++    spill_held: Gauge = .{},
