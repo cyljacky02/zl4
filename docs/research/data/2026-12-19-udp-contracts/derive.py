@@ -237,6 +237,9 @@ for lane in ('floor', 'next'):
         first_new = next(idx for idx, (g, _) in enumerate(order) if g == 1)
         old_after = sum(g == 0 for g, _ in order[first_new + 1:])
         assert old_after == r['old_after_first_new'] == 39
+        batch = [i for g, i in order if g == 0]
+        inversions = sum(x > y for i, x in enumerate(batch) for y in batch[i+1:])
+        assert inversions == (854 if r['mode'] == 'stay' else 907)
         assert r['before_held'] >= 30 and r['prior_received'] == 8
         assert r['sample']['udp_sessions_active'] == r['final']['udp_sessions_active'] == 1
         for key in ('udp_sessions_opened', 'udp_sessions_moved', 'udp_packets_down', 'udp_dropped'):
@@ -284,6 +287,8 @@ for lane in ('floor', 'next'):
             assert not complete and short_n == 3 and long_n == 18 and q_short > 0 and q_long > 0
         else:
             assert complete and short_n == 6 and long_n >= 12 and q_short == 0 and q_long > 0
+        if order == 'short' and build in ('lifo', 'fifo'):
+            assert short_n + long_n == (21 if build == 'lifo' else 18)
         counts[build, order] += 1
         fair_seen[build, order] += 1
         fair_done[build, order] += int(complete)
@@ -323,6 +328,7 @@ retirement = list(map(json.loads, follow_lines('retirement-122.jsonl')))
 profiles = Counter((r['variant'], r['spare'], r['rate']) for r in retirement)
 assert profiles == {('standard', 1, 0): 2, ('standard', 1, 256): 2, ('standard', 2, 256): 2,
                     ('standard', 3, 256): 1, ('fresh', 1, 256): 2, ('quiet', 1, 256): 2}
+slot_checks = 0
 for r in retirement:
     assert r['kernel'] == identity[0] and r['arch'] == 'aarch64' and r['sha256'] == new_binary
     variant, spare, rate = r['variant'], r['spare'], r['rate']
@@ -342,6 +348,18 @@ for r in retirement:
         assert e['client'] == (15 if not move and variant == 'fresh' else 0)
         assert e['active'] == (15 if move else 14) and e['target'] == min(i, turns) % 2
         assert e['peer'] == (None if reject else e['target'])
+        # Conditional source model, not a trace. Only the moving key sends replies.
+        # Each nonempty batch has 48 frames. If fewer than 48 buffers have
+        # returned in total, every such generation still has a pending reply.
+        batches = 1 if variant == 'quiet' else min(i, turns)
+        if e['held']:
+            assert 0 <= 48 * batches - e['held'] < 48
+        retired = (min(i, turns) - int(move)) if e['held'] else 0
+        if variant == 'quiet' and not move:
+            retired -= 1  # Assume the reply-free second binding retired by retry.
+        used = 14 + retired + int(move)  # This dispatch still owns the current slot.
+        assert (used < 15 + spare) == (e['peer'] is not None)
+        slot_checks += 1
         assert (e['held'] > 0) == bool(rate and e['tag'] != 'drained_retry')
         if variant == 'quiet' and not move:
             assert e['held'] == 21
@@ -357,5 +375,7 @@ for r in retirement:
     assert f['udp_packets_down'] == 48 * (turns - int(variant == 'quiet'))
     assert f['udp_sessions_moved'] == turns and f['conns_rejected'] == f['udp_dropped'] == drops
     assert not any(f[k] for k in ('sq_full', 'cq_overflow', 'udp_refused', 'buf_exhausted', 'io_errors'))
+assert slot_checks == 41
+print('Slot model conditional on held buffers: 41/41 archived events consistent')
 print('6.12.122: 11 repeated-move rows; early misses 4/4 same key, 2/2 fresh; '
       'quiet second binding 2/2 early successes with 21 held')
