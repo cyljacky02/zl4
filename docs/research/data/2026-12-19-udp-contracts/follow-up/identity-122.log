@@ -1,0 +1,11 @@
+6.12.122+deb13-cloud-arm64
+0.17.0
+b9afff72658a31a6a3f6d51a201115a6bc0bdbcf117c4050f53b3d91a1016382  91636a3/zig-out/bin/zl4
+77bf9223907f9cdfbb4b1708a358cd150799dc5703dfef954fb1a2d507e6aae1  91636a3/src/worker.zig
+28ac5bf3b43356c40dd45ac90c2df43750b8aff13903657f7302a242216d3cd2  91636a3/src/udp.zig
+843371a333df6b6e9f26a85b1930ca2fd6eed8386b2001a26ca62ccd49baea85  91636a3/src/rearm.zig
+ef03c1124cb6d090d3d732b1473b15657657417d2db05218384cd253ec77b0ac  floor-head/zig-out/bin/zl4
+f56d086fc8567a268fcb4a2ff8a0f7b8204efb9f708669e02d8af280b50d6942  floor-trial/zig-out/bin/zl4
+1365db2850722bec98b717f127ae8f9d59b42d9b18fe1656c74715c3b12f5035  pressure.py
+525346e993bf367038ed7d1cc93fa7cf6388ea8587ea15cd5651da5f823cd5c8  repeated.py
+zl4 1.0.0-beta.1 (91636a3) -Dtarget=aarch64-linux.6.12.122...6.12.122-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

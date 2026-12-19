@@ -85,7 +85,7 @@ mkdir next; cp balanced.jsonl next/; python3 analyse_balanced.py
 
 Added after the initial archive to isolate four narrower questions on the same two arm64 guests (`6.12.115+deb13.1-cloud-arm64` and `6.18.68-061868-generic`). All diagnostic patches remain throwaway inputs, not production fixes.
 
-`prepare.sh` stages the four drivers under `follow-up/` and creates separate `lifo` and `fifo` trees. From the prepared directory, after the build loop above, run the following once per guest. Capture output separately from the archived logs. `--reverse` changes the worker order only in combination with `--local`.
+`prepare.sh` stages the drivers under `follow-up/` and creates separate `lifo` and `fifo` trees. From the prepared directory, after the build loop above, run the following once per guest. Capture output separately from the archived logs. `--reverse` changes the worker order only in combination with `--local`.
 
 ```bash
 bin=./91636a3/zig-out/bin/zl4
@@ -102,6 +102,26 @@ for x in 293dd2f lifo fifo fifo lifo; do
   done
 done
 ```
+
+### Later boot: 6.12.122 is not the .115 floor
+
+Check `uname -r` before every run. The same Lima instance restarted on `6.12.122+deb13-cloud-arm64`. `follow-up/identity-122.log` records that boot, the Zig version, source and executable digests. `follow-up/crossover-122.log` starts with the **new #162 build** digest; the six JSON lines instead use the **original .115 #164 and trial executables** as in `logs/cross-kernel.log`. Stage those under `floor-head/zig-out/bin/zl4` and `floor-trial/zig-out/bin/zl4` (original binaries not distributed). The #162 executable was built from `91636a3` as above on .122; its digest differs from the earlier builds. Use the same `ns` wrapper and stop on error:
+
+```bash
+for mode in small defaults vip; do
+  for x in floor-head floor-trial; do
+    ns pressure.py "./$x/zig-out/bin/zl4" "$mode"
+  done
+done
+for test in 1:256:fresh 1:256:quiet 1:0 1:256 2:256 3:256 2:256 1:256 1:0 1:256:quiet 1:256:fresh; do
+  IFS=: read -ra args <<< "$test"
+  ns follow-up/repeated.py ./91636a3/zig-out/bin/zl4 "${args[@]}"
+done
+```
+
+`follow-up/retirement-122.jsonl` contains the complete matrix after correcting optional-argument parsing (an earlier invocation stopped at `fresh` before starting that case). Each row uses a new namespace, 15 live sessions, one worker, `max_conns = 15 + spare`, two UDP backends and a single client triggering successive moves. Before each DOWN, queue 48 distinct 1,200-byte replies on the current binding; the proxy's client-facing veth alone is shaped. Suppress one backend's health replies, observe DOWN, send a uniquely tagged request and observe both backends. After a successful move, allow recovery to UP before suppressing the other backend. Rate `0` leaves the path unshaped and waits for all replies before each failure. Rate `256` is kbit/s. `quiet` omits the second batch; `fresh` uses a previously unused client socket for the post-miss probes. `held` and `active` precede each request. A miss requires no backend request within 240 ms, no packet queued upstream and a matching rejection/drop. The next attempt follows that window; `drained_retry` waits for all exact replies and zero held buffers. It does **not** measure earliest recovery. The script checks receipts, counts and pressure-path drops but intentionally reports rather than rejects admission failure. `derive.py` checks the archived outcomes, not a future build.
+
+### Original two-guest follow-up receipts
 
 - **`build-{floor,next}.log`**: release builds (`zig build --release -Dcommit="$x"`) for `91636a3`, `293dd2f`, `lifo` (`293dd2f` + `single-wake.patch`), and `fifo` (`293dd2f` + `single-wake.patch` + `follow-up/fifo.patch`), plus SHA-256 digests of `zig-out/bin/zl4`, `src/worker.zig`, and `src/rearm.zig`. `91636a3` and `293dd2f` match `logs/binaries-{floor,next}.txt` identically. `lifo` differs from `progress` only in `-Dcommit` string.
 - **`second.py`, `second-{floor,next}.log`**: `lo follow-up/second.py ./91636a3/zig-out/bin/zl4`. Unmodified PR 162 with native UDP `health_send` only (no TCP `check=`, no SIGSTOP, default `idle_timeout`), one worker, two sequential genuine backend silences (`0` then `1`) with recovery between them, at `(live, spare)` = `(16, 1)`, `(16, 0)`, `(128, 0)`, `(128, 1)`. Across both kernels: 8/8 full-pool first post-DOWN datagrams lost (`udp_sessions_moved=1`, `udp_dropped=1`, `conns_rejected=1`, `udp_sessions_opened=0`, `udp_packets_up=0`, `udp_sessions_active=-1`), 0/8 lost with one spare; every retry reached the live peer.

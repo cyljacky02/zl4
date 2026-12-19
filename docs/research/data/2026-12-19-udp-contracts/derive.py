@@ -1,6 +1,7 @@
 """Check the archived observations, not a new proxy build. Standard library only."""
 from ast import literal_eval
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -294,3 +295,67 @@ assert fair_done[('lifo', 'short')] == 0 and fair_done[('lifo', 'long')] == 4
 assert fair_done[('fifo', 'short')] == fair_done[('fifo', 'long')] == 4
 print('follow-up fair: completions by (build, first):',
       {k: f'{fair_done[k]}/{fair_seen[k]}' for k in sorted(fair_seen)})
+
+# A later boot of the same VM is not the archived floor kernel.
+identity = follow_lines('identity-122.log')
+assert identity[:2] == ['6.12.122+deb13-cloud-arm64', '0.17.0']
+digests = {path: digest for digest, path in (line.split() for line in identity[2:-1])}
+for script in (root/'pressure.py', follow/'repeated.py'):
+    assert hashlib.sha256(script.read_bytes()).hexdigest() == digests[script.name]
+assert tuple(digests['91636a3/src/'+name+'.zig'] for name in ('worker', 'rearm')) == follow_src['floor']['91636a3']
+new_binary = digests['91636a3/zig-out/bin/zl4']
+later = follow_lines('crossover-122.log')
+assert later[0].split()[0] == new_binary
+originals = {'floor-head': '293dd2f', 'floor-trial': 'trial'}
+remaining = {(b, c) for b in originals for c in ('small', 'defaults', 'vip')}
+for r in map(json.loads, later[1:]):
+    b, c = r['binary'], r['case']
+    remaining.remove((b, c))
+    assert r['kernel'] == identity[0] and r['arch'] == 'aarch64'
+    assert r['sha256'] == builds['floor'][originals[b]] == digests[b+'/zig-out/bin/zl4']
+    assert r['sampled_held'] >= (4096 if c == 'defaults' else 256)
+    assert r['exact'] == r['expected'] == r['delta']['udp_packets_down'] == (7680 if c == 'defaults' else 324)
+    assert not r['drops'] and not any(v for k, v in r['delta'].items() if k != 'udp_packets_down')
+assert not remaining
+print('6.12.122: both original .115 executables passed all three pressure cases')
+
+retirement = list(map(json.loads, follow_lines('retirement-122.jsonl')))
+profiles = Counter((r['variant'], r['spare'], r['rate']) for r in retirement)
+assert profiles == {('standard', 1, 0): 2, ('standard', 1, 256): 2, ('standard', 2, 256): 2,
+                    ('standard', 3, 256): 1, ('fresh', 1, 256): 2, ('quiet', 1, 256): 2}
+for r in retirement:
+    assert r['kernel'] == identity[0] and r['arch'] == 'aarch64' and r['sha256'] == new_binary
+    variant, spare, rate = r['variant'], r['spare'], r['rate']
+    missed = bool(rate and spare < 3)
+    turns = spare + 1 if missed else 3
+    tags = [f'move:{i}' for i in range(1, turns+1)]
+    if missed:
+        tags.append('early_retry')
+        if variant != 'quiet':
+            tags.append('drained_retry')
+    assert [e['tag'] for e in r['events']] == tags
+    drops = 0
+    for i, e in enumerate(r['events'], 1):
+        move = i <= turns
+        reject = missed and (i == turns or (e['tag'] == 'early_retry' and variant != 'quiet'))
+        drops += reject
+        assert e['client'] == (15 if not move and variant == 'fresh' else 0)
+        assert e['active'] == (15 if move else 14) and e['target'] == min(i, turns) % 2
+        assert e['peer'] == (None if reject else e['target'])
+        assert (e['held'] > 0) == bool(rate and e['tag'] != 'drained_retry')
+        if variant == 'quiet' and not move:
+            assert e['held'] == 21
+        if spare == 3 and i == 3:
+            assert e['held'] == 115
+        d = e['delta']
+        assert d['udp_sessions_moved'] == int(move) and d['udp_sessions_active'] == int(not reject)-int(move)
+        assert d['udp_packets_up'] == d['udp_sessions_opened'] == int(not reject)
+        assert d['conns_rejected'] == d['udp_dropped'] == int(reject)
+    f = r['final']
+    assert f['udp_sessions_active'] == 15 and f['bufs_held'] == 0
+    assert f['udp_packets_up'] == f['udp_sessions_opened'] == 15 + len(tags) - drops
+    assert f['udp_packets_down'] == 48 * (turns - int(variant == 'quiet'))
+    assert f['udp_sessions_moved'] == turns and f['conns_rejected'] == f['udp_dropped'] == drops
+    assert not any(f[k] for k in ('sq_full', 'cq_overflow', 'udp_refused', 'buf_exhausted', 'io_errors'))
+print('6.12.122: 11 repeated-move rows; early misses 4/4 same key, 2/2 fresh; '
+      'quiet second binding 2/2 early successes with 21 held')
