@@ -1,0 +1,20 @@
+6.12.115+deb13.1-cloud-arm64 293dd2f first short short 3 long 3 at_ms 565 short_complete_ms None queues(bytes,drops) [(2688, 0), (131712, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 2, 'udp_packets_up': 7, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 11, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 293dd2f first long short 3 long 3 at_ms 571 short_complete_ms None queues(bytes,drops) [(2688, 0), (131712, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 2, 'udp_packets_up': 7, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 11, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 lifo first short short 3 long 18 at_ms 566 short_complete_ms None queues(bytes,drops) [(2688, 0), (118272, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 7, 'udp_packets_up': 22, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 21, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 lifo first long short 6 long 12 at_ms 564 short_complete_ms 83.97 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 fifo first short short 6 long 12 at_ms 571 short_complete_ms 96.91 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 fifo first long short 6 long 12 at_ms 569 short_complete_ms 209.22 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 fifo first short short 6 long 12 at_ms 561 short_complete_ms 92.72 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 fifo first long short 6 long 12 at_ms 571 short_complete_ms 191.72 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 lifo first short short 3 long 18 at_ms 571 short_complete_ms None queues(bytes,drops) [(2688, 0), (118272, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 7, 'udp_packets_up': 22, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 21, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150
+6.12.115+deb13.1-cloud-arm64 lifo first long short 6 long 12 at_ms 562 short_complete_ms 95.14 queues(bytes,drops) [(0, 0), (123648, 0)] held 61 control ok delta {'bufs_held': 0, 'buf_exhausted': 6, 'udp_packets_up': 19, 'udp_packets_down': 0, 'udp_dropped': 0, 'io_errors': 0, 'loop_iterations': 19, 'cq_overflow': 0, 'sq_full': 0}
+recovered 6 150

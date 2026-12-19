@@ -4,6 +4,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+import statistics
 
 root = Path(__file__).resolve().parent
 if not __debug__:
@@ -17,12 +18,11 @@ def lines(name):
 tickets = [r.split('\t') for r in (root / 'tracker.tsv').read_text().splitlines()]
 assert [int(r[0]) for r in tickets] == list(range(1, 167))
 print('tracker', sorted(Counter((r[1], r[2]) for r in tickets).items()))
-floor_builds = {}
+builds = {}
 for lane in ('floor', 'next'):
     binaries = {r.split()[1].split('/zig-out/')[0]: r.split()[0] for r in lines('binaries-' + lane + '.txt')[1:]}
     assert len(binaries) == 8
-    if lane == 'floor':
-        floor_builds = binaries
+    builds[lane] = binaries
     ops = lines(lane + '-uring.log')
     assert len(ops) == 5
     for line in ops[1:]:
@@ -132,7 +132,7 @@ cross = [json.loads(r) for r in lines('cross-kernel.log') if r.startswith('{')]
 assert len(cross) == 4
 for row in cross:
     assert row['exact'] == row['expected'] and row['kernel'].startswith('6.18.68')
-    assert row['sha256'] == floor_builds[{'floor-head': '293dd2f', 'floor-trial': 'trial'}[row['binary']]]
+    assert row['sha256'] == builds['floor'][{'floor-head': '293dd2f', 'floor-trial': 'trial'}[row['binary']]]
 print('same binaries on next: four exact receipts')
 print('dose (sent, missing):', [(s.split()[1], s.split()[5]) for s in lines('dose-floor.log') if s.startswith('expected ')])
 assert sum('Permission denied' in s for s in lines('reader-eacces.log')) == 4
@@ -140,3 +140,152 @@ assert lines('joint-build.log')[-1] == 'All 38 tests passed.'
 verdicts = [int(row[-1]) for row in lines('reader.log') if row.startswith('row=')]
 assert verdicts == [0, 1, 0, 0, 0] * 2
 print('reader: OK, unknown, unknown with fault, FAIL, LEAK (main then PR):', verdicts)
+
+follow = root / 'follow-up'
+
+
+def follow_lines(name):
+    return (follow / name).read_text().splitlines()
+
+
+follow_src = {}
+follow_bins = {}
+for lane in ('floor', 'next'):
+    bl = follow_lines(f'build-{lane}.log')
+    assert len(bl) == 14 and bl[1] == '0.17.0'
+    assert bl[0].startswith('6.12.115' if lane == 'floor' else '6.18.68')
+    entries = [(bl[i].split()[0], bl[i + 1].split()[0], bl[i + 2].split()[0]) for i in range(2, 14, 3)]
+    parsed = dict(zip(('91636a3', '293dd2f', 'lifo', 'fifo'), entries))
+    for rev in ('91636a3', '293dd2f'):
+        assert parsed[rev][0] == builds[lane][rev]
+    follow_bins[lane] = {k: v[0] for k, v in parsed.items()}
+    srcs = {k: v[1:] for k, v in parsed.items()}
+    assert srcs['91636a3'][1] == srcs['293dd2f'][1] == srcs['lifo'][1]
+    assert srcs['lifo'][0] == srcs['fifo'][0] != srcs['293dd2f'][0]
+    assert srcs['fifo'][1] != srcs['lifo'][1]
+    follow_src[lane] = srcs
+assert follow_src['floor'] == follow_src['next']
+
+sec_full_miss = sec_spare_miss = 0
+for lane in ('floor', 'next'):
+    rows = list(map(json.loads, follow_lines(f'second-{lane}.log')))
+    assert len(rows) == 8
+    seen = [(r['live'], r['spare'], r['silent']) for r in rows]
+    assert seen == [(l, sp, s) for l, sp in ((16, 1), (16, 0), (128, 0), (128, 1)) for s in (0, 1)]
+    for r in rows:
+        assert r['kernel'].startswith('6.12.115' if lane == 'floor' else '6.18.68')
+        d = r['delta']
+        assert d['udp_sessions_moved'] == 1 and r['retry'] == 1 - r['silent']
+        assert all(d[k] == 0 for k in ('sq_full', 'cq_overflow', 'io_errors', 'udp_refused'))
+        if r['spare'] == 0:
+            assert r['first'] is None and d['udp_dropped'] == d['conns_rejected'] == 1
+            assert d['udp_sessions_opened'] == d['udp_packets_up'] == 0 and d['udp_sessions_active'] == -1
+            sec_full_miss += 1
+        else:
+            assert r['first'] == r['retry'] and d['udp_dropped'] == d['conns_rejected'] == 0
+            assert d['udp_sessions_opened'] == d['udp_packets_up'] == 1 and d['udp_sessions_active'] == 0
+            sec_spare_miss += int(r['first'] is None)
+assert (sec_full_miss, sec_spare_miss) == (8, 0)
+print(f'follow-up second: full-pool first misses {sec_full_miss}/8, one-spare misses {sec_spare_miss}/8')
+
+spares = []
+loc_full_miss = loc_nonfull_ok = 0
+for prefix in ('local', 'reverse'):
+    for lane in ('floor', 'next'):
+        rows = list(map(json.loads, follow_lines(f'{prefix}-{lane}.log')))
+        assert len(rows) == 6
+        for r in rows:
+            assert r['kernel'].startswith('6.12.115' if lane == 'floor' else '6.18.68')
+            assert r['process'] == 32 and max(r['local']) == 16 and min(r['local']) < 16
+            assert r['global_spare'] == 32 - sum(r['local']) and 1 <= r['global_spare'] <= 11
+            spares.append(r['global_spare'])
+            full = r['local'].index(16)
+            expected_order = [full, 1 - full] if prefix == 'reverse' else [1 - full, full]
+            assert [x['worker'] for x in r['results']] == expected_order
+            for x in r['results']:
+                d = x['delta']
+                assert x['retry'] == 1 and d['udp_sessions_moved'] == 1
+                assert all(d[k] == 0 for k in ('sq_full', 'cq_overflow', 'io_errors', 'udp_refused'))
+                if x['worker'] == full:
+                    assert x['first'] is None and d['udp_dropped'] == d['conns_rejected'] == 1
+                    assert d['udp_sessions_opened'] == d['udp_packets_up'] == 0 and d['udp_sessions_active'] == -1
+                    loc_full_miss += 1
+                else:
+                    assert x['first'] == 1 and d['udp_dropped'] == d['conns_rejected'] == 0
+                    assert d['udp_sessions_opened'] == d['udp_packets_up'] == 1 and d['udp_sessions_active'] == 0
+                    loc_nonfull_ok += 1
+assert (loc_full_miss, loc_nonfull_ok, len(spares)) == (24, 24, 24)
+print(f'follow-up local: full-worker misses {loc_full_miss}/24, nonfull ok {loc_nonfull_ok}/24, '
+      f'global_spare {min(spares)}-{max(spares)} (median {statistics.median(spares):g})')
+
+for lane in ('floor', 'next'):
+    rows = list(map(json.loads, follow_lines(f'overlap-{lane}.log')))
+    assert len(rows) == 4
+    assert {(r['addr'], r['binary'], r['mode']) for r in rows} == {
+        ('bound', '91636a3', 'stay'), ('bound', '91636a3', 'move'),
+        ('wild', 'joint', 'stay'), ('wild', 'joint', 'move'),
+    }
+    for r in rows:
+        assert r['kernel'].startswith('6.12.115' if lane == 'floor' else '6.18.68')
+        assert r['sha'] == (follow_bins[lane]['91636a3'] if r['binary'] == '91636a3' else builds[lane]['joint'])
+        order = r['receipt_order']
+        assert len(order) == len({tuple(p) for p in order}) == r['final']['udp_packets_down']
+        assert all(g in (0, 1) and 0 <= i < 48 for g, i in order)
+        first_new = next(idx for idx, (g, _) in enumerate(order) if g == 1)
+        old_after = sum(g == 0 for g, _ in order[first_new + 1:])
+        assert old_after == r['old_after_first_new'] == 39
+        assert r['before_held'] >= 30 and r['prior_received'] == 8
+        assert r['sample']['udp_sessions_active'] == r['final']['udp_sessions_active'] == 1
+        assert r['final']['bufs_held'] == 0
+        assert all(r['final'][k] == 0 for k in ('io_errors', 'sq_full', 'cq_overflow', 'udp_refused', 'buf_exhausted'))
+        if r['mode'] == 'stay':
+            assert r['sample']['bufs_held'] == 64 and r['final']['udp_dropped'] == 22
+            assert r['final']['udp_packets_down'] == 74 and r['final']['udp_sessions_moved'] == 0
+            assert r['final']['udp_sessions_opened'] == 1
+        else:
+            assert r['sample']['bufs_held'] == 86 and r['final']['udp_dropped'] == 0
+            assert r['final']['udp_packets_down'] == 96 and r['final']['udp_sessions_moved'] == 1
+            assert r['final']['udp_sessions_opened'] == 2
+            assert sum(g == 0 for g, _ in order) == 48 and sum(g == 1 for g, _ in order) == 48
+print('follow-up overlap: stay 64 held / 22 shed, move 86 held / 0 shed / 39 old-after-new (both kernels, bound+wild)')
+
+fair_done = Counter()
+fair_seen = Counter()
+for lane in ('floor', 'next'):
+    fl = follow_lines(f'fair-{lane}.log')
+    assert len(fl) == 20 and all(r == 'recovered 6 150' for r in fl[1::2])
+    counts = Counter()
+    for row in fl[::2]:
+        m = re.search(
+            r'^(\S+) (\w+) first (short|long) short (\d+) long (\d+) at_ms (\d+) '
+            r'short_complete_ms (None|[0-9.]+) queues\(bytes,drops\) \[\((\d+), 0\), \((\d+), 0\)\] '
+            r'held 61 control ok delta (.+)$',
+            row,
+        )
+        assert m, row
+        kern, build, order, short_n, long_n, at_ms, done_ms, q_short, q_long, raw_d = m.groups()
+        assert kern.startswith('6.12.115' if lane == 'floor' else '6.18.68')
+        short_n, long_n, q_short, q_long = int(short_n), int(long_n), int(q_short), int(q_long)
+        delta = literal_eval(raw_d)
+        assert delta['bufs_held'] == 0 and delta['udp_packets_up'] == short_n + long_n + 1
+        assert all(delta[k] == 0 for k in ('udp_dropped', 'io_errors', 'cq_overflow', 'sq_full'))
+        assert int(at_ms) >= 560
+        complete = done_ms != 'None'
+        assert complete == (short_n == 6 and q_short == 0)
+        if build == '293dd2f':
+            assert not complete and short_n == 3 and long_n == 3 and q_short > 0 and q_long > 0
+        elif build == 'lifo' and order == 'short':
+            assert not complete and short_n == 3 and long_n == 18 and q_short > 0 and q_long > 0
+        else:
+            assert complete and short_n == 6 and long_n >= 12 and q_short == 0 and q_long > 0
+        counts[build, order] += 1
+        fair_seen[build, order] += 1
+        fair_done[build, order] += int(complete)
+    assert counts == {('293dd2f', 'short'): 1, ('293dd2f', 'long'): 1,
+                      ('lifo', 'short'): 2, ('lifo', 'long'): 2,
+                      ('fifo', 'short'): 2, ('fifo', 'long'): 2}
+assert fair_done[('293dd2f', 'short')] == fair_done[('293dd2f', 'long')] == 0
+assert fair_done[('lifo', 'short')] == 0 and fair_done[('lifo', 'long')] == 4
+assert fair_done[('fifo', 'short')] == fair_done[('fifo', 'long')] == 4
+print('follow-up fair: completions by (build, first):',
+      {k: f'{fair_done[k]}/{fair_seen[k]}' for k in sorted(fair_seen)})

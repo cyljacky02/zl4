@@ -1,0 +1,14 @@
+--- a/src/rearm.zig
++++ b/src/rearm.zig
+@@ -141,2 +141,9 @@
+-        a.next = self.head;
+-        self.head = node;
++        // Diagnostic FIFO only. This linear walk is not for production.
++        a.next = NIL;
++        if (self.head == NIL) {
++            self.head = node;
++        } else {
++            var last = self.head;
++            while (host.armOf(last).next != NIL) last = host.armOf(last).next;
++            host.armOf(last).next = node;
++        }
