@@ -8,6 +8,8 @@ docs/research/data/** -text
 # spaces, and the archive keeps those bytes. Exempt only these files from
 # whitespace checks, so `git diff --check` stays meaningful for the rest.
 docs/research/data/2026-12-20-cell-8dfb1d2/console/p174.console -whitespace
+docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/log -whitespace
+docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/unit.log -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/m568c1d0/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/red3-8dfb1d2/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespace

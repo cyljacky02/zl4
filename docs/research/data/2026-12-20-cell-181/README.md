@@ -1,5 +1,13 @@
 # #181 service cells and resource receipts: Process / Wire receipts
 
+## Follow-up: descriptor and listener identity, scrape capacity
+
+[The z149-next record](z149-next/README.md) adds six Process / Wire cases after
+integrating #175 and #169. It supersedes the descriptor-reserve explanation
+below: auxiliary demand is estimated, not subtracted from acquired headroom.
+
+## Original z156-floor lane
+
 The driver is `test/wire/cell_wire.py`, and `test/wire/cell_wire.sh` runs it. The driver reuses the peers and process harness from `plan_wire.py`. Each case runs in its own fresh network namespace (`sudo unshare -n`) that has only `lo`. The driver and the proxy then run as the calling user, with no capabilities and `no-new-privs`, under a 60 s watchdog. The proxy runs under `strace -f -e trace=bind`. A row without a verdict counts as an error, never as a pass.
 
 `run.sh` is the lane: build, then `-t` over every config, then wire, optionally the #174 and #175 wire suites (`REGRESS=yes`), then the unit tests. It runs under **one** exclusive `flock -x -w 1200 /tmp/zl4-167-timing.lock`, and the wire runner inside it gets `ZL4_TIMING_LOCK=none`, so locks never nest. It uses `zig build -j1 --release`. Every run directory is `~/z167-lab/181-<label>-<ts>-<pid>` on z156-floor, and all of them are kept. Before running, `run.sh` checks the kernel and boot id: `Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64` aarch64, boot `7d8c4f7b-e26b-4c53-a16b-7c985cfe129b`. `dev.sh` is the compile-and-format loop, run under the same lock. No guest-global setting changed: `receipts_ports` narrows `ip_local_port_range` inside its own namespace only, and the host still reads `32768 60999` (see `identity.txt`).
