@@ -917,6 +917,9 @@ const Relay = struct {
         try std.testing.expectEqual(@as(usize, 5), linux.write(self.client, "hello", 5));
         self.w.armListener(0);
         _ = try self.run(50);
+        // As in `settle`: the turn that dispatched the datagram may be the one
+        // that ended with the timer and only queued its send.
+        _ = try self.run(10);
         var peer: Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
         var hello: [8]u8 = undefined;
         var pfd = [_]linux.pollfd{.{ .fd = self.backend, .events = linux.POLL.IN, .revents = 0 }};
