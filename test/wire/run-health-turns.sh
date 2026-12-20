@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Process / Wire acceptance for #170 (health_turns.py). Run on a trusted,
+# disposable Linux guest from a scratch copy of test/wire:
+#
+#   bash run-health-turns.sh <zl4 binary> <output directory> [scenario:servers:listeners...]
+#
+# Each row gets a fresh network namespace (only `lo`, a 32-port automatic
+# range set inside it) and a watchdog. Root is used only to make the
+# namespace; the driver and zl4 run as the calling user with no capabilities
+# and no_new_privs. The rows hold timing windows, so each takes the guest's
+# timing lock exclusively. ZL4_TIMING_LOCK=none when the caller already holds
+# it (never take it twice). Exit status: 0 only if every row passed.
+set -euo pipefail
+exe=$(readlink -f "${1:?zl4 binary}")
+out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
+shift 2
+rows=("$@")
+[[ ${#rows[@]} -gt 0 ]] || rows=(many:fwd:BQ many:rev:QB scarce:fwd:BQ scarce:rev:BQ stop:fwd:BQ stop:fwd:QB stop:rev:B late:fwd:BQ cutoff:fwd:BQ paused:fwd:BQ greeting:fwd:BQ)
+here=$(cd "$(dirname "$0")" && pwd)
+lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
+locked=(flock -x -w 1200 "$lock")
+[[ $lock != none ]] || locked=()
+{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_turns.py" "$0"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+status=0
+for r in "${rows[@]}"; do
+  IFS=: read -r name servers listeners <<< "$r"
+  row="$out/$name-$servers-$listeners.json"
+  if "${locked[@]}" sudo -n timeout --kill-after=5 90s unshare -n bash -ec '
+      export ISOLATED_NET=$(readlink /proc/self/ns/net)
+      [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
+      ip link set lo up
+      sysctl -q -w net.ipv4.ip_local_port_range="40000 40031"
+      cd "$1"
+      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+        env RUN_DIR="$6" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_turns.py "$2" "$3" "$4" "$5"
+    ' _ "$here" "$name" "$exe" "$servers" "$listeners" "$out" > "$row" 2> "${row%.json}.err"; then
+    echo "PASS $r"
+  else
+    echo "FAIL $r (exit $?)"; status=1
+  fi
+done
+exit $status

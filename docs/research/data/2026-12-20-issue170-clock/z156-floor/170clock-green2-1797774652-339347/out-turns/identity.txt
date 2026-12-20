@@ -1,0 +1,6 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+bde4d31d9138a7d73fabbd54e5936d502dca20aad676b4733027cfaadb82c6f0  /home/bread.guest/z167-lab/170clock-green2-1797774652-339347/zl4-0d1b726
+65d8192222d9d95f59eeb5e91ad1daa4dba85c7b06737c6f5d04824f66ef5316  /home/bread.guest/z167-lab/170clock-green2-1797774652-339347/src/test/wire/health_turns.py
+76c2f3230e47e4bb51f42349f01e2b0519d7591c08b8a8746d6b73fa2420830f  test/wire/run-health-turns.sh
+zl4 1.0.0-beta.1 (0d1b726) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

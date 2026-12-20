@@ -394,9 +394,11 @@ def settle():
 
 def hold_all_ports(dst):
     """Hold every automatic source port towards `dst` until the kernel says
-    EADDRNOTAVAIL for a full second (TIME_WAIT tuples free within one)."""
+    EADDRNOTAVAIL for 2.5 s. On loopback `tcp_tw_reuse` (2, the default) lets
+    a connect reuse a TIME_WAIT tuple once more than one whole second has
+    passed since its last timestamp, so up to 2 s after a probe closed it."""
     held, last_new, saw = [], time.monotonic(), False
-    while time.monotonic() - last_new < 1.2:
+    while time.monotonic() - last_new < 2.5:
         c = socket.socket()
         c.setblocking(False)
         rc = c.connect_ex((ADDR, dst))
@@ -414,6 +416,22 @@ def hold_all_ports(dst):
     return held, saw and rc == errno.EADDRNOTAVAIL
 
 
+def tuples_to(dst, skip=()):
+    """States of the sockets from an automatic port towards `dst` that the
+    harness does not hold, as `ss` reports them (diagnostic)."""
+    try:
+        out = sp.run(['ss', '-tanH', 'dst', f'{ADDR}:{dst}'], capture_output=True, text=True, timeout=5).stdout
+    except Exception as e:  # diagnostic only
+        return repr(e)
+    rows = []
+    for ln in out.splitlines():
+        f = ln.split()
+        port = int(f[3].rsplit(':', 1)[1])
+        if LO <= port <= HI and port not in skip:
+            rows.append((port, f[0]))
+    return sorted(rows)
+
+
 def scenario_evidence():
     A, B, C = peers['A'], peers['B'], peers['C']
     settle()
@@ -423,16 +441,36 @@ def scenario_evidence():
     reach_a = probe_a.connect_ex((ADDR, PORT['A'])) in (0, errno.EINPROGRESS)
     linger0(probe_a)
     probe_a.close()
+    held_ports = {c.getsockname()[1] for c in held}
     check('precondition: every source port towards C held, A still reachable',
-          exhausted and reach_a, {'held': len(held), 'width': HI - LO + 1})
+          exhausted and reach_a, {'held': len(held), 'width': HI - LO + 1,
+                                  'not_held': tuples_to(PORT['C'], held_ports)})
     t0, c_before, a_before = time.monotonic(), len(C.probes), len(A.probes)
-    run_for(1.0)
+    log_t0 = len(log())
+    regrabbed = []
+
+    def keep_holding(state={'t': 0}):
+        # Keeps the precondition through the window: a tuple that becomes
+        # reusable is taken by the harness, not left for the next probe.
+        if time.monotonic() - state['t'] < .005:
+            return
+        state['t'] = time.monotonic()
+        c = socket.socket()
+        c.setblocking(False)
+        if c.connect_ex((ADDR, PORT['C'])) in (0, errno.EINPROGRESS):
+            held.append(c)
+            C.exclude.add(c.getsockname()[1])
+            regrabbed.append(round((time.monotonic() - t0) * 1000))
+        else:
+            c.close()
+    run_for(1.0, keep_holding)
     echoes = [exchange(i, f'during-{i}'.encode()) for i in range(6)]
-    run_for(max(0, 2.2 - (time.monotonic() - t0)))
+    run_for(max(0, 2.2 - (time.monotonic() - t0)), keep_holding)
     m1 = scrape()
     ec, ea, eb = evidence_of(m1, 'C'), evidence_of(m1, 'A'), evidence_of(m1, 'B')
     check('unissuable: C received no probe (peer witness)', len(C.probes) == c_before,
-          len(C.probes) - c_before)
+          {'probes': len(C.probes) - c_before, 'ports': [p for _, p in C.probes[c_before:]],
+           'regrabbed_ms': regrabbed, 'not_held_end': tuples_to(PORT['C'], {c.getsockname()[1] for c in held})})
     check('unissuable: A kept being probed (peer witness)', len(A.probes) - a_before >= 6,
           len(A.probes) - a_before)
     check('unissuable: no false DOWN for C (log)', not lines(rf'backend {addr("C")} is DOWN'))
@@ -442,10 +480,25 @@ def scenario_evidence():
           ec.get('age_ms', 0) >= 2000 and ec.get('stale') == 1, ec)
     check('unissuable: C unknown outcomes counted with their reason',
           ec['unissued'].get('source_port', 0) >= 4 and ec['checks'].get('unknown', 0) >= 4, ec)
+    # The window's episode: everything since C's last real result. A port
+    # the harness had not yet taken can give C a real pass while the ports
+    # are being taken; that ends an earlier episode, not this one.
+    fresh = f'backend {addr("C")} health evidence is fresh again'
+    text = log()
+    episode = text.rsplit(fresh, 1)[-1]
+    in_episode = lambda pattern: [s for s in episode.splitlines() if re.search(pattern, s)]
+    # That is only this window's episode if it began before the window did:
+    # a real C result inside the window would leave a shorter episode that
+    # the counts below could pass on.
+    check('unissuable: the episode spans the whole window (no real C result inside it)',
+          text.count(fresh, log_t0) == 0 and len(text) - len(episode) <= log_t0,
+          {'fresh_before_window': text.count(fresh, 0, log_t0), 'fresh_in_window': text.count(fresh, log_t0)})
     check('unissuable: the log names the reason once per episode',
-          len(lines(rf'backend {addr("C")} health check not issued: no source port')) == 1)
+          len(in_episode(rf'backend {addr("C")} health check not issued: no source port')) == 1,
+          {'episodes': len(lines(rf'backend {addr("C")} health check not issued'))})
     check('unissuable: the log says the evidence went stale',
-          len(lines(rf'backend {addr("C")} health evidence is stale')) == 1)
+          len(in_episode(rf'backend {addr("C")} health evidence is stale')) == 1)
+    episode_end = len(log())
     check('unissuable: A fresh pass, B fail and still DOWN (no false UP)',
           ea.get('result') == 'pass' and ea.get('stale') == 0 and eb.get('result') == 'fail'
           and eb.get('up') == 0 and not lines(rf'backend {addr("B")} is UP'), [ea, eb])
@@ -467,7 +520,7 @@ def scenario_evidence():
           ec.get('result') == 'pass' and ec.get('stale') == 0 and ec.get('unavailable') == 'none'
           and ec.get('age_ms', 9999) <= INTERVAL + TIMEOUT + 150, ec)
     check('released: the log says C is fresh again',
-          len(lines(rf'backend {addr("C")} health evidence is fresh again')) == 1)
+          log()[episode_end:].count(f'backend {addr("C")} health evidence is fresh again') == 1)
     # --- rise, fall, fail-open, recovery with no local pressure -------------
     b0 = len(B.probes)
     B.respond()

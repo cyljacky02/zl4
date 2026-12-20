@@ -628,6 +628,7 @@ comptime {
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
     _ = @import("upstream.zig");
+    _ = @import("health.zig");
     _ = @import("proxyproto.zig");
     _ = @import("metrics.zig");
     _ = @import("worker.zig");

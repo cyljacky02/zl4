@@ -18,11 +18,14 @@ scenarios=("$@")
 here=$(cd "$(dirname "$0")" && pwd)
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 { uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+# A caller already holding the guest lock can disable the nested acquisition.
+locked=(flock -x -w 1200 "$lock")
+[[ $lock != none ]] || locked=()
 status=0
 for s in "${scenarios[@]}"; do
   name=${s%%:*} order=${s#*:}
   row="$out/$name-$order.json"
-  if flock -w 900 "$lock" sudo -n timeout 90s unshare -n bash -ec '
+  if "${locked[@]}" sudo -n timeout --kill-after=5 90s unshare -n bash -ec '
       export ISOLATED_NET=$(readlink /proc/self/ns/net)
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up

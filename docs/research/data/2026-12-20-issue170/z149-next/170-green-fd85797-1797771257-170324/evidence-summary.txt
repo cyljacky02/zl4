@@ -1,0 +1,4 @@
+FAIL evidence ABC (exit 1)
+FAIL evidence CBA (exit 1)
+PASS descriptors AB
+PASS sendres AB
