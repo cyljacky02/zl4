@@ -57,8 +57,9 @@ pub const Workers = struct {
     listener_fds: []sys.fd_t,
     /// Workers whose sockets were bound and whose thread was spawned.
     started: usize = 0,
-    /// Of those, the ones that initialized and wait at the gate, staged.
-    serving: usize = 0,
+    /// Of those, the ones that initialized: staged at the gate until
+    /// `activate`, and serving from then on.
+    staged: usize = 0,
     gate: std.atomic.Value(Gate) = .init(.staged),
     joined: bool = false,
 
@@ -103,7 +104,7 @@ pub const Workers = struct {
         };
         self.* = .{ .allocator = allocator, .shared = shared, .threads = threads, .listener_fds = fds };
         self.launch() catch |e| {
-            const staged = self.serving;
+            const staged = self.staged; // `finish` frees `self`
             _ = self.finish();
             if (staged > 0) sys.info("start refused before serving: {d} staged worker(s) released their sockets without arming a listener; nothing was relayed", .{staged});
             return e;
@@ -119,9 +120,9 @@ pub const Workers = struct {
         self.gate.store(.active, .release);
         for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
         const configured = self.shared.cfg.workers;
-        if (self.serving < configured)
-            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); a partial start is permitted outside evidence builds, so the rest are not replaced", .{ self.serving, configured, self.started });
-        sys.info("{d}/{d} workers running", .{ self.serving, configured });
+        if (self.staged < configured)
+            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); a partial start is permitted outside evidence builds, so the rest are not replaced", .{ self.staged, configured, self.started });
+        sys.info("{d}/{d} workers running", .{ self.staged, configured });
     }
 
     fn launch(self: *Workers) !void {
@@ -193,7 +194,7 @@ pub const Workers = struct {
             if (!pending) break;
             sys.sleepMs(1);
         }
-        self.serving = live;
+        self.staged = live;
         if (live == 0 or (!partial_start_permitted and live != nworkers)) {
             if (live > 0) sys.err("{d} of {d} configured workers initialized, and this build refuses a partial start", .{ live, nworkers });
             return error.NoWorkers;
