@@ -136,7 +136,7 @@ class Peer:
             c.setblocking(False)
             c.connect_ex((ADDR, self.port))
             self.fill.append(c)
-            if not select.select([], [c], [], .2)[1]:
+            if not writable(c, .2):
                 return True
         return False
 
@@ -184,9 +184,25 @@ log_path = None
 proc = None
 
 
+def readable(socks, t):
+    """select(2) cannot take a descriptor above 1023, and the actual range's
+    holder owns some 28,000 of them."""
+    p = select.poll()
+    by = {s.fileno(): s for s in socks}
+    for fd in by:
+        p.register(fd, select.POLLIN)
+    return [by[fd] for fd, _ in p.poll(int(t * 1000))]
+
+
+def writable(sock, t):
+    p = select.poll()
+    p.register(sock.fileno(), select.POLLOUT)
+    return bool(p.poll(int(t * 1000)))
+
+
 def step(t=.005):
     socks = [s for p in peers.values() for s in p.sockets()]
-    for s in select.select(socks, [], [], t)[0]:
+    for s in readable(socks, t):
         for p in peers.values():
             if s is p.lsock or s in p.conns or s is p.udp:
                 p.ready(s)
@@ -500,6 +516,8 @@ def scenario_saturate():
     # --- an established flow, before any pressure ---------------------------
     est = data_flow(0, b'est-0')
     check('established: a data flow before the pressure gets its exact echo', est is not None)
+    if est:
+        clients.append((est, b'est-0'))
     # --- an unrelated process holds every free automatic TCP source port ----
     holder = Holder().take()
     ok_ports = holder.exhausted()
@@ -599,7 +617,8 @@ def scenario_saturate():
     # --- release the pressure: data admission resumes, same process ----------
     pid = proc.pid
     for c, _ in clients:
-        c.close()
+        if c is not est:
+            c.close()
     clients.clear()
     holder.give()
     wait(lambda: nfd() < limit - 4, IDLE / 1000 + 4, 'descriptors return after idle expiry')
