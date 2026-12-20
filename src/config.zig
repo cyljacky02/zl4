@@ -93,6 +93,11 @@ pub const Cell = struct {
     /// UDP sends the cell may have in flight at once on each worker, an
     /// empty datagram's included; null when uncapped.
     max_pending: ?u32 = null,
+    /// Retained UDP payload bytes in both directions, per worker. Not
+    /// buffer capacity, packet headers or a rate.
+    max_bytes: ?u64 = null,
+    /// The same payload limit for a single flow, including retiring sends.
+    flow_max_bytes: ?u64 = null,
     /// UDP sends one flow may have in flight at once; null for the
     /// relay's own bound (`udp.MAX_INFLIGHT`).
     flow_max_pending: ?u32 = null,
@@ -119,6 +124,7 @@ pub const Listener = struct {
     /// may have in flight; null when uncapped.
     max_buffers: ?u32 = null,
     max_pending: ?u32 = null,
+    max_bytes: ?u64 = null,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
@@ -549,6 +555,10 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.min_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_pending")) {
             c.max_pending = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_bytes")) {
+            c.max_bytes = try parseSize(val);
+        } else if (std.mem.eql(u8, tok, "flow_max_bytes")) {
+            c.flow_max_bytes = try parseSize(val);
         } else if (std.mem.eql(u8, tok, "flow_max_pending")) {
             c.flow_max_pending = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
@@ -659,6 +669,8 @@ fn parseListenerBlock(
             l.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_pending")) {
             l.max_pending = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_bytes")) {
+            l.max_bytes = try parseSize(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {

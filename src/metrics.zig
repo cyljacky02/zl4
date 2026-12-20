@@ -472,7 +472,7 @@ pub const Registry = struct {
     /// series: 15 per cell and 4 per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
         var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
-        n += (self.cell_names.len * (7 + budget.shed_kinds) + self.cells.len * 4) * 192;
+        n += (self.cell_names.len * (9 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
             if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
@@ -644,7 +644,7 @@ fn emitMoveRefusals(reg: *const Registry, out: *ZcSendSizeOutput) bool {
 fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     const b = reg.budgets orelse return true;
     if (!b.active) return true;
-    const Cell = enum { buffers_held, buffers_peak, pending, pending_peak, pending_bytes, flows, flows_peak, flows_refused };
+    const Cell = enum { buffers_held, buffers_peak, pending, pending_peak, pending_bytes, pending_bytes_peak, flows, flows_peak, flows_refused };
     inline for (comptime std.enums.values(Cell)) |series| {
         const kind = if (series == .flows_refused) "counter" else "gauge";
         if (!out.line("# TYPE zl4_cell_{s} {s}", .{ @tagName(series), kind })) return false;
@@ -659,6 +659,7 @@ fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
                     .pending => v += u.pending.get(),
                     .pending_peak => v = @max(v, u.pending.getPeak()),
                     .pending_bytes => v += u.pendingBytes(),
+                    .pending_bytes_peak => v = @max(v, u.peakBytes()),
                     else => {},
                 }
             }
@@ -681,7 +682,7 @@ fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
             }
         }
     }
-    const Lst = enum { buffers_held, buffers_peak, pending, pending_peak };
+    const Lst = enum { buffers_held, buffers_peak, pending, pending_peak, pending_bytes, pending_bytes_peak };
     inline for (comptime std.enums.values(Lst)) |series| {
         if (!out.line("# TYPE zl4_listener_{s} gauge", .{@tagName(series)})) return false;
         for (b.listeners, 0..) |l, i| {
@@ -694,6 +695,8 @@ fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
                     .buffers_peak => v = @max(v, u.held.getPeak()),
                     .pending => v += u.pending.get(),
                     .pending_peak => v = @max(v, u.pending.getPeak()),
+                    .pending_bytes => v += u.pendingBytes(),
+                    .pending_bytes_peak => v = @max(v, u.peakBytes()),
                 }
             }
             if (!out.line("zl4_listener_{s}{{proto=\"{s}\",listener=\"{s}\"}} {d}", .{ @tagName(series), reg.cells[i].proto, reg.cells[i].listener, v })) return false;
@@ -1299,7 +1302,7 @@ test "UDP move refusals render one bounded series per reason" {
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "zl4_udp_moves_refused{")) lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 11), lines);
+    try std.testing.expectEqual(@as(usize, 12), lines);
 }
 
 test "budget series name cells, listeners and fixed enumerations only, and only when a cell is enforced" {

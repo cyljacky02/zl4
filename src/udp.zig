@@ -333,8 +333,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     // acquiring a slot, flow credit or socket. This issuer cannot dispatch
     // another send between this check and queueing. Even an empty request
     // retains the listener's recvmsg buffer.
-    const pending = if (found) |idx| w.sessions.at(idx).inflight else 0;
-    if (overBudget(w, lid, pending, true)) return reject(w, .up, bid, .budget);
+    if (overBudget(w, lid, found, true, len)) return reject(w, .up, bid, .budget);
     const si = found orelse admitSession(w, lid, key, &from, null) catch
         return reject(w, .up, bid, .admission);
     const s = w.sessions.at(si);
@@ -345,7 +344,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         return reject(w, .up, bid, .submission);
     }
     w.stats.udp(.up).pending.add(1);
-    charge(w, s.lid, true, len);
+    charge(w, si, true, len);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -364,19 +363,32 @@ pub const Refusal = error{ Deferred, Failed };
 /// The enforced budgets' verdict on one more send (#182): true, and
 /// counted under its scope and kind, when the datagram is to be shed whole.
 /// Always false when no cell is enforced.
-inline fn overBudget(w: *Worker, lid: u16, pending: u32, buffer: bool) bool {
+inline fn overBudget(w: *Worker, lid: u16, si: ?u32, buffer: bool, bytes: u32) bool {
     const b = &w.shared.budgets;
     if (!b.active) return false;
     const led = &b.ledgers[w.id];
-    const why = b.admit(led, lid, pending, buffer, w.br.held, w.br.count) orelse return false;
+    const flow = if (si != null and b.listeners[lid].enforced) led.flow(si.?) else null;
+    const why = b.admit(led, lid, .{
+        .pending = if (flow) |f| f.pending else 0,
+        .held_bytes = if (flow) |f| f.bytes else 0,
+        .bytes = bytes,
+        .buffer = buffer,
+    }, w.br.held, w.br.count) orelse return false;
     b.shed(led, lid, why);
     return true;
 }
 
-/// A send for listener `lid` was queued: charged to its enforced cell.
-inline fn charge(w: *Worker, lid: u16, buffer: bool, bytes: u32) void {
+/// A queued send retains its logical flow account through replacement.
+inline fn charge(w: *Worker, si: u32, buffer: bool, bytes: u32) void {
     const b = &w.shared.budgets;
-    if (b.active) b.charge(&b.ledgers[w.id], lid, buffer, bytes);
+    const s = w.sessions.at(si);
+    if (!s.budgeted) return;
+    const led = &b.ledgers[w.id];
+    if (led.flow(si)) |f| {
+        f.pending += 1;
+        f.bytes += bytes;
+    }
+    b.charge(led, s.lid, buffer, bytes);
 }
 
 /// Move the open session `old` to a new binding, which this either commits
@@ -402,8 +414,7 @@ pub fn replaceSession(w: *Worker, old: u32, trigger_bytes: u32) (Refusal || erro
     // the ledger through the immediate send, just as for ensureSqRoom.
     // No credit is charged until queueing succeeds. On Budget the caller
     // must reject this datagram once as .budget, not also as .move.
-    _ = trigger_bytes;
-    if (overBudget(w, s.lid, s.inflight, true)) {
+    if (overBudget(w, s.lid, old, true, trigger_bytes)) {
         w.stats.udp_moves_deferred.inc();
         w.stats.udp_moves_refused.inc(.budget);
         return error.Budget;
@@ -531,6 +542,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
 
     // Commit. Publish at the head of the bucket before unlinking the old
     // generation by index. Its existing operations still own their refs.
+    if (s.budgeted) budgets.ledgers[w.id].attach(si, old);
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;
@@ -586,7 +598,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
-    if (overBudget(w, s.lid, s.inflight, bid != NILB)) return reject(w, .down, bid, .budget);
+    if (overBudget(w, s.lid, si, bid != NILB, len)) return reject(w, .down, bid, .budget);
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
@@ -608,7 +620,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     };
     if (!queued) return reject(w, .down, bid, .submission);
     w.stats.udp(.down).pending.add(1);
-    charge(w, s.lid, bid != NILB, len);
+    charge(w, si, bid != NILB, len);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -705,7 +717,14 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     // Exactly once: this is the send's only final completion, and its
     // session, open or retiring, is alive until it has come.
     const b = &w.shared.budgets;
-    if (b.active) b.release(&b.ledgers[w.id], s.lid, bid != NILB, expected);
+    if (s.budgeted) {
+        const led = &b.ledgers[w.id];
+        if (led.flow(si)) |f| {
+            f.pending -= 1;
+            f.bytes -= expected;
+        }
+        b.release(led, s.lid, bid != NILB, expected);
+    }
     // An empty reply was sent without one (`reply`).
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
@@ -775,6 +794,7 @@ fn maybeFree(w: *Worker, si: u32) void {
         s.acquired = false;
     }
     if (s.budgeted) {
+        w.shared.budgets.ledgers[w.id].detach(si);
         w.shared.budgets.releaseFlow(s.lid);
         s.budgeted = false;
     }

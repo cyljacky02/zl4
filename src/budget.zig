@@ -4,9 +4,9 @@
 //! UDP send that would hold a relay buffer, or be one more operation in
 //! flight, is admitted only if every level above it has room:
 //!
-//!   flow      `flow_max_pending` sends in flight on the one binding
-//!   listener  its `max_pending` and `max_buffers` on this worker
-//!   cell      the cell's `max_pending` and `max_buffers` on this worker
+//!   flow      `flow_max_pending` and `flow_max_bytes` across replacements
+//!   listener  `max_pending`, `max_bytes` and `max_buffers` on this worker
+//!   cell      the same caps aggregated over its listeners on this worker
 //!   reserve   the worker's arena, the shared owner: a buffer is held only
 //!             if every other cell's unmet `min_buffers` stays free
 //!
@@ -14,8 +14,8 @@
 //! sibling cell's minimum is owed: two listeners that each fit their cap are
 //! still bounded by their cell's, and any number of compliant cells are
 //! bounded by the reserve. The reserve applies to every UDP holder on the
-//! worker, best-effort cells and the implicit cell included, because they
-//! draw from the same arena. TCP receives are never deferred here, which is
+//! worker. A reserve therefore needs explicit `overload shed` even from a
+//! best-effort sibling; an implicit holder cannot consent. TCP receives are never deferred here, which is
 //! why the plan refuses a reserve in a run with a TCP listener and a TCP
 //! listener in an enforced cell.
 //!
@@ -38,9 +38,10 @@
 //! stats thread with `unordered` atomics, like `metrics.Counter`.
 
 const std = @import("std");
+const pool = @import("pool.zig");
 
 pub const Scope = enum { flow, listener, cell, reserve };
-pub const Kind = enum { pending, buffers };
+pub const Kind = enum { pending, buffers, bytes };
 pub const Denial = struct { scope: Scope, kind: Kind };
 
 /// One cell's budgets, as the plan resolved them.
@@ -49,6 +50,8 @@ pub const CellLimits = struct {
     max_buffers: ?u32 = null,
     min_buffers: u32 = 0,
     max_pending: ?u32 = null,
+    max_bytes: ?u64 = null,
+    flow_max_bytes: ?u64 = null,
     flow_max_pending: u32 = std.math.maxInt(u32),
     max_flows: ?u32 = null,
 };
@@ -60,6 +63,7 @@ pub const ListenerLimits = struct {
     enforced: bool = false,
     max_buffers: ?u32 = null,
     max_pending: ?u32 = null,
+    max_bytes: ?u64 = null,
 };
 
 /// A level a worker writes and the stats thread reads: the count now and
@@ -92,25 +96,75 @@ pub const Use = struct {
     pending: Level = .{},
     /// Payload bytes of the pending sends.
     bytes: u64 = 0,
+    bytes_peak: u64 = 0,
+
+    pub inline fn peakBytes(self: *const Use) u64 {
+        return @atomicLoad(u64, &self.bytes_peak, .unordered);
+    }
 
     pub inline fn pendingBytes(self: *const Use) u64 {
         return @atomicLoad(u64, &self.bytes, .unordered);
     }
 };
 
-pub const shed_kinds = @typeInfo(Scope).@"enum".field_names.len * @typeInfo(Kind).@"enum".field_names.len;
+const kinds = @typeInfo(Kind).@"enum".field_names.len;
+pub const shed_kinds = @typeInfo(Scope).@"enum".field_names.len * kinds;
 
 pub inline fn shedIndex(cell: usize, d: Denial) usize {
-    return cell * shed_kinds + @as(usize, @backingInt(d.scope)) * 2 + @as(usize, @backingInt(d.kind));
+    return cell * shed_kinds + @as(usize, @backingInt(d.scope)) * kinds + @as(usize, @backingInt(d.kind));
 }
+
+/// Worker-private, separate from the process-wide cap on binding count.
+/// The relay bounds one flow at 64 sends, each at most 1 MiB.
+pub const Flow = struct {
+    free_next: u32 = 0,
+    gen: u16 = 0,
+    pending: u16 = 0,
+    bytes: u32 = 0,
+    bindings: u32 = 0,
+};
+
+pub const Send = struct {
+    pending: u32 = 0,
+    held_bytes: u32 = 0,
+    bytes: u32 = 0,
+    buffer: bool = false,
+};
 
 /// One worker's charges.
 pub const Ledger = struct {
+    // Only needed for requested per-flow limits. One entry per possible
+    // binding is sufficient: a replacement shares the retiring binding's
+    // account, and its final completion can outlive either generation.
+    accounts: pool.Pool(Flow) = .{},
+    account_of: []u32 = &.{},
     cells: []Use = &.{},
     listeners: []Use = &.{},
     /// Per cell, `shed_kinds` counters (`shedIndex`).
     shed: []u64 = &.{},
 
+    pub fn attach(self: *Ledger, si: u32, old: ?u32) void {
+        if (self.account_of.len == 0) return;
+        const id = if (old) |idx| self.account_of[idx] else self.accounts.alloc() orelse unreachable;
+        self.account_of[si] = id;
+        self.accounts.at(id).bindings += 1;
+    }
+
+    pub fn detach(self: *Ledger, si: u32) void {
+        if (self.account_of.len == 0) return;
+        const id = self.account_of[si];
+        const f = self.accounts.at(id);
+        f.bindings -= 1;
+        if (f.bindings == 0) {
+            std.debug.assert(f.pending == 0 and f.bytes == 0);
+            self.accounts.free(id);
+        }
+    }
+
+    pub fn flow(self: *Ledger, si: u32) ?*Flow {
+        if (self.account_of.len == 0) return null;
+        return self.accounts.at(self.account_of[si]);
+    }
     pub inline fn shedCount(self: *const Ledger, cell: usize, d: Denial) u64 {
         return @atomicLoad(u64, &self.shed[shedIndex(cell, d)], .unordered);
     }
@@ -140,16 +194,21 @@ pub const Budgets = struct {
     /// null when it may, else the first level that binds, flow first. The
     /// send holds a buffer when `buffer`; `arena_held` of `arena_count`
     /// buffers are retained on the worker now, the send's own not yet.
-    pub fn admit(b: *const Budgets, led: *const Ledger, lid: u16, flow_pending: u32, buffer: bool, arena_held: u32, arena_count: u32) ?Denial {
+    /// `send` includes the actual payload and the flow's current charges.
+    pub fn admit(b: *const Budgets, led: *const Ledger, lid: u16, send: Send, arena_held: u32, arena_count: u32) ?Denial {
+        const buffer = send.buffer;
         const ll = b.listeners[lid];
         const cl = b.cells[ll.cell];
         if (ll.enforced) {
-            if (flow_pending >= cl.flow_max_pending) return .{ .scope = .flow, .kind = .pending };
+            if (send.pending >= cl.flow_max_pending) return .{ .scope = .flow, .kind = .pending };
+            if (cl.flow_max_bytes) |m| if (@as(u64, send.held_bytes) + send.bytes > m) return .{ .scope = .flow, .kind = .bytes };
             const lu = &led.listeners[lid];
             if (ll.max_pending) |m| if (lu.pending.now >= m) return .{ .scope = .listener, .kind = .pending };
             if (buffer) if (ll.max_buffers) |m| if (lu.held.now >= m) return .{ .scope = .listener, .kind = .buffers };
+            if (ll.max_bytes) |m| if (lu.bytes + send.bytes > m) return .{ .scope = .listener, .kind = .bytes };
             const cu = &led.cells[ll.cell];
             if (cl.max_pending) |m| if (cu.pending.now >= m) return .{ .scope = .cell, .kind = .pending };
+            if (cl.max_bytes) |m| if (cu.bytes + send.bytes > m) return .{ .scope = .cell, .kind = .bytes };
             if (buffer) if (cl.max_buffers) |m| if (cu.held.now >= m) return .{ .scope = .cell, .kind = .buffers };
         }
         if (buffer and b.reserving.len > 0) {
@@ -175,7 +234,9 @@ pub const Budgets = struct {
         inline for (.{ &led.listeners[lid], &led.cells[ll.cell] }) |u| {
             u.pending.up();
             if (buffer) u.held.up();
-            @atomicStore(u64, &u.bytes, u.bytes + bytes, .unordered);
+            const n = u.bytes + bytes;
+            @atomicStore(u64, &u.bytes, n, .unordered);
+            if (n > u.bytes_peak) @atomicStore(u64, &u.bytes_peak, n, .unordered);
         }
     }
 
@@ -278,7 +339,7 @@ const Fixture = struct {
         var refused_in_a_row: u32 = 0;
         var f: u32 = 0;
         while (refused_in_a_row < flows) : (f = (f + 1) % flows) {
-            if (fx.b.admit(&fx.led, lid, per_flow[f], true, arena_held.*, 64)) |_| {
+            if (fx.b.admit(&fx.led, lid, .{ .pending = per_flow[f], .bytes = 1200, .buffer = true }, arena_held.*, 64)) |_| {
                 refused_in_a_row += 1;
                 continue;
             }
@@ -301,9 +362,9 @@ test "two individually compliant listeners are bounded by their cell" {
     // Eight flows, so neither the flow nor the cell pending cap binds first.
     fx.cells[0].max_pending = null;
     try testing.expectEqual(@as(u32, 32), fx.fill(0, 8, &held));
-    try testing.expectEqual(Denial{ .scope = .listener, .kind = .buffers }, fx.b.admit(&fx.led, 0, 0, true, held, 64).?);
+    try testing.expectEqual(Denial{ .scope = .listener, .kind = .buffers }, fx.b.admit(&fx.led, 0, .{ .buffer = true }, held, 64).?);
     try testing.expectEqual(@as(u32, 8), fx.fill(1, 8, &held));
-    try testing.expectEqual(Denial{ .scope = .cell, .kind = .buffers }, fx.b.admit(&fx.led, 1, 0, true, held, 64).?);
+    try testing.expectEqual(Denial{ .scope = .cell, .kind = .buffers }, fx.b.admit(&fx.led, 1, .{ .buffer = true }, held, 64).?);
     try testing.expectEqual(@as(u32, 40), fx.cell_use[0].held.get());
     try testing.expectEqual(@as(u32, 40), fx.cell_use[0].held.getPeak());
     try testing.expectEqual(@as(u64, 40 * 1200), fx.cell_use[0].pendingBytes());
@@ -321,14 +382,14 @@ test "a reserve binds every other holder, the implicit cell included" {
     // the implicit cell's listener, they stop at 64 - 16 = 48.
     try testing.expectEqual(@as(u32, 40), fx.fill(0, 8, &held));
     try testing.expectEqual(@as(u32, 8), fx.fill(1, 8, &held));
-    try testing.expectEqual(Denial{ .scope = .reserve, .kind = .buffers }, fx.b.admit(&fx.led, 2, 0, true, held, 64).?);
+    try testing.expectEqual(Denial{ .scope = .reserve, .kind = .buffers }, fx.b.admit(&fx.led, 2, .{ .buffer = true }, held, 64).?);
     // The reserving cell takes its own 16 although the others hold 48.
     try testing.expectEqual(@as(u32, 16), fx.fill(3, 8, &held));
     try testing.expectEqual(@as(u32, 64), held);
     // Beyond its reserve it competes like anyone: the arena is full.
-    try testing.expect(fx.b.admit(&fx.led, 3, 0, true, held, 64) != null);
+    try testing.expect(fx.b.admit(&fx.led, 3, .{ .buffer = true }, held, 64) != null);
     // A send without a buffer needs no reserve.
-    try testing.expect(fx.b.admit(&fx.led, 2, 0, false, held, 64) == null);
+    try testing.expect(fx.b.admit(&fx.led, 2, .{}, held, 64) == null);
 }
 
 test "an empty datagram is an operation: pending caps bind without a buffer" {
@@ -336,14 +397,14 @@ test "an empty datagram is an operation: pending caps bind without a buffer" {
     fx.init();
     // One flow stops at its own eight.
     var n: u32 = 0;
-    while (fx.b.admit(&fx.led, 0, n, false, 0, 64) == null) : (n += 1) fx.b.charge(&fx.led, 0, false, 0);
+    while (fx.b.admit(&fx.led, 0, .{ .pending = n }, 0, 64) == null) : (n += 1) fx.b.charge(&fx.led, 0, false, 0);
     try testing.expectEqual(@as(u32, 8), n);
-    try testing.expectEqual(Denial{ .scope = .flow, .kind = .pending }, fx.b.admit(&fx.led, 0, n, false, 0, 64).?);
+    try testing.expectEqual(Denial{ .scope = .flow, .kind = .pending }, fx.b.admit(&fx.led, 0, .{ .pending = n }, 0, 64).?);
     // More flows stop at the cell's twenty, across both listeners.
     var more: u32 = 0;
-    while (fx.b.admit(&fx.led, 1, more % 8, false, 0, 64) == null) : (more += 1) fx.b.charge(&fx.led, 1, false, 0);
+    while (fx.b.admit(&fx.led, 1, .{ .pending = more % 8 }, 0, 64) == null) : (more += 1) fx.b.charge(&fx.led, 1, false, 0);
     try testing.expectEqual(@as(u32, 12), more);
-    try testing.expectEqual(Denial{ .scope = .cell, .kind = .pending }, fx.b.admit(&fx.led, 1, 0, false, 0, 64).?);
+    try testing.expectEqual(Denial{ .scope = .cell, .kind = .pending }, fx.b.admit(&fx.led, 1, .{}, 0, 64).?);
     try testing.expectEqual(@as(u32, 0), fx.cell_use[0].held.get());
     try testing.expectEqual(@as(u32, 20), fx.cell_use[0].pending.getPeak());
 }

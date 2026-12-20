@@ -26,8 +26,10 @@
 //! Enforced cells (#182). A cell with `guarantee enforced` opts into
 //! hierarchical admission (budget.zig) inside one envelope, which the plan
 //! states and outside which it refuses: UDP listeners only; per-worker
-//! `max_buffers`, `min_buffers`, `max_pending` and `flow_max_pending`, and
-//! per-listener `max_buffers` and `max_pending`; a process-wide `max_flows`
+//! `max_buffers`, `min_buffers`, `max_pending` and `max_bytes`, flow limits
+//! `flow_max_pending` and `flow_max_bytes`, and per-listener `max_buffers`,
+//! `max_pending` and `max_bytes`. Send limits require `overload shed`.
+//! There is a process-wide `max_flows`
 //! counting retiring and replacement bindings; no `min_flows`; a reserve only
 //! in a run without TCP listeners, because a TCP receive is never deferred.
 //! A configuration without an enforced cell compiles and runs as before.
@@ -192,25 +194,30 @@ pub const Plan = struct {
         var bb: [24]u8 = undefined;
         var pb: [24]u8 = undefined;
         var fb: [24]u8 = undefined;
-        sys.info("cell {s} budgets enforced on each worker: max_buffers={s} min_buffers={d} max_pending={s} flow_max_pending={s}, of {d} relay buffers of {d} bytes; new and established UDP traffic in either direction: a datagram exceeding a flow, listener, cell or reserve budget is shed whole before it is queued (zl4_udp_rejected reason budget, zl4_cell_shed by scope and kind), an empty one counting as an operation; each send is released once, by its own completion, retiring flows included; nothing waits", .{
+        var bytes: [24]u8 = undefined;
+        var flow_bytes: [24]u8 = undefined;
+        sys.info("cell {s} budgets enforced on each worker: max_buffers={s} min_buffers={d} max_pending={s} flow_max_pending={s} max_bytes={s} flow_max_bytes={s} (pending payload bytes, including retiring sends), of {d} relay buffers of {d} bytes; new and established UDP traffic in either direction: a datagram exceeding a flow, listener, cell or reserve budget is shed whole before it is queued (zl4_udp_rejected reason budget, zl4_cell_shed by scope and kind), an empty one counting as an operation; each send is released once, by its own completion, retiring flows included; nothing waits", .{
             c.name,
             if (c.max_buffers) |m| std.mem.print(&bb, "{d}", .{m}) catch "?" else "none",
             c.min_buffers,
             if (c.max_pending) |m| std.mem.print(&pb, "{d}", .{m}) catch "?" else "none",
             std.mem.print(&fb, "{d}", .{c.flow_max_pending orelse udp.MAX_INFLIGHT}) catch "?",
+            if (c.max_bytes) |m| std.mem.print(&bytes, "{d}", .{m}) catch "?" else "none",
+            if (c.flow_max_bytes) |m| std.mem.print(&flow_bytes, "{d}", .{m}) catch "?" else "none",
             cfg.buffers,
             cfg.buffer_size,
         });
         for (cfg.listeners) |*l| {
-            if (l.cell_index != index or (l.max_buffers == null and l.max_pending == null)) continue;
+            if (l.cell_index != index or (l.max_buffers == null and l.max_pending == null and l.max_bytes == null)) continue;
             var lb: [64]u8 = undefined;
             var lbb: [24]u8 = undefined;
             var lpb: [24]u8 = undefined;
-            sys.info("cell {s} listener udp {s} budgets enforced on each worker: max_buffers={s} max_pending={s}, within the cell's", .{
+            sys.info("cell {s} listener udp {s} budgets enforced on each worker: max_buffers={s} max_pending={s} max_bytes={s}, within the cell's", .{
                 c.name,
                 l.label(&lb),
                 if (l.max_buffers) |m| std.mem.print(&lbb, "{d}", .{m}) catch "?" else "none",
                 if (l.max_pending) |m| std.mem.print(&lpb, "{d}", .{m}) catch "?" else "none",
+                if (l.max_bytes) |m| std.mem.print(&bytes, "{d}", .{m}) catch "?" else "none",
             });
         }
     }
@@ -324,6 +331,7 @@ pub const Plan = struct {
         } else return .{};
         const cells = try gpa.alloc(budget.CellLimits, cfg.cells.len);
         var nreserving: usize = 0;
+        var flow_limits = false;
         for (cfg.cells, cells) |*c, *out| {
             const enforced = c.guarantee == .enforced;
             out.* = if (!enforced) .{} else .{
@@ -331,10 +339,13 @@ pub const Plan = struct {
                 .max_buffers = c.max_buffers,
                 .min_buffers = c.min_buffers,
                 .max_pending = c.max_pending,
+                .max_bytes = c.max_bytes,
+                .flow_max_bytes = c.flow_max_bytes,
                 .flow_max_pending = c.flow_max_pending orelse udp.MAX_INFLIGHT,
                 .max_flows = c.max_flows,
             };
             if (out.min_buffers > 0) nreserving += 1;
+            if (c.flow_max_pending != null or c.flow_max_bytes != null) flow_limits = true;
         }
         const reserving = try gpa.alloc(u16, nreserving);
         var k: usize = 0;
@@ -349,6 +360,7 @@ pub const Plan = struct {
             .enforced = cells[l.cell_index].enforced,
             .max_buffers = l.max_buffers,
             .max_pending = l.max_pending,
+            .max_bytes = l.max_bytes,
         };
         const flows = try gpa.alloc(budget.Flows, cfg.cells.len);
         for (flows) |*f| f.* = .{};
@@ -361,6 +373,11 @@ pub const Plan = struct {
             const shed = try gpa.alloc(u64, cfg.cells.len * budget.shed_kinds);
             @memset(shed, 0);
             led.* = .{ .cells = cu, .listeners = lu, .shed = shed };
+            if (flow_limits) {
+                const slots = wrk.Worker.perWorkerCap(cfg);
+                led.account_of = try gpa.alloc(u32, slots);
+                led.accounts.initBuffer(try gpa.alloc(budget.Flow, slots));
+            }
         }
         return .{ .active = true, .cells = cells, .listeners = listeners, .reserving = reserving, .flows = flows, .ledgers = ledgers };
     }
@@ -599,13 +616,13 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
     // must opt in itself; a declaration can never consent for a sibling.
     for (declared) |*c| reserve += c.min_buffers;
     for (declared, 0..) |*c, i| {
-        const asks = c.max_buffers != null or c.min_buffers != 0 or c.max_pending != null or c.flow_max_pending != null;
+        const asks = c.max_buffers != null or c.min_buffers != 0 or c.max_pending != null or c.flow_max_pending != null or c.max_bytes != null or c.flow_max_bytes != null;
         var tcp = false;
         var listener_asks = false;
         for (cfg.listeners) |*l| {
             if (l.cell_index != i) continue;
             if (l.proto == .tcp) tcp = true;
-            if (l.max_buffers != null or l.max_pending != null) listener_asks = true;
+            if (l.max_buffers != null or l.max_pending != null or l.max_bytes != null) listener_asks = true;
         }
         const can_shed = asks or listener_asks or reserve != 0;
         if (can_shed and c.overload != .shed) {
@@ -617,7 +634,7 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
         }
         if (c.guarantee != .enforced) {
             if (asks) {
-                sys.err("cell {s}: max_buffers, min_buffers, max_pending and flow_max_pending need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
+                sys.err("cell {s}: max_buffers, min_buffers, max_pending, max_bytes, flow_max_pending and flow_max_bytes need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
                 ok = false;
             }
             continue;
@@ -631,7 +648,7 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             ok = false;
         }
         if (!asks and !listener_asks and c.max_flows == null) {
-            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it max_buffers, min_buffers, max_pending, flow_max_pending or max_flows, or a listener max_buffers or max_pending", .{c.name});
+            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit or max_flows", .{c.name});
             ok = false;
         }
         if (c.max_buffers) |m| {
@@ -643,6 +660,10 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
                 sys.err("cell {s}: min_buffers {d} is more than its max_buffers {d}", .{ c.name, c.min_buffers, m });
                 ok = false;
             }
+        }
+        if (c.max_bytes == 0 or c.flow_max_bytes == 0) {
+            sys.err("cell {s}: max_bytes and flow_max_bytes must be positive", .{c.name});
+            ok = false;
         }
         if (c.max_pending) |m| if (m == 0) {
             sys.err("cell {s}: max_pending 0 would shed every datagram", .{c.name});
@@ -659,11 +680,11 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             sys.err("cell default: an implicit UDP listener cannot consent to a shared reserve. Assign a named cell with `overload shed`", .{});
             ok = false;
         }
-        if (l.max_buffers == null and l.max_pending == null) continue;
+        if (l.max_buffers == null and l.max_pending == null and l.max_bytes == null) continue;
         var lb: [128]u8 = undefined;
         const who = (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb);
         if (l.cell_index >= declared.len or declared[l.cell_index].guarantee != .enforced) {
-            sys.err("{s}: max_buffers and max_pending need the listener's cell to declare `guarantee enforced`", .{who});
+            sys.err("{s}: max_buffers, max_bytes and max_pending need the listener's cell to declare `guarantee enforced`", .{who});
             ok = false;
             continue;
         }
@@ -671,6 +692,10 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             sys.err("{s}: max_buffers {d} must be between 1 and the {d} relay buffers each worker has", .{ who, m, cfg.buffers });
             ok = false;
         };
+        if (l.max_bytes == 0) {
+            sys.err("{s}: max_bytes must be positive", .{who});
+            ok = false;
+        }
         if (l.max_pending) |m| if (m == 0) {
             sys.err("{s}: max_pending 0 would shed every datagram", .{who});
             ok = false;
@@ -1135,10 +1160,10 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     // Admission through the plan's own budgets: the second listener's
     // pending cap binds before its cell's.
     var n: u32 = 0;
-    while (b.admit(&b.ledgers[0], 1, n % 8, false, 0, 64) == null) : (n += 1) b.charge(&b.ledgers[0], 1, false, 0);
+    while (b.admit(&b.ledgers[0], 1, .{ .pending = n % 8 }, 0, 64) == null) : (n += 1) b.charge(&b.ledgers[0], 1, false, 0);
     try testing.expectEqual(@as(u32, 9), n);
     // Worker 1's ledger is its own.
-    try testing.expect(b.admit(&b.ledgers[1], 1, 0, false, 0, 64) == null);
+    try testing.expect(b.admit(&b.ledgers[1], 1, .{}, 0, 64) == null);
 }
 
 test "budgets outside the enforced envelope are refused before anything is bound" {
