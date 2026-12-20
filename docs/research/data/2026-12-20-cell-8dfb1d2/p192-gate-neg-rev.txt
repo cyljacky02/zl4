@@ -1,0 +1,14 @@
+::error::6.18.68 control/planted-absent-workload attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 control/planted-absent-workload attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 control/planted-altered-payload attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 control/planted-altered-payload attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 control/planted-missing-pressure attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 control/planted-missing-pressure attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 control/planted-wrong-recipient attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 control/planted-wrong-recipient attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 tcp/bytes-and-eof attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 tcp/bytes-and-eof attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 udp/established-under-port-exhaustion attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 udp/established-under-port-exhaustion attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'
+::error::6.18.68 udp/exact-recipient attempt 1: ran revision 8dfb1d20ee5b20cb7aab4a92bc64242b7d6afd81, not c58cb7ab423a2717e06d568c910e5ab6107e4d8a
+::error::6.18.68 udp/exact-recipient attempt 1: the binary identified itself as 'zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl', not 'zl4 1.0.0-beta.1 (c58cb7ab423a) -Dtarget=aarch64-linux.5.10...7.2-musl'

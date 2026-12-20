@@ -692,11 +692,15 @@ const Relay = struct {
     cfg: config.Config,
     lc: config.Listener,
     servers: [2]config.Server,
+    /// Both servers' state, shared by the plan's group (`twoBackends`).
     states: [2]upstream.ServerState,
-    group: upstream.Group,
+    /// The plan's group for the listener: `shared.groups[0]`.
+    group: *upstream.Group,
     stop: std.atomic.Value(bool),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: wrk.Shared,
-    stats: metrics.Stats,
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     listeners: [1]wrk.Listener,
     buckets: [16]u32,
     w: Worker,
@@ -728,7 +732,7 @@ const Relay = struct {
             .group = undefined,
             .stop = .init(false),
             .shared = undefined,
-            .stats = .{},
+            .stats = undefined,
             .listeners = undefined,
             .buckets = @splat(NIL),
             .w = undefined,
@@ -736,18 +740,20 @@ const Relay = struct {
             .backend = backend,
             .backend2 = backend2,
         };
+        // The second server stays out of the plan until `twoBackends`.
         self.lc.servers = self.servers[0..1];
-        self.group = .{ .servers = self.servers[0..1], .state = self.states[0..1], .balance = .p2c, .health = .{} };
-        self.shared = .{
-            .cfg = &self.cfg,
-            .groups = (&self.group)[0..1],
-            .backend_sa = &.{},
-            .backend_salen = &.{},
-            .connect_ts = &.{},
-            .stop = &self.stop,
-            .stats = (&self.stats)[0..1],
-        };
-        self.listeners[0] = .{ .cfg = &self.lc, .group = &self.group, .fd = listen_fd, .local = local };
+        self.cfg.workers = 1;
+        self.cfg.listeners = (&self.lc)[0..1];
+        self.cfg.servers = self.servers[0..1];
+        const run_plan = try @import("plan.zig").compile(&self.cfg, .{ .cpus = 1 });
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
+        self.stats = &self.shared.stats[0];
+        const group = &self.shared.groups[0];
+        // The fixture's own states, so a test reads server 0's both before
+        // and after the second server joins.
+        group.state = self.states[0..1];
+        self.group = group;
+        self.listeners[0] = .{ .cfg = &self.lc, .group = group, .fd = listen_fd, .local = local };
         const l = &self.listeners[0];
         l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
         l.msg = .{
@@ -759,10 +765,10 @@ const Relay = struct {
             .controllen = 0,
             .flags = 0,
         };
-        try l.sel.init(&self.group);
+        try l.sel.init(group);
         errdefer l.sel.deinit();
 
-        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats, .listeners = &self.listeners, .has_udp = true };
+        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = self.stats, .listeners = &self.listeners, .has_udp = true };
         self.w.ring = linux.IoUring.init(128, ring_flags) catch return error.SkipZigTest;
         errdefer self.w.ring.deinit();
         self.w.br.init(self.w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;
@@ -786,7 +792,7 @@ const Relay = struct {
         self.group.passive_fail = 2;
         const l = &self.listeners[0];
         l.sel.deinit();
-        try l.sel.init(&self.group);
+        try l.sel.init(self.group);
     }
 
     /// Run a real-ring scenario in a bounded child. It deliberately keeps the

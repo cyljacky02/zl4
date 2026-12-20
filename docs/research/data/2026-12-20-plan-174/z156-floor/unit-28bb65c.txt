@@ -1,0 +1,7 @@
+Build Summary: 35/35 steps succeeded; 1213/1311 tests passed (98 skipped)
++- run test test-zc-slots-4-evidence-0 155 pass, 24 skip (179 total) 2s MaxRSS:18M
++- run test test-zc-slots-4-evidence-256 180 pass, 2 skip (182 total) 2s MaxRSS:20M
++- run test test-zc-slots-4-slot-mask 156 pass, 23 skip (179 total) 2s MaxRSS:18M
++- run test test-zc-slots-8-evidence-0 155 pass, 24 skip (179 total) 2s MaxRSS:18M
++- run test test-zc-slots-8-evidence-256 180 pass, 2 skip (182 total) 2s MaxRSS:20M
++- run test test-zc-slots-8-slot-mask 156 pass, 23 skip (179 total) 2s MaxRSS:18M

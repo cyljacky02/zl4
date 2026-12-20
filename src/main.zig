@@ -1,10 +1,12 @@
-//! main.zig — CLI, shared state, auxiliaries, signals and the shutdown order;
-//! `Workers` in workers.zig owns the workers themselves.
+//! main.zig — CLI, auxiliaries, signals and the shutdown order. The run plan
+//! and the shared state built from it are plan.zig's; `Workers` in
+//! workers.zig owns the workers themselves.
 
 const std = @import("std");
 const sys = @import("sys.zig");
 const kernel = @import("kernel.zig");
 const config = @import("config.zig");
+const plan = @import("plan.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
@@ -26,7 +28,7 @@ const USAGE =
     \\Usage: zl4 [options]
     \\
     \\  -c, --config <path>   configuration file (default: ./zl4.conf)
-    \\  -t, --test            parse the configuration and exit
+    \\  -t, --test            check the configuration's run plan and exit; binds nothing
     \\  -w, --workers <n>     override the worker count
     \\  -v, --verbose         debug logging
     \\  -V, --version         print version and exit
@@ -104,11 +106,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Command line wins over the file's `log` directive.
     if (verbose) sys.level = .debug;
     if (workers_override != 0) cfg.workers = workers_override;
-    if (cfg.workers == 0) cfg.workers = sys.cpuCount();
+
+    // The same plan for `-t` and for a start: whatever one refuses, the
+    // other refuses with the same words, before anything is bound.
+    const run_plan = plan.compile(&cfg, .this()) catch |e| {
+        sys.err("configuration error: {s}", .{@errorName(e)});
+        return 2;
+    };
 
     if (test_only) {
         summarise(&cfg);
-        sys.info("configuration OK", .{});
+        sys.info("configuration OK: this checked the plan only. Nothing was bound, and no kernel feature, permission or capacity was checked or acquired; a start does that and reports what it got", .{});
         return 0;
     }
 
@@ -117,7 +125,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, &cfg, evidence_dir) catch |e| {
+    run(gpa, run_plan, evidence_dir) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -193,7 +201,8 @@ fn summarise(cfg: *const config.Config) void {
 // startup
 // ---------------------------------------------------------------------------
 
-fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !void {
+fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !void {
+    const cfg = run_plan.cfg;
     // Every core kernel feature, and every optional one the configuration
     // turns on, before anything else touches the kernel (ADR-0027).
     try kernel.check(.of(cfg));
@@ -211,48 +220,13 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         if (reach > 0) sys.info("fd table presized to {d} descriptors", .{reach});
     }
 
-    const nworkers = cfg.workers;
-    if (nworkers > worker_set.Workers.max_workers) return error.TooManyWorkers;
+    const nworkers = run_plan.workers();
 
     // --- shared, read-mostly state -----------------------------------------
-    const groups = try gpa.alloc(upstream.Group, cfg.listeners.len);
-    const states = try gpa.alignedAlloc(upstream.ServerState, .@"64", cfg.servers.len);
-    for (states) |*s| s.* = .{};
-    for (cfg.listeners, 0..) |*l, i| {
-        const first = l.servers[0].gid;
-        groups[i] = .{
-            .servers = l.servers,
-            .state = states[first..][0..l.servers.len],
-            .balance = l.balance,
-            .health = l.health,
-            .passive_fail = if (l.health.enabled) l.health.fall else 0,
-        };
-    }
-
-    const backend_sa = try gpa.alloc(posix.sockaddr.storage, cfg.servers.len);
-    const backend_salen = try gpa.alloc(linux.socklen_t, cfg.servers.len);
-    for (cfg.servers, 0..) |s, i| backend_salen[i] = s.addr.toSockaddr(&backend_sa[i]);
-
-    const connect_ts = try gpa.alloc(linux.kernel_timespec, cfg.listeners.len);
-    for (cfg.listeners, 0..) |*l, i| connect_ts[i] = .{
-        .sec = @intCast(l.connect_timeout_ms / 1000),
-        .nsec = @intCast((l.connect_timeout_ms % 1000) * 1_000_000),
-    };
-
-    const stats = try gpa.alignedAlloc(metrics.Stats, .@"64", nworkers);
-    for (stats) |*s| s.* = .{};
-
-    var shared = wrk.Shared{
-        .cfg = cfg,
-        .groups = groups,
-        .backend_sa = backend_sa,
-        .backend_salen = backend_salen,
-        .connect_ts = connect_ts,
-        .stop = &g_stop,
-        .stats = stats,
-        .evidence_dir = evidence_dir,
-        .run_id = run_id,
-    };
+    var shared = try run_plan.share(gpa, &g_stop);
+    const stats = shared.stats;
+    shared.evidence_dir = evidence_dir;
+    shared.run_id = run_id;
 
     // --- signals ------------------------------------------------------------
     // Before any thread exists, and before any listener is bound: a start
@@ -519,6 +493,7 @@ fn signalOrFlagEndsTheWait() !void {
 
 comptime {
     _ = @import("config.zig");
+    _ = @import("plan.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
