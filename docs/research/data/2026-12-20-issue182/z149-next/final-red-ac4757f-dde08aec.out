@@ -1,0 +1,40 @@
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 1 --budget on --label isolate1-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 2 --budget on --label isolate2-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f reserve --busy 2 --bulk-cell implicit --budget on --label reserve-implicit-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f reserve --busy 2 --bulk-cell enforced --budget on --label reserve-enforced-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f empty --busy 1 --flows 1 --budget on --label empty-flow-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f empty --busy 2 --flows 2 --budget on --label empty-cell-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f up --busy 1 --budget on --label up-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 2 --flows 8 --offer 160 --workers 2 --budget on --label isolate2-w2-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f flows --workers 2 --budget on --label flows-w2-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f retire --budget on --label retire-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 1 --budget off --label isolate1-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 2 --budget off --label isolate2-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f reserve --busy 2 --bulk-cell implicit --budget off --label reserve-implicit-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f reserve --busy 2 --bulk-cell enforced --budget off --label reserve-enforced-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f empty --busy 1 --flows 1 --budget off --label empty-flow-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f empty --busy 2 --flows 2 --budget off --label empty-cell-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f up --busy 1 --budget off --label up-off
+rc=2 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f isolate --busy 2 --flows 8 --offer 160 --workers 2 --budget off --label isolate2-w2-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f flows --workers 2 --budget off --label flows-w2-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/final-red-ac4757f-dde08aec/zl4-ac4757f retire --budget off --label retire-off
+isolate1-on              requirement     FAIL zl4 -t refused the configuration (rc 2)
+isolate2-on              requirement     FAIL zl4 -t refused the configuration (rc 2)
+reserve-implicit-on      requirement     FAIL zl4 -t refused the configuration (rc 2)
+reserve-enforced-on      requirement     FAIL zl4 -t refused the configuration (rc 2)
+empty-flow-on            requirement     FAIL zl4 -t refused the configuration (rc 2)
+empty-cell-on            requirement     FAIL zl4 -t refused the configuration (rc 2)
+up-on                    requirement     FAIL zl4 -t refused the configuration (rc 2)
+isolate2-w2-on           requirement     FAIL zl4 -t refused the configuration (rc 2)
+flows-w2-on              requirement     FAIL zl4 -t refused the configuration (rc 2)
+retire-on                requirement     FAIL zl4 -t refused the configuration (rc 2)
+isolate1-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1101.821}
+isolate2-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1105.462}
+reserve-implicit-off     counterexample  FAIL quiet listener 0/12 before relief
+reserve-enforced-off     counterexample  FAIL quiet listener 0/12 before relief
+empty-flow-off           control         PASS
+empty-cell-off           control         PASS
+up-off                   counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1105.6}
+isolate2-w2-off          counterexample  INVALID pressure precondition: bufs_held 119 != 128
+flows-w2-off             control         PASS
+retire-off               control         PASS

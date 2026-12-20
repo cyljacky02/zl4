@@ -1,0 +1,10 @@
+--- a/src/udp.zig
++++ b/src/udp.zig
+@@ -328,1 +328,6 @@
+-    const found = lookup(w, lid, key, &from);
++    var found = lookup(w, lid, key, &from);
++    // Test adapter only: an eight-byte request on the two-server listener
++    // asks for replacement. No test policy is compiled into the product.
++    if (found) |old| {
++        if (l.cfg.servers.len == 2 and len == 8) found = replaceSession(w, old, len) catch |e| return reject(w, .up, bid, if (e == error.Budget) .budget else .move);
++    }

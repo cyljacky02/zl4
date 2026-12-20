@@ -42,15 +42,16 @@ pub const Health = struct {
     fall: u8 = 3,
 };
 
-/// What a cell promises when its declared limits bind. Only `best_effort`
-/// exists in this build: nothing yet enforces a per-cell limit, so the plan
-/// refuses `enforced` rather than accept a promise it cannot keep.
+/// What a cell promises when its declared limits bind. `best_effort` (the
+/// default, and the implicit cell's) reports the requests without promising
+/// them. `enforced` opts the cell into hierarchical admission (#182): its
+/// budgets bind at the flow, listener, cell and worker, within the envelope
+/// `plan.compile` states, and the plan refuses a request outside it.
 pub const Guarantee = enum { best_effort, enforced };
 
-/// What happens to new work when a cell runs out. `refuse_new` is what zl4
-/// does today: a flow that finds no slot, descriptor or source port is
-/// refused and counted, and established flows carry on. `shed` and `queue`
-/// are named so that asking for them is refused, not misread.
+/// `refuse_new` (default) covers new binding admission, not send limits.
+/// `shed` explicitly permits whole datagram shedding before queueing in
+/// either direction, including established flows. `queue` is unsupported.
 pub const Overload = enum { refuse_new, shed, queue };
 
 /// What happens to an established flow when its backend fails. `pinned` is
@@ -89,6 +90,23 @@ pub const Cell = struct {
     /// checks use. 0 funds nothing: checks then take what is free, as
     /// before. Needs `protect control`.
     min_checks: u32 = 0,
+    /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
+    /// hold at once on each worker; null when uncapped.
+    max_buffers: ?u32 = null,
+    /// Relay buffers each worker keeps for this cell: every other holder on
+    /// the worker leaves them.
+    min_buffers: u32 = 0,
+    /// UDP sends the cell may have in flight at once on each worker, an
+    /// empty datagram's included; null when uncapped.
+    max_pending: ?u32 = null,
+    /// Retained UDP payload bytes in both directions, per worker. Not
+    /// buffer capacity, packet headers or a rate.
+    max_bytes: ?u64 = null,
+    /// The same payload limit for a single flow, including retiring sends.
+    flow_max_bytes: ?u64 = null,
+    /// UDP sends one flow may have in flight at once; null for the
+    /// relay's own bound (`udp.MAX_INFLIGHT`).
+    flow_max_pending: ?u32 = null,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -107,6 +125,12 @@ pub const Listener = struct {
     cell_also: []const u8 = "",
     /// Index into `Config.cells`, set by `plan.compile`.
     cell_index: u16 = 0,
+    /// In a `guarantee enforced` cell only (#182): relay buffers this
+    /// listener's flows may hold at once on each worker, and UDP sends they
+    /// may have in flight; null when uncapped.
+    max_buffers: ?u32 = null,
+    max_pending: ?u32 = null,
+    max_bytes: ?u64 = null,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
@@ -533,6 +557,18 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.min_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_checks")) {
             c.min_checks = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_buffers")) {
+            c.max_buffers = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "min_buffers")) {
+            c.min_buffers = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_pending")) {
+            c.max_pending = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_bytes")) {
+            c.max_bytes = try parseSize(val);
+        } else if (std.mem.eql(u8, tok, "flow_max_bytes")) {
+            c.flow_max_bytes = try parseSize(val);
+        } else if (std.mem.eql(u8, tok, "flow_max_pending")) {
+            c.flow_max_pending = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = std.math.cast(u32, try parseDuration(val)) orelse return error.BadValue;
         } else if (std.mem.eql(u8, tok, "burst")) {
@@ -637,6 +673,12 @@ fn parseListenerBlock(
             l.idle_timeout_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "recv_high")) {
             l.recv_high = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_buffers")) {
+            l.max_buffers = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_pending")) {
+            l.max_pending = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_bytes")) {
+            l.max_bytes = try parseSize(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {

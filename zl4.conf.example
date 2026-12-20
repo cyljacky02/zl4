@@ -68,10 +68,16 @@ log            info          # err | warn | info | debug
 # A cell groups listeners that may interfere with each other and says what
 # they ask for. A listener without `cell <name>` is in the implicit cell
 # `default`: best effort, overload refuse_new, recovery pinned, which is what
-# zl4 does without cells. Declared, not enforced: every cell still shares
-# each worker's slots, buffers and submission queue, the process's
-# descriptors and the namespace's source ports. Anything this build cannot
-# keep is refused (guarantee enforced, overload shed|queue, recovery move).
+# zl4 does without cells. A best_effort cell is declared, not enforced: it
+# shares each worker's slots, buffers and submission queue, the process's
+# descriptors and the namespace's source ports. `guarantee enforced` makes a
+# UDP-only cell's max_flows binds process-wide. For send budgets, add
+# `overload shed`: even established datagrams can be dropped whole before
+# queueing in either direction. max_buffers, max_pending and max_bytes (actual
+# payload) apply per worker on a cell or listener. flow_max_pending and
+# flow_max_bytes apply per flow. A cell's min_buffers reserve requires
+# every cell to explicitly consent to shed, so no implicit listener or TCP.
+# `overload queue` and `recovery move` remain unsupported.
 # See "Cells and resource receipts" in the README.
 #
 # cell dns {

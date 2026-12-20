@@ -98,6 +98,9 @@ pub const Session = struct {
 
     state: State = .free,
     acquired: bool = false,
+    /// Holds one of its enforced cell's flow credits (budget.zig), from
+    /// before its socket was made until `maybeFree` frees its slot.
+    budgeted: bool = false,
     /// The ring refused a submission for this session; the next tick asks
     /// again for what its state still asks for (`retry`).
     refused: bool = false,
@@ -322,11 +325,24 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key, &from) orelse admitSession(w, lid, key, &from, null) catch
+    const found = lookup(w, lid, key, &from);
+    if (found) |idx| {
+        if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
+    }
+    // A first send has no binding yet. Check its worker-local costs before
+    // acquiring a slot, flow credit or socket. This issuer cannot dispatch
+    // another send between this check and queueing. Even an empty request
+    // retains the listener's recvmsg buffer.
+    if (overBudget(w, lid, found, true, len)) return reject(w, .up, bid, .budget);
+    // A budgeted first binding must be able to queue its trigger too.
+    // One send plus at most one return receive; the latter can park.
+    // Preserve legacy non-enforced retry semantics on a refusing ring.
+    const b = &w.shared.budgets;
+    if (found == null and b.active and b.listeners[lid].enforced and !w.ensureSqRoom(2))
+        return reject(w, .up, bid, .submission);
+    const si = found orelse admitSession(w, lid, key, &from, null) catch
         return reject(w, .up, bid, .admission);
-
     const s = w.sessions.at(si);
-    if (s.inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
 
     var op: linux.io_uring_sqe = undefined;
     op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
@@ -334,6 +350,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         return reject(w, .up, bid, .submission);
     }
     w.stats.udp(.up).pending.add(1);
+    charge(w, si, true, len);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -348,6 +365,37 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 /// (none selectable, its connect refused, or it left the healthy set while
 /// being acquired).
 pub const Refusal = error{ Deferred, Failed };
+
+/// The enforced budgets' verdict on one more send (#182): true, and
+/// counted under its scope and kind, when the datagram is to be shed whole.
+/// Always false when no cell is enforced.
+inline fn overBudget(w: *Worker, lid: u16, si: ?u32, buffer: bool, bytes: u32) bool {
+    const b = &w.shared.budgets;
+    if (!b.active) return false;
+    const led = &b.ledgers[w.id];
+    const flow = if (si != null and b.listeners[lid].enforced) led.flow(si.?) else null;
+    const why = b.admit(led, lid, .{
+        .pending = if (flow) |f| f.pending else 0,
+        .held_bytes = if (flow) |f| f.bytes else 0,
+        .bytes = bytes,
+        .buffer = buffer,
+    }, w.br.held, w.br.count) orelse return false;
+    b.shed(led, lid, why);
+    return true;
+}
+
+/// A queued send retains its logical flow account through replacement.
+inline fn charge(w: *Worker, si: u32, buffer: bool, bytes: u32) void {
+    const b = &w.shared.budgets;
+    const s = w.sessions.at(si);
+    if (!s.budgeted) return;
+    const led = &b.ledgers[w.id];
+    if (led.flow(si)) |f| {
+        f.pending += 1;
+        f.bytes += bytes;
+    }
+    b.charge(led, s.lid, buffer, bytes);
+}
 
 /// Move the open session `old` to a new binding, which this either commits
 /// whole or does not make at all. The caller's policy has decided that the
@@ -364,10 +412,19 @@ pub const Refusal = error{ Deferred, Failed };
 /// One move is counted once in `udp_moves_attempted` and in exactly one of
 /// `udp_sessions_moved` (committed), `udp_moves_deferred` and
 /// `udp_moves_failed`.
-pub fn replaceSession(w: *Worker, old: u32) Refusal!u32 {
+pub fn replaceSession(w: *Worker, old: u32, trigger_bytes: u32) (Refusal || error{Budget})!u32 {
     const s = w.sessions.at(old);
     std.debug.assert(s.state == .open);
     w.stats.udp_moves_attempted.inc();
+    // The trigger is part of admission. This issuer has exclusive use of
+    // the ledger through the immediate send, just as for ensureSqRoom.
+    // No credit is charged until queueing succeeds. On Budget the caller
+    // must reject this datagram once as .budget, not also as .move.
+    if (overBudget(w, s.lid, old, true, trigger_bytes)) {
+        w.stats.udp_moves_deferred.inc();
+        w.stats.udp_moves_refused.inc(.budget);
+        return error.Budget;
+    }
     const si = admitSession(w, s.lid, s.key, &s.from, old) catch |e| {
         switch (e) {
             error.Deferred => w.stats.udp_moves_deferred.inc(),
@@ -400,6 +457,12 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
 fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source, old: ?u32) Refusal!u32 {
     const moving = old != null;
     if (w.draining) return refuse(w, moving, .draining);
+    // The cell's flow credit before anything else is taken for the binding:
+    // a replacement needs one of its own while the old binding retires.
+    const budgets = &w.shared.budgets;
+    const claim: @TypeOf(budgets.*).Claim = if (budgets.active) budgets.claimFlow(lid) else .uncharged;
+    if (claim == .refused) return refuse(w, moving, .cell_flows);
+    errdefer if (claim == .charged) budgets.releaseFlow(lid);
     if (moving) {
         // What a replacement needs from the ring, checked before a socket or
         // a source port is taken for it: room for one new receive, at most
@@ -428,6 +491,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     s.key = key;
     s.sa_len = @intCast(key.toRaw(&s.sa));
     s.from = from.*;
+    s.budgeted = claim == .charged;
 
     const l = &w.listeners[lid];
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
@@ -484,6 +548,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
 
     // Commit. Publish at the head of the bucket before unlinking the old
     // generation by index. Its existing operations still own their refs.
+    if (s.budgeted) budgets.ledgers[w.id].attach(si, old, budgets.cells[budgets.listeners[lid].cell].track_flow);
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;
@@ -539,6 +604,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
+    if (overBudget(w, s.lid, si, bid != NILB, len)) return reject(w, .down, bid, .budget);
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
@@ -560,6 +626,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     };
     if (!queued) return reject(w, .down, bid, .submission);
     w.stats.udp(.down).pending.add(1);
+    charge(w, si, bid != NILB, len);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -653,6 +720,17 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     const work = w.stats.udp(if (ud.op == .udp_send_up) .up else .down);
     const bid = ud.aux;
     const expected = if (bid == NILB) 0 else w.br.len[bid];
+    // Exactly once: this is the send's only final completion, and its
+    // session, open or retiring, is alive until it has come.
+    const b = &w.shared.budgets;
+    if (s.budgeted) {
+        const led = &b.ledgers[w.id];
+        if (led.flow(si)) |f| {
+            f.pending -= 1;
+            f.bytes -= expected;
+        }
+        b.release(led, s.lid, bid != NILB, expected);
+    }
     // An empty reply was sent without one (`reply`).
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
@@ -720,6 +798,11 @@ fn maybeFree(w: *Worker, si: u32) void {
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
         s.acquired = false;
+    }
+    if (s.budgeted) {
+        w.shared.budgets.ledgers[w.id].detach(si);
+        w.shared.budgets.releaseFlow(s.lid);
+        s.budgeted = false;
     }
     w.sess_wheel.remove(w.sessions.items, si);
     s.state = .free;
@@ -1426,7 +1509,7 @@ fn replacementCommits(r: *Relay) !void {
     const old = lookup(&r.w, 0, key, &.{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(old).backend);
 
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expect(si != old);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
@@ -1494,7 +1577,7 @@ fn moveWithSendUnsettled(r: *Relay) !void {
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(old).inflight);
     try std.testing.expectEqual(@as(i64, 1), up.pending.get());
 
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expect(si != old);
     try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(si).inflight);
     try r.settle();
@@ -1587,7 +1670,7 @@ fn fullTableDefersMove(r: *Relay) !void {
 
     const before = try Binding.of(r, key);
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_moves_attempted.get());
@@ -1612,7 +1695,7 @@ fn fullTableDefersMove(r: *Relay) !void {
     closeSession(&r.w, other);
     try r.settle();
     try std.testing.expectEqual(@as(u32, 3), r.w.sessions.live);
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
     try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_attempted.get());
@@ -1639,7 +1722,7 @@ fn noDescriptorDefersMove(r: *Relay) !void {
     const fd_free = try lowestFreeFd();
     const tight: linux.rlimit = .{ .cur = @intCast(fd_free), .max = limit.max };
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &limit)));
 
     try std.testing.expectEqual(before, try Binding.of(r, key));
@@ -1652,7 +1735,7 @@ fn noDescriptorDefersMove(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), r.stats.connect_failed.get());
     try std.testing.expectEqual(@as(u32, 0), r.states[1].consec_fail.load(.monotonic));
 
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
     try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_attempted.get());
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
@@ -1670,14 +1753,14 @@ fn noBackendFailsMove(r: *Relay) !void {
     _ = try r.open(); // one backend: nowhere else to go
     const key = try sys.localAddr(r.client);
     const before = try Binding.of(r, key);
-    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
 
     try r.twoBackends();
     r.group.setUp(0, false);
     r.group.setUp(1, false);
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
@@ -1722,7 +1805,7 @@ fn ringRefusalDefersMove(r: *Relay) !void {
     } else |_| {}
 
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, old));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, old, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
@@ -1733,7 +1816,7 @@ fn ringRefusalDefersMove(r: *Relay) !void {
 
     if (linux.errno(linux.io_uring_register(r.w.ring.fd, .REGISTER_ENABLE_RINGS, null, 0)) != .SUCCESS)
         return error.Unexpected;
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
 
@@ -1786,7 +1869,7 @@ fn noBufferDefersMove(r: *Relay) !void {
 
     const exhausted = r.stats.buf_exhausted.get();
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(exhausted + 1, r.stats.buf_exhausted.get());
@@ -1800,7 +1883,7 @@ fn noBufferDefersMove(r: *Relay) !void {
     r.w.br.release(bids[0]);
     try std.testing.expectEqual(@as(u32, 1), r.w.br.available());
     try std.testing.expectEqual(rearm.State.short_of_buffers, r.w.listeners[0].arm.state);
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expect(r.w.sessions.at(before.si).arm.inFlight());
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
@@ -1812,7 +1895,7 @@ fn noBufferDefersMove(r: *Relay) !void {
     for (bids[1..]) |bid| r.w.br.release(bid);
     r.w.publishBuffers();
     try std.testing.expect(r.w.listeners[0].arm.inFlight());
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expect(r.w.sessions.at(si).arm.inFlight());
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());

@@ -1,0 +1,3 @@
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/green-a15cd2f/zl4-a15cd2f credit --burst stop
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/green-a15cd2f/zl4-a15cd2f fair --waiters 8 --first short
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/green-a15cd2f/zl4-a15cd2f zero --window 1.1

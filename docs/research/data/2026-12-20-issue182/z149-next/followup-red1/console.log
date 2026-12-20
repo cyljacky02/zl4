@@ -1,0 +1,16 @@
+Sun Dec 20 14:44:41 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+e7a48e0
+first
+/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/red1
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   12G  7.0G  63% /
+Python 3.14.4
+0.17.0
+0f007569a4b8d8769d066fc2391d98417c3126f7726943214cb1c41ac54a4459  src.tgz
+75dc8dc9f765ee30d0116aeb6a24c977b5c3afb6059d20d2ff105bd7ad67d473  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/red1/zl4-e7a48e0
+66e5729705d995cc94768db3d05f02b266fa089c4a66220df3b8776c34e8b8b7  src/udp.zig
+c1a608f963dd9eae560792201475ebc1ca2bf774d4f26c7ebad00d4bc104903c  test/wire/cell_budget.py
+{'before': {'opened': 5, 'active': 5, 'flows': 4, 'peak': 4, 'queued': 5, 'sockets': [], 'shed': 70, 'rejected': 0}, 'after': {'opened': 6, 'active': 6, 'flows': 5, 'peak': 5, 'queued': 5, 'sockets': ['0100007F:A49F'], 'shed': 71, 'rejected': 1}, 'arrived': False, 'retry': {'source': ['127.0.0.1', 42143], 'opened': 6, 'active': 6, 'flows': 5, 'peak': 5, 'queued': 18, 'sockets': ['0100007F:A49F'], 'shed': 71, 'rejected': 1}} ['parent shed must not open a binding, take a flow credit or queue a send'] None

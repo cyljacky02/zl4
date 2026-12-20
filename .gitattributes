@@ -55,5 +55,11 @@ docs/research/data/2026-12-20-merge-checkpoint/** -whitespace
 docs/research/data/2026-12-20-issue170/mutants/declorder.diff -whitespace
 docs/research/data/2026-12-20-issue170/mutants/noreserve.diff -whitespace
 docs/research/data/2026-12-20-issue170/z156-floor/170-mut-noreserve-1797771239-320252/build.log -whitespace
+# #182 record: only the verbatim driver consoles git flags (padded result
+# columns): three regression consoles per run and the two #181 policy consoles.
+docs/research/data/2026-12-20-issue182/*/*/regress/cell_wire.out -whitespace
+docs/research/data/2026-12-20-issue182/*/*/regress/plan_wire.out -whitespace
+docs/research/data/2026-12-20-issue182/*/*/regress/staged_start.out -whitespace
+docs/research/data/2026-12-20-issue182/z149-next/followup-*/policy.out -whitespace
 # #171 mutant patch: a diff context line keeps the source's empty line as one space.
 docs/research/data/2026-12-20-issue171/mutants/noretry.diff -whitespace

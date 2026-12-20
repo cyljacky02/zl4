@@ -1,0 +1,14 @@
+2026-12-20T14:06:41Z
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+0.17.0
+/dev/vda1        20G   16G  3.3G  83% /
+Mem:            2916         457        1528           2        1151        2459
+32768	60999
+f4736c66e611b6743f325027697f6cc56d045bae8db6e55d9d4785ee51ebc9af  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/src-de08aec.tar.gz
+32c449b68f4d54ea9fabab97f110fa9c78e08e76ce2dc6824ecb08ae6b032a35  zl4-de08aec
+2a938687f7629830d52ce5d973af2a7301a4e6b695433dda7f92a2ba3e0cdbcc  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget.py
+d76e48fc9678c0c93630d06834e4edc81110d64e1593cc808d976dc5eacf24a4  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget.sh
+0a73a941ab1e545ecc9f1034478ccd058244261a7175a4ee1ca2a8fde6540ac5  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget_lane.sh
+zl4 1.0.0-beta.1 (de08aec) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

@@ -1,0 +1,64 @@
+288830 22:12:41.692420 close(3)         = 0
+288830 22:12:41.692903 close(3)         = 0
+288830 22:12:41.693388 close(3)         = 0
+288830 22:12:41.694031 close(3)         = 0
+288830 22:12:41.694440 close(3)         = 0
+288830 22:12:41.694680 close(3)         = 0
+288830 22:12:41.694840 close(3)         = 0
+288830 22:12:41.695082 close(3)         = 0
+288830 22:12:41.695286 close(3)         = 0
+288830 22:12:41.695474 close(3)         = 0
+288830 22:12:41.695663 close(3)         = 0
+288830 22:12:41.695853 close(3)         = 0
+288830 22:12:41.696006 close(3)         = 0
+288830 22:12:41.696183 close(3)         = 0
+288830 22:12:41.696448 close(3)         = 0
+288830 22:12:41.696772 close(3)         = 0
+288830 22:12:41.697100 close(3)         = 0
+288830 22:12:41.697333 close(3)         = 0
+288830 22:12:41.697560 close(3)         = 0
+288830 22:12:41.697991 close(3)         = 0
+288830 22:12:41.698240 close(3)         = 0
+288830 22:12:41.698861 close(3)         = 0
+288830 22:12:41.699504 close(3)         = 0
+288830 22:12:41.699784 bind(3, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/tcp/21000"}, 25) = 0
+288830 22:12:41.699922 bind(4, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/udp/21000"}, 25) = 0
+288830 22:12:41.699965 setsockopt(5, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+288830 22:12:41.700012 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.700046 close(5)         = 0
+288830 22:12:41.700158 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.700211 close(5)         = 0
+288830 22:12:41.700318 close(8319)      = 0
+288830 22:12:41.700401 close(5)         = 0
+288830 22:12:41.700845 setsockopt(7, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+288830 22:12:41.700896 setsockopt(7, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+288830 22:12:41.700946 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+288830 22:12:41.700998 bind(7, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.701066 listen(7, 8192)  = 0
+288830 22:12:41.701158 setsockopt(8, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+288830 22:12:41.701208 setsockopt(8, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+288830 22:12:41.701259 bind(8, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.702171 clone(child_stack=0xf22bf9cfcff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[288834], tls=0xf22bf9cfd018, child_tidptr=0xf22bf9d3d040) = 288834
+288834 22:12:41.702303 sched_setaffinity(0, 128, [0]) = 0
+288830 22:12:41.702372 setsockopt(10, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+288830 22:12:41.702407 setsockopt(10, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+288830 22:12:41.702461 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+288830 22:12:41.702551 bind(10, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.702616 listen(10, 8192) = 0
+288830 22:12:41.702695 setsockopt(11, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+288830 22:12:41.702747 setsockopt(11, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+288830 22:12:41.702806 bind(11, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288830 22:12:41.703009 clone(child_stack=0xf22bf99beff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[289097], tls=0xf22bf99bf018, child_tidptr=0xf22bf99ff040) = 289097 (DELAYED)
+289097 22:12:43.203727 sched_setaffinity(0, 128, [1]) = 0
+289097 22:12:43.205865 close(10)        = 0
+289097 22:12:43.207028 close(11)        = 0
+288830 22:12:43.207657 close(10)        = 0
+288834 22:12:43.208939 close(7)         = 0
+288834 22:12:43.209980 close(8)         = 0
+288834 22:12:43.210367 close(12)        = 0
+288830 22:12:43.211163 close(6)         = 0
+288830 22:12:43.211391 close(9)         = 0
+288830 22:12:43.211818 close(5)         = 0
+288830 22:12:43.211858 close(3)         = 0
+288830 22:12:43.211902 close(4)         = 0
+288830 22:12:43.212087 exit_group(1)    = ?

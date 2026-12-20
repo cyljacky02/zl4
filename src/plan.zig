@@ -20,9 +20,19 @@
 //! contradicts itself or what this build cannot keep, and reports the rest
 //! as requested, not promised. A listener without a `cell` directive is in
 //! the implicit cell `default`: best effort, `overload refuse_new`,
-//! `recovery pinned`, which is what zl4 did before cells existed. Nothing
-//! enforces a per-cell limit yet, so the report says which resources every
-//! cell still shares.
+//! `recovery pinned`, which is what zl4 did before cells existed, and its
+//! requests are reported, not enforced.
+//!
+//! Enforced cells (#182). A cell with `guarantee enforced` opts into
+//! hierarchical admission (budget.zig) inside one envelope, which the plan
+//! states and outside which it refuses: UDP listeners only; per-worker
+//! `max_buffers`, `min_buffers`, `max_pending` and `max_bytes`, flow limits
+//! `flow_max_pending` and `flow_max_bytes`, and per-listener `max_buffers`,
+//! `max_pending` and `max_bytes`. Send limits require `overload shed`.
+//! There is a process-wide `max_flows`
+//! counting retiring and replacement bindings; no `min_flows`; a reserve only
+//! in a run without TCP listeners, because a TCP receive is never deferred.
+//! A configuration without an enforced cell compiles and runs as before.
 //!
 //! Control minimum (#171). `min_checks N` with `protect control` funds a
 //! cell's health checks: the start acquires N check slots per address
@@ -42,6 +52,7 @@ const wrk = @import("worker.zig");
 const udp = @import("udp.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
+const budget = @import("budget.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -106,7 +117,7 @@ pub const Plan = struct {
     pub fn report(self: Plan) void {
         const cfg = self.cfg;
         for (cfg.cells, 0..) |*c, i| self.reportCell(c, @intCast(i));
-        sys.info("contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{});
+        self.reportContention();
         sys.info("resources requested: max_conns={d} workers={d} buffers={d} buffer_size={d} sq_entries={d}; max_conns is a limit, not an entitlement", .{
             cfg.max_conns, cfg.workers, cfg.buffers, cfg.buffer_size, cfg.sq_entries,
         });
@@ -154,9 +165,13 @@ pub const Plan = struct {
             protects,
         });
         var mb: [24]u8 = undefined;
-        sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: this build reserves and enforces no per-cell limit", .{
-            c.name, if (c.max_flows) |m| std.mem.print(&mb, "{d}", .{m}) catch "?" else "none", c.min_flows,
-        });
+        const max_flows = if (c.max_flows) |m| std.mem.print(&mb, "{d}", .{m}) catch "?" else "none";
+        if (c.guarantee == .enforced) {
+            sys.info("cell {s} limits: max_flows={s} min_flows={d}; enforced: max_flows is process-wide and counts every binding from before its socket exists until its slot is free, retiring and replacement bindings included; a new flow above it is refused (zl4_udp_flows_refused reason cell_flows) and a move deferred", .{ c.name, max_flows, c.min_flows });
+            if (c.overload == .shed) self.reportBudgets(c, index);
+        } else {
+            sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: a best_effort cell reserves and enforces no per-cell limit", .{ c.name, max_flows, c.min_flows });
+        }
         if (c.min_checks > 0) {
             const fams = control.familiesOf(cfg, index);
             sys.info("cell {s} control: min_checks={d} for each address family its checks use ({s}{s}{s}), {d} check slots in all; funded only by what the start acquires: each slot is a socket held for the run, one descriptor and one TCP source port that only this cell's checks use; a funded check ends with a reset, so its port is never left in TIME_WAIT", .{
@@ -192,6 +207,57 @@ pub const Plan = struct {
                 c.name, e.per_worker_tcp_slots, e.per_worker_udp_slots,
             });
         }
+    }
+
+    /// What an enforced cell's budgets bind, per worker, and its listeners'.
+    fn reportBudgets(self: Plan, c: *const config.Cell, index: u16) void {
+        const cfg = self.cfg;
+        var bb: [24]u8 = undefined;
+        var pb: [24]u8 = undefined;
+        var fb: [24]u8 = undefined;
+        var bytes: [24]u8 = undefined;
+        var flow_bytes: [24]u8 = undefined;
+        sys.info("cell {s} budgets enforced on each worker: max_buffers={s} min_buffers={d} max_pending={s} flow_max_pending={s} max_bytes={s} flow_max_bytes={s} (pending payload bytes, including retiring sends), of {d} relay buffers of {d} bytes; new and established UDP traffic in either direction: a datagram exceeding a flow, listener, cell or reserve budget is shed whole before it is queued (zl4_udp_rejected reason budget, zl4_cell_shed by scope and kind), an empty one counting as an operation; each send is released once, by its own completion, retiring flows included; nothing waits", .{
+            c.name,
+            if (c.max_buffers) |m| std.mem.print(&bb, "{d}", .{m}) catch "?" else "none",
+            c.min_buffers,
+            if (c.max_pending) |m| std.mem.print(&pb, "{d}", .{m}) catch "?" else "none",
+            std.mem.print(&fb, "{d}", .{c.flow_max_pending orelse udp.MAX_INFLIGHT}) catch "?",
+            if (c.max_bytes) |m| std.mem.print(&bytes, "{d}", .{m}) catch "?" else "none",
+            if (c.flow_max_bytes) |m| std.mem.print(&flow_bytes, "{d}", .{m}) catch "?" else "none",
+            cfg.buffers,
+            cfg.buffer_size,
+        });
+        for (cfg.listeners) |*l| {
+            if (l.cell_index != index or (l.max_buffers == null and l.max_pending == null and l.max_bytes == null)) continue;
+            var lb: [64]u8 = undefined;
+            var lbb: [24]u8 = undefined;
+            var lpb: [24]u8 = undefined;
+            sys.info("cell {s} listener udp {s} budgets enforced on each worker: max_buffers={s} max_pending={s} max_bytes={s}, within the cell's", .{
+                c.name,
+                l.label(&lb),
+                if (l.max_buffers) |m| std.mem.print(&lbb, "{d}", .{m}) catch "?" else "none",
+                if (l.max_pending) |m| std.mem.print(&lpb, "{d}", .{m}) catch "?" else "none",
+                if (l.max_bytes) |m| std.mem.print(&bytes, "{d}", .{m}) catch "?" else "none",
+            });
+        }
+    }
+
+    fn reportContention(self: Plan) void {
+        const cfg = self.cfg;
+        var enforced: usize = 0;
+        var reserve: u64 = 0;
+        for (cfg.cells) |*c| {
+            if (c.guarantee == .enforced) enforced += 1;
+            reserve += c.min_buffers;
+        }
+        if (enforced == 0) {
+            sys.info("contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{});
+            return;
+        }
+        sys.info("contention: {d} enforced cell(s) hold their buffers and UDP sends within their budgets on each worker and their flows within max_flows; best_effort cells are bounded by no budget of their own. Every cell still shares each worker's connection and session slots and submission queue, the process's descriptors and the network namespace's automatic source ports, and the kernel's hash picks each flow's worker; a buffer the kernel picks for a datagram that is then shed is back at the next flush; kernel socket and queue memory is not charged", .{enforced});
+        if (reserve > 0)
+            sys.info("contention: reserves keep {d} of each worker's {d} relay buffers for the cells that declared min_buffers: every UDP holder explicitly allows whole-datagram prequeue shedding, including established traffic in best_effort cells", .{ reserve, cfg.buffers });
     }
 
     /// Logs what the start acquired, with the bounds that follow from it.
@@ -274,7 +340,69 @@ pub const Plan = struct {
             .connect_ts = connect_ts,
             .stop = stop,
             .stats = stats,
+            .budgets = try self.budgets(gpa),
         };
+    }
+
+    /// The budgets the workers apply (budget.zig): inactive, allocating
+    /// nothing, unless some cell is enforced. One ledger per planned worker.
+    pub fn budgets(self: Plan, gpa: std.mem.Allocator) std.mem.Allocator.Error!budget.Budgets {
+        const cfg = self.cfg;
+        for (cfg.cells) |*c| {
+            if (c.guarantee == .enforced) break;
+        } else return .{};
+        const cells = try gpa.alloc(budget.CellLimits, cfg.cells.len);
+        var nreserving: usize = 0;
+        var flow_limits = false;
+        for (cfg.cells, cells) |*c, *out| {
+            const enforced = c.guarantee == .enforced;
+            out.* = if (!enforced) .{} else .{
+                .enforced = true,
+                .max_buffers = c.max_buffers,
+                .min_buffers = c.min_buffers,
+                .max_pending = c.max_pending,
+                .max_bytes = c.max_bytes,
+                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null,
+                .flow_max_bytes = c.flow_max_bytes,
+                .flow_max_pending = c.flow_max_pending orelse udp.MAX_INFLIGHT,
+                .max_flows = c.max_flows,
+            };
+            if (out.min_buffers > 0) nreserving += 1;
+            if (out.track_flow) flow_limits = true;
+        }
+        const reserving = try gpa.alloc(u16, nreserving);
+        var k: usize = 0;
+        for (cells, 0..) |c, i| {
+            if (c.min_buffers == 0) continue;
+            reserving[k] = @intCast(i);
+            k += 1;
+        }
+        const listeners = try gpa.alloc(budget.ListenerLimits, cfg.listeners.len);
+        for (cfg.listeners, listeners) |*l, *out| out.* = .{
+            .cell = l.cell_index,
+            .enforced = cells[l.cell_index].enforced,
+            .max_buffers = l.max_buffers,
+            .max_pending = l.max_pending,
+            .max_bytes = l.max_bytes,
+        };
+        const flows = try gpa.alloc(budget.Flows, cfg.cells.len);
+        for (flows) |*f| f.* = .{};
+        const ledgers = try gpa.alloc(budget.Ledger, cfg.workers);
+        for (ledgers) |*led| {
+            const cu = try gpa.alloc(budget.Use, cfg.cells.len);
+            for (cu) |*u| u.* = .{};
+            const lu = try gpa.alloc(budget.Use, cfg.listeners.len);
+            for (lu) |*u| u.* = .{};
+            const shed = try gpa.alloc(u64, cfg.cells.len * budget.shed_kinds);
+            @memset(shed, 0);
+            led.* = .{ .cells = cu, .listeners = lu, .shed = shed };
+            if (flow_limits) {
+                const slots = wrk.Worker.perWorkerCap(cfg);
+                led.account_of = try gpa.alloc(u32, slots);
+                led.accounts.initBuffer(try gpa.alloc(budget.Flow, slots));
+            }
+        }
+        return .{ .active = true, .cells = cells, .listeners = listeners, .reserving = reserving, .flows = flows, .ledgers = ledgers };
     }
 };
 
@@ -388,8 +516,9 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
 /// reserved for the implicit cell, a listener naming two cells or an
 /// undeclared one, a cell with no listener, a minimum above its own maximum,
 /// minima that together exceed `max_conns`, an objective the declared link
-/// cannot carry, and what this build cannot keep: `guarantee enforced`, any
-/// overload outcome but `refuse_new`, any recovery but `pinned`.
+/// cannot carry, and what this build cannot keep: unsupported overload,
+/// any recovery but `pinned`, and budgets outside the enforced
+/// envelope (`budgetsHold`).
 fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
     const alloc = cfg.arena.allocator();
     const declared = cfg.cells;
@@ -457,6 +586,7 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         sys.err("the cells ask to keep room for {d} flows in all (min_flows), more than max_conns {d} lets the process hold at once: those minima cannot all be met", .{ minima, cfg.max_conns });
         ok = false;
     }
+    if (!budgetsHold(cfg, declared)) ok = false;
 
     if (unassigned) {
         const all = try alloc.alloc(config.Cell, declared.len + 1);
@@ -513,12 +643,8 @@ fn cellRequestsHold(c: *const config.Cell) bool {
             ok = false;
         }
     }
-    if (c.guarantee != .best_effort) {
-        sys.err("cell {s}: guarantee {s} is not supported: this build enforces no per-cell limit, and every cell shares each worker's slots, buffers and submission queue, the process's descriptors and the namespace's source ports. `guarantee best_effort` reports the requests without promising them", .{ c.name, @tagName(c.guarantee) });
-        ok = false;
-    }
-    if (c.overload != .refuse_new) {
-        sys.err("cell {s}: overload {s} is not supported: the one overload outcome this build has is refuse_new (a new flow without room is refused and counted, and established flows carry on); another needs an approved policy", .{ c.name, @tagName(c.overload) });
+    if (c.overload == .queue) {
+        sys.err("cell {s}: overload queue is not supported: UDP budget admission never waits", .{c.name});
         ok = false;
     }
     if (c.recovery != .pinned) {
@@ -537,6 +663,119 @@ fn cellRequestsHold(c: *const config.Cell) bool {
         if (burst > fit) {
             sys.err("cell {s}: burst {d} bytes cannot arrive within deadline {d}ms at the declared link_rate {d} bit/s: at most {d} bytes fit. Lower the burst, lengthen the deadline or declare the real rate", .{ c.name, burst, deadline, rate, fit });
             ok = false;
+        }
+    }
+    return ok;
+}
+
+/// Whether every budget lies inside the envelope this build enforces
+/// (budget.zig); logs each reason it does not. `declared` are the cells as
+/// written, every listener already resolved to one of them or, past the
+/// end, to the implicit cell.
+fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
+    var ok = true;
+    var reserve: u64 = 0;
+    var reserving: ?*const config.Cell = null;
+    // A reserve can shed another cell's established traffic. Every holder
+    // must opt in itself; a declaration can never consent for a sibling.
+    for (declared) |*c| reserve += c.min_buffers;
+    for (declared, 0..) |*c, i| {
+        const asks = c.max_buffers != null or c.min_buffers != 0 or c.max_pending != null or c.flow_max_pending != null or c.max_bytes != null or c.flow_max_bytes != null;
+        var tcp = false;
+        var listener_asks = false;
+        for (cfg.listeners) |*l| {
+            if (l.cell_index != i) continue;
+            if (l.proto == .tcp) tcp = true;
+            if (l.max_buffers != null or l.max_pending != null or l.max_bytes != null) listener_asks = true;
+        }
+        const can_shed = asks or listener_asks or reserve != 0;
+        if (can_shed and c.overload != .shed) {
+            sys.err("cell {s}: UDP send limits and shared buffer reserves require explicit `overload shed` in every affected cell: established as well as new datagrams may be shed whole before queueing", .{c.name});
+            ok = false;
+        } else if (!can_shed and c.overload == .shed) {
+            sys.err("cell {s}: overload shed is not supported without a UDP send budget or a shared buffer reserve", .{c.name});
+            ok = false;
+        }
+        if (c.guarantee != .enforced) {
+            if (asks) {
+                sys.err("cell {s}: max_buffers, min_buffers, max_pending, max_bytes, flow_max_pending and flow_max_bytes need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
+                ok = false;
+            }
+            continue;
+        }
+        if (tcp) {
+            sys.err("cell {s}: guarantee enforced with a TCP listener is not supported: this build bounds a TCP relay only by recv_high per direction and does not defer a TCP receive at a cell budget. Put the TCP listeners in a best_effort cell", .{c.name});
+            ok = false;
+        }
+        if (c.min_flows != 0) {
+            sys.err("cell {s}: guarantee enforced with min_flows {d} is not supported: a flow reserve would need a free slot on the worker the kernel's hash picks, which this build cannot keep. Enforced cells cap flows (max_flows) and reserve buffers (min_buffers)", .{ c.name, c.min_flows });
+            ok = false;
+        }
+        if (!asks and !listener_asks and c.max_flows == null) {
+            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit or max_flows", .{c.name});
+            ok = false;
+        }
+        if (c.max_buffers) |m| {
+            if (m == 0 or m > cfg.buffers) {
+                sys.err("cell {s}: max_buffers {d} must be between 1 and the {d} relay buffers each worker has", .{ c.name, m, cfg.buffers });
+                ok = false;
+            }
+            if (c.min_buffers > m) {
+                sys.err("cell {s}: min_buffers {d} is more than its max_buffers {d}", .{ c.name, c.min_buffers, m });
+                ok = false;
+            }
+        }
+        if (c.max_bytes == 0 or c.flow_max_bytes == 0) {
+            sys.err("cell {s}: max_bytes and flow_max_bytes must be positive", .{c.name});
+            ok = false;
+        }
+        if (c.max_pending) |m| if (m == 0) {
+            sys.err("cell {s}: max_pending 0 would shed every datagram", .{c.name});
+            ok = false;
+        };
+        if (c.flow_max_pending) |m| if (m == 0 or m > udp.MAX_INFLIGHT) {
+            sys.err("cell {s}: flow_max_pending {d} must be between 1 and {d}, the relay's own bound per flow", .{ c.name, m, udp.MAX_INFLIGHT });
+            ok = false;
+        };
+        if (c.min_buffers > 0) reserving = c;
+    }
+    for (cfg.listeners) |*l| {
+        if (reserve > 0 and l.cell_index >= declared.len and l.proto == .udp) {
+            sys.err("cell default: an implicit UDP listener cannot consent to a shared reserve. Assign a named cell with `overload shed`", .{});
+            ok = false;
+        }
+        if (l.max_buffers == null and l.max_pending == null and l.max_bytes == null) continue;
+        var lb: [128]u8 = undefined;
+        const who = (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb);
+        if (l.cell_index >= declared.len or declared[l.cell_index].guarantee != .enforced) {
+            sys.err("{s}: max_buffers, max_bytes and max_pending need the listener's cell to declare `guarantee enforced`", .{who});
+            ok = false;
+            continue;
+        }
+        if (l.max_buffers) |m| if (m == 0 or m > cfg.buffers) {
+            sys.err("{s}: max_buffers {d} must be between 1 and the {d} relay buffers each worker has", .{ who, m, cfg.buffers });
+            ok = false;
+        };
+        if (l.max_bytes == 0) {
+            sys.err("{s}: max_bytes must be positive", .{who});
+            ok = false;
+        }
+        if (l.max_pending) |m| if (m == 0) {
+            sys.err("{s}: max_pending 0 would shed every datagram", .{who});
+            ok = false;
+        };
+    }
+    if (reserve > cfg.buffers) {
+        sys.err("the cells reserve {d} relay buffers on each worker (min_buffers), more than its {d}: those reserves cannot all be kept", .{ reserve, cfg.buffers });
+        ok = false;
+    }
+    if (reserving) |c| {
+        for (cfg.listeners) |*l| {
+            if (l.proto != .tcp) continue;
+            var lb: [128]u8 = undefined;
+            sys.err("cell {s}: min_buffers with {s} in the run is not supported: a TCP receive takes relay buffers this build does not defer at a reserve, so the reserve could not be kept", .{ c.name, (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb) });
+            ok = false;
+            break;
         }
     }
     return ok;
@@ -945,6 +1184,99 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
     try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
+}
+
+// Enforced cells (#182): the envelope, through the same parse, compile and
+// share as main.
+
+test "enforced budgets compile into the budgets the workers apply; a run without one has none" {
+    var legacy = try compileText("cell a { max_flows 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }", four_cpus);
+    defer legacy.deinit();
+    const none = try (Plan{ .cfg = &legacy }).budgets(testing.allocator);
+    try testing.expect(!none.active);
+    try testing.expectEqual(@as(usize, 0), none.ledgers.len);
+
+    var cfg = try compileText(
+        \\workers 2
+        \\buffers 64
+        \\cell bulk { guarantee enforced overload shed max_buffers 40 max_pending 20 flow_max_pending 8 max_flows 100 }
+        \\cell quiet { guarantee enforced overload shed min_buffers 16 }
+        \\cell shared { overload shed }
+        \\listen udp 127.0.0.1:53 { cell bulk max_buffers 32 server 10.0.0.1:1 }
+        \\listen udp 127.0.0.2:53 { cell bulk max_buffers 32 max_pending 9 server 10.0.0.1:1 }
+        \\listen udp 127.0.0.3:53 { cell quiet server 10.0.0.1:1 }
+        \\listen udp 127.0.0.4:53 { cell shared server 10.0.0.1:1 }
+    , four_cpus);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const b = try (Plan{ .cfg = &cfg }).budgets(arena.allocator());
+    try testing.expect(b.active);
+    try testing.expectEqual(@as(usize, 2), b.ledgers.len);
+    try testing.expectEqual(@as(usize, 3), b.cells.len);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .min_buffers = 16, .flow_max_pending = udp.MAX_INFLIGHT }, b.cells[1]);
+    // The consenting best-effort cell is uncharged; it respects quiet's reserve.
+    try testing.expect(!b.cells[2].enforced);
+    try testing.expectEqualSlices(u16, &.{1}, b.reserving);
+    try testing.expectEqual(budget.ListenerLimits{ .cell = 0, .enforced = true, .max_buffers = 32, .max_pending = 9 }, b.listeners[1]);
+    try testing.expectEqual(budget.ListenerLimits{ .cell = 2 }, b.listeners[3]);
+    // Admission through the plan's own budgets: the second listener's
+    // pending cap binds before its cell's.
+    var n: u32 = 0;
+    while (b.admit(&b.ledgers[0], 1, .{ .pending = n % 8 }, 0, 64) == null) : (n += 1) b.charge(&b.ledgers[0], 1, false, 0);
+    try testing.expectEqual(@as(u32, 9), n);
+    // Worker 1's ledger is its own.
+    try testing.expect(b.admit(&b.ledgers[1], 1, .{}, 0, 64) == null);
+}
+
+test "budgets outside the enforced envelope are refused before anything is bound" {
+    for ([_][]const u8{
+        // a TCP listener in an enforced cell
+        "cell a { guarantee enforced overload shed max_buffers 8 }\nlisten tcp :80 { cell a server 10.0.0.1:1 }",
+        // a flow reserve (the #181 control's configuration)
+        "cell a { guarantee enforced min_flows 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        // nothing to enforce
+        "cell a { guarantee enforced }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        // budgets in a best_effort cell, or on a listener outside an enforced one
+        "cell a { max_buffers 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { min_buffers 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "listen udp :53 { max_buffers 8 server 10.0.0.1:1 }",
+        "cell a { max_flows 8 }\nlisten udp :53 { cell a max_pending 8 server 10.0.0.1:1 }",
+        // contradictions and impossible sizes
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 65 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_buffers 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_buffers 8 min_buffers 9 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_pending 65 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_bytes 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_bytes 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_bytes 0 server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_bytes 2k }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_pending 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "buffers 64\ncell a { guarantee enforced overload shed max_flows 1 }\nlisten udp :53 { cell a max_buffers 65 server 10.0.0.1:1 }",
+        "buffers 64\ncell a { guarantee enforced overload shed min_buffers 40 }\ncell b { guarantee enforced overload shed min_buffers 40 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
+        // a reserve in a run with a TCP listener anywhere
+        "cell a { guarantee enforced overload shed min_buffers 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+    }) |text| expectRefused(text) catch |e| {
+        std.debug.print("not refused:\n{s}\n", .{text});
+        return e;
+    };
+    // At the edges: reserves summing to the arena, a TCP listener beside an
+    // enforced UDP cell that reserves nothing, and caps at the arena.
+    for ([_][]const u8{
+        "buffers 64\ncell a { guarantee enforced overload shed min_buffers 32 }\ncell b { guarantee enforced overload shed min_buffers 32 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 64 flow_max_pending 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_bytes 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_bytes 1k }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_bytes 4k server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_flows 1 }\nlisten udp :53 { cell a max_pending 1 server 10.0.0.1:1 }",
+    }) |text| {
+        var cfg = compileText(text, four_cpus) catch |e| {
+            std.debug.print("refused:\n{s}\n", .{text});
+            return e;
+        };
+        cfg.deinit();
+    }
 }
 
 // Control minimum (#171), through `config.parse`, `compile` and the

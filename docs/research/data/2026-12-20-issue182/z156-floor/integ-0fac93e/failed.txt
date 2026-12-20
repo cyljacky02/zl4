@@ -1,0 +1,3 @@
+error: 'health.test.a greeting after a timely handshake, looked at late, is no fail' failed
+error: 'health.test.a probe the last poll saw pending is no fail if its handshake beat the deadline' failed
+error: 'health.test.a probe whose socket error cannot be read is unknown, never a pass' failed

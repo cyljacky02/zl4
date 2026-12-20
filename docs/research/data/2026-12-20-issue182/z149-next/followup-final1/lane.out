@@ -1,0 +1,22 @@
+isolate1-on              requirement     PASS
+isolate2-on              requirement     PASS
+reserve-shared-on        requirement     PASS
+reserve-enforced-on      requirement     PASS
+empty-flow-on            requirement     PASS
+empty-cell-on            requirement     PASS
+up-on                    requirement     PASS
+isolate2-w2-on           requirement     PASS
+first-on                 requirement     PASS
+mixed-bytes-on           requirement     PASS
+flows-w2-on              requirement     PASS
+retire-on                requirement     FAIL new flow admitted while the retiring flow held the cell: {'backend_got': None, 'refused': 0}
+isolate1-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1102.635}
+isolate2-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1106.039}
+reserve-shared-off       counterexample  FAIL quiet listener 0/12 before relief
+reserve-enforced-off     counterexample  FAIL quiet listener 0/12 before relief
+empty-flow-off           control         PASS
+empty-cell-off           control         PASS
+up-off                   counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1103.066}
+isolate2-w2-off          counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1103.301}
+flows-w2-off             control         PASS
+retire-off               control         PASS
