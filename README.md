@@ -350,6 +350,14 @@ with the signal blocked in every other thread so only one observes it):
    rather than reset.
 2. Established TCP connections keep running until they finish.
 3. Anything still alive after `drain_timeout` is closed.
+4. A worker releases its memory only once every operation it gave the kernel
+   has posted its final completion: connections and sessions, and also each
+   listener's accept or receive, the wake read, every cancel and connect
+   deadline, and last its own tick. A cancel's completion is not its
+   target's. A cancel the ring refused is asked for again at the next tick.
+   A worker still waiting `drain_timeout` + 2 s after the stop began gives
+   up: it keeps its memory, and the process exits 1 (`fatal:
+   WorkerUnsettled`) instead of reporting a clean stop (#189).
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
@@ -366,7 +374,7 @@ zl4 must allow `signalfd4`.
 | Status | Meaning | A supervisor should |
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
-| 1 | The start was refused (kernel, io_uring policy, bind, signals), or a worker's ring became unusable while running. The log's `fatal:` line names which. | restart it |
+| 1 | The start was refused (kernel, io_uring policy, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong. | not restart it |
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
