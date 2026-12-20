@@ -15,7 +15,8 @@ Independent observations, none taken from zl4's own accounting:
   claimed it had released it;
 - a plain replacement bind (no SO_REUSEPORT) on every listener port right
   after exit, which fails with EADDRINUSE while the old socket exists, and a
-  plain replacement TCP listen on the TCP listener's port;
+  replacement TCP listen on the TCP listener's port (SO_REUSEADDR, so a
+  held-relay row's TIME_WAIT is not mistaken for a listener left behind);
 - a UDP echo exchanged through the proxy before the stop (positive control);
 - the supervisor's own count of enters it refused or delayed during the stop
   (pressure precondition), and the log line zl4 prints when its submission
@@ -225,9 +226,29 @@ def replacement_bind_failures(ports, host='127.0.0.1'):
     return failed
 
 
+def tcp_states_on(port):
+    """Counts of TCP sockets on local `port` by state (from /proc/net/tcp)."""
+    names = {'01': 'established', '06': 'time_wait', '08': 'close_wait', '0A': 'listen'}
+    out = {}
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if int(cols[1].rsplit(':', 1)[1], 16) == port:
+                st = names.get(cols[3], cols[3])
+                out[st] = out.get(st, 0) + 1
+    return out
+
+
 def tcp_bind_refused(port, host='127.0.0.1'):
-    """Whether a plain replacement cannot listen on the TCP port yet."""
+    """Whether a replacement cannot listen on the TCP port yet. SO_REUSEADDR,
+    as any server sets it: a relay's own TIME_WAIT (zl4 closed first) is not
+    a listener, and Linux still refuses the bind while one listens."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind((host, port))
         s.listen(1)
@@ -367,8 +388,10 @@ class PeerEnd(threading.Thread):
 
 
 def tcp_replacement_accepts(port, host='127.0.0.1'):
-    """A plain new listener on the port takes a real connection."""
+    """A new listener on the port takes a real connection (SO_REUSEADDR, as
+    in `tcp_bind_refused`)."""
     lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         lst.bind((host, port))
         lst.listen(1)
@@ -451,11 +474,17 @@ def run_case(binary, case, round_no):
                     row['precondition'] = 'TCP relay echo failed'
                     return row
                 if client_closes:
-                    client_tcp.shutdown(socket.SHUT_RDWR)
+                    # Both ways, as #184's driver did: the client half-closes,
+                    # the backend sees it and closes, the client sees that.
+                    client_tcp.shutdown(socket.SHUT_WR)
+                    backend_tcp.settimeout(2)
+                    backend_eof = backend_tcp.recv(64) == b''
+                    backend_tcp.close()
+                    backend_tcp = None
+                    client_tcp.settimeout(2)
+                    row['backend_saw_close_before_term'] = backend_eof and client_tcp.recv(64) == b''
                     client_tcp.close()
                     client_tcp = None
-                    backend_tcp.settimeout(2)
-                    row['backend_saw_close_before_term'] = backend_tcp.recv(64) == b''
                 else:
                     peers = [PeerEnd(client_tcp, t_term), PeerEnd(backend_tcp, t_term)]
                 wait = running_at + phase_s - time.monotonic()
@@ -490,6 +519,7 @@ def run_case(binary, case, round_no):
             while udp_sockets_on(ports) and time.monotonic() - t < 1:
                 time.sleep(0.0005)
             row['leftover_gone_ms'] = round((time.monotonic() - t) * 1000, 2)
+            row['tcp_states_at_exit'] = tcp_states_on(TCP_PORT)
             row['tcp_replacement_bind_refused'] = tcp_bind_refused(TCP_PORT)
             if case in HELD:
                 row['tcp_replacement_accepts'] = tcp_replacement_accepts(TCP_PORT)

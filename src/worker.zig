@@ -4334,8 +4334,8 @@ test "a held relay is closed on the lap that reaches the drain deadline, not at 
 
 fn heldRelayClosedAtDeadline(fx: *Fixture) !void {
     const w = &fx.w;
-    fx.shared.cfg.tick_ms = 5_000;
-    fx.shared.cfg.drain_timeout_ms = 3_000;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 3_000;
     const listen = try armControlFixture(fx);
     const ci = heldRelay(fx);
     const c = w.conns.at(ci);
@@ -4385,8 +4385,8 @@ test "a draining worker's wait ends at its drain deadline, not at a longer tick"
 
 fn drainWaitBoundedByDeadline(fx: *Fixture) !void {
     const w = &fx.w;
-    fx.shared.cfg.tick_ms = 5_000;
-    fx.shared.cfg.drain_timeout_ms = 200;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 200;
     w.listeners[0].arm = .{};
     const ci = heldRelay(fx);
     w.armTick();
