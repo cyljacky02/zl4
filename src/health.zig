@@ -1,9 +1,21 @@
 //! health.zig — active backend probing, off the data path.
 //!
-//! One thread probes every configured backend concurrently (issue all the
-//! connects, then wait on one poll set) so a group of slow backends costs one
-//! timeout, not N of them. Workers see the result through a single atomic
-//! version counter and rebuild their local view lazily.
+//! One thread probes every checked backend, many at once over one poll set,
+//! so a group of slow backends costs one timeout, not N of them. Workers see
+//! the result through a single atomic version counter and rebuild their
+//! local view lazily.
+//!
+//! Turns (#170). Every checked backend is a target with its own due time: a
+//! turn falls due `health_interval` after the previous one began. Due targets
+//! go oldest first, by the time a probe last left this host for them, so a
+//! target that could not be probed goes ahead of one that was, whatever its
+//! position in the configuration. At most `MAX_IN_FLIGHT` checks are in
+//! flight, and every listener with checks keeps one of those slots for
+//! itself: a quiet listener never queues behind a congested one. A settled
+//! check closes its socket at once and an unanswered one at its deadline, so
+//! a late answer has nothing left to reach. With N checked servers on H
+//! listeners, a due check starts within ceil(N / (256 - H + 1)) x the longest
+//! `health_timeout` (plus one tick) while this host can issue checks.
 //!
 //! A probe has three outcomes (#169). `pass`: the TCP handshake completed in
 //! time. `fail`: the backend refused, the network said it is unreachable, or
@@ -13,6 +25,15 @@
 //! time of the last real result. An unknown moves neither; it is counted by
 //! reason, and the result it could not refresh is reported stale once it is
 //! older than `upstream.freshnessBoundMs`.
+//!
+//! A probe refused a descriptor or socket memory while the checker's own
+//! probes are in flight waits for one of them to settle: that shortage is the
+//! checker's, and the next settled probe hands its descriptor to the oldest
+//! waiting target. With nothing of its own in flight the shortage is the
+//! host's, and the turn is spent as an unknown. Turns that begin more than one
+//! interval late are counted, and what is waiting is on /metrics. A stop ends
+//! the sweep within one tick: no probe starts after it, and the checks in
+//! flight are closed without a result.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -26,7 +47,18 @@ const Unissued = upstream.Unissued;
 const POLLOUT: i16 = linux.POLL.OUT;
 const POLLERR: i16 = linux.POLL.ERR;
 const POLLHUP: i16 = linux.POLL.HUP;
-const MAX_BATCH = 256;
+/// Checks in flight at once, across every listener (main's batch size).
+pub const MAX_IN_FLIGHT = 256;
+/// The longest the checker sleeps, and so how late it can notice a stop.
+pub const TICK_MS = 50;
+/// How soon a target that waited on the checker's own probes asks again if
+/// none of them settles first.
+const RETRY_MS = 10;
+
+comptime {
+    // Every listener can keep a slot of its own.
+    std.debug.assert(config.MAX_LISTENERS_HINT <= MAX_IN_FLIGHT);
+}
 
 /// What one probe found.
 pub const Outcome = union(enum) {
@@ -37,30 +69,305 @@ pub const Outcome = union(enum) {
 
 pub const Checker = struct {
     shared: *wrk.Shared,
-    next_due: [config.MAX_LISTENERS_HINT]u64 = @splat(0),
 
     pub fn run(self: *Checker) void {
         const cfg = self.shared.cfg;
-        var any = false;
+        var n: usize = 0;
         for (cfg.listeners) |*l| {
-            if (l.health.enabled) any = true;
+            if (l.health.enabled) n += l.servers.len;
         }
-        if (!any) return;
+        if (n == 0) return;
 
+        const alloc = std.heap.page_allocator;
+        const targets = alloc.alloc(Target, n) catch {
+            sys.err("health checker not started: no memory for {d} targets", .{n});
+            return;
+        };
+        defer alloc.free(targets);
+        const order = alloc.alloc(u32, n) catch {
+            sys.err("health checker not started: no memory for {d} targets", .{n});
+            return;
+        };
+        defer alloc.free(order);
+
+        var sweep = Sweep{ .shared = self.shared, .targets = targets, .order = order, .since = sys.nowMs() };
+        sweep.init();
         sys.info("health checker started", .{});
-        const since = sys.nowMs();
-        while (!self.shared.stop.load(.acquire)) {
-            const now = sys.nowMs();
-            for (cfg.listeners, 0..) |*l, i| {
-                if (!l.health.enabled) continue;
-                if (now >= self.next_due[i]) {
-                    self.next_due[i] = now + l.health.interval_ms;
-                    probeGroup(&self.shared.groups[i], l);
-                }
-                noteStale(&self.shared.groups[i], since, sys.nowMs());
+        sweep.run();
+    }
+};
+
+/// One checked backend, as the checker schedules it. Checker thread only.
+const Target = struct {
+    group: u16,
+    server: u16,
+    /// When its next turn is due.
+    due_ms: u64,
+    /// When a probe last left this host for it; 0 before the first.
+    issued_ms: u64 = 0,
+    in_flight: bool = false,
+};
+
+const Probe = struct {
+    target: u32,
+    deadline_ms: u64,
+};
+
+const Sweep = struct {
+    shared: *wrk.Shared,
+    targets: []Target,
+    /// Scratch for ordering the due targets.
+    order: []u32,
+    since: u64,
+    /// The checks in flight, densely packed; `fds[k]` belongs to `probes[k]`.
+    fds: [MAX_IN_FLIGHT]linux.pollfd = undefined,
+    probes: [MAX_IN_FLIGHT]Probe = undefined,
+    n: usize = 0,
+    /// Checks in flight per listener, and how many of all of them are beyond
+    /// each listener's first: the part of the slots the listeners share.
+    per_group: [config.MAX_LISTENERS_HINT]u16 = @splat(0),
+    shared_used: usize = 0,
+    /// Listeners with checks; each keeps one slot.
+    checked_groups: usize = 0,
+    /// No start before this (a target is waiting on the checker's own probes).
+    retry_ms: u64 = 0,
+    stale_ms: u64 = 0,
+
+    fn init(self: *Sweep) void {
+        var k: usize = 0;
+        for (self.shared.cfg.listeners, 0..) |*l, gi| {
+            if (!l.health.enabled) continue;
+            self.checked_groups += 1;
+            for (0..l.servers.len) |si| {
+                self.targets[k] = .{ .group = @intCast(gi), .server = @intCast(si), .due_ms = self.since };
+                k += 1;
             }
-            sys.sleepMs(50);
         }
+    }
+
+    fn listener(self: *const Sweep, t: *const Target) *const config.Listener {
+        return &self.shared.cfg.listeners[t.group];
+    }
+
+    fn group(self: *const Sweep, t: *const Target) *upstream.Group {
+        return &self.shared.groups[t.group];
+    }
+
+    fn run(self: *Sweep) void {
+        const stop = self.shared.stop;
+        while (!stop.load(.acquire)) {
+            var now = sys.nowMs();
+            self.startDue(now);
+            const wake = self.nextWake(now);
+            const rc = linux.poll(&self.fds, @intCast(self.n), @intCast(wake -| now));
+            now = sys.nowMs();
+            switch (linux.errno(rc)) {
+                .SUCCESS => self.settle(now),
+                .INTR => {},
+                // This host stopped watching for a reason of its own: what
+                // was in flight is unknown, not unanswered.
+                .NOMEM => {
+                    self.closeAll(.{ .unknown = .send_resource });
+                    sys.sleepMs(RETRY_MS);
+                },
+                else => {
+                    self.closeAll(.{ .unknown = .local_other });
+                    sys.sleepMs(RETRY_MS);
+                },
+            }
+            if (now >= self.stale_ms) {
+                self.stale_ms = now + TICK_MS;
+                for (self.shared.cfg.listeners, self.shared.groups) |*l, *g| {
+                    if (l.health.enabled) noteStale(g, self.since, now);
+                }
+            }
+        }
+        // Stopped: nothing starts, and nothing in flight becomes a result.
+        const abandoned = self.n;
+        self.closeAll(null);
+        sys.info("health checker stopped: {d} checks in flight closed without a result", .{abandoned});
+    }
+
+    /// Starts due targets, oldest first, while there are slots.
+    fn startDue(self: *Sweep, now: u64) void {
+        if (now < self.retry_ms) return;
+        var m: usize = 0;
+        for (self.targets, 0..) |*t, i| {
+            if (t.in_flight or t.due_ms > now) continue;
+            self.order[m] = @intCast(i);
+            m += 1;
+        }
+        if (m == 0) return;
+        std.mem.sort(u32, self.order[0..m], self.targets, before);
+        for (self.order[0..m]) |i| {
+            if (self.shared.stop.load(.acquire) or self.n == MAX_IN_FLIGHT) return;
+            if (!self.canStart(self.targets[i].group)) continue;
+            if (!self.start(i, now)) {
+                self.retry_ms = now + RETRY_MS;
+                return;
+            }
+        }
+    }
+
+    /// Whose probe left this host longest ago, then whose turn fell due
+    /// first, then declaration order.
+    fn before(targets: []Target, a: u32, b: u32) bool {
+        const x = targets[a];
+        const y = targets[b];
+        if (x.issued_ms != y.issued_ms) return x.issued_ms < y.issued_ms;
+        if (x.due_ms != y.due_ms) return x.due_ms < y.due_ms;
+        return a < b;
+    }
+
+    /// A listener with nothing in flight may always start one check; beyond
+    /// that it draws on the slots every listener's own one leaves over.
+    fn canStart(self: *const Sweep, gi: u16) bool {
+        if (self.n == MAX_IN_FLIGHT) return false;
+        if (self.per_group[gi] == 0) return true;
+        return self.shared_used < MAX_IN_FLIGHT - self.checked_groups;
+    }
+
+    /// One target's turn. False if it must wait for the checker's own probes
+    /// to release what it needs; it keeps its place.
+    fn start(self: *Sweep, i: u32, now: u64) bool {
+        const t = &self.targets[i];
+        const g = self.group(t);
+        const srv = g.servers[t.server];
+        const src = linux.socket(
+            srv.check_addr.family,
+            linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+            0,
+        );
+        if (linux.errno(src) != .SUCCESS) return self.refused(t, socketRefusal(linux.errno(src)), now);
+        const fd: sys.fd_t = @intCast(src);
+        var ss: std.posix.sockaddr.storage = undefined;
+        const len = srv.check_addr.toSockaddr(&ss);
+        switch (linux.errno(linux.connect(fd, @ptrCast(&ss), len))) {
+            .SUCCESS => {
+                sys.closeFd(fd);
+                self.turn(t, now, true);
+                self.recordTarget(t, .pass);
+            },
+            .INPROGRESS => {
+                self.turn(t, now, true);
+                t.in_flight = true;
+                if (self.per_group[t.group] > 0) self.shared_used += 1;
+                self.per_group[t.group] += 1;
+                self.fds[self.n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
+                self.probes[self.n] = .{ .target = i, .deadline_ms = now + self.listener(t).health.timeout_ms };
+                self.n += 1;
+                _ = g.health_in_flight.fetchAdd(1, .monotonic);
+            },
+            else => |e| {
+                sys.closeFd(fd);
+                switch (connectRefusal(e)) {
+                    .unknown => |why| return self.refused(t, why, now),
+                    else => |outcome| {
+                        self.turn(t, now, true);
+                        self.recordTarget(t, outcome);
+                    },
+                }
+            },
+        }
+        return true;
+    }
+
+    /// This host could not issue the probe. A descriptor or socket memory
+    /// the checker's own probes hold comes back when one of them settles, so
+    /// the target waits for it. Otherwise the turn is spent as an unknown.
+    fn refused(self: *Sweep, t: *Target, why: Unissued, now: u64) bool {
+        if (self.n > 0 and (why == .descriptor or why == .send_resource)) return false;
+        self.turn(t, now, false);
+        self.recordTarget(t, .{ .unknown = why });
+        return true;
+    }
+
+    /// A turn begins; the next falls due one interval later. A probe that
+    /// left this host puts the target behind every other due one.
+    fn turn(self: *Sweep, t: *Target, now: u64, issued: bool) void {
+        const h = self.listener(t).health;
+        const g = self.group(t);
+        const waited = now -| t.due_ms;
+        t.due_ms = now + h.interval_ms;
+        if (issued) t.issued_ms = now;
+        if (waited > g.health_turn_wait_max_ms.load(.monotonic)) g.health_turn_wait_max_ms.store(waited, .monotonic);
+        if (waited > h.interval_ms and g.evidence.len > t.server)
+            _ = g.evidence[t.server].late_turns.fetchAdd(1, .monotonic);
+    }
+
+    fn recordTarget(self: *Sweep, t: *const Target, outcome: Outcome) void {
+        record(self.group(t), t.server, outcome, self.listener(t).health);
+    }
+
+    /// When to look again: the next deadline, due time or retry, at most one
+    /// tick away. Publishes what is waiting while it looks.
+    fn nextWake(self: *Sweep, now: u64) u64 {
+        var wake = now + TICK_MS;
+        for (self.probes[0..self.n]) |p| wake = @min(wake, p.deadline_ms);
+        if (self.retry_ms > now) wake = @min(wake, self.retry_ms);
+        var waiting: [config.MAX_LISTENERS_HINT]u32 = @splat(0);
+        var oldest: [config.MAX_LISTENERS_HINT]u64 = @splat(0);
+        for (self.targets) |*t| {
+            if (t.in_flight) continue;
+            if (t.due_ms > now) {
+                wake = @min(wake, t.due_ms);
+                continue;
+            }
+            // Due and not started: it waits for a slot or a resource, and
+            // the next settled probe or deadline wakes the loop for it.
+            waiting[t.group] += 1;
+            oldest[t.group] = @max(oldest[t.group], now - t.due_ms);
+        }
+        for (self.shared.cfg.listeners, self.shared.groups, 0..) |*l, *g, gi| {
+            if (!l.health.enabled) continue;
+            g.health_waiting.store(waiting[gi], .monotonic);
+            g.health_oldest_wait_ms.store(oldest[gi], .monotonic);
+        }
+        return wake;
+    }
+
+    /// Settles every check that has answered, and every one past its
+    /// deadline as unanswered. Its socket is closed before the result is
+    /// recorded, so its descriptor and port are free at once.
+    fn settle(self: *Sweep, now: u64) void {
+        var k = self.n;
+        while (k > 0) {
+            k -= 1;
+            const p = self.fds[k];
+            const outcome: Outcome = if (p.revents != 0) blk: {
+                const so_error = sys.sockError(p.fd);
+                break :blk if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
+                    .pass
+                else
+                    completionRefusal(so_error);
+            } else if (now >= self.probes[k].deadline_ms) .fail else continue;
+            const t = &self.targets[self.probes[k].target];
+            self.remove(k);
+            self.recordTarget(t, outcome);
+        }
+    }
+
+    /// Closes every check in flight, recording `outcome` for each, or nothing.
+    fn closeAll(self: *Sweep, outcome: ?Outcome) void {
+        while (self.n > 0) {
+            const t = &self.targets[self.probes[self.n - 1].target];
+            self.remove(self.n - 1);
+            if (outcome) |o| self.recordTarget(t, o);
+        }
+    }
+
+    fn remove(self: *Sweep, k: usize) void {
+        const t = &self.targets[self.probes[k].target];
+        sys.closeFd(self.fds[k].fd);
+        t.in_flight = false;
+        self.per_group[t.group] -= 1;
+        if (self.per_group[t.group] > 0) self.shared_used -= 1;
+        self.n -= 1;
+        self.fds[k] = self.fds[self.n];
+        self.probes[k] = self.probes[self.n];
+        // A descriptor is free again: a waiting target may ask now.
+        self.retry_ms = 0;
+        _ = self.group(t).health_in_flight.fetchSub(1, .monotonic);
     }
 };
 
@@ -80,94 +387,6 @@ fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
         sys.warn("backend {s} health evidence is stale: last real result {s} {d} ms ago, bound {d} ms ({s})", .{
             group.servers[i].addr.str(&buf), @tagName(result), age, bound, ev.unavailableReason().text(),
         });
-    }
-}
-
-fn probeGroup(group: *upstream.Group, l: *const config.Listener) void {
-    var fds: [MAX_BATCH]linux.pollfd = undefined;
-    var owner: [MAX_BATCH]u16 = undefined;
-    var settled: [MAX_BATCH]bool = undefined;
-    var n: usize = 0;
-
-    for (group.servers, 0..) |srv, i| {
-        if (n == MAX_BATCH) break;
-        const src = linux.socket(
-            srv.check_addr.family,
-            linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
-            0,
-        );
-        if (linux.errno(src) != .SUCCESS) {
-            record(group, @intCast(i), .{ .unknown = socketRefusal(linux.errno(src)) }, l.health);
-            continue;
-        }
-        const fd: sys.fd_t = @intCast(src);
-        var ss: std.posix.sockaddr.storage = undefined;
-        const len = srv.check_addr.toSockaddr(&ss);
-        const crc = linux.connect(fd, @ptrCast(&ss), len);
-        switch (linux.errno(crc)) {
-            .SUCCESS => {
-                sys.closeFd(fd);
-                record(group, @intCast(i), .pass, l.health);
-                continue;
-            },
-            .INPROGRESS => {},
-            else => |e| {
-                sys.closeFd(fd);
-                record(group, @intCast(i), connectRefusal(e), l.health);
-                continue;
-            },
-        }
-        fds[n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
-        owner[n] = @intCast(i);
-        settled[n] = false;
-        n += 1;
-    }
-    if (n == 0) return;
-
-    // What an unsettled probe is when the wait ends: unanswered in time,
-    // unless this host stopped waiting for a reason of its own.
-    var unsettled: Outcome = .fail;
-    const deadline = sys.nowMs() + l.health.timeout_ms;
-    while (true) {
-        const now = sys.nowMs();
-        if (now >= deadline) break;
-        const rc = linux.poll(&fds, @intCast(n), @intCast(deadline - now));
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            .NOMEM => {
-                unsettled = .{ .unknown = .send_resource };
-                break;
-            },
-            else => {
-                unsettled = .{ .unknown = .local_other };
-                break;
-            },
-        }
-        if (rc == 0) break;
-
-        var pending = false;
-        for (fds[0..n], 0..) |*p, k| {
-            if (settled[k]) continue;
-            if (p.revents == 0) {
-                pending = true;
-                continue;
-            }
-            const so_error = sys.sockError(p.fd);
-            const outcome: Outcome = if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
-                .pass
-            else
-                completionRefusal(so_error);
-            record(group, owner[k], outcome, l.health);
-            settled[k] = true;
-            p.events = 0;
-        }
-        if (!pending) break;
-    }
-
-    for (fds[0..n], 0..) |p, k| {
-        if (!settled[k]) record(group, owner[k], unsettled, l.health);
-        sys.closeFd(p.fd);
     }
 }
 

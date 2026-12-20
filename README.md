@@ -482,10 +482,24 @@ fixed size and rebuilt only when the healthy set changes, so lookups are O(1).
 
 ### Health checking
 
-One thread probes every backend concurrently — all connects issued, then a
-single poll set — so a group of dead backends costs one timeout, not N. Rise
-and fall thresholds are configurable. Workers notice through one atomic
-version counter and rebuild their local view lazily.
+One thread probes every backend, many at once over a single poll set, so a
+group of dead backends costs one timeout, not N. Rise and fall thresholds are
+configurable. Workers notice through one atomic version counter and rebuild
+their local view lazily.
+
+Every checked backend has its own turn, due `health_interval` after its
+previous one began. Due backends go oldest first, by when a check last left
+this host for them, so neither their position in the configuration nor a
+slow listener decides who is checked. At most 256 checks are in flight, and
+every listener with checks keeps one of those for itself: a quiet listener is
+not queued behind a listener whose checks are waiting out their timeouts. With
+N checked backends on H listeners, a due check starts within
+ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
+50 ms tick, while this host can issue checks. A check that settles closes its
+socket at once; one that is not answered in time is closed at its deadline,
+so a late answer cannot count for it or for the next check. A stop interrupts
+the sweep within a tick: no check starts after `shutting down`, and checks in
+flight are closed without a result.
 
 Passive health runs alongside: a run of connect failures ejects a backend
 without waiting for the active checker. A connect this host could not issue
@@ -499,6 +513,9 @@ check at all (no descriptor, no automatic source port, no socket memory) the
 outcome is unknown: it moves neither the rise nor the fall count, leaves the
 backend UP or DOWN as it was, and does not refresh the time of the last real
 result. The log says once per episode which check was not issued and why.
+A check refused a descriptor or socket memory while the checker's own checks
+hold some waits for one of them to settle and then goes first; with none of
+its own in flight the shortage is the host's, and the turn is an unknown.
 
 A backend's last real result is **stale** once it is older than
 `2 x health_interval + health_timeout`, one missed round. Staleness is
@@ -515,7 +532,12 @@ index in it:
 | `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`), or `none` |
 | `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
 | `zl4_health_unissued` | the unknowns by `reason` |
+| `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
 | `zl4_listener_fail_open` | 1 while every backend is DOWN |
+| `zl4_health_in_flight` | per listener: checks in flight |
+| `zl4_health_waiting` | per listener: backends due and not yet started |
+| `zl4_health_oldest_wait_ms` | per listener: how long the oldest of those has waited |
+| `zl4_health_turn_wait_max_ms` | per listener: the longest any turn has waited since start |
 
 If every backend is down the selector fails open rather than blackholing, and
 lets the connect attempt decide. This matches haproxy and nginx. Entering and
