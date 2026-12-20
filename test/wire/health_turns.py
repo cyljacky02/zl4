@@ -588,17 +588,23 @@ def scenario_paused():
 
 
 def scenario_cutoff():
+    # The checker sleeps at most one tick (50 ms) at a time, and each sleep
+    # starts where the last ended, so the tick boundaries drift. With a 100 ms
+    # timeout there are two polls only: the first tick, then a last one that
+    # ends at the deadline. The stop lands in the middle of that last poll.
+    # (With a 550 ms timeout eleven ticks can drift the last boundary past
+    # the stop; the baseline passed that geometry once in two runs.)
     p = Silent(BASE)
     verify_silent([p])
     initial = listen_drops()
-    proc = launch(config([listener_block(BUSY, [BASE], 5000, 550, fall=1)]))
+    proc = launch(config([listener_block(BUSY, [BASE], 5000, 100, fall=1)]))
     wait(lambda: listen_drops() > initial, 3, 'probe pending')
     t0 = now()
-    run_for(.525)
+    run_for(.075)
     proc.terminate()
     wait(lambda: 'shutting down' in log(), .2, 'acknowledged stop')
     ms = round((now() - t0) * 1000)
-    check('stop acknowledged before timeout', 520 <= ms < 545, ms)
+    check('stop acknowledged inside the last poll, before the timeout', 70 <= ms < 95, ms)
     proc.wait(1)
     check('stop abandons pending check without a DOWN',
           '1 checks in flight closed without a result' in log() and not lines('is DOWN'))
