@@ -27,3 +27,8 @@ docs/research/data/2026-12-20-issue169/native-udp-162/695b76f-on-91636a3.patch -
 # #174 runner lanes: verbatim runner summaries and lane consoles (padded columns).
 docs/research/data/2026-12-20-issue174-runner/*/*.summary -whitespace
 docs/research/data/2026-12-20-issue174-runner/*/lane-*.out -whitespace
+# #174 + #181 merge lane on z149-next: verbatim runner summaries and lane console.
+docs/research/data/2026-12-20-merge-174-181/z149-next/lane-out/lane-wire.out -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/cell.summary -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/claim.summary -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/plan.summary -whitespace
