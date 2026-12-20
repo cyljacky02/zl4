@@ -23,6 +23,7 @@ if [[ ${#rows[@]} -eq 0 ]]; then
       rows+=("saturate:$order:$range:funded" "saturate:$order:$range:unfunded" "shortfall:$order:$range:funded")
     done
   done
+  rows+=(saturate:AB:small:enforced saturate:BA:actual:enforced)
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}

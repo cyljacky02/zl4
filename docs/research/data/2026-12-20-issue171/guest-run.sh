@@ -9,7 +9,8 @@
 # suites: comma list of control (control_capacity rows), adapter
 # (control_capacity_udp rows, an adapter tree only; given rows are its own
 # unless control runs too), turns (#170 rows),
-# evidence (#169 rows), unit; or none (build only). With BASELINE=<binary>
+# evidence (#169 rows), budget and regress (#182's lanes), unit; or none
+# (build only). With BASELINE=<binary>
 # the same control rows run against it first (the driver is this tree's).
 set -uo pipefail
 self=$(readlink -f "$0")
@@ -55,6 +56,20 @@ if has evidence; then
   ZL4_TIMING_LOCK="$R/inner.lock" bash test/wire/run-health-evidence.sh "$R/zl4-$commit" "$R/out-evidence" \
     | tee -a "$R/evidence-summary.txt"
   [[ ${PIPESTATUS[0]} == 0 ]] || st=1
+fi
+if has budget || has regress; then
+  # #182's own lane and regression lane on this tree (composition after the
+  # merge); they build their own copy. Same lock hold, no nested lock.
+  kern=$(uname -r); boot=$(cat /proc/sys/kernel/random/boot_id)
+  if has budget; then
+    ZL4_TIMING_LOCK=none bash test/wire/cell_budget_lane.sh "$Z" "$tgz" "$commit" "$R/budget" "$kern" "$boot" all > "$R/budget-lane.txt" 2>&1
+    b=$?; echo "budget lane exit $b" | tee -a "$R/budget-lane.txt"; [[ $b == 0 ]] || st=1
+  fi
+  if has regress && [[ -d $R/budget ]]; then
+    ZL4_TIMING_LOCK=none bash test/wire/cell_budget_regress.sh "$Z" "$R/budget" "$kern" "$boot" > "$R/budget-regress.txt" 2>&1
+    b=$?; echo "budget regress exit $b" | tee -a "$R/budget-regress.txt"; [[ $b == 0 ]] || st=1
+  fi
+  rm -rf "$R/budget/src/.zig-cache"
 fi
 if has unit; then
   timeout 1500 "$Z" build test -j1 --summary all > "$R/unit-tests.txt" 2>&1
