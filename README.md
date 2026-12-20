@@ -119,7 +119,7 @@ cell dns {
     max_flows  4096           # a cap the cell asks for
     min_flows  256            # room the cell asks to keep
     guarantee  best_effort    # or `enforced`: see "Enforced cells" below
-    overload   refuse_new     # the only overload outcome this build has
+    overload   refuse_new     # default; send limits require explicit `shed`
     recovery   pinned         # the only recovery policy this build has
     deadline   500ms          # objective: `burst` bytes within `deadline`
     burst      64k
@@ -147,7 +147,8 @@ or what contradicts itself, with exit status 2 before any bind. It refuses:
   a cell with no listener, and a cell named `default`
 - `min_flows` above the cell's own `max_flows`
 - minima that add up to more than `max_conns`
-- `overload shed` or `queue`, and `recovery move`
+- `overload queue`, `overload shed` without a send limit or shared reserve,
+  and `recovery move`
 - budgets outside the enforced envelope (below)
 - a `burst` without a `deadline`
 - a `burst` that the declared `link_rate` cannot carry within the deadline.
@@ -161,12 +162,22 @@ verified bounds, such as slots per worker and whole datagrams.
 
 #### Enforced cells (#182)
 
-`guarantee enforced` opts a cell into hierarchical admission. Its budgets
-bind, inside one envelope, and the plan refuses a request outside it:
+`guarantee enforced` enables UDP binding admission. With `max_flows` alone,
+`overload refuse_new` remains the default: only new bindings are refused at
+that cap. Send or retained-buffer limits need **`overload shed`** in the
+cell. This explicitly permits dropping whole datagrams **on established as
+well as new flows, in either direction**, before queueing. A reserve can
+force a sibling to shed: every cell sharing that arena must explicitly
+consent, including a named `best_effort` sibling with no cap of its own.
+An implicit cell cannot consent. The plan rejects conflicting requests;
+it does not silently change a policy.
 
 ```
 cell bulk {
     guarantee         enforced
+    overload          shed
+    max_bytes         24k    # pending payload bytes per worker, both directions
+    flow_max_bytes    8k     # pending payload bytes per flow
     max_buffers       40     # relay buffers its flows hold at once, per worker
     max_pending       20     # UDP sends in flight, per worker; empty ones count
     flow_max_pending  8      # UDP sends in flight per flow (1-64)
@@ -174,20 +185,31 @@ cell bulk {
 }
 cell quiet {
     guarantee         enforced
+    overload          shed
     min_buffers       16     # per worker: every other UDP holder leaves these
 }
-listen udp 0.0.0.0:5301 { cell bulk  max_buffers 32  max_pending 16  server 10.0.0.9:53 }
+listen udp 0.0.0.0:5301 { cell bulk max_buffers 32 max_pending 16 max_bytes 16k server 10.0.0.9:53 }
+listen udp 0.0.0.0:5302 { cell quiet server 10.0.0.8:53 }
 ```
 
 - A UDP send is admitted only if its flow, its listener, its cell and the
   worker's reserve all have room. Two listeners that each fit their own
   `max_buffers` are still bounded by their cell's, and no number of
-  compliant cells, best-effort and implicit cells included, takes a buffer
-  another cell's `min_buffers` is owed.
+  compliant cells takes a buffer another cell's `min_buffers` is owed.
+- `max_bytes` counts actual UDP payload, not allocated buffer size, headers
+  or wire overhead. A listener and its cell each count sends in both
+  directions on that worker. `flow_max_bytes` and `flow_max_pending` follow
+  a flow through replacement while old sends settle. Empty datagrams use
+  one operation and zero bytes. Empty requests still retain a receive buffer;
+  empty replies do not.
 - What binds is shed whole before it is queued: counted once in
   `zl4_udp_rejected{direction,reason="budget"}` and once in
-  `zl4_cell_shed{cell,scope="flow|listener|cell|reserve",kind="pending|buffers"}`.
-  Nothing is truncated and nothing waits. Each send is released once, by its
+  `zl4_cell_shed{cell,scope="flow|listener|cell|reserve",kind="pending|buffers|bytes"}`.
+  The first datagram is checked before a binding is acquired. A denied
+  replacement trigger keeps the original binding and counts a deferred
+  move (`zl4_udp_moves_refused{reason="budget"}`); the product remains pinned.
+  Nothing is truncated and nothing waits. Only queued sends incur charges.
+  Each send is released once, by its
   own completion, whether its binding is open or retiring.
 - `max_flows` counts a binding from before its socket exists until its slot
   is free, after its last send and its close, so retiring bindings and a
@@ -205,17 +227,20 @@ zl4 does not defer a TCP receive at a cell budget); `min_flows` in an
 enforced cell (a flow reserve would need a free slot on the worker the hash
 picks); `min_buffers` in a run with any TCP listener (a TCP receive could
 take reserved buffers); an enforced cell with nothing to enforce; budgets in
-a `best_effort` cell or on a listener outside an enforced one; a zero cap, a
-cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
+a `best_effort` cell (except consent to a sibling's reserve) or on a
+listener outside an enforced one; a zero send or buffer cap, a
+buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
 `flow_max_pending` above 64, and reserves summing to more than the arena.
 
 The stats endpoint adds, only when some cell is enforced:
 `zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
 held), `zl4_cell_pending`, `zl4_cell_pending_peak`, `zl4_cell_pending_bytes`,
-`zl4_cell_flows`, `zl4_cell_flows_peak` and `zl4_cell_flows_refused` per
+`zl4_cell_pending_bytes_peak`, `zl4_cell_flows`, `zl4_cell_flows_peak` and `zl4_cell_flows_refused` per
 enforced cell; `zl4_cell_shed` per cell; and `zl4_listener_buffers_held`,
-`zl4_listener_buffers_peak`, `zl4_listener_pending` and
-`zl4_listener_pending_peak` per listener in an enforced cell. Labels are
+`zl4_listener_buffers_peak`, `zl4_listener_pending`,
+`zl4_listener_pending_peak`, `zl4_listener_pending_bytes` and
+`zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
+levels sum workers; send and buffer peaks are per-worker maxima. Labels are
 configuration names and fixed enumerations, never a client.
 
 Each listener's line names its effective cell (`cell=dns`). The stats

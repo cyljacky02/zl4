@@ -80,6 +80,7 @@ ap.add_argument('--window', type=float, default=1.1, help='seconds observed befo
 ap.add_argument('--stream', type=float, default=0,
                 help='isolate/reserve/up: each busy listener keeps receiving this many datagrams per second '
                      'through the window, so shedding races the protected work')
+ap.add_argument('--first', action='store_true', help='probe new admission at the exhausted parent')
 ap.add_argument('--move-adapter', action='store_true', help='requires cell_budget_move.patch (test build only)')
 ap.add_argument('--label', default='')
 args = ap.parse_args()
@@ -320,9 +321,9 @@ if with_tcp:
     config += f'listen tcp {host}:{T_PORT} {{\n idle_timeout 0\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
 # A third, otherwise idle listener shares the exhausted parent. Its own
 # listener and flow limits cannot be the reason for a shed.
-first = sc == 'isolate' and on and workers == 1 and args.busy == 2
-if args.move_adapter and not first:
-    invalid('move adapter needs isolate --busy 2 --budget on --workers 1')
+first = args.first or args.move_adapter
+if first and not (sc == 'isolate' and on and workers == 1 and args.busy == 2):
+    invalid('admission probes need isolate --busy 2 --budget on --workers 1')
 if first:
     fresh = udp()
     fresh.connect((host, F_PORT))
@@ -906,7 +907,10 @@ with tempfile.TemporaryDirectory() as root:
                 bad.append(f'bufs_held {w["bufs_held"]} above the budget {expect_held} during the window')
             if not shed:
                 bad.append('no shedding counted although the budget bound')
+            if total(fin, 'zl4_udp_rejected', reason='budget') != shed or sum(rejected.values()) != shed:
+                bad.append('directional rejections do not reconcile with cell shedding')
         # Reconciliation: every offered datagram arrived exactly or was shed.
+        row['relief']['extra_rejected_probes'] = extra_rejected
         offered = sum(sent.values()) + extra_rejected
         row['relief']['qdisc_dropped'] = QDISC_DROPPED[0]
         if sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered:

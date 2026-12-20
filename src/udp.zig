@@ -548,7 +548,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
 
     // Commit. Publish at the head of the bucket before unlinking the old
     // generation by index. Its existing operations still own their refs.
-    if (s.budgeted) budgets.ledgers[w.id].attach(si, old);
+    if (s.budgeted) budgets.ledgers[w.id].attach(si, old, budgets.cells[budgets.listeners[lid].cell].track_flow);
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;

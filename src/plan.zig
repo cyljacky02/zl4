@@ -340,12 +340,13 @@ pub const Plan = struct {
                 .min_buffers = c.min_buffers,
                 .max_pending = c.max_pending,
                 .max_bytes = c.max_bytes,
+                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null,
                 .flow_max_bytes = c.flow_max_bytes,
                 .flow_max_pending = c.flow_max_pending orelse udp.MAX_INFLIGHT,
                 .max_flows = c.max_flows,
             };
             if (out.min_buffers > 0) nreserving += 1;
-            if (c.flow_max_pending != null or c.flow_max_bytes != null) flow_limits = true;
+            if (out.track_flow) flow_limits = true;
         }
         const reserving = try gpa.alloc(u16, nreserving);
         var k: usize = 0;
@@ -1150,7 +1151,7 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     try testing.expect(b.active);
     try testing.expectEqual(@as(usize, 2), b.ledgers.len);
     try testing.expectEqual(@as(usize, 3), b.cells.len);
-    try testing.expectEqual(budget.CellLimits{ .enforced = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
     try testing.expectEqual(budget.CellLimits{ .enforced = true, .min_buffers = 16, .flow_max_pending = udp.MAX_INFLIGHT }, b.cells[1]);
     // The consenting best-effort cell is uncharged; it respects quiet's reserve.
     try testing.expect(!b.cells[2].enforced);
@@ -1184,6 +1185,10 @@ test "budgets outside the enforced envelope are refused before anything is bound
         "cell a { guarantee enforced overload shed max_buffers 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed max_buffers 8 min_buffers 9 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed flow_max_pending 65 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_bytes 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_bytes 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_bytes 0 server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_bytes 2k }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed max_pending 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "buffers 64\ncell a { guarantee enforced overload shed max_flows 1 }\nlisten udp :53 { cell a max_buffers 65 server 10.0.0.1:1 }",
         "buffers 64\ncell a { guarantee enforced overload shed min_buffers 40 }\ncell b { guarantee enforced overload shed min_buffers 40 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
@@ -1198,6 +1203,9 @@ test "budgets outside the enforced envelope are refused before anything is bound
     for ([_][]const u8{
         "buffers 64\ncell a { guarantee enforced overload shed min_buffers 32 }\ncell b { guarantee enforced overload shed min_buffers 32 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
         "buffers 64\ncell a { guarantee enforced overload shed max_buffers 64 flow_max_pending 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_bytes 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed max_bytes 1k }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_bytes 4k server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed max_flows 1 }\nlisten udp :53 { cell a max_pending 1 server 10.0.0.1:1 }",
     }) |text| {
         var cfg = compileText(text, four_cpus) catch |e| {

@@ -47,6 +47,9 @@ pub const Denial = struct { scope: Scope, kind: Kind };
 /// One cell's budgets, as the plan resolved them.
 pub const CellLimits = struct {
     enforced: bool = false,
+    /// Track send limits across replacements only for cells that requested
+    /// them; another cell's request must not change this cell's behavior.
+    track_flow: bool = false,
     max_buffers: ?u32 = null,
     min_buffers: u32 = 0,
     max_pending: ?u32 = null,
@@ -143,17 +146,20 @@ pub const Ledger = struct {
     /// Per cell, `shed_kinds` counters (`shedIndex`).
     shed: []u64 = &.{},
 
-    pub fn attach(self: *Ledger, si: u32, old: ?u32) void {
+    pub fn attach(self: *Ledger, si: u32, old: ?u32, track: bool) void {
         if (self.account_of.len == 0) return;
+        if (!track) {
+            self.account_of[si] = pool.NIL;
+            return;
+        }
         const id = if (old) |idx| self.account_of[idx] else self.accounts.alloc() orelse unreachable;
         self.account_of[si] = id;
         self.accounts.at(id).bindings += 1;
     }
 
     pub fn detach(self: *Ledger, si: u32) void {
-        if (self.account_of.len == 0) return;
+        const f = self.flow(si) orelse return;
         const id = self.account_of[si];
-        const f = self.accounts.at(id);
         f.bindings -= 1;
         if (f.bindings == 0) {
             std.debug.assert(f.pending == 0 and f.bytes == 0);
@@ -162,7 +168,7 @@ pub const Ledger = struct {
     }
 
     pub fn flow(self: *Ledger, si: u32) ?*Flow {
-        if (self.account_of.len == 0) return null;
+        if (self.account_of.len == 0 or self.account_of[si] == pool.NIL) return null;
         return self.accounts.at(self.account_of[si]);
     }
 

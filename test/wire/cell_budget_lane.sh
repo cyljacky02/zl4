@@ -49,7 +49,10 @@ for b in on off; do
     row empty --busy 2 --flows 2 --budget $b --label "empty-cell-$b"
     row up --busy 1 --budget $b --label "up-$b"
     row isolate --busy 2 --flows 8 --offer 160 --workers 2 --budget $b --label "isolate2-w2-$b"
-    if [ "$b" = on ]; then row bytes --label mixed-bytes-on; fi
+    if [ "$b" = on ]; then
+      row isolate --busy 2 --first --label first-on
+      row bytes --label mixed-bytes-on
+    fi
     row flows --workers 2 --budget $b --label "flows-w2-$b"
     row retire --budget $b --label "retire-$b"
   fi
