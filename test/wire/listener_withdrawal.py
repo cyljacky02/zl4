@@ -45,7 +45,11 @@ Cases:
                        by the claim (the documented interruption), a zl4 on
                        another port serves; then the active connection
                        completes exactly, zl4 exits 0 and a successor serves.
-  borrow_idle          a borrowed listener, idle old run, real zl4 successor
+  borrow_idle          a borrowed listener, idle old run, real zl4 successor.
+                       Clients sent right after the stop race the withdrawal:
+                       each must be answered exactly once, by either run.
+                       Clients sent after the withdrawal receipt wait in the
+                       holder's backlog and must be answered by the successor
   borrow_active        as idle, with an active connection draining
   borrow_refused       the old run's listener cancel is refused (130 owned UDP
                        listeners fill a 128-entry queue while every enter is
@@ -85,6 +89,7 @@ A_PORT, B_PORT, C_PORT, U_PORT = 22001, 22002, 22003, 22004
 UDP_BASE = 41000
 L4 = '127.0.0.1'
 QUEUED = 8
+LATE = 4
 libc = ctypes.CDLL(None, use_errno=True)
 NR_PIDFD_GETFD = 438
 PR_SET_PDEATHSIG = 1
@@ -674,6 +679,10 @@ def borrow(exe, root, variant):
             obs['fatal_logged'] = old.wait_log(re.compile(r'ring unusable'), timeout=3.0)
         else:
             obs['receipt'] = old.wait_log(RECEIPT, count=1 if variant == 'refused' else 2, timeout=3.0)
+        # Clients that arrive once the old run has withdrawn (or, fatal, once
+        # its ring is unusable): nothing of the old run may take them, so only
+        # the successor can answer them, from the holder's backlog.
+        late = [Pending(P, f'late{i}') for i in range(LATE)]
         obs['alive_at_receipt'] = old.alive()
         obs['old_refs_at_receipt'] = fds_on(old.pid, hin) if old.alive() else 'exited'
         obs['holder_accepting_mid'] = accepting(h)
@@ -694,6 +703,9 @@ def borrow(exe, root, variant):
         served_a = sum(r == f'a:{q.tag}' for q, r in zip(queued, replies))
         served_b = sum(r == f'b:{q.tag}' for q, r in zip(queued, replies))
         obs['queued_by_old'], obs['queued_by_successor'] = served_a, served_b
+        late_replies = [q.reply(4.0) for q in late]
+        obs['late'] = late_replies
+        obs['late_by_successor'] = sum(r == f'b:{q.tag}' for q, r in zip(late, late_replies))
         obs['successor_fresh'], _ = wait_reply(P, 'b', deadline=2.0, prefix='fresh')
         obs['successor_refs'] = len(fds_on(succ.pid, hin) or [])
         obs['successor_rc'] = succ.stop()
@@ -712,6 +724,7 @@ def borrow(exe, root, variant):
         checks['holder_still_listening'] = (obs['holder_accepting_mid'] == 1 and obs['holder_accepting_after_old'] == 1
                                             and obs['listen_inodes_after_old'])
         checks['queued_all_served'] = served_a + served_b == QUEUED
+        checks['late_served_by_successor'] = obs['late_by_successor'] == LATE
         checks['successor_serves'] = obs['successor_fresh'] and obs['successor_refs'] >= 1 and obs['successor_rc'] == 0
         checks['holder_listening_at_end'] = obs['holder_accepting_end'] == 1 and obs['holder_self_echo'] == 'holder:end'
         if variant == 'refused':
