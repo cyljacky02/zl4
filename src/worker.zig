@@ -3327,7 +3327,7 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
 test "an enforced cell sheds whole what its budgets would exceed and releases each send once, retiring included" {
     try Fixture.inChild(.{
         .proto = .udp,
-        .cell = .{ .name = "bulk", .guarantee = .enforced, .max_buffers = 2, .max_pending = 3, .max_flows = 1 },
+        .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 2, .max_pending = 3, .max_flows = 1 },
     }, budgetedSession);
 }
 
@@ -3433,7 +3433,7 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 0), led.listeners[0].held.get());
 
     // The credit is back: the refused client is admitted now.
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 4, other, "x")), F_MORE | F_BUFFER | (4 << shift)));
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 5, other, "x")), F_MORE | F_BUFFER | (5 << shift)));
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
 }

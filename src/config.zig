@@ -49,10 +49,9 @@ pub const Health = struct {
 /// `plan.compile` states, and the plan refuses a request outside it.
 pub const Guarantee = enum { best_effort, enforced };
 
-/// What happens to new work when a cell runs out. `refuse_new` is what zl4
-/// does today: a flow that finds no slot, descriptor or source port is
-/// refused and counted, and established flows carry on. `shed` and `queue`
-/// are named so that asking for them is refused, not misread.
+/// `refuse_new` (default) covers new binding admission, not send limits.
+/// `shed` explicitly permits whole datagram shedding before queueing in
+/// either direction, including established flows. `queue` is unsupported.
 pub const Overload = enum { refuse_new, shed, queue };
 
 /// What happens to an established flow when its backend fails. `pinned` is

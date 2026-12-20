@@ -28,8 +28,9 @@ valid preconditions or a budget configuration the binary refused, 2 invalid):
            its client or counted shed; nothing is held or pending.
   reserve  UDP only. The quiet cell has `min_buffers 16`; BUSY listeners are
            enforced with `max_buffers 40` each (`--bulk-cell enforced`) or
-           in the implicit cell with no budget (`implicit`). Together they
-           may hold 64 - 16 = 48 and no more.
+           in a named best-effort cell consenting to the reserve (`shared`).
+           An implicit cell cannot consent (`cell_wire` negative control).
+           Together they may hold 64 - 16 = 48 and no more.
   empty    Replies are empty datagrams: operations, not bytes. Cell
            `max_pending 20`, `flow_max_pending 8`. Pending sends stay at
            min(8 x flows, 20) and no buffer is held for them.
@@ -70,7 +71,7 @@ ap.add_argument('--busy', type=int, default=1, help='busy listeners')
 ap.add_argument('--flows', type=int, default=2, help='slow flows per busy listener')
 ap.add_argument('--offer', type=int, default=80, help='busy datagrams per listener')
 ap.add_argument('--budget', choices=('on', 'off'), default='on')
-ap.add_argument('--bulk-cell', choices=('enforced', 'implicit'), default='enforced')
+ap.add_argument('--bulk-cell', choices=('enforced', 'shared'), default='enforced')
 ap.add_argument('--workers', type=int, default=1)
 ap.add_argument('--window', type=float, default=1.1, help='seconds observed before relief')
 ap.add_argument('--stream', type=float, default=0,
@@ -229,7 +230,9 @@ def cell_block(name, *lines):
 
 
 def enforced(*lines):
-    return ('guarantee enforced',) + lines if on else ('guarantee best_effort',)
+    if not on:
+        return ('guarantee best_effort',)
+    return ('guarantee enforced', 'overload shed') + lines
 
 
 config = f'workers {workers}\naffinity off\nstats {host}:{STATS}\nmax_conns {64 * workers}\ndrain_timeout 3s\n'
@@ -245,19 +248,19 @@ elif sc == 'reserve':
     if args.bulk_cell == 'enforced':
         config += cell_block('bulk', *enforced())
     else:
-        bulk_cell = ''
+        config += cell_block('bulk', 'overload shed' if on else 'guarantee best_effort')
 elif sc == 'empty':
     config += cell_block('bulk', *enforced('max_pending 20', 'flow_max_pending 8'))
 elif sc == 'up':
     config += cell_block('bulk', *enforced())
 elif sc == 'flows':
-    config += cell_block('bulk', *enforced('max_flows 4'))
+    config += cell_block('bulk', 'guarantee enforced max_flows 4' if on else 'guarantee best_effort')
 elif sc == 'retire':
     config += cell_block('bulk', *enforced('max_flows 1', 'max_buffers 8'))
 
 
 def listener_budget():
-    if not on or not bulk_cell:
+    if not on or (sc == 'reserve' and args.bulk_cell == 'shared'):
         return ''
     if sc == 'isolate':
         return ' max_buffers 32\n'
@@ -819,14 +822,15 @@ with tempfile.TemporaryDirectory() as root:
         if with_tcp and not tcp_done.get('ok'):
             bad.append(f'TCP exchange did not complete before relief: {tcp_done}')
         w = row['window']
+        charged = not (sc == 'reserve' and args.bulk_cell == 'shared')
         if on:
             budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0}[sc]
-            if bulk_cell and sc != 'empty':
+            if charged and sc != 'empty':
                 if w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or \
                         (sc != 'empty' and w['cell_peak'] != expect_held // workers):
                     bad.append(f'cell peak {w["cell_peak"]} per worker (want {expect_held // workers}, at most {budget_held})')
             per_listener = {'isolate': 32, 'reserve': 40, 'up': 24}.get(sc)
-            if per_listener and bulk_cell:
+            if per_listener and charged:
                 for n, pk in w['listener_peaks'].items():
                     if pk is None or pk > per_listener:
                         bad.append(f'listener {n} peak {pk} > {per_listener}')
@@ -848,7 +852,7 @@ with tempfile.TemporaryDirectory() as root:
         if kdrops:
             bad.append(f'kernel drops observed {kdrops}: the proxy stopped reading')
         q = row['quiescent']
-        if q['bufs_held'] != 0 or (on and bulk_cell and (q['cell_held'] != 0 or q['cell_pending'] != 0
+        if q['bufs_held'] != 0 or (on and charged and (q['cell_held'] != 0 or q['cell_pending'] != 0
                                                           or q['cell_pending_bytes'] != 0)) or q['pending'] != 0:
             bad.append(f'not quiescent after relief: {q}')
         if any(row['final'][k] for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free',

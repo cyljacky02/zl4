@@ -42,7 +42,7 @@ row() { bash "$lane" "$out" "$bin" "$@" || true; }
 for b in on off; do
   row isolate --busy 1 --budget $b --label "isolate1-$b"
   row isolate --busy 2 --budget $b --label "isolate2-$b"
-  row reserve --busy 2 --bulk-cell implicit --budget $b --label "reserve-implicit-$b"
+  row reserve --busy 2 --bulk-cell shared --budget $b --label "reserve-shared-$b"
   if [ "$rowset" = all ]; then
     row reserve --busy 2 --bulk-cell enforced --budget $b --label "reserve-enforced-$b"
     row empty --busy 1 --flows 1 --budget $b --label "empty-flow-$b"
