@@ -7,6 +7,8 @@
 #
 #   lab.sh build TAG SRCDIR LABEL   release binary (aarch64-linux) from SRCDIR
 #   lab.sh unit  TAG SRCDIR LABEL   `zig build test -j1` (Worker Dispatch etc.)
+#   lab.sh mini  TAG SRCDIR LABEL   one Debug unit binary (mini-build.zig), for
+#                                   the negative-control matrix
 #   lab.sh wire  BTAG RUN [ORDER..] test/wire/udp_move_transactional.sh from
 #                                   this checkout against build BTAG
 # SRCDIR holds src/, bench/, build.zig, build.zig.zon. Results land in
@@ -31,10 +33,12 @@ push_src() { # tag srcdir
 }
 
 case $cmd in
-build|unit)
+build|unit|mini)
   tag=$1 src=$2 label=$3
   out=${OUT:-/tmp/z172acc/out/$tag}; mkdir -p "$out"
   push_src "$tag" "$src" | tee "$out/host.txt"
+  [[ $cmd == mini ]] && limactl copy "$repo/docs/research/data/2026-12-20-issue172/lab/mini-build.zig" "$guest:$G/z172acc-$tag/mini-build.zig"
+  set +e
   guest_sh "$G/z172acc-$tag" "$Z" "$cmd" "$label" "$LOCK" <<'EOF' | tee -a "$out/host.txt"
 set -uo pipefail
 d=$1 Z=$2 cmd=$3 label=$4 lock=$5
@@ -44,6 +48,9 @@ echo "guest: $(uname -a) boot_id=$(cat /proc/sys/kernel/random/boot_id) uid=$(id
 cd w
 if [[ $cmd == build ]]; then
   args=(build --release -Dtarget=aarch64-linux -Dcommit="$label" -j1 --summary all)
+elif [[ $cmd == mini ]]; then
+  cp ../mini-build.zig mini-build.zig
+  args=(build --build-file mini-build.zig unit -j1 --summary all)
 else
   args=(build test -Dcommit="$label" -j1 --summary all)
 fi

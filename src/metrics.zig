@@ -221,8 +221,8 @@ const ZcSendSizes = struct {
 pub const Stats = struct {
     conns_accepted: Counter = .{},
     /// Connections refused for want of a slot: one accepted into a full TCP
-    /// connection table and closed at once, or a new UDP flow with the session
-    /// table full. An accept that fails for want of a descriptor, a file or
+    /// connection table and closed at once, or a new UDP flow, or a move of an
+    /// open one (`udp_moves_refused` `sessions`), with the session table full. An accept that fails for want of a descriptor, a file or
     /// kernel memory refuses none and is not counted: io_uring takes those
     /// before it dequeues a connection, so one that was waiting stays in the
     /// listen backlog. Until #117 each such failure counted, one per lap of
@@ -241,12 +241,13 @@ pub const Stats = struct {
 
     udp_sessions_opened: Counter = .{},
     udp_sessions_active: Gauge = .{},
-    /// New UDP flows refused because this host had no local source for their
-    /// upstream socket: its connect found no free port in the automatic
-    /// range, or no usable source address. Each refused flow's datagram is
-    /// also in `udp_dropped`. The proxy's shortage, so neither
-    /// `connect_failed` nor the backend's passive health moves, and no
-    /// session is opened: the flow's next datagram asks again (#168).
+    /// New UDP flows, and moves of open ones (`udp_moves_refused` `source`),
+    /// refused because this host had no local source for their upstream
+    /// socket: its connect found no free port in the automatic range, or no
+    /// usable source address. Each refused datagram is also in `udp_dropped`.
+    /// The proxy's shortage, so neither `connect_failed` nor the backend's
+    /// passive health moves, and no session is opened (a refused move keeps
+    /// its binding): the flow's next datagram asks again (#168, #172).
     udp_source_unavailable: Counter = .{},
     /// New UDP flows refused before a session existed, by bounded reason
     /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.

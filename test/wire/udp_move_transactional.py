@@ -152,8 +152,10 @@ def occupancy(rings, count):
 
 
 def udp_sockets(pid):
-    """The proxy's UDP sockets as the kernel lists them: inode -> [local port,
-    remote port] (remote 0: a listener or an unconnected socket)."""
+    """The proxy's sockets other than TCP, as the kernel lists them: inode ->
+    [local port, remote port] for a UDP socket (remote 0: a listener), [-1, -1]
+    for a socket in no table (an unbound one, such as a datagram socket whose
+    connect found no source port: /proc/net/udp lists only bound sockets)."""
     inodes = set()
     for fd in os.listdir(f'/proc/{pid}/fd'):
         try:
@@ -167,7 +169,24 @@ def udp_sockets(pid):
         f = line.split()
         if int(f[9]) in inodes:
             rows[int(f[9])] = [int(f[1].rsplit(':', 1)[1], 16), int(f[2].rsplit(':', 1)[1], 16)]
+    tcp = {int(line.split()[9]) for name in ('/proc/net/tcp', '/proc/net/tcp6')
+           for line in Path(name).read_text().splitlines()[1:]}
+    for i in inodes - rows.keys() - tcp:
+        rows[i] = [-1, -1]
     return rows
+
+
+def stable_sockets(pid):
+    """udp_sockets twice alike, 5 ms apart: a health check's TCP socket can be
+    in no table for the moment before its connect or after its close."""
+    seen = udp_sockets(pid)
+    for _ in range(200):
+        time.sleep(.005)
+        again = udp_sockets(pid)
+        if again == seen:
+            return seen
+        seen = again
+    raise Precondition('proxy sockets never settled')
 
 
 def lowest_free_fd(pid):
@@ -324,7 +343,7 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
         return seen
 
     def binding_of(sockets, local_port):
-        hits = [i for i, (lp, rp) in sockets.items() if lp == local_port and rp]
+        hits = [i for i, (lp, rp) in sockets.items() if lp == local_port and rp > 0]
         return hits[0] if len(hits) == 1 else None
 
     def refusal(w, client, old, tag, reason, legacy_extra=None, apply=None, relieve=None):
@@ -332,7 +351,7 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
         the proxy's sockets are unchanged, counted once under `reason`.
         `apply` sets up the shortage after the first scrape and `relieve`
         ends it before the second (the stats endpoint needs a descriptor)."""
-        before, sockets, ring = scrape(), udp_sockets(p.pid), recvs(rings)
+        before, sockets, ring = scrape(), stable_sockets(p.pid), recvs(rings)
         extra = apply() if apply else None
         try:
             exchange(client, tag, '-')
@@ -353,7 +372,7 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
         """A move that must commit: B sees the datagram once, the proxy has
         replaced exactly the old socket by one whose port B saw, and the next
         datagram uses it."""
-        before, sockets, ring = scrape(), udp_sockets(p.pid), recvs(rings)
+        before, sockets, ring = scrape(), stable_sockets(p.pid), recvs(rings)
         old_ino = binding_of(sockets, old[1])
         check(old_ino is not None and sockets[old_ino][1] == BACKENDS['A'][1], 'os', f'{tag}: prior binding not on A')
         name, new = exchange(client, tag, 'B', quiet=.12)
@@ -365,7 +384,7 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
             return phase, old
         check(new != old, 'peer', f'{tag}: B saw the old source port')
         want = {i: v for i, v in sockets.items() if i != old_ino}
-        fresh = {i: v for i, v in udp_sockets(p.pid).items() if i not in sockets}
+        fresh = {i: v for i, v in stable_sockets(p.pid).items() if i not in sockets and v[1] > 0}
         check(len(fresh) == 1 and list(fresh.values())[0] == [new[1], BACKENDS['B'][1]],
               'os', f'{tag}: new socket {fresh} is not the binding B saw')
         want.update(fresh)
@@ -458,9 +477,9 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
         out['full_worker'] = full
         out['global_spare'] = 2 * PER_WORKER - sum(state)
         out['initial'] = scrape()
-        out['initial_sockets'] = udp_sockets(p.pid)
+        out['initial_sockets'] = stable_sockets(p.pid)
         require(out['initial']['udp_sessions_active'] == sum(state) and ' is DOWN' not in log.read_text()
-                and len([v for v in out['initial_sockets'].values() if v[1]]) == sum(state), 'invalid setup')
+                and len([v for v in out['initial_sockets'].values() if v[1] > 0]) == sum(state), 'invalid setup')
         fa = [b for b in bindings[full] if b[0] == 'A']
         na = [b for b in bindings[nonfull] if b[0] == 'A']
 
@@ -540,7 +559,7 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
         del observers[udp['D']]
         udp['D'].close()
         ring = recvs(rings)
-        before, sockets = scrape(), udp_sockets(p.pid)
+        before, sockets = scrape(), stable_sockets(p.pid)
         fc.sendto(b'filler-close', FILLER)
         want = ring[:]
         want[full] -= 1
@@ -585,8 +604,11 @@ listen udp {FILLER[0]}:{FILLER[1]} {{
                   f'{total["udp_moves_deferred"]}/{total["udp_moves_failed"]}')
         check(log.read_text().count(' is DOWN') == 1, 'peer', 'unexpected health transitions')
         check(out['final']['udp_sessions_active'] == sum(state) - 1, 'legacy', 'wrong final session count')
-        check(len([v for v in udp_sockets(p.pid).values() if v[1]]) == sum(state) - 1, 'os',
+        final_sockets = stable_sockets(p.pid)
+        out['final_sockets'] = final_sockets
+        check(len([v for v in final_sockets.values() if v[1] > 0]) == sum(state) - 1, 'os',
               'wrong final upstream socket count')
+        check(not [v for v in final_sockets.values() if v[0] < 0], 'os', 'proxy holds a socket in no table')
     finally:
         if limit is not None:
             try:
