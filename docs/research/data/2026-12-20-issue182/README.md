@@ -5,7 +5,8 @@ cut from local integration `ac4757f` (#181 declarations, #188 accounting, #172
 transactional replacement, #183 FIFO turns, #186 identity). The product change
 is `a044328`; later commits change only tests and documentation. The tree
 recorded below is `de08aec`. The branch then merged integration `0fac93e` as
-`f7cbd2e` and was retested (see "After merging the latest integration").
+`f7cbd2e`, and `2dcedd3` as `a8febb1`, and was retested after each merge (see
+the two "After merging" sections).
 
 ## What changed
 
@@ -222,6 +223,35 @@ records.
 - **Regression suites:** fmt clean. All exit 0: #181 `cell_wire` (24/24), #174,
   #176, #188 (refusals and all 8 accounting cases), #168 small, the #172 pinned
   mode and the three #183 credit rows.
+
+## After merging integration `2dcedd3` (`a8febb1`, the branch tip)
+
+Integration moved again during the retest, to `2dcedd3`: the #170 honesty fix,
+in `health.zig`, `sys.zig`, `upstream.zig` and a health driver. `a8febb1` merges
+it without a conflict. Binaries: z156-floor `fd8969bd…1696e`, z149-next
+`42cdbd80…92921`. `session6.log` and `merged-a8febb1/` hold the records.
+
+- **Unit suite, now fully green on both guests:** 35/35 steps; 1597/1695 passed
+  with 98 skipped on z156-floor and 1603/1695 with 92 skipped on z149-next.
+  The `2dcedd3` control alone is green too.
+- **Regression suites:** fmt clean. All exit 0: #181 `cell_wire` (24/24), #174,
+  #176, #188 (refusals and 8 accounting cases), #168, the #172 pinned mode and
+  the three #183 credit rows.
+- **#182 lane, z149-next:** all 10 requirement rows pass.
+- **#182 lane, z156-floor:** 9/10 pass. `retire-on` held 6 buffers, not 8,
+  because its 20 replies arrived in one intake batch, all judged before any send
+  completed. Its own checks passed: the retiring binding was charged (flows 1,
+  cell held = arena held), and the new client was refused, then admitted once
+  the replies completed. The buffer level in that row is a property of timing,
+  not of the budget, so the driver (`83804fd`) now records it instead of
+  requiring 8. Rerun under that rule (`merged-a8febb1/retire.jsonl`): 3/3
+  `retire-on` pass on each guest, including a row whose level was 5, and the
+  best-effort control passes. The early-release mutant still fails under the new
+  driver (`mut-early-flow-release/rows-d83804fd.jsonl`). The failed row is kept.
+- **Continued pressure** (`merged-a8febb1/stream.jsonl`): `isolate2`, `reserve`,
+  `up` and the 2-worker row pass on both guests: 24/24 quiet, TCP served, exact
+  reconciliation.
+- Counterexamples and controls are as before on both guests.
 
 ## Gaps and limits
 
