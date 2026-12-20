@@ -192,6 +192,31 @@ def inet_binds(trace):
             if re.search(r'\bbind\(\d+, \{sa_family=AF_INET6?\b', line)]
 
 
+def traced_child(p, seconds=2):
+    """The pid of the command strace `p` runs. strace first forks short-lived
+    children of its own to probe ptrace, so its first child can be one of
+    those: a SIGTERM sent there reaches nobody, and the proxy runs on until it
+    is killed. Those run strace's image; the command has exec'd another."""
+    try:
+        tracer = os.readlink(f'/proc/{p.pid}/exe')
+    except OSError:
+        return None
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and p.poll() is None:
+        try:
+            kids = Path(f'/proc/{p.pid}/task/{p.pid}/children').read_text().split()
+        except OSError:
+            kids = []
+        for k in kids:
+            try:
+                if os.readlink(f'/proc/{k}/exe') != tracer:
+                    return int(k)
+            except OSError:
+                pass
+        time.sleep(0.002)
+    return None
+
+
 class Proxy:
     def __init__(self, exe, root, conf):
         self.exe, self.root = exe, Path(root)
@@ -211,15 +236,7 @@ class Proxy:
         death = ['setpriv', '--pdeathsig', 'KILL']
         self.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', self.trace] +
                           death + [self.exe, '-c', self.cfg], stdout=self.out, stderr=self.out)
-        self.pid = None
-        end = time.monotonic() + 2
-        while self.pid is None and time.monotonic() < end and self.p.poll() is None:
-            try:
-                kids = Path(f'/proc/{self.p.pid}/task/{self.p.pid}/children').read_text().split()
-                self.pid = int(kids[0]) if kids else None
-            except OSError:
-                pass
-            time.sleep(0.002)
+        self.pid = traced_child(self.p)
         return self.p
 
     def stop(self, wait=8):
