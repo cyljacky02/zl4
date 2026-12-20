@@ -4,11 +4,11 @@
 # calling user without capabilities, each under a watchdog. Linux guest only;
 # needs passwordless sudo for `unshare -n`, plus strace, setpriv and flock.
 #
-#   bash bench/test/plan-wire.sh <zl4 binary> <new output dir> [label] [case...]
+#   bash test/wire/plan_wire.sh <zl4 binary> <new output dir> [label] [case...]
 #
 # Rows go to <dir>/rows.jsonl, identity to <dir>/identity.txt. Exit 1 if any
-# row is not a pass. Timing cases take the guest's timing lock exclusively;
-# the rest share it (docs: /tmp/explore-zl4-167/live.md).
+# row is not a pass. Timing cases take the guest's timing lock exclusively,
+# the rest share it; ZL4_TIMING_LOCK=none when the caller already holds it.
 set -euo pipefail
 bin=$(realpath "$1")
 out=$2
@@ -23,7 +23,7 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   strace -V | head -1
-  sha256sum "$bin" "$driver" "$here/plan-wire.sh"
+  sha256sum "$bin" "$driver" "$here/plan_wire.sh"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
@@ -34,7 +34,9 @@ fi
 fail=0
 for c in "${cases[@]}"; do
   case $c in rr_weights|deadline|deadline_default|health_rise|health_rise_default) mode=-x ;; *) mode=-s ;; esac
-  row=$(flock "$mode" -w 900 "$lock" sudo -n timeout 60s unshare -n bash -ec '
+  locked=(flock "$mode" -w 1200 "$lock")
+  [ "$lock" != none ] || locked=()
+  row=$("${locked[@]}" sudo -n timeout 60s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up

@@ -1,7 +1,7 @@
 """Process / Wire acceptance for #174: one run plan for `zl4 -t` and launch.
 
 One case per invocation, in a fresh loopback-only network namespace, as a
-non-root user (see plan-wire.sh). Every case prints one JSON row: the
+non-root user (see plan_wire.sh). Every case prints one JSON row: the
 identity of the binary and the booted kernel, what the peers observed, what
 the OS observed (bind syscalls under strace) and the verdict against the
 contract below. A failed precondition is an error row, never a pass.
