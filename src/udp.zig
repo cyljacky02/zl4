@@ -276,10 +276,17 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     w.stats.bytes_up.add(len);
 }
 
+/// Opens a session for a new flow, or refuses it and counts the refusal once
+/// under its bounded reason (`metrics.UdpRefusal`); the caller drops the
+/// datagram, also once (#188).
 fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
-    if (w.draining) return null;
+    if (w.draining) {
+        w.stats.udp_flows_refused.inc(.draining);
+        return null;
+    }
     const si = w.sessions.alloc() orelse {
         w.stats.conns_rejected.inc();
+        w.stats.udp_flows_refused.inc(.sessions);
         return null;
     };
     const s = w.sessions.at(si);
@@ -294,16 +301,25 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
     const bi = l.sel.pick(&w.rng, hash_key, upstream.NO_SERVER) orelse {
         w.sessions.free(si);
+        w.stats.udp_flows_refused.inc(.no_backend);
         return null;
     };
     s.backend = bi;
 
     const server = l.group.servers[bi];
-    const fd = sys.makeUpstreamSocket(server.addr.family, false, .{
+    // A socket the process or kernel cannot provide is the proxy's
+    // shortage: counted by reason, not logged per datagram, and the backend
+    // is not blamed. The flow's next datagram asks again.
+    const fd = sys.makeDatagramUpstream(server.addr.family, .{
         .sndbuf = l.cfg.sndbuf,
         .rcvbuf = l.cfg.rcvbuf,
-    }) catch {
+    }) catch |e| {
         w.sessions.free(si);
+        w.stats.udp_flows_refused.inc(switch (e) {
+            error.DescriptorsUnavailable => .descriptors,
+            error.MemoryUnavailable => .memory,
+            error.Sys => .socket,
+        });
         return null;
     };
     // A connected datagram socket gives us source filtering and a plain recv
@@ -321,8 +337,12 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
             // No source port or address left here: the proxy's shortage,
             // not the backend's, so no passive-health penalty. The flow's
             // next datagram asks again.
-            error.SourceUnavailable => w.stats.udp_source_unavailable.inc(),
+            error.SourceUnavailable => {
+                w.stats.udp_source_unavailable.inc();
+                w.stats.udp_flows_refused.inc(.source);
+            },
             error.Sys => {
+                w.stats.udp_flows_refused.inc(.connect);
                 w.stats.connect_failed.inc();
                 l.group.reportFailure(bi);
             },

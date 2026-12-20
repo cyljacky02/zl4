@@ -31,6 +31,44 @@ pub const Counter = struct {
     }
 };
 
+/// Why a new UDP flow was refused before it had a session: one bounded label
+/// per cause, so the series never grows with traffic (#188). Every refusal is
+/// one datagram, also in `udp_dropped`; the reasons are disjoint, and a
+/// datagram shed for any other cause (malformed, oversized, backlogged) is
+/// not a refusal.
+pub const UdpRefusal = enum {
+    /// The worker is draining and admits no new flow.
+    draining,
+    /// No backend was eligible for a new assignment.
+    no_backend,
+    /// The worker's session table was full; also in `conns_rejected`.
+    sessions,
+    /// No descriptor for the upstream socket: the process's limit (EMFILE)
+    /// or the system's (ENFILE).
+    descriptors,
+    /// The kernel had no memory for the upstream socket (ENOBUFS, ENOMEM).
+    memory,
+    /// The upstream socket could not be created for another reason.
+    socket,
+    /// No local source port or address for the upstream connect; the same
+    /// events as `udp_source_unavailable`, which stays for #168's readers.
+    source,
+    /// The upstream connect failed for another reason: the one refusal that
+    /// is the backend's, also in `connect_failed` and its passive health.
+    connect,
+};
+
+pub const UdpRefusals = struct {
+    counts: [@typeInfo(UdpRefusal).@"enum".field_names.len]Counter = @splat(.{}),
+
+    pub inline fn inc(self: *UdpRefusals, reason: UdpRefusal) void {
+        self.counts[@intFromEnum(reason)].inc();
+    }
+    pub inline fn get(self: *const UdpRefusals, reason: UdpRefusal) u64 {
+        return self.counts[@intFromEnum(reason)].get();
+    }
+};
+
 pub const Gauge = struct {
     raw: i64 = 0,
 
@@ -120,6 +158,9 @@ pub const Stats = struct {
     /// `connect_failed` nor the backend's passive health moves, and no
     /// session is opened: the flow's next datagram asks again (#168).
     udp_source_unavailable: Counter = .{},
+    /// New UDP flows refused before a session existed, by bounded reason
+    /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.
+    udp_flows_refused: UdpRefusals = .{},
     udp_packets_up: Counter = .{},
     udp_packets_down: Counter = .{},
     udp_dropped: Counter = .{},
@@ -273,12 +314,12 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 43 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 488 bytes, and the evidence-only slot-use
-    // mask 8 more when compiled in. The count is by hand because the struct
+    // 43 scalar counter/gauge fields, the histogram's 18 counter words and
+    // the 8 refusal reasons — this pad excluded — occupy 552 bytes, and the
+    // evidence-only slot-use mask 8 more when compiled in. The count is by hand because the struct
     // cannot introspect itself mid-definition; the size tests below are the
     // guard against a missed update.
-    _pad: [(64 - ((61 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((69 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
@@ -416,6 +457,12 @@ fn logZcSendSizeHistogramTo(reg: *const Registry, fd: sys.fd_t) void {
     _ = emitZcSendSizeHistogram(reg, &out);
 }
 
+fn refusalTotal(reg: *const Registry, reason: UdpRefusal) u128 {
+    var total: u128 = 0;
+    for (reg.workers) |*w| total += w.udp_flows_refused.get(reason);
+    return total;
+}
+
 /// Render the Prometheus text exposition into `buf`.
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
@@ -432,6 +479,12 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
+    n += (std.mem.print(buf[n..], "# TYPE zl4_udp_flows_refused counter\n", .{}) catch return buf[0..n]).len;
+    inline for (comptime std.enums.values(UdpRefusal)) |reason| {
+        n += (std.mem.print(buf[n..], "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}\n", .{
+            @tagName(reason), refusalTotal(reg, reason),
+        }) catch return buf[0..n]).len;
+    }
     if (SLOT_USED_MASK) {
         n += (std.mem.print(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
             slotUsedMask(reg),
@@ -471,6 +524,12 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
     }
     logZcSendSizeHistogramTo(reg, fd);
+    sys.infoTo(fd, "# TYPE zl4_udp_flows_refused counter", .{});
+    inline for (comptime std.enums.values(UdpRefusal)) |reason| {
+        sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
+            @tagName(reason), refusalTotal(reg, reason),
+        });
+    }
     if (SLOT_USED_MASK) {
         sys.infoTo(fd, "# TYPE zl4_zc_slot_used_mask gauge", .{});
         sys.infoTo(fd, "zl4_zc_slot_used_mask {d}", .{slotUsedMask(reg)});
@@ -576,7 +635,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 512) @compileError("Stats is no longer eight cache lines");
+        if (@sizeOf(Stats) != 576) @compileError("Stats is no longer nine cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
@@ -791,4 +850,24 @@ fn testClient(sa: *const linux.sockaddr.in) !sys.fd_t {
     errdefer sys.closeFd(fd);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(fd, sa, @sizeOf(linux.sockaddr.in))));
     return fd;
+}
+
+test "UDP flow refusals render one bounded series per reason" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].udp_flows_refused.inc(.descriptors);
+    workers[1].udp_flows_refused.inc(.descriptors);
+    workers[1].udp_flows_refused.inc(.source);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"descriptors\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"source\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"draining\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"connect\"} 0\n") != null);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "zl4_udp_flows_refused{")) lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), lines);
 }

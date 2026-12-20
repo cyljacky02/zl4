@@ -799,6 +799,29 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     return fd;
 }
 
+pub const FlowSocketError = error{
+    /// No descriptor: the process's limit (EMFILE) or the system's (ENFILE).
+    DescriptorsUnavailable,
+    /// No kernel memory for the socket (ENOBUFS, ENOMEM).
+    MemoryUnavailable,
+} || Error;
+
+/// A UDP flow's upstream socket. The local shortages are returned, not
+/// logged: the caller counts them, and they can recur once per datagram for
+/// as long as the shortage lasts (#188). Any other failure is logged.
+pub fn makeDatagramUpstream(family: u16, opts: UpstreamOpts) FlowSocketError!fd_t {
+    const rc = linux.socket(family, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    const fd: fd_t = switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .MFILE, .NFILE => return error.DescriptorsUnavailable,
+        .NOBUFS, .NOMEM => return error.MemoryUnavailable,
+        else => return fail("socket", rc),
+    };
+    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    return fd;
+}
+
 pub fn eventFd() Error!fd_t {
     return checkFd("eventfd", linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
 }
