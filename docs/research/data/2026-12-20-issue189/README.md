@@ -75,5 +75,7 @@ Process / Wire on two mutant release builds (`wire-mut-*.jsonl`, 5 rounds of idl
 
 - The `RunEnd.unsettled` path on the **shipping** binary is shown by the dispatch test and by the mutant above, not by an unmodified binary: no external control found withholds one completion while enters succeed.
 - A worker blocked inside a held `io_uring_enter` (a supervisor that never answers) cannot reach its own bound; bounding the stop independently of a wedged worker is #191.
+- The `drain_timeout` + 2 s grace (`retire_grace_ms`) is worker-local: it applies only to a worker that observes the stop and returns from its system calls. It is not a process-wide stop bound (#191). The 2 s value is a candidate for owner review; this record does not set it as policy or amend an ADR.
+- Integration recheck after merging this branch (`99b1b9d`, `src/` identical to `34b68f8`), floor only, 3 rounds: `merged-99b1b9d-r3.jsonl`.
 - Health and metrics threads, active-stream TCP drains and a real zl4 successor are not exercised (#190, #191). TCP listeners have no socket-table witness after `shutdown`.
 - One arm64 guest per kernel; not release qualification (#192).

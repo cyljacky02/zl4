@@ -6,7 +6,8 @@ name: release
 # archive, kept as a workflow artifact, and no release.
 #
 # A release ships only what is tested (ADR-0027: supported means tested):
-# - test.yml's six lanes must pass on the commit first;
+# - test.yml's six lanes must pass on the commit, and the two pinned
+#   guests must supply Process / Wire evidence of this exact binary;
 # - the binary is x86_64-linux, the one architecture test.yml runs, built for
 #   the baseline x86_64 CPU rather than the runner's, so it runs on any
 #   x86_64 host;
@@ -26,15 +27,14 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  test:
-    uses: ./.github/workflows/test.yml
-
-  release:
-    needs: test
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      notes: ${{ steps.meta.outputs.notes }}
+      name: ${{ steps.meta.outputs.name }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -64,10 +64,11 @@ jobs:
             echo "::error::$notes is missing"
             exit 1
           fi
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
           {
             echo "version=$version"
             echo "notes=$notes"
-            echo "commit=$(git rev-parse --short=12 HEAD)"
+            echo "commit=${GITHUB_SHA:0:12}"
             echo "name=zl4-$version-x86_64-linux"
           } >> "$GITHUB_OUTPUT"
 
@@ -119,29 +120,56 @@ jobs:
           fi
           echo "$got"
 
-      # Reproducible from the commit: fixed entry order, owner, modes and
-      # mtime (the commit's), and no name or timestamp in the gzip header.
-      - name: Archive
-        shell: bash
-        env:
-          NAME: ${{ steps.meta.outputs.name }}
-          NOTES: ${{ steps.meta.outputs.notes }}
+      - name: Identify the candidate once, before transport
+        id: digest
         run: |
-          set -euo pipefail
-          mkdir -p "dist/$NAME"
-          install -m 0755 zig-out/bin/zl4 "dist/$NAME/zl4"
-          install -m 0644 LICENSE zl4.conf.example README.md "dist/$NAME/"
-          install -m 0644 "$NOTES" "dist/$NAME/RELEASE-NOTES.md"
-          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
-            --mtime="@$(git log -1 --format=%ct)" -cf - "$NAME" \
-            | gzip -9n > "dist/$NAME.tar.gz"
-          (cd dist && sha256sum "$NAME.tar.gz" > SHA256SUMS)
-          tar -tvzf "dist/$NAME.tar.gz"
-          cat dist/SHA256SUMS
+          digest=$(sha256sum zig-out/bin/zl4)
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.name }}
+          name: candidate-${{ github.run_attempt }}
+          path: zig-out/bin/zl4
+          if-no-files-found: error
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test.yml
+    with:
+      candidate_sha256: ${{ needs.build.outputs.sha256 }}
+
+  release:
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: zig-out/bin
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wire-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/evidence
+          merge-multiple: true
+
+      # Do not rebuild here. The gate reads the actual bytes about to ship,
+      # and every raw attempt from this run, before creating any archive.
+      - name: Archive
+        shell: bash
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          NOTES: ${{ needs.build.outputs.notes }}
+          VERSION: ${{ needs.build.outputs.version }}
+          CANDIDATE_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: bash .github/archive-release.sh "$RUNNER_TEMP/evidence"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}
           path: |
             dist/*.tar.gz
             dist/SHA256SUMS
@@ -159,9 +187,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          NOTES: ${{ steps.meta.outputs.notes }}
-          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          NOTES: ${{ needs.build.outputs.notes }}
+          NAME: ${{ needs.build.outputs.name }}
         run: |
           bash .github/release-draft.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$VERSION" "$NOTES" \
             "dist/$NAME.tar.gz" dist/SHA256SUMS

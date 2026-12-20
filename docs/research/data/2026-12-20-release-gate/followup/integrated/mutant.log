@@ -1,0 +1,17 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+9cdda29de8eebc21eed89fcba14f8e74f74f2dd7
+862b485a07bb3a32cfc44762930e900f1d083cef43735da540f9d998a331379e  ../integ-out/mutant/bin/zl4
+udp/exact-recipient attempt 1: FAIL altered-payload
+tcp/bytes-and-eof attempt 1: PASS
+udp/established-under-port-exhaustion attempt 1: FAIL altered-payload
+control/planted-wrong-recipient attempt 1: FAIL wrong-recipient
+control/planted-altered-payload attempt 1: FAIL altered-payload
+control/planted-missing-pressure attempt 1: FAIL missing-pressure
+control/planted-absent-workload attempt 1: FAIL absent-workload
+wire-lane exit=0
+::error::6.12.115 control/planted-missing-pressure attempt 1: observations do not establish FAIL missing-pressure
+::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient
+::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS
+::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS
+gate exit=1

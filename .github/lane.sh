@@ -6,11 +6,12 @@
 #
 # The guest is a copy-on-write snapshot of this runner: the checkout, the
 # toolchain and everything else are as they are here, and what the guest
-# writes is discarded, except in the Zig cache, which it shares read-write.
+# writes is discarded, except in the shared Zig cache or, for --wire only,
+# a fresh attempt directory. Only the latter's namespace setup runs as root.
 # Zig's native target is the running kernel's version and CPU, so a lane
 # compiles its own binaries; the shared cache keeps them for its later
-# steps and for the runner's kernel to rerun. The command runs as the
-# runner's user, never root, so memlock accounting matches the runner lane.
+# steps and for the runner's kernel to rerun. Tests and the proxy run as the
+# runner's user, so memlock accounting matches the runner lane.
 # Its output streams back with stderr folded into stdout, in order, and its
 # exit status is this script's; a guest that dies first exits 255.
 #
@@ -19,22 +20,37 @@ set -euo pipefail
 
 kernel=${LANE_KERNEL:?LANE_KERNEL must be runner or a kernel version}
 if [ "$kernel" = runner ]; then
+  [[ ${1-} != --wire ]] || { echo '::error::wire setup requires a disposable guest'; exit 1; }
   echo "# lane kernel: $(uname -r) (runner)"
   exec "$@"
 fi
 
+guest_user=$(id -un)
+[[ $(id -u) != 0 ]] || { echo '::error::start guests as an unprivileged user'; exit 1; }
 shared=()
-for dir in "${ZIG_LOCAL_CACHE_DIR-}" "${ZIG_GLOBAL_CACHE_DIR-}"; do
-  if [ -n "$dir" ] && [[ " ${shared[*]-} " != *" --rwdir=$dir "* ]]; then
-    mkdir -p "$dir"
-    shared+=("--rwdir=$dir")
-  fi
-done
+if [[ ${1-} == --wire ]]; then
+  # virtme-ng may not have guest sudo. Only this fixed namespace setup
+  # starts as guest root. Do not share writable Zig caches with it.
+  [[ $# == 2 && $2 =~ ^[0-9a-f]{40}$ ]]
+  mkdir "${RUNNER_TEMP:?}/wire"
+  mkdir "$RUNNER_TEMP/wire/$kernel"
+  shared=("--rwdir=$RUNNER_TEMP/wire")
+  guest_user=root
+  set -- bash .github/wire-lane.sh .github/release-evidence.tsv "$RUNNER_TEMP/candidate/zl4" \
+    "$2" "$kernel" "$RUNNER_TEMP/wire" "$(id -u)" "$(id -g)"
+else
+  for dir in "${ZIG_LOCAL_CACHE_DIR-}" "${ZIG_GLOBAL_CACHE_DIR-}"; do
+    if [ -n "$dir" ] && [[ " ${shared[*]-} " != *" --rwdir=$dir "* ]]; then
+      mkdir -p "$dir"
+      shared+=("--rwdir=$dir")
+    fi
+  done
+fi
 
 script=$(mktemp "${RUNNER_TEMP:?}/lane.XXXXXX")
 trap 'rm -f "$script"' EXIT
 {
-  echo 'exec 2>&1'
+  echo 'set -e; exec 2>&1'
   # The guest starts from a clean login environment; carry over what the
   # command needs to find the toolchain and the shared Zig cache.
   for name in PATH ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR RUNNER_TEMP LANE_KERNEL; do
@@ -42,7 +58,9 @@ trap 'rm -f "$script"' EXIT
   done
   printf 'cd %q\n' "$PWD"
   printf 'case $(uname -r) in %q-*) ;; *) echo "lane: booted $(uname -r), not %q"; exit 97 ;; esac\n' "$kernel" "$kernel"
-  echo '[ "$(id -u)" != 0 ] || { echo "lane: guest command runs as root"; exit 98; }'
+  if [[ $guest_user != root ]]; then
+    echo '[ "$(id -u)" != 0 ] || { echo "lane: guest command runs as root"; exit 98; }'
+  fi
   echo 'echo "# lane kernel: $(uname -r) (virtme-ng guest, $(nproc) CPUs)"'
   printf 'exec'
   printf ' %q' "$@"
@@ -50,5 +68,5 @@ trap 'rm -f "$script"' EXIT
 } > "$script"
 
 # Not exec: the trap removes the script once the guest is gone.
-vng --run "v$kernel" --user "$(id -un)" --cpus "$(nproc)" \
+vng --run "v$kernel" --user "$guest_user" --cpus "$(nproc)" \
   --memory "${LANE_MEMORY:-4G}" "${shared[@]}" -- bash "$script"
