@@ -1,0 +1,31 @@
+cd947702fe625c1ca0ab8040e9733ab35976316337875ff484feb9274ce20c33  tree/src/udp.zig
+8d3a9a8a06ab4441d52f97da8547627c966010f7e5a518185a428c705596a597  tree/test/wire/udp_retention.py
+Sun Dec 20 23:57:16 CST 2026
+6.18.68-061868-generic
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product D burst --label smoke-D-burst
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product D stream --label smoke-D-stream
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product T burst --label smoke-T-burst
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product Td burst --label smoke-Td-burst
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-detach X burst --label smoke-X-burst
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product T0 burst --label smoke-T0-burst
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product B stream --label smoke-B-stream
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product Dd stream --label smoke-Dd-stream
+label          verdict  useful  late absent    uIPB lastIPB  pUDPms  pTCPms     mem cpu_us notes
+smoke-D-burst  FAIL        145     1    214  159132           1.751   1.682  533504  55.56 proxy exit 1
+smoke-D-stream PASS        277    98    225  317407  146741   0.936   1.056  533504   50.0 
+smoke-T-burst  FAIL        142     0    218  154903           1.216   1.306  524288  55.56 proxy exit 1
+smoke-Td-burst FAIL         81     0    279   67273           1.442   1.208  360448  27.78 useful-by-deadline 67273 IP bytes < 76800; proxy exit 1
+smoke-X-burst  FAIL        128   129    103  156595           1.436   1.781  533504 111.11 proxy exit 1
+smoke-T0-burst FAIL        132   198     30  163686         1378.724   1.465  524288  83.33 protected udp: 1 late, 0 missing, 0 stray (max 1378.724 ms)
+smoke-B-stream FAIL        280   270     50  366886   59852 900.802   2.142  688128  83.33 protected udp: 1 late, 0 missing, 0 stray (max 900.802 ms); useful-by-deadline 59852 IP bytes < 76800; proxy exit 1
+smoke-Dd-stream PASS        329    75    196  321269  156318   1.459   1.278  533504  83.33 
+
+arm D: 1/2 rows pass -> does not qualify
+arm T: 0/1 rows pass -> does not qualify
+arm Td: 0/1 rows pass -> does not qualify
+arm X: 0/1 rows pass -> does not qualify
+arm T0: 0/1 rows pass -> does not qualify
+arm B: 0/1 rows pass -> does not qualify
+arm Dd: 1/1 rows pass -> qualifies
+Sun Dec 20 23:58:42 CST 2026
