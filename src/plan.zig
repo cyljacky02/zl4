@@ -23,6 +23,15 @@
 //! `recovery pinned`, which is what zl4 did before cells existed. Nothing
 //! enforces a per-cell limit yet, so the report says which resources every
 //! cell still shares.
+//!
+//! Control minimum (#171). `min_checks N` with `protect control` funds a
+//! cell's health checks: the start acquires N check slots per address
+//! family its checks use (`control.zig`), each a held socket with its own
+//! descriptor and TCP source port. The plan refuses a minimum that funds
+//! nothing, one smaller than the cell's checked listeners (each keeps a
+//! slot), and minima that with every unfunded checked listener's own slot
+//! exceed the checker's 256 checks in flight. Acquisition, not the plan,
+//! says what is held.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -31,6 +40,8 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const wrk = @import("worker.zig");
 const udp = @import("udp.zig");
+const health = @import("health.zig");
+const control = @import("control.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -146,6 +157,16 @@ pub const Plan = struct {
         sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: this build reserves and enforces no per-cell limit", .{
             c.name, if (c.max_flows) |m| std.mem.print(&mb, "{d}", .{m}) catch "?" else "none", c.min_flows,
         });
+        if (c.min_checks > 0) {
+            const fams = control.familiesOf(cfg, index);
+            sys.info("cell {s} control: min_checks={d} for each address family its checks use ({s}{s}{s}), {d} check slots in all; funded only by what the start acquires: each slot is a socket held for the run, one descriptor and one TCP source port that only this cell's checks use; a funded check ends with a reset, so its port is never left in TIME_WAIT", .{
+                c.name,                                       c.min_checks,
+                if (fams & 1 != 0) "ipv4" else "",            if (fams == 3) "," else "",
+                if (fams & 2 != 0) "ipv6" else "",            @as(u64, c.min_checks) * @popCount(fams),
+            });
+        } else if (c.protect.control) {
+            sys.info("cell {s} control: protect control without min_checks funds nothing: its checks take free descriptors and source ports like any other socket", .{c.name});
+        }
         if (c.deadline_ms != null or c.burst != null or c.link_rate != null) {
             var db: [24]u8 = undefined;
             var bb: [24]u8 = undefined;
@@ -185,9 +206,10 @@ pub const Plan = struct {
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s}; before stats and probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved", .{
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; before stats and unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
             a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
             free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,
+            a.control_slots,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
             sys.warn("resources acquired: the descriptor limit allows at most {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
@@ -293,6 +315,9 @@ pub const Acquired = struct {
     descriptors_in_use: ?u64,
     /// `net.ipv4.ip_local_port_range`; null when it cannot be read.
     source_ports: ?sys.PortRange,
+    /// Check slots the funded cells hold (#171): a descriptor and a TCP
+    /// source port each, in the snapshot above.
+    control_slots: u64 = 0,
 
     pub const Bounds = struct {
         descriptors_free: ?u64,
@@ -427,6 +452,7 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         if (!cellRequestsHold(c)) ok = false;
         minima += c.min_flows;
     }
+    if (!controlFunded(cfg, declared, twice)) ok = false;
     if (minima > cfg.max_conns) {
         sys.err("the cells ask to keep room for {d} flows in all (min_flows), more than max_conns {d} lets the process hold at once: those minima cannot all be met", .{ minima, cfg.max_conns });
         ok = false;
@@ -437,6 +463,43 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         @memcpy(all[0..declared.len], declared);
         all[declared.len] = .{ .name = implicit_cell, .implicit = true };
         cfg.cells = all;
+    }
+    return ok;
+}
+
+/// The cells' Control minima against their listeners and the checker; logs
+/// why not. Run before the implicit cell exists, so a listener with
+/// `cell_index == declared.len` is in it, and it funds nothing.
+fn controlFunded(cfg: *const config.Config, declared: []const config.Cell, twice: []const bool) bool {
+    var ok = true;
+    var funded: u64 = 0;
+    var unfunded: u64 = 0;
+    for (cfg.listeners) |*l| {
+        if (!l.health.enabled) continue;
+        if (l.cell_index >= declared.len or declared[l.cell_index].min_checks == 0) unfunded += 1;
+    }
+    for (declared, twice, 0..) |*c, dup, i| {
+        if (dup or c.min_checks == 0) continue;
+        if (!c.protect.control) {
+            sys.err("cell {s}: min_checks funds the cell's health checks, which it does not protect: add `protect control`, or remove min_checks", .{c.name});
+            ok = false;
+        }
+        var checked: u32 = 0;
+        for (cfg.listeners) |*l| {
+            if (l.cell_index == i and l.health.enabled) checked += 1;
+        }
+        if (checked == 0) {
+            sys.err("cell {s}: min_checks {d} funds health checks, but no listener of the cell has `health on`: the slots would check nothing", .{ c.name, c.min_checks });
+            ok = false;
+        } else if (c.min_checks < checked) {
+            sys.err("cell {s}: min_checks {d} is fewer than its {d} checked listeners: each keeps one of the cell's check slots, so no listener queues behind another", .{ c.name, c.min_checks, checked });
+            ok = false;
+        }
+        funded += @as(u64, c.min_checks) * @popCount(control.familiesOf(cfg, @intCast(i)));
+    }
+    if (funded + unfunded > health.MAX_IN_FLIGHT) {
+        sys.err("the cells fund {d} check slots in all (min_checks per address family), and {d} unfunded checked listeners keep one check each: more than the {d} checks the health checker keeps in flight", .{ funded, unfunded, health.MAX_IN_FLIGHT });
+        ok = false;
     }
     return ok;
 }
@@ -882,4 +945,75 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
     try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
+}
+
+// Control minimum (#171), through `config.parse`, `compile` and the
+// acquisition startup makes from the same plan.
+
+test "a Control minimum must fund protected checks that the checker can keep in flight" {
+    for ([_][]const u8{
+        // funds checks the cell does not protect
+        "cell c { min_checks 2 }\nlisten udp :53 { cell c health on server 10.0.0.1:1 server 10.0.0.2:1 }",
+        // no listener of the cell is checked
+        "cell c { protect control min_checks 2 }\nlisten udp :53 { cell c server 10.0.0.1:1 }",
+        // fewer slots than checked listeners, each of which keeps one
+        "cell c { protect control min_checks 1 }\nlisten udp :53 { cell c health on server 10.0.0.1:1 }\nlisten udp :54 { cell c health on server 10.0.0.1:2 }",
+        // 2 families x 128 slots and one unfunded checked listener: 257 > 256
+        "cell c { protect control min_checks 128 }\nlisten udp :53 { cell c health on server 10.0.0.1:1 server [2001:db8::1]:1 }\nlisten tcp :80 { health on server 10.0.0.1:1 }",
+    }) |text| expectRefused(text) catch |e| {
+        std.debug.print("not refused:\n{s}\n", .{text});
+        return e;
+    };
+    // At the edge: 2 x 127 slots and two unfunded checked listeners are 256.
+    var edge = try compileText("cell c { protect control min_checks 127 }\nlisten udp :53 { cell c health on server 10.0.0.1:1 server [2001:db8::1]:1 }\nlisten tcp :80 { health on server 10.0.0.1:1 }\nlisten tcp :81 { health on server 10.0.0.1:1 }", four_cpus);
+    edge.deinit();
+    // `protect control` alone stays a request that funds nothing.
+    var bare = try compileText("cell c { protect control }\nlisten udp :53 { cell c health on server 10.0.0.1:1 }", four_cpus);
+    defer bare.deinit();
+    try testing.expectEqual(@as(u32, 0), bare.cells[0].min_checks);
+}
+
+test "what a funded cell declares is acquired as held sockets that nothing else can bind" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = try compileText("cell c { protect control min_checks 2 }\nlisten udp 127.0.0.1:53 { cell c health on server 127.0.0.1:1 server 127.0.0.1:2 }\nlisten tcp 127.0.0.1:80 { health on server 127.0.0.1:3 }", four_cpus);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var held = try control.Control.acquire(arena.allocator(), &cfg);
+    // One pool, for the funded cell's IPv4 checks; the implicit cell has none.
+    try testing.expectEqual(@as(usize, 1), held.pools.len);
+    const pool = &held.pools[0];
+    try testing.expectEqualStrings("c", pool.cell_name);
+    try testing.expectEqual(@as(u32, 2), pool.requested());
+    try testing.expectEqual(@as(u32, 2), pool.acquired.load(.monotonic));
+    try testing.expectEqual(upstream.Unissued.none, pool.unavailableReason());
+    try testing.expectEqual(@as(u64, 2), held.held());
+    // Each slot is a socket bound to a port of its own, and no other socket
+    // can bind that port, with SO_REUSEADDR or without.
+    try testing.expect(pool.slots[0].port != pool.slots[1].port);
+    for (pool.slots) |slot| {
+        try testing.expectEqual(slot.port, (try sys.localAddr(slot.fd)).port);
+        for ([_]i32{ 0, 1 }) |reuse| {
+            const other = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            defer sys.closeFd(other);
+            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, reuse);
+            try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = slot.port }));
+        }
+    }
+    // Granted and returned balance, and a returned slot keeps its port.
+    const k = pool.take().?;
+    const port = pool.slots[k].port;
+    try testing.expectEqual(@as(u32, 1), pool.in_use.load(.monotonic));
+    pool.give(k);
+    try testing.expectEqual(pool.granted.load(.monotonic), pool.returned.load(.monotonic));
+    try testing.expectEqual(port, (try sys.localAddr(pool.slots[k].fd)).port);
+    // Closing returns the ports to the namespace.
+    const ports = [2]u16{ pool.slots[0].port, pool.slots[1].port };
+    held.close();
+    try testing.expectEqual(@as(u32, 0), pool.acquired.load(.monotonic));
+    for (ports) |p| {
+        const again = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        defer sys.closeFd(again);
+        try sys.bind(again, .{ .family = linux.AF.INET, .port = p });
+    }
 }

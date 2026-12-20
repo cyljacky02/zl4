@@ -83,6 +83,12 @@ pub const Cell = struct {
     max_flows: ?u32 = null,
     /// Flows the cell asks to keep room for.
     min_flows: u32 = 0,
+    /// The cell's Control minimum (#171): health checks it keeps funded at
+    /// once, per address family its checks use. Each is a socket held from
+    /// the start, a descriptor and a TCP source port that only this cell's
+    /// checks use. 0 funds nothing: checks then take what is free, as
+    /// before. Needs `protect control`.
+    min_checks: u32 = 0,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -525,6 +531,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_flows")) {
             c.min_flows = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "min_checks")) {
+            c.min_checks = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = std.math.cast(u32, try parseDuration(val)) orelse return error.BadValue;
         } else if (std.mem.eql(u8, tok, "burst")) {

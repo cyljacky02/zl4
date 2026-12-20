@@ -13,6 +13,7 @@ const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
+const control = @import("control.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
@@ -212,8 +213,9 @@ fn summarise(run_plan: plan.Plan) void {
 
 /// What a start got, beside what the workers report: the descriptor limit
 /// and table, and the namespace's automatic port range, before auxiliaries.
-fn acquired(got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64) plan.Acquired {
     return .{
+        .control_slots = control_slots,
         .workers_running = got.running,
         .tcp_slots = got.tcp_slots,
         .udp_slots = got.udp_slots,
@@ -291,6 +293,13 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         shared.borrowed = borrowed;
     }
 
+    // --- control capacity (#171) --------------------------------------------
+    // The check slots funded cells declared, held from here to the stop:
+    // before any worker runs, so Data has not taken what is free. What
+    // cannot be held now is said, and the checker asks for it again.
+    var held_control = try control.Control.acquire(gpa, cfg);
+    defer held_control.close();
+
     // --- signals ------------------------------------------------------------
     // Before any thread exists, and before any listener is bound: a start
     // that could not be stopped again is refused here (`StopSignals`).
@@ -313,7 +322,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         inherited.release();
         return e;
     };
-    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile));
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held()));
     // Each worker took its own reference to every borrowed socket while it
     // was prepared, before staging; a staged worker holds that reference
     // until it is activated or abandoned. The run's own descriptors would otherwise keep a
@@ -322,14 +331,14 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
-    var checker = health.Checker{ .shared = &shared };
+    var checker = health.Checker{ .shared = &shared, .control = &held_control };
     const health_thread = std.Thread.spawn(
         .{ .stack_size = 256 * 1024 },
         health.Checker.run,
         .{&checker},
     ) catch null;
 
-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .cells = cells, .groups = shared.groups };
+    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .cells = cells, .groups = shared.groups, .control = held_control.pools };
     var stats_server = metrics.Server{
         .reg = &registry,
         .addr = cfg.stats orelse .{},
@@ -612,6 +621,7 @@ fn claimsAfterRaisingTheLimit() !void {
 comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
+    _ = @import("control.zig");
     _ = @import("claim.zig");
     _ = @import("inherit.zig");
     _ = @import("pool.zig");

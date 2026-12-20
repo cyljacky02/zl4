@@ -9,6 +9,7 @@ const sys = @import("sys.zig");
 const linux = sys.linux;
 const build_options = @import("build_options");
 const upstream = @import("upstream.zig");
+const control = @import("control.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
 /// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
@@ -450,13 +451,15 @@ pub const Registry = struct {
     cells: []const ListenerCell = &.{},
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
+    /// The funded cells' check slots (#171), one pool per cell and family.
+    control: []const control.Pool = &.{},
 
     /// Reserve 32 KiB for aggregate series and TYPE lines, then size all
     /// configuration-dependent families independently. A worker sample is
     /// at most 60 bytes (four-digit id and signed 64-bit value); a cell
     /// sample at most 181 (64 bytes each for listener and cell).
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
+        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
             if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
@@ -478,6 +481,8 @@ pub const ListenerCell = struct {
 const HEALTH_BYTES_PER_SERVER = 2048;
 /// Five per-listener series of at most ~140 bytes each.
 const HEALTH_BYTES_PER_LISTENER = 1024;
+/// Eleven series of at most ~150 bytes each (a 64-byte cell name).
+const CONTROL_BYTES_PER_POOL = 2048;
 
 const Field = struct {
     name: []const u8,
@@ -686,6 +691,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     }
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
+    n += renderControl(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -806,6 +812,48 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
                 .turn_wait_max_ms => g.health_turn_wait_max_ms.load(.monotonic),
             };
             if (!out.line("zl4_health_{s}{{listener=\"{s}\"}} {d}", .{ @tagName(series), g.label(), v })) return null;
+        }
+    }
+    return out.buffer.n;
+}
+
+/// What each funded cell's check slots are doing (#171), per cell and
+/// address family, absent when no cell funds its checks:
+///
+///   zl4_control_slots           state="requested|acquired|in_use"
+///   zl4_control_unavailable     reason="none" when every requested slot is
+///                               held, else why the rest are not
+///   zl4_control_granted         checks started on a held slot
+///   zl4_control_returned        slots given back when their check settled,
+///                               was abandoned at stop or failed to start;
+///                               granted - returned is in_use
+///   zl4_control_acquire_refused attempts to hold a slot refused, by reason
+fn renderControl(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (reg.control.len == 0) return 0;
+    if (!out.line("# TYPE zl4_control_slots gauge", .{})) return null;
+    for (reg.control) |*p| {
+        const fam = @tagName(p.family);
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"requested\"}} {d}", .{ p.cell_name, fam, p.requested() })) return null;
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"acquired\"}} {d}", .{ p.cell_name, fam, p.acquired.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"in_use\"}} {d}", .{ p.cell_name, fam, p.in_use.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_unavailable gauge", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_unavailable{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} 1", .{ p.cell_name, @tagName(p.family), @tagName(p.unavailableReason()) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_granted counter", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_granted{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.granted.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_returned counter", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_returned{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.returned.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_acquire_refused counter", .{})) return null;
+    for (reg.control) |*p| {
+        for (upstream.Unissued.reasons, 0..) |r, k| {
+            if (!out.line("zl4_control_acquire_refused{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
         }
     }
     return out.buffer.n;
