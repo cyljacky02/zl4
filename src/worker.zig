@@ -177,7 +177,7 @@ pub const Listener = struct {
     /// owner-allocated Worker record, this mapping survives fatal retention.
     wake_buf: u64 = 0,
     /// The drain retired this arm while it was in flight, and the ring
-    /// refused the cancel: the next tick asks again (`retryRefused`).
+    /// refused the cancel: the next lap asks again (`retryRefused`).
     cancel_owed: bool = false,
     sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
@@ -287,7 +287,7 @@ pub const Worker = struct {
     tick_armed: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
     wake_armed: bool = false,
-    /// The drain's cancel of the wake read was refused; the tick asks again.
+    /// The drain's cancel of the wake read was refused; the next lap asks again.
     wake_cancel_owed: bool = false,
     /// Cancels, connect deadlines and credit-turn no-ops submitted whose
     /// completions have not arrived. None is an object reference, but the
@@ -314,7 +314,7 @@ pub const Worker = struct {
     napi_ids_n: u8 = 0,
     napi_ids_warned: bool = false,
     /// Some connection or session holds a submission the ring refused; the
-    /// next tick retries them (`retryRefused`).
+    /// next tick retries them, or while draining the next lap (`retryRefused`).
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
@@ -1018,17 +1018,26 @@ pub const Worker = struct {
     }
 
     /// When a draining worker must act whether or not anything completes:
-    /// its drain deadline while that is ahead, and its abandonment bound.
-    /// The tick is only a cadence, and may be longer than the grace.
+    /// at once while a refused submission is owed (`settle` asks again each
+    /// lap, at the 1 ms recovery cadence), its drain deadline, and its
+    /// abandonment bound. The tick is only a cadence, and may be longer than
+    /// the grace.
     fn drainWakeAt(self: *const Worker) u64 {
         const now = sys.nowMs();
-        if (self.drain_deadline > now and self.drain_deadline < self.abandon_at) return self.drain_deadline;
+        if (self.retry_due) return @min(now + 1, self.abandon_at);
+        // A deadline already passed is still due while there is something
+        // left to close: `settle` has not acted on it yet (a zero
+        // `drain_timeout`, or a lap that ran late), and `forceClose` moves it
+        // on, so this does not spin. With nothing left, it is not.
+        const due = self.drain_deadline > now or self.conns.live != 0 or self.sessions.live != 0;
+        if (due and self.drain_deadline < self.abandon_at) return self.drain_deadline;
         return self.abandon_at;
     }
 
     /// `submit_and_wait(1)`, but the wait ends by `at_ms` (a relative timeout
-    /// passed with the enter, IORING_ENTER_EXT_ARG, Linux 5.11): no entry is
-    /// queued for it, so nothing new is left for the kernel to complete.
+    /// passed with the enter, IORING_ENTER_EXT_ARG, Linux 5.11, a core kernel
+    /// feature `kernel.check` requires): no entry is queued for it, so
+    /// nothing new is left for the kernel to complete.
     fn submitAndWaitUntil(self: *Worker, at_ms: u64) !u32 {
         const now = sys.nowMs();
         const ms = if (at_ms > now) at_ms - now else 0;
@@ -1218,9 +1227,9 @@ pub const Worker = struct {
     /// Empty pools are not enough: every listener arm, the wake read, every
     /// cancel, connect deadline and credit continuation, and then the tick
     /// must have posted its final completion. A cancel's completion is not
-    /// its target's. The tick keeps running while anything else is out, so
-    /// refused cancels are asked for again and the drain deadline is
-    /// enforced; once nothing else is,
+    /// its target's. Each lap asks again for what the ring refused and
+    /// enforces the drain deadline. The tick keeps running while anything
+    /// else is out; once nothing else is,
     /// it is cancelled, never re-armed, and waited out like the rest.
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
@@ -1232,6 +1241,9 @@ pub const Worker = struct {
             });
             return .abandoned;
         }
+        // Each lap, not only at the tick: a tick longer than the grace would
+        // ask again for a refused cancel only after the drain gave up.
+        if (self.retry_due) self.retryRefused();
         // On the lap that reaches it, whatever the tick: a tick longer than
         // the grace would otherwise close the survivors on the lap that gives
         // up on them.
@@ -1494,8 +1506,9 @@ pub const Worker = struct {
 
     /// Ask again for every submission the ring refused, each from what its
     /// object's state still asks for (`submitFor`). A full sweep of both
-    /// pools, on a tick after a refusal only: a ring that refuses is a stall
-    /// `zl4_sq_full` counts, never the steady state.
+    /// pools, on a tick after a refusal only, or while draining on each lap
+    /// after one (`settle`): a ring that refuses is a stall `zl4_sq_full`
+    /// counts, never the steady state.
     fn retryRefused(self: *Worker) void {
         self.retry_due = false;
         // A drain's cancels, by operation: the descriptors are closed, and

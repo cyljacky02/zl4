@@ -748,12 +748,15 @@ with the signal blocked in every other thread so only one observes it):
 3. Anything still alive after `drain_timeout` is closed, at the deadline
    itself: a draining worker's wait ends by its drain deadline and by the
    bound in step 4, whatever `tick` is, so a `tick` longer than the grace
-   does not push the close onto the lap that gives up.
+   does not push the close onto the lap that gives up. A deadline that has
+   already passed when the worker waits (a zero `drain_timeout`, or a lap
+   that ran late) ends the wait at once.
 4. A worker releases its memory only once every operation it gave the kernel
    has posted its final completion: connections and sessions, and also each
    listener's accept or receive, the wake read, every cancel and connect
    deadline, and last its own tick. A cancel's completion is not its
-   target's. A cancel the ring refused is asked for again at the next tick.
+   target's. A cancel the ring refused is asked for again on the drain's
+   next lap, which then comes within a millisecond, not at the next tick.
    A worker still waiting `drain_timeout` + 2 s after the stop began gives
    up: it keeps its memory, and the process exits 1 (`fatal:
    WorkerUnsettled`) instead of reporting a clean stop (#189).
@@ -835,8 +838,9 @@ the recommended kernel.
 
 At startup, before any worker exists, zl4 checks what the kernel's io_uring can
 do; it does not read the version string. It sets up a ring with the flags every
-worker ring uses, lists the opcodes, and submits one NOP and waits for it, so a
-policy that refuses `io_uring_enter` or `io_uring_register` is caught there too.
+worker ring uses, requires the setup's `IORING_FEAT_EXT_ARG` bit, lists the
+opcodes, and submits one NOP and waits for it, so a policy that refuses
+`io_uring_enter` or `io_uring_register` is caught there too.
 On the same ring it checks each optional kernel feature a knob turns on: the
 opcodes for `zerocopy_min`, the setup's feature bit for `recv_bundle`, and for
 `napi_busy_poll` a registration with the settings every worker will use. The
@@ -852,6 +856,7 @@ workers rely on that check and do not repeat it.
 
 | Feature | Since | Kind |
 |---|---|---|
+| `IORING_ENTER_EXT_ARG`: a draining worker's wait bounded by its deadlines | 5.11 | core |
 | Provided buffer rings, multishot accept | 5.19 | core |
 | Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
 | `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
