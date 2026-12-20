@@ -8,9 +8,9 @@ for r in rows:
 print('case | build | rows ok/n | quiet before relief | oldest eligible age ms (max) | aggregate before relief | parked (buf_exhausted) | loop turns | kernel drops busy')
 for k,v in sorted(g.items(), key=lambda kv: str(kv[0])):
     if k[0]=='INVALID': print('INVALID',len(v),[x['invalid'][:80] for x in v]); continue
-    for build in sorted({r['version'][17:24] for r in v}):
-        rs=[r for r in v if r['version'][17:24]==build]
-        ok=sum(not r['violations'] and 'invalid' not in r for r in rs)
+    for build in sorted({r['version'].split('(', 1)[1].split(')', 1)[0] for r in v}):
+        rs=[r for r in v if f'({build})' in r['version']]
+        ok=sum(not r['violations'] and 'invalid' not in r and r.get('exit') == 0 for r in rs)
         def q(r):
             br=r['before_relief']; off=r.get('offered',{})
             return '%d/%d'%(sum(br[n] for n in br if n!='long'), sum(off.get(n,0) for n in br if n!='long'))

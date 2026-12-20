@@ -231,9 +231,9 @@ Two independent mechanisms, both necessary:
   iteration tries a batch of up to 32 parked receives, no more than the
   number of free buffers (#28, #125). Below that, each iteration with any
   buffer free gives the oldest parked receive one turn. New arrivals queue
-  behind earlier waiters in both cases, so a
-  few returned buffers are not stranded behind held ones that may never
-  come back (#143, #183). With no buffer free, nothing is submitted.
+  behind earlier waiters in both cases, so a few returned buffers are not
+  stranded behind held ones that may never come back (#143, #183). With no
+  buffer free, nothing is submitted.
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.

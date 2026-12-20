@@ -1084,9 +1084,10 @@ pub const Worker = struct {
     /// A draining worker's quiescence, asked once per lap after dispatch.
     /// Empty pools are not enough: every listener arm, the wake read, every
     /// cancel, connect deadline and credit continuation, and then the tick
-    /// must have posted its final completion. A cancel's completion is not its target's. The tick
-    /// keeps running while anything else is out, so refused cancels are asked
-    /// for again and the drain deadline is enforced; once nothing else is,
+    /// must have posted its final completion. A cancel's completion is not
+    /// its target's. The tick keeps running while anything else is out, so
+    /// refused cancels are asked for again and the drain deadline is
+    /// enforced; once nothing else is,
     /// it is cancelled, never re-armed, and waited out like the rest.
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
@@ -3764,6 +3765,50 @@ fn cancelCompletion(w: *Worker, target: UD, res: i32) !linux.io_uring_cqe {
             return .{ .user_data = s.user_data, .res = res, .flags = 0 };
     }
     return error.TestExpectedCancel;
+}
+
+// #183/#189. Both a dry park and an ENOBUFS queued behind it at positive
+// credit count once. The receive and its cancel can end before the no-op
+// that would have given the second waiter a turn; the worker must wait.
+test "a credit continuation still outstanding after both listeners retire delays quiescence" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, drainDuringTurn);
+}
+
+fn drainDuringTurn(fx: *Fixture) !void {
+    const w = &fx.w;
+    var listeners = [_]Listener{ fx.listeners[0], fx.listeners[0] };
+    w.listeners = &listeners;
+    const first = try armControlFixture(fx);
+    const second = UD{ .op = .udp_recv_listen, .idx = 1 };
+    for (0..64) |i| {
+        const bid: u16 = @intCast(i);
+        try std.testing.expect(w.br.noteConsumed(bid));
+        w.br.take(bid, 0, 1);
+    }
+    w.dispatch(posted(first, negErrno(.NOBUFS), 0));
+    w.br.release(0);
+    w.dispatch(posted(second, negErrno(.NOBUFS), 0));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.buf_exhausted.get());
+    w.publishBuffers();
+    const turn = queuedFor(w, .{ .op = .turn }) orelse return error.MissingContinuation;
+    const completion = posted(UD.unpack(turn.user_data), 0, 0);
+
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    w.dispatch(try cancelCompletion(w, first, 0));
+    w.dispatch(posted(first, negErrno(.CANCELED), 0));
+    w.dispatch(try cancelCompletion(w, .{ .op = .wake }, 0));
+    w.dispatch(posted(.{ .op = .wake }, negErrno(.CANCELED), 0));
+    const tick = UD{ .op = .tick };
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectError(error.TestExpectedCancel, cancelCompletion(w, tick, 0));
+    w.dispatch(completion);
+    w.publishBuffers();
+    try std.testing.expect(queuedFor(w, second) == null);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    w.dispatch(try cancelCompletion(w, tick, 0));
+    w.dispatch(posted(tick, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(Worker.Settle.retired, w.settle());
 }
 
 test "a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them" {
