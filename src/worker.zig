@@ -3231,6 +3231,59 @@ fn udpCancelledSend(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
+test "UDP cancellation of a named reply releases the session only at the target completion" {
+    try Fixture.inChild(.{ .proto = .udp }, cancelledNamedReply);
+}
+
+fn cancelledNamedReply(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.addr = try sys.Addr.parse("0.0.0.0:5300");
+    fx.listeners[0].initReceive();
+    w.reply_msgs = try fx.cfg.arena.allocator().alloc(udp.ReplyMsg, w.ring.sq.sqes.len);
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    // Empty IPv4 request, Linux cmsghdr + in_pktinfo. A recycled buffer
+    // with the same bytes but no reported control data must not open a flow.
+    const n = datagram(w, 0, client, "");
+    const ctl = w.br.data(0)[n..][0..28];
+    std.mem.writeInt(usize, ctl[0..8], 28, .native);
+    std.mem.writeInt(i32, ctl[8..12], linux.IPPROTO.IP, .native);
+    std.mem.writeInt(i32, ctl[12..16], linux.IP.PKTINFO, .native);
+    std.mem.writeInt(i32, ctl[16..20], 1, .native);
+    ctl[20..28].* = .{ 127, 0, 0, 2, 127, 0, 0, 2 };
+    const hdr: *linux.io_uring_recvmsg_out = @ptrCast(@alignCast(w.br.data(0).ptr));
+    @memcpy(w.br.data(2)[0 .. n + 28], w.br.data(0)[0 .. n + 28]);
+    hdr.controllen = 28;
+    const listen = UD{ .op = .udp_recv_listen };
+    w.dispatch(posted(listen, @intCast(n + 28), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    w.dispatch(posted(request, 0, 0));
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    const reply = UD.unpack(queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.SENDMSG, queued(w, 0).opcode);
+    try std.testing.expect(w.cancelByUserData(reply.pack()));
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), 0, 0));
+    udp.closeSession(w, 0);
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    w.dispatch(posted(.{ .op = .udp_close, .gen = recv.gen }, 0, 0));
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+    w.dispatch(posted(reply, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), down.local_completed.get());
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+
+    w.dispatch(posted(listen, @intCast(n + 28), F_MORE | F_BUFFER | (2 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.counts[@backingInt(metrics.UdpRejection.malformed)].get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
 /// The entries queued since the last submit, oldest first.
 const Queued = struct {
     w: *Worker,
