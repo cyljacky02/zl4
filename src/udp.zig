@@ -1795,10 +1795,27 @@ fn noBufferDefersMove(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_moves_deferred.get());
     try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
 
-    for (bids) |bid| r.w.br.release(bid);
+    // A send returns one buffer during dispatch, before publishBuffers
+    // gives the parked listener its turn. A new receive would still queue
+    // behind it (#183), so the flow must keep its armed return path.
+    r.w.br.release(bids[0]);
+    try std.testing.expectEqual(@as(u32, 1), r.w.br.available());
+    try std.testing.expectEqual(rearm.State.short_of_buffers, r.w.listeners[0].arm.state);
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectEqual(before, try Binding.of(r, key));
+    try std.testing.expect(r.w.sessions.at(before.si).arm.inFlight());
+    try std.testing.expectEqual(fd_free, try lowestFreeFd());
+    try std.testing.expectEqual(exhausted + 2, r.stats.buf_exhausted.get());
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_refused.get(.buffers));
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_deferred.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_sessions_moved.get());
+
+    for (bids[1..]) |bid| r.w.br.release(bid);
     r.w.publishBuffers();
+    try std.testing.expect(r.w.listeners[0].arm.inFlight());
     const si = try replaceSession(&r.w, before.si);
+    try std.testing.expect(r.w.sessions.at(si).arm.inFlight());
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
-    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_attempted.get());
+    try std.testing.expectEqual(@as(u64, 3), r.stats.udp_moves_attempted.get());
 }
