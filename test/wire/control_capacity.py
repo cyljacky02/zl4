@@ -296,6 +296,16 @@ def control_of(series):
     return c
 
 
+def scrape_full(limit):
+    """A scrape while UDP data holds every descriptor: the stats thread gets
+    one more for the scrape's connection, and the limit is put back."""
+    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit + 1, limit + 1))
+    try:
+        return scrape()
+    finally:
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, limit))
+
+
 def refused(series, reason):
     return next((v for n, lab, v in series if n == 'zl4_udp_flows_refused' and lab.get('reason') == reason), None)
 
@@ -494,12 +504,17 @@ def scenario_saturate():
     holder = Holder().take()
     ok_ports = holder.exhausted()
     # --- UDP data takes every descriptor zl4 may open ------------------------
+    # While the table is full the stats endpoint cannot accept either, so
+    # nothing here scrapes then except `scrape_full`, which lends the stats
+    # thread one descriptor for one scrape (funded rows only: an unfunded
+    # checker could take it). Data opens no new flow meanwhile.
     n0 = nfd()
     limit = n0 + 8
-    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, limit))
     r0 = refused(scrape(), 'descriptors')
+    u0 = {k: evidence_of(scrape(), k)['unissued'].get('descriptor', 0) for k in 'AB'}
+    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, limit))
     i = 1
-    while i < 64:
+    while i < 40 and nfd() < limit:
         c = outside(socket.SOCK_DGRAM, CLIENT_BASE + i)
         c.setblocking(False)
         tag = f'd{i}'.encode()
@@ -507,32 +522,32 @@ def scenario_saturate():
         clients.append((c, tag))
         i += 1
         run_for(.03)
-        if nfd() >= limit and (refused(scrape(), 'descriptors') or 0) > (r0 or 0):
-            break
+    run_for(.2, refresh_data)
+    # One more client: zl4 must refuse its flow (no descriptor).
+    extra = data_flow(100, b'one-more', bound=.4)
     run_for(2 * INTERVAL / 1000 + .1, refresh_data)
-    m1 = scrape()
     full = nfd() >= limit
-    r1 = refused(m1, 'descriptors')
+    ports_gone = (ok_ports and holder.exhausted()) if MODE == 'funded' else True
     # Unfunded checks close with a FIN, so their TIME_WAIT tuples are not the
     # holder's to take, and loopback tcp_tw_reuse may hand one back after a
     # second: there the descriptor table is what starves them. A funded check
     # ends with a reset and leaves no TIME_WAIT, so every port is held.
-    ports_gone = (ok_ports and holder.exhausted()) if MODE == 'funded' else True
-    check('precondition: zl4 descriptor table full, data refused for descriptors, every free automatic TCP port held',
-          full and r1 is not None and r1 > (r0 or 0) and ports_gone,
-          {'nfd': nfd(), 'limit': limit, 'refused': [r0, r1], 'held_ports': len(holder.socks),
-           'zl4_ports': held_by_zl4, 'flows': len(clients), 'exhausted': [ok_ports, holder.exhausted()]})
+    check('precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held',
+          full and extra is None and ports_gone,
+          {'nfd': nfd(), 'limit': limit, 'held_ports': len(holder.socks), 'zl4_ports': held_by_zl4,
+           'flows': len(clients), 'exhausted': [ok_ports, holder.exhausted()]})
     marks['pressure'] = {'nfd': nfd(), 'limit': limit, 'flows': len(clients), 'held_tcp_ports': len(holder.socks)}
     log_mark = len(log())
     # --- the promised checks under saturation --------------------------------
     got, gap, t0, t1 = promised(2.0, 'saturated', refresh_data)
-    m2 = scrape()
     still = nfd() >= limit and (holder.exhausted() or MODE == 'unfunded')
-    ev = {k: evidence_of(m2, k) for k in 'AB'}
-    marks['saturated'] = {'probes': got, 'max_gap_ms': gap, 'evidence': ev, 'nfd': nfd()}
+    marks['saturated'] = {'probes': got, 'max_gap_ms': gap, 'nfd': nfd()}
     check('saturated: the pressure held through the window', still, nfd())
     check('saturated: established flow still exact', exchange(est, b'est-1'))
     if MODE == 'funded':
+        m2 = scrape_full(limit)
+        ev = {k: evidence_of(m2, k) for k in 'AB'}
+        marks['saturated']['evidence'] = ev
         want = int(2000 / INTERVAL) - 2
         check(f'saturated: each peer accepted at least {want} checks in 2 s (peer witness)',
               all(v >= want for v in got.values()), got)
@@ -544,11 +559,13 @@ def scenario_saturate():
         check('saturated: no check refused for a descriptor or port in the log',
               not lines(r'health check not issued', log()[log_mark:]))
     else:
+        text = log()
         check('counterexample: neither peer received a check under the pressure (peer witness)',
               all(v == 0 for v in got.values()), got)
-        check('counterexample: both stale with a local reason, no false DOWN',
-              all(e.get('stale') == 1 and e.get('unavailable') in ('descriptor', 'source_port')
-                  and e.get('up') == 1 for e in ev.values()), ev)
+        check('counterexample (log): both not issued for want of a descriptor, both stale, no false DOWN',
+              all(lines(rf'backend {addr(k)} health check not issued: no descriptor', text)
+                  and lines(rf'backend {addr(k)} health evidence is stale', text) for k in 'AB')
+              and not lines(r' is DOWN', text))
     # --- an outage of B, observed under the pressure --------------------------
     if MODE == 'funded':
         check('precondition: B is silent (an unanswered SYN)', B.silence())
@@ -557,7 +574,7 @@ def scenario_saturate():
         took = round(1000 * (time.monotonic() - t_out))
         a0 = len(A.probes)
         run_for(1.0, refresh_data)
-        m3 = scrape()
+        m3 = scrape_full(limit)
         eb, ea = evidence_of(m3, 'B'), evidence_of(m3, 'A')
         check('outage: B DOWN within fall x interval + timeout + slack, a fresh fail',
               took <= FALL * INTERVAL + TIMEOUT + 300 and eb.get('up') == 0 and eb.get('result') == 'fail'
@@ -571,7 +588,7 @@ def scenario_saturate():
         run_for(INTERVAL / 2500, refresh_data)
         check(f'recovery: B UP after {RISE} answered checks under the pressure (peer witness)',
               len(B.probes) - b0 >= RISE and time.monotonic() - t_rec < 2, len(B.probes) - b0)
-        m4 = scrape()
+        m4 = scrape_full(limit)
         check('recovery: pressure still held', nfd() >= limit and holder.exhausted(), nfd())
         c4 = control_of(m4)
         inuse = c4['slots'].get('in_use')
@@ -598,6 +615,12 @@ def scenario_saturate():
         e = evidence_of(m5, k)
         check(f'released: {k} up with a fresh pass', e.get('up') == 1 and e.get('result') == 'pass'
               and e.get('stale') == 0, e)
+    r5 = refused(m5, 'descriptors')
+    check('released: zl4 counted the refused data flows as descriptor refusals', r5 is not None and r5 > (r0 or 0), [r0, r5])
+    if MODE == 'unfunded':
+        u5 = {k: evidence_of(m5, k)['unissued'].get('descriptor', 0) - u0[k] for k in 'AB'}
+        check('counterexample: the checks it could not issue were counted unknown (descriptor)',
+              all(v >= 4 for v in u5.values()), u5)
     if MODE == 'funded':
         c5 = control_of(m5)
         check('released: still 2 of 2 acquired, ledger balanced',
