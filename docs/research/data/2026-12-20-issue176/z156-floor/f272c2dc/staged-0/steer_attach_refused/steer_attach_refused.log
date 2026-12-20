@@ -1,0 +1,11 @@
+[info ] fd table presized to 8320 descriptors
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen tcp 127.0.0.1:21000  balance=p2c servers=1
+[info ]     server 127.0.0.1:22001 weight=1
+[info ] listen udp 127.0.0.1:21000  balance=p2c servers=1
+[info ]     datagrams are relayed whole up to 4052 bytes from clients and 4096 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
+[info ]     server 127.0.0.1:22002 weight=1
+[info ] zl4 1.0.0-beta.1 (272c2dc) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3: 2 workers, 256 x 4096B buffers per worker, max 4096 conns, nofile=524288
+[error] setsockopt(SO_ATTACH_REUSEPORT_CBPF): PERM
+[info ] start refused before serving: 2 staged worker(s) released their sockets without arming a listener; nothing was relayed
+[error] fatal: Sys
