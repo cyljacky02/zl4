@@ -1,5 +1,9 @@
 # #172 acceptance record: transactional UDP binding replacement
 
+**Follow-up:** [Combined #183/#186 runs and refreshed held adapter](combined/README.md)
+cover the FIFO and wildcard merge hazards below, both kernel lanes, native UDP
+health and a real failed connect. The original record follows unchanged.
+
 Branch `cyljacky02/issue-172-acceptance` (local), cut from integration 4261937. It merges #172's
 policy-neutral product change 9c171d1 and later integration up to ec2db20. Neither #162 (held) nor
 the local adapter is merged. This directory holds the Process / Wire evidence, the Worker Dispatch

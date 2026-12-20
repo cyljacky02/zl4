@@ -797,7 +797,7 @@ index 3e1627a61fa5a10305071fa9a90d490c19a44bb7..ad6832a88fb36d685421ad680942af9c
              sys.closeFd(c.fd_u);
              c.fd_u = -1;
 diff --git a/src/udp.zig b/src/udp.zig
-index 761a335a89e87a762171830a66374d3a0379a96c..9701cf33b5a7c2455e028517e364cd3499eadbf8 100644
+index e7b07a1e19d818f2031f7241f09aedbadfb4ec10..9d8ef5715bfc993246f4d04e8a9479ce942097d2 100644
 --- a/src/udp.zig
 +++ b/src/udp.zig
 @@ -101,6 +101,11 @@ pub const Session = struct {
