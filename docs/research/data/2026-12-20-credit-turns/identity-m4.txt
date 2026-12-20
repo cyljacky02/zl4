@@ -1,0 +1,8 @@
+f19c4a66311507bc20e03c6f87e1c376216618a0c5d879549c33d6ac3aaea0d2  t4261937/zig-out/bin/zl4
+66c3dc228718ea1fea3c7ce4b95d8a6b229708832758b3d733fa0b9f75164d71  m2b3ab0a/zig-out/bin/zl4
+b2ca3c2bc48e3cc1431646c248fe4e00e6983e186ed12e9dd6f92e8b1784658f  bench/wire/credit.py
+0b7362ebeea1393c7e95b9535e8ad6c4c9a5a3d4e5b989d62b8e4021a5e49d56  matrix2.sh
+zl4 1.0.0-beta.1 (4261937) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+zl4 1.0.0-beta.1 (2b3ab0a) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+6.12.115+deb13.1-cloud-arm64
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b

@@ -306,9 +306,14 @@ Two independent mechanisms, both necessary:
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
   connection's or a UDP session's or listener's, is parked on an intrusive
-  list instead. Buffers are published back to the ring once per event-loop
-  iteration rather than once per buffer, and the first publish that leaves
-  an eighth of the ring free re-arms everything parked (#28, #125).
+  queue instead. Buffers are published back to the ring once per event-loop
+  iteration rather than once per buffer. With at least an eighth free each
+  iteration tries a batch of up to 32 parked receives, no more than the
+  number of free buffers (#28, #125). Below that, each iteration with any
+  buffer free gives the oldest parked receive one turn. New arrivals queue
+  behind earlier waiters in both cases, so a few returned buffers are not
+  stranded behind held ones that may never come back (#143, #183). With no
+  buffer free, nothing is submitted.
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
@@ -365,22 +370,30 @@ multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
 The worker re-arms tick/wake controls before entering the ring, does not block
 waiting for completions while a required control is missing, and checks stop
 on every run lap. Receive retirement retains in-flight cancellation state
-until the final CQE without re-arming; buffer headroom still wakes parked
-receives only through a flush (ADR-0006).
+until the final CQE without re-arming; parked receives are woken by the
+buffers each event-loop iteration publishes, in bulk at an eighth of the ring
+and one turn at a time below it, never by the tick's retry (ADR-0006, #183).
 
 ### UDP
 
-Each flow gets a session keyed on the client address, in a worker-private
-chained hash table. The session owns a **connected** upstream socket, which
+Each flow gets a session keyed on the listener, client address and port, and
+eligible reply source, in a worker-private chained hash table. One client
+reaching two unicast VIPs uses two sessions and two upstream sockets. The
+`hash` balancer still uses only the client's IP. Each session owns a
+**connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
 and the kernel drops replies from anyone but the chosen backend. An ICMP port
 unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
 health machinery.
 
-Replies go back to the client with send-with-address on the shared listening
-socket, so no `msghdr` round trip is needed. Each session stores the client
-address once in kernel form, in the 28 bytes it actually needs rather than a
-128-byte `sockaddr_storage`.
+Replies leave on the listening socket, from the listener's port. A bound
+listener keeps send-with-address (`SEND`), with no `msghdr` round trip.
+A wildcard listener names the eligible unicast source with `SENDMSG`. The
+worker uses ring I/O only. For wildcard UDP only, the file is blocking so a
+kernel worker can wait for send space: nonblocking `SENDMSG` lost replies
+under pressure on Linux 6.12.115. There is no kernel-version switch, retry
+queue or ordering guarantee. A successful local send is not proof of receipt;
+stopping the proxy can still cut off pending replies.
 
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
@@ -392,7 +405,9 @@ peer cannot tell. One relay buffer holds one datagram:
 
 | Direction | Longest datagram relayed | At the default `buffer_size 32k` |
 |---|---|---|
-| client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| client to server, bound | `buffer_size` − 44 (receive header and client address) | 32,724 bytes |
+| client to server, `0.0.0.0` | `buffer_size` − 72 (also packet info) | 32,696 bytes |
+| client to server, `[::]` or `[::ffff:0.0.0.0]` | `buffer_size` − 112 | 32,656 bytes |
 | server to client | `buffer_size` | 32,768 bytes |
 
 A longer one is dropped and counted in `zl4_udp_oversized`. zl4 says the two
@@ -411,14 +426,26 @@ shared a datagram. So zl4 does not start with the setting until it sends the
 specified form (#150). For TCP the header names the address the client reached,
 wildcard or not, and dnsdist accepts it.
 
-**A listener bound to the wildcard answers from the route's address.** Replies
-are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
-their source address from the route back to the client. On a host with one
-address that is the address the client used. On a host with several (a
-secondary address, a keepalived VIP) it need not be, and a client that
-connected its socket, or a stateful firewall on the path, drops such a reply.
-Until zl4 learns the datagram's destination address (`IP_PKTINFO`, #149),
-give each address its own `listen udp` block. TCP listeners are not affected.
+**Wildcard UDP replies use the eligible unicast address reached** (#149,
+#186). `0.0.0.0` requires `IP_PKTINFO`. `[::]` (dual-stack) and
+`[::ffff:0.0.0.0]` (IPv4 only) also require `IPV6_RECVPKTINFO` and
+`IP_FREEBIND`. `-t` reports intent, not acquisition. A refusal fails that
+worker's startup, not a silent fallback. With no serving worker startup
+fails; an ordinary build can keep already serving workers after a later
+failure. Evidence builds require all workers. A datagram missing the required
+metadata is dropped and counted. The route selects the outgoing interface,
+except that a link-local IPv6 address keeps its scope. Broadcast and multicast
+are not unicast sources: where received, replies keep route-selected sources,
+and multiple workers may forward the same group traffic (#165).
+
+For routed prefixes, arrange a local route and a usable return route. An IPv4
+VIP in a custom routing table alone can fail to send even with freebind;
+effective transparent routing is a separate deployment prerequisite where
+needed. There is no substitute source. Removing a VIP is not fencing: IPv6
+freebind and effective transparent IPv4 can still allow replies from the old
+host, and queued replies refresh idle time. Fence old egress or verify
+withdrawal before exclusive takeover. This does not establish VRF support
+or preserve a translated destination port.
 
 ### Load balancing
 
@@ -910,15 +937,16 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 |---|---|
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
-| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for the ring to have headroom rather than failing again (#28, #125). |
+| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
-| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Sustained growth means widen the range or move other port users off it (#168). |
-| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (the same events as `zl4_udp_source_unavailable`) and `connect` (the backend's: also in `zl4_connect_failed`). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory` and `source` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too) and `connect` (the backend's: also in `zl4_connect_failed`). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory` and `source` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
+| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park) and `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
@@ -950,8 +978,9 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 
 * `received` counts datagrams taken off a socket, even empty and oversized
   ones. `rejected{direction,reason}` partitions pre-queue losses into
-  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`.
-  `flows_refused` breaks down `admission`. `deferred` is a gauge of datagrams
+  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`,
+  `move`. `flows_refused` breaks down `admission`, and `moves_refused` breaks
+  down `move` (#172). `deferred` is a gauge of datagrams
   retained before queueing, currently zero: a refused send is shed, never
   retried. A parked receive hasn't taken another datagram yet.
 * `packets_up` and `packets_down` keep their original **queue-time** meaning,

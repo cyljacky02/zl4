@@ -32,3 +32,9 @@ docs/research/data/2026-12-20-merge-174-181/z149-next/lane-out/lane-wire.out -wh
 docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/cell.summary -whitespace
 docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/claim.summary -whitespace
 docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/plan.summary -whitespace
+# #172 record: the portable source diffs must apply byte-for-byte (their
+# context lines end in a space), and the guest unit/session logs are verbatim.
+docs/research/data/2026-12-20-issue172/adapter/*.diff -whitespace
+docs/research/data/2026-12-20-issue172/unit/** -whitespace
+docs/research/data/2026-12-20-issue172/builds/** -whitespace
+docs/research/data/2026-12-20-issue172/lab/sessions/** -whitespace

@@ -1,0 +1,5 @@
+--- a/src/sys.zig
++++ b/src/sys.zig
+@@ -721 +721 @@
+-    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
++    const stype: u32 = base | (if (opts.reach == .bound) @as(u32, linux.SOCK.NONBLOCK) else 0) | linux.SOCK.CLOEXEC;

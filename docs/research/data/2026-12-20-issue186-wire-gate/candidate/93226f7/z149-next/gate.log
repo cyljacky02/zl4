@@ -1,0 +1,9 @@
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+               total        used        free      shared  buff/cache   available
+Mem:            2892         611        1405           1        1051        2281
+Swap:              0           0           0
+boot=ee87f85e-cbb3-4693-b763-9cfcd5366afc commit=93226f7 stage=gate
+zig-out/bin/zl4: OK
+{"kind": "summary", "status": "pass", "passed": 715, "failed": 0, "invalid": 0, "phases_done": ["wire", "refusal", "pressure"], "phases_not_run": []}
+udp_reply_identity rc=0 out=/home/bread.guest/z167-lab/186-faecd9d1-93226f7/rows.jsonl

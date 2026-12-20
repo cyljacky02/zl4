@@ -1,0 +1,623 @@
+test
++- run test test-zc-slots-8-evidence-0 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 220 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:48931 is DOWN
+[warn ] backend 127.0.0.1:55519 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/0583fbfcab465303c6fa3cf63760f228/test-zc-slots-8-evidence-0 --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+test
++- run test test-zc-slots-8-evidence-256 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[error] worker 1: EvidenceOpenFailed
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 216 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:35333 is DOWN
+[warn ] backend 127.0.0.1:54929 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/5eca02296c4a4f6cf6e2ea0cb2b484ea/test-zc-slots-8-evidence-256 --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+test
++- run test test-zc-slots-8-slot-mask w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 212 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:37593 is DOWN
+[warn ] backend 127.0.0.1:40055 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/b2b0791d4b339c51ecce2a48809df7ca/test-zc-slots-8-slot-mask --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+test
++- run test test-zc-slots-4-evidence-0 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 212 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:35209 is DOWN
+[warn ] backend 127.0.0.1:44094 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/ceab91d6c081beaf1e81ed47c2e0b1bb/test-zc-slots-4-evidence-0 --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+test
++- run test test-zc-slots-4-evidence-256 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[error] worker 1: EvidenceOpenFailed
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 220 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:35753 is DOWN
+[warn ] backend 127.0.0.1:59522 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/8fd0a4252de49811062531aa86b56fa2/test-zc-slots-4-evidence-256 --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+test
++- run test test-zc-slots-4-slot-mask w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 220 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[warn ] backend 127.0.0.1:51191 is DOWN
+[warn ] backend 127.0.0.1:41940 is DOWN
+[warn ] worker 0: submission queue exhausted
+[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: /home/bread.guest/z167-lab/z172acc-unit-product/cache/o/b27349629820dbf28b87d37bc69cb19d/test-zc-slots-4-slot-mask --cache-dir=/home/bread.guest/z167-lab/z172acc-unit-product/cache --seed=0x24d47a59 --listen=-
+
+Build Summary: 35/35 steps succeeded; 1255/1353 tests passed (98 skipped)
+test success
++- test-bench success
+|  +- run test test-bench 41 pass (41 total) 6ms MaxRSS:4M
+|  |  +- compile test test-bench debug native success 1s MaxRSS:351M
+|  +- run test test-store 70 pass (70 total) 223ms MaxRSS:10M
+|     +- compile test test-store debug native success 2s MaxRSS:515M
++- test-evidence success
+|  +- run test test-recorder 25 pass (25 total) 4ms MaxRSS:4M
+|  |  +- compile test test-recorder debug native success 1s MaxRSS:410M
+|  +- run test test-request 27 pass (27 total) 4ms MaxRSS:4M
+|  |  +- compile test test-request debug native success 1s MaxRSS:331M
+|  +- run test test-payload 9 pass (9 total) 4ms MaxRSS:4M
+|  |  +- compile test test-payload debug native success 1s MaxRSS:321M
+|  +- run test test-manifest 49 pass (49 total) 55ms MaxRSS:7M
+|  |  +- compile test test-manifest debug native success 2s MaxRSS:480M
+|  +- run test test-analyzer 10 pass (10 total) 20ms MaxRSS:4M
+|     +- compile test test-analyzer debug native success 2s MaxRSS:421M
++- run test test-zc-slots-4-evidence-0 162 pass, 24 skip (186 total) 3s MaxRSS:22M
+|  +- compile test test-zc-slots-4-evidence-0 debug native success 3s MaxRSS:654M
+|     +- options success
++- run test test-zc-slots-4-evidence-256 187 pass, 2 skip (189 total) 3s MaxRSS:25M
+|  +- compile test test-zc-slots-4-evidence-256 debug native success 4s MaxRSS:687M
+|     +- options success
++- run test test-zc-slots-4-slot-mask 163 pass, 23 skip (186 total) 4s MaxRSS:22M
+|  +- compile test test-zc-slots-4-slot-mask debug native success 3s MaxRSS:653M
+|     +- options success
++- run test test-zc-slots-8-evidence-0 162 pass, 24 skip (186 total) 4s MaxRSS:22M
+|  +- compile test test-zc-slots-8-evidence-0 debug native success 3s MaxRSS:648M
+|     +- options success
++- run test test-zc-slots-8-evidence-256 187 pass, 2 skip (189 total) 4s MaxRSS:25M
+|  +- compile test test-zc-slots-8-evidence-256 debug native success 4s MaxRSS:716M
+|     +- options success
++- run test test-zc-slots-8-slot-mask 163 pass, 23 skip (186 total) 3s MaxRSS:22M
+   +- compile test test-zc-slots-8-slot-mask debug native success 3s MaxRSS:665M
+      +- options success
+

@@ -13,6 +13,7 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
 const udp = @import("udp.zig");
+const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 
@@ -186,13 +187,13 @@ fn summarise(run_plan: plan.Plan) void {
             // What `buffer_size` means for this listener, said once at start
             // rather than discovered from a counter. 65,527 bytes is the
             // longest payload an IPv6 datagram carries; IPv4's is 65,507.
-            if (udp.requestRoom(cfg.buffer_size) < 65_527)
+            const reach: pktinfo.Reach = .of(l.proto, l.addr);
+            if (udp.requestRoom(cfg.buffer_size, reach) < 65_527)
                 sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)", .{
-                    udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size),
+                    udp.requestRoom(cfg.buffer_size, reach), udp.replyRoom(cfg.buffer_size),
                 });
-            // Not yet fixed, so said: see "UDP" in the README.
-            if (l.addr.isUnspecified())
-                sys.info("    bound to the wildcard: a reply leaves from the address the route to the client selects, not necessarily the one the client sent to. On a host with several addresses, listen on each address instead", .{});
+            if (reach != .bound)
+                sys.info("    wildcard UDP requires packet info to reply from the reached address for eligible unicast", .{});
         }
         for (l.servers) |s| {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
@@ -587,6 +588,7 @@ comptime {
     _ = @import("tcp.zig");
     _ = @import("send_pipeline.zig");
     _ = @import("udp.zig");
+    _ = @import("pktinfo.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");

@@ -6,6 +6,7 @@
 //! helpers.
 
 const std = @import("std");
+const pktinfo = @import("pktinfo.zig");
 
 pub const linux = std.os.linux;
 pub const posix = std.posix;
@@ -356,6 +357,13 @@ pub const Addr = extern struct {
     pub fn isUnspecified(self: Addr) bool {
         const n: usize = if (self.family == AF_INET) 4 else 16;
         return std.mem.allEqual(u8, self.ip[0..n], 0);
+    }
+
+    /// Mapped addresses cover only IPv4, even when the IPv4 part is zero.
+    pub fn mappedV4(self: Addr) ?[4]u8 {
+        const prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (self.family != AF_INET6 or !std.mem.eql(u8, self.ip[0..12], &prefix)) return null;
+        return self.ip[12..16].*;
     }
 
     pub fn sockLen(self: Addr) linux.socklen_t {
@@ -810,8 +818,14 @@ pub const ListenOpts = struct {
 /// there is no shared accept queue, no thundering herd, and UDP flows keep
 /// worker affinity for free.
 pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
+    const reach = pktinfo.Reach.of(if (opts.stream) .tcp else .udp, addr);
+    // Only wildcard UDP uses SENDMSG with pktinfo. On the floor, O_NONBLOCK
+    // can turn even io-wq's waiting attempt into a terminal EAGAIN (#186).
+    // The worker uses only ring I/O on these sockets, never synchronous reads
+    // or writes. Keep nonblocking files for TCP and the bound UDP SEND path.
     const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+    const mode: u32 = if (reach == .bound) linux.SOCK.NONBLOCK else 0;
+    const stype: u32 = base | mode | linux.SOCK.CLOEXEC;
     const fd = try socket(addr.family, stype, 0);
     errdefer closeFd(fd);
 
@@ -835,6 +849,8 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
             setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
     }
 
+    // Required before bind: no queued datagram may lack its destination.
+    try reach.ask(fd);
     try bind(fd, addr);
     if (opts.stream) try listenFd(fd, opts.backlog);
     return fd;

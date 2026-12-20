@@ -1,0 +1,12 @@
+ef22ea5cf05a296c17ad6fbfb55e5ee7fa15fd60f8e153e053874bc6969c1902  base/zig-out/bin/zl4
+2efc98635f56ce07ad8bdc75c550d2de05626248228913536ba635a6b5ef98e4  c3fbc24d/zig-out/bin/zl4
+b2ca3c2bc48e3cc1431646c248fe4e00e6983e186ed12e9dd6f92e8b1784658f  bench/wire/credit.py
+afb03356ecf6c7abf36c0919c3448d825d1ef16170be392812f925b0e77c7818  bench/wire/credit.sh
+6a822f0b2d80f4bebe1526650b04c9978e5d0cdba278c031fffdfa474e9a256d  matrix.sh
+cacf5d6414a11522852ad740e0c0c0468d8246878e1a20cb1592a88c368f4887  summarize.py
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+0.17.0
+zl4 1.0.0-beta.1 (dba2290) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+zl4 1.0.0-beta.1 (3fbc24d) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

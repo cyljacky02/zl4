@@ -115,11 +115,18 @@ pub const Plan = struct {
         const cfg = self.cfg;
         var tcp: u32 = 0;
         var dgram: u32 = 0;
+        var request_room: u32 = std.math.maxInt(u32);
         for (cfg.listeners) |*l| {
             if (l.cell_index != index) continue;
             switch (l.proto) {
                 .tcp => tcp += 1,
-                .udp => dgram += 1,
+                .udp => {
+                    dgram += 1;
+                    // A wildcard listener keeps room in each buffer for the
+                    // destination's packet info (pktinfo.zig), so the cell
+                    // says what its most constrained listener relays whole.
+                    request_room = @min(request_room, udp.requestRoom(cfg.buffer_size, .of(l.proto, l.addr)));
+                },
             }
         }
         var pb: [32]u8 = undefined;
@@ -157,7 +164,7 @@ pub const Plan = struct {
         const e = self.estimate();
         if (dgram > 0) {
             sys.info("cell {s} enforced by zl4, shared with every other cell: {d} connection and {d} session slots per worker; whole datagrams up to {d} bytes from clients and {d} from servers, at most {d} in flight per session", .{
-                c.name, e.per_worker_tcp_slots, e.per_worker_udp_slots, udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size), udp.MAX_INFLIGHT,
+                c.name, e.per_worker_tcp_slots, e.per_worker_udp_slots, request_room, udp.replyRoom(cfg.buffer_size), udp.MAX_INFLIGHT,
             });
         } else {
             sys.info("cell {s} enforced by zl4, shared with every other cell: {d} connection and {d} session slots per worker", .{
@@ -517,9 +524,7 @@ const Cover = union(enum) {
     fn of(a: Addr) Cover {
         if (a.isV4()) return if (a.isUnspecified()) .ipv4_any else .{ .ipv4 = a.ip[0..4].* };
         if (a.isUnspecified()) return .everything;
-        const mapped_prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-        if (std.mem.eql(u8, a.ip[0..12], &mapped_prefix)) {
-            const v4 = a.ip[12..16].*;
+        if (a.mappedV4()) |v4| {
             return if (std.mem.allEqual(u8, &v4, 0)) .ipv4_any else .{ .ipv4 = v4 };
         }
         return .{ .ipv6 = .{ .ip = a.ip, .scope = if (a.scoped()) a.scope else 0 } };
@@ -665,6 +670,7 @@ test "disjoint addresses, other ports and other transports compile" {
         "listen tcp 0.0.0.0:80 { server 10.0.0.1:1 }\nlisten tcp 0.0.0.0:81 { server 10.0.0.2:1 }",
         "listen tcp [::1]:80 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 10.0.0.2:1 }",
         "listen tcp 0.0.0.0:80 { server 10.0.0.1:1 }\nlisten tcp [::1]:80 { server 10.0.0.2:1 }",
+        "listen udp [::ffff:0.0.0.0]:53 { server 10.0.0.1:1 }\nlisten udp [::1]:53 { server 10.0.0.2:1 }",
         "listen tcp [::ffff:127.0.0.2]:80 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 10.0.0.2:1 }",
         "listen tcp [fe80::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [fe80::1%3]:80 { server 10.0.0.2:1 }",
         "listen tcp [febf::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [febf::1%3]:80 { server 10.0.0.2:1 }",
