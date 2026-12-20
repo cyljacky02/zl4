@@ -215,7 +215,7 @@ pub const Plan = struct {
                 .passive_fail = if (l.health.enabled) l.health.fall else 0,
                 .fresh_bound_ms = upstream.freshnessBoundMs(l.health),
             };
-            g.setLabel(l.proto, l.addr);
+            g.setLabel(l);
             // What the checker learns about each server, for /metrics (#169).
             if (l.health.enabled) {
                 const ev = try gpa.alloc(upstream.Evidence, l.servers.len);
@@ -522,16 +522,7 @@ const Cover = union(enum) {
             const v4 = a.ip[12..16].*;
             return if (std.mem.allEqual(u8, &v4, 0)) .ipv4_any else .{ .ipv4 = v4 };
         }
-        return .{ .ipv6 = .{ .ip = a.ip, .scope = if (scoped(a.ip)) a.scope else 0 } };
-    }
-
-    /// Whether Linux binds `ip` to the interface its scope names. It does so
-    /// only for link-local unicast (fe80::/10) and interface- or link-local
-    /// multicast (ff01::/16, ff02::/16); for every other address `bind`
-    /// ignores `sin6_scope_id`, so `[::1%1]` and `[::1%2]` are one endpoint.
-    fn scoped(ip: [16]u8) bool {
-        if (ip[0] == 0xfe and ip[1] & 0xc0 == 0x80) return true;
-        return ip[0] == 0xff and (ip[1] & 0x0f == 1 or ip[1] & 0x0f == 2);
+        return .{ .ipv6 = .{ .ip = a.ip, .scope = if (a.scoped()) a.scope else 0 } };
     }
 
     /// Why two covers share traffic, or null when they do not.
@@ -601,7 +592,7 @@ fn endpointsDisjoint(cfg: *const config.Config) bool {
             const why = Cover.overlap(.of(a.addr), .of(b.addr)) orelse continue;
             const mapped = a.addr.isV4() != b.addr.isV4() and !a.addr.isUnspecified() and !b.addr.isUnspecified();
             const unscoped = !a.addr.isV4() and !b.addr.isV4() and a.addr.scope != b.addr.scope and
-                !Cover.scoped(a.addr.ip) and !Cover.scoped(b.addr.ip);
+                !a.addr.scoped() and !b.addr.scoped();
             var ba: [128]u8 = undefined;
             var bb: [128]u8 = undefined;
             sys.err("{s} and {s} claim the same {s}: {s}{s}{s}. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap", .{

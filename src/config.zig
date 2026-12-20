@@ -135,6 +135,16 @@ pub const Listener = struct {
 
     health: Health = .{},
 
+    /// Identity shared by the plan, cell and health reports. Port zero
+    /// requests a separate ephemeral port per bind, so identify that
+    /// directive by its one-based position, not a made-up bound port.
+    pub fn label(self: *const Listener, buf: *[64]u8) []const u8 {
+        const addr = self.addr.str(buf);
+        if (self.addr.port != 0) return addr;
+        const suffix = std.mem.print(buf[addr.len..], "#{d}", .{self.id + 1}) catch unreachable;
+        return buf[0 .. addr.len + suffix.len];
+    }
+
     pub fn totalWeight(self: *const Listener) u32 {
         var t: u32 = 0;
         for (self.servers) |s| t += s.weight;

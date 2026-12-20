@@ -174,7 +174,7 @@ fn summarise(run_plan: plan.Plan) void {
         sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
         sys.info("listen {s} {s}  balance={s} servers={d} cell={s}", .{
-            @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len, run_plan.cellOf(l).name,
+            @tagName(l.proto), l.label(&b1), @tagName(l.balance), l.servers.len, run_plan.cellOf(l).name,
         });
         // The knob's proof of application for a rig, as `recv bundles:` is
         // for recv_bundle: on a small-message load the zero-copy counters
@@ -223,7 +223,7 @@ fn listenerCells(gpa: std.mem.Allocator, run_plan: plan.Plan) ![]metrics.Listene
         var b: [64]u8 = undefined;
         m.* = .{
             .proto = @tagName(l.proto),
-            .listener = try gpa.dupe(u8, l.addr.str(&b)),
+            .listener = try gpa.dupe(u8, l.label(&b)),
             .cell = run_plan.cellOf(l).name,
         };
     }

@@ -304,6 +304,42 @@ def run_serve(exe, root, name, text, probes, extra_checks=None):
                 errors=pw.errors(l_out), checks=checks), checks
 
 
+def run_listener_identity(exe, root, addresses, labels):
+    # Identical cell, protocol and host. Compare lists, not dicts: a duplicate
+    # sample makes an invalid scrape even if both say the same thing.
+    conf = ('workers 1\naffinity off\n' + HEAD + f'stats {L4}:{STATS}\n' +
+            ''.join(block('tcp', addr, [a], ['health on']) for addr in addresses))
+    px = Proxy(exe, root, conf)
+    t_rc, t_out = px.check()
+    px.launch()
+    end = time.monotonic() + 2
+    body = ''
+    while not body and px.p.poll() is None and time.monotonic() < end:
+        body = scrape(STATS)
+        if not body:
+            time.sleep(0.02)
+    rc = px.stop()
+    log = px.text()
+    binds = pw.inet_binds(px.trace.read_text())
+    metric = r'zl4_listener_cell\{proto="tcp",listener="([^"]+)",cell="default"\} 1'
+    plan = r'\[info *\] listen tcp (\S+) .*cell=default'
+    reports = dict(plan=re.findall(plan, t_out), startup=re.findall(plan, log),
+                   scrape=re.findall(metric, body), shutdown=re.findall(metric, log))
+    health = re.findall(r'zl4_listener_fail_open\{listener="tcp/([^"]+)"\}', body)
+    checks = dict(valid=t_rc == 0, clean_exit=rc == 0, stats_ready=bool(body),
+                  health=sorted(health) == sorted(labels),
+                  bound=sum(ln.endswith('= 0') for ln in binds) >= len(addresses) + 1)
+    checks.update({k: sorted(v) == sorted(labels) for k, v in reports.items()})
+    return dict(kind='identity', reports=reports, health=health, expected=labels, binds=binds,
+                errors=pw.errors(log), checks=checks), checks
+
+
+def run_scopes(exe, root):
+    scopes = [socket.if_nametoindex(dev) for dev in ('lo', 'scope2')]
+    return run_listener_identity(exe, root, [f'[fe80::abcd%{i}]:{P}' for i in scopes],
+                                 [f'[fe80:0:0:0:0:0:0:abcd%{i}]:{P}' for i in scopes])
+
+
 def run_refuse(exe, root, name, text, needles, probes):
     # Every refused configuration names server A; record both transports.
     made = {('udp', A): pw.UdpBackend('A', A), ('tcp', A): pw.TcpBackend('A', A)}
@@ -539,7 +575,7 @@ def run_receipts_ports(exe, root):
                 checks=checks), checks
 
 
-CASES = (['cells_serve', 'default_cell'] + sorted(REFUSE) + sorted(OBJECTIVE) +
+CASES = (['cells_serve', 'default_cell', 'cells_scopes', 'cells_ephemeral'] + sorted(REFUSE) + sorted(OBJECTIVE) +
          ['receipts_slots', 'receipts_nofile', 'receipts_ports', 'receipts_blind', 'receipts_aux'])
 
 
@@ -552,13 +588,14 @@ def main():
             r = json.loads(line)
             print(f"{r['case']:22} {r['verdict']:6} {r.get('failed') or r.get('error') or ''}")
         return 0
-    if not __debug__ or os.getuid() == 0 or [n for _, n in socket.if_nameindex()] != ['lo']:
-        raise SystemExit('non-root, isolated loopback-only namespace and assertions required')
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin', required=True)
     ap.add_argument('--case', required=True, choices=CASES)
     ap.add_argument('--label', default='')
     args = ap.parse_args()
+    expected = {'lo', 'scope2'} if args.case == 'cells_scopes' else {'lo'}
+    if not __debug__ or os.getuid() == 0 or {n for _, n in socket.if_nameindex()} != expected:
+        raise SystemExit('non-root, isolated network namespace and assertions required')
     exe = Path(args.bin).resolve(strict=True)
     row = dict(pw.identity(exe, __file__), label=args.label, case=args.case,
                netns=os.environ.get('ISOLATED_NET'), started=time.time())
@@ -570,6 +607,10 @@ def main():
                     'cell_policy_reported': ('dns_a', ['guarantee best_effort', 'overload refuse_new', 'recovery pinned']),
                     'default_reported': ('default', ['implicit']),
                 })
+            elif c == 'cells_ephemeral':
+                obs, checks = run_listener_identity(exe, root, [f'{L4}:0'] * 2, [f'{L4}:0#1', f'{L4}:0#2'])
+            elif c == 'cells_scopes':
+                obs, checks = run_scopes(exe, root)
             elif c == 'default_cell':
                 obs, checks = run_serve(exe, root, c, default_conf(), DEFAULT_PROBES, {
                     'existing_interpretation': ('default', ['implicit', 'guarantee best_effort', 'overload refuse_new', 'recovery pinned']),

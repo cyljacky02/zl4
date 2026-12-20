@@ -454,6 +454,15 @@ pub const Addr = extern struct {
     }
 
     /// Render as `1.2.3.4:80` / `[::1]:80` into caller storage.
+    /// Linux binds a scope only for link-local unicast (fe80::/10) and
+    /// interface- or link-local multicast. Use the same identity for
+    /// collision checks, listener logs and metrics.
+    pub fn scoped(self: Addr) bool {
+        if (self.family != AF_INET6) return false;
+        if (self.ip[0] == 0xfe and self.ip[1] & 0xc0 == 0x80) return true;
+        return self.ip[0] == 0xff and (self.ip[1] & 0x0f == 1 or self.ip[1] & 0x0f == 2);
+    }
+
     pub fn str(self: Addr, buf: *[64]u8) []const u8 {
         var n: usize = 0;
         if (self.family == AF_INET) {
@@ -476,6 +485,8 @@ pub const Addr = extern struct {
                 const grp = (@as(u16, self.ip[i * 2]) << 8) | self.ip[i * 2 + 1];
                 n += (std.mem.print(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
             }
+            if (self.scope != 0 and self.scoped())
+                n += (std.mem.print(buf[n..], "%{d}", .{self.scope}) catch unreachable).len;
             buf[n] = ']';
             n += 1;
         } else {

@@ -45,11 +45,17 @@ for c in "${cases[@]}"; do
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
-      range=$1; shift
+      range=$1; c=$2; shift 2
+      if [[ $c = cells_scopes ]]; then
+        # Two local scopes in this namespace only. No routes off the guest.
+        ip link add scope2 type dummy
+        ip link set scope2 up
+        for dev in lo scope2; do ip -6 addr add fe80::abcd/64 dev "$dev" nodad; done
+      fi
       if [ -n "$range" ]; then sysctl -q -w net.ipv4.ip_local_port_range="$range"; fi
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$@"
-    ' _ "$range" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log" < /dev/null) || true
+    ' _ "$range" "$c" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log" < /dev/null) || true
   # A watchdog kill or a crashed driver leaves no row: that is an error row.
   [ -n "$row" ] || row="{\"case\": \"$c\", \"label\": \"$label\", \"verdict\": \"error\", \"error\": \"no row (watchdog or driver crash)\"}"
   printf '%s\n' "$row" >> "$out/rows.jsonl"
