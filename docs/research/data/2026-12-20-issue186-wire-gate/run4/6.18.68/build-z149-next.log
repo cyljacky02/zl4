@@ -1,0 +1,7 @@
+# Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+# boot_id ee87f85e-cbb3-4693-b763-9cfcd5366afc
+# zig 0.17.0
+c62ace620215f18c60ffdcf94c1b292436de3d79fb9af4dcc91fd3fc37c28e91  6b446b5/zig-out/bin/zl4
+9b3fee4a944c30ab645ef9b8e5cc7deb990bace609473da6c1a69f78e2e351d1  6b446b5/src/udp.zig
+648d3551be720d9179aa757629ff55cce998994b8ae4e8900959c00f89fd553c  6b446b5/src/sys.zig
+zl4 1.0.0-beta.1 (6b446b5) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

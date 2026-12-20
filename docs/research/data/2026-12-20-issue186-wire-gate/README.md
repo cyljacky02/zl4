@@ -6,7 +6,8 @@ by independent peers only. Builds:
 
 | Name | What | Role |
 |---|---|---|
-| `dfde24a` | integration tip this branch merged (#168, #189, #192 in) | the applicable baseline now |
+| `6b446b5` | integration tip at the final merge (adds #174, #188) | the applicable baseline at the end |
+| `dfde24a` | integration tip at the first merge (#168, #189, #192 in) | the baseline during runs 2–3 |
 | `dba2290` | integration start (= main `77d1c36` plus removal of agent skills, same `src/`) | the baseline the slice started from |
 | `293dd2f` | #164 head (wildcard UDP answers from the reached address) | the wildcard candidate, tested separately, not merged |
 | `trial` | `293dd2f` + the pinned one-line [`wildcard-mode.patch`](wildcard-mode.patch) (c24d70a): no `SOCK_NONBLOCK` on wildcard UDP listener sockets | a diagnostic, not a change on this branch |
@@ -38,6 +39,7 @@ groups. Digests reproduce the pinned prior record (c24d70a
 | Build | 6.12.115 | 6.18.68 |
 |---|---|---|
 | `77d1c36` (run1 build log only) | `d6ee6d54…` = prior | `0023f58f…` = prior |
+| `6b446b5` | `1c9ffb47…` | `c62ace62…` |
 | `dfde24a` | `31762bea…` | `b05eb0a1…` |
 | `dba2290` | `ef22ea5c…` | `a3c79362…` |
 | `293dd2f` | `ef03c112…` = prior | `2d917ad7…` = prior |
@@ -50,21 +52,23 @@ groups. Digests reproduce the pinned prior record (c24d70a
 | `run1/` | `0d5daaa9…` at `f06888a` (then named `bench/wire/udp_gate.py`) | both | `dba2290`, `293dd2f`, `trial`; built `-j2` |
 | `run2/` | `e4e02435…` at `638383d` | both | adds `dfde24a`; on 6.12.115 two shaped `bound` rows are **invalid** (one early `bufs_held` sample, 142 and 247, below 256); 6.18.68 ran while that guest was in memory reclaim (load ≈ 35), all its rows valid |
 | `run3/` | `f2bd5077…` at `258c0ed` | 6.12.115 | the precondition takes the most held over 300 ms; binaries copied from run2 (same digests) |
+| `run4/` | `f2bd5077…` (unchanged) | both | only the new integration tip `6b446b5`, built `-j1`; self-test not repeated (`SELFTEST=0`) |
 
 `sch_tbf` was already loaded on both guests when shaped rows ran; the gate
 checks that and never loads it.
 
-## Result (latest valid run per kernel: run3 on 6.12.115, run2 on 6.18.68; run1 agrees)
+## Result (latest valid run per kernel and build: run4 for `6b446b5`, run3 on 6.12.115 and run2 on 6.18.68 for the rest; run1 agrees)
 
 | Build | wire + refusal, .115 | pressure, .115 | wire + refusal, .68 | pressure, .68 |
 |---|---|---|---|---|
+| `6b446b5` | **fail** 148 / 691 | **fail** (vip) | **fail** 148 / 691 | **fail** (vip) |
 | `dfde24a` | **fail** 148 / 691 | **fail** (vip) | **fail** 148 / 691 | **fail** (vip) |
 | `dba2290` | **fail** 148 / 691 | **fail** (vip) | **fail** 148 / 691 | **fail** (vip) |
 | `293dd2f` | pass 691 | **fail** small, vip, defaults | pass 691 | pass 24 |
 | `trial` | pass 691 | pass 24 | pass 691 | pass 24 |
 | reference relay | pass (self-test) | — | pass (self-test) | — |
 
-**Baselines (`dfde24a`, `dba2290`), wire.** Identical outcomes. Every failure is
+**Baselines (`6b446b5`, `dfde24a`, `dba2290`), wire.** Identical outcomes. Every failure is
 a wildcard listener answering from the route's address instead of the one
 reached (#149): `0.0.0.0` reached at the VIP, the other interface or AnyIP
 replies from `10.9.0.1`; `[::]` reached at `fd00:9::1`, `fd00:8::1` or AnyIP
@@ -117,7 +121,7 @@ on 6.12.115 (missing with reconciled counters).
   `224.0.0.1` or `ff02::1` datagram reached the backend twice, every build.
 - Listener retention (#142): right after a clean exit the control listener's
   port is still bound (`EADDRINUSE`) on `dba2290`, `293dd2f` and `trial`, both
-  kernels; on `dfde24a` it is free. Which integrated change did that is not
+  kernels; on `dfde24a` and `6b446b5` it is free. Which integrated change did that is not
   established here. One observation per run.
 - UDP `proxy_protocol` v1 and v2: refused, exit 2, port left free (#150).
 
@@ -132,6 +136,6 @@ on 6.12.115 (missing with reconciled counters).
   VRF, TPROXY, real NICs, TCP wire semantics (other #167 slices).
 - The gate is not in the #192 release manifest or CI: that is a policy change,
   out of scope here.
-- Product: the integration tip fails #149's rows; `293dd2f` fails the
+- Product: the integration tip `6b446b5` fails #149's rows; `293dd2f` fails the
   6.12.115 pressure rows. `trial` passes both, but that change belongs on
   #164's branch, which this work did not touch.
