@@ -35,7 +35,8 @@ manifest() {
     'case	control	planted-wrong-recipient	FAIL wrong-recipient'
 }
 
-# One attempt record, as wire_case.py writes it.
+live="$here/../docs/research/data/2026-12-20-release-gate"
+# Use the peer observations from a real good attempt, not an invented summary.
 attempt() { # file, suite, case, outcome line, sha
   local file=$1 suite=$2 case=$3 outcome=$4 sha=$5
   {
@@ -50,9 +51,7 @@ attempt() { # file, suite, case, outcome line, sha
     echo "kernel $kernel"
     echo "boot-id $boot"
     echo 'policy uid=501 cap_eff=0000000000000000 no_new_privs=1 io_uring_disabled=0 netns=net:[4026532300] init_netns=net:[4026531840]'
-    echo 'workload sent=16'
-    echo 'pressure none'
-    echo 'observe a-received 16 b-received 0 replies 16'
+    sed -n '/^workload /,/^outcome /{ /^outcome /!p; }' "$live/live/evidence/6.12.115/$suite.$case.1.log"
     echo "outcome $outcome"
     echo 'end'
   } > "$file"
@@ -100,6 +99,30 @@ case_() {
 }
 
 case_ known-good 0 '' ':'
+case_ pressure-not-established 1 \
+  '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: observations do not establish PASS' \
+  'printf "case\tudp\testablished-under-port-exhaustion\tPASS\n" >> manifest.tsv; attempt "$lane/udp.established-under-port-exhaustion.1.log" udp established-under-port-exhaustion PASS "$sha"; sed -i "s/probe=EAGAIN/probe=EPERM/" "$lane/udp.established-under-port-exhaustion.1.log"; seal "$lane"'
+case_ ambiguous-policy 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: malformed runtime policy' \
+  'sed -i "s/uid=501/uid=0 uid=501/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ no-witness 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \
+  'sed -i "/^observe /d" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ failed-proxy 1 \
+  '::error::6.12.115 tcp/bytes-and-eof attempt 1: observations do not establish PASS' \
+  'sed -i "s/proxy-exit 0/proxy-exit -9/" "$lane/tcp.bytes-and-eof.1.log"; seal "$lane"'
+case_ unexercised 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \
+  'sed -i "s/^workload .*/workload sent=0/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ altered-peer 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \
+  'sed -i "s/^observe udp-a 0:8:/observe udp-a None:8:/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ unknown-observation 1 \
+  '::error::6.12.115 tcp/bytes-and-eof attempt 1: observations do not establish PASS' \
+  'sed -i "/^outcome/i observe harness-exception error" "$lane/tcp.bytes-and-eof.1.log"; seal "$lane"'
+case_ false-control 1 \
+  '::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient' \
+  'sed -i "s/^observe udp-b .*/observe udp-b/" "$lane/control.planted-wrong-recipient.1.log"; seal "$lane"'
 # The product case delivered to the wrong peer: a genuine negative outcome,
 # attributed to its lane, suite, case and attempt.
 case_ wrong-recipient-outcome 1 \
@@ -111,7 +134,7 @@ case_ wrong-recipient-outcome 1 \
 case_ renamed-case-same-count 1 \
   '::error::6.12.115 tcp/bytes-only attempt 1: the manifest names no case tcp/bytes-only
 ::error::6.12.115 tcp/bytes-and-eof: no attempt' \
-  'rm "$lane/tcp.bytes-and-eof.1.log"; attempt "$lane/tcp.bytes-only.1.log" tcp bytes-only PASS "$sha"; seal "$lane"'
+  'mv "$lane/tcp.bytes-and-eof.1.log" "$lane/tcp.bytes-only.1.log"; sed -i "s/^case bytes-and-eof/case bytes-only/" "$lane/tcp.bytes-only.1.log"; seal "$lane"'
 case_ missing-case 1 '::error::6.12.115 tcp/bytes-and-eof: no attempt' \
   'rm "$lane/tcp.bytes-and-eof.1.log"; seal "$lane"'
 # A record filed under one case that names another: the same case twice.
@@ -147,7 +170,7 @@ case_ unsealed-lane 1 \
 case_ unsealed-attempt 1 '::error::6.12.115: tcp.bytes-and-eof.2.log is not in SHA256SUMS' \
   'attempt "$lane/tcp.bytes-and-eof.2.log" tcp bytes-and-eof PASS "$sha"'
 case_ altered-after-seal 1 '::error::6.12.115 udp.exact-recipient.1.log: does not match SHA256SUMS' \
-  'sed -i "s/^outcome .*/outcome PASS/; s/a-received 16/a-received 15/" "$lane/udp.exact-recipient.1.log"'
+  'sed -i "s/^outcome .*/outcome PASS/; s/udp-a 0:8/udp-a 0:7/" "$lane/udp.exact-recipient.1.log"'
 case_ unreadable-attempt 1 \
   '::error::6.12.115 udp.exact-recipient.1.log: the attempt could not be read: {lane}/udp.exact-recipient.1.log: No such file or directory' \
   'rm "$lane/udp.exact-recipient.1.log"; ln -s nowhere "$lane/udp.exact-recipient.1.log"'
@@ -202,7 +225,6 @@ historical
 # binary that made it is not in the repository. However it is recounted, it
 # cannot qualify another binary, even of its own revision; and the genuine
 # negative outcome captured with it stays a failure of its product cases.
-live="$here/../docs/research/data/2026-12-20-release-gate"
 live_rev=ad7362ad4833714fa026d8434e8de3ffe1858e09
 live_sha=31e3a39d5b4699f8ef536cb57a37d6a679d16632afff369959bd97521d459b4c
 captured() { # name, evidence, then the lines the output must hold exactly
@@ -222,6 +244,8 @@ captured() { # name, evidence, then the lines the output must hold exactly
 }
 captured captured-live-receipt "$live/live/evidence" ''
 captured captured-defective-binary "$live/live/neg-mutant" \
+  '::error::6.12.115 control/planted-missing-pressure attempt 1: observations do not establish FAIL missing-pressure' \
+  '::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient' \
   '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS' \
   '::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS'
 grep -q "binary-sha256 $live_sha" "$live/live/evidence/6.12.115/udp.exact-recipient.1.log" \

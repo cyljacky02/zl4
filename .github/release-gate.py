@@ -116,10 +116,12 @@ def candidate_identity(path):
     return hashlib.sha256(data).hexdigest(), ARCH_OF_ELF_MACHINE.get(machine, f"e_machine {machine:#x}")
 
 
-def parse_attempt(path, where):
-    """The attempt's fields, or None after reporting why it is unusable."""
-    text = read_text(path, f"{where}: the attempt")
-    if text is None:
+def parse_attempt(data, where):
+    """Parse exactly the bytes just checked against the lane seal."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        error(f"{where}: the attempt is not UTF-8 text")
         return None
     if not text.endswith("end\n"):
         error(f"{where}: the attempt is incomplete: it does not end with its end line")
@@ -162,10 +164,67 @@ def parse_attempt(path, where):
     return fields
 
 
+def observations_match(a):
+    """Reconcile both peers, not just the observer's verdict. Exact singleton
+    rows also reject missing, duplicated, truncated and unknown observations.
+    Metrics and proxy logs are supplementary, never proof of delivery.
+    """
+    rows = []
+    for line in a["observed"]:
+        if line.startswith(("observe proxy-log ", "observe metric ")):
+            continue
+        rows.append(line[len("observe "):])
+    if rows[:1] != ["port-range 40000 40031"] or rows[-1:] != ["proxy-exit 0"]:
+        return False
+    rows = rows[1:-1]
+    name = a["suite"] + "/" + a["case"]
+    pressure = a["pressure"]
+    if name == "tcp/bytes-and-eof":
+        sha = "287f0cef478c3ccdd8b4b9627a4d1388ea7ed309dbfc5fba684753a482dbb354"
+        return (a["workload"] == "sent=262144" and pressure == "none" and rows == [
+            f"tcp-sent 262144 {sha}", f"tcp-a 262144:{sha}", "tcp-b",
+            f"tcp-client-received 262144 {sha} eof"])
+
+    if name in ("udp/established-under-port-exhaustion", "control/planted-missing-pressure"):
+        if a["suite"] == "udp":
+            if pressure != "port-range-exhausted held=31 probe=EAGAIN observed=yes":
+                return False
+        elif not re.fullmatch(r"port-range-exhausted held=0 probe=bound:400(?:[0-2][0-9]|3[01]) observed=no", pressure):
+            return False
+        sizes = [512] * 9
+    elif name in ("udp/exact-recipient", "control/planted-wrong-recipient",
+                  "control/planted-altered-payload", "control/planted-absent-workload"):
+        if pressure != "none" or rows[:1] != ["udp-whole-limit 16340"]:
+            return False
+        rows = rows[1:]
+        sizes = ([8, 9, 64, 512, 1200, 1472, 4000, 8192, 16340] * 2)[:16]
+        if name == "control/planted-absent-workload":
+            sizes = []
+    else:
+        return False
+    if a["workload"] != f"sent={len(sizes)}" or len(rows) != 4:
+        return False
+    # The planted relay corrupts every datagram longer than the nonce.
+    altered = name == "control/planted-altered-payload"
+    packets = [f"{None if altered and size > 8 else i}:{size}" for i, size in enumerate(sizes)]
+    wrong = name == "control/planted-wrong-recipient"
+    peer = rows[2 if wrong else 1].split()
+    port = peer[1].split(":")[-1] if len(peer) > 1 else ""
+    if packets and not re.fullmatch(r"400(?:[0-2][0-9]|3[01])", port):
+        return False
+    received = "".join(f" {packet}:{port}" for packet in packets)
+    replies = "".join(f" {packet}:127.0.0.1:31001" for packet in packets)
+    return rows == [f"udp-sent {len(sizes)}", "udp-a" + ("" if wrong else received),
+                    "udp-b" + (received if wrong else ""), "udp-replies" + replies]
+
+
 def policy_problems(policy):
-    kv = dict(p.split("=", 1) for p in policy.split() if "=" in p)
+    parts = policy.split()
+    kv = dict(p.split("=", 1) for p in parts if "=" in p)
     problems = []
-    if kv.get("uid", "0") == "0":
+    if len(parts) != 6 or set(kv) != {"uid", "cap_eff", "no_new_privs", "io_uring_disabled", "netns", "init_netns"}:
+        problems.append("malformed runtime policy")
+    if not re.fullmatch(r"[1-9][0-9]*", kv.get("uid", "")):
         problems.append("the proxy ran as root")
     if kv.get("cap_eff") != "0000000000000000":
         problems.append("the proxy ran with capabilities")
@@ -173,7 +232,7 @@ def policy_problems(policy):
         problems.append("the proxy could gain privileges")
     if kv.get("io_uring_disabled") != "0":
         problems.append("io_uring was restricted")
-    if not kv.get("netns") or not kv.get("init_netns") or kv["netns"] == kv["init_netns"]:
+    if any(not re.fullmatch(r"net:\[[1-9][0-9]*\]", kv.get(k, "")) for k in ("netns", "init_netns")) or kv["netns"] == kv["init_netns"]:
         problems.append("the case did not run in its own network namespace")
     return problems
 
@@ -222,7 +281,7 @@ def account_lane(lane, lane_dir, manifest, revision, version, cand):
             continue
         suite, case, n = m.group(1), m.group(2), m.group(3)
         where = f"{lane} {suite}/{case} attempt {n}"
-        a = parse_attempt(path, where)
+        a = parse_attempt(data, where)
         if a is None:
             continue
         attempts += 1
@@ -240,6 +299,8 @@ def account_lane(lane, lane_dir, manifest, revision, version, cand):
         if not re.match(re.escape(lane) + r"[-+]", a["kernel"]):
             error(f"{where}: booted kernel {a['kernel'][:80]}, not lane {lane}")
         kernels.add(a["kernel"])
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", a["boot-id"]):
+            error(f"{where}: malformed boot id")
         boots.add(a["boot-id"])
         for p in policy_problems(a["policy"]):
             error(f"{where}: {p}")
@@ -248,11 +309,15 @@ def account_lane(lane, lane_dir, manifest, revision, version, cand):
             error(f"{where}: the manifest names no case {suite}/{case}")
         elif a["outcome"] != want:
             error(f"{where}: {a['outcome']}, expected {want}")
+        elif not observations_match(a):
+            error(f"{where}: observations do not establish {want}")
     if len(boots) > 1 or len(kernels) > 1:
         error(f"{lane}: attempts come from {len(boots)} boots and {len(kernels)} kernels, not one")
     for (suite, case) in cases:
         if (suite, case) not in seen:
             error(f"{lane} {suite}/{case}: no attempt")
+        elif set(seen[suite, case]) != {str(i + 1) for i in range(len(seen[suite, case]))}:
+            error(f"{lane} {suite}/{case}: gap in retained attempts")
     return attempts
 
 
