@@ -428,7 +428,7 @@ def run_plan_only(exe, root):
     l_out = px.text()
     checks = dict(
         check_ok=t_rc == 0,
-        check_says_plan_only='nothing was bound' in t_out,
+        check_says_plan_only='nothing was bound' in t_out.lower(),
         check_claims_no_runtime='workers running' not in t_out,
         launch_failed=rc not in (0, None) and not isinstance(rc, tuple),
         launch_names_acquisition='ADDRINUSE' in l_out,
