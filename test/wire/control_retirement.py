@@ -46,6 +46,24 @@ Cases (expected outcome in parentheses):
               can arrive (nonzero exit within the bound, with the fail-stop
               named in the log; a status-0 exit is a false green)
 
+Held-relay cases (#184's smoke geometry: `tick 5s`, `drain_timeout 3s`, so
+the tick is longer than the 2 s grace). A real TCP relay, client to backend,
+is proven with an exact echo and then left open and idle at SIGTERM. The
+stop is sent at a set phase of the worker's tick, counted from its
+`workers running` line:
+
+  held        SIGTERM 3.5 s into the tick period: the drain deadline falls
+              between ticks and the next tick comes after the grace
+              (exit 0, nothing left at exit, both peers see the relay end)
+  held_early  SIGTERM 0.5 s in: a tick comes between the deadline and the
+              grace; a phase control for `held` (same expectation)
+  held_closed the client closes the relay both ways before SIGTERM, as
+              #184's driver did from 14ddf33; a negative control (same)
+
+For these, the peers' own sockets witness when the relay ended
+(`peer_end_ms`, from SIGTERM), and after exit a fresh listener on the TCP
+port must accept a connection (`tcp_replacement_accepts`).
+
 Output: one JSON row per run on stdout. Exit status 1 if any row violates its
 case's expectation, 2 if a precondition failed (the row is not evidence).
 """
@@ -242,7 +260,19 @@ CASES = {
     'refuse': (130, 128, 'refuse_submit', False, 'clean_or_failstop'),
     'delay': (1, 128, 'delay', False, 'clean'),
     'withhold': (1, 128, 'refuse_all', False, 'failstop'),
+    'held': (1, 128, None, False, 'clean'),
+    'held_early': (1, 128, None, False, 'clean'),
+    'held_closed': (1, 128, None, False, 'clean'),
 }
+
+# name: (tick ms, drain_timeout ms, SIGTERM phase s into the tick period,
+#        client closes first)
+HELD = {
+    'held': (5000, 3000, 3.5, False),
+    'held_early': (5000, 3000, 0.5, False),
+    'held_closed': (5000, 3000, 3.5, True),
+}
+HELD_BOUND_S = 12.0  # past the baseline's tick-late give-up (~6.5 s)
 
 UDP_BASE = 41000
 TCP_PORT = 40900
@@ -250,10 +280,10 @@ BACKEND = 40990
 BOUND_S = 5.0  # external watchdog: TERM to exit
 
 
-def write_config(root, udp, sq):
+def write_config(root, udp, sq, tick_ms=20, drain_ms=300):
     lines = [
         'workers 1', 'affinity off', 'buffers 64', 'buffer_size 4096', 'max_conns 128',
-        f'sq_entries {sq}', 'tick 20ms', 'drain_timeout 300ms', 'log info',
+        f'sq_entries {sq}', f'tick {tick_ms}ms', f'drain_timeout {drain_ms}ms', 'log info',
         f'listen tcp 127.0.0.1:{TCP_PORT} {{', f'    server 127.0.0.1:{BACKEND}', '}',
     ]
     for i in range(udp):
@@ -316,15 +346,61 @@ class Child:
         os.close(self.pidfd)
 
 
+class PeerEnd(threading.Thread):
+    """When a relay peer's own socket sees the relay end (EOF or reset)."""
+
+    def __init__(self, sock, t0):
+        super().__init__(daemon=True)
+        self.sock, self.t0 = sock, t0
+        self.how = self.at_ms = None
+
+    def run(self):
+        self.sock.settimeout(HELD_BOUND_S + 2)
+        try:
+            data = self.sock.recv(64)
+            self.how = 'eof' if data == b'' else f'data {data!r}'
+        except ConnectionResetError:
+            self.how = 'reset'
+        except OSError as e:
+            self.how = f'error {e.errno}'
+        self.at_ms = round((time.monotonic() - self.t0[0]) * 1000, 1)
+
+
+def tcp_replacement_accepts(port, host='127.0.0.1'):
+    """A plain new listener on the port takes a real connection."""
+    lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lst.bind((host, port))
+        lst.listen(1)
+        lst.settimeout(1)
+        with socket.create_connection((host, port), timeout=1) as c:
+            peer, _ = lst.accept()
+            c.sendall(b'replacement')
+            ok = peer.recv(64) == b'replacement'
+            peer.close()
+            return ok
+    except OSError:
+        return False
+    finally:
+        lst.close()
+
+
 def run_case(binary, case, round_no):
     udp, sq, mode, traffic, expect = CASES[case]
+    tick_ms, drain_ms, phase_s, client_closes = HELD.get(case, (20, 300, None, False))
+    bound_s = HELD_BOUND_S if case in HELD else BOUND_S
     ports = {UDP_BASE + i for i in range(udp)}
     row = {'case': case, 'round': round_no, 'udp_listeners': udp, 'sq_entries': sq, 'mode': mode}
+    if case in HELD:
+        row.update(tick_ms=tick_ms, drain_timeout_ms=drain_ms, term_phase_s=phase_s, client_closes_first=client_closes)
     backend = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     backend.bind(('127.0.0.1', BACKEND))
     backend.settimeout(1)
+    tcp_backend = client_tcp = backend_tcp = None
+    peers = []
+    t_term = [0.0]
     with tempfile.TemporaryDirectory(prefix='zl4-189-') as root:
-        cfg = write_config(root, udp, sq)
+        cfg = write_config(root, udp, sq, tick_ms, drain_ms)
         log = Path(root) / 'log'
         pid, fd = launch(binary, cfg, log, notify=mode is not None)
         child = Child(pid)
@@ -339,6 +415,7 @@ def run_case(binary, case, round_no):
                     row['precondition'] = 'not running: ' + log.read_text()[-400:]
                     return row
                 time.sleep(0.005)
+            running_at = time.monotonic()
             # Every listener armed: the kernel holds a socket for each port.
             seen = {p for p, _ in udp_sockets_on(ports)}
             row['listeners_seen_before'] = len(seen)
@@ -357,11 +434,45 @@ def run_case(binary, case, round_no):
                 if not row['echo_ok']:
                     row['precondition'] = 'echo through proxy failed'
                     return row
-            time.sleep(0.1)  # several ticks with everything armed
+            if case in HELD:
+                # A real relay: client -> zl4 -> backend, proven by an exact
+                # echo, then left idle (or closed by the client) at the stop.
+                tcp_backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_backend.bind(('127.0.0.1', BACKEND))
+                tcp_backend.listen(4)
+                tcp_backend.settimeout(2)
+                client_tcp = socket.create_connection(('127.0.0.1', TCP_PORT), timeout=2)
+                backend_tcp, _ = tcp_backend.accept()
+                client_tcp.sendall(b'189-held')
+                got = backend_tcp.recv(64)
+                backend_tcp.sendall(b'189-held-ack:' + got)
+                row['relay_echo_ok'] = client_tcp.recv(64) == b'189-held-ack:189-held'
+                if not row['relay_echo_ok']:
+                    row['precondition'] = 'TCP relay echo failed'
+                    return row
+                if client_closes:
+                    client_tcp.shutdown(socket.SHUT_RDWR)
+                    client_tcp.close()
+                    client_tcp = None
+                    backend_tcp.settimeout(2)
+                    row['backend_saw_close_before_term'] = backend_tcp.recv(64) == b''
+                else:
+                    peers = [PeerEnd(client_tcp, t_term), PeerEnd(backend_tcp, t_term)]
+                wait = running_at + phase_s - time.monotonic()
+                if wait < 0:
+                    row['precondition'] = f'setup overran the phase by {-wait:.3f} s'
+                    return row
+                time.sleep(wait)
+                row['term_at_s'] = round(time.monotonic() - running_at, 3)
+            else:
+                time.sleep(0.1)  # several ticks with everything armed
             if sup is not None:
                 sup.switch(mode, delay_ms=30, window_ms=100)
+            t_term[0] = time.monotonic()
+            for p in peers:
+                p.start()
             os.kill(pid, signal.SIGTERM)
-            status, took = child.wait(BOUND_S)
+            status, took = child.wait(bound_s)
             # Observed the instant the process is gone, before anything else.
             left = udp_sockets_on(ports)
             refused_bind = replacement_bind_failures(ports)
@@ -380,6 +491,12 @@ def run_case(binary, case, round_no):
                 time.sleep(0.0005)
             row['leftover_gone_ms'] = round((time.monotonic() - t) * 1000, 2)
             row['tcp_replacement_bind_refused'] = tcp_bind_refused(TCP_PORT)
+            if case in HELD:
+                row['tcp_replacement_accepts'] = tcp_replacement_accepts(TCP_PORT)
+                for p in peers:
+                    p.join(2)
+                row['peer_end'] = [p.how for p in peers]
+                row['peer_end_ms'] = [p.at_ms for p in peers]
             text = log.read_text()
             drain_at = text.find('draining')
             row['log_draining'] = drain_at >= 0
@@ -388,6 +505,7 @@ def run_case(binary, case, round_no):
             row['log_sq_refusals_in_drain'] = text[max(drain_at, 0):].count('submission queue exhausted') if drain_at >= 0 else 0
             row['log_fail_stop'] = [m for m in ('ring unusable', 'retaining worker memory', 'WorkerRingUnusable', 'WorkerUnsettled') if m in text]
             row['log_tail'] = [l for l in text.splitlines() if 'worker 0' in l or 'fatal' in l][-4:]
+            row['log_drain_deadline'] = 'drain deadline reached' in text
             if sup is not None:
                 sup.done = True
                 sup.join(1)
@@ -397,6 +515,9 @@ def run_case(binary, case, round_no):
             if fd is not None:
                 os.close(fd)
             backend.close()
+            for s in (client_tcp, backend_tcp, tcp_backend):
+                if s is not None:
+                    s.close()
     # Pressure precondition: the fault must actually have been exercised.
     if mode in ('refuse_submit', 'refuse_window') and (row['supervisor']['refused'] == 0 or row['log_sq_refusals_in_drain'] == 0):
         row['precondition'] = 'no submission refused during the stop'
@@ -408,8 +529,15 @@ def run_case(binary, case, round_no):
         return row
     clean = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
              and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
+    if case in HELD:
+        # Both peers saw the relay end, and a fresh listener owns the port.
+        if client_closes:
+            peers_ended = bool(row.get('backend_saw_close_before_term'))
+        else:
+            peers_ended = len(row['peer_end']) == 2 and all(h in ('eof', 'reset') for h in row['peer_end'])
+        clean = clean and row['tcp_replacement_accepts'] and peers_ended
     # The documented fail-stop, said in the log, within the external bound.
-    failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < BOUND_S and bool(row['log_fail_stop'])
+    failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < bound_s and bool(row['log_fail_stop'])
     row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
     row['ok'] = row['end'] in expect.split('_or_')
     return row

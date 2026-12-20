@@ -4313,6 +4313,100 @@ fn withheldFinalCompletion(fx: *Fixture) !void {
     try std.testing.expectEqual(Worker.Settle.abandoned, w.settle());
 }
 
+/// An idle relay held open at the stop: both receives armed, nothing to send.
+fn heldRelay(fx: *Fixture) u32 {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    w.conns.at(ci).* = .{ .gen = 3, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    tcp.armRecv(w, ci, 0);
+    tcp.armRecv(w, ci, 1);
+    return ci;
+}
+
+// The drain deadline and the 2 s grace are the worker's own, the tick only
+// its cadence. A tick longer than the grace (#184's smoke: `tick 5s`,
+// `drain_timeout 3s`) left the forced close to the first tick past the
+// deadline, the same lap that gave up: `WorkerUnsettled` with the relay's
+// cancels just written.
+test "a held relay is closed on the lap that reaches the drain deadline, not at a later tick" {
+    try Fixture.inChild(.{}, heldRelayClosedAtDeadline);
+}
+
+fn heldRelayClosedAtDeadline(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.shared.cfg.tick_ms = 5_000;
+    fx.shared.cfg.drain_timeout_ms = 3_000;
+    const listen = try armControlFixture(fx);
+    const ci = heldRelay(fx);
+    const c = w.conns.at(ci);
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    w.dispatch(try cancelCompletion(w, listen, 0));
+    w.dispatch(posted(listen, negErrno(.CANCELED), 0));
+    w.dispatch(try cancelCompletion(w, .{ .op = .wake }, 0));
+    w.dispatch(posted(.{ .op = .wake }, negErrno(.CANCELED), 0));
+    // Before the deadline the relay keeps running.
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.active, c.state);
+
+    // The deadline falls between ticks: no tick completes here.
+    w.now = w.drain_deadline;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    const recv = [2]UD{
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 3 },
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 3 },
+    };
+    const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 3 };
+    for (recv) |r| {
+        w.dispatch(try cancelCompletion(w, r, 0));
+        w.dispatch(posted(r, negErrno(.CANCELED), 0));
+    }
+    w.dispatch(posted(close, 0, 0));
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+
+    // Inside the grace, the tick is retired and waited out like the rest.
+    w.now += 1;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    const tick = UD{ .op = .tick };
+    const tick_cancel = try cancelCompletion(w, tick, 0);
+    w.dispatch(posted(tick, negErrno(.CANCELED), 0));
+    w.dispatch(tick_cancel);
+    try std.testing.expectEqual(Worker.Settle.retired, w.settle());
+}
+
+// The same, through the ring: a draining worker's wait must end by its next
+// deadline. Nothing completes here unless the worker acts, and the only timer
+// armed is a 5 s tick.
+test "a draining worker's wait ends at its drain deadline, not at a longer tick" {
+    try Fixture.inChild(.{}, drainWaitBoundedByDeadline);
+}
+
+fn drainWaitBoundedByDeadline(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.shared.cfg.tick_ms = 5_000;
+    fx.shared.cfg.drain_timeout_ms = 200;
+    w.listeners[0].arm = .{};
+    const ci = heldRelay(fx);
+    w.armTick();
+    w.armWake();
+    w.now = sys.nowMs();
+    const start = w.now;
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    var cqes: [16]linux.io_uring_cqe = undefined;
+    while (w.conns.at(ci).state == .active and sys.nowMs() - start < 4_000) {
+        _ = try w.waitForCompletions();
+        w.now = sys.nowMs();
+        w.dispatchBatch(cqes[0..try w.ring.copy_cqes(&cqes, 0)]);
+        try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    }
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(ci).state);
+    // Closed at the deadline (200 ms), well before the tick (5 s).
+    try std.testing.expect(sys.nowMs() - start < 1_000);
+}
+
 // ---------------------------------------------------------------------------
 // #190: owned and borrowed listeners withdraw differently
 // ---------------------------------------------------------------------------
