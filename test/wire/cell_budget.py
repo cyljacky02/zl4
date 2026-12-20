@@ -311,7 +311,7 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            # requirement: must pass. counterexample: best effort, expected to
            # violate the protection requirement. control: best effort, must
            # show no cell limit at work.
-           role='requirement' if on else ('control' if sc in ('flows', 'retire') else 'counterexample'))
+           role='requirement' if on else ('control' if sc in ('flows', 'retire', 'empty') else 'counterexample'))
 
 
 def tcp_echo_server(stop):
@@ -481,7 +481,7 @@ with tempfile.TemporaryDirectory() as root:
         time.sleep(.4)
         before = scrape()
         held0 = val(before, 'zl4_bufs_held')
-        row['pressure'] = dict(bufs_held=held0, sent=sent,
+        row['pressure'] = dict(bufs_held=held0, sent=sent, udp_pending=total(before, 'zl4_udp_pending'),
                                cell_held=val(before, 'zl4_cell_buffers_held', cell='bulk'),
                                cell_pending=val(before, 'zl4_cell_pending', cell='bulk'))
         if sc == 'empty':
@@ -724,6 +724,8 @@ with tempfile.TemporaryDirectory() as root:
             bad.append(f'unexpected counters {row["final"]}')
         if row['final']['udp_dropped'] != shed:
             bad.append(f'udp_dropped {row["final"]["udp_dropped"]} != shed {shed}')
+        if not on and sc == 'empty' and (row['pressure']['udp_pending'] or 0) <= 20:
+            bad.append(f'control: best effort held only {row["pressure"]["udp_pending"]} empty sends, no more than the cap')
         row['violations'] = bad
         status = 1 if bad else 0
     except StopIteration:
