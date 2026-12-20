@@ -29,7 +29,7 @@ tar -xzf "$tarball" -C src
   cat /proc/sys/net/ipv4/ip_local_port_range
   sha256sum "$tarball"
 } > identity.txt
-( cd src && "$zig" build -j1 --release -Dcommit="$commit" --global-cache-dir "$run/gcache" ) > build.log 2>&1
+( cd src && ZIG_GLOBAL_CACHE_DIR="$run/gcache" "$zig" build -j1 --release -Dcommit="$commit" ) > build.log 2>&1
 cp src/zig-out/bin/zl4 "zl4-$commit"
 rm -rf src/.zig-cache gcache
 sha256sum "zl4-$commit" "$here/cell_budget.py" "$here/cell_budget.sh" "$here/cell_budget_lane.sh" >> identity.txt

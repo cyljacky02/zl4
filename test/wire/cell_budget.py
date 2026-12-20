@@ -157,6 +157,12 @@ cmd('ip link set peer up')
 os.setns(parent)
 
 
+def relieve():
+    """Lift the shaping without deleting the qdisc, which would discard the
+    datagrams it still queues: they are owed to their clients."""
+    cmd('tc qdisc change dev slow root tbf rate 10gbit burst 1mb limit 262144')
+
+
 def in_child(make):
     os.setns(child)
     try:
@@ -182,6 +188,8 @@ elif sc == 'retire':
     expect_held = 8 if on else None
 else:
     expect_held = 0
+if expect_held is not None:
+    expect_held *= workers   # per-worker arenas and budgets; every worker saturates
 expect_pending = min(8 * args.flows * args.busy, 20) if sc == 'empty' else None
 
 
@@ -461,7 +469,7 @@ with tempfile.TemporaryDirectory() as root:
                                    flows=val(mr, 'zl4_cell_flows', cell='bulk'),
                                    cell_held=val(mr, 'zl4_cell_buffers_held', cell='bulk'),
                                    bufs_held=val(mr, 'zl4_bufs_held'))
-            if row['retiring']['active'] != 0 or row['retiring']['timeouts'] != 1:
+            if row['retiring']['active'] != 1 or row['retiring']['timeouts'] != 1:   # the quiet session stays
                 invalid('binding did not expire while its replies were pending', row=row)
             newc = udp()
             newc.connect((host, busy_port['A0']))
@@ -474,7 +482,7 @@ with tempfile.TemporaryDirectory() as root:
             mr2 = scrape()
             row['new_while_retiring'] = dict(backend_got=early and early.decode(),
                                              refused=total(mr2, 'zl4_udp_flows_refused', reason='cell_flows'))
-            cmd('tc qdisc del dev slow root')
+            relieve()
             got_slow = 0
             client['A0'][0].settimeout(.5)
             try:
@@ -593,7 +601,7 @@ with tempfile.TemporaryDirectory() as root:
                              shed={k: v for k, v in mid.get('zl4_cell_shed', {}).items() if v})
 
         # --- relief -------------------------------------------------------------
-        cmd('tc qdisc del dev slow root')
+        relieve()
         recv = {n: 0 for n in busy_names}
         seen = set()
         socks = {}
@@ -654,8 +662,8 @@ with tempfile.TemporaryDirectory() as root:
             budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0}[sc]
             if bulk_cell:
                 if w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or \
-                        (sc != 'empty' and w['cell_peak'] != expect_held):
-                    bad.append(f'cell peak {w["cell_peak"]} (want {expect_held}, at most {budget_held})')
+                        (sc != 'empty' and w['cell_peak'] != expect_held // workers):
+                    bad.append(f'cell peak {w["cell_peak"]} per worker (want {expect_held // workers}, at most {budget_held})')
             per_listener = {'isolate': 32, 'reserve': 40, 'up': 24}.get(sc)
             if per_listener and bulk_cell:
                 for n, pk in w['listener_peaks'].items():
