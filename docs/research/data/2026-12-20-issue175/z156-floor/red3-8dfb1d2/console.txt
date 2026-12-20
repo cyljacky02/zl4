@@ -1,0 +1,29 @@
+run=/home/bread.guest/z167-lab/175-red3-8dfb1d2-1797761876-132302
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Sun Dec 20 18:17:56 CST 2026
+7c1fdbdd5e14ccf72a185c14bd841c90f719186e926dc3db06afec0b6802196d  /home/bread.guest/z167-lab/175-inputs/red3.tgz
+lock acquired Sun Dec 20 18:21:56 CST 2026
+fmt exit=0
+build exit=0
+27df54d2430aedb81a71aa7f7b0b4af12fb3ee61f352dafd1c3f7af2d2386c44  /home/bread.guest/z167-lab/175-red3-8dfb1d2-1797761876-132302/out/bin/zl4
+zl4 1.0.0-beta.1 (8dfb1d2) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== wire endpoint_claim Sun Dec 20 18:22:49 CST 2026
+alias_mapped               fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_kept_claim']
+alias_scoped6              fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_exact', 'tuples_kept', 'nothing_diverted', 'incumbent_kept_claim']
+alias_specific_over_wild   fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_exact', 'nothing_diverted', 'incumbent_kept_claim']
+alias_wild4                fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_kept_claim']
+alias_wild6                fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_kept_claim']
+conservative_other_addr    fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_kept_claim']
+same_port_udp              fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_udp', 'incumbent_exact', 'tuples_kept', 'nothing_diverted', 'incumbent_kept_claim']
+same_port_tcp              fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'says_tcp', 'incumbent_exact', 'nothing_diverted']
+stats_port                 fail   ['no_inet_bind', 'names_port', 'names_owner', 'says_tcp']
+final_claim_fails          fail   ['exited_by_itself', 'refused', 'no_inet_bind', 'names_port', 'names_owner', 'incumbent_exact', 'tuples_kept', 'nothing_diverted']
+other_port                 pass   
+cross_proto                pass   
+simultaneous               fail   ['every_trial_one_winner']
+withdrawal                 fail   ['early_exited_by_itself', 'early_refused', 'early_no_inet_bind', 'early_names_port', 'early_names_owner', 'incumbent_exact_while_contended', 'successor_holds_claim']
+residual_socket            fail   ['exited_by_itself', 'refused', 'no_successful_inet_bind', 'names_port', 'says_ADDRINUSE', 'holder_exact', 'nothing_diverted']
+limit_after_start          pass   
+claim exit=1
+done Sun Dec 20 18:23:42 CST 2026

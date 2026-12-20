@@ -19,3 +19,7 @@ _Avoid_: core feature, required feature, baseline feature
 **Optional kernel feature**:
 A kernel capability zl4 uses only when a configuration knob enables it.
 _Avoid_: optional feature, gated feature, fallback
+
+**Endpoint claim**:
+A run's right, held before its first public bind, to a transport and port across every address in its network namespace; it coordinates zl4 runs only and fences nothing else.
+_Avoid_: lock, lease, port ownership (for exclusion of other programs)
