@@ -128,6 +128,19 @@ pub const Stats = struct {
     /// message. Also in `udp_dropped`. Counted apart because the remedy is a
     /// larger `buffer_size`, not less load (udp.zig).
     udp_oversized: Counter = .{},
+    /// Moves of an open UDP flow to a new binding that its listener's policy
+    /// asked for (`udp.replaceSession`). Each attempt ends in exactly one of
+    /// the three below, so `attempted = moved + deferred + failed`.
+    udp_moves_attempted: Counter = .{},
+    /// Moves committed: the new binding was had whole (slot, connected
+    /// socket, return receive) before the old one began to retire.
+    udp_sessions_moved: Counter = .{},
+    /// Moves refused for a local shortage or a drain; the flow kept its
+    /// binding, and the datagram that asked was dropped (`udp_dropped`).
+    udp_moves_deferred: Counter = .{},
+    /// Moves refused because no backend that is up could be had; the flow
+    /// kept its binding, and the datagram that asked was dropped.
+    udp_moves_failed: Counter = .{},
 
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
@@ -273,12 +286,12 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 43 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 488 bytes, and the evidence-only slot-use
+    // 47 scalar counter/gauge fields plus the histogram's 18 counter words —
+    // this pad excluded — occupy 520 bytes, and the evidence-only slot-use
     // mask 8 more when compiled in. The count is by hand because the struct
     // cannot introspect itself mid-definition; the size tests below are the
     // guard against a missed update.
-    _pad: [(64 - ((61 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((65 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
@@ -576,7 +589,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 512) @compileError("Stats is no longer eight cache lines");
+        if (@sizeOf(Stats) != 576) @compileError("Stats is no longer nine cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
