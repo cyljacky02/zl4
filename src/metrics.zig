@@ -457,7 +457,10 @@ pub const Registry = struct {
     /// sample at most 181 (64 bytes each for listener and cell).
     pub fn bodyBytes(self: *const Registry) usize {
         var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
-        for (self.groups) |*g| n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
+        for (self.groups) |*g| {
+            n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
+            if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
+        }
         return n;
     }
 };
@@ -473,6 +476,8 @@ pub const ListenerCell = struct {
 /// series. Even charging that line per server and using a 62-byte listener
 /// label, 58-byte backend and 20-digit counters takes under 2 KiB.
 const HEALTH_BYTES_PER_SERVER = 2048;
+/// Five per-listener series of at most ~140 bytes each.
+const HEALTH_BYTES_PER_LISTENER = 1024;
 
 const Field = struct {
     name: []const u8,
@@ -711,10 +716,19 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 ///                                  issued, else why this host could not
 ///   zl4_health_checks              outcome="pass|fail|unknown" counters
 ///   zl4_health_unissued            the unknowns by reason
+///   zl4_health_late_turns          turns that began more than one interval
+///                                  after they fell due (#170)
 ///   zl4_listener_fail_open         1 while every backend is DOWN
+///
+/// and per listener, the checker's schedule (#170):
+///
+///   zl4_health_in_flight           checks in flight
+///   zl4_health_waiting             backends due and not yet started
+///   zl4_health_oldest_wait_ms      how long the oldest of those has waited
+///   zl4_health_turn_wait_max_ms    the longest a turn has waited since start
 fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
-    const Series = enum { up, result, age, stale, unavailable, checks, unissued };
+    const Series = enum { up, result, age, stale, unavailable, checks, unissued, late };
     inline for (comptime std.enums.values(Series)) |series| {
         const name = switch (series) {
             .up => "zl4_backend_up",
@@ -724,8 +738,9 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
             .unavailable => "zl4_health_unavailable",
             .checks => "zl4_health_checks",
             .unissued => "zl4_health_unissued",
+            .late => "zl4_health_late_turns",
         };
-        const kind = if (series == .checks or series == .unissued) "counter" else "gauge";
+        const kind = if (series == .checks or series == .unissued or series == .late) "counter" else "gauge";
         var any = false;
         for (reg.groups) |*g| any = any or g.evidence.len > 0;
         if (any and !out.line("# TYPE {s} {s}", .{ name, kind })) return null;
@@ -766,6 +781,7 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
                         }
                         break :blk true;
                     },
+                    .late => out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{ name, lst, i, ev.late_turns.load(.monotonic) }),
                 };
                 if (!ok) return null;
             }
@@ -777,6 +793,20 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     for (reg.groups) |*g| {
         if (g.evidence.len == 0) continue;
         if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), g.fail_open.load(.monotonic) })) return null;
+    }
+    const Schedule = enum { in_flight, waiting, oldest_wait_ms, turn_wait_max_ms };
+    inline for (comptime std.enums.values(Schedule)) |series| {
+        if (any and !out.line("# TYPE zl4_health_{s} gauge", .{@tagName(series)})) return null;
+        for (reg.groups) |*g| {
+            if (g.evidence.len == 0) continue;
+            const v: u64 = switch (series) {
+                .in_flight => g.health_in_flight.load(.monotonic),
+                .waiting => g.health_waiting.load(.monotonic),
+                .oldest_wait_ms => g.health_oldest_wait_ms.load(.monotonic),
+                .turn_wait_max_ms => g.health_turn_wait_max_ms.load(.monotonic),
+            };
+            if (!out.line("zl4_health_{s}{{listener=\"{s}\"}} {d}", .{ @tagName(series), g.label(), v })) return null;
+        }
     }
     return out.buffer.n;
 }

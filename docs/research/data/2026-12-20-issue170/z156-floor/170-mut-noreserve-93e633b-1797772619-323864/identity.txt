@@ -1,0 +1,7 @@
+2026-12-20T13:16:59Z
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+0.17.0
+10dc9ad590d9549ca78a12e8de566d1fac72981bce24a8a8ac008dcd9bd627b5  /home/bread.guest/z167-lab/170-inputs/tree-mut-noreserve-93e633b.tgz
+commit=mut-noreserve
+ed623873438ca069255a8241d864957499b77e6bb41c445e0853640115dbd780  zig-out/bin/zl4
