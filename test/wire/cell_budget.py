@@ -76,6 +76,7 @@ ap.add_argument('--window', type=float, default=1.1, help='seconds observed befo
 ap.add_argument('--stream', type=float, default=0,
                 help='isolate/reserve/up: each busy listener keeps receiving this many datagrams per second '
                      'through the window, so shedding races the protected work')
+ap.add_argument('--move-adapter', action='store_true', help='requires cell_budget_move.patch (test build only)')
 ap.add_argument('--label', default='')
 args = ap.parse_args()
 
@@ -304,13 +305,19 @@ if with_tcp:
 # A third, otherwise idle listener shares the exhausted parent. Its own
 # listener and flow limits cannot be the reason for a shed.
 first = sc == 'isolate' and on and workers == 1 and args.busy == 2
+if args.move_adapter and not first:
+    invalid('move adapter needs isolate --busy 2 --budget on --workers 1')
 if first:
     fresh = udp()
     fresh.connect((host, F_PORT))
 if sc == 'flows' or first:
     backend['F'] = udp()
-    config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout 2s\n'
-               f' server {host}:{backend["F"].getsockname()[1]}\n}}\n')
+    extra = ''
+    if args.move_adapter:
+        backend['G'] = udp()
+        extra = f' server {host}:{backend["G"].getsockname()[1]}\n'
+    config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout {"0" if first else "2s"}\n'
+               f' server {host}:{backend["F"].getsockname()[1]}\n{extra}}}\n')
 
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
            driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -476,6 +483,25 @@ with tempfile.TemporaryDirectory() as root:
             status = 1 if bad else 0
             raise StopIteration
 
+        if first:
+            targets = [backend['F']]
+            if args.move_adapter:
+                targets.append(backend['G'])
+
+            def exchange(payload):
+                fresh.send(payload)
+                ready = select.select(targets, [], [], 1)[0]
+                assert len(ready) == 1, ready
+                msg, src = ready[0].recvfrom(65536)
+                assert msg == payload, msg
+                ready[0].sendto(b'echo:' + payload, src)
+                assert fresh.recv(65536) == b'echo:' + payload
+                assert not select.select(targets + [fresh], [], [], .05)[0], 'duplicate'
+                return targets.index(ready[0]), src
+
+            if args.move_adapter:
+                row['original'] = exchange(b'open')
+
         # --- pressure ---------------------------------------------------------
         sent = {n: 0 for n in busy_names}
         offer = 20 if sc == 'retire' else args.offer
@@ -519,25 +545,30 @@ with tempfile.TemporaryDirectory() as root:
         if first:
             def bindings():
                 # Namespace-local kernel sockets connected to this backend.
-                remote = f'0100007F:{backend["F"].getsockname()[1]:04X}'
-                return [line.split()[1] for line in Path('/proc/net/udp').read_text().splitlines()[1:]
-                        if line.split()[2] == remote]
+                remotes = [f'0100007F:{s.getsockname()[1]:04X}' for s in targets]
+                return sorted(line.split()[1:3] for line in Path('/proc/net/udp').read_text().splitlines()[1:]
+                              if line.split()[2] in remotes)
 
             def admission(m):
                 return dict(opened=val(m, 'zl4_udp_sessions_opened'), active=val(m, 'zl4_udp_sessions_active'),
                             flows=val(m, 'zl4_cell_flows', cell='bulk'), peak=val(m, 'zl4_cell_flows_peak', cell='bulk'),
                             queued=val(m, 'zl4_udp_packets_up'), sockets=bindings(),
                             shed=val(m, 'zl4_cell_shed', cell='bulk', scope='cell', kind='buffers'),
+                            moved=val(m, 'zl4_udp_sessions_moved'), attempts=val(m, 'zl4_udp_moves_attempted'),
+                            deferred=val(m, 'zl4_udp_moves_deferred'),
                             rejected=val(m, 'zl4_udp_rejected', direction='up', reason='budget'))
 
             pre = admission(before)
-            fresh.send(b'never-forward')
-            unexpected = select.select([backend['F']], [], [], .1)[0]
+            fresh.send(b'move-now' if args.move_adapter else b'never-forward')
+            unexpected = select.select(targets, [], [], .1)[0]
             post = admission(scrape())
             row['first'] = dict(before=pre, after=post, arrived=bool(unexpected))
-            if pre['sockets'] or pre['flows'] != 4 or held0 != 40 or not pre['shed']:
+            if len(pre['sockets']) != int(args.move_adapter) or pre['flows'] != args.flows * 2 + int(args.move_adapter) or held0 != 40 or not pre['shed']:
                 invalid('parent not saturated independently of new client', row=row)
-            if unexpected or post != dict(pre, shed=pre['shed'] + 1, rejected=pre['rejected'] + 1):
+            expected = dict(pre, shed=pre['shed'] + 1, rejected=pre['rejected'] + 1)
+            if args.move_adapter:
+                expected.update(attempts=1, deferred=1)
+            if unexpected or post != expected:
                 pre_bad.append('parent shed must not open a binding, take a flow credit or queue a send')
 
         if sc == 'retire':
@@ -754,14 +785,18 @@ with tempfile.TemporaryDirectory() as root:
             drain_quiet(time.monotonic() + 2, len(q_sent))
         time.sleep(.2)
         if first:
-            fresh.send(b'retry')
-            msg, src = backend['F'].recvfrom(65536)
-            assert msg == b'retry', msg
-            backend['F'].sendto(b'recovered', src)
-            assert fresh.recv(65536) == b'recovered'
-            row['first']['retry'] = dict(source=src, **admission(scrape()))
-            if bindings() != [f'0100007F:{src[1]:04X}'] or select.select([backend['F'], fresh], [], [], .05)[0]:
-                pre_bad.append('expected just the retry and one connected socket after relief')
+            if args.move_adapter:
+                row['retained'] = exchange(b'unchanged')
+                if row['retained'] != row['original']:
+                    pre_bad.append('failed move lost the original binding')
+            target, src = exchange(b'move-new' if args.move_adapter else b'retry')
+            retry = dict(source=src, target=target, **admission(scrape()))
+            row['first']['retry'] = retry
+            if args.move_adapter and (target == row['original'][0] or retry['moved'] != 1 or
+                                      retry['attempts'] != 2 or exchange(b'stable') != (target, src)):
+                pre_bad.append('retry did not commit exactly one move to the other server')
+            if bindings() != [[f'0100007F:{src[1]:04X}', f'0100007F:{targets[target].getsockname()[1]:04X}']]:
+                pre_bad.append('expected one connected socket after relief')
         fin = scrape()
         shed = total(fin, 'zl4_cell_shed') or 0
         rejected = {k: v for k, v in fin.get('zl4_udp_rejected', {}).items() if v}
