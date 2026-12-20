@@ -276,6 +276,9 @@ REFUSE = {
     'mapped_tcp': ([tcp(f'[::ffff:127.0.0.1]:{P}', a), tcp(f'{L4}:{P}', b)], None, [('tcp', L4, P)], [render(f'[::ffff:127.0.0.1]:{P}'), f'{L4}:{P}']),
     'dual_tcp': ([tcp(f'[::]:{P}', a), tcp(f'0.0.0.0:{P}', b)], None, [('tcp', L4, P), ('tcp', '::1', P)], [render(f'[::]:{P}'), f'0.0.0.0:{P}']),
     'dual_udp': ([udp(f'[::]:{P}', a), udp(f'{L4}:{P}', b)], None, [('udp', L4, P), ('udp', '::1', P)], [render(f'[::]:{P}'), f'{L4}:{P}']),
+    # Linux ignores sin6_scope_id unless the address is link-local, so both
+    # bind [::1] with no device and join one SO_REUSEPORT group.
+    'scope_v6_tcp': ([tcp(f'[::1%1]:{P}', a), tcp(f'[::1%2]:{P}', b)], None, [('tcp', '::1', P)], [render(f'[::1]:{P}')]),
     'stats_tcp': ([tcp(f'{L4}:{P}', a)], f'workers 2\naffinity off\nstats {L4}:{P}\n', [('tcp', L4, P)], [f'{L4}:{P}']),
     'steer_affinity_off': ([tcp(f'{L4}:{P}', a)], 'workers 2\naffinity off\nreuseport_steer cpu\n', [('tcp', L4, P)], ['affinity']),
     'steer_udp_only': ([udp(f'{L4}:{P}', a)], 'workers 2\naffinity on\nreuseport_steer cpu\n', [('udp', L4, P)], ['TCP']),
