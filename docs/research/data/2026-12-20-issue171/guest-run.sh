@@ -7,7 +7,8 @@
 #     timeout --kill-after=10 3000 bash guest-run.sh <label> <commit> <tarball> <zig> <suites> [rows...]
 #
 # suites: comma list of control (control_capacity rows), adapter
-# (control_capacity_udp rows, an adapter tree only), turns (#170 rows),
+# (control_capacity_udp rows, an adapter tree only; given rows are its own
+# unless control runs too), turns (#170 rows),
 # evidence (#169 rows), unit; or none (build only). With BASELINE=<binary>
 # the same control rows run against it first (the driver is this tree's).
 set -uo pipefail
@@ -39,7 +40,8 @@ if has control; then
   done
 fi
 if has adapter; then
-  read -r -a ad <<< "${ADROWS:-}"
+  # The rows given are the adapter's when control is not also run.
+  if has control; then ad=(); else ad=("$@"); fi
   ZL4_TIMING_LOCK=none bash test/wire/control_capacity_udp.sh "$R/zl4-$commit" "$R/out-adapter" "${ad[@]}" \
     | tee -a "$R/adapter-summary.txt"
   [[ ${PIPESTATUS[0]} == 0 ]] || st=1
