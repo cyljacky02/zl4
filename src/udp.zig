@@ -59,10 +59,11 @@ pub fn replyRoom(buffer_size: u32) u32 {
 /// its prefix. `udp_dropped` counts it with every other shed datagram, and
 /// `udp_oversized` by itself, because the remedy differs: a larger
 /// `buffer_size`, not less load.
-inline fn dropOversized(w: *Worker, bid: u16) void {
-    w.stats.udp_oversized.inc();
+fn reject(w: *Worker, direction: metrics.UdpDirection, bid: u16, reason: metrics.UdpRejection) void {
+    w.stats.udp(direction).rejected.inc(reason);
+    if (reason == .oversized) w.stats.udp_oversized.inc();
     w.stats.udp_dropped.inc();
-    dropBuffer(w, bid);
+    if (bid != NILB) dropBuffer(w, bid);
 }
 
 pub const State = enum(u8) { free = 0, open, closing };
@@ -89,6 +90,7 @@ pub const Session = struct {
     arm: rearm.Arm = .{},
 
     fd_up: sys.fd_t = -1,
+    sampled_drops: u32 = 0,
     last_ms: u64 = 0,
 
     /// Flow key.
@@ -98,6 +100,40 @@ pub const Session = struct {
     sa: [28]u8 align(8) = @splat(0),
     sa_len: u32 = 0,
 };
+
+/// Linux SO_MEMINFO, uapi/linux/sock_diag.h: SK_MEMINFO_DROPS is the
+/// ninth u32. Read while we still own the fd. The kernel reports a running
+/// per-socket count; charge only the delta, including across one wrap.
+/// Multiple wraps and drops after our last observation remain unknown.
+pub fn sampleDrops(work: *metrics.UdpWork, fd: sys.fd_t, previous: *u32) void {
+    var info: [9]u32 = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(info));
+    const rc = linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.MEMINFO, @ptrCast(&info), &len);
+    if (linux.errno(rc) != .SUCCESS or len < @sizeOf(@TypeOf(info))) {
+        work.kernel_drop_sample_errors.inc();
+        return;
+    }
+    work.kernel_drops_observed.add(info[8] -% previous.*);
+    previous.* = info[8];
+    work.kernel_drop_samples.inc();
+}
+
+/// At most one listener slot and one session slot per tick, not a sweep
+/// of a potentially huge pool. Sample again on retirement. The pool's peak
+/// bounds all ever-used indices because the free list first visits unused
+/// slots in ascending order, reusing freed slots first.
+pub fn sampleTick(w: *Worker) void {
+    if (w.listeners.len != 0) {
+        const l = &w.listeners[w.sample_listener];
+        w.sample_listener = (w.sample_listener + 1) % w.listeners.len;
+        if (l.cfg.proto == .udp and l.fd >= 0) sampleDrops(w.stats.udp(.up), l.fd, &l.sampled_drops);
+    }
+    if (w.sessions.live != 0) {
+        const s = w.sessions.at(w.sample_session);
+        w.sample_session = (w.sample_session + 1) % w.sessions.peak;
+        if (s.state == .open) sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
+    }
+}
 
 inline fn recvUd(si: u32, gen: u16) UD {
     return .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = gen };
@@ -166,7 +202,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
     }
     switch (ud.op) {
         .udp_recv_up => onUpstreamRecv(w, si, cqe),
-        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud.aux, cqe),
+        .udp_send_up, .udp_send_cli => onSendDone(w, si, ud, cqe),
         // A close changes no state: its completion only ends its reference.
         .udp_close => {},
         else => unreachable,
@@ -197,6 +233,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     defer if (!more) w.receiveEnded(Worker.listenerArm(lid), wrk.outOfBuffers(cqe));
 
     if (cqe.res <= 0) {
+        if (cqe.res < 0) w.stats.udp(.up).receiveError(cqe.err());
         if (cqe.res < 0) switch (cqe.err()) {
             .NOBUFS, .CANCELED, .INTR => {},
             else => w.stats.io_errors.inc(),
@@ -204,10 +241,11 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
         return;
     }
 
+    w.stats.udp(.up).received.inc();
     const total: u32 = @intCast(cqe.res);
     const bid = wrk.bufferOf(cqe) orelse {
         w.stats.io_errors.inc();
-        return;
+        return reject(w, .up, NILB, .malformed);
     };
     // Every buffer-carrying completion advances the shadow of the kernel's
     // ring head (bufring.zig); recvmsg never bundles, so always one.
@@ -219,11 +257,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
 fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     const buf = w.br.data(bid);
     const payload_off: u32 = RECVMSG_HDR + NAME_RESERVED;
-    if (total < payload_off) {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
-    }
+    if (total < payload_off) return reject(w, .up, bid, .malformed);
 
     // A buffer starts at a multiple of `buffer_size`, which need not be a
     // multiple of four: read the header where it lies. An aligned cast
@@ -231,44 +265,25 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     const out: *align(1) const linux.io_uring_recvmsg_out = @ptrCast(buf.ptr);
     // The kernel's verdict for this direction: recvmsg reports a datagram
     // longer than the room left after the header and the address.
-    if ((out.flags & MSG_TRUNC) != 0) {
-        dropOversized(w, bid);
-        return;
-    }
-    if (out.namelen == 0 or out.namelen > NAME_RESERVED) {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
-    }
+    if ((out.flags & MSG_TRUNC) != 0) return reject(w, .up, bid, .oversized);
+    if (out.namelen == 0 or out.namelen > NAME_RESERVED) return reject(w, .up, bid, .malformed);
 
     const key = sys.Addr.fromRaw(buf.ptr + RECVMSG_HDR, out.namelen);
-    if (key.family == 0) {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
-    }
+    if (key.family == 0) return reject(w, .up, bid, .malformed);
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
-    };
+    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse
+        return reject(w, .up, bid, .admission);
 
     const s = w.sessions.at(si);
-    if (s.inflight >= MAX_INFLIGHT) {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
-    }
+    if (s.inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
 
     var op: linux.io_uring_sqe = undefined;
     op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
     if (!w.submitFor(s, .{ .op = .udp_send_up, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
-        w.stats.udp_dropped.inc();
-        dropBuffer(w, bid);
-        return;
+        return reject(w, .up, bid, .submission);
     }
+    w.stats.udp(.up).pending.add(1);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -276,10 +291,17 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     w.stats.bytes_up.add(len);
 }
 
+/// Opens a session for a new flow, or refuses it and counts the refusal once
+/// under its bounded reason (`metrics.UdpRefusal`); the caller drops the
+/// datagram, also once (#188).
 fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
-    if (w.draining) return null;
+    if (w.draining) {
+        w.stats.udp_flows_refused.inc(.draining);
+        return null;
+    }
     const si = w.sessions.alloc() orelse {
         w.stats.conns_rejected.inc();
+        w.stats.udp_flows_refused.inc(.sessions);
         return null;
     };
     const s = w.sessions.at(si);
@@ -294,16 +316,27 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
     const bi = l.sel.pick(&w.rng, hash_key, upstream.NO_SERVER) orelse {
         w.sessions.free(si);
+        w.stats.udp_flows_refused.inc(.no_backend);
         return null;
     };
     s.backend = bi;
 
     const server = l.group.servers[bi];
-    const fd = sys.makeUpstreamSocket(server.addr.family, false, .{
+    // A socket the process or kernel cannot provide is the proxy's
+    // shortage: counted by reason and the backend is not blamed. Descriptor
+    // and memory shortages are not logged; any other socket failure
+    // (`.socket`) is logged by `sys.fail`, once per refused datagram. The
+    // flow's next datagram asks again.
+    const fd = sys.makeDatagramUpstream(server.addr.family, .{
         .sndbuf = l.cfg.sndbuf,
         .rcvbuf = l.cfg.rcvbuf,
-    }) catch {
+    }) catch |e| {
         w.sessions.free(si);
+        w.stats.udp_flows_refused.inc(switch (e) {
+            error.DescriptorsUnavailable => .descriptors,
+            error.MemoryUnavailable => .memory,
+            error.Sys => .socket,
+        });
         return null;
     };
     // A connected datagram socket gives us source filtering and a plain recv
@@ -321,8 +354,14 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
             // No source port or address left here: the proxy's shortage,
             // not the backend's, so no passive-health penalty. The flow's
             // next datagram asks again.
-            error.SourceUnavailable => w.stats.udp_source_unavailable.inc(),
+            error.SourceUnavailable => {
+                w.stats.udp_source_unavailable.inc();
+                w.stats.udp_flows_refused.inc(.source);
+            },
+            error.MemoryUnavailable => w.stats.udp_flows_refused.inc(.memory),
+            error.DescriptorsUnavailable => w.stats.udp_flows_refused.inc(.descriptors),
             error.Sys => {
+                w.stats.udp_flows_refused.inc(.connect);
                 w.stats.connect_failed.inc();
                 l.group.reportFailure(bi);
             },
@@ -381,11 +420,8 @@ pub fn armUpstreamRecv(w: *Worker, si: u32) void {
 /// `bid`, or an empty datagram when there is no buffer (`NILB`).
 fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
-    if (s.state != .open or s.inflight >= MAX_INFLIGHT) {
-        w.stats.udp_dropped.inc();
-        if (bid != NILB) dropBuffer(w, bid);
-        return;
-    }
+    if (s.state != .open) return reject(w, .down, bid, .closing);
+    if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
     var op: linux.io_uring_sqe = undefined;
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
@@ -396,10 +432,9 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     op.off = @intFromPtr(&s.sa);
     op.splice_fd_in = @intCast(s.sa_len);
     if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
-        w.stats.udp_dropped.inc();
-        if (bid != NILB) dropBuffer(w, bid);
-        return;
+        return reject(w, .down, bid, .submission);
     }
+    w.stats.udp(.down).pending.add(1);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -412,9 +447,11 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const more = wrk.hasMore(cqe);
     if (!more) s.arm.ended();
 
+    if (cqe.res >= 0) w.stats.udp(.down).received.inc();
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
+            reject(w, .down, NILB, .malformed);
             closeSession(w, si);
             return;
         };
@@ -424,7 +461,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         // The datagram's real length (`armUpstreamRecv`): above the
         // buffer's size, the buffer holds only its prefix.
         const len: u32 = @intCast(cqe.res);
-        if (len > replyRoom(w.br.bsize)) dropOversized(w, bid) else reply(w, si, bid, len);
+        if (len > replyRoom(w.br.bsize)) reject(w, .down, bid, .oversized) else reply(w, si, bid, len);
     } else if (cqe.res == 0) {
         // An empty datagram: the only thing a zero result means on a
         // connected datagram socket, which has no end of stream and is never
@@ -438,6 +475,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         }
         reply(w, si, NILB, 0);
     } else {
+        w.stats.udp(.down).receiveError(cqe.err());
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
@@ -458,19 +496,36 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     if (!more) w.receiveEnded(Worker.sessionArm(si), wrk.outOfBuffers(cqe));
 }
 
-fn onSendDone(w: *Worker, si: u32, bid: u16, cqe: linux.io_uring_cqe) void {
+fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
+    const work = w.stats.udp(if (ud.op == .udp_send_up) .up else .down);
+    const bid = ud.aux;
+    const expected = if (bid == NILB) 0 else w.br.len[bid];
     // An empty reply was sent without one (`reply`).
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
-    if (cqe.res < 0) {
-        switch (cqe.err()) {
-            .CANCELED => {},
-            // A datagram lost to a signal is a shed datagram like any
-            // other: UDP's honest answer is to count it, not retry (#30).
-            .INTR => w.stats.udp_dropped.inc(),
-            else => w.stats.io_errors.inc(),
-        }
+    work.pending.add(-1);
+    // A UDP SEND is a single-shot operation. Only this target completion
+    // settles the datagram, never a cancel request or a receive error.
+    if (cqe.res == expected) return work.local_completed.inc();
+    if (cqe.res >= 0) {
+        w.stats.io_errors.inc();
+        return work.failed.inc(.short);
+    }
+    switch (cqe.err()) {
+        .CANCELED => work.cancelled.inc(),
+        .INTR => {
+            w.stats.udp_dropped.inc(); // legacy overlap (#30), never retried
+            work.failed.inc(.interrupted);
+        },
+        else => |err| {
+            w.stats.io_errors.inc();
+            work.failed.inc(switch (err) {
+                .MSGSIZE => .message_size,
+                .NOBUFS, .NOMEM, .AGAIN, .MFILE, .NFILE, .ADDRNOTAVAIL => .local_resource,
+                else => .socket,
+            });
+        },
     }
 }
 
@@ -482,6 +537,7 @@ pub fn closeSession(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     s.state = .closing;
+    sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
     // Unlink a parked receive now; an in-flight one stays retired_armed
     // until its final CQE, so teardown can retry a refused cancellation.
     _ = w.parked.retire(w, Worker.sessionArm(si));
@@ -568,11 +624,11 @@ const Relay = struct {
     cfg: config.Config,
     lc: config.Listener,
     servers: [1]config.Server,
-    states: [1]upstream.ServerState,
-    group: upstream.Group,
     stop: std.atomic.Value(bool),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: wrk.Shared,
-    stats: metrics.Stats,
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     listeners: [1]wrk.Listener,
     buckets: [16]u32,
     w: Worker,
@@ -597,11 +653,9 @@ const Relay = struct {
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
             .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms },
             .servers = .{.{ .addr = try sys.localAddr(backend) }},
-            .states = .{.{}},
-            .group = undefined,
             .stop = .init(false),
             .shared = undefined,
-            .stats = .{},
+            .stats = undefined,
             .listeners = undefined,
             .buckets = @splat(NIL),
             .w = undefined,
@@ -609,17 +663,14 @@ const Relay = struct {
             .backend = backend,
         };
         self.lc.servers = &self.servers;
-        self.group = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
-        self.shared = .{
-            .cfg = &self.cfg,
-            .groups = (&self.group)[0..1],
-            .backend_sa = &.{},
-            .backend_salen = &.{},
-            .connect_ts = &.{},
-            .stop = &self.stop,
-            .stats = (&self.stats)[0..1],
-        };
-        self.listeners[0] = .{ .cfg = &self.lc, .group = &self.group, .fd = listen_fd, .local = local };
+        self.cfg.workers = 1;
+        self.cfg.listeners = (&self.lc)[0..1];
+        self.cfg.servers = &self.servers;
+        const run_plan = try @import("plan.zig").compile(&self.cfg, .{ .cpus = 1 });
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
+        self.stats = &self.shared.stats[0];
+        const group = &self.shared.groups[0];
+        self.listeners[0] = .{ .cfg = &self.lc, .group = group, .fd = listen_fd, .local = local };
         const l = &self.listeners[0];
         l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
         l.msg = .{
@@ -631,10 +682,10 @@ const Relay = struct {
             .controllen = 0,
             .flags = 0,
         };
-        try l.sel.init(&self.group);
+        try l.sel.init(group);
         errdefer l.sel.deinit();
 
-        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats, .listeners = &self.listeners, .has_udp = true };
+        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = self.stats, .listeners = &self.listeners, .has_udp = true };
         self.w.ring = linux.IoUring.init(128, 0) catch return error.SkipZigTest;
         errdefer self.w.ring.deinit();
         self.w.br.init(self.w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;

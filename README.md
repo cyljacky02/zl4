@@ -23,7 +23,7 @@ Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
 
 ```
   -c, --config <path>   configuration file (default: ./zl4.conf)
-  -t, --test            parse the configuration and exit
+  -t, --test            check the configuration's run plan and exit; binds nothing
   -w, --workers <n>     override the worker count
   -v, --verbose         debug logging (overrides the file's `log` directive)
   -V, --version
@@ -41,6 +41,27 @@ string. The commit comes from `git describe`, which makes each
 `zig build` re-run `build.zig` instead of reusing its cached configuration;
 `-Dcommit=<id>` names the commit instead and skips both, and outside a git
 checkout the binary says `unknown commit`.
+
+`-t` and a start compile the same run plan (`src/plan.zig`), so whatever one
+refuses, the other refuses with the same lines and exit status 2, before
+anything is bound. The plan refuses two endpoints of the same transport and
+port whose addresses overlap, because the kernel, not the file, would then
+decide which block's servers get the traffic: the same address twice, `0.0.0.0`
+with any IPv4 address, `[::]` with anything (zl4 listens dual-stack), and an
+IPv4-mapped IPv6 address with the IPv4 address it maps. A `%scope` separates
+two IPv6 endpoints only on a link-local address (`fe80::/10`) or `ff01::`/`ff02::`
+multicast; Linux ignores it on any other address, so `[::1%1]` and `[::1%2]`
+are the same endpoint. The `stats` endpoint
+counts as a TCP endpoint. Different addresses, different ports and TCP beside
+UDP on one port are fine, and port 0 never collides. It also refuses
+`reuseport_steer cpu` that cannot hold whatever the kernel says: with
+`affinity off`, with more workers than CPUs, or with no TCP listener.
+
+A plan is intent. `-t` binds no socket and checks no kernel feature, permission
+or capacity, so `configuration OK` does not mean the ports are free or the
+kernel is new enough. A start checks the kernel (*Kernel requirements*), binds,
+and reports what it got (`N/N workers running`); a port another program holds
+fails there, with exit status 1.
 
 Tagged releases are x86_64-linux archives on the repository's GitHub releases;
 [`docs/releases/`](docs/releases/) has each version's notes and how a release
@@ -765,6 +786,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Sustained growth means widen the range or move other port users off it (#168). |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (the same events as `zl4_udp_source_unavailable`) and `connect` (the backend's: also in `zl4_connect_failed`). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory` and `source` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
@@ -782,13 +804,55 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 worker, so a skewed deal from the reuseport hash shows up in the metrics
 rather than only under external CPU sampling.
 
+### Reconciling UDP work
+
+Use quiescent scrapes from the same process, or its final counters. A scrape
+reads independent worker counters, not an atomic snapshot. `direction="up"`
+is client to backend; `down` is backend to client. For each direction, take
+changes in the following `zl4_udp_` series, summing only the reasons within
+one series:
+
+```
+received = rejected + packets_up (or packets_down) + change in deferred
+packets_up (or packets_down) = local_completed + failed + cancelled + change in pending
+```
+
+* `received` counts datagrams taken off a socket, even empty and oversized
+  ones. `rejected{direction,reason}` partitions pre-queue losses into
+  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`.
+  `flows_refused` breaks down `admission`. `deferred` is a gauge of datagrams
+  retained before queueing, currently zero: a refused send is shed, never
+  retried. A parked receive hasn't taken another datagram yet.
+* `packets_up` and `packets_down` keep their original **queue-time** meaning,
+  as do UDP contributions to `zl4_bytes_up` and `zl4_bytes_down`. `pending`
+  counts queued sends still awaiting their own completion, including empty
+  ones. `local_completed` means the kernel returned exactly the payload length;
+  **none of these series means the peer received anything**.
+* `failed{direction,reason}` partitions terminal send failures into
+  `message_size`, `local_resource`, `interrupted`, `socket`, `short`.
+  `cancelled` counts a send's own cancellation result. Legacy `dropped`
+  overlaps all rejections and interrupted sends; `oversized`, `io_errors`
+  and the refusal counters are not extra losses. `receive_cancelled` and
+  `receive_errors{direction,reason}` (`buffers`, `interrupted`, `refused`,
+  `socket`) describe operations, **not** datagrams. For instance, ICMP can
+  arrive after a locally completed send.
+* `kernel_drops_observed` counts sampled socket drops (`SO_MEMINFO`) outside
+  this ledger. Each worker visits one listener and one session slot per tick
+  in rotation and samples again before closing. The count is a lower bound:
+  unsampled sockets or intervals, multiple 32-bit wraps and losses after the
+  last sample are unknown. No series until the first successful sample in
+  that direction; never fill an absent value with zero. `kernel_drop_samples`
+  and `kernel_drop_sample_errors` count successful and failed reads. They
+  don't establish coverage of every socket or count end-to-end loss.
+
 ---
 
 ## Layout
 
 | File | Contents |
 |---|---|
-| `src/main.zig` | CLI, shared state, auxiliaries, signals |
+| `src/main.zig` | CLI, auxiliaries, signals, the shutdown order |
+| `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |

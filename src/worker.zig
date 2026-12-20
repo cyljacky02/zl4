@@ -163,6 +163,7 @@ pub const Listener = struct {
     /// The drain retired this arm while it was in flight, and the ring
     /// refused the cancel: the next tick asks again (`retryRefused`).
     cancel_owed: bool = false,
+    sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
     /// failure until a tick finds the arm standing again. One warning per
     /// episode, however many ticks it lasts (#117).
@@ -264,6 +265,8 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    sample_listener: usize = 0,
+    sample_session: u32 = 0,
     draining: bool = false,
     drain_deadline: u64 = 0,
     /// Published by the worker thread once `init` has settled: 1 when it
@@ -1068,7 +1071,7 @@ pub const Worker = struct {
         std.debug.assert(self.draining);
         if (self.now >= self.abandon_at) {
             sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
-                self.id,                         self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
+                self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
                 @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
             });
             return .abandoned;
@@ -1275,6 +1278,7 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
+            udp.sampleTick(self);
             var idx = self.sess_wheel.advance(self.sessions.items, self.now);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
@@ -1368,6 +1372,7 @@ pub const Worker = struct {
             // cancel is owed, and the tick asks again.
             if (self.parked.retire(self, listenerArm(@intCast(i)))) self.cancelListener(@intCast(i));
             if (l.fd < 0) continue;
+            if (l.cfg.proto == .udp) udp.sampleDrops(self.stats.udp(.up), l.fd, &l.sampled_drops);
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
@@ -2725,17 +2730,14 @@ test "a refused wake re-arm still observes shutdown and does not duplicate a que
 /// the queue fills, so a test reads what the relay asked for off the ring and
 /// forges the completions. `pair` stands in for a connection's two sockets.
 const Fixture = struct {
-    stats: metrics.Stats = .{},
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: Shared,
     lc: config.Listener,
     servers: [2]config.Server,
-    server_state: [2]upstream.ServerState = .{ .{}, .{} },
-    group: upstream.Group,
-    backend_sa: [2]posix.sockaddr.storage = undefined,
-    backend_salen: [2]linux.socklen_t = undefined,
-    connect_ts: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
     listeners: [1]Listener,
     buckets: [4]u32 = @splat(NIL),
     w: Worker,
@@ -2756,38 +2758,34 @@ const Fixture = struct {
         fx.* = .{
             // Process exit, not std.testing's allocator leak check, reclaims
             // successful fixtures whose kernel lifetimes are still outstanding.
-            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10 },
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10, .workers = 1 },
+            .stats = undefined,
             .shared = undefined,
-            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0 },
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin },
             .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
-            .group = undefined,
             .listeners = undefined,
             .w = undefined,
         };
         errdefer fx.cfg.deinit();
-        fx.group = .{ .servers = fx.servers[0..opts.backends], .state = fx.server_state[0..opts.backends], .balance = .round_robin, .health = .{} };
-        for (backends, 0..) |addr, i| fx.backend_salen[i] = addr.toSockaddr(&fx.backend_sa[i]);
-        fx.shared = .{
-            .cfg = &fx.cfg,
-            .groups = (&fx.group)[0..1],
-            .backend_sa = &fx.backend_sa,
-            .backend_salen = &fx.backend_salen,
-            .connect_ts = &fx.connect_ts,
-            .stop = &fx.stop,
-            .stats = &.{},
-        };
-        fx.listeners = .{.{ .cfg = &fx.lc, .group = &fx.group, .arm = .{ .state = .armed } }};
+        fx.lc.servers = fx.servers[0..opts.backends];
+        fx.cfg.listeners = (&fx.lc)[0..1];
+        fx.cfg.servers = fx.servers[0..opts.backends];
+        const run_plan = try @import("plan.zig").compile(&fx.cfg, .{ .cpus = 1 });
+        fx.shared = try run_plan.share(fx.cfg.arena.allocator(), &fx.stop);
+        fx.stats = &fx.shared.stats[0];
+        const group = &fx.shared.groups[0];
+        fx.listeners = .{.{ .cfg = &fx.lc, .group = group, .arm = .{ .state = .armed } }};
         fx.w = .{
             .id = 0,
             .cpu = 0,
             .shared = &fx.shared,
-            .stats = &fx.stats,
+            .stats = fx.stats,
             .listeners = &fx.listeners,
             .buckets = &fx.buckets,
             .bucket_mask = fx.buckets.len - 1,
             .rng = pool.Rng.init(1),
         };
-        try fx.listeners[0].sel.init(&fx.group);
+        try fx.listeners[0].sel.init(group);
         errdefer fx.listeners[0].sel.deinit();
         fx.w.ring = linux.IoUring.init(16, opts.ring_flags) catch |err| switch (err) {
             error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => {
@@ -3155,6 +3153,42 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
+test "UDP cancellation settles only its target and does not consume another pending send" {
+    try Fixture.inChild(.{ .proto = .udp }, udpCancelledSend);
+}
+
+fn udpCancelledSend(fx: *Fixture) !void {
+    const w = &fx.w;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, request.op);
+    // Empty reply: no payload buffer, but a full send obligation.
+    w.dispatch(posted(recv, 0, 0));
+    const reply = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_cli, reply.op);
+    try std.testing.expect(w.cancelByUserData(request.pack()));
+    const cancel = UD.unpack(queued(w, 0).user_data);
+    w.dispatch(posted(cancel, 0, 0));
+    const up = fx.stats.udp(.up);
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), up.cancelled.get());
+    w.dispatch(posted(request, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), up.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), up.local_completed.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    w.dispatch(posted(reply, 0, 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
 /// The entries queued since the last submit, oldest first.
 const Queued = struct {
     w: *Worker,
@@ -3339,7 +3373,7 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     fx.tick();
     const connect = queuedFor(w, .{ .op = .tcp_connect, .idx = 0, .gen = c.gen }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(socket, connect.fd);
-    try std.testing.expectEqual(@intFromPtr(&fx.backend_sa[fx.servers[backend].gid]), connect.addr);
+    try std.testing.expectEqual(@intFromPtr(&fx.shared.backend_sa[fx.servers[backend].gid]), connect.addr);
     try std.testing.expectEqual(backend, c.backend);
     try std.testing.expectEqual(socket, c.fd_u);
 }
