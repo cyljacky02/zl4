@@ -1,0 +1,18 @@
+== p168a start 2026-12-20T17:55:02+08:00 6.18.68-061868-generic ee87f85e-cbb3-4693-b763-9cfcd5366afc
+MemAvailable=2329MiB
+d3a40c680c205ef2dcc699818673cb92dc9fcda0b78e58254e0c195118a8f62b  test/wire/control_retirement.py
+491206c02d02d4f3675b87274aad87dbbd581ca9db6168fcde451452033bfc2f  test/wire/control_retirement.sh
+b6169ea4b63e3c5569424584a82924aa1efe6c176a23ace829c44fade22f836e  test/wire/plan_wire.py
+b47672a4e8519d6b5ad95f5b402be00c8b5ff0fa4aa35b50f50f9848d7dbda77  test/wire/plan_wire.sh
+7426c86f3233799687270bc5b3ffbf79cd6eeb26284a9fe6c6aba686ec7452eb  test/wire/udp_accounting.py
+5febe87a4d273ab0cde8549265f77d527fe54e1fe1b1116d44564b7f5bf9255e  test/wire/udp_accounting.sh
+676fcd2258c3e2d9eb463a2a11fd44ee6f4fbfdc504ced9a3d7c4fc44bc1f594  test/wire/udp_local_refusals.py
+7d5d18355cbaa1b8f41414623a59d9a917b3b04215db861716bc66a5a9d86e56  test/wire/udp_local_refusals.sh
+d2572992c1f55afa5ecd62cbff4fafaa0f7e7c6a7c51b3c892d365211d450c84  test/wire/udp_source_exhaustion.py
+b6c71039152387630e01d114ae8f9aad74616323ddd8996d6f0acfd07a9e2088  test/wire/udp_source_exhaustion.sh
+5ee1f543773ddaee01b9fe55a0e30b620dc1a4b1a3c3dddceccc096ed5d78217  .github/wire-lane.sh
+b77b4aad09deb91ba825f0e45df538479bd399553bce3ba8a91c1bd4b7416590  .github/wire_case.py
+cf82a864c43f0f29619a52fae1d598c3bb93a22f4629981087266e51453b7027  .github/release-gate.py
+case width=actual order=retry-first exit=0
+case width=actual order=fresh-first exit=0
+== p168a end 2026-12-20T17:55:23+08:00 rc=0 MemAvailable=2373MiB
