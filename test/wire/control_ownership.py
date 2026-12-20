@@ -17,7 +17,7 @@ import time
 
 net, exe, row, directory = sys.argv[1:]
 assert os.getuid() and socket.if_nameindex() == [(1, 'lo')]
-assert net == os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net')
+assert net == os.readlink('/proc/self/ns/net')  # root wrapper compared PID 1 before setpriv
 assert Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split() == ['40000', '40031']
 base = Path(directory) / row
 log = base.with_suffix('.log')
