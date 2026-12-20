@@ -510,15 +510,23 @@ def scenario_descriptors(proc):
     nfd = lambda: len(os.listdir(f'/proc/{proc.pid}/fd'))
     clients = []
     # One upstream descriptor per new flow; flows past the limit are refused.
+    # A probe holds a descriptor for up to health_timeout, so the table is
+    # full only once it has stayed full for more than two rounds while new
+    # flows kept asking for a descriptor.
+    full_since = None
     for i in range(2 * limit):
         if nfd() >= limit:
-            break
+            full_since = full_since or time.monotonic()
+            if time.monotonic() - full_since > 2 * INTERVAL / 1000 + .1:
+                break
+        else:
+            full_since = None
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         u.bind((ADDR, 20000 + i))
         u.setblocking(False)
         u.sendto(b'f', (ADDR, UDP_LISTEN))
         clients.append(u)
-        run_for(.01)
+        run_for(.02)
     run_for(.1)
     check('precondition: every descriptor of the proxy in use', nfd() >= limit, (nfd(), limit))
 
