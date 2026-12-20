@@ -368,7 +368,7 @@ pub fn replaceSession(w: *Worker, old: u32) Refusal!u32 {
     const s = w.sessions.at(old);
     std.debug.assert(s.state == .open);
     w.stats.udp_moves_attempted.inc();
-    const si = admitSession(w, s.lid, s.key, &.{}, old) catch |e| {
+    const si = admitSession(w, s.lid, s.key, &s.from, old) catch |e| {
         switch (e) {
             error.Deferred => w.stats.udp_moves_deferred.inc(),
             error.Failed => w.stats.udp_moves_failed.inc(),
