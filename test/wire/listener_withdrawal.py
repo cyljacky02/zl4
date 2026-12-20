@@ -11,7 +11,7 @@ Two kinds of listener:
   whoever else holds a reference (ADR-0008: shutdown, then close).
 - borrowed: a holder (here the driver, as a supervisor would) bound and
   listens on the socket and passes it to zl4 with the sd_listen_fds protocol
-  (LISTEN_FDS=1, LISTEN_PID=<zl4's pid>, the socket at descriptor 3). zl4
+  (LISTEN_FDS=count, LISTEN_PID=<zl4's pid>, descriptors from 3). zl4
   borrows a reference. Its withdrawal stops its own operations and closes
   its own references; the socket stays listening for the holder and for a
   real successor, which inherits it the same way.
@@ -378,8 +378,8 @@ OPTIONS = {
 }
 
 
-def deny_option(name):
-    """Child only: deny getsockopt(3, level, option, ...) and verify the fault."""
+def deny_option(fd, name):
+    """Child only: deny one descriptor's option read and verify the fault."""
     class Arg(ctypes.Structure):  # libseccomp scmp_arg_cmp
         _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int),
                     ('a', ctypes.c_uint64), ('b', ctypes.c_uint64)]
@@ -388,7 +388,7 @@ def deny_option(name):
     lib.seccomp_init.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
     nr = lib.seccomp_syscall_resolve_name(b'getsockopt')
-    args = (3, *OPTIONS[name])
+    args = (fd, *OPTIONS[name])
     match = (Arg * 3)(*(Arg(i, 4, v, 0) for i, v in enumerate(args)))  # SCMP_CMP_EQ
     if not ctx or nr < 0 or lib.seccomp_rule_add_array(ctx, 0x50000 | errno.EPERM, nr, 3, match) != 0:
         raise RuntimeError('seccomp rule failed')
@@ -399,7 +399,7 @@ def deny_option(name):
     length = ctypes.c_uint(ctypes.sizeof(value))
     if libc.getsockopt(*args, ctypes.byref(value), ctypes.byref(length)) != -1 or ctypes.get_errno() != errno.EPERM:
         raise RuntimeError('expected EPERM')
-    os.write(2, f'launcher: denied {name} on fd 3: EPERM\n'.encode())
+    os.write(2, f'launcher: denied {name} on fd {fd}: EPERM\n'.encode())
 
 
 class Zl4:
@@ -422,12 +422,13 @@ class Zl4:
             try:
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 parent_sock.close()
-                # Keep everything the child still needs above descriptor 3,
-                # which is reserved for the inherited socket.
+                # Keep everything the child still needs above the descriptors
+                # reserved for the inherited listeners (3 and 4).
                 cs = fcntl.fcntl(child_sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 200)
                 child_sock.close()
                 if inherit is not None:
-                    keep = fcntl.fcntl(inherit, fcntl.F_DUPFD_CLOEXEC, 210)
+                    fds = inherit if isinstance(inherit, tuple) else (inherit,)
+                    keep = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 210) for fd in fds]
                 out = os.open(self.logf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
                 os.dup2(out, 1)
                 os.dup2(out, 2)
@@ -442,11 +443,12 @@ class Zl4:
                 else:
                     os.close(cs)
                 if inherit is not None:
-                    os.dup2(keep, 3)  # inheritable, unlike every other descriptor
-                    env['LISTEN_FDS'] = '1'
+                    for i, fd in enumerate(keep, 3):
+                        os.dup2(fd, i)  # inheritable, unlike every other descriptor
+                    env['LISTEN_FDS'] = str(len(keep))
                     env['LISTEN_PID'] = str(os.getpid())
                 if deny:
-                    deny_option(deny)
+                    deny_option(*deny)
                 os.execve(exe, [exe, '-c', str(self.cfg)], env)
             except BaseException as e:  # noqa: BLE001 - the child must never return
                 os.write(2, f'launcher: {e!r}\n'.encode())
@@ -868,14 +870,17 @@ def borrow_failed_start(exe, root, variant):
 
 
 def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TCP, deny=None):
-    """Queue a request *before* launch. A refused run must not consume it."""
+    """Queue requests before launch, including on a valid first listener.
+    Even a brief partial start must not take either from the holder.
+    """
     obs, checks, pre = {}, {}, {}
     reason = deny
     if addr == '::' and only:
         reason = 'IPV6_V6ONLY'
     if protocol != socket.IPPROTO_TCP:
         reason = 'SO_PROTOCOL'
-    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM, protocol) as h:
+    with holder(P2) as sibling, socket.socket(socket.AF_INET6, socket.SOCK_STREAM, protocol) as h:
+        sibling.settimeout(1)
         h.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, only)
         h.bind((addr, P))
         h.listen(8)
@@ -896,25 +901,31 @@ def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TC
         backend = Backend('candidate', B_PORT)
         text = conf([('tcp', P2, B_PORT)], workers=1)
         text += f'listen tcp [{addr}]:{P} {{\n  nodelay off\n  server {L4}:{B_PORT}\n}}\n'
-        with socket.create_connection(('::1', P), timeout=1) as queued:
-            queued.sendall(b'queued\n')
-            queued.shutdown(socket.SHUT_WR)
-            run = Zl4(exe, root, 'candidate', text, inherit=h.fileno(), deny=deny)
+        with (socket.create_connection(('::1', P), timeout=1) as queued,
+              socket.create_connection((L4, P2), timeout=1) as other):
+            for client, tag in ((queued, b'queued\n'), (other, b'other\n')):
+                client.sendall(tag)
+                client.shutdown(socket.SHUT_WR)
+            run = Zl4(exe, root, 'candidate', text, inherit=(sibling.fileno(), h.fileno()),
+                      deny=(4, deny) if deny else None)
             try:
                 if reason:
                     obs['exit'] = run.wait(2)
                     obs['errors'] = run.errors()
                     if deny:
-                        pre['fault_verified'] = f'launcher: denied {deny} on fd 3: EPERM' in run.log()
+                        pre['fault_verified'] = f'launcher: denied {deny} on fd 4: EPERM' in run.log()
                     checks['named_refusal'] = obs['exit'] == 2 and reason in '\n'.join(obs['errors'])
-                    obs['other'] = exchange(P2, 'other')
-                    checks['no_other_service'] = obs['other'] == 'refused'
                     if obs['exit'] is not None:
-                        with h.accept()[0] as peer:
-                            peer.sendall(f'holder:{read_line(peer, 1)}\n'.encode())
+                        for listener in (sibling, h):
+                            with listener.accept()[0] as peer:
+                                peer.sendall(f'holder:{read_line(peer, 1)}\n'.encode())
+                    obs['other'] = read_line(other, 2)
+                    checks['sibling_queue_intact'] = obs['other'] == 'holder:other'
                     obs['queued'] = read_line(queued, 2)
                     checks['holder_served_queue'] = obs['queued'] == 'holder:queued'
                 else:
+                    obs['other'] = read_line(other, 3)
+                    checks['served_sibling'] = obs['other'] == 'candidate:other'
                     obs['queued'] = read_line(queued, 3)
                     checks['served_ipv6'] = obs['queued'] == 'candidate:queued'
                     if not only:
@@ -923,8 +934,8 @@ def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TC
                     obs['exit'] = run.stop()
                     checks['clean_stop'] = obs['exit'] == 0
                 obs['tags'] = list(backend.tags)
-                expected = ['queued'] if only else ['queued', 'v4']
-                checks['exact_recipient'] = obs['tags'] == ([] if reason else expected)
+                expected = ['other', 'queued'] if only else ['other', 'queued', 'v4']
+                checks['exact_recipient'] = sorted(obs['tags']) == ([] if reason else expected)
                 obs['after'] = options()
                 checks['intact'] = obs['before'] == obs['after'] and obs['after']['accepting'] == 1
                 return obs, checks, pre

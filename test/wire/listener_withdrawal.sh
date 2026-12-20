@@ -3,7 +3,8 @@
 # listener_withdrawal.py in its own fresh network namespace, the driver and
 # every zl4 as the calling user without capabilities, each under a watchdog.
 # Linux guest only; needs passwordless sudo for `unshare -n`, plus setpriv and
-# flock.
+# flock. The inherited coverage cases also need IPv6, MPTCP (a non-TCP
+# stream control) and libseccomp.so.2 (child-only option read failures).
 #
 #   bash test/wire/listener_withdrawal.sh <zl4 binary> <new output dir> [label] [case...]
 #
