@@ -68,7 +68,7 @@ pub const Checker = struct {
 /// A missing observation never freshens it: only `record` of a pass or fail
 /// clears the flag.
 fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
-    const bound = upstream.freshnessBoundMs(group.health);
+    const bound = group.fresh_bound_ms;
     for (group.evidence, 0..) |*ev, i| {
         if (ev.stale_logged) continue;
         const result = ev.lastResult();

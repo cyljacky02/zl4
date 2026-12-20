@@ -46,6 +46,10 @@ pub const Op = enum(u6) {
     udp_send_cli,
     udp_close,
     evidence_cancel,
+    /// An ASYNC_CANCEL. Its completion ends only itself, never its target.
+    cancel,
+    /// A connect's IORING_OP_LINK_TIMEOUT. It names no object.
+    deadline,
 };
 
 /// Every submission carries its full identity in `user_data`: which object,
@@ -156,6 +160,10 @@ pub const Listener = struct {
     /// The first listener also backs the worker's eventfd read. Unlike the
     /// owner-allocated Worker record, this mapping survives fatal retention.
     wake_buf: u64 = 0,
+    /// The drain retired this arm while it was in flight, and the ring
+    /// refused the cancel: the next tick asks again (`retryRefused`).
+    cancel_owed: bool = false,
+    sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
     /// failure until a tick finds the arm standing again. One warning per
     /// episode, however many ticks it lasts (#117).
@@ -228,6 +236,17 @@ pub const Worker = struct {
     tick_armed: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
     wake_armed: bool = false,
+    /// The drain's cancel of the wake read was refused; the tick asks again.
+    wake_cancel_owed: bool = false,
+    /// Cancels and connect deadlines submitted whose completions have not
+    /// arrived. Each posts exactly one; none is a reference to an object, but
+    /// the worker is not quiescent until all have (`settle`).
+    control_inflight: u32 = 0,
+    /// Everything else has settled and the tick, the drain's progress source,
+    /// is being retired: it is never armed again (`settle`).
+    tick_retiring: bool = false,
+    /// When a drain that has not settled gives up (`settle`).
+    abandon_at: u64 = 0,
 
     /// Receives parked for want of a buffer: TCP directions, UDP sessions and
     /// UDP listeners alike, named by `ArmPlace`.
@@ -246,6 +265,8 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    sample_listener: usize = 0,
+    sample_session: u32 = 0,
     draining: bool = false,
     drain_deadline: u64 = 0,
     /// Published by the worker thread once `init` has settled: 1 when it
@@ -558,11 +579,16 @@ pub const Worker = struct {
     }
 
     /// Full cleanup is safe only after initialization failed or run drained.
-    /// A ring failure does not establish that in-flight I/O has stopped.
-    pub const RunEnd = enum { drained, ring_unusable };
+    /// A ring failure does not establish that in-flight I/O has stopped, and
+    /// neither does a drain that gave up waiting (`unsettled`): both retain.
+    pub const RunEnd = enum { drained, ring_unusable, unsettled };
+
+    /// How long a drain may run past `drain_timeout` before it stops waiting
+    /// for final completions and fails instead (#189, #155).
+    pub const retire_grace_ms: u64 = 2_000;
 
     /// Withdraw listeners after `run` requested process stop on an unusable
-    /// ring. Do not unregister, close the ring, or release any worker backing:
+    /// ring, or after a drain that never settled (`RunEnd.unsettled`). Do not unregister, close the ring, or release any worker backing:
     /// ordinary sends/receives can still access payload virtual addresses;
     /// registering the provided-buffer ring does not pin the payload arena.
     /// Ring close alone is not quiescence, nor can zero-copy notifications be
@@ -579,7 +605,8 @@ pub const Worker = struct {
 
     /// Release what `init` made, on this worker's own thread: all of it once
     /// `run` returned `.drained`, or whatever `init` made before it failed,
-    /// skipping what was never made. Never call after `.ring_unusable`.
+    /// skipping what was never made. Never call after `.ring_unusable` or
+    /// `.unsettled`.
     /// `workerMain` exports the evidence trace itself.
     /// The eventfd is not released here: `prepare` made it for the owner.
     ///
@@ -717,7 +744,8 @@ pub const Worker = struct {
         linked.flags |= linux.IOSQE_IO_LINK;
         fillNaming(pair[0], obj, ud, linked);
         pair[1].prep_link_timeout(deadline, 0);
-        pair[1].user_data = (UD{ .op = .ignore }).pack();
+        pair[1].user_data = (UD{ .op = .deadline }).pack();
+        self.control_inflight += 1;
         return true;
     }
 
@@ -772,7 +800,8 @@ pub const Worker = struct {
             return false;
         };
         s.prep_cancel(ud, 0);
-        s.user_data = (UD{ .op = .ignore }).pack();
+        s.user_data = (UD{ .op = .cancel }).pack();
+        self.control_inflight += 1;
         if (evidence_enabled) {
             if (self.recordEvidence(.{ .kind = .cancel_submitted, .target_user_data = ud, .cause_sequence = request })) |sequence| {
                 // A record is never reused. Capacity is u24, so every retained
@@ -834,6 +863,8 @@ pub const Worker = struct {
     }
 
     fn armTick(self: *Worker) void {
+        // Retiring, its completion is what the worker waits for.
+        if (self.tick_retiring) return;
         const s = self.sqe() orelse return;
         self.tick_ts = .{
             .sec = @intCast(self.shared.cfg.tick_ms / 1000),
@@ -1005,11 +1036,63 @@ pub const Worker = struct {
             const ovf: i64 = @intCast(@atomicLoad(u32, self.ring.cq.overflow, .monotonic));
             self.stats.cq_overflow.add(ovf - self.stats.cq_overflow.get());
 
-            if (self.draining and self.conns.live == 0 and self.sessions.live == 0) break;
+            if (self.draining) switch (self.settle()) {
+                .busy => {},
+                .retired => break,
+                .abandoned => {
+                    self.shared.stop.store(true, .release);
+                    return .unsettled;
+                },
+            };
         }
 
         _ = self.ring.submit() catch {};
         return .drained;
+    }
+
+    pub const Settle = enum {
+        /// Something the kernel may still complete names this worker.
+        busy,
+        /// Nothing does: `deinit` may release the backing.
+        retired,
+        /// Still busy past the drain bound. Nothing proves the backing free,
+        /// so it is retained and the process fails (`RunEnd.unsettled`).
+        abandoned,
+    };
+
+    /// A draining worker's quiescence, asked once per lap after dispatch.
+    /// Empty pools are not enough: every listener arm, the wake read, every
+    /// cancel and connect deadline, and then the tick must have posted its
+    /// final completion. A cancel's completion is not its target's. The tick
+    /// keeps running while anything else is out, so refused cancels are asked
+    /// for again and the drain deadline is enforced; once nothing else is,
+    /// it is cancelled, never re-armed, and waited out like the rest.
+    pub fn settle(self: *Worker) Settle {
+        std.debug.assert(self.draining);
+        if (self.now >= self.abandon_at) {
+            sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
+                self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
+                @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
+            });
+            return .abandoned;
+        }
+        if (self.conns.live != 0 or self.sessions.live != 0) return .busy;
+        if (self.wake_armed or self.control_inflight != 0) return .busy;
+        for (self.listeners) |*l| if (l.arm.inFlight()) return .busy;
+        if (!self.tick_armed) return .retired;
+        if (!self.tick_retiring) {
+            self.tick_retiring = true;
+            // Refused, the timeout still ends by itself within a tick.
+            _ = self.cancelByUserData((UD{ .op = .tick }).pack());
+        }
+        return .busy;
+    }
+
+    /// A cancel's or a connect deadline's own completion.
+    fn controlEnded(self: *Worker) void {
+        std.debug.assert(self.control_inflight > 0);
+        // Wrapping keeps a miscount failing safe: never settled, abandoned.
+        self.control_inflight -%= 1;
     }
 
     /// Publish the buffers this iteration released, once, then submit every
@@ -1090,9 +1173,11 @@ pub const Worker = struct {
         _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
+            .cancel, .deadline => self.controlEnded(),
             .evidence_cancel => {
                 if (evidence_enabled)
                     _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
+                self.controlEnded();
             },
             .tick => self.onTick(cqe),
             .wake => self.onWake(cqe),
@@ -1193,6 +1278,7 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
+            udp.sampleTick(self);
             var idx = self.sess_wheel.advance(self.sessions.items, self.now);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
@@ -1222,6 +1308,17 @@ pub const Worker = struct {
     /// `zl4_sq_full` counts, never the steady state.
     fn retryRefused(self: *Worker) void {
         self.retry_due = false;
+        // A drain's cancels, by operation: the descriptors are closed, and
+        // their numbers may already name something else.
+        for (self.listeners, 0..) |*l, i| {
+            if (!l.cancel_owed) continue;
+            l.cancel_owed = false;
+            if (l.arm.inFlight()) self.cancelListener(@intCast(i));
+        }
+        if (self.wake_cancel_owed) {
+            self.wake_cancel_owed = false;
+            if (self.wake_armed) self.cancelWake();
+        }
         inline for (.{ .{ &self.conns, tcp.retry }, .{ &self.sessions, udp.retry } }) |p| {
             var i: u32 = 0;
             while (i < p[0].cap) : (i += 1) {
@@ -1259,18 +1356,23 @@ pub const Worker = struct {
         // afterwards: refused if it is still free, and sent on whatever
         // another thread has opened under it if it is not.
         _ = self.ring.submit() catch {};
+        // The drain is bounded: past this, `settle` gives up waiting.
+        self.abandon_at = self.drain_deadline + retire_grace_ms;
+        // The wake read writes into listener memory; it is not read again
+        // (`armWake`), and until its own completion arrives it is waited for.
+        if (self.wake_armed) self.cancelWake();
         for (self.listeners, 0..) |*l, i| {
-            if (l.fd < 0) continue;
             // The armed multishot accept holds its own reference to the
             // listening socket, so closing our descriptor does not stop the
             // port accepting, and an async close can be lost if this worker
             // finishes draining before io_uring issues it. shutdown(2) on a
             // listening socket takes it out of service immediately. Retired,
-            // the arm is never submitted again, whatever completes it.
-            if (self.parked.retire(self, listenerArm(@intCast(i)))) {
-                const op: Op = if (l.cfg.proto == .tcp) .accept else .udp_recv_listen;
-                _ = self.cancelByUserData((UD{ .op = op, .idx = @intCast(i) }).pack());
-            }
+            // the arm is never submitted again, whatever completes it, and
+            // the worker stays until that completion (`settle`). A refused
+            // cancel is owed, and the tick asks again.
+            if (self.parked.retire(self, listenerArm(@intCast(i)))) self.cancelListener(@intCast(i));
+            if (l.fd < 0) continue;
+            if (l.cfg.proto == .udp) udp.sampleDrops(self.stats.udp(.up), l.fd, &l.sampled_drops);
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
@@ -1290,6 +1392,20 @@ pub const Worker = struct {
         // Leaving the SO_REUSEPORT group promptly hands pending SYNs to the
         // remaining sockets in the group instead of resetting them.
         _ = self.ring.submit() catch {};
+    }
+
+    fn cancelListener(self: *Worker, lid: u16) void {
+        const l = &self.listeners[lid];
+        const op: Op = if (l.cfg.proto == .tcp) .accept else .udp_recv_listen;
+        if (self.cancelByUserData((UD{ .op = op, .idx = lid }).pack())) return;
+        l.cancel_owed = true;
+        self.retry_due = true;
+    }
+
+    fn cancelWake(self: *Worker) void {
+        if (self.cancelByUserData((UD{ .op = .wake }).pack())) return;
+        self.wake_cancel_owed = true;
+        self.retry_due = true;
     }
 
     fn forceClose(self: *Worker) void {
@@ -2596,6 +2712,10 @@ test "a refused wake re-arm still observes shutdown and does not duplicate a que
             try std.testing.expect(!w.wake_armed);
             // Do not enable this ring: no successful wake, BADF completion,
             // or forged CQE can rescue a missing per-lap stop observation.
+            // Nothing ever reaches this ring, so no listener arm is in flight
+            // for the drain to wait out (#189): the fixture's default forges
+            // one, which only a completion could retire.
+            fx.listeners[0].arm = .{};
             fx.stop.store(true, .release);
             try std.testing.expectEqual(Worker.RunEnd.drained, w.run());
             try std.testing.expect(w.draining);
@@ -2610,17 +2730,14 @@ test "a refused wake re-arm still observes shutdown and does not duplicate a que
 /// the queue fills, so a test reads what the relay asked for off the ring and
 /// forges the completions. `pair` stands in for a connection's two sockets.
 const Fixture = struct {
-    stats: metrics.Stats = .{},
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: Shared,
     lc: config.Listener,
     servers: [2]config.Server,
-    server_state: [2]upstream.ServerState = .{ .{}, .{} },
-    group: upstream.Group,
-    backend_sa: [2]posix.sockaddr.storage = undefined,
-    backend_salen: [2]linux.socklen_t = undefined,
-    connect_ts: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
     listeners: [1]Listener,
     buckets: [4]u32 = @splat(NIL),
     w: Worker,
@@ -2641,38 +2758,34 @@ const Fixture = struct {
         fx.* = .{
             // Process exit, not std.testing's allocator leak check, reclaims
             // successful fixtures whose kernel lifetimes are still outstanding.
-            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10 },
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10, .workers = 1 },
+            .stats = undefined,
             .shared = undefined,
-            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0 },
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin },
             .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
-            .group = undefined,
             .listeners = undefined,
             .w = undefined,
         };
         errdefer fx.cfg.deinit();
-        fx.group = .{ .servers = fx.servers[0..opts.backends], .state = fx.server_state[0..opts.backends], .balance = .round_robin, .health = .{} };
-        for (backends, 0..) |addr, i| fx.backend_salen[i] = addr.toSockaddr(&fx.backend_sa[i]);
-        fx.shared = .{
-            .cfg = &fx.cfg,
-            .groups = (&fx.group)[0..1],
-            .backend_sa = &fx.backend_sa,
-            .backend_salen = &fx.backend_salen,
-            .connect_ts = &fx.connect_ts,
-            .stop = &fx.stop,
-            .stats = &.{},
-        };
-        fx.listeners = .{.{ .cfg = &fx.lc, .group = &fx.group, .arm = .{ .state = .armed } }};
+        fx.lc.servers = fx.servers[0..opts.backends];
+        fx.cfg.listeners = (&fx.lc)[0..1];
+        fx.cfg.servers = fx.servers[0..opts.backends];
+        const run_plan = try @import("plan.zig").compile(&fx.cfg, .{ .cpus = 1 });
+        fx.shared = try run_plan.share(fx.cfg.arena.allocator(), &fx.stop);
+        fx.stats = &fx.shared.stats[0];
+        const group = &fx.shared.groups[0];
+        fx.listeners = .{.{ .cfg = &fx.lc, .group = group, .arm = .{ .state = .armed } }};
         fx.w = .{
             .id = 0,
             .cpu = 0,
             .shared = &fx.shared,
-            .stats = &fx.stats,
+            .stats = fx.stats,
             .listeners = &fx.listeners,
             .buckets = &fx.buckets,
             .bucket_mask = fx.buckets.len - 1,
             .rng = pool.Rng.init(1),
         };
-        try fx.listeners[0].sel.init(&fx.group);
+        try fx.listeners[0].sel.init(group);
         errdefer fx.listeners[0].sel.deinit();
         fx.w.ring = linux.IoUring.init(16, opts.ring_flags) catch |err| switch (err) {
             error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => {
@@ -3040,6 +3153,42 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
+test "UDP cancellation settles only its target and does not consume another pending send" {
+    try Fixture.inChild(.{ .proto = .udp }, udpCancelledSend);
+}
+
+fn udpCancelledSend(fx: *Fixture) !void {
+    const w = &fx.w;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, request.op);
+    // Empty reply: no payload buffer, but a full send obligation.
+    w.dispatch(posted(recv, 0, 0));
+    const reply = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_cli, reply.op);
+    try std.testing.expect(w.cancelByUserData(request.pack()));
+    const cancel = UD.unpack(queued(w, 0).user_data);
+    w.dispatch(posted(cancel, 0, 0));
+    const up = fx.stats.udp(.up);
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), up.cancelled.get());
+    w.dispatch(posted(request, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), up.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), up.local_completed.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    w.dispatch(posted(reply, 0, 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
 /// The entries queued since the last submit, oldest first.
 const Queued = struct {
     w: *Worker,
@@ -3224,7 +3373,7 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     fx.tick();
     const connect = queuedFor(w, .{ .op = .tcp_connect, .idx = 0, .gen = c.gen }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(socket, connect.fd);
-    try std.testing.expectEqual(@intFromPtr(&fx.backend_sa[fx.servers[backend].gid]), connect.addr);
+    try std.testing.expectEqual(@intFromPtr(&fx.shared.backend_sa[fx.servers[backend].gid]), connect.addr);
     try std.testing.expectEqual(backend, c.backend);
     try std.testing.expectEqual(socket, c.fd_u);
 }
@@ -3492,4 +3641,181 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 0), w.br.held);
     try std.testing.expectEqual(@as(u32, 64), w.br.khead);
     try std.testing.expectEqual(@as(u64, 0), fx.stats.bundle_desync.get());
+}
+
+// ---------------------------------------------------------------------------
+// #189: a stopping worker retires its control operations
+// ---------------------------------------------------------------------------
+
+/// Give the fixture's listener a real socket and an armed accept or
+/// receive, as `takeListeners` and `run` would, and arm the tick and the wake
+/// read: the control operations a drain has to withdraw and then wait out.
+fn armControlFixture(fx: *Fixture) !UD {
+    const w = &fx.w;
+    const l = &w.listeners[0];
+    const tcp_listener = fx.lc.proto == .tcp;
+    const kind: u32 = if (tcp_listener) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const rc = linux.socket(linux.AF.INET, kind | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    l.fd = @intCast(rc);
+    l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
+    l.msg = .{ .name = null, .namelen = @sizeOf(posix.sockaddr.in6), .iov = @ptrCast(&l.iov_dummy), .iovlen = 0, .control = null, .controllen = 0, .flags = 0 };
+    l.arm = .{};
+    w.armListener(0);
+    w.armTick();
+    w.armWake();
+    try std.testing.expect(l.arm.inFlight() and w.tick_armed and w.wake_armed);
+    return if (tcp_listener) .{ .op = .accept, .idx = 0 } else .{ .op = .udp_recv_listen, .idx = 0 };
+}
+
+/// The completion of the newest cancel written for `target`, submitted or
+/// not (a drain submits as it goes), tagged exactly as the worker tagged that
+/// cancel's own entry.
+fn cancelCompletion(w: *Worker, target: UD, res: i32) !linux.io_uring_cqe {
+    const entries: u32 = @intCast(w.ring.sq.sqes.len);
+    var back: u32 = 0;
+    while (back < entries) : (back += 1) {
+        const s = queued(w, back);
+        if (s.opcode == .ASYNC_CANCEL and s.addr == target.pack())
+            return .{ .user_data = s.user_data, .res = res, .flags = 0 };
+    }
+    return error.TestExpectedCancel;
+}
+
+test "a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedDrainCancelsRetry);
+}
+
+fn refusedDrainCancelsRetry(fx: *Fixture) !void {
+    const w = &fx.w;
+    const listen = try armControlFixture(fx);
+    const wake = UD{ .op = .wake };
+    const tick = UD{ .op = .tick };
+    const old_fd = w.listeners[0].fd;
+
+    // The stop arrives while the queue refuses: no cancel leaves, and with no
+    // connection or session a flow count alone would call the worker done.
+    fx.ringRefuses();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live + w.sessions.live);
+    try std.testing.expect(cancelQueuedFor(w, listen) == null);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+
+    // The listener's descriptor number is free again; something else takes it
+    // at once. Nothing the worker owes may name that descriptor.
+    const reuse_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(reuse_rc));
+    const reused: sys.fd_t = @intCast(reuse_rc);
+    try std.testing.expectEqual(old_fd, reused);
+
+    // The tick asks again for both cancels, by operation, not by descriptor.
+    try fx.ringAccepts();
+    fx.tick();
+    const listen_cancel = try cancelCompletion(w, listen, 0);
+    const wake_cancel = try cancelCompletion(w, wake, negErrno(.ALREADY));
+    try std.testing.expect(cancelQueuedFor(w, listen).?.fd != reused);
+    try std.testing.expect(queuedFor(w, listen) == null);
+
+    // A cancel's own completion is not its target's, whatever it reports.
+    w.dispatch(listen_cancel);
+    w.dispatch(wake_cancel);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+
+    // The wake read ends and is not read again.
+    w.dispatch(posted(wake, negErrno(.CANCELED), 0));
+    try std.testing.expect(queuedFor(w, wake) == null);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+
+    // A continuing completion leaves the receive in flight.
+    w.dispatch(posted(listen, negErrno(.INTR), linux.IORING_CQE_F_MORE));
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    // While it is, the tick stays the progress source: never cancelled, and
+    // armed again each time it fires.
+    try std.testing.expectError(error.TestExpectedCancel, cancelCompletion(w, tick, 0));
+    const before = queuedTicks(w);
+    fx.tick();
+    try std.testing.expectEqual(before + 1, queuedTicks(w));
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectError(error.TestExpectedCancel, cancelCompletion(w, tick, 0));
+    // Its final completion ends it, and the retired listener is not re-armed.
+    w.dispatch(posted(listen, negErrno(.CANCELED), 0));
+    try std.testing.expect(queuedFor(w, listen) == null);
+
+    // Only the tick is left: cancelled, not re-armed, and waited out.
+    const ticks = queuedTicks(w);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    const tick_cancel = try cancelCompletion(w, tick, 0);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(@as(usize, 1), cancelsQueuedFor(w, tick));
+    w.dispatch(posted(tick, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(ticks, queuedTicks(w));
+    w.armControls();
+    try std.testing.expectEqual(ticks, queuedTicks(w));
+    // The tick is gone, but the cancel that stopped it is still out.
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    w.dispatch(tick_cancel);
+    try std.testing.expectEqual(Worker.Settle.retired, w.settle());
+
+    // The descriptor that took the old number was never touched.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(reused, linux.F.GETFD, 0)));
+}
+
+fn cancelsQueuedFor(w: *Worker, target: UD) usize {
+    var n: usize = 0;
+    var it = queuedEntries(w);
+    while (it.next()) |s| {
+        if (s.opcode == .ASYNC_CANCEL and s.addr == target.pack()) n += 1;
+    }
+    return n;
+}
+
+test "a tick refused while it is being retired is waited out, not asked for again" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, retiringTickRefused);
+}
+
+fn retiringTickRefused(fx: *Fixture) !void {
+    const w = &fx.w;
+    const listen = try armControlFixture(fx);
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    w.dispatch(try cancelCompletion(w, listen, 0));
+    w.dispatch(try cancelCompletion(w, .{ .op = .wake }, 0));
+    w.dispatch(posted(.{ .op = .wake }, negErrno(.CANCELED), 0));
+    w.dispatch(posted(listen, negErrno(.CANCELED), 0));
+    // Its cancel is refused: the tick still ends by itself within a tick.
+    fx.ringRefuses();
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    const ticks = queuedTicks(w);
+    w.dispatch(posted(.{ .op = .tick }, negErrno(.TIME), 0));
+    try std.testing.expectEqual(ticks, queuedTicks(w));
+    try std.testing.expectEqual(Worker.Settle.retired, w.settle());
+}
+
+test "a final completion withheld past the drain bound is given up on, not released" {
+    try Fixture.inChild(.{}, withheldFinalCompletion);
+}
+
+fn withheldFinalCompletion(fx: *Fixture) !void {
+    const w = &fx.w;
+    const listen = try armControlFixture(fx);
+    const start = w.now;
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    w.dispatch(try cancelCompletion(w, listen, 0));
+    w.dispatch(try cancelCompletion(w, .{ .op = .wake }, 0));
+    w.dispatch(posted(.{ .op = .wake }, negErrno(.CANCELED), 0));
+    // The accept's final completion never comes. Ticks keep coming, and the
+    // drain deadline's forced close has nothing to close.
+    var now = start;
+    while (now < start + fx.cfg.drain_timeout_ms + 1_990) : (now += fx.cfg.tick_ms * 50) {
+        w.now = now;
+        fx.tick();
+        try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    }
+    // Two seconds past the drain deadline the worker stops waiting, and says
+    // so: nothing has proved the backing free.
+    w.now = start + fx.cfg.drain_timeout_ms + 2_000;
+    try std.testing.expectEqual(Worker.Settle.abandoned, w.settle());
 }

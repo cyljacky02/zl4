@@ -658,14 +658,44 @@ pub fn listenFd(fd: fd_t, backlog: u32) Error!void {
     return check("listen", linux.listen(fd, backlog));
 }
 
-/// Non-blocking connect; `false` means the connect is still in flight.
-pub fn connectNow(fd: fd_t, addr: Addr) Error!bool {
+/// Non-blocking connect of a stream socket; `false` means the connect is
+/// still in flight, and its outcome comes later (POLLOUT, SO_ERROR).
+/// Datagram sockets use `connectDatagram`: they have no connect in flight.
+pub fn connectStream(fd: fd_t, addr: Addr) Error!bool {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
     const rc = linux.connect(fd, @ptrCast(&ss), len);
     return switch (linux.errno(rc)) {
         .SUCCESS => true,
         .INPROGRESS, .AGAIN => false,
+        else => fail("connect", rc),
+    };
+}
+
+pub const DatagramConnectError = error{
+    /// The kernel had no local source for the socket: no free port in the
+    /// automatic range (EAGAIN from the implicit bind) or no usable source
+    /// address (EADDRNOTAVAIL). A local shortage, not the peer's failure.
+    SourceUnavailable,
+    MemoryUnavailable,
+    DescriptorsUnavailable,
+} || Error;
+
+/// Connect a datagram socket. It completes in the call or not at all: a
+/// datagram socket has no connect in flight, so the EAGAIN that a stream
+/// connect could read as pending is a refusal here. The socket is usable for
+/// `send` and filters its receives to `addr` only when this returns.
+/// Local resource failures are counted by the caller, not logged once per
+/// datagram while the shortage lasts.
+pub fn connectDatagram(fd: fd_t, addr: Addr) DatagramConnectError!void {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const rc = linux.connect(fd, @ptrCast(&ss), len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AGAIN, .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
+        .NOMEM, .NOBUFS => error.MemoryUnavailable,
+        .MFILE, .NFILE => error.DescriptorsUnavailable,
         else => fail("connect", rc),
     };
 }
@@ -770,6 +800,29 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
     if (stream and opts.notsent_lowat > 0)
         setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+    return fd;
+}
+
+pub const FlowSocketError = error{
+    /// No descriptor: the process's limit (EMFILE) or the system's (ENFILE).
+    DescriptorsUnavailable,
+    /// No kernel memory for the socket (ENOBUFS, ENOMEM).
+    MemoryUnavailable,
+} || Error;
+
+/// A UDP flow's upstream socket. The local shortages are returned, not
+/// logged: the caller counts them, and they can recur once per datagram for
+/// as long as the shortage lasts (#188). Any other failure is logged.
+pub fn makeDatagramUpstream(family: u16, opts: UpstreamOpts) FlowSocketError!fd_t {
+    const rc = linux.socket(family, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    const fd: fd_t = switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .MFILE, .NFILE => return error.DescriptorsUnavailable,
+        .NOBUFS, .NOMEM => return error.MemoryUnavailable,
+        else => return fail("socket", rc),
+    };
+    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
     return fd;
 }
 

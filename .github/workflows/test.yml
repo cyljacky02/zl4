@@ -1,7 +1,8 @@
 name: test
 
 # Correctness only: proxy layouts/evidence modes, portable evidence, and
-# benchmark unit tests. No validation workloads or product verdict. Dispatch it:
+# benchmark unit tests. A release caller also supplies one binary for peer
+# checks in the fast VM lanes. No benchmark workloads. Dispatch standalone:
 #   gh workflow run test.yml --ref <branch>
 # release.yml also calls it, so a release ships only a commit it passed on.
 #
@@ -13,6 +14,11 @@ name: test
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      candidate_sha256:
+        type: string
+        required: true
+        description: Digest of the release build in this workflow run
 
 jobs:
   test:
@@ -50,6 +56,9 @@ jobs:
         if: matrix.kernel == 'runner'
         shell: bash
         run: |
+          bash .github/release-gate-test.sh
+          bash .github/wire-lane-test.sh
+          bash .github/archive-release-test.sh
           bash .github/account-lane-test.sh
           canary="$RUNNER_TEMP/account-lane-canary.txt"
           if ACCOUNT_LANE_TEST_CANARY=1 bash .github/account-lane-test.sh > "$canary" 2>&1; then
@@ -172,6 +181,37 @@ jobs:
           fi
           exit "$status"
 
+      # Only release.yml supplies a candidate. One boot per pinned kernel
+      # runs all Process / Wire cases on the exact build, never a native
+      # rebuild. A failed guest or writer must still leave reviewable logs.
+      - name: Download this run's release candidate
+        if: inputs.candidate_sha256 != '' && matrix.kernel != 'runner' && matrix.optimize == 'fast'
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+
+      - name: Process / Wire in the pinned guest
+        if: inputs.candidate_sha256 != '' && matrix.kernel != 'runner' && matrix.optimize == 'fast'
+        shell: bash
+        env:
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          [[ $CANDIDATE_SHA256 =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s/candidate/zl4\n' "$CANDIDATE_SHA256" "$RUNNER_TEMP" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/candidate/zl4"
+          .github/lane.sh --wire "$GITHUB_SHA" 2>&1 | tee "$RUNNER_TEMP/correctness/wire.log"
+
+      - name: Keep all raw wire attempts, even on failure
+        if: always() && inputs.candidate_sha256 != '' && matrix.kernel != 'runner' && matrix.optimize == 'fast'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wire-${{ github.run_attempt }}-${{ matrix.kernel }}
+          path: ${{ runner.temp }}/wire/
+          if-no-files-found: error
+
       - name: All suites and coverage summary
         id: all-suites
         shell: bash
@@ -286,6 +326,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: correctness-${{ matrix.kernel }}-${{ matrix.optimize }}
+          name: correctness-${{ matrix.kernel }}-${{ matrix.optimize }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/correctness/
           if-no-files-found: error

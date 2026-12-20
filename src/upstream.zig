@@ -102,13 +102,14 @@ pub const Group = struct {
     servers: []const cfg.Server,
     state: []ServerState,
     balance: cfg.Balance,
-    health: cfg.Health,
     /// Bumped whenever the healthy set changes; workers watch it.
     version: std.atomic.Value(u32) = .init(1),
     /// Passive-failure threshold before ejecting a backend (0 = never).
     passive_fail: u32 = 0,
     /// One per server when health checks are on, else empty.
     evidence: []Evidence = &.{},
+    /// `freshnessBoundMs` of the listener's health settings.
+    fresh_bound_ms: u64 = 0,
     /// `proto/address` of the listener, for the log and metrics.
     label_buf: [72]u8 = @splat(0),
     label_len: u8 = 0,
@@ -396,7 +397,6 @@ fn testGroup(n: usize, balance: cfg.Balance, buf_s: []cfg.Server, buf_st: []Serv
         .servers = buf_s[0..n],
         .state = buf_st[0..n],
         .balance = balance,
-        .health = .{},
     };
 }
 

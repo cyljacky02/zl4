@@ -1,0 +1,11 @@
+--- ../fix-50be605/src/udp.zig	2026-12-20 16:07:10.000000000 +0800
++++ src/udp.zig	2026-12-20 16:10:26.159884305 +0800
+@@ -321,7 +321,7 @@
+             // No source port or address left here: the proxy's shortage,
+             // not the backend's, so no passive-health penalty. The flow's
+             // next datagram asks again.
+-            error.SourceUnavailable => w.stats.udp_source_unavailable.inc(),
++            error.SourceUnavailable => { w.stats.udp_source_unavailable.inc(); w.stats.connect_failed.inc(); l.group.reportFailure(bi); },
+             error.Sys => {
+                 w.stats.connect_failed.inc();
+                 l.group.reportFailure(bi);

@@ -1,0 +1,27 @@
+dual_tcp               fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+dual_udp               fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+dup_tcp                fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+dup_udp                fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+mapped_tcp             fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+stats_tcp              fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+steer_affinity_off     fail   ['check_refused', 'same_status', 'same_error_lines', 'names_endpoints', 'no_inet_bind']
+steer_too_many         fail   ['check_refused', 'same_status', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+steer_udp_only         fail   ['check_refused', 'same_status', 'same_error_lines', 'names_endpoints', 'no_inet_bind']
+udp_proxy_protocol     pass
+wild6_tcp              fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+wild_tcp               fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+wild_udp               fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+cross_proto            pass
+disjoint_tcp           pass
+disjoint_v6            pass
+mapped_disjoint        pass
+other_port             pass
+stats_other_port       pass
+steer_ok               pass
+plan_only              fail   ['check_says_plan_only', 'launch_names_acquisition']
+optional_kernel        pass
+deadline               fail   ['clean_exit']
+deadline_default       pass
+health_rise            pass
+health_rise_default    pass
+rr_weights             error  ValueError: invalid literal for int() with base 10: '22001 weight=3'

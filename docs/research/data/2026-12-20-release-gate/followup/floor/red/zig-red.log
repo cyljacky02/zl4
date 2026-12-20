@@ -1,0 +1,91 @@
+ok   floor-clean
+ok   runner-clean
+ok   unexpected-skip
+ok   shared-unexpected-skip
+ok   allowance-on-wrong-line
+ok   zero-exit-fail
+ok   zero-exit-leak
+ok   stale-allowance
+ok   build-disabled-missing
+ok   unrecognised-result
+ok   totals-differ
+ok   cached-summary
+ok   cached-without-counts
+ok   no-recognised-summary
+ok   missing-summary
+ok   unwritable-counts
+ok   malformed-summary
+ok   inconsistent-summary
+ok   inventory-missing
+FAIL inventory-renamed: exit 0, wanted 1 missing diagnostic: test-zc-slots-8 replayed an invalid build step summary has a verdict the skip check never reached
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+FAIL inventory-duplicated:  missing diagnostic: test-zc-slots-8 replayed an invalid build step summary has a verdict the skip check never reached
+     ::error::skips on 6.12.115 but is neither build-disabled nor allowed for this kernel line: sys.test.static napi (6.13) (test)
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 1 allowed for this kernel line.
+FAIL inventory-renamed-case: exit 0, wanted 1 missing diagnostic: missing required case
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+FAIL duplicate-case: exit 0, wanted 1 missing diagnostic: duplicate test
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+FAIL policy-read-failure: exit 0, wanted 1 missing diagnostic: ::error::the expected set could not be read replayed an invalid build step summary has a verdict the skip check never reached
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+FAIL missing-policy:  missing diagnostic: ::error::the expected set could not be read replayed an invalid build step summary has a verdict the skip check never reached
+     grep: /tmp/tmp.NOzhNbIMNs/missing-policy/expected.tsv: No such file or directory
+     ::error::skips on 6.12.115 but is neither build-disabled nor allowed for this kernel line: sys.test.static napi (6.13) (test)
+     ::error::skips on 6.12.115 but is neither build-disabled nor allowed for this kernel line: worker.test.evidence only (test)
+     ::error::skips on 6.12.115 but is neither build-disabled nor allowed for this kernel line: sys.test.static napi (6.13) (test-zc-slots-8)
+     Run directly: 8 tests, 3 skips; 0 build-disabled, 0 allowed for this kernel line.
+FAIL full-counts:  missing diagnostic: ::error::
+     .github/account-lane.sh: line 192: echo: write error: No space left on device
+FAIL full-results:  missing diagnostic: ::error::
+     awk: close failed on file "/dev/stdout" (No space left on device)
+FAIL unknown-result-prefix: exit 0, wanted 1 missing diagnostic: no recognised result
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+ok   inventory-extra
+ok   executable-filtering
+ok   replay-failure
+ok   adapter-failure
+ok   unwritable-replay-log
+ok   replay-failure-unwritable-log
+ok   partial-replay-log
+ok   replay-failure-partial-log
+ok   skipped-differ
+ok   malformed-result
+ok   large-allowance
+ok   unused-allowance
+ok   malformed-expected-set
+ok   unnamed-summary
+ok   diagnostic-preamble
+ok   reused-summary
+ok   missing-summary-header
+ok   diagnostic-only-summary
+ok   relative-artifacts
+ok   default-cache
+ok   paths with spaces
+ok   required-clean
+FAIL required-duplicate: exit 0, wanted 1 ::error:: lines are not exactly: ::error::duplicate test in /tmp/tmp.NOzhNbIMNs/required/required-duplicate/step.log: worker.test.ring setup
+     3 tests passed in /tmp/tmp.NOzhNbIMNs/required/required-duplicate/step.log.
+FAIL required-contradiction: exit 0, wanted 1 ::error:: lines are not exactly: ::error::no recognised result in /tmp/tmp.NOzhNbIMNs/required/required-contradiction/step.log: metrics.test.mask scrape
+     3 tests passed in /tmp/tmp.NOzhNbIMNs/required/required-contradiction/step.log.
+ok   required-skip
+ok   required-fail
+ok   required-crash
+ok   required-absent
+ok   required-runner-count-disagrees
+ok   required-runner-count-missing
+ok   required-exactly
+ok   required-exactly-renamed
+ok   required-exactly-lost
+ok   required-exactly-added
+ok   required-prefix-count
+ok   required-exactly-and-count
+ok   required-prefix-count-short
+ok   required-prefix-count-over
+ok   required-unknown-argument
+ok   captured-lane
+ok   captured-lane-as-6.18
+ok   captured-worker
+ok   captured-slot-mask
+ok   captured-benchmark
+ok   captured-attempt-store
+ok   captured-attempt-store-short
+::error::account-lane.sh self-test: 11 case(s) failed: inventory-renamed inventory-duplicated inventory-renamed-case duplicate-case policy-read-failure missing-policy full-counts full-results unknown-result-prefix required-duplicate required-contradiction
