@@ -33,7 +33,17 @@
 //! host's, and the turn is spent as an unknown. Turns that begin more than one
 //! interval late are counted, and what is waiting is on /metrics. A stop ends
 //! the sweep within one tick: no probe starts after it, and the checks in
-//! flight are closed without a result.
+//! flight, including any the last poll saw settle, are closed without a
+//! result.
+//!
+//! Clocks (#170). Each turn is timed when it actually begins, and its
+//! deadline runs from there; one pass starts checks for at most one tick
+//! before it looks at those in flight again. A check counts by when the
+//! backend answered, not when this thread looked: a handshake the kernel
+//! completed by the deadline is a pass even if a paused or starved checker
+//! sees it later, and one completed after the deadline is a fail however
+//! soon it is seen. A result is dated by the handshake, or by the deadline
+//! it missed.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -110,7 +120,15 @@ const Target = struct {
 
 const Probe = struct {
     target: u32,
+    /// When this probe's turn began, just before its connect.
+    issued_ms: u64,
     deadline_ms: u64,
+};
+
+/// What a probe found, and when the backend gave that answer.
+const Settled = struct {
+    outcome: Outcome,
+    at_ms: u64,
 };
 
 const Sweep = struct {
@@ -131,6 +149,8 @@ const Sweep = struct {
     checked_groups: usize = 0,
     /// No start before this (a target is waiting on the checker's own probes).
     retry_ms: u64 = 0,
+    /// Due targets were left for the next pass when its time ran out.
+    more: bool = false,
     stale_ms: u64 = 0,
 
     fn init(self: *Sweep) void {
@@ -156,8 +176,9 @@ const Sweep = struct {
     fn run(self: *Sweep) void {
         const stop = self.shared.stop;
         while (!stop.load(.acquire)) {
+            self.startDue(sys.nowMs());
+            // Starting takes time of its own: wait from when it ended.
             var now = sys.nowMs();
-            self.startDue(now);
             const wake = self.nextWake(now);
             const rc = linux.poll(&self.fds, @intCast(self.n), @intCast(wake -| now));
             // A stop that arrived while polling: nothing it saw is a result.
@@ -190,8 +211,11 @@ const Sweep = struct {
         sys.info("health checker stopped: {d} checks in flight closed without a result", .{abandoned});
     }
 
-    /// Starts due targets, oldest first, while there are slots.
+    /// Starts due targets, oldest first, while there are slots, for at most
+    /// one tick: the checks in flight are looked at again, and a stop is
+    /// seen, within a tick however many targets fall due at once.
     fn startDue(self: *Sweep, now: u64) void {
+        self.more = false;
         if (now < self.retry_ms) return;
         var m: usize = 0;
         for (self.targets, 0..) |*t, i| {
@@ -203,9 +227,13 @@ const Sweep = struct {
         std.mem.sort(u32, self.order[0..m], self.targets, before);
         for (self.order[0..m]) |i| {
             if (self.shared.stop.load(.acquire) or self.n == MAX_IN_FLIGHT) return;
+            if (sys.nowMs() -| now >= TICK_MS) {
+                self.more = true;
+                return;
+            }
             if (!self.canStart(self.targets[i].group)) continue;
-            if (!self.start(i, now)) {
-                self.retry_ms = now + RETRY_MS;
+            if (!self.start(i)) {
+                self.retry_ms = sys.nowMs() + RETRY_MS;
                 return;
             }
         }
@@ -229,9 +257,11 @@ const Sweep = struct {
         return self.shared_used < MAX_IN_FLIGHT - self.checked_groups;
     }
 
-    /// One target's turn. False if it must wait for the checker's own probes
-    /// to release what it needs; it keeps its place.
-    fn start(self: *Sweep, i: u32, now: u64) bool {
+    /// One target's turn, timed when it actually begins. False if it must
+    /// wait for the checker's own probes to release what it needs; it keeps
+    /// its place.
+    fn start(self: *Sweep, i: u32) bool {
+        const now = sys.nowMs();
         const t = &self.targets[i];
         const g = self.group(t);
         const srv = g.servers[t.server];
@@ -248,7 +278,7 @@ const Sweep = struct {
             .SUCCESS => {
                 sys.closeFd(fd);
                 self.turn(t, now, true);
-                self.recordTarget(t, .pass);
+                self.recordTarget(t, .{ .outcome = .pass, .at_ms = now });
             },
             .INPROGRESS => {
                 self.turn(t, now, true);
@@ -256,7 +286,7 @@ const Sweep = struct {
                 if (self.per_group[t.group] > 0) self.shared_used += 1;
                 self.per_group[t.group] += 1;
                 self.fds[self.n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
-                self.probes[self.n] = .{ .target = i, .deadline_ms = now + self.listener(t).health.timeout_ms };
+                self.probes[self.n] = .{ .target = i, .issued_ms = now, .deadline_ms = now + self.listener(t).health.timeout_ms };
                 self.n += 1;
                 _ = g.health_in_flight.fetchAdd(1, .monotonic);
             },
@@ -266,7 +296,7 @@ const Sweep = struct {
                     .unknown => |why| return self.refused(t, why, now),
                     else => |outcome| {
                         self.turn(t, now, true);
-                        self.recordTarget(t, outcome);
+                        self.recordTarget(t, .{ .outcome = outcome, .at_ms = now });
                     },
                 }
             },
@@ -280,7 +310,7 @@ const Sweep = struct {
     fn refused(self: *Sweep, t: *Target, why: Unissued, now: u64) bool {
         if (self.n > 0 and (why == .descriptor or why == .send_resource)) return false;
         self.turn(t, now, false);
-        self.recordTarget(t, .{ .unknown = why });
+        self.recordTarget(t, .{ .outcome = .{ .unknown = why }, .at_ms = now });
         return true;
     }
 
@@ -297,14 +327,15 @@ const Sweep = struct {
             _ = g.evidence[t.server].late_turns.fetchAdd(1, .monotonic);
     }
 
-    fn recordTarget(self: *Sweep, t: *const Target, outcome: Outcome) void {
-        record(self.group(t), t.server, outcome, self.listener(t).health);
+    fn recordTarget(self: *Sweep, t: *const Target, s: Settled) void {
+        record(self.group(t), t.server, s, self.listener(t).health);
     }
 
     /// When to look again: the next deadline, due time or retry, at most one
     /// tick away. Publishes what is waiting while it looks.
     fn nextWake(self: *Sweep, now: u64) u64 {
-        var wake = now + TICK_MS;
+        // A pass that ran out of time continues at once.
+        var wake = if (self.more) now else now + TICK_MS;
         for (self.probes[0..self.n]) |p| wake = @min(wake, p.deadline_ms);
         if (self.retry_ms > now) wake = @min(wake, self.retry_ms);
         var waiting: [config.MAX_LISTENERS_HINT]u32 = @splat(0);
@@ -330,23 +361,24 @@ const Sweep = struct {
 
     /// Settles every check that has answered, and every one past its
     /// deadline as unanswered. Its socket is closed before the result is
-    /// recorded, so its descriptor and port are free at once.
+    /// recorded, so its descriptor and port are free at once. A stop seen
+    /// on the way leaves the rest without a result.
     fn settle(self: *Sweep, now: u64) void {
         var k = self.n;
         while (k > 0) {
             k -= 1;
             if (self.shared.stop.load(.acquire)) return;
             const p = self.fds[k];
-            const expired = now >= self.probes[k].deadline_ms;
-            const outcome: Outcome = if (p.revents != 0) blk: {
-                const so_error = sys.sockError(p.fd);
-                if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
-                    break :blk if (expired) .fail else .pass;
-                break :blk completionRefusal(so_error);
-            } else if (expired) .fail else continue;
-            const t = &self.targets[self.probes[k].target];
+            const probe = self.probes[k];
+            const s: Settled = if (p.revents != 0)
+                answer(p.fd, p.revents, probe)
+            else if (now >= probe.deadline_ms)
+                .{ .outcome = .fail, .at_ms = probe.deadline_ms }
+            else
+                continue;
+            const t = &self.targets[probe.target];
             self.remove(k);
-            self.recordTarget(t, outcome);
+            self.recordTarget(t, s);
         }
     }
 
@@ -355,7 +387,7 @@ const Sweep = struct {
         while (self.n > 0) {
             const t = &self.targets[self.probes[self.n - 1].target];
             self.remove(self.n - 1);
-            if (outcome) |o| self.recordTarget(t, o);
+            if (outcome) |o| self.recordTarget(t, .{ .outcome = o, .at_ms = sys.nowMs() });
         }
     }
 
@@ -393,6 +425,49 @@ fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
     }
 }
 
+/// What a check that became ready says, and when the backend said it. The
+/// kernel's time of the handshake decides whether it beat the deadline, not
+/// the time this thread looked: a late look (a paused or starved checker) is
+/// this host's delay and does not fail a backend that answered in time, and
+/// a handshake completed after the deadline does not pass however soon it is
+/// seen. Without the kernel's time, only a look by the deadline is in time.
+fn answer(fd: sys.fd_t, revents: i16, probe: Probe) Settled {
+    const so_error = sys.sockError(fd);
+    if ((revents & (POLLERR | POLLHUP)) != 0 or so_error != 0) {
+        // Late or not, a refusal is no pass; its time is when it was seen,
+        // at the latest the deadline.
+        return .{ .outcome = completionRefusal(so_error), .at_ms = @min(sys.nowMs(), probe.deadline_ms) };
+    }
+    const at = handshakeMs(fd, probe.issued_ms) orelse sys.nowMs();
+    if (at > probe.deadline_ms) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
+    return .{ .outcome = .pass, .at_ms = at };
+}
+
+/// The head of Linux `struct tcp_info`, through `tcpi_last_ack_recv`.
+const TcpInfoHead = extern struct {
+    state: u8,
+    _skip: [55]u8,
+    /// Milliseconds since the connection last received an ACK: for a probe,
+    /// which sends nothing, its SYN-ACK, or anything the backend sent after
+    /// it, which can only make the handshake look later.
+    last_ack_recv: u32,
+};
+const TCP_ESTABLISHED = 1;
+
+/// When this connection's handshake completed, on this thread's clock, from
+/// the kernel's own record. Null if the kernel cannot say, or its answer
+/// would predate the probe.
+fn handshakeMs(fd: sys.fd_t, issued_ms: u64) ?u64 {
+    var info: TcpInfoHead = undefined;
+    var len: linux.socklen_t = @sizeOf(TcpInfoHead);
+    const rc = linux.getsockopt(fd, sys.IPPROTO_TCP, linux.TCP.INFO, @ptrCast(&info), &len);
+    // Read after the kernel's: the age can only make the handshake later.
+    const now = sys.nowMs();
+    if (linux.errno(rc) != .SUCCESS or len < @sizeOf(TcpInfoHead) or info.state != TCP_ESTABLISHED) return null;
+    if (info.last_ack_recv > now -| issued_ms) return null;
+    return now - info.last_ack_recv;
+}
+
 /// socket(2) failed: nothing was sent, whatever the reason.
 fn socketRefusal(e: linux.E) Unissued {
     return switch (e) {
@@ -424,7 +499,8 @@ fn completionRefusal(so_error: i32) Outcome {
     };
 }
 
-fn record(group: *upstream.Group, i: u16, outcome: Outcome, h: config.Health) void {
+fn record(group: *upstream.Group, i: u16, s: Settled, h: config.Health) void {
+    const outcome = s.outcome;
     const st = &group.state[i];
     var buf: [64]u8 = undefined;
     if (group.evidence.len > i) {
@@ -447,7 +523,9 @@ fn record(group: *upstream.Group, i: u16, outcome: Outcome, h: config.Health) vo
             .pass, .fail => {
                 const result: upstream.Result = if (outcome == .pass) .pass else .fail;
                 _ = (if (result == .pass) &ev.passes else &ev.fails).fetchAdd(1, .monotonic);
-                ev.result_ms.store(sys.nowMs(), .monotonic);
+                // When the backend answered, or failed to by its deadline;
+                // not when this thread got round to recording it.
+                ev.result_ms.store(s.at_ms, .monotonic);
                 ev.result.store(@backingInt(result), .release);
                 ev.unavailable.store(@backingInt(Unissued.none), .monotonic);
                 if (ev.stale_logged) {

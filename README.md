@@ -499,7 +499,17 @@ ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
 socket at once; one that is not answered in time is closed at its deadline,
 so a late answer cannot count for it or for the next check. A stop interrupts
 the sweep within a tick: no check starts after `shutting down`, and checks in
-flight are closed without a result.
+flight, even one the checker has just seen settle, are closed without a
+result.
+
+A check counts by when the backend answered, not by when the checker looked.
+Its deadline runs from when its connect was actually issued. A handshake the
+kernel completed after the deadline is a fail even if the checker sees it at
+once; one completed in time is a pass even if a paused or starved checker
+sees it only after the deadline (the kernel's `TCP_INFO` dates it). The time
+of the last real result is that handshake, or the deadline a failed check
+missed. One pass of the checker starts checks for at most one tick before it
+looks at those in flight again.
 
 Passive health runs alongside: a run of connect failures ejects a backend
 without waiting for the active checker. A connect this host could not issue
