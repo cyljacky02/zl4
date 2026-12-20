@@ -45,17 +45,32 @@ results() {
          else if (match(s, /^(FAIL|LEAK)/)) flush(substr(s, 1, RLENGTH))
          else if (s ~ /^(OK|SKIP)/) flush("?")
        }
-       /^== / { flush("?"); n = split(substr($0, 4), p, "/"); binary = p[n]; next }
+       function finish() {
+         flush("?")
+         if (binary != "" && (!closed || started != total)) bad=1
+         started=closed=total=0
+       }
+       /^== / { finish(); n = split(substr($0, 4), p, "/"); binary = p[n]; next }
        /^[0-9]+\/[0-9]+ / {
          flush("?")
+         split($1, seq, "/")
+         if (closed || ++started != seq[1] || (started > 1 && total != seq[2])) bad=1
+         total = seq[2]
          line = $0; sub(/^[0-9]+\/[0-9]+ /, "", line)
          i = index(line, "...")
-         if (i <= 1 || index(line, "\t")) { bad=1; next }
+         if (i <= 1 || index(substr(line, 1, i - 1), "\t")) { bad=1; next }
          test = substr(line, 1, i - 1); rest = substr(line, i + 3)
          result(rest); next }
+       /^All [0-9]+ tests passed\.$/ || /^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.$/ {
+         if (binary != "") {
+           if (closed || ($1 == "All" ? $2 != started : ($1 + $3 != started || $5 != 0))) bad=1
+           closed=1
+         }
+         next
+       }
        test != "" { result($0); next }
        /^(OK|SKIP|FAIL|LEAK)( |$)/ { bad=1 }
-       END { flush("?"); if (bad) exit 1 }' "$1"
+       END { finish(); if (bad) exit 1 }' "$1"
 }
 
 # The Required steps' check of one `zig test` log, as a step captured it
@@ -326,9 +341,8 @@ check_skips() {
   # build-disabled skip, "<binary>\t<test>", on every lane; and a kernel
   # line's allowance, "*\t<test>\t<major.minor>", for every suite that ran
   # the test on that line's lanes, of which there must be at least one. Every
-  # lane checks the form of every row. mapfile reads awk to the end, so a
-  # large table cannot end the search early with a SIGPIPE that pipefail
-  # would report as a missing test.
+  # lane checks every row. Consume awk to completion before using its
+  # output; a partial read is a fault even if its prefix already matches.
   while IFS=$'\t' read -r binary test kernel_line; do
     if [ "$binary" = '*' ] && [ -z "$kernel_line" ]; then
       echo "::error::a row of $expected with binary * must name a kernel line: $test"

@@ -99,6 +99,9 @@ case_() {
 }
 
 case_ known-good 0 '' ':'
+case_ negative-counter 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \
+  'sed -i "s/metric zl4_udp_packets_up 16/metric zl4_udp_packets_up -1/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
 case_ pressure-not-established 1 \
   '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: observations do not establish PASS' \
   'printf "case\tudp\testablished-under-port-exhaustion\tPASS\n" >> manifest.tsv; attempt "$lane/udp.established-under-port-exhaustion.1.log" udp established-under-port-exhaustion PASS "$sha"; sed -i "s/probe=EAGAIN/probe=EPERM/" "$lane/udp.established-under-port-exhaustion.1.log"; seal "$lane"'

@@ -169,11 +169,29 @@ def observations_match(a):
     rows also reject missing, duplicated, truncated and unknown observations.
     Metrics and proxy logs are supplementary, never proof of delivery.
     """
-    rows = []
+    rows, metrics = [], {}
     for line in a["observed"]:
-        if line.startswith(("observe proxy-log ", "observe metric ")):
+        if line.startswith("observe proxy-log "):
+            continue
+        if line.startswith("observe metric "):
+            m = re.fullmatch(r"observe metric (zl4_\S+) ([0-9]+)", line)
+            if not m or m[1] in metrics:
+                return False
+            metrics[m[1]] = m[2]
             continue
         rows.append(line[len("observe "):])
+    if metrics.get("zl4_workers") != "1":
+        return False
+
+    def counters_match(size, packets):
+        # The writer omits zero-valued counters. Queue counts can contradict
+        # delivery, but cannot establish it in the absence of peer records.
+        for direction in ("up", "down"):
+            if metrics.get("zl4_bytes_" + direction, "0") != str(size):
+                return False
+            if metrics.get("zl4_udp_packets_" + direction, "0") != str(packets):
+                return False
+        return True
     if rows[:1] != ["port-range 40000 40031"] or rows[-1:] != ["proxy-exit 0"]:
         return False
     rows = rows[1:-1]
@@ -181,7 +199,7 @@ def observations_match(a):
     pressure = a["pressure"]
     if name == "tcp/bytes-and-eof":
         sha = "287f0cef478c3ccdd8b4b9627a4d1388ea7ed309dbfc5fba684753a482dbb354"
-        return (a["workload"] == "sent=262144" and pressure == "none" and rows == [
+        return (a["workload"] == "sent=262144" and counters_match(262144, 0) and pressure == "none" and rows == [
             f"tcp-sent 262144 {sha}", f"tcp-a 262144:{sha}", "tcp-b",
             f"tcp-client-received 262144 {sha} eof"])
 
@@ -201,6 +219,8 @@ def observations_match(a):
         if name == "control/planted-absent-workload":
             sizes = []
     else:
+        return False
+    if not counters_match(sum(sizes), len(sizes)):
         return False
     if a["workload"] != f"sent={len(sizes)}" or len(rows) != 4:
         return False

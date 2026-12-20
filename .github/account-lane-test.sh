@@ -140,7 +140,8 @@ EOF
       diagnostic='::error::'
       ;;
     unknown-result-prefix) diagnostic='no recognised result' ;;
-    contradictory-result|cut-off-extra-row|malformed-result) diagnostic='invalid result stream'; at_replay=1 ;;
+    contradictory-result|cut-off-extra-row|malformed-result|negative-footer|missing-footer|bad-ordinal)
+      diagnostic='invalid result stream'; at_replay=1 ;;
     empty-policy)
       printf '# intentionally empty\n' > "$root/expected.tsv"
       sed -i 's/[23] pass, [12] skip/4 pass/g' "$dir/all-suites.log"
@@ -547,6 +548,9 @@ base_log | case_ full-results 1 6.12.115
 base_log | case_ truncated-log 1 6.12.115
 base_log | sed 's/SKIP/OK/g' | case_ empty-policy 0 6.12.115
 base_log | sed '/dynamic napi...OK/a LEAK' | case_ contradictory-result 1 6.12.115
+base_log | sed 's/3 passed; 1 skipped; 0 failed./2 passed; 1 skipped; 1 failed./' | case_ negative-footer 1 6.12.115
+base_log | sed '/3 passed; 1 skipped; 0 failed./d' | case_ missing-footer 1 6.12.115
+base_log | sed 's/2\/4 /3\/4 /' | case_ bad-ordinal 1 6.12.115
 base_log | sed '/dynamic napi...OK/a 3/5 truncated row' | case_ cut-off-extra-row 1 6.12.115
 base_log | sed 's/dynamic napi...OK/dynamic napi...OKAY/' | case_ unknown-result-prefix 1 6.12.115
 base_log | case_ inventory-extra 1 6.12.115
@@ -572,6 +576,8 @@ base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
 
 required_log | required_case required-clean 0 --
+required_log | sed 's/^2\/3 /2\/4 /' | required_case required-bad-total 1 \
+  '::error::invalid result stream in {log}' --
 required_log | sed '/^OK$/a FAIL' | required_case required-double-verdict 1 \
   '::error::invalid result stream in {log}' --
 required_log | tr -d '\n' | required_case required-truncated 1 \
@@ -611,7 +617,7 @@ required_log | sed 's/mask scrape\.\.\./mask scrape, renamed.../' \
     '::error::ran in {log}, but is not named: metrics.test.mask scrape, renamed' -- "${exactly[@]}"
 required_log | sed '/mask scrape/d; s/^All 3 tests/All 2 tests/' \
   | required_case required-exactly-lost 1 '::error::did not run in {log}: metrics.test.mask scrape' -- "${exactly[@]}"
-required_log | sed 's/^All 3 tests passed\.$/4\/4 worker.test.added...OK\nAll 4 tests passed./' \
+required_log | sed 's@/3 @/4 @; s/^All 3 tests passed\.$/4\/4 worker.test.added...OK\nAll 4 tests passed./' \
   | required_case required-exactly-added 1 '::error::ran in {log}, but is not named: worker.test.added' -- "${exactly[@]}"
 # --count: exactly n of the tests that ran have names that start with the
 # prefix, as the attempt store's contract pins its fixtures. One prints
