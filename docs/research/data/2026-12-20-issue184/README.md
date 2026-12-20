@@ -1,105 +1,194 @@
 # #184: receive capacity versus retained UDP payloads (record)
 
-Contract: [`../../2026-12-20-issue184-retention-contract.md`](../../2026-12-20-issue184-retention-contract.md),
-committed at `2375944` before any measurement. Base: integration `3b53574`
-(unchanged at the end of this work). **No product source changed**:
-`src/udp.zig` in every product build hashes `cd947702…0c33`, the same as
-`3b53574`. Process / Wire lane: `test/wire/udp_retention{.py,.sh,_lane.sh,_summary.py}`.
+[Contract](../../2026-12-20-issue184-retention-contract.md), committed at
+`2375944` before measurement. Product base `3b53574`, original record
+`c6950e2`. The audit below changes the accounting and interpretation, **not**
+the contract, receipts, product, or defaults. The archived `laneN.out` files
+contain the summaries made at the time, not the corrected verdicts.
 
-## Result
+## What the receipts establish
 
-The simplest arm that qualifies is **`D`: #182 direct retention**. An
-enforced cell with `overload shed` and `max_buffers` set so that the busy
-cell leaves headroom in the arena (lab: 112 of 128). It needs no new code.
-`Dd` (the same plus `max_bytes` sized to the deadline) also qualifies.
-Bounded detachment (`X`, a test-only patch) also qualifies, but under the
-contract's selection rule a configuration-only arm wins, so **no copy
-strategy ships**. The baseline and "tune the socket alone" both fail the
-protected deadline.
+**No single arm clears the frozen CPU rule in all three sessions.** This
+corrects the earlier claim that `D`, `Dd` and `X` qualify on both guests.
+Each session separately has a configuration-only qualifier. No copy strategy
+ships. The contract described one guest; the intersection is a check on the
+cross-guest claim, not a new per-session selection rule.
 
-| Arm | z149-next 6.18.68, lane1 + lane2 (8 rows) | z156-floor 6.12.115, lane3 (4 rows) | Why |
-| --- | --- | --- | --- |
-| `B` baseline (counterexample) | 0/8 | 0/4 | quiet UDP probe 390–464 ms (burst), 824–855 ms (stream); stream useful bytes below the floor |
-| `T0` larger sndbuf only (negative control) | 0/8 | 0/4 | quiet UDP 1074–1447 ms; once one TCP probe took 274 ms |
-| `D` direct, `max_buffers 112` | **8/8** | **4/4** | protected ≤ 3.5 ms; 0 unexplained |
-| `Dd` `D` + `max_bytes 96000` | **8/8** | **4/4** | 0 late in burst, fewer late in stream; less useful work in burst |
-| `T` sndbuf 131072 eff. + `max_buffers 48` | 4/8 | 4/4 | next: last-second stream useful bytes 49–73 K < 76.8 K (deep kernel queue makes datagrams late); floor 80–82 K, just above the floor |
-| `Td` deadline-sized tuned | 4/8 | 2/4 | burst useful bytes 65–67 K < 76.8 K (too small, predeclared) |
-| `X` detach 256 KiB store + 48 | 8/8 | 4/4 | qualifies, but most late (122–132 burst, 247–252 stream) and the highest CPU among passing arms |
-| `Xm` mutant: reuse a submitted copy | caught 4/4 (lane2) | caught 4/4 | corrupt payloads, unexplained absence of 300–421, the byte gauge underflows |
+All 24 `B`/`T0` rows missed a protected UDP deadline (maxima 390–855 ms
+and 1075–1447 ms respectively, rounded); one `T0` TCP probe also took
+274 ms. All 60 enforced-cell rows protected the probes. This distinguishes
+these configurations from the controls in this lab, not a general deadline
+guarantee. Before CPU:
 
-Busy outcomes, per row, as useful (by 1 s) / late / budget-shed. Every row
-reconciles: offered = useful + late + absent, and absent = proxy-counted
-sheds (`zl4_udp_rejected{direction="down"}`). Unexplained is 0 in every
-non-mutant row.
+| Arm | lane1 next | lane2 next | lane3 floor | Reason for any failures |
+| --- | ---: | ---: | ---: | --- |
+| `B` baseline | 0/4 | 0/4 | 0/4 | protected, over memory cap, stream useful floor |
+| `T0` socket only | 0/4 | 0/4 | 0/4 | protected, stream useful floor |
+| `D` direct, max_buffers 112 | 4/4 | 4/4 | 4/4 | |
+| `Dd` direct + max_bytes 96000 | 4/4 | 4/4 | 4/4 | |
+| `T` tuned + max_buffers 48 | 2/4 | 2/4 | 4/4 | last-second stream useful IP bytes 49,602–72,836 on next, below 76,800; 80,228–81,892 on floor |
+| `Td` tuned + max_bytes 32000 | 2/4 | 2/4 | 2/4 | burst useful IP bytes 65,605–67,273 |
+| `X` bounded detachment, test patch | 4/4 | 4/4 | 4/4 | |
 
-| Arm | burst (360 offered, 30 oversized) | stream (600 offered, 50 oversized) |
-| --- | --- | --- |
-| `B` | 151–158 / 172–179 / 0 | 279–290 / 260–271 / 0 |
-| `D` | 139–146 / 0–7 / 184 | 253–300 / 99–106 / 151–191 |
-| `Dd` | 109 / 0 / 221 | 336–350 / 66–79 / 122–145 |
-| `T` | 141–142 / 0 / 188–189 | 289–321 / 86–111 / 142–158 |
-| `X` | 125–133 / 122–132 / 72–75 | 223–257 / 247–252 / 46–75 |
+`Xm` is a separate integrity control, **not another X trial**. Lane1 predates
+it. In lanes 2 and 3 all eight mutant trials failed integrity (corruption,
+wrong deliveries and duplicates; 300–421 unexplained absences including
+recovery) and were invalid for pressure: no budget shed. They are not valid
+performance samples. The audit requires the specific pressure exception and
+the actual integrity evidence, not an arbitrary failure or skipped row.
 
-All rows: integrity clean (no corrupt, prefix, wrong VIP, wrong recipient
-or duplicate; 4096 B arrived whole; every 4097 B absent and counted
-oversized), qdisc drops 0, held, pending and kernel `t` back to 0, and
-recovery 12/12 without a restart. The only exceptions are the `Xm` mutant
-rows, which fail integrity by design.
+## Rule 8: every row, not a median
 
-Interpretation, bounded by this lab: larger queues, in the kernel (`T`,
-`T0`) or in a copy store (`X`), turn shed datagrams into late ones. They do
-not add useful work at the declared link rate. Protection comes from the
-cap that leaves receive headroom, not from where the bytes wait. Sizing
-retention to the deadline (`Dd`) trades burst throughput for fewer late
-datagrams. That is an operator choice, not a product default.
+Within **each session**, first freeze the arms passing all four rows through
+rule 7 and memory. For each scenario take the minimum CPU per offered busy
+datagram over **all their rows**, not just the same trial number. Compare
+each row with twice that minimum; equality passes. An arm must pass every
+row. The denominators are 360 or 600, including oversize, not delivered
+packets. All rows in a scenario have the same denominator so the audit can
+compare unrounded totals. It never pools guests, clocks or sessions.
 
-## Deviations from the contract (recorded, not hidden)
+| Session | Contract: `/proc/PID/stat` every row | stat median only | `schedstat` every row | `schedstat` median only |
+| --- | --- | --- | --- | --- |
+| lane1 | D, Dd, X | D, Dd, X | not recorded | not recorded |
+| lane2 | Dd | D, Dd, X | D, Dd, X | D, Dd, X |
+| lane3 | T | D, Dd, T | Dd, T | D, Dd, T, X |
 
-1. **`Udp SndbufErrors` is not a loss count.** The kernel counts each
-   EAGAIN on a full send queue. io_uring retries it on POLLOUT (smoke `D`:
-   2364 against 360 offered, qdisc drops 0). The count is recorded per row
-   but excluded from "explained absence" (`3d0dd58`). After that change
-   every row reconciled exactly.
-2. **Stopping with an open idle TCP relay** failed `WorkerUnsettled` in
-   early smoke rows (`smoke/rows2.jsonl`, `rows3.jsonl`: `D`/`T`/`Td`/`X`
-   burst and `B` stream). The log reports "operations still in flight
-   3130 ms past drain_timeout (connections 1 … cancels … 2, ticks 1)". That
-   is #191's shutdown matrix, not retention. Since `14ddf33` the driver
-   closes the probe connection both ways before SIGTERM and still requires
-   exit 0. Every lane row exited 0. **Not fixed here.**
-3. **CPU resolution.** Rule 8 used `utime+stime` at first, in 10 ms ticks,
-   which is too coarse for a row. Since `ed6e3e2` it uses the sum of all
-   threads' `schedstat` run time. `X` costs ~1.1–1.4x the lowest passing
-   arm's median and never exceeds 2x. The numbers are noisy and include
-   harness scheduling.
-4. Mutant rows are also `INVALID` (their store never fills, so no budget
-   shed). The summary scores them only on the integrity failure they must
-   show.
+Only the first result column uses both the predeclared clock (`cpu_s`,
+`utime+stime`) and the every-row rule. Its resolution is only 10 ms:
 
-## Memory (matched cost)
+- Lane1 burst minimum 20 ms; both X rows equal 40 ms. No excess.
+- Lane2 burst minimum 10 ms; D-1 and both X trials cost 30 ms each.
+- Lane3 minima 10 ms in both scenarios. X burst-1 costs 30 ms; D, Dd and
+  X stream-2 cost 40, 30 and 50 ms respectively.
 
-The cap is 512 KiB +5%: userspace arena + store + the busy listeners'
-kernel `tb` (from `ss -m`). Measured totals: `D`/`Dd`/`X` 533504,
-`T`/`T0` 524288, `Td` 360448. `B` uses 688128 and is over the cap, which
-favours the baseline. Kernel receive queues stayed at `rb` 212992
-everywhere. On z149-next `wmem_max` is 4194304, on z156-floor 212992;
-neither limited a request here.
+This is a **resolution-sensitive gate**, not proof of a stable CPU ranking.
+From `ed6e3e2`, `per_offered_us` uses summed thread `schedstat` runtime
+(`run_ms`), while `cpu_s` remains available. Even with that finer clock,
+lane3 X burst-1 (99.26 vs 2 × 47.11 µs/offered), D stream-2 and X stream-2
+(83.39 and 100.70 vs 2 × 37.65) exceed the ceiling. Median columns compare
+each arm's two-trial median to twice the lowest such median. These and the
+clock substitution are sensitivities only. The former summary used medians
+and could even mix clocks when given several files. A more favourable
+interpretation cannot retroactively qualify an arm.
 
-## Replay
+## Busy work and absence
 
-Each session holds one `flock -x -w 1200 /tmp/zl4-167-timing.lock` with a
-2200 s watchdog. Rows use `ZL4_TIMING_LOCK=none`, with no nesting. Zig 0.17.0
-`-j1 --release`. Each row runs in a fresh netns pair, with the proxy as uid
-501 through `setpriv --no-new-privs`.
+Each arm per lane offers 2 × (360 + 600) = **1,920** datagrams, including
+160 oversized; 7 arms × 3 lanes = 84 rows, **40,320** offers. Neither the
+8 mutant rows nor recovery, warmups or protected probes enter these totals.
+Each twelve-size cycle offers 17,998 IP bytes (payload + 28 each), hence
+2,879,680 per arm per lane. Missing IP bytes are the offered amount minus
+useful and late bytes, **not measured network traffic**. Counts include
+oversized absences. The stream last-second tally is a subset, never added
+to the full stream. Rule 7 tests that subset and each burst separately.
+
+| Lane | Offered | Useful / late / missing | Useful / late / missing IP bytes |
+| --- | ---: | --- | --- |
+| lane1 | 13,440 | 5,896 / 3,201 / 4,343 | 6,950,743 / 3,786,236 / 9,420,781 |
+| lane2 | 13,440 | 5,953 / 3,172 / 4,315 | 6,953,316 / 3,752,116 / 9,452,328 |
+| lane3 | 13,440 | 6,001 / 3,157 / 4,282 | 7,025,274 / 3,740,811 / 9,391,675 |
+| Total | 40,320 | 17,850 / 9,530 / 12,940 | 20,929,333 / 11,279,163 / 28,264,784 |
+
+| Arm, 5,760 offers each | Useful / late / missing | Useful IP bytes by lane (1 / 2 / 3) | Useful IP bytes total |
+| --- | --- | --- | ---: |
+| B | 2,617 / 2,663 / 480 | 1,141,834 / 1,143,371 / 1,153,779 | 3,438,984 |
+| T0 | 2,468 / 2,812 / 480 | 1,045,660 / 1,067,728 / 1,046,755 | 3,160,143 |
+| D | 2,574 / 639 / 2,547 | 968,143 / 977,646 / 973,598 | 2,919,387 |
+| Dd | 2,706 / 445 / 2,609 | 874,934 / 868,141 / 877,992 | 2,621,067 |
+| T | 2,656 / 604 / 2,500 | 1,029,498 / 1,043,340 / 1,087,282 | 3,160,120 |
+| Td | 2,632 / 100 / 3,028 | 871,083 / 875,997 / 885,803 | 2,632,883 |
+| X | 2,197 / 2,267 / 1,296 | 1,019,591 / 977,093 / 1,000,065 | 2,996,749 |
+
+**X delivered 77,362 more useful IP bytes than D (+2.65%)** in aggregate,
+not in every lane (lane2: −553). Its two last-second stream samples summed
+to more useful bytes than D's in each lane (388,788 / 366,620 / 373,596 vs
+329,408 / 335,319 / 321,859). Yet it delivered 377 fewer useful datagrams
+and 1,628 more late ones overall. Dd delivered more useful datagrams but
+fewer useful bytes than D. Byte counts and packet counts answer different
+questions. The useful totals include fast loopback clients; they are not
+slow-link throughput, wire overhead including fragments, or evidence of a
+repeatable advantage. Totals do not override individual deadline or CPU failures.
+
+All 84 ordinary rows reconcile: 12,940 missing = 3,360 oversized + 9,580
+budget sheds. `zl4_cell_shed` agrees with the budget rejection count; it is
+not an additional loss. Other rejections, failed sends, qdisc and socket
+drops, and both receive-error deltas were zero. Downstream completions
+include busy deliveries, 1,008 recovery replies and 8,169 quiet UDP replies:
+27,380 + 1,008 + 8,169 = 36,557. No recorded integrity error; all ordinary
+recovery tallies were 12/12. The receipts are aggregates, not packet traces:
+they cannot independently prove receipt of a specific 4096-byte offer, the
+identity of an empty payload, or the timing of each probe. The driver pairs
+empty replies with the oldest outstanding empty send for that client.
+
+## Memory: limits, not a process bound
+
+The declared allowance is 524,288 B + 5% per worker for **payload storage**.
+The arena and X store are configured sizes; `tb` is the sum of the two busy
+listeners' effective kernel send limits from `ss -m`, not the request and
+not a measured allocation. `peak_kernel_t` is sampled occupancy and can
+exceed `tb` (e.g. D reached 21,888 B against 9,216 B). The audit checks
+these separately. Proxy UDP receive limits `rb` were 212,992 B throughout;
+they were not charged. `wmem_max` was 4,194,304 on next and 212,992 on floor.
+
+| Arm | Arena B | Store B | Busy `tb` B | Charged B | Observed proxy `VmHWM` KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B | 262144 | 0 | 425984 | 688128 (over) | 28624–30668 |
+| T0 | 262144 | 0 | 262144 | 524288 | 28624–30660 |
+| D | 524288 | 0 | 9216 | 533504 | 28624–30664 |
+| Dd | 524288 | 0 | 9216 | 533504 | 28624–30668 |
+| T | 262144 | 0 | 262144 | 524288 | 28620–30668 |
+| Td | 262144 | 0 | 98304 | 360448 | 28620–30660 |
+| X | 262144 | 262144 | 9216 | 533504 | 28756–30924 |
+
+This is neither equal actual RAM use nor a bound on all process or kernel
+memory. `VmHWM` is whole-process RSS high-water observed before shutdown,
+not incremental store cost. Not separately measured or charged: X's
+`detach_used[512]` and `detach_len[512]` metadata (512 bools and 512 u16s),
+padding, store fragmentation, allocator and other process overhead, other
+sockets, skb and qdisc memory. Copy and first-fit search costs are not
+isolated from proxy CPU. Peak samples cannot bound every instant.
+
+## Other deviations and replay
+
+- **Rule 4:** `Udp SndbufErrors` includes EAGAIN retries, not just loss
+  (smoke D: 2,364 against 360 offers). Since `3d0dd58` these are recorded
+  but not used to explain missing packets. The 84 ordinary rows recorded
+  141,802 such events. This is a documented departure, not a literal pass
+  under a reading that counts every retry as a lost datagram.
+- The protected UDP and TCP probes run sequentially in one loop. A slow
+  reply can delay the next probe; a nominal 50 ms cadence is not evidence
+  of uninterrupted sampling. The driver checks non-root execution and uses
+  `setpriv`; the JSON does not independently attest the proxy UID. The
+  end gauges are post-recovery; only `after_drain_held` stores the separate
+  held count immediately after drain. No per-socket drain trace survives.
+- Stopping with an open idle TCP relay failed `WorkerUnsettled` in early
+  smoke rows (`smoke/rows2.jsonl`, `rows3.jsonl`). That is #191's shutdown
+  matrix, not fixed here. Since `14ddf33` the driver closes the probe TCP
+  connection both ways before SIGTERM. Every lane proxy exited 0.
+
+Offline, from the repo root:
 
 ```sh
-git archive --format tar.gz -o zl4-184-REV.tar.gz REV src build.zig build.zig.zon test bench zl4.conf.example
-# guest, in a new persistent scratch dir:
-WANT_KERNEL=$(…recorded…) WANT_BOOT=$(…recorded…) \
-  flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 2200 bash lane.sh "$S" REV laneN "$ZIG" 2
-python3 test/wire/udp_retention_summary.py docs/research/data/2026-12-20-issue184/*/lane*/rows.jsonl
+python3 -IB test/wire/udp_retention_summary_selftest.py -v
+python3 -IB test/wire/udp_retention_summary.py docs/research/data/2026-12-20-issue184/*/lane*/rows.jsonl
 ```
+
+The second command intentionally returns **1** (no common qualifier).
+Each lane alone returns 0. Exit 2 means invalid/incomplete evidence or
+failed controls. Each input must be a whole session with its sibling
+`identity.txt`. The checker verifies the rotated two-trial matrix, compares
+row identity and build digests with the session manifest, and only exempts
+the original lane1 manifest from `Xm` and `schedstat`. Repeating one file
+is not replication. The self-test runs the real CLI against temporary
+copies, including planted missing arms, duplicate trials, false control
+outcomes, identity swaps and counter contradictions. On a disposable lane2
+copy, both CLIs returned 0 before mutation. For a duplicated D row, removed
+B/T0/Xm controls, wrong T0 binary digest, skipped B and one invented socket
+drop, `c6950e2` returned 0 in all five cases; this audit returned 2 in all
+five. A separate tally of the archived console tables agreed on the ordinary
+counts and useful IP bytes. All 92 wrapper `rc=` records matched their
+row identities and driver verdicts. These are offline cross-checks, not new
+wire observations.
 
 | Dir | Guest / boot | Source | Product SHA-256 |
 | --- | --- | --- | --- |
@@ -108,17 +197,18 @@ python3 test/wire/udp_retention_summary.py docs/research/data/2026-12-20-issue18
 | `z149-next/lane2-ed6e3e2` | ee87f85e-cbb3-4693-b763-9cfcd5366afc | ed6e3e2 | `3c2ad4ef…921b` |
 | `z156-floor/lane3-62f2ca5` | 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b | 62f2ca5 | `273eec88…e81e` |
 
-Full digests (product, detach and mutant builds, tarball and driver) are
-in each `identity.txt`. The binary digests differ between commits only by
-`-Dcommit`; the product `src/udp.zig` is identical.
+Full product, detach, mutant (where run), archive and driver hashes are in
+`identity.txt`. Product `src/udp.zig` hashes `cd947702…0c33` in each lane;
+binary versions also reflect different target kernels and libc versions.
+One exclusive `flock -x -w 1200 /tmp/zl4-167-timing.lock` per session,
+2200 s watchdog, no nested locks, Zig 0.17.0 `-j1 --release`, fresh netns
+pair per row. See `test/wire/udp_retention{.py,.sh,_lane.sh}` and recorded
+session scripts for the original guest procedure.
 
-Guest scratch (kept): z149-next `~/z167-lab/184-1797782080-38489`,
+Guest scratch (as originally recorded): z149-next `~/z167-lab/184-1797782080-38489`,
 z156-floor `~/z167-lab/184-1797783119-40655`.
 
-## Not claimed
-
-Two arm64 VMs, loopback plus one veth with TBF, one worker. This is not
-release qualification, a latency or fairness guarantee, or a recommended
-default. Sizes, rates and deadlines are lab geometry. `X` is a diagnostic
-patch only (`test/wire/udp_retention_detach.patch`). No NIC, Issue 77,
-zero-copy, ADR, CI, remote writes or spend.
+Two arm64 VMs, loopback plus one veth with TBF, one worker. Not release
+qualification, a fairness or latency guarantee, or a default recommendation.
+`X` remains a diagnostic patch only (`test/wire/udp_retention_detach.patch`).
+No NIC, Issue 77, zero-copy, ADR, CI, remote writes or spend.
