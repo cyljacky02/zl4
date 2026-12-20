@@ -11,7 +11,7 @@
 //! plan that compiles is not a claim that a port, a permission, a kernel
 //! feature or any capacity is available. Startup acquires those afterwards
 //! and reports what it got (`kernel.check`, `claim.Claims.acquire`,
-//! `Workers.start`, `Acquired`).
+//! `Workers.stage`, `Acquired`).
 //!
 //! Cells (#181). A cell is a set of listeners the operator allows to
 //! interfere with each other, with what it asks for: protected work, flow

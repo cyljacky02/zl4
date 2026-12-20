@@ -60,7 +60,8 @@ UDP on one port are fine, and port 0 never collides. It also refuses
 A plan is intent. `-t` binds no socket and checks no kernel feature, permission
 or capacity, so `configuration OK` does not mean the ports are free or the
 kernel is new enough. A start checks the kernel (*Kernel requirements*), binds,
-and reports what it got (`N/N workers running`); a port another program holds
+and reports what it got (`N/M workers running`, N of the M configured workers
+serving); a port another program holds
 fails there, with exit status 1.
 
 Before its first bind, a start claims every transport and port it will bind
@@ -193,13 +194,25 @@ The resources are reported on three lines, kept separate:
 ### Shared-nothing workers
 
 The worker lifecycle owner is `Workers` in `src/workers.zig`:
-`Workers.start` returns after readiness and configured steering. Each worker
+`Workers.stage` returns after readiness and configured steering with every
+initialized worker staged: its ring and its listening sockets exist, and it
+arms nothing, so nothing it is sent is relayed. Main then starts the
+auxiliary threads and calls `activate`, from which the workers serve and the
+log says `N/M workers running`, N serving of M configured. Each worker
 releases its ring, its memory and its listening sockets on its own thread
-only after a drained event-loop return or an `init` failure. A worker whose
-`init` fails closes its listening sockets before it reports the failure, so
-a partial start serves from running workers only. On error, `start` stops and
-joins everything it started; a rejection after readiness, such as an unmet
-steering precondition, drains usable workers as a shutdown does. Shutdown
+only after a drained event-loop return, an `init` failure, or an abandoned
+stage. A worker whose `init` fails closes its listening sockets before it
+reports the failure, so a partial start serves from staged workers only.
+The partial-start policy is unchanged: outside evidence builds a run serves
+with fewer workers than configured, as long as one serves, and `activate`
+warns `partial start` with both counts; an evidence build, and
+`reuseport_steer cpu`, refuse it. On error, `stage` abandons and joins
+everything it started; a rejection after readiness, such as an unmet steering
+precondition, releases the staged workers before any of them served, and
+the kernel resets a connection that waited on one of their sockets (#176).
+The kernel still completes TCP handshakes and queues datagrams on a staged
+socket: staging keeps a refused start from relaying, not from being
+reachable. Shutdown
 calls `stopAndJoin`, which returns once every worker has stopped, then main
 joins its auxiliary threads, then `finish` closes the owner's eventfds and
 releases the owner's arrays and handle. The fatal-ring exception is bounded

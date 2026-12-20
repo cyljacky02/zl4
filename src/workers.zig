@@ -1,5 +1,14 @@
 //! workers.zig — ownership of one proxy run's workers, from bind to release.
 //!
+//! A run's workers are staged, then activated (#176). `stage` binds every
+//! worker's sockets, starts its thread and waits until each has initialized
+//! or failed, then checks what the run needs of them; a staged worker holds
+//! its ring and its sockets and arms nothing, so nothing it was sent is
+//! relayed. Only `activate` lets them serve. A start refused before that
+//! releases the staged workers on their own threads, and a connection the
+//! kernel queued for one of them is reset when its socket closes: no backend
+//! sees anything from a run that was refused.
+//!
 //! Shared configuration, backend state, counters and the stop flag are borrowed
 //! until finish and until main has joined its auxiliary threads. Worker records
 //! never move after spawning. Each worker creates its ring and every allocation
@@ -28,6 +37,16 @@ pub const Completion = struct {
     unsettled: u32 = 0,
 };
 
+/// Whether staged workers may serve: decided once, by the owner.
+pub const Gate = enum(u8) {
+    /// Initialized workers wait, armed with nothing.
+    staged,
+    /// `activate`: they arm their listeners and serve.
+    active,
+    /// The start was refused: they release what they made, unserved.
+    abandoned,
+};
+
 pub const Workers = struct {
     /// The plan refuses more (`plan.compile`), and sizes the counters to match.
     pub const max_workers = plan.max_workers;
@@ -36,27 +55,39 @@ pub const Workers = struct {
     shared: *wrk.Shared,
     threads: []WorkerThread,
     listener_fds: []sys.fd_t,
+    /// Workers whose sockets were bound and whose thread was spawned.
     started: usize = 0,
+    /// Of those, the ones that initialized: staged at the gate until
+    /// `activate`, and serving from then on.
+    staged: usize = 0,
+    gate: std.atomic.Value(Gate) = .init(.staged),
     joined: bool = false,
 
     const WorkerThread = struct {
         worker: wrk.Worker,
         thread: std.Thread = undefined,
         end: wrk.Worker.RunEnd = .drained,
+        gate: *const std.atomic.Value(Gate),
     };
+
+    /// The partial-start policy, unchanged by staging (#151 is open): a run
+    /// may serve with fewer workers than configured, as long as one serves,
+    /// except in an evidence build, which needs every worker, and under
+    /// `reuseport_steer cpu`, which needs every worker that bound a socket.
+    /// Where it applies, `activate` says so, with the configured count.
+    pub const partial_start_permitted = !wrk.evidence_enabled;
 
     /// Every kernel feature the configuration needs must already be checked
     /// (`kernel.check`, ADR-0027), the fd table presized when configured
     /// (ADR-0022) and signals blocked, all before any thread exists. Success
-    /// means every started worker has crossed the readiness barrier and
-    /// configured steering is attached; outside evidence builds that includes
-    /// a partial start, where at least one worker runs. On error everything
-    /// started is stopped and joined; initialized workers release on drained
-    /// return only, retaining backing until process exit on ring failure. A
-    /// rejection after readiness drains usable workers as a shutdown does, so
-    /// connections that already arrived get up to `drain_timeout` to finish
-    /// before the error returns.
-    pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
+    /// means every started worker has crossed the readiness barrier, the run
+    /// meets what it needs of its workers (`partial_start_permitted`) and
+    /// configured steering is attached, and that no worker serves yet: each
+    /// initialized one waits, staged, for `activate`, while the kernel queues
+    /// whatever arrives on its sockets. On error nothing has served: every
+    /// started worker is joined, having released what `init` made on its own
+    /// thread and closed its sockets, before the error returns.
+    pub fn stage(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
         const nworkers = shared.cfg.workers;
         if (nworkers > max_workers) return error.TooManyWorkers;
         // `Plan.share` sized them: worker i counts into stats[i], unchecked.
@@ -72,9 +103,26 @@ pub const Workers = struct {
             return e;
         };
         self.* = .{ .allocator = allocator, .shared = shared, .threads = threads, .listener_fds = fds };
-        errdefer _ = self.finish();
-        try self.launch();
+        self.launch() catch |e| {
+            const staged = self.staged; // `finish` frees `self`
+            _ = self.finish();
+            if (staged > 0) sys.info("start refused before serving: {d} staged worker(s) released their sockets without arming a listener; nothing was relayed", .{staged});
+            return e;
+        };
         return self;
+    }
+
+    /// Let the staged workers serve: each arms its listeners, and takes what
+    /// the kernel queued while it waited. Once, after `stage` succeeded and
+    /// before `stopAndJoin`. Says how many of the configured workers serve.
+    pub fn activate(self: *Workers) void {
+        std.debug.assert(!self.joined);
+        self.gate.store(.active, .release);
+        for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
+        const configured = self.shared.cfg.workers;
+        if (self.staged < configured)
+            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); a partial start is permitted outside evidence builds, so the rest are not replaced", .{ self.staged, configured, self.started });
+        sys.info("{d}/{d} workers running", .{ self.staged, configured });
     }
 
     fn launch(self: *Workers) !void {
@@ -87,12 +135,10 @@ pub const Workers = struct {
         // read it out of `listener_fds`: `Worker.init` moves each entry into
         // its `Listener` and leaves -1 behind, on the worker's own thread, so
         // by then the read races the worker and would intermittently attach to
-        // nothing. The attach happens only once every started worker is
-        // running, so worker 0 still holds these descriptors when it does,
-        // unless a ring failure has stopped it since. That path sets the stop
-        // flag and closes them, so the proxy is shutting down either way: the
-        // attach lands on a socket about to close, or fails, because no socket
-        // opened later is in a reuseport group.
+        // nothing. The attach happens only once every started worker has
+        // staged, and only when every one of them initialized: worker 0 then
+        // still holds these descriptors, since a staged worker closes nothing
+        // until it is activated or abandoned.
         const steer_fds: []sys.fd_t = if (cfg.reuseport_steer == .cpu)
             try self.allocator.alloc(sys.fd_t, nlisteners)
         else
@@ -111,7 +157,7 @@ pub const Workers = struct {
                 .cpu = @intCast(i % ncpu),
                 .shared = self.shared,
                 .stats = &self.shared.stats[i],
-            } };
+            }, .gate = &self.gate };
             t.worker.prepare(self.listener_fds[i * nlisteners ..][0..nlisteners]) catch |e| {
                 sys.err("worker {d} failed to start: {s}", .{ i, @errorName(e) });
                 break;
@@ -129,11 +175,11 @@ pub const Workers = struct {
         }
         if (self.started == 0) return error.NoWorkers;
 
-        // Wait for every worker to finish binding its ring before declaring the
-        // proxy up, so a startup failure is reported as one instead of as
-        // traffic errors later. A worker that failed has already closed its
-        // listening sockets (`workerMain`), so a partial start serves from
-        // running workers only.
+        // Wait for every worker to finish binding its ring before deciding
+        // anything, so a startup failure is reported as one instead of as
+        // traffic errors later. None serves yet: each waits at the gate. A
+        // worker that failed has already closed its listening sockets
+        // (`workerMain`), so a partial start serves from staged workers only.
         var live: usize = 0;
         while (true) {
             var pending = false;
@@ -148,11 +194,11 @@ pub const Workers = struct {
             if (!pending) break;
             sys.sleepMs(1);
         }
-        if (live == 0 or (wrk.evidence_enabled and live != nworkers)) {
-            self.stopAndJoin();
+        self.staged = live;
+        if (live == 0 or (!partial_start_permitted and live != nworkers)) {
+            if (live > 0) sys.err("{d} of {d} configured workers initialized, and this build refuses a partial start", .{ live, nworkers });
             return error.NoWorkers;
         }
-        sys.info("{d}/{d} workers running", .{ live, self.started });
 
         // Only meaningful when the workers are actually on cores 0..live-1;
         // unpinned, "the worker cores" names nothing.
@@ -221,8 +267,10 @@ pub const Workers = struct {
     /// This preserves graceful drain on usable rings. Before join returns,
     /// each worker either released what `init` made on its own thread or
     /// withdrew listeners and retained backing after a fatal ring failure.
+    /// Workers never activated are abandoned: they release unserved.
     pub fn stopAndJoin(self: *Workers) void {
         if (self.joined) return;
+        _ = self.gate.cmpxchgStrong(.staged, .abandoned, .acq_rel, .acquire);
         self.shared.stop.store(true, .release);
         for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
         for (self.threads[0..self.started]) |*t| t.thread.join();
@@ -230,7 +278,7 @@ pub const Workers = struct {
     }
 
     /// What the running workers actually set up, summed: the slots each one
-    /// mapped and the buffers it registered. Read once `start` returned, so
+    /// mapped and the buffers it registered. Read once `stage` returned, so
     /// every running worker has crossed the readiness barrier, after which
     /// it changes none of these until it drains.
     pub fn acquired(self: *const Workers) Acquired {
@@ -300,11 +348,37 @@ fn workerMain(t: *Workers.WorkerThread) void {
     };
     _ = w.recordEvidence(.{ .kind = .worker_ready });
     w.ready.store(1, .release);
+    if (!awaitActivation(w, t.gate)) {
+        // Refused before serving: nothing was submitted on the ring, so it
+        // is released here, on its issuer, as after a failed `init`. Its
+        // sockets close with it, and what the kernel queued on them is
+        // reset or dropped there, never relayed.
+        w.recordTerminal(.worker_stopped);
+        w.deinit();
+        return;
+    }
     t.end = w.run();
     w.recordTerminal(.worker_stopped);
     switch (t.end) {
         .drained => w.deinit(),
         .ring_unusable, .unsettled => w.retainAfterRingFailure(),
+    }
+}
+
+/// A staged worker's wait: true once activated, false once abandoned. The
+/// owner sets the gate before it posts the worker's eventfd, which is left
+/// unread here for `run`'s first wake read; the timeout only bounds the wait.
+fn awaitActivation(w: *wrk.Worker, gate: *const std.atomic.Value(Gate)) bool {
+    while (true) {
+        switch (gate.load(.acquire)) {
+            .active => return true,
+            .abandoned => return false,
+            .staged => {},
+        }
+        var pfd = [_]linux.pollfd{.{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, 50);
+        // Readable before a decision is visible: never spin on it.
+        if (linux.errno(rc) != .SUCCESS or rc > 0) sys.sleepMs(1);
     }
 }
 
@@ -603,7 +677,7 @@ fn refusedRingReleasesPreparation() !void {
     defer logs.deinit();
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const before = try descriptorCount();
-    const result = Workers.start(tracked.allocator(), &fixture.shared);
+    const result = Workers.stage(tracked.allocator(), &fixture.shared);
     var output: [2048]u8 = undefined;
     const text = try logs.read(&output);
     try std.testing.expect(std.mem.find(u8, text, "io_uring setup with modern flags failed") != null);
@@ -625,11 +699,12 @@ fn usableWorkersReleaseOwnership() !void {
     // child; the owner's allocations are counted here instead.
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const before = try descriptorCount();
-    const owned = try Workers.start(tracked.allocator(), &fixture.shared);
+    const owned = try Workers.stage(tracked.allocator(), &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     // An auxiliary borrower uses the same shared stop flag, not a worker
     // handle or private readiness state. Main owns and joins this thread.
     var saw_stop = std.atomic.Value(bool).init(false);
@@ -680,11 +755,12 @@ fn fatalRingRetainsInFlightBacking() !void {
     var owner = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     var owner_released = false;
     defer if (!owner_released) owner.deinit();
-    const owned = try Workers.start(owner.allocator(), &fixture.shared);
+    const owned = try Workers.stage(owner.allocator(), &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     const w = &owned.threads[0].worker;
     const stats = &fixture.shared.stats[0];
     const submitted_by = sys.nowMs() + 5_000;
@@ -777,11 +853,12 @@ fn ownerReleasesWithoutRegistering() !void {
     defer fixture.deinit();
     const before = try descriptorCount();
     const before_mapped = try mappedBytes();
-    const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
+    const owned = try Workers.stage(std.heap.page_allocator, &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     // The worker's ring is SINGLE_ISSUER, so the kernel refuses
     // io_uring_register on it from any task but the worker, with EEXIST, and
     // a Debug build prints that with a stack trace (Issue 118). The worker
@@ -830,11 +907,12 @@ fn joinedWorkerLeavesOwnerItsEventfd() !void {
     var owner = std.heap.FixedBufferAllocator.init(&owner_memory);
     const before = try descriptorCount();
     const before_mapped = try mappedBytes();
-    const owned = try Workers.start(owner.allocator(), &fixture.shared);
+    const owned = try Workers.stage(owner.allocator(), &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     owned.stopAndJoin();
     // The worker released what it made before it was joined: its ring, its
     // buffer ring, its tables and its sockets. What is left is what the
@@ -858,14 +936,16 @@ fn rejectedSteeringReleasesWorkers() !void {
     fixture.cfg.reuseport_steer = .cpu;
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const before = try descriptorCount();
-    // This error is reached only after a live worker has crossed readiness.
-    try std.testing.expectError(error.SteerPreconditions, Workers.start(tracked.allocator(), &fixture.shared));
+    // This error is reached only after a live worker has crossed readiness,
+    // and the worker never served: it never entered its loop.
+    try std.testing.expectError(error.SteerPreconditions, Workers.stage(tracked.allocator(), &fixture.shared));
     try std.testing.expect(fixture.stop.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), fixture.shared.stats[0].loop_iterations.get());
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
 }
 
-test "startup rejection after readiness joins and releases live workers" {
+test "startup rejection after readiness joins and releases staged workers that never served" {
     try inChild(rejectedSteeringReleasesWorkers);
 }
 
@@ -884,7 +964,7 @@ fn failedPreparationReleasesEarlierListener() !void {
     fixture.cfg.listeners = &listeners;
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const before = try descriptorCount();
-    try std.testing.expectError(error.NoWorkers, Workers.start(tracked.allocator(), &fixture.shared));
+    try std.testing.expectError(error.NoWorkers, Workers.stage(tracked.allocator(), &fixture.shared));
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
     const rebound = try sys.makeListener(first_addr, .{ .reuseport = false });
@@ -916,11 +996,11 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     var limited = original;
     limited.cur = try limitLeaving((try openDescriptors()).low, 2 * 2 + 1);
     try sys.posix.setrlimit(.NOFILE, limited);
-    const result = Workers.start(tracked.allocator(), &fixture.shared);
+    const result = Workers.stage(tracked.allocator(), &fixture.shared);
     try sys.posix.setrlimit(.NOFILE, original);
     var output: [2048]u8 = undefined;
-    const text = try logs.read(&output);
     if (wrk.evidence_enabled) {
+        _ = try logs.read(&output);
         // Evidence builds refuse a partial start outright.
         try std.testing.expectError(error.NoWorkers, result);
     } else {
@@ -929,7 +1009,11 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
         defer if (!finished) {
             _ = owned.finish();
         };
+        owned.activate();
+        const text = try logs.read(&output);
+        // Counted against the configured workers, and said to be partial.
         try std.testing.expect(std.mem.find(u8, text, "1/2 workers running") != null);
+        try std.testing.expect(std.mem.find(u8, text, "partial start: 1 of 2 configured workers serve (2 started)") != null);
         // The running worker's eventfd, socket and ring, and the failed
         // worker's eventfd, which stopAndJoin still posts to. The failed
         // worker's socket must be gone: left in its reuseport group, it is
@@ -963,11 +1047,12 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     limited.cur = try limitLeaving((try openDescriptors()).low, 32);
     try sys.posix.setrlimit(.NOFILE, limited);
     errdefer sys.posix.setrlimit(.NOFILE, original) catch {};
-    const owned = try Workers.start(tracked.allocator(), &fixture.shared);
+    const owned = try Workers.stage(tracked.allocator(), &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     const stats = &fixture.shared.stats[0];
     // The worker arms accept in its first submission, where io_uring takes a
     // descriptor and gives it back because no connection is waiting yet. Let
@@ -1054,11 +1139,12 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     defer fixture.deinit();
     fixture.listeners[0].addr = try sys.Addr.parse("0.0.0.0:0");
     fixture.listeners[0].proxy_protocol = .v2;
-    const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
+    const owned = try Workers.stage(std.heap.page_allocator, &fixture.shared);
     var finished = false;
     defer if (!finished) {
         _ = owned.finish();
     };
+    owned.activate();
     const bound = owned.threads[0].worker.listeners[0].local;
     try std.testing.expect(bound.isUnspecified());
 
@@ -1106,6 +1192,102 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
 
 test "a wildcard listener's PROXY header names the address the client reached" {
     try inChild(wildcardListenerAnnouncesTheAddressReached);
+}
+
+// A staged worker's socket is in its group, so the kernel completes a
+// client's handshake and queues its bytes. Nothing reaches the backend until
+// `activate`; then the connection that waited is relayed (#176).
+fn stagedWorkerRelaysOnlyOnceActivated() !void {
+    const backend = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = true, .backlog = 4, .reuseport = false });
+    defer sys.closeFd(backend);
+    var text: [64]u8 = undefined;
+    var fixture: TestFixture = undefined;
+    try fixture.init(.{ .server = (try sys.localAddr(backend)).str(&text) });
+    defer fixture.deinit();
+    const owned = try Workers.stage(std.heap.page_allocator, &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
+    var open = true;
+    defer if (open) sys.closeFd(client);
+    _ = try sys.connectStream(client, owned.threads[0].worker.listeners[0].local);
+    var pfd = [_]linux.pollfd{.{ .fd = client, .events = linux.POLL.OUT, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    try std.testing.expectEqual(@as(usize, 1), linux.write(client, "q", 1));
+
+    // Staged: the backend is never asked, and the worker has not looped.
+    pfd[0] = .{ .fd = backend, .events = linux.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(@as(usize, 0), linux.poll(&pfd, 1, 300));
+    const stats = &fixture.shared.stats[0];
+    try std.testing.expectEqual(@as(u64, 0), stats.loop_iterations.get());
+    try std.testing.expectEqual(@as(u64, 0), stats.conns_accepted.get());
+
+    owned.activate();
+    pfd[0] = .{ .fd = backend, .events = linux.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    const rc = linux.accept4(backend, null, null, linux.SOCK.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const upstream_fd: sys.fd_t = @intCast(rc);
+    defer if (open) sys.closeFd(upstream_fd);
+    pfd[0] = .{ .fd = upstream_fd, .events = linux.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), linux.read(upstream_fd, &byte, 1));
+    try std.testing.expectEqual(@as(u8, 'q'), byte[0]);
+    try std.testing.expectEqual(@as(u64, 1), stats.conns_accepted.get());
+
+    // Both ends gone before the stop, so the drain has nothing to wait for.
+    sys.closeFd(client);
+    sys.closeFd(upstream_fd);
+    open = false;
+    _ = owned.finish();
+    finished = true;
+}
+
+test "a staged worker relays nothing until activated, then relays the connection that waited" {
+    try inChild(stagedWorkerRelaysOnlyOnceActivated);
+}
+
+// Abandoned before activation, a staged worker releases on its own thread
+// what `init` made, as a joined live worker does, and its sockets close: a
+// client the kernel had queued on one is reset, never relayed.
+fn abandonedStagedWorkerReleasesUnserved() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var owner = std.heap.FixedBufferAllocator.init(&owner_memory);
+    const before = try descriptorCount();
+    const before_mapped = try mappedBytes();
+    const owned = try Workers.stage(owner.allocator(), &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
+    defer sys.closeFd(client);
+    _ = try sys.connectStream(client, owned.threads[0].worker.listeners[0].local);
+    var pfd = [_]linux.pollfd{.{ .fd = client, .events = linux.POLL.OUT, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    owned.stopAndJoin();
+    try std.testing.expectEqual(@as(u64, 0), fixture.shared.stats[0].loop_iterations.get());
+    // Only the owner's eventfd is left, and every mapping the worker made
+    // is gone.
+    try std.testing.expectEqual(before + 2, try descriptorCount()); // + client
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+    var byte: [1]u8 = undefined;
+    pfd[0] = .{ .fd = client, .events = linux.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    try std.testing.expectEqual(linux.E.CONNRESET, linux.errno(linux.read(client, &byte, 1)));
+    _ = owned.finish();
+    finished = true;
+    try std.testing.expectEqual(before + 1, try descriptorCount());
+    try std.testing.expectEqual(before_mapped, try mappedBytes());
+}
+
+test "a staged worker abandoned before activation releases unserved and resets what waited" {
+    try inChild(abandonedStagedWorkerReleasesUnserved);
 }
 
 fn mappedBytes() !usize {
@@ -1160,7 +1342,7 @@ fn refusedArenaReleasesAllMappings() !void {
     defer logs.deinit();
     const before = try mappedBytes();
     const before_fds = try descriptorCount();
-    const result = Workers.start(std.heap.page_allocator, &fixture.shared);
+    const result = Workers.stage(std.heap.page_allocator, &fixture.shared);
     var output: [2048]u8 = undefined;
     const text = try logs.read(&output);
     try std.testing.expect(std.mem.find(u8, text, "mmap(4194304) failed") != null);

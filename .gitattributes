@@ -42,3 +42,6 @@ docs/research/data/2026-12-20-issue172/lab/sessions/** -whitespace
 docs/research/data/2026-12-20-issue190/*/console*.txt -whitespace
 docs/research/data/2026-12-20-issue190/*/*/console.txt -whitespace
 docs/research/data/2026-12-20-issue190/*/*/*.summary -whitespace
+# #176 driver summaries, verbatim (padded result columns).
+docs/research/data/2026-12-20-issue176/**/*.summary -whitespace
+docs/research/data/2026-12-20-issue176/**/summary.txt -whitespace
