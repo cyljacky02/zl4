@@ -1,0 +1,18 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 94, unanswered 15 (by 10 s thirds: 6 of 31, 3 of 32, 6 of 31); DOWN lines 5, UP lines 4; zl4_udp_refused 15
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9-NOPASSIVE); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 84, unanswered 42 (by 10 s thirds: 14 of 28, 14 of 28, 14 of 28); DOWN lines 0, UP lines 0; zl4_udp_refused 42
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 93, unanswered 17 (by 10 s thirds: 8 of 30, 3 of 32, 6 of 31); DOWN lines 5, UP lines 4; zl4_udp_refused ?
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port closed with it); default health timings
+new flows 98, unanswered 3 (by 10 s thirds: 3 of 32, 0 of 33, 0 of 33); DOWN lines 1, UP lines 0; zl4_udp_refused 3
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9-NOPASSIVE); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port closed with it); default health timings
+new flows 95, unanswered 11 (by 10 s thirds: 11 of 30, 0 of 32, 0 of 33); DOWN lines 1, UP lines 0; zl4_udp_refused 11
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36); a new flow every 0.30 s for 30 s after backend 2's UDP port closed (its TCP check= port closed with it); default health timings
+new flows 98, unanswered 3 (by 10 s thirds: 3 of 32, 0 of 33, 0 of 33); DOWN lines 1, UP lines 0; zl4_udp_refused ?
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9); a new flow every 2.00 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 15, unanswered 6 (by 10 s thirds: 2 of 5, 2 of 5, 2 of 5); DOWN lines 2, UP lines 2; zl4_udp_refused 6
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (a54acd9-NOPASSIVE); a new flow every 2.00 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 15, unanswered 7 (by 10 s thirds: 2 of 5, 3 of 5, 2 of 5); DOWN lines 0, UP lines 0; zl4_udp_refused 7
+# kernel=6.12.115+deb13.1-cloud-arm64 zl4 1.0.0-beta.1 (77d1c36); a new flow every 2.00 s for 30 s after backend 2's UDP port closed (its TCP check= port stays up); default health timings
+new flows 15, unanswered 7 (by 10 s thirds: 2 of 5, 3 of 5, 2 of 5); DOWN lines 0, UP lines 0; zl4_udp_refused ?

@@ -516,6 +516,7 @@ fn signalOrFlagEndsTheWait() !void {
 
 comptime {
     _ = @import("config.zig");
+    _ = @import("health.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");

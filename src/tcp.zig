@@ -339,7 +339,7 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
 
     const l = &w.listeners[c.lid];
     if (cqe.res < 0) {
-        l.group.reportFailure(c.backend);
+        l.group.reportFailure(c.backend, "connects failed");
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;

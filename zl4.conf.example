@@ -104,6 +104,21 @@ listen udp 0.0.0.0:5300 {
     # proxy_protocol is refused here: zl4 does not yet send the header in
     # every datagram, as the specification requires for UDP.
     idle_timeout  60s         # session lifetime after the last packet
+
+    # A UDP listener must say what its health check is, or `health on` is
+    # refused: a TCP connect says nothing about a UDP service. Either a
+    # datagram the servers always answer, as hex (here a DNS query for the
+    # root's NS records); a server is up when a datagram comes back:
+    health           on
+    health_send      5a4c010000010000000000000000020001
+    health_interval  2s
+    health_timeout   500ms
+    # or, instead of health_send, a TCP port on every server that goes away
+    # when its UDP service does:
+    #   server 10.0.0.9:53 check=10.0.0.9:8053
+    # A backend marked DOWN also loses its established flows: each moves to a
+    # live backend on its client's next datagram. See "Health checking".
+
     server 10.0.0.9:53
     server 10.0.0.10:53
 }
