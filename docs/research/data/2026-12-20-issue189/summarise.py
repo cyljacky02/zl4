@@ -9,6 +9,8 @@ from pathlib import Path
 
 here = Path(__file__).parent
 for path in sorted(here.glob('*/*.jsonl')):
+    if path.name.startswith('final-168'):
+        continue  # #168's driver, a different schema
     ident, ends = None, collections.Counter()
     for line in path.read_text().splitlines():
         row = json.loads(line)

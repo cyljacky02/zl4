@@ -36,9 +36,18 @@ Builds: `zig build --release -Dcommit=<sha> -j2` in each guest, Zig 0.17.0. `dba
 | 6.18.68-061868 (`z149-next`, boot `ee87f85e`) | `dba2290` `a3c79362…` | 10/10 left 1 | 10/10 clean | 10/10 left 130 | 10/10 left 130 | 10/10 left 1 | 10/10 exit 0 with a socket left |
 | same | `fcef443` `686a0ded…` | 10/10 clean | 10/10 clean | 10/10 clean | 10/10 clean | 10/10 clean | 10/10 exit 1, fail-stop named, 0.35–0.39 s |
 
+**Integrated rerun** (after merging the integration tip `3b9f78d`, which carries #168). Branch build `34b68f8` (its `src/` equals the final branch head's; later commits touch `test/` and docs only) against the integration tip itself, driver `d3a40c68` (`control_retirement.py`), 10 rounds each:
+
+| Kernel | `3b9f78d` integration tip | `34b68f8` this branch, integrated |
+|---|---|---|
+| 6.12.115 | 50/60 violations: idle, delay, window, refuse, withhold all 10/10; traffic clean (`a201171b…`) | 0/60: five cases clean 10/10, withhold fail-stop 10/10 (`74b17924…`) |
+| 6.18.68 | 50/60 violations, same pattern (`8ed901f4…`) | 0/60, same (`e53232d1…`) |
+
+#168's own acceptance (`test/wire/udp_source_exhaustion.sh`, `small` width, both orders) passes on the integrated floor build: `final-168-small.jsonl`. Its `actual` width was not rerun here. Suites at `34b68f8`: floor Debug and ReleaseFast 1201/1299 (98 skipped), 6.18.68 Debug and ReleaseFast 1207/1299 (92 skipped), all 35 steps.
+
 `traffic` passes on the baseline too: with a session to close, the loop runs extra laps that reap the listener's cancellation. It is the negative control for the witnesses on the same binary.
 
-Earlier files: `base-r3`/`fix-r3` (driver `d7fcb61f`) and `base-r10`/`fix-r10` (driver `9c4caf85`) predate the `window` case and the stricter precondition. In `fix-r10`, 2/10 `refuse` rows ended in the `ring unusable` fail-stop: with persistent submit-only refusal and the tick's re-arm refused, the worker cannot wait and every submit fails, so it fails stop after 64 refused enters. That is why `refuse` accepts the fail-stop and `window`, a transient refusal, does not. Driver hashes: `9c4caf85` for those two files, `1376140f` for every other.
+Earlier files: `base-r3`/`fix-r3` (driver `d7fcb61f`) and `base-r10`/`fix-r10` (driver `9c4caf85`) predate the `window` case and the stricter precondition. In `fix-r10`, 2/10 `refuse` rows ended in the `ring unusable` fail-stop: with persistent submit-only refusal and the tick's re-arm refused, the worker cannot wait and every submit fails, so it fails stop after 64 refused enters. That is why `refuse` accepts the fail-stop and `window`, a transient refusal, does not. Driver hashes: `9c4caf85` for those two files, `d3a40c68` for `final-*`/`integ-*`, `1376140f` for every other.
 
 ### Mutants (which tests notice what)
 
