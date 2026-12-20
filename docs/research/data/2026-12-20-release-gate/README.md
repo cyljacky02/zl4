@@ -66,6 +66,20 @@ The pressure case held 31 ports, and its independent probe got `EAGAIN`.
   exited 0, and the gate exited 1 with `FAIL harness-error, expected PASS`.
   A harness that cannot complete is never a pass.
 
+### Independent cross-check on a second guest
+
+`live/cross-6.18.68/` comes from guest `z149-next`: kernel
+`6.18.68-061868-generic`, boot `ee87f85e-cbb3-4693-b763-9cfcd5366afc`, and its
+own Zig 0.17.0. A clean build of `ad7362a` there has the same digest,
+`31e3a39d…`, so the binding is to the binary's content and not to the machine
+that built it.
+
+Its seven cases gave the same outcomes as the first guest. The gate rejected
+those attempts filed as lane 6.12.115 with "booted kernel 6.18.68-061868-generic,
+not lane 6.12.115", once for each attempt. It accepted them, unchanged, as
+lane 6.18.68 (`lab-6.18.68.tsv`). That is a lab lane, not the required
+6.18.60. `console.txt` has the output.
+
 ## What this does not establish
 
 - **No release qualification.** The only release target is x86_64-linux.
