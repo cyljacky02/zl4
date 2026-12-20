@@ -55,11 +55,12 @@ here). Stale is reported, never acted on.
 | `226486f` fix | both | PASS | PASS | PASS | n/a |
 | `97f9315` fix merged with integration `13c692a` | floor | PASS | FAIL then PASS after two driver fixes, see below | PASS | n/a |
 | `db506a0` final (fmt only vs `97f9315`) | recommended | PASS | PASS | PASS | n/a |
+| `d2ea54c` final merged with integration `c28b730` | recommended | PASS | PASS | PASS | n/a |
 | `2fb48ca` fix on #162 | both | PASS | PASS | PASS | PASS |
 | `695b76f` same, fmt only | floor | PASS | PASS | PASS (`out-c695b76f-sendres`) | PASS |
 
 Directories: `z149-next/out-baseline-r4`, `out-c226486f`, `out-cdb506a0`,
-`out-stock-91636a3{,-tcp}`, `out-c2fb48ca`; `z156-floor/out-baseline`,
+`out-cd2ea54c`, `out-stock-91636a3{,-tcp}`, `out-c2fb48ca`; `z156-floor/out-baseline`,
 `out-c226486f`, `out-c97f9315`, `out-c97f9315-desc-r3`, `out-stock-91636a3`,
 `out-c2fb48ca`, `out-c695b76f`.
 
