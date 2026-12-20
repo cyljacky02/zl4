@@ -150,9 +150,7 @@ const Cover = union(enum) {
     fn of(a: Addr) Cover {
         if (a.isV4()) return if (a.isUnspecified()) .ipv4_any else .{ .ipv4 = a.ip[0..4].* };
         if (a.isUnspecified()) return .everything;
-        const mapped_prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-        if (std.mem.eql(u8, a.ip[0..12], &mapped_prefix)) {
-            const v4 = a.ip[12..16].*;
+        if (a.mappedV4()) |v4| {
             return if (std.mem.allEqual(u8, &v4, 0)) .ipv4_any else .{ .ipv4 = v4 };
         }
         return .{ .ipv6 = .{ .ip = a.ip, .scope = if (scoped(a.ip)) a.scope else 0 } };
@@ -299,6 +297,7 @@ test "disjoint addresses, other ports and other transports compile" {
         "listen tcp 0.0.0.0:80 { server 10.0.0.1:1 }\nlisten tcp 0.0.0.0:81 { server 10.0.0.2:1 }",
         "listen tcp [::1]:80 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 10.0.0.2:1 }",
         "listen tcp 0.0.0.0:80 { server 10.0.0.1:1 }\nlisten tcp [::1]:80 { server 10.0.0.2:1 }",
+        "listen udp [::ffff:0.0.0.0]:53 { server 10.0.0.1:1 }\nlisten udp [::1]:53 { server 10.0.0.2:1 }",
         "listen tcp [::ffff:127.0.0.2]:80 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 10.0.0.2:1 }",
         "listen tcp [fe80::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [fe80::1%3]:80 { server 10.0.0.2:1 }",
         "listen tcp [febf::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [febf::1%3]:80 { server 10.0.0.2:1 }",
