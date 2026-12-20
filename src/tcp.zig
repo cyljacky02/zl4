@@ -948,12 +948,12 @@ test "relay: an accepted client connects upstream with its deadline linked, then
     const ud = UD.unpack(connect.user_data);
     try std.testing.expectEqual(wrk.Op.tcp_connect, ud.op);
     try std.testing.expect(connect.fd >= 0 and connect.fd != client);
-    const backend: usize = if (connect.addr == @intFromPtr(&t.addresses[0])) 0 else 1;
-    try std.testing.expectEqual(@intFromPtr(&t.addresses[backend]), connect.addr);
-    try std.testing.expectEqual(@as(u64, t.address_lengths[backend]), connect.off);
+    const backend: usize = if (connect.addr == @intFromPtr(&t.shared.backend_sa[0])) 0 else 1;
+    try std.testing.expectEqual(@intFromPtr(&t.shared.backend_sa[backend]), connect.addr);
+    try std.testing.expectEqual(@as(u64, t.shared.backend_salen[backend]), connect.off);
     try std.testing.expect(connect.flags & linux.IOSQE_IO_LINK != 0);
     const deadline = try t.expectSqe(.LINK_TIMEOUT);
-    try std.testing.expectEqual(@intFromPtr(&t.deadlines[0]), deadline.addr);
+    try std.testing.expectEqual(@intFromPtr(&t.shared.connect_ts[0]), deadline.addr);
     try std.testing.expectEqual(wrk.Op.ignore, UD.unpack(deadline.user_data).op);
     try t.expectNoSqe();
 
@@ -986,8 +986,8 @@ test "relay: bytes received on one side leave from the same buffer on the other,
         try t.expectReleased(&.{bid});
         try t.expectNoSqe();
     }
-    try std.testing.expectEqual(@as(u64, 5), t.stats[0].bytes_up.get());
-    try std.testing.expectEqual(@as(u64, 5), t.stats[0].bytes_down.get());
+    try std.testing.expectEqual(@as(u64, 5), t.shared.stats[0].bytes_up.get());
+    try std.testing.expectEqual(@as(u64, 5), t.shared.stats[0].bytes_down.get());
 }
 
 test "relay: a short send resends the rest of its buffer, which goes back only once all of it is sent" {
@@ -1066,7 +1066,7 @@ test "relay: a zero-copy send holds its buffer until its notification, and the n
     t.complete(r.send(0, 0), 0, linux.IORING_CQE_F_NOTIF);
     try t.expectReleased(&.{a});
     try t.expectNoSqe();
-    try std.testing.expectEqual(@as(u64, 192), t.stats[0].zc_bytes.get());
+    try std.testing.expectEqual(@as(u64, 192), t.shared.stats[0].zc_bytes.get());
 }
 
 test "relay: a backlog sent zero-copy leaves as one SENDMSG_ZC, held until its own notification" {
@@ -1138,7 +1138,7 @@ test "relay: a zero-copy send refused with ENOMEM is resent copying, and zero-co
     const refused = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(a)[0..128]);
     t.fail(refused.user_data, .NOMEM, linux.IORING_CQE_F_MORE);
     const copied = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(a)[0..128]);
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].zc_enomem.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].zc_enomem.get());
     try std.testing.expectEqual(State.active, r.state(&t));
     t.complete(copied.user_data, 128, 0);
     try t.expectReleased(&.{a});
@@ -1167,7 +1167,7 @@ test "relay: a receive past recv_high is cancelled, and re-armed once the backlo
     const b = t.arrive(r.recv(0), &full, true);
     const cancel = try expectCancel(&t, r.recv(0));
     try t.expectNoSqe();
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].backpressure.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].backpressure.get());
 
     // The cancelled receive ends, and stays down while the backlog is high.
     t.complete(cancel.user_data, 0, 0);
@@ -1194,7 +1194,7 @@ test "relay: closing cancels each operation by its user_data, closes both socket
 
     // The backend resets: its receive ends, and the relay closes.
     t.fail(r.recv(1), .CONNRESET, 0);
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].peer_resets.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].peer_resets.get());
     const queued = [_]Sqe{
         try expectCancel(&t, r.recv(0)),
         try expectCancel(&t, r.send(0, 0xFFFF)),
@@ -1265,8 +1265,8 @@ test "relay: a completion for a connection already freed only gives back the buf
     const bid = t.arrive(r.recv(0), "late", false);
     try t.expectReleased(&.{bid});
     try t.expectNoSqe();
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].stale_free.get());
-    try std.testing.expectEqual(@as(u64, 0), t.stats[0].stale_gen.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].stale_free.get());
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].stale_gen.get());
 }
 
 test "relay: an end of stream half-closes the other side, and the relay closes once both sides have ended" {
@@ -1335,12 +1335,12 @@ test "relay: a refused connect retries the other backend, then closes the client
     _ = try t.expectSqe(.LINK_TIMEOUT);
     try std.testing.expectEqual(first.user_data, retried.user_data);
     try std.testing.expect(retried.addr != first.addr);
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_retried.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].connect_retried.get());
 
     // Out of retries: the client is closed. The connect's final completion
     // ends its in-flight state, so no obsolete connect cancel is queued.
     t.fail(retried.user_data, .CONNREFUSED, 0);
-    try std.testing.expectEqual(@as(u64, 1), t.stats[0].connect_failed.get());
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].connect_failed.get());
     const close = try t.expectSqe(.CLOSE);
     try std.testing.expectEqual(client, close.fd);
     try t.expectNoSqe();

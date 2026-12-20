@@ -554,11 +554,11 @@ const Relay = struct {
     cfg: config.Config,
     lc: config.Listener,
     servers: [1]config.Server,
-    states: [1]upstream.ServerState,
-    group: upstream.Group,
     stop: std.atomic.Value(bool),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: wrk.Shared,
-    stats: metrics.Stats,
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     listeners: [1]wrk.Listener,
     buckets: [16]u32,
     w: Worker,
@@ -583,11 +583,9 @@ const Relay = struct {
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
             .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms },
             .servers = .{.{ .addr = try sys.localAddr(backend) }},
-            .states = .{.{}},
-            .group = undefined,
             .stop = .init(false),
             .shared = undefined,
-            .stats = .{},
+            .stats = undefined,
             .listeners = undefined,
             .buckets = @splat(NIL),
             .w = undefined,
@@ -595,17 +593,14 @@ const Relay = struct {
             .backend = backend,
         };
         self.lc.servers = &self.servers;
-        self.group = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
-        self.shared = .{
-            .cfg = &self.cfg,
-            .groups = (&self.group)[0..1],
-            .backend_sa = &.{},
-            .backend_salen = &.{},
-            .connect_ts = &.{},
-            .stop = &self.stop,
-            .stats = (&self.stats)[0..1],
-        };
-        self.listeners[0] = .{ .cfg = &self.lc, .group = &self.group, .fd = listen_fd, .local = local };
+        self.cfg.workers = 1;
+        self.cfg.listeners = (&self.lc)[0..1];
+        self.cfg.servers = &self.servers;
+        const run_plan = try @import("plan.zig").compile(&self.cfg, .{ .cpus = 1 });
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
+        self.stats = &self.shared.stats[0];
+        const group = &self.shared.groups[0];
+        self.listeners[0] = .{ .cfg = &self.lc, .group = group, .fd = listen_fd, .local = local };
         const l = &self.listeners[0];
         l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
         l.msg = .{
@@ -617,10 +612,10 @@ const Relay = struct {
             .controllen = 0,
             .flags = 0,
         };
-        try l.sel.init(&self.group);
+        try l.sel.init(group);
         errdefer l.sel.deinit();
 
-        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats, .listeners = &self.listeners, .has_udp = true };
+        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = self.stats, .listeners = &self.listeners, .has_udp = true };
         self.w.ring = linux.IoUring.init(128, 0) catch return error.SkipZigTest;
         errdefer self.w.ring.deinit();
         self.w.br.init(self.w.ring.fd, 1, 64, 4096) catch return error.SkipZigTest;

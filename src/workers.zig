@@ -10,6 +10,7 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
+const plan = @import("plan.zig");
 const linux = sys.linux;
 
 /// How the run ended, read from the worker records before `finish` frees
@@ -24,8 +25,8 @@ pub const Completion = struct {
 };
 
 pub const Workers = struct {
-    /// Main checks this before allocating its borrowed per-worker counters.
-    pub const max_workers = 1024;
+    /// The plan refuses more (`plan.compile`), and sizes the counters to match.
+    pub const max_workers = plan.max_workers;
 
     allocator: std.mem.Allocator,
     shared: *wrk.Shared,
@@ -54,6 +55,8 @@ pub const Workers = struct {
     pub fn start(allocator: std.mem.Allocator, shared: *wrk.Shared) !*Workers {
         const nworkers = shared.cfg.workers;
         if (nworkers > max_workers) return error.TooManyWorkers;
+        // `Plan.share` sized them: worker i counts into stats[i], unchecked.
+        if (shared.stats.len != nworkers) return error.StatsNotPlanned;
         const self = try allocator.create(Workers);
         const threads = allocator.alloc(WorkerThread, nworkers) catch |e| {
             allocator.destroy(self);
@@ -161,21 +164,17 @@ pub const Workers = struct {
         // one is answered by the kernel with a fallback to the 4-tuple hash,
         // i.e. by silently not steering.
         if (cfg.reuseport_steer == .cpu) {
-            // Checked as outcome, not as intent. `affinity on` is a request:
+            // What the configuration alone can rule out, the plan already
+            // has, for the workers it planned. Asked again for the workers
+            // that started; then what they did is checked below.
+            if (!plan.steeringPossible(cfg, self.started, ncpu)) return error.SteerPreconditions;
+            // The rest is checked as outcome, not as intent. `affinity on` is a request:
             // `sys.pinToCpu` warns and carries on, so a process confined to a
             // cpuset that does not start at 0 fails every pin while `cpuCount`
             // still reports a plausible number. Asking the workers whether they
             // landed is the only way to tell that apart from a healthy start,
             // and the failure it prevents is the silent one — every connection
             // steered to a worker that is not on the interrupt's CPU.
-            if (!cfg.affinity) {
-                sys.err("reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names", .{});
-                return error.SteerPreconditions;
-            }
-            if (self.started > ncpu) {
-                sys.err("reuseport_steer cpu requires no more workers than CPUs ({d} workers, {d} cpus): worker {d} onwards is pinned to a CPU another worker already owns", .{ self.started, ncpu, ncpu });
-                return error.SteerPreconditions;
-            }
             // Every worker that bound a socket must still be running.
             // `started` counts workers whose sockets joined the group, and it
             // is the modulus the program divides by; a worker that bound and
@@ -208,10 +207,6 @@ pub const Workers = struct {
                 if (lc.proto != .tcp) continue;
                 try sys.attachReuseportCbpf(steer_fds[j], @intCast(self.started));
                 attached += 1;
-            }
-            if (attached == 0) {
-                sys.err("reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP", .{});
-                return error.SteerPreconditions;
             }
             sys.info("reuseport steering: cpu -> worker, {d} slots across {d} tcp listener(s)", .{ self.started, attached });
         }
@@ -361,36 +356,35 @@ const TestFixture = struct {
     stop: std.atomic.Value(bool) = .init(false),
     servers: [1]@import("config.zig").Server,
     listeners: [1]@import("config.zig").Listener,
-    states: [1]@import("upstream.zig").ServerState = .{.{}},
-    groups: [1]@import("upstream.zig").Group,
-    addresses: [1]sys.posix.sockaddr.storage = undefined,
-    address_lengths: [1]linux.socklen_t,
-    deadlines: [1]linux.kernel_timespec = .{.{ .sec = 1, .nsec = 0 }},
-    stats: [2]@import("metrics.zig").Stats = .{ .{}, .{} },
+    /// Built by the plan, as main builds it, from the configuration's arena.
     shared: wrk.Shared,
     path: [256]u8 = undefined,
     path_len: usize = 0,
 
-    fn init(self: *TestFixture) !void {
+    const Options = struct {
+        workers: u32 = 1,
+        /// Where the one backend is; by default a port nothing listens on.
+        server: []const u8 = "127.0.0.1:9",
+    };
+
+    fn init(self: *TestFixture, opts: Options) !void {
         const config = @import("config.zig");
         sys.level = .info; // Child-local: arming diagnostics must not be filtered.
         // The owner borrows an already-prepared process. Fault filters below
         // are installed only after the same Core kernel feature check as main.
         try @import("kernel.zig").check(.{});
         self.* = .{
-            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = 1, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
-            .servers = .{.{ .addr = try sys.Addr.parse("127.0.0.1:9") }},
-            .listeners = .{config.Listener{ .addr = try sys.Addr.parse("127.0.0.1:0") }},
-            .groups = undefined,
-            .address_lengths = undefined,
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .workers = opts.workers, .affinity = false, .buffers = 64, .buffer_size = 4096, .sq_entries = 8, .max_conns = 16, .tick_ms = 10 },
+            .servers = .{.{ .addr = try sys.Addr.parse(opts.server) }},
+            .listeners = .{config.Listener{ .addr = try sys.Addr.parse("127.0.0.1:0"), .connect_timeout_ms = 1000 }},
             .shared = undefined,
         };
+        errdefer self.cfg.deinit();
         self.listeners[0].servers = &self.servers;
         self.cfg.listeners = &self.listeners;
         self.cfg.servers = &self.servers;
-        self.groups[0] = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
-        self.address_lengths[0] = self.servers[0].addr.toSockaddr(&self.addresses[0]);
-        self.shared = .{ .cfg = &self.cfg, .groups = &self.groups, .backend_sa = &self.addresses, .backend_salen = &self.address_lengths, .connect_ts = &self.deadlines, .stop = &self.stop, .stats = &self.stats };
+        const run_plan = try plan.compile(&self.cfg, .this());
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
         if (wrk.evidence_enabled) {
             const path = try std.mem.printSentinel(&self.path, "/tmp/zl4-workers-{d}-{d}", .{ linux.getpid(), @import("evidence_linux.zig").nowNs().? }, 0);
             if (linux.errno(linux.mkdir(path, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
@@ -402,7 +396,7 @@ const TestFixture = struct {
     fn deinit(self: *TestFixture) void {
         if (self.path_len > 0) {
             var buffer: [512]u8 = undefined;
-            for (0..self.stats.len) |i| {
+            for (0..self.shared.stats.len) |i| {
                 const artifact = std.mem.printSentinel(&buffer, "{s}/worker-{d}.jsonl", .{ self.path[0..self.path_len], i }, 0) catch unreachable;
                 _ = linux.unlink(artifact);
             }
@@ -559,7 +553,7 @@ const TestLog = struct {
 
 fn refusedRingReleasesPreparation() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
     const Program = extern struct { len: u16, filter: [*]const Filter };
@@ -594,7 +588,7 @@ test "failed worker initialization releases prepared descriptors before returnin
 
 fn usableWorkersReleaseOwnership() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     // The runner checks std.testing.allocator in the parent, never in this
     // child; the owner's allocations are counted here instead.
@@ -624,7 +618,7 @@ fn usableWorkersReleaseOwnership() !void {
     try std.testing.expect(!completion.evidence_incomplete);
     // A drained run is not a failed one.
     try std.testing.expectEqual(@as(u32, 0), completion.ring_unusable);
-    try std.testing.expect(fixture.stats[0].loop_iterations.get() > 0);
+    try std.testing.expect(fixture.shared.stats[0].loop_iterations.get() > 0);
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
 }
@@ -645,7 +639,7 @@ fn expectBackingMapped(memory: []const u8) !void {
 
 fn fatalRingRetainsInFlightBacking() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     // One page of provided-buffer descriptors, not registered payload pages:
     // keep the existing fixture's small ring compatible with 8-MiB memlock.
@@ -661,7 +655,7 @@ fn fatalRingRetainsInFlightBacking() !void {
         _ = owned.finish();
     };
     const w = &owned.threads[0].worker;
-    const stats = &fixture.stats[0];
+    const stats = &fixture.shared.stats[0];
     const submitted_by = sys.nowMs() + 5_000;
     while (stats.loop_iterations.get() < 2 and sys.nowMs() < submitted_by) sys.sleepMs(1);
     // The first enter submitted the multishot provided-buffer UDP receive
@@ -748,7 +742,7 @@ fn countOwnerRegister(_: linux.SIG, _: *const linux.siginfo_t, _: ?*anyopaque) c
 
 fn ownerReleasesWithoutRegistering() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     const before = try descriptorCount();
     const before_mapped = try mappedBytes();
@@ -800,7 +794,7 @@ var owner_memory: [64 * 1024]u8 = undefined;
 
 fn joinedWorkerLeavesOwnerItsEventfd() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     var owner = std.heap.FixedBufferAllocator.init(&owner_memory);
     const before = try descriptorCount();
@@ -828,7 +822,7 @@ test "a joined worker leaves the owner only its eventfd" {
 
 fn rejectedSteeringReleasesWorkers() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     fixture.cfg.reuseport_steer = .cpu;
     var tracked: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
@@ -846,7 +840,7 @@ test "startup rejection after readiness joins and releases live workers" {
 
 fn failedPreparationReleasesEarlierListener() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     const blocked = try sys.makeListener(fixture.listeners[0].addr, .{ .reuseport = false });
     defer sys.closeFd(blocked);
@@ -872,9 +866,8 @@ test "preparation refusal releases an earlier listener before returning" {
 
 fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{ .workers = 2 });
     defer fixture.deinit();
-    fixture.cfg.workers = 2;
     // UDP, so the running worker opens nothing while the limit is low. A TCP
     // worker arms accept as soon as it runs, and io_uring takes accept's
     // descriptor before it looks for a connection: under this limit that
@@ -924,7 +917,7 @@ test "a partial start takes a failed worker's listening sockets out of service" 
 
 fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     var logs = try TestLog.begin();
     defer logs.deinit();
@@ -944,7 +937,7 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     defer if (!finished) {
         _ = owned.finish();
     };
-    const stats = &fixture.stats[0];
+    const stats = &fixture.shared.stats[0];
     // The worker arms accept in its first submission, where io_uring takes a
     // descriptor and gives it back because no connection is waiting yet. Let
     // its loop come round once before the fill below: a fill that runs out of
@@ -1021,14 +1014,13 @@ test "a worker out of descriptors retries accept on its tick, then accepts the c
 // listener bound to the wildcard announced its own bound address instead,
 // 0.0.0.0, whichever of the host's addresses the connection arrived on.
 fn wildcardListenerAnnouncesTheAddressReached() !void {
-    var fixture: TestFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
     // A backend that accepts, in place of the fixture's port nothing listens on.
     const backend = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = true, .backlog = 4, .reuseport = false });
     defer sys.closeFd(backend);
-    fixture.servers[0].addr = try sys.localAddr(backend);
-    fixture.address_lengths[0] = fixture.servers[0].addr.toSockaddr(&fixture.addresses[0]);
+    var text: [64]u8 = undefined;
+    var fixture: TestFixture = undefined;
+    try fixture.init(.{ .server = (try sys.localAddr(backend)).str(&text) });
+    defer fixture.deinit();
     fixture.listeners[0].addr = try sys.Addr.parse("0.0.0.0:0");
     fixture.listeners[0].proxy_protocol = .v2;
     const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
@@ -1114,7 +1106,7 @@ fn mappedBytes() !usize {
 
 fn refusedArenaReleasesAllMappings() !void {
     var fixture: TestFixture = undefined;
-    try fixture.init();
+    try fixture.init(.{});
     defer fixture.deinit();
     fixture.cfg.buffers = 128;
     fixture.cfg.buffer_size = 32 * 1024;

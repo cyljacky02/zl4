@@ -44,6 +44,8 @@ pub const Health = struct {
 
 pub const Listener = struct {
     id: u16 = 0,
+    /// The line of its `listen` directive, for messages; 0 when not parsed.
+    line: u32 = 0,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
@@ -305,13 +307,14 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
 
     while (lx.next()) |tok| {
         if (std.mem.eql(u8, tok, "listen")) {
+            const listen_line = lx.line;
             if (nlisteners == MAX_LISTENERS) return error.TooMany;
             const proto_txt = lx.next() orelse return error.BadSyntax;
             const addr_txt = lx.next() orelse return error.BadSyntax;
             const open = lx.next() orelse return error.BadSyntax;
             if (!std.mem.eql(u8, open, "{")) return error.BadSyntax;
 
-            var l = Listener{ .id = @intCast(nlisteners) };
+            var l = Listener{ .id = @intCast(nlisteners), .line = listen_line };
             l.proto = if (std.mem.eql(u8, proto_txt, "tcp"))
                 .tcp
             else if (std.mem.eql(u8, proto_txt, "udp"))
