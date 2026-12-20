@@ -11,7 +11,7 @@
 //! plan that compiles is not a claim that a port, a permission, a kernel
 //! feature or any capacity is available. Startup acquires those afterwards
 //! and reports what it got (`kernel.check`, `claim.Claims.acquire`,
-//! `Workers.start`).
+//! `Workers.stage`).
 
 const std = @import("std");
 const sys = @import("sys.zig");

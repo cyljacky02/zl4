@@ -250,9 +250,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
 
+    // Staged, not serving: a start refused here has relayed nothing (#176).
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
-    const owned_workers = try worker_set.Workers.start(gpa, &shared);
+    const owned_workers = try worker_set.Workers.stage(gpa, &shared);
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
@@ -272,6 +273,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
         std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch null
     else
         null;
+
+    // --- activation ---------------------------------------------------------
+    // The workers serve from here, and say how many of the configured do.
+    owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
     _ = signals.wait(&g_stop);
