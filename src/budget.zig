@@ -165,6 +165,7 @@ pub const Ledger = struct {
         if (self.account_of.len == 0) return null;
         return self.accounts.at(self.account_of[si]);
     }
+
     pub inline fn shedCount(self: *const Ledger, cell: usize, d: Denial) u64 {
         return @atomicLoad(u64, &self.shed[shedIndex(cell, d)], .unordered);
     }

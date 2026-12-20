@@ -84,7 +84,7 @@ pub const UdpRefusals = struct {
 pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, move, budget };
 
 /// Why the replacement binding a move asked for was not had (#172): the
-/// reasons a new flow is refused for (`UdpRefusal`, same meanings), and two
+/// reasons a new flow is refused for (`UdpRefusal`, same meanings), and three
 /// that only a replacement has, because it must be usable when it commits.
 /// Only `no_backend` and `connect` are failures (`udp_moves_failed`); the
 /// rest are local and deferred (`udp_moves_deferred`).
@@ -433,12 +433,13 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 85 words (43 scalar counter/gauge fields, the histogram's 18 counter
-    // words, the 9 flow refusal reasons, #172's 4 move counters and its 11
-    // move refusal reasons, #182 adding `cell_flows` to both) plus the two
+    // 86 words (43 scalar counter/gauge fields, the histogram's 18 counter
+    // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
+    // move refusal reasons, #182 adding `cell_flows` to both and `budget`
+    // to moves) plus the two
     // directional ledgers. Keep both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((85 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((86 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];
@@ -469,7 +470,7 @@ pub const Registry = struct {
     /// configuration-dependent families independently. A worker sample is
     /// at most 60 bytes (four-digit id and signed 64-bit value); a cell
     /// sample at most 181 (64 bytes each for listener and cell). Budget
-    /// series: 15 per cell and 4 per listener, each under 192 bytes.
+    /// series: 21 per cell and 6 per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
         var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
         n += (self.cell_names.len * (9 + budget.shed_kinds) + self.cells.len * 6) * 192;
