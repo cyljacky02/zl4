@@ -1,0 +1,249 @@
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire adaptf091af3 final-adapter-1 2026-12-20T09:55:30Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=c2de4c685f36d36f5798a05ae452519ebe7f078d57acf9f43e92144af2354047 range=32768 60999
+start 2026-12-20T09:55:31Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T09:56:30Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire adaptf091af3 final-adapter-2 2026-12-20T09:56:30Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=c2de4c685f36d36f5798a05ae452519ebe7f078d57acf9f43e92144af2354047 range=32768 60999
+start 2026-12-20T09:56:30Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T09:57:07Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire adaptf091af3 final-adapter-3 2026-12-20T09:57:07Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=c2de4c685f36d36f5798a05ae452519ebe7f078d57acf9f43e92144af2354047 range=32768 60999
+start 2026-12-20T09:57:07Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T09:57:19Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire base4ca9552 final-base-1 2026-12-20T09:57:19Z
+    [legacy] move:slot:retry: udp_sessions_opened 0 != 1
+    [legacy] move:slot:retry: udp_sessions_moved 0 != 1
+    [os] move:slot:retry: new socket {} is not the binding B saw
+    [os] move:slot:retry: ring RECVs changed [13, 0] -> [13, 14]
+    [peer] prior binding not preserved
+    [peer] a refused datagram was relayed later
+    [legacy] total moved 5 != 4
+    [peer] B received 9 != 8 while A was DOWN
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire base4ca9552 final-base-2 2026-12-20T09:57:34Z
+    [os] move:slot:retry: prior binding not on A
+    [legacy] move:slot:retry: udp_sessions_opened 0 != 1
+    [legacy] move:slot:retry: udp_sessions_moved 0 != 1
+    [os] move:slot:retry: new socket {} is not the binding B saw
+    [peer] prior binding not preserved
+    [peer] a refused datagram was relayed later
+    [legacy] total moved 5 != 4
+    [peer] B received 9 != 8 while A was DOWN
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh unit unit-product /tmp/z172acc/product f6aad5d 2026-12-20T09:57:49Z
+src.tgz sha256 c7b91c9ea5cd0c02d3f552abd3d371b2e991e1822b563873089f3e96b6557c2f
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=c7b91c9ea5cd0c02d3f552abd3d371b2e991e1822b563873089f3e96b6557c2f zig=0.17.0
+start 2026-12-20T09:57:49Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build test -Dcommit=f6aad5d -j1 --summary all
+end 2026-12-20T09:59:29Z rc=0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh unit unit-adapter /tmp/z172acc/recipe/adapter-f091af3 f091af3 2026-12-20T09:59:29Z
+src.tgz sha256 59da693573a481e9bde24d5b262712b2fcdaf9034ea81581e69173b2656378ee
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=59da693573a481e9bde24d5b262712b2fcdaf9034ea81581e69173b2656378ee zig=0.17.0
+start 2026-12-20T09:59:30Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build test -Dcommit=f091af3 -j1 --summary all
+end 2026-12-20T10:03:16Z rc=0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-evict-first /tmp/z172acc/mut/adapter-evict-first f091af3+evict-first 2026-12-20T10:03:16Z
+src.tgz sha256 531b54ab5c994f0fec61154069ad06e527ed8b7d9edb257f578ced80d206948e
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=531b54ab5c994f0fec61154069ad06e527ed8b7d9edb257f578ced80d206948e zig=0.17.0
+start 2026-12-20T10:03:16Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+evict-first -j1 --summary all
+end 2026-12-20T10:04:16Z rc=0
+zl4 sha256 9e5984f461056019a63849527d94b20478ae1bf1d561f2d595037f7eaddf97b4
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+evict-first) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-evict-first mutwire-evict-first 2026-12-20T10:04:16Z
+    [ledger] move:slot: udp_moves_refused{reason="sessions"} 0 != 1
+    [os] move:slot: binding and sockets kept: proxy UDP sockets {690540: [40021, 62610], 690532: [40031, 62612], 690539: [40037, 62611], 689077: [40040, 62610], 691397: [40042, 62613], 690538: [40044, 62610], 691396: [40050, 62613], 691403: [40058, 62611], 689081: [40059, 62610], 689072: [62600, 0], 689071: [62600, 0], 689070: [62600, 0], 689069: [62600, 0], 689068: [62600, 0], 689067: [62600, 0], 690534: [40076, 62611], 691401: [40082, 62611], 689076: [40089, 62611], 689078: [40090, 62611], 689079: [40092, 62610], 690541: [40095, 62611], 690537: [40101, 62611], 690593: [40105, 62611], 689706: [40112, 62611], 689704: [40122, 62611], 690547: [40124, 62611], 689080: [40125, 62611]} != {690540: [40021, 62610], 690532: [40031, 62612], 690539: [40037, 62611], 689077: [40040, 62610], 691397: [40042, 62613], 690538: [40044, 62610], 691396: [40050, 62613], 691403: [40058, 62611], 689081: [40059, 62610], 690535: [40065, 62610], 689072: [62600, 0], 689071: [62600, 0], 689070: [62600, 0], 689069: [62600, 0], 689068: [62600, 0], 689067: [62600, 0], 690534: [40076, 62611], 691401: [40082, 62611], 689076: [40089, 62611], 689078: [40090, 62611], 689079: [40092, 62610], 690541: [40095, 62611], 690537: [40101, 62611], 690593: [40105, 62611], 689704: [40122, 62611], 690547: [40124, 62611], 689080: [40125, 62611]}
+    [os] move:slot:retry: prior binding not on A
+    [legacy] move:slot:retry: udp_sessions_opened 0 != 1
+    [legacy] move:slot:retry: udp_sessions_moved 0 != 1
+    [ledger] move:slot:retry: udp_moves_attempted 0 != 1
+    [os] move:slot:retry: new socket {} is not the binding B saw
+    [peer] prior binding not preserved
+    [peer] a refused datagram was relayed later
+    [legacy] total moved 2 != 4
+    [peer] B received 9 != 8 while A was DOWN
+    [ledger] attempted/deferred/failed 5/3/0
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-leak-socket /tmp/z172acc/mut/adapter-leak-socket f091af3+leak-socket 2026-12-20T10:05:29Z
+src.tgz sha256 69d8d12c389743b2f19df0f92227b78905b8012ce5b73c7a95567d881588cb31
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=69d8d12c389743b2f19df0f92227b78905b8012ce5b73c7a95567d881588cb31 zig=0.17.0
+start 2026-12-20T10:05:30Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+leak-socket -j1 --summary all
+end 2026-12-20T10:06:04Z rc=0
+zl4 sha256 e84dbcfe300152b6b866f7e426d5ef822b9fbe7316dac6db7544fb7ce1bf18f8
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+leak-socket) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-leak-socket mutwire-leak-socket 2026-12-20T10:06:04Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=e84dbcfe300152b6b866f7e426d5ef822b9fbe7316dac6db7544fb7ce1bf18f8 range=32768 60999
+start 2026-12-20T10:06:05Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T10:06:17Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-count-twice /tmp/z172acc/mut/adapter-count-twice f091af3+count-twice 2026-12-20T10:06:17Z
+src.tgz sha256 b337991b43a280c825898422c200bff9fe29f2fa39205676e0da5a9ed2d315b4
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=b337991b43a280c825898422c200bff9fe29f2fa39205676e0da5a9ed2d315b4 zig=0.17.0
+start 2026-12-20T10:06:18Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+count-twice -j1 --summary all
+end 2026-12-20T10:06:30Z rc=0
+zl4 sha256 9496f9a67dfcc7cddf6932d918270913324edc4b1f54743ff409aefb30a5be1f
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+count-twice) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-count-twice mutwire-count-twice 2026-12-20T10:06:30Z
+full-first status 1 exit 0  {'ledger': 5} absent 0
+    [ledger] move:full: udp_moves_deferred 2 != 1
+    [ledger] move:nofd: udp_moves_deferred 2 != 1
+    [ledger] move:nosrc: udp_moves_deferred 2 != 1
+    [ledger] move:slot: udp_moves_deferred 2 != 1
+    [ledger] attempted/deferred/failed 8/8/0
+nonfull-first status 1 exit 0  {'ledger': 5} absent 0
+    [ledger] move:full: udp_moves_deferred 2 != 1
+    [ledger] move:nofd: udp_moves_deferred 2 != 1
+    [ledger] move:nosrc: udp_moves_deferred 2 != 1
+    [ledger] move:slot: udp_moves_deferred 2 != 1
+    [ledger] attempted/deferred/failed 8/8/0
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-flow-ledger /tmp/z172acc/mut/adapter-flow-ledger f091af3+flow-ledger 2026-12-20T10:06:37Z
+src.tgz sha256 94db2b8ab84a6a3c70f63b1cccb96e0e51eaab155c76160f3628a17a0230cfdf
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=94db2b8ab84a6a3c70f63b1cccb96e0e51eaab155c76160f3628a17a0230cfdf zig=0.17.0
+start 2026-12-20T10:06:37Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+flow-ledger -j1 --summary all
+end 2026-12-20T10:06:46Z rc=0
+zl4 sha256 40700b7bfff73b7f68f8f3a96366ff6f17731aaca6b3932370478688682b55b4
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+flow-ledger) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-flow-ledger mutwire-flow-ledger 2026-12-20T10:06:46Z
+case order=nonfull-first exit=1
+end 2026-12-20T10:06:53Z rc=1 range=32768 60999
+full-first status 1 exit 0  {'ledger': 4} absent 0
+    [ledger] move:full: udp_flows_refused{reason="sessions"} 1 != 0
+    [ledger] move:nofd: udp_flows_refused{reason="descriptors"} 1 != 0
+    [ledger] move:nosrc: udp_flows_refused{reason="source"} 1 != 0
+    [ledger] move:slot: udp_flows_refused{reason="sessions"} 1 != 0
+nonfull-first status 1 exit 0  {'ledger': 4} absent 0
+    [ledger] move:full: udp_flows_refused{reason="sessions"} 1 != 0
+    [ledger] move:nofd: udp_flows_refused{reason="descriptors"} 1 != 0
+    [ledger] move:nosrc: udp_flows_refused{reason="source"} 1 != 0
+    [ledger] move:slot: udp_flows_refused{reason="sessions"} 1 != 0
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-no-sq-check /tmp/z172acc/mut/adapter-no-sq-check f091af3+no-sq-check 2026-12-20T10:06:53Z
+src.tgz sha256 7a7d9a869fe916e56695cc65abc95e7f176606c7ae44fb9983e258142ff4ad5c
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=7a7d9a869fe916e56695cc65abc95e7f176606c7ae44fb9983e258142ff4ad5c zig=0.17.0
+start 2026-12-20T10:06:53Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+no-sq-check -j1 --summary all
+end 2026-12-20T10:07:02Z rc=0
+zl4 sha256 386eea47c6f25e5f43ff311cbb009adbc07ea5268665d5e8a98098bba9e54895
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+no-sq-check) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-no-sq-check mutwire-no-sq-check 2026-12-20T10:07:03Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=386eea47c6f25e5f43ff311cbb009adbc07ea5268665d5e8a98098bba9e54895 range=32768 60999
+start 2026-12-20T10:07:03Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T10:07:09Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-no-buffer-check /tmp/z172acc/mut/adapter-no-buffer-check f091af3+no-buffer-check 2026-12-20T10:07:09Z
+src.tgz sha256 ba0111f9d82f3690303e22305227a158790fa1802d09b42878820a01377a653c
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=ba0111f9d82f3690303e22305227a158790fa1802d09b42878820a01377a653c zig=0.17.0
+start 2026-12-20T10:07:09Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+no-buffer-check -j1 --summary all
+end 2026-12-20T10:07:18Z rc=0
+zl4 sha256 3c16f67361dace4bebf6b1eeb42b81fa5fd57bf83029f4a16eda3b9237455e3d
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+no-buffer-check) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-no-buffer-check mutwire-no-buffer-check 2026-12-20T10:07:18Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=3c16f67361dace4bebf6b1eeb42b81fa5fd57bf83029f4a16eda3b9237455e3d range=32768 60999
+start 2026-12-20T10:07:19Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T10:07:25Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh build mut-adapter-no-up-check /tmp/z172acc/mut/adapter-no-up-check f091af3+no-up-check 2026-12-20T10:07:25Z
+src.tgz sha256 94dc19619bdb8d09b25357dffd9b742b8ee94f998708bd98f1c1187e54201394
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=94dc19619bdb8d09b25357dffd9b742b8ee94f998708bd98f1c1187e54201394 zig=0.17.0
+start 2026-12-20T10:07:25Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=f091af3+no-up-check -j1 --summary all
+end 2026-12-20T10:07:34Z rc=0
+zl4 sha256 856bcfb19389b14046558cca0242015bf407c0dc07e2cc1588020c366b7fc37a
+zl4 -V: zl4 1.0.0-beta.1 (f091af3+no-up-check) -Dtarget=aarch64-linux.5.10...7.2-musl
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh wire mut-adapter-no-up-check mutwire-no-up-check 2026-12-20T10:07:35Z
+host: f6aad5d9de69d8583e83d7d383ec73bb596be61c driver sha256 1de0a2893c334dc2505d7223f1d039c8c2d9c156992f8d3a7f94f026fb457a5b dirty=0
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=856bcfb19389b14046558cca0242015bf407c0dc07e2cc1588020c366b7fc37a range=32768 60999
+start 2026-12-20T10:07:35Z
+case order=full-first exit=0
+case order=nonfull-first exit=0
+end 2026-12-20T10:07:41Z rc=0 range=32768 60999
+full-first status 0 exit 0  {} absent 0
+nonfull-first status 0 exit 0  {} absent 0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mini-product /tmp/z172acc/product f6aad5d 2026-12-20T10:07:41Z
+src.tgz sha256 637e64fc9e1a6b314760331fd95b2472261e6492b7020d703b75ddbb25535ef5
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=637e64fc9e1a6b314760331fd95b2472261e6492b7020d703b75ddbb25535ef5 zig=0.17.0
+start 2026-12-20T10:07:41Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:07:52Z rc=0
+-- rc=0
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-evict-first /tmp/z172acc/mut/product-evict-first product+evict-first 2026-12-20T10:07:52Z
+src.tgz sha256 82b45b764ee315357a3c8def82cf3f51c5b3f5b066c0938843c6e6d3895bf70d
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=82b45b764ee315357a3c8def82cf3f51c5b3f5b066c0938843c6e6d3895bf70d zig=0.17.0
+start 2026-12-20T10:07:53Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:08:03Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-leak-socket /tmp/z172acc/mut/product-leak-socket product+leak-socket 2026-12-20T10:08:03Z
+src.tgz sha256 6902ebb375150219f75e49748011ecaa2e0f8db95e83cb240ab6875021b22469
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=6902ebb375150219f75e49748011ecaa2e0f8db95e83cb240ab6875021b22469 zig=0.17.0
+start 2026-12-20T10:08:04Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:08:15Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-count-twice /tmp/z172acc/mut/product-count-twice product+count-twice 2026-12-20T10:08:15Z
+src.tgz sha256 3e974025bcc113a2ebc2197231792b92efdc76b88e1cec7bd5ba80480975f2c5
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=3e974025bcc113a2ebc2197231792b92efdc76b88e1cec7bd5ba80480975f2c5 zig=0.17.0
+start 2026-12-20T10:08:15Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:08:26Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-flow-ledger /tmp/z172acc/mut/product-flow-ledger product+flow-ledger 2026-12-20T10:08:26Z
+src.tgz sha256 c89c75d1b7548c603007af7a3f4e600e7dd744ffbc2d3f716992fdf59ec5d9e3
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=c89c75d1b7548c603007af7a3f4e600e7dd744ffbc2d3f716992fdf59ec5d9e3 zig=0.17.0
+start 2026-12-20T10:08:26Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:11:19Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-no-sq-check /tmp/z172acc/mut/product-no-sq-check product+no-sq-check 2026-12-20T10:11:19Z
+src.tgz sha256 96b6e6cda82eabef848d7c1c70f268bf63db71c618e83ea61614e1faa40e22a3
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=96b6e6cda82eabef848d7c1c70f268bf63db71c618e83ea61614e1faa40e22a3 zig=0.17.0
+start 2026-12-20T10:11:19Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:16:50Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-no-buffer-check /tmp/z172acc/mut/product-no-buffer-check product+no-buffer-check 2026-12-20T10:16:50Z
+src.tgz sha256 57db122cb0c3efe5c41c4eaf708b5ada59eabead59c324f15f10651ee4df6e67
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=57db122cb0c3efe5c41c4eaf708b5ada59eabead59c324f15f10651ee4df6e67 zig=0.17.0
+start 2026-12-20T10:16:51Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:21:45Z rc=1
+-- rc=1
+== docs/research/data/2026-12-20-issue172/lab/lab.sh mini mutunit-no-up-check /tmp/z172acc/mut/product-no-up-check product+no-up-check 2026-12-20T10:21:45Z
+src.tgz sha256 d26b92613843065d5a7adec4880663fad9c114087f6e831ba952159b1139ba5d
+guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=d26b92613843065d5a7adec4880663fad9c114087f6e831ba952159b1139ba5d zig=0.17.0
+start 2026-12-20T10:21:45Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --build-file mini-build.zig unit -j1 --summary all
+end 2026-12-20T10:24:43Z rc=1
+-- rc=1
+ALLDONE
