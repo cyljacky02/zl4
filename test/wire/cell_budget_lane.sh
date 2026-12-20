@@ -57,6 +57,8 @@ python3 - "$out" <<'EOF'
 import json, sys
 for line in open(sys.argv[1]):
     r = json.loads(line)
+    role = r.get('role') or (r.get('row') or {}).get('role', '?')
     v = 'INVALID ' + r['invalid'] if 'invalid' in r else ('PASS' if not r.get('violations') else 'FAIL ' + '; '.join(r['violations'])[:300])
-    print(f"{r.get('label', '?'):24} {v}")
+    label = r.get('label') or (r.get('row') or {}).get('label', '?')
+    print(f"{label:24} {role:15} {v}")
 EOF

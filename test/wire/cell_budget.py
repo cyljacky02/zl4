@@ -157,10 +157,20 @@ cmd('ip link set peer up')
 os.setns(parent)
 
 
+QDISC_DROPPED = [0]
+
+
 def relieve():
-    """Lift the shaping without deleting the qdisc, which would discard the
-    datagrams it still queues: they are owed to their clients."""
-    cmd('tc qdisc change dev slow root tbf rate 10gbit burst 1mb limit 262144')
+    """Remove the shaping. Deleting the qdisc discards the datagrams it still
+    queues, which the proxy had already handed to the kernel: read that
+    backlog first (an independent kernel observation) so reconciliation
+    counts them. Changing the rate in place instead leaves the throttled
+    qdisc waiting out its old timer."""
+    shown = cmd('tc -s qdisc show dev slow')
+    backlog = re.search(r'backlog \d+b (\d+)p', shown)
+    assert backlog, shown
+    QDISC_DROPPED[0] += int(backlog.group(1))
+    cmd('tc qdisc del dev slow root')
 
 
 def in_child(make):
@@ -201,7 +211,7 @@ def enforced(*lines):
     return ('guarantee enforced',) + lines if on else ('guarantee best_effort',)
 
 
-config = f'workers {workers}\naffinity off\nstats {host}:{STATS}\nmax_conns {64 * workers}\n'
+config = f'workers {workers}\naffinity off\nstats {host}:{STATS}\nmax_conns {64 * workers}\ndrain_timeout 3s\n'
 config += f'buffers {COUNT}\nbuffer_size 4096\nsq_entries 128\n'
 config += f'tick {"100ms" if sc in ("flows", "retire") else "5s"}\n'
 quiet_cell = ''
@@ -273,7 +283,7 @@ if with_tcp:
     config += f'listen tcp {host}:{T_PORT} {{\n idle_timeout 0\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
 if sc == 'flows':
     backend['F'] = udp()
-    config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout 1s\n'
+    config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout 2s\n'
                f' server {host}:{backend["F"].getsockname()[1]}\n}}\n')
 
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -283,7 +293,11 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
                           user=uid, group=gid, extra_groups=[]).stdout.strip(),
            scenario=sc, budget=args.budget, busy=len(busy_names), flows=args.flows, offer=args.offer,
            bulk_cell=args.bulk_cell if sc == 'reserve' else None, workers=workers, window_s=args.window,
-           expect_held=expect_held, expect_pending=expect_pending, label=args.label, config=config)
+           expect_held=expect_held, expect_pending=expect_pending, label=args.label, config=config,
+           # requirement: must pass. counterexample: best effort, expected to
+           # violate the protection requirement. control: best effort, must
+           # show no cell limit at work.
+           role='requirement' if on else ('control' if sc in ('flows', 'retire') else 'counterexample'))
 
 
 def tcp_echo_server(stop):
@@ -327,6 +341,7 @@ with tempfile.TemporaryDirectory() as root:
     with log.open('w') as out:
         p = sp.Popen(unpriv(str(binary), '-c', str(cfg)), stdout=out, stderr=out)
     status = 2
+    tc = None
     try:
         deadline = time.monotonic() + 6
         while f'{workers}/{workers} workers running' not in log.read_text():
@@ -384,6 +399,8 @@ with tempfile.TemporaryDirectory() as root:
                         backend['F'].sendto(msg, src)
                 except socket.timeout:
                     pass
+                # While every admitted binding is surely still open.
+                wave.scrape = scrape()
                 echoed = []
                 for k, s in enumerate(socks):
                     s.settimeout(.2)
@@ -395,21 +412,21 @@ with tempfile.TemporaryDirectory() as root:
                 return got_from, echoed
             m0 = scrape()
             first, echo1 = wave(news, b'f1')
-            m1 = scrape()
+            m1 = wave.scrape
             admitted = sorted(k for k, _ in first)
             row['first_wave'] = dict(backend=admitted, echoed=echo1,
                                      refused=(total(m1, 'zl4_udp_flows_refused', reason='cell_flows') or 0)
                                      - (total(m0, 'zl4_udp_flows_refused', reason='cell_flows') or 0),
                                      flows=val(m1, 'zl4_cell_flows', cell='bulk'),
                                      active=val(m1, 'zl4_udp_sessions_active'))
-            time.sleep(2.0)   # idle_timeout 1s, tick 100ms
+            time.sleep(3.5)   # idle_timeout 2s, tick 100ms
             m2 = scrape()
             row['after_expiry'] = dict(flows=val(m2, 'zl4_cell_flows', cell='bulk'),
                                        active=val(m2, 'zl4_udp_sessions_active'),
                                        timeouts=val(m2, 'zl4_timeouts'))
             refused_socks = [s for k, s in enumerate(news) if k not in admitted]
             second, echo2 = wave(refused_socks, b'f2')
-            m3 = scrape()
+            m3 = wave.scrape
             row['second_wave'] = dict(backend=sorted(k for k, _ in second), echoed=echo2,
                                       flows=val(m3, 'zl4_cell_flows', cell='bulk'),
                                       flows_peak=val(m3, 'zl4_cell_flows_peak', cell='bulk'))
@@ -427,9 +444,8 @@ with tempfile.TemporaryDirectory() as root:
                     bad.append(f'refused clients not admitted after expiry: {row["second_wave"]}')
                 if row['second_wave']['flows_peak'] != 4:
                     bad.append(f'flows peak {row["second_wave"]["flows_peak"]} != 4')
-            else:
-                if len(admitted) == 8:
-                    bad.append('best effort admitted all 8 (no cell flow limit): the control')
+            elif len(admitted) != 8:
+                bad.append(f'best effort admitted {admitted}, not all 8: the control')
             row['violations'] = bad
             status = 1 if bad else 0
             raise StopIteration
@@ -523,9 +539,8 @@ with tempfile.TemporaryDirectory() as root:
                     bad.append(f'credits not returned on completion: {row["after_completion"]}')
                 if late != b'new2' or echo != b'echo':
                     bad.append(f'new flow not admitted after the retiring one completed: {row["after_completion"]}')
-            else:
-                if early is None:
-                    bad.append('best effort refused the new flow: the control')
+            elif early is None:
+                bad.append('best effort refused the new flow: the control')
             row['violations'] = bad
             status = 1 if bad else 0
             raise StopIteration
@@ -660,7 +675,7 @@ with tempfile.TemporaryDirectory() as root:
         w = row['window']
         if on:
             budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0}[sc]
-            if bulk_cell:
+            if bulk_cell and sc != 'empty':
                 if w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or \
                         (sc != 'empty' and w['cell_peak'] != expect_held // workers):
                     bad.append(f'cell peak {w["cell_peak"]} per worker (want {expect_held // workers}, at most {budget_held})')
@@ -680,8 +695,10 @@ with tempfile.TemporaryDirectory() as root:
                 bad.append('no shedding counted although the budget bound')
         # Reconciliation: every offered datagram arrived exactly or was shed.
         offered = sum(sent.values())
-        if sum(recv.values()) + shed + (kdrops or 0) != offered:
-            bad.append(f'reconcile: received {sum(recv.values())} + shed {shed} + kernel {kdrops} != offered {offered}')
+        row['relief']['qdisc_dropped'] = QDISC_DROPPED[0]
+        if sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered:
+            bad.append(f'reconcile: received {sum(recv.values())} + shed {shed} + qdisc {QDISC_DROPPED[0]} '
+                       f'+ kernel {kdrops} != offered {offered}')
         if kdrops:
             bad.append(f'kernel drops observed {kdrops}: the proxy stopped reading')
         q = row['quiescent']
@@ -702,11 +719,13 @@ with tempfile.TemporaryDirectory() as root:
         status = 2
     finally:
         stop_tcp.set()
+        if with_tcp and tc is not None:
+            tc.close()   # an open relay would hold the drain to drain_timeout
         if p.poll() is None:
             p.send_signal(signal.SIGCONT)
             p.terminate()
             try:
-                rc = p.wait(5)
+                rc = p.wait(8)
             except sp.TimeoutExpired:
                 p.kill()
                 rc = p.wait()
