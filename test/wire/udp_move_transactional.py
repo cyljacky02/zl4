@@ -222,7 +222,7 @@ def main():
         zl4 = args.zl4.resolve()
         lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
         explicit = [p for _, p in (VIP, STATS, *BACKENDS.values(), *CHECKS.values())]
-        explicit += [CLIENT_BASE, CLIENT_BASE + MAX_CLIENTS, FILLER_BASE, FILLER_BASE + PER_WORKER]
+        explicit += [CLIENT_BASE - PER_WORKER, CLIENT_BASE + MAX_CLIENTS, FILLER_BASE, FILLER_BASE + PER_WORKER, 62601]
         require(all(not lo <= p <= hi for p in explicit), 'clients and servers outside the automatic range')
         require(hi - lo + 1 >= 4 * PER_WORKER, 'automatic range has room for the sessions')
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -484,16 +484,24 @@ listen udp {listener}:{VIP[1]} {{
         if wildcard:
             # The reuseport hash may differ across reached addresses. Require
             # both keys on the SAME ring, not just two workers with one each.
-            for i in range(4, 4 + PER_WORKER):
-                addr = (f'127.0.0.{i}', VIP[1])
-                w, name, peer = open_one(c0, f'twin:{i}', addr)
-                require(w is not None and name in ('A', 'B'), 'invalid twin')
-                bindings[w].append((name, c0, peer, addr))
-                if name == 'B' and twins[w] is None:
-                    twins[w] = (peer, addr)
-                if None not in twins:
-                    break
-            require(None not in twins and all(g[0][0] == 'A' for g in bindings), 'need A and B on both rings')
+            for i in range(PER_WORKER):
+                client = c0 if not i else new_client(CLIENT_BASE - i)
+                addr = ('127.0.0.4', VIP[1])
+                w, name, peer = open_one(client, f'twin:{i}:primary', addr)
+                require(w is not None and name in ('A', 'B'), 'invalid primary')
+                primary = (name, client, peer, addr)
+                if name == 'A' and twins[w] is None:
+                    other, target, source = open_one(client, f'twin:{i}:sibling', SIBLING)
+                    require(other is not None and target in ('A', 'B'), 'invalid sibling')
+                    bindings[other].append((target, client, source, SIBLING))
+                    if other == w and target == 'B':
+                        twins[w] = (client, source)
+                        bindings[w].insert(0, primary)
+                        if None not in twins:
+                            break
+                        continue
+                bindings[w].append(primary)
+            require(None not in twins, 'need A and B on both rings')
         else:
             w, name, peer = open_one(c0, 'open:0:vip', VIP)
             bindings[w].append((name, c0, peer, VIP))
@@ -546,8 +554,8 @@ listen udp {listener}:{VIP[1]} {{
             checks['A'].close()
         wait_for(f'{HOST}:{BACKENDS["A"][1]} is DOWN')
         if wildcard:
-            for w, (peer, addr) in enumerate(twins):
-                check(exchange(c0, f'sibling-down:{w}', 'B', addr)[1] == peer, 'peer', 'sibling moved')
+            for w, (client, peer) in enumerate(twins):
+                check(exchange(client, f'sibling-down:{w}', 'B', SIBLING)[1] == peer, 'peer', 'sibling moved')
         else:
             check(exchange(c0, 'sibling-down', 'C', SIBLING)[1] == sibling, 'peer', 'sibling moved')
         down_from = len(out['events'])
@@ -648,8 +656,8 @@ listen udp {listener}:{VIP[1]} {{
         down_to = len(out['events'])
 
         if native:
-            for w, (peer, addr) in enumerate(twins):
-                check(exchange(c0, f'sibling-moved:{w}', 'B', addr)[1] == peer, 'peer', 'sibling moved')
+            for w, (client, peer) in enumerate(twins):
+                check(exchange(client, f'sibling-moved:{w}', 'B', SIBLING)[1] == peer, 'peer', 'sibling moved')
             answering.add('A')
         else:
             checks['A'] = listen_tcp(CHECKS['A'])
@@ -663,7 +671,11 @@ listen udp {listener}:{VIP[1]} {{
         _, client, old, addr = fa[0]
         check(exchange(client, 'back', 'A', addr)[1] == old, 'peer', 'prior binding not preserved')
         for w, group in enumerate(bindings):
-            _, client, peer, addr = next(b for b in group if b[0] == 'B')
+            if wildcard:
+                client, peer = twins[w]
+                addr = SIBLING
+            else:
+                _, client, peer, addr = next(b for b in group if b[0] == 'B')
             check(exchange(client, f'B:{w}', 'B', addr)[1] == peer, 'peer', f'B:{w} binding changed')
         if not wildcard:
             check(exchange(c0, 'sibling-after', 'C', SIBLING, .2)[1] == sibling, 'peer', 'sibling changed')
