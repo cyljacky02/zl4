@@ -1007,7 +1007,10 @@ pub const Server = struct {
     /// (#109).
     client_timeout_ms: u32 = 2000,
 
-    pub fn run(self: *Server) void {
+    /// Binds and listens on `addr`, on the caller's thread, so `main` can
+    /// order it before the control check slots (#171). On failure the
+    /// endpoint is disabled and `fd` stays -1.
+    pub fn bind(self: *Server) void {
         self.fd = sys.makeListener(self.addr, .{
             .stream = true,
             .backlog = 16,
@@ -1017,14 +1020,34 @@ pub const Server = struct {
             sys.err("stats endpoint disabled: cannot bind", .{});
             return;
         };
-        defer sys.closeFd(self.fd);
-
         var addr_buf: [64]u8 = undefined;
         sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+    }
+
+    pub fn close(self: *Server) void {
+        if (self.fd < 0) return;
+        sys.closeFd(self.fd);
+        self.fd = -1;
+    }
+
+    /// Serves the endpoint `bind` opened until `stop` is set, then closes it.
+    pub fn run(self: *Server) void {
+        if (self.fd < 0) return;
+        defer self.close();
         self.serve();
     }
 
     /// Answers clients on the bound `fd` until `stop` is set.
+    ///
+    /// An accept refused for a reason that persists (no descriptor, no
+    /// kernel memory) leaves the client in the listen queue, so the listener
+    /// stays readable and asking again at once would spin this thread for as
+    /// long as the shortage lasts. It pauses instead, ACCEPT_PAUSE_MIN_MS
+    /// doubling to ACCEPT_PAUSE_MAX_MS, in steps of at most
+    /// ACCEPT_PAUSE_STEP_MS between looks at `stop`; the first accept that
+    /// works ends the episode. A queued scrape is answered at most one pause
+    /// after a descriptor is free again; the log says once per episode that
+    /// accepts are refused and when they work again.
     fn serve(self: *Server) void {
         var fixed: [64 * 1024]u8 = undefined;
         var body: []u8 = &fixed;
@@ -1041,14 +1064,33 @@ pub const Server = struct {
         }
         defer if (mapped.len > 0) sys.unmap(mapped);
         var head: [256]u8 = undefined;
+        var pause_ms: u32 = 0;
+        var refused: u64 = 0;
 
         while (!self.stop.load(.acquire)) {
+            if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
             var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = 0x0001, .revents = 0 }};
             const ready = linux.poll(&pfd, 1, 200);
             if (linux.errno(ready) != .SUCCESS or ready == 0) continue;
 
             const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
-            if (linux.errno(rc) != .SUCCESS) continue;
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                // Gone or interrupted: nothing is left in the queue for it.
+                .AGAIN, .INTR, .CONNABORTED => continue,
+                else => |e| {
+                    if (refused == 0)
+                        sys.warn("stats endpoint: accept refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
+                    refused += 1;
+                    pause_ms = nextAcceptPause(pause_ms);
+                    continue;
+                },
+            }
+            if (refused > 0) {
+                sys.info("stats endpoint: accepting again after {d} refused accepts", .{refused});
+                refused = 0;
+                pause_ms = 0;
+            }
             const cfd: sys.fd_t = @intCast(rc);
             defer sys.closeFd(cfd);
             if (!boundIo(cfd, self.client_timeout_ms)) continue;
@@ -1068,6 +1110,27 @@ pub const Server = struct {
         }
     }
 };
+
+const ACCEPT_PAUSE_MIN_MS: u32 = 10;
+const ACCEPT_PAUSE_MAX_MS: u32 = 500;
+const ACCEPT_PAUSE_STEP_MS: u32 = 50;
+
+fn nextAcceptPause(ms: u32) u32 {
+    return if (ms == 0) ACCEPT_PAUSE_MIN_MS else @min(ms * 2, ACCEPT_PAUSE_MAX_MS);
+}
+
+/// Sleeps `ms` in steps of at most ACCEPT_PAUSE_STEP_MS; false as soon as
+/// `stop` is seen set.
+fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: u32) bool {
+    var left = ms;
+    while (left > 0) {
+        if (stop.load(.acquire)) return false;
+        const step = @min(left, ACCEPT_PAUSE_STEP_MS);
+        sys.sleepMs(step);
+        left -= step;
+    }
+    return !stop.load(.acquire);
+}
 
 /// Bounds every blocking read and write on `fd` to `ms` milliseconds
 /// (`SO_RCVTIMEO`, `SO_SNDTIMEO`). A call that runs out fails with EAGAIN,

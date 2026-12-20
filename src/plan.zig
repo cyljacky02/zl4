@@ -272,7 +272,7 @@ pub const Plan = struct {
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; before stats and unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
             a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
             free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,
             a.control_slots,
@@ -1311,7 +1311,10 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
     defer cfg.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var held = try control.Control.acquire(arena.allocator(), &cfg);
+    var held = try control.Control.init(arena.allocator(), &cfg);
+    // Planned, not held: nothing is bound until the plan's ports are.
+    try testing.expectEqual(@as(u64, 0), held.held());
+    held.acquire();
     // One pool, for the funded cell's IPv4 checks; the implicit cell has none.
     try testing.expectEqual(@as(usize, 1), held.pools.len);
     const pool = &held.pools[0];

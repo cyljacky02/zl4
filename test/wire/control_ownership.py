@@ -203,10 +203,19 @@ def wait_log(pattern, seconds):
     return re.findall(pattern, log.read_text())
 
 
+CLIENT_PORTS = iter(range(62300, 62400))
+
+
+def client(port, timeout=1.0):
+    """A connection to `port` from a source port outside the automatic range,
+    so the driver neither needs nor takes a port the rows hold or free."""
+    return socket.create_connection((IP, port), timeout=timeout, source_address=(IP, next(CLIENT_PORTS)))
+
+
 def scrape(port, timeout=1.0):
     """One GET /metrics; the body, or None when nothing answered."""
     try:
-        with socket.create_connection((IP, port), timeout=timeout) as c:
+        with client(port, timeout) as c:
             c.sendall(b'GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n')
             got = b''
             while chunk := c.recv(65536):
@@ -239,7 +248,7 @@ def held_ports(text):
 
 def echo(port):
     try:
-        with socket.create_connection((IP, port), timeout=1) as c:
+        with client(port) as c:
             c.sendall(b'ping')
             c.settimeout(1)
             return c.recv(4) == b'ping'
@@ -299,7 +308,10 @@ def precede():
     seen = [p for t, p in peer.checks]
     result['check_sources'] = sorted(set(seen))
     check('peer checked from held slots only', len(seen) >= 3 and set(seen) <= set(last[1]))
-    check('listener relays', echo(lport))
+    # Witnessed at the backend too: with zl4 gone, a client could take the
+    # freed port and connect to itself, which echoes as well.
+    relays = len(peer.relays)
+    check('listener relays', echo(lport) and len(peer.relays) == relays + 1)
     result['relays'] = peer.relays
     peer.done = True
     holder.close()
@@ -327,7 +339,7 @@ def stats_emfile():
     wait_log(r'stats endpoint on', 3)
     check('stats answers before pressure', scrape(STATS_OUT) is not None)
     limits = pressure()
-    c = socket.create_connection((IP, STATS_OUT), timeout=1)
+    c = client(STATS_OUT)
     c.sendall(b'GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n')
     time.sleep(.2)
     before = cpu_ticks(proc.pid)
@@ -355,7 +367,7 @@ def stats_emfile():
     check('later scrape answered', scrape(STATS_OUT) is not None)
     # Pressure again with a client queued: the stop must not wait on it.
     pressure()
-    result['queued_at_stop'] = socket.create_connection((IP, STATS_OUT), timeout=1).getsockname()[1]
+    result['queued_at_stop'] = client(STATS_OUT).getsockname()[1]
     time.sleep(.3)
 
 

@@ -5,8 +5,11 @@
 //! ordinary Data is doing. A count cannot promise that: descriptors are
 //! shared by every thread of the process, automatic source ports by every
 //! socket in the network namespace, and a check needs one of each. So the
-//! start *acquires* them. Each check slot is one TCP socket held for the
-//! whole run, bound to a source port of its own:
+//! start *acquires* them, once the plan's own listeners and stats endpoint
+//! are bound and before any worker serves: a slot's bind(0) can then never
+//! take a port the plan binds, since the kernel hands out only ports no
+//! socket holds. Each check slot is one TCP socket held for the whole run,
+//! bound to a source port of its own:
 //!
 //!   * its descriptor is taken from the process's table, so UDP flows that
 //!     fill the table later cannot have it;
@@ -208,10 +211,10 @@ pub const Control = struct {
     pools: []Pool = &.{},
     closed: bool = false,
 
-    /// One pool per funded cell and family its checks use, each with its
-    /// slots acquired as far as they can be now. Before any worker runs, so
-    /// what is free is not yet taken by data.
-    pub fn acquire(gpa: std.mem.Allocator, cfg: *const config.Config) std.mem.Allocator.Error!Control {
+    /// One pool per funded cell and family its checks use, holding nothing
+    /// yet: what can fail is allocated before the workers are staged, and
+    /// `acquire` takes the slots once the plan's own ports are bound.
+    pub fn init(gpa: std.mem.Allocator, cfg: *const config.Config) std.mem.Allocator.Error!Control {
         var n: usize = 0;
         for (cfg.cells, 0..) |*c, ci| {
             if (c.min_checks == 0) continue;
@@ -240,11 +243,19 @@ pub const Control = struct {
                     }
                 }
                 pools[k] = .{ .cell = @intCast(ci), .cell_name = c.name, .family = f, .slots = slots, .groups = gs[0..ng] };
-                pools[k].acquireMissing(0);
                 k += 1;
             }
         }
         return .{ .pools = pools };
+    }
+
+    /// Acquires every pool's slots as far as they can be now, and says what
+    /// is held. Called once, after every listener and the stats endpoint are
+    /// bound (so no slot takes their ports) and before any worker serves or
+    /// the checker starts (so Data has not taken what is free, and the pools
+    /// are still main's to write).
+    pub fn acquire(self: *Control) void {
+        for (self.pools) |*p| p.acquireMissing(0);
     }
 
     /// The pool that funds a listener's checks of `family`, or null.

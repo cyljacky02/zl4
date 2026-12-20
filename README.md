@@ -674,8 +674,12 @@ cell dns {
 listen udp 0.0.0.0:53 { cell dns  health on  server 10.0.0.1:53  server 10.0.0.2:53 }
 ```
 
-`min_checks N` is the cell's Control minimum. Before any worker runs, zl4
-acquires N **check slots** per address family the cell's checks use. A slot
+`min_checks N` is the cell's Control minimum. Once every listener and the
+stats endpoint are bound, and before any worker serves, zl4 acquires N
+**check slots** per address family the cell's checks use. The plan's own
+ports go first: the kernel hands a slot only a port no socket holds, so a
+slot never takes a port a listener or the stats endpoint binds, even when
+that port lies in the automatic range. A slot
 is one TCP socket held for the whole run and bound by number to a free
 automatic source port: one descriptor and one port that only this cell's
 checks use. Data that later fills the descriptor table cannot take the
@@ -715,7 +719,11 @@ A slot does not cover the network's own capacity, kernel memory for the
 connection (`ENOBUFS` still makes a check unknown), or a lost reset, which
 can cost the next check on that tuple a SYN retransmission. The `/metrics`
 endpoint is not funded: while data holds every descriptor it cannot accept a
-scrape.
+scrape. The scrape waits in the endpoint's listen queue; the endpoint asks
+again after pauses of 10 ms doubling to 500 ms rather than spinning, logs
+once that accepts are refused and once when they work again, and answers a
+queued scrape at most one pause after a descriptor is free. A stop is seen
+within 50 ms of a pause.
 
 ### Timers
 
