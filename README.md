@@ -495,21 +495,35 @@ every listener with checks keeps one of those for itself: a quiet listener is
 not queued behind a listener whose checks are waiting out their timeouts. With
 N checked backends on H listeners, a due check starts within
 ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
-50 ms tick, while this host can issue checks. A check that settles closes its
-socket at once; one that is not answered in time is closed at its deadline,
-so a late answer cannot count for it or for the next check. A stop interrupts
-the sweep within a tick: no check starts after `shutting down`, and checks in
-flight, even one the checker has just seen settle, are closed without a
-result.
+50 ms tick. That bound is conditional, not a guarantee: it holds while this
+host can issue checks, the checker thread runs, and issuing and settling
+checks take next to no time. One pass of the checker starts checks for at
+most one tick and then looks at those in flight, so slow `socket` or
+`connect` calls, or a paused or starved checker, stretch it by that time.
+`zl4_health_turn_wait_max_ms` reports what was actually waited. A check that
+settles closes its socket at once; one that is not answered in time is
+closed at its deadline, so a late answer cannot count for it or for the next
+check. A stop interrupts the sweep within a tick: no check starts after
+`shutting down`, and checks in flight, even one the checker has just seen
+settle, are closed without a result.
 
 A check counts by when the backend answered, not by when the checker looked.
-Its deadline runs from when its connect was actually issued. A handshake the
-kernel completed after the deadline is a fail even if the checker sees it at
-once; one completed in time is a pass even if a paused or starved checker
-sees it only after the deadline (the kernel's `TCP_INFO` dates it). The time
-of the last real result is that handshake, or the deadline a failed check
-missed. One pass of the checker starts checks for at most one tick before it
-looks at those in flight again.
+Its deadline runs from when its connect was actually issued. A check the
+checker sees answered by its deadline is a pass. When a paused or starved
+checker looks only after the deadline, the kernel's `TCP_INFO` decides: a
+handshake it places by the deadline is a pass, and one it places after the
+deadline is a fail even if the checker sees it at once. The kernel's time is
+that of the last ACK the probe received, so it dates the handshake only
+while the SYN-ACK is the one segment received. If the backend sent something
+after the handshake (a banner, say), or the kernel gives no time, the late
+look cannot tell, and the check is an unknown (`local_other`), never a fail;
+the log names the deadline it missed. A check still pending at its deadline
+is looked at once more before it fails, so a poll that ran just before the
+deadline cannot fail a handshake that beat it. A pass is dated by the
+earliest its handshake can have been, so its age errs long rather than
+short, and a failed check by the deadline it missed. The kernel's time is taken to be
+within 22 ms of the checker's clock (two 10 ms jiffies and rounding;
+`CONFIG_HZ` of 100 or more); on Linux 6.18 at `HZ=1000` it was within 1 ms.
 
 Passive health runs alongside: a run of connect failures ejects a backend
 without waiting for the active checker. A connect this host could not issue
@@ -523,6 +537,9 @@ check at all (no descriptor, no automatic source port, no socket memory) the
 outcome is unknown: it moves neither the rise nor the fall count, leaves the
 backend UP or DOWN as it was, and does not refresh the time of the last real
 result. The log says once per episode which check was not issued and why.
+An issued check whose answer this host could not read (its socket error
+could not be read, or a late look could not date it) is an unknown of the
+same kind, counted as `local_other` and logged every time.
 A check refused a descriptor or socket memory while the checker's own checks
 hold some waits for one of them to settle and then goes first; with none of
 its own in flight the shortage is the host's, and the turn is an unknown.

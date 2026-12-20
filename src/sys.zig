@@ -791,11 +791,14 @@ pub fn localAddr(fd: fd_t) Error!Addr {
     return Addr.fromSockaddr(&ss);
 }
 
-pub fn sockError(fd: fd_t) i32 {
+/// The socket's pending error (SO_ERROR), 0 for none; null if it could not
+/// be read, which says nothing about the peer.
+pub fn sockError(fd: fd_t) ?i32 {
     var v: i32 = 0;
     var len: linux.socklen_t = @sizeOf(i32);
     const bytes: [*]u8 = @ptrCast(&v);
-    _ = linux.getsockopt(fd, SOL_SOCKET, linux.SO.ERROR, bytes, &len);
+    if (linux.errno(linux.getsockopt(fd, SOL_SOCKET, linux.SO.ERROR, bytes, &len)) != .SUCCESS) return null;
+    if (len != @sizeOf(i32)) return null;
     return v;
 }
 

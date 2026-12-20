@@ -15,7 +15,11 @@
 //! check closes its socket at once and an unanswered one at its deadline, so
 //! a late answer has nothing left to reach. With N checked servers on H
 //! listeners, a due check starts within ceil(N / (256 - H + 1)) x the longest
-//! `health_timeout` (plus one tick) while this host can issue checks.
+//! `health_timeout` (plus one tick), but only while this host can issue
+//! checks, this thread runs, and issuing and settling checks take next to no
+//! time: a pass starts checks for at most one tick and then looks at those in
+//! flight, so slow socket or connect calls, or a paused or starved thread,
+//! stretch the bound by that time. It is not a guarantee.
 //!
 //! A probe has three outcomes (#169). `pass`: the TCP handshake completed in
 //! time. `fail`: the backend refused, the network said it is unreachable, or
@@ -39,11 +43,15 @@
 //! Clocks (#170). Each turn is timed when it actually begins, and its
 //! deadline runs from there; one pass starts checks for at most one tick
 //! before it looks at those in flight again. A check counts by when the
-//! backend answered, not when this thread looked: a handshake the kernel
-//! completed by the deadline is a pass even if a paused or starved checker
-//! sees it later, and one completed after the deadline is a fail however
-//! soon it is seen. A result is dated by the handshake, or by the deadline
-//! it missed.
+//! backend answered, not when this thread looked. A look by the deadline is
+//! a pass. After it, the kernel's `TCP_INFO` time decides: a handshake it
+//! places by the deadline is a pass, one it places after is a fail, and one
+//! it cannot place on either side (the backend sent a banner after the
+//! handshake, so the last ACK is the banner's) is an unknown, never a fail.
+//! A probe that a poll saw pending is looked at again before it fails at its
+//! deadline. A pass is dated by the earliest its handshake can have been, a
+//! fail by the deadline it missed. An unreadable SO_ERROR is an unknown,
+//! never a pass. See `answer` for the kernel assumptions.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -129,6 +137,21 @@ const Probe = struct {
 const Settled = struct {
     outcome: Outcome,
     at_ms: u64,
+    /// Set when an issued check is an unknown because this host could not
+    /// read or date its answer; it is counted as `local_other`.
+    unresolved: ?Unresolved = null,
+};
+
+/// Why this host could not tell what an issued check's answer was.
+const Unresolved = union(enum) {
+    /// SO_ERROR could not be read from its socket.
+    error_unreadable,
+    /// Its socket could not be polled again at its deadline.
+    poll_unreadable,
+    /// Looked at `late_ms` after its deadline, and the kernel cannot place
+    /// the handshake on either side of it. `ack_after_ms`: the kernel's
+    /// last ACK, that long after the probe left, if it gave one.
+    undated: struct { late_ms: u64, ack_after_ms: ?u64 },
 };
 
 const Sweep = struct {
@@ -424,52 +447,115 @@ fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
 /// from a poll that returned no later than `now`. Null while it is pending
 /// before its deadline.
 fn look(fd: sys.fd_t, revents: i16, probe: Probe, now: u64) ?Settled {
-    if (revents != 0) return answer(fd, revents, probe);
-    if (now >= probe.deadline_ms) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
-    return null;
+    if (revents != 0) return answer(fd, revents, probe, now);
+    if (now < probe.deadline_ms) return null;
+    // The poll that saw nothing may have looked before the deadline and this
+    // thread only now, so a handshake may have completed in between. Look
+    // again: a probe still pending now, after its deadline, was pending at it.
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = POLLOUT, .revents = 0 }};
+    const rc = linux.poll(&pfd, 1, 0);
+    const seen = sys.nowMs();
+    if (linux.errno(rc) != .SUCCESS) return unresolved(.poll_unreadable, seen);
+    if (pfd[0].revents == 0) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
+    return answer(fd, pfd[0].revents, probe, seen);
 }
 
-/// What a check that became ready says, and when the backend said it. The
-/// kernel's time of the handshake decides whether it beat the deadline, not
-/// the time this thread looked: a late look (a paused or starved checker) is
-/// this host's delay and does not fail a backend that answered in time, and
-/// a handshake completed after the deadline does not pass however soon it is
-/// seen. Without the kernel's time, only a look by the deadline is in time.
-fn answer(fd: sys.fd_t, revents: i16, probe: Probe) Settled {
-    const so_error = sys.sockError(fd);
+/// What a check that became ready says, and when the backend said it.
+/// `seen` is no earlier than the poll that saw it ready, so the handshake
+/// (or refusal) happened between the probe's issue and `seen`.
+///
+/// A look by the deadline is a pass. A later look (a paused or starved
+/// checker) is this host's delay, so the kernel's time decides: a handshake
+/// it places by the deadline is a pass, and one it places after the deadline
+/// is a fail. Where the kernel cannot place the handshake on one side (the
+/// backend sent something after it, or there is no kernel time) the check is
+/// an unknown: no evidence either way, and never a fail.
+///
+/// A pass is dated by the earliest the handshake can have been, so its age is
+/// never understated; a fail by the deadline it missed.
+fn answer(fd: sys.fd_t, revents: i16, probe: Probe, seen: u64) Settled {
+    // An unreadable SO_ERROR is no observation of the backend at all.
+    const so_error = sys.sockError(fd) orelse return unresolved(.error_unreadable, seen);
     if ((revents & (POLLERR | POLLHUP)) != 0 or so_error != 0) {
         // Late or not, a refusal is no pass; its time is when it was seen,
         // at the latest the deadline.
-        return .{ .outcome = completionRefusal(so_error), .at_ms = @min(sys.nowMs(), probe.deadline_ms) };
+        return .{ .outcome = completionRefusal(so_error), .at_ms = @min(seen, probe.deadline_ms) };
     }
-    const at = handshakeMs(fd, probe.issued_ms) orelse sys.nowMs();
-    if (at > probe.deadline_ms) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
-    return .{ .outcome = .pass, .at_ms = at };
+    const window = handshakeWindow(fd, probe.issued_ms, seen);
+    const earliest = if (window) |w| w.earliest else probe.issued_ms;
+    if (seen <= probe.deadline_ms) return .{ .outcome = .pass, .at_ms = earliest };
+    if (window) |w| {
+        if (w.latest <= probe.deadline_ms) return .{ .outcome = .pass, .at_ms = earliest };
+        if (w.earliest > probe.deadline_ms) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
+    }
+    return unresolved(.{ .undated = .{
+        .late_ms = seen - probe.deadline_ms,
+        .ack_after_ms = if (window) |w| w.last_ack_ms -| probe.issued_ms else null,
+    } }, seen);
 }
 
-/// The head of Linux `struct tcp_info`, through `tcpi_last_ack_recv`.
-const TcpInfoHead = extern struct {
+fn unresolved(why: Unresolved, seen: u64) Settled {
+    return .{ .outcome = .{ .unknown = .local_other }, .at_ms = seen, .unresolved = why };
+}
+
+/// The head of Linux `struct tcp_info` (include/uapi/linux/tcp.h), through
+/// `tcpi_segs_in` (Linux 4.2).
+const TcpInfo = extern struct {
     state: u8,
-    _skip: [55]u8,
-    /// Milliseconds since the connection last received an ACK: for a probe,
-    /// which sends nothing, its SYN-ACK, or anything the backend sent after
-    /// it, which can only make the handshake look later.
+    _a: [55]u8,
+    /// Milliseconds since the connection last received an ACK. `tcp_ack`
+    /// stamps it (`tp->rcv_tstamp`) for the SYN-ACK that completes the
+    /// handshake, and again for any later segment from the backend that
+    /// reaches it, such as a banner: so it dates the handshake only while the
+    /// SYN-ACK is the one segment received, and is otherwise only a bound
+    /// after it.
     last_ack_recv: u32,
+    _b: [80]u8,
+    /// Segments received, the SYN-ACK included.
+    segs_in: u32,
+
+    comptime {
+        std.debug.assert(@offsetOf(TcpInfo, "last_ack_recv") == 56);
+        std.debug.assert(@offsetOf(TcpInfo, "segs_in") == 140);
+    }
 };
 const TCP_ESTABLISHED = 1;
+const TCP_CLOSE_WAIT = 8;
+/// How far the kernel's time for an ACK can sit from this thread's clock,
+/// either way. `tcpi_last_ack_recv` is a whole number of jiffies in ms, and
+/// `sys.nowMs` (CLOCK_MONOTONIC_COARSE) advances on the same tick. A jiffy
+/// is at most 10 ms (CONFIG_HZ >= 100); allow for reading the two a tick
+/// apart at each end, and a ms of truncation. On 6.18 at HZ=1000 the
+/// observed difference is within 1 ms.
+const KERNEL_SLACK_MS = 2 * 10 + 2;
 
-/// When this connection's handshake completed, on this thread's clock, from
-/// the kernel's own record. Null if the kernel cannot say, or its answer
-/// would predate the probe.
-fn handshakeMs(fd: sys.fd_t, issued_ms: u64) ?u64 {
-    var info: TcpInfoHead = undefined;
-    var len: linux.socklen_t = @sizeOf(TcpInfoHead);
+/// When the handshake completed, by the kernel's record: between `earliest`
+/// and `latest` on this thread's clock.
+const Window = struct {
+    earliest: u64,
+    latest: u64,
+    /// The kernel's time of the last ACK received, unwidened.
+    last_ack_ms: u64,
+};
+
+/// The kernel's bounds on when this probe's handshake completed, narrowed by
+/// what is known without it: not before the probe was issued, not after it
+/// was `seen` ready. The last ACK received is the handshake's if the SYN-ACK
+/// is the only segment received; otherwise it is only a bound after it.
+/// Null if the kernel cannot say, or says what cannot be.
+fn handshakeWindow(fd: sys.fd_t, issued_ms: u64, seen: u64) ?Window {
+    var info: TcpInfo = std.mem.zeroes(TcpInfo);
+    var len: linux.socklen_t = @sizeOf(TcpInfo);
+    const before = sys.nowMs();
     const rc = linux.getsockopt(fd, sys.IPPROTO_TCP, linux.TCP.INFO, @ptrCast(&info), &len);
-    // Read after the kernel's: the age can only make the handshake later.
-    const now = sys.nowMs();
-    if (linux.errno(rc) != .SUCCESS or len < @sizeOf(TcpInfoHead) or info.state != TCP_ESTABLISHED) return null;
-    if (info.last_ack_recv > now -| issued_ms) return null;
-    return now - info.last_ack_recv;
+    const after = sys.nowMs();
+    if (linux.errno(rc) != .SUCCESS or len < @offsetOf(TcpInfo, "_b")) return null;
+    if (info.state != TCP_ESTABLISHED and info.state != TCP_CLOSE_WAIT) return null;
+    const exact = len >= @sizeOf(TcpInfo) and info.segs_in == 1;
+    const latest = @min(seen, (after -| info.last_ack_recv) + KERNEL_SLACK_MS);
+    const earliest = if (exact) @max(issued_ms, (before -| info.last_ack_recv) -| KERNEL_SLACK_MS) else issued_ms;
+    if (latest < issued_ms or earliest > seen) return null;
+    return .{ .earliest = earliest, .latest = latest, .last_ack_ms = before -| info.last_ack_recv };
 }
 
 /// socket(2) failed: nothing was sent, whatever the reason.
@@ -514,7 +600,20 @@ fn record(group: *upstream.Group, i: u16, s: Settled, h: config.Health) void {
                 _ = ev.unissued[@backingInt(why) - 1].fetchAdd(1, .monotonic);
                 const prev = ev.unavailableReason();
                 ev.unavailable.store(@backingInt(why), .monotonic);
-                if (prev != why) {
+                if (s.unresolved) |u| {
+                    // Rare (a failed syscall, or a checker that looked late
+                    // at an undatable answer): said every time, with the
+                    // deadline it missed.
+                    const addr = group.servers[i].addr.str(&buf);
+                    switch (u) {
+                        .error_unreadable => sys.warn("backend {s} health check unresolved: its socket error could not be read; counted unknown ({s}), backend state unchanged", .{ addr, @tagName(why) }),
+                        .poll_unreadable => sys.warn("backend {s} health check unresolved: its socket could not be polled at its deadline; counted unknown ({s}), backend state unchanged", .{ addr, @tagName(why) }),
+                        .undated => |d| if (d.ack_after_ms) |ack|
+                            sys.warn("backend {s} health check unresolved: looked {d} ms after its deadline, and the kernel's last ACK, {d} ms after the probe left, may be a later segment than the handshake; counted unknown ({s}), backend state unchanged", .{ addr, d.late_ms, ack, @tagName(why) })
+                        else
+                            sys.warn("backend {s} health check unresolved: looked {d} ms after its deadline, and the kernel gave no time for the handshake; counted unknown ({s}), backend state unchanged", .{ addr, d.late_ms, @tagName(why) }),
+                    }
+                } else if (prev != why) {
                     const result = ev.lastResult();
                     const age = sys.nowMs() -| ev.result_ms.load(.monotonic);
                     if (result == .none)
@@ -704,4 +803,25 @@ test "a probe still pending after its deadline is a fail, dated by the deadline"
     try testing.expectEqual(deadline, s.at_ms);
     // Before its deadline it is still pending.
     try testing.expectEqual(@as(?Settled, null), look(c.fd, 0, testProbe(c.before_ms, c.before_ms + 5000), sys.nowMs()));
+}
+
+test "the kernel's window for a handshake holds the connect that made it" {
+    // The assumptions behind KERNEL_SLACK_MS, on the running kernel: the last
+    // ACK of a probe that received only its SYN-ACK falls between the coarse
+    // clock before its connect and after it was writable, after any sleep.
+    const peer = try TestPeer.open(64);
+    defer peer.close();
+    for (0..40) |i| {
+        const c = try TestProbe.connect(peer, true);
+        defer sys.closeFd(c.fd);
+        sys.sleepMs(i * 7 % 60);
+        const seen = sys.nowMs();
+        const w = handshakeWindow(c.fd, c.before_ms, seen).?;
+        // The kernel's time, unwidened, is within the slack of the connect.
+        try testing.expect(w.last_ack_ms + KERNEL_SLACK_MS >= c.before_ms and w.last_ack_ms <= c.after_ms + KERNEL_SLACK_MS);
+        // So the window holds the handshake: it starts no later than the
+        // connect ended and ends no earlier than it began.
+        try testing.expect(w.earliest >= c.before_ms and w.earliest <= c.after_ms);
+        try testing.expect(w.latest >= c.before_ms and w.latest <= seen);
+    }
 }
