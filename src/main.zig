@@ -8,11 +8,13 @@ const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const plan = @import("plan.zig");
 const claim = @import("claim.zig");
+const inherit = @import("inherit.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
 const udp = @import("udp.zig");
+const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 
@@ -116,7 +118,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
 
     if (test_only) {
-        summarise(&cfg);
+        summarise(run_plan);
+        sys.info("resources acquired: none; -t binds nothing and acquires nothing", .{});
         sys.info("configuration OK: this checked the plan only. Nothing was bound, and no kernel feature, permission or capacity was checked or acquired; a start does that and reports what it got", .{});
         return 0;
     }
@@ -126,7 +129,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, run_plan, evidence_dir) catch |e| {
+    // Listening sockets the process that started this one passed to it
+    // (inherit.zig). Matched to the plan before anything is claimed or bound;
+    // a mismatch is the configuration's or the supervisor's to fix, not a
+    // start to retry, and it leaves the sockets listening.
+    var inherited = adoptInherited(init.environ, &cfg) catch return 2;
+    defer inherited.release();
+
+    run(gpa, run_plan, evidence_dir, &inherited) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -164,15 +174,16 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf[0..n];
 }
 
-fn summarise(cfg: *const config.Config) void {
+fn summarise(run_plan: plan.Plan) void {
+    const cfg = run_plan.cfg;
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
     sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{send_pipeline.ZC_SLOTS});
     if (metrics.SLOT_USED_MASK)
         sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
-        sys.info("listen {s} {s}  balance={s} servers={d}", .{
-            @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len,
+        sys.info("listen {s} {s}  balance={s} servers={d} cell={s}", .{
+            @tagName(l.proto), l.label(&b1), @tagName(l.balance), l.servers.len, run_plan.cellOf(l).name,
         });
         // The knob's proof of application for a rig, as `recv bundles:` is
         // for recv_bundle: on a small-message load the zero-copy counters
@@ -184,25 +195,63 @@ fn summarise(cfg: *const config.Config) void {
             // What `buffer_size` means for this listener, said once at start
             // rather than discovered from a counter. 65,527 bytes is the
             // longest payload an IPv6 datagram carries; IPv4's is 65,507.
-            if (udp.requestRoom(cfg.buffer_size) < 65_527)
+            const reach: pktinfo.Reach = .of(l.proto, l.addr);
+            if (udp.requestRoom(cfg.buffer_size, reach) < 65_527)
                 sys.info("    datagrams are relayed whole up to {d} bytes from clients and {d} from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)", .{
-                    udp.requestRoom(cfg.buffer_size), udp.replyRoom(cfg.buffer_size),
+                    udp.requestRoom(cfg.buffer_size, reach), udp.replyRoom(cfg.buffer_size),
                 });
-            // Not yet fixed, so said: see "UDP" in the README.
-            if (l.addr.isUnspecified())
-                sys.info("    bound to the wildcard: a reply leaves from the address the route to the client selects, not necessarily the one the client sent to. On a host with several addresses, listen on each address instead", .{});
+            if (reach != .bound)
+                sys.info("    wildcard UDP requires packet info to reply from the reached address for eligible unicast", .{});
         }
         for (l.servers) |s| {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
         }
     }
+    run_plan.report();
+}
+
+/// What a start got, beside what the workers report: the descriptor limit
+/// and table, and the namespace's automatic port range, before auxiliaries.
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
+    return .{
+        .workers_running = got.running,
+        .tcp_slots = got.tcp_slots,
+        .udp_slots = got.udp_slots,
+        .buffers = got.buffers,
+        .nofile = nofile,
+        .descriptors_in_use = sys.openDescriptorCount(),
+        .source_ports = sys.localPortRange(),
+    };
+}
+
+/// `zl4_listener_cell` series, one per listener, rendered once.
+fn listenerCells(gpa: std.mem.Allocator, run_plan: plan.Plan) ![]metrics.ListenerCell {
+    const cfg = run_plan.cfg;
+    const out = try gpa.alloc(metrics.ListenerCell, cfg.listeners.len);
+    for (cfg.listeners, out) |*l, *m| {
+        var b: [64]u8 = undefined;
+        m.* = .{
+            .proto = @tagName(l.proto),
+            .listener = try gpa.dupe(u8, l.label(&b)),
+            .cell = run_plan.cellOf(l).name,
+        };
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
 // startup
 // ---------------------------------------------------------------------------
 
-fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !void {
+fn adoptInherited(environ: std.process.Environ, cfg: *const config.Config) inherit.Error!inherit.Inherited {
+    const n = try inherit.passedCount(environ.getPosix("LISTEN_PID"), environ.getPosix("LISTEN_FDS"), linux.getpid()) orelse
+        return .{ .nlisteners = cfg.listeners.len };
+    var fds: [plan.max_endpoints]sys.fd_t = undefined;
+    for (fds[0..n], 0..) |*fd, i| fd.* = inherit.first_fd + @as(sys.fd_t, @intCast(i));
+    return inherit.adopt(cfg, fds[0..n]);
+}
+
+fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, inherited: *inherit.Inherited) !void {
     const cfg = run_plan.cfg;
     // Every core kernel feature, and every optional one the configuration
     // turns on, before anything else touches the kernel (ADR-0027).
@@ -213,7 +262,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // until the listeners have been closed below; the kernel frees them if
     // the process dies. claim.zig says what a claim does not protect from.
     sys.ignoreSigpipe();
-    var admitted = try admitEndpoints(run_plan);
+    var admitted = try admitEndpoints(run_plan, inherited.row());
     defer admitted.claims.release();
     const nofile = admitted.nofile;
     const run_id = if (comptime wrk.evidence_enabled)
@@ -235,6 +284,12 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     const stats = shared.stats;
     shared.evidence_dir = evidence_dir;
     shared.run_id = run_id;
+    shared.inherited = inherited.row();
+    if (inherited.any()) {
+        const borrowed = try gpa.alloc(bool, cfg.listeners.len);
+        for (borrowed, inherited.row()) |*b, fd| b.* = fd >= 0;
+        shared.borrowed = borrowed;
+    }
 
     // --- signals ------------------------------------------------------------
     // Before any thread exists, and before any listener is bound: a start
@@ -243,16 +298,28 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     defer signals.close();
 
     // --- workers ------------------------------------------------------------
-    summarise(cfg);
+    summarise(run_plan);
+    const cells = try listenerCells(gpa, run_plan);
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
 
+    // Staged, not serving: a start refused here has relayed nothing (#176).
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
-    const owned_workers = try worker_set.Workers.start(gpa, &shared);
+    const owned_workers = worker_set.Workers.stage(gpa, &shared) catch |e| {
+        inherited.release();
+        return e;
+    };
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile));
+    // Each worker took its own reference to every borrowed socket while it
+    // was prepared, before staging; a staged worker holds that reference
+    // until it is activated or abandoned. The run's own descriptors would otherwise keep a
+    // reference until the process ends, past the workers' withdrawal.
+    shared.inherited = &.{};
+    inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
@@ -262,7 +329,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
         .{&checker},
     ) catch null;
 
-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .groups = shared.groups };
+    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .cells = cells, .groups = shared.groups };
     var stats_server = metrics.Server{
         .reg = &registry,
         .addr = cfg.stats orelse .{},
@@ -272,6 +339,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
         std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch null
     else
         null;
+
+    // --- activation ---------------------------------------------------------
+    // The workers serve from here, and say how many of the configured do.
+    owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
     _ = signals.wait(&g_stop);
@@ -299,9 +370,9 @@ const Admitted = struct { claims: claim.Claims, nofile: u64 };
 /// The descriptor limit raised, then every endpoint claimed. A claim is a
 /// descriptor, so a soft limit below the claim count that the hard limit
 /// would allow must not refuse the start before it has been raised.
-fn admitEndpoints(run_plan: plan.Plan) claim.Error!Admitted {
+fn admitEndpoints(run_plan: plan.Plan, borrowed: []const sys.fd_t) claim.Error!Admitted {
     const nofile = sys.raiseFileLimit();
-    return .{ .claims = try claim.Claims.acquire(run_plan), .nofile = nofile };
+    return .{ .claims = try claim.Claims.acquire(run_plan, borrowed), .nofile = nofile };
 }
 
 /// The signals that stop zl4, and the descriptor that reads them.
@@ -532,7 +603,7 @@ fn claimsAfterRaisingTheLimit() !void {
     var cfg = try config.parse(std.heap.page_allocator, text[0..n]);
     defer cfg.deinit();
     const p = try plan.compile(&cfg, .{ .cpus = 4 });
-    var admitted = try admitEndpoints(p);
+    var admitted = try admitEndpoints(p, &.{});
     defer admitted.claims.release();
     try std.testing.expectEqual(@as(usize, ports), admitted.claims.n);
     try std.testing.expect(admitted.nofile >= 256);
@@ -542,6 +613,7 @@ comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
     _ = @import("claim.zig");
+    _ = @import("inherit.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
@@ -553,6 +625,7 @@ comptime {
     _ = @import("tcp.zig");
     _ = @import("send_pipeline.zig");
     _ = @import("udp.zig");
+    _ = @import("pktinfo.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");

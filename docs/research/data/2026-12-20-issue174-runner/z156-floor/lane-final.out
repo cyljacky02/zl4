@@ -1,0 +1,54 @@
+lock acquired Sun Dec 20 19:53:45 CST 2026 run=/home/bread.guest/z167-lab/174pid-run-1797766253
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+strace -- version 6.13
+== check:final-old:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire/plan_wire.py:pick:--trials 40 19:53:45
+pick final-old pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire/plan_wire.py:pick:--trials 20 --cpu 3 19:53:50
+pick final-old-cpu3 fail wrong_picks=11 not_exit_0=11 decoys_harmed=0 ['picked_the_socket_owner', 'exit_0_on_sigterm']
+check exit=1
+== check:final-old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire/plan_wire.py:reuse:--trials 10 --cpu 3 19:55:20
+reuse final-old-cpu3 fail wrong_picks=3 not_exit_0=3 decoys_harmed=3 ['picked_the_socket_owner', 'exit_0_on_sigterm', 'decoys_unharmed']
+check exit=1
+== check:final-old:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire/plan_wire.py:orphan:--trials 5 19:55:45
+orphan final-old pass wrong_picks=None not_exit_0=None decoys_harmed=None 
+check exit=0
+== check:final-new:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire/plan_wire.py:pick:--trials 40 19:55:45
+pick final-new pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire/plan_wire.py:pick:--trials 20 --cpu 3 19:55:51
+pick final-new-cpu3 pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire/plan_wire.py:reuse:--trials 10 --cpu 3 19:55:53
+reuse final-new-cpu3 pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire/plan_wire.py:orphan:--trials 5 19:55:54
+orphan final-new pass wrong_picks=None not_exit_0=None decoys_harmed=None 
+check exit=0
+== plan:final-new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:any:all 19:55:54
+plan exit=0
+0
+pass=28
+== claim:final-new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:any:all 19:56:19
+claim exit=0
+0
+pass=16
+== plan:final-old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire:3:disjoint_tcp disjoint_v6 mapped_disjoint cross_proto other_port stats_other_port 19:56:38
+plan exit=0
+0
+pass=6
+== plan:final-new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:3:disjoint_tcp disjoint_v6 mapped_disjoint cross_proto other_port stats_other_port 19:56:38
+plan exit=0
+0
+pass=6
+== claim:final-old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire:3:same_port_udp other_port withdrawal limit_after_start 19:56:39
+claim exit=1
+1
+limit_after_start          fail   ['clean_exit']
+pass=3
+== claim:final-new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:3:same_port_udp other_port withdrawal limit_after_start 19:56:49
+claim exit=0
+0
+pass=4
+done Sun Dec 20 19:56:50 CST 2026

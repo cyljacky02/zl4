@@ -1,0 +1,8 @@
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+strace -- version 6.19
+97d6024d500dc5c04ce5c002501104ca31f047561321f2dfd1e463b60b09efff  /home/bread.guest/z167-lab/190-m-090ffac-1797766704-102028/out/bin/zl4
+b6169ea4b63e3c5569424584a82924aa1efe6c176a23ace829c44fade22f836e  /home/bread.guest/z167-lab/190-m-090ffac-1797766704-102028/src/test/wire/plan_wire.py
+b47672a4e8519d6b5ad95f5b402be00c8b5ff0fa4aa35b50f50f9848d7dbda77  /home/bread.guest/z167-lab/190-m-090ffac-1797766704-102028/src/test/wire/plan_wire.sh
+zl4 1.0.0-beta.1 (090ffac) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

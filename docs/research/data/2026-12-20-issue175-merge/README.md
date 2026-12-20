@@ -13,7 +13,7 @@ All runs were on z149-next, `6.18.68-061868-generic` aarch64, boot `ee87f85e-cbb
 
 Not clean, and recorded as such:
 
-- In the GREEN lane, `plan_wire.sh` scored 27/28. `disjoint_tcp` served 16/16 to each backend, but its SIGTERM did not end the proxy within the driver's 8 s, so the driver used SIGKILL (`clean_exit` false). This did not reproduce in 8 + 8 reruns or in a later full 28/28 run. It matches the open bounded-shutdown issue #191 and not the claim path, but one run cannot prove that.
+- In the GREEN lane, `plan_wire.sh` scored 27/28. `disjoint_tcp` served 16/16 to each backend, but its SIGTERM did not end the proxy within the driver's 8 s, so the driver used SIGKILL (`clean_exit` false). This did not reproduce in 8 + 8 reruns or in a later full 28/28 run. It matches the open bounded-shutdown issue #191 and not the claim path, but one run cannot prove that. Addendum (2026-12-20, #174 runner): the same signature is also produced by a harness defect. The driver could signal one of strace's probe children instead of zl4, and that has now been demonstrated on z149-next with this driver (`../2026-12-20-issue174-runner/`). The row does not record the pid that was signalled, so it cannot be attributed to either cause.
 - In the GREEN lane the `endpoint_claim` step recorded 3 error rows. This was a lane bug: the nofile loop's `set --` overwrote the case list. `lane.sh` here is the fixed version. The 16/16 receipt comes from the rerun.
 - This is one arm64 VM on one kernel. z156-floor (6.12.115) and x86_64 were not run for this edge.
 

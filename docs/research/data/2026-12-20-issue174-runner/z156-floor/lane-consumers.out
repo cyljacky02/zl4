@@ -1,0 +1,33 @@
+lock acquired Sun Dec 20 19:36:01 CST 2026 run=/home/bread.guest/z167-lab/174pid-run-1797766253
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+strace -- version 6.13
+== plan:new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:any:all 19:36:01
+plan exit=0
+0
+pass=28
+== claim:new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:any:all 19:36:25
+claim exit=0
+0
+pass=16
+== plan:old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire:3:disjoint_tcp disjoint_v6 mapped_disjoint cross_proto other_port stats_other_port steer_ok 19:36:45
+plan exit=1
+1
+steer_ok               fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit']
+pass=6
+== plan:new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:3:disjoint_tcp disjoint_v6 mapped_disjoint cross_proto other_port stats_other_port steer_ok 19:36:49
+plan exit=1
+1
+steer_ok               fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit']
+pass=6
+== claim:old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/old/test/wire:3:same_port_udp other_port withdrawal limit_after_start 19:36:54
+claim exit=1
+2
+withdrawal                 fail   ['early_names_owner', 'incumbent_clean_exit']
+limit_after_start          fail   ['clean_exit']
+pass=2
+== claim:new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766253/wire:3:same_port_udp other_port withdrawal limit_after_start 19:37:12
+claim exit=0
+0
+pass=4
+done Sun Dec 20 19:37:14 CST 2026

@@ -1,0 +1,66 @@
++ mode=pin
++ label=product-ckpt1797769934
++ case $(hostname) in
+++ hostname
++ Z=/home/bread.guest/w/zig-aarch64-linux-0.17.0/zig
+++ id -u
++ [[ 501 -ne 0 ]]
++ uname -a
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
++ date -u
+Sun Dec 20 12:41:37 UTC 2026
++ read -r boot
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
++ printf '%s\n' ee87f85e-cbb3-4693-b763-9cfcd5366afc
++ export ZIG_GLOBAL_CACHE_DIR=/home/bread.guest/z167-lab/ckpt172/product-ckpt1797769934-pin/../gcache ZIG_LOCAL_CACHE_DIR=/home/bread.guest/z167-lab/ckpt172/product-ckpt1797769934-pin/../cache
++ ZIG_GLOBAL_CACHE_DIR=/home/bread.guest/z167-lab/ckpt172/product-ckpt1797769934-pin/../gcache
++ ZIG_LOCAL_CACHE_DIR=/home/bread.guest/z167-lab/ckpt172/product-ckpt1797769934-pin/../cache
++ /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig version
+0.17.0
++ sha256sum /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig src/bufring.zig src/claim.zig src/config.zig src/evidence.zig src/evidence_linux.zig src/health.zig src/inherit.zig src/kernel.zig src/main.zig src/metrics.zig src/pktinfo.zig src/plan.zig src/pool.zig src/proxyproto.zig src/rearm.zig src/send_pipeline.zig src/sys.zig src/tcp.zig src/test_worker.zig src/udp.zig src/upstream.zig src/worker.zig src/workers.zig build.zig build.zig.zon test/wire/udp_move_transactional.py test/wire/udp_move_transactional.sh mini-build.zig
+5165c9a2d17938a8173839b3adf81d025b558d38d9e9711237a6fa5b8d8bb3f7  /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig
+8b0810976342067d418f91453e006496b538d999a622c99d530e08181265c8fb  src/bufring.zig
+4cdeeb47bbf88000e1e5d496e6ccbc226b10cd45467657ee73a634f2408aab0b  src/claim.zig
+ca7ad2f2af00b5fa64d37043bd5a1387cc2ab36bbe4bc2ccebfc806fdf12b610  src/config.zig
+48924d90f59401332f69ee485d6374d4299288def0f4f874698d7445b6ad8eda  src/evidence.zig
+f53f546aae4ba943cf8f94c57c17d9bd9bd61ebde46f67e1e3019bafe9625b08  src/evidence_linux.zig
+e3b3b923c7304260ca60139f2f3e1e03e4ca56018c138a1ed8698723c42103e9  src/health.zig
+5221151d25ef5a789841605ceff311d7a020e3f3297c566298dca8e95da62330  src/inherit.zig
+5b43a51363f0a74e4e29e598eba6c8f31a64d85bbee2391953b9d788b04534d5  src/kernel.zig
+9335b25aba0bf2fafcc5226a39f01e8b668aff4d026c4443ef7daa73f70c02f8  src/main.zig
+ca54d5205928677583bbbb882349c008f1b77e98a72424ccecee2f5612b02b3c  src/metrics.zig
+8aa20ed867d2ec0402720e3f71a22fdf02875a6e496a033ef626b45e26181564  src/pktinfo.zig
+19ac3b321b56dd2fdbf758db2bbaf1f73659a3842afdaac284319ce130074deb  src/plan.zig
+f01bc21350a411e5cea6efc9f36b5f26857988557a896e33d02467207588a5e8  src/pool.zig
+1a555489bd8f3361d931e8400d2863c004609c83a2e5f166f957f843b3b580cf  src/proxyproto.zig
+9ca03e60472b146a0d66087f3156e3667f22e35c0056866e860ff8cb93ee6d12  src/rearm.zig
+47a1eb7914df204ad72643de1505548e0667e07ecffcab39b623a6f9450a3d72  src/send_pipeline.zig
+e82a4872bde30744974f41f35a0a2373ec7b6af4a21fdf0dccf58407f790c87f  src/sys.zig
+6e8216359ffb458fbd3b2c938a766f2f865d999d7bc00d1682739fe9ca394451  src/tcp.zig
+0ac12a798f540b7956673506429fa6a3f1cf7df943977fbacb1db05e17e9c766  src/test_worker.zig
+30d907372af0fefd304be3db5323ada2713586a6a5a6ef58b9b12ecf0e48208a  src/udp.zig
+b622eefa2b8029c8b17b0ed86bf4ac2cce811b5a32e2a23c0aabba2b820d88ac  src/upstream.zig
+c71324ea4ed7d79465cdacafaee39a3567969540060c7054fcd0549dc2485691  src/worker.zig
+2e4ffec61218f3d4ad206d158e83bbf57e2d3afa43ee0b306d5142e677f17185  src/workers.zig
+56c7ec59ef3f7c47909c10ea7739742aef7c52f810554eaa9c0f66b3aa29b28a  build.zig
+a708dc63db3208d221cc9491fc753173bfdc4dcfd6b12169e969f246828c72f2  build.zig.zon
+511b43d3d125d9c917e6ffb80ad902da86c069f66f36616b1313e811dcf6f0cd  test/wire/udp_move_transactional.py
+ad31cc1c4cf91474d79282b466baacd806a4e429aea520cd610ba5f8bad2b019  test/wire/udp_move_transactional.sh
+16d9e1dc1f28cbf7db99a6fe47fbc12301bf3387bd45fb22257d5d31fbd79475  mini-build.zig
++ case $mode in
++ timeout -k 5 360 /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig build --release -Dtarget=aarch64-linux -Dcommit=product-ckpt1797769934 -j1 --summary all
+Build Summary: 4/4 steps succeeded
+install success
++- install zl4 success
+   +- compile exe zl4 fast aarch64-linux success 8s MaxRSS:371M
+      +- options success
+
++ sha256sum zig-out/bin/zl4
+c942fa33c7507d718001fa7ed9a9429ca271e798ef44e37e97664ff670a5e741  zig-out/bin/zl4
++ flags=(--wildcard)
++ [[ pin == pin ]]
++ flags+=(--pinned)
++ timeout -k 5 280 bash test/wire/udp_move_transactional.sh zig-out/bin/zl4 out.jsonl --wildcard --pinned
+case order=full-first exit=0
+case order=nonfull-first exit=0
+exit=0

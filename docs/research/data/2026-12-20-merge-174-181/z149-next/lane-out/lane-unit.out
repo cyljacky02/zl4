@@ -1,0 +1,17 @@
+run=/home/bread.guest/z167-lab/merge174-181-1797768486-131184
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Sun Dec 20 20:08:06 CST 2026
+1024
+524288
+43877fe595003016399f9d69cb51008747564cb3edbe4b5c19ce40f08f514384  /home/bread.guest/z167-lab/merge174-181-inputs-1797768247/2535dc4.tgz
+20325ee6d0ac840ed023209be1db057db4a7114dcbfa8bff66569134258823b0  /home/bread.guest/z167-lab/merge174-181-inputs-1797768247/4ffc3f6.tgz
+99aabdb5c6dd303ef84f3eeb273328b0eec8440303868d4651c712af68ba3aab  /home/bread.guest/z167-lab/merge174-181-inputs-1797768247/cell_pick.py
+90786e7caf89d592d398507b64ecb064515a504108791cb9e4c3dbe4dd1f4489  /home/bread.guest/z167-lab/merge174-181-inputs-1797768247/nofile_live.py
+32768	60999
+lock acquired Sun Dec 20 20:09:12 CST 2026
+== full unit suite 20:09:12
+unit exit=0
+Build Summary: 35/35 steps succeeded; 1333/1425 tests passed (92 skipped)
+leftover zl4 processes: 0
+done Sun Dec 20 20:12:40 CST 2026

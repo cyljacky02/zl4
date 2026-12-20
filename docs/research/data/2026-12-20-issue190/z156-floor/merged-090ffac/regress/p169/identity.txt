@@ -1,0 +1,6 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+a23d485ec1271372264581295f5bb9c2e4a2738e4cb1ba1c06a4d7e84d3f8279  /home/bread.guest/z167-lab/190-m-090ffac-1797766732-241252/out/bin/zl4
+840d43356e0c803c0ce65061a7965f9906322bbd6d74d7e482487ae9a79b7be2  /home/bread.guest/z167-lab/190-m-090ffac-1797766732-241252/src/test/wire/health_evidence.py
+35768f349cb0f18d786ca16521fe670d82bc3522bf9a2af762e54000ae7d698b  /home/bread.guest/z167-lab/190-m-090ffac-1797766732-241252/src/test/wire/run-health-evidence.sh
+zl4 1.0.0-beta.1 (090ffac) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

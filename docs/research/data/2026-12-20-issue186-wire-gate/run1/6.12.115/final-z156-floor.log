@@ -1,0 +1,27 @@
+# Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+# boot_id 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+# python Python 3.13.5
+0d5daaa92f2ffd3f0c29ea5fdb9d6421b80cc28dacc935333378078975ea0ab1  udp_gate.py
+c940bd70cbfc31a6108d3b2b9147857c00f638e1fc818d2377e5b2c90bec9cf2  reference_relay.py
+dc5cd7c45ba7b2f83f38976eef88272a45ce921617ef9c0f99e1562c232f5b8f  selftest.py
+5847b4031983c5925add7f8729136066ea9c989f911a7ccceca43cb45adb5244  summarize.py
+ea3c4c24e30dae8db9dd482f2208e70a1b5c951e46bd767bb8b8459575481086  gate.sh
+aa79654b3b81a655e5edfc866305879bd68863c4a171763e7782f877be8b1de7  full.sh
+ef22ea5cf05a296c17ad6fbfb55e5ee7fa15fd60f8e153e053874bc6969c1902  dba2290/zig-out/bin/zl4
+ef03c1124cb6d090d3d732b1473b15657657417d2db05218384cd253ec77b0ac  293dd2f/zig-out/bin/zl4
+f56d086fc8567a268fcb4a2ff8a0f7b8204efb9f708669e02d8af280b50d6942  trial/zig-out/bin/zl4
+{"plant": "clean", "rc": 0, "want_rc": 0, "reason_seen": true, "control_ok": true, "failing_checks": []}
+{"plant": "truncate", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["reply.exact"]}
+{"plant": "wrong-source", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["reply.delivered", "reply.exact"]}
+{"plant": "wrong-recipient", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["no-io-errors", "replies.all-delivered", "reply.exact"]}
+{"plant": "duplicate", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["no-duplicate-or-foreign", "over-limit-not-delivered", "reply.exact", "reply.foreign-or-duplicate"]}
+{"plant": "foreign", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["no-duplicate-or-foreign", "over-limit-not-delivered", "reply.exact", "reply.foreign-or-duplicate"]}
+{"plant": "drop-counted", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["replies.all-delivered", "reply.delivered"]}
+{"plant": "prefix-request", "rc": 1, "want_rc": 1, "reason_seen": true, "control_ok": true, "failing_checks": ["over-limit-not-delivered", "oversized-matches-wire"]}
+selftest PASS
+gate rc=1 out=out/dba2290-6.12.115+deb13.1-cloud-arm64-1797756407.jsonl
+gate rc=1 out=out/dba2290-6.12.115+deb13.1-cloud-arm64-1797756475.jsonl
+gate rc=0 out=out/293dd2f-6.12.115+deb13.1-cloud-arm64-1797756501.jsonl
+gate rc=1 out=out/293dd2f-6.12.115+deb13.1-cloud-arm64-1797756532.jsonl
+gate rc=0 out=out/trial-6.12.115+deb13.1-cloud-arm64-1797756562.jsonl
+gate rc=0 out=out/trial-6.12.115+deb13.1-cloud-arm64-1797756591.jsonl

@@ -32,9 +32,10 @@ affinity       on            # pin each worker to its CPU (NUMA-local memory)
 max_conns      262144        # global cap, divided evenly across workers
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer; also the longest UDP
-                             # datagram relayed (less 44 bytes from clients):
-                             # a longer one is dropped whole and counted in
-                             # zl4_udp_oversized. 65k has room for any.
+                             # reply; requests reserve 44 bytes on bound
+                             # listeners, 72 on 0.0.0.0 and 112 on IPv6
+                             # wildcards. A longer one is dropped whole,
+                             # counted in zl4_udp_oversized. 65k fits any.
 sq_entries     4096          # io_uring submission queue depth per worker
 # io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.9+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it
@@ -59,6 +60,28 @@ tick           250ms         # timer granularity
 drain_timeout  10s           # how long established connections survive SIGTERM
 stats          127.0.0.1:9600
 log            info          # err | warn | info | debug
+
+# ---------------------------------------------------------------------------
+# cells (optional)
+# ---------------------------------------------------------------------------
+
+# A cell groups listeners that may interfere with each other and says what
+# they ask for. A listener without `cell <name>` is in the implicit cell
+# `default`: best effort, overload refuse_new, recovery pinned, which is what
+# zl4 does without cells. Declared, not enforced: every cell still shares
+# each worker's slots, buffers and submission queue, the process's
+# descriptors and the namespace's source ports. Anything this build cannot
+# keep is refused (guarantee enforced, overload shed|queue, recovery move).
+# See "Cells and resource receipts" in the README.
+#
+# cell dns {
+#     protect    data          # data | control | recovery; repeat for more
+#     max_flows  4096          # requested, not reserved
+#     min_flows  256           # requested, not reserved
+#     deadline   500ms         # objective: `burst` bytes within `deadline`
+#     burst      64k
+#     link_rate  unknown       # bits/s, as declared; never measured
+# }
 
 # ---------------------------------------------------------------------------
 # TCP service
@@ -96,10 +119,11 @@ listen tcp 0.0.0.0:8080 {
 # UDP service
 # ---------------------------------------------------------------------------
 
-# Bound to the wildcard, replies leave from the address the route to the
-# client selects. On a host with more than one address (a secondary address, a
-# VIP) give each address its own block instead: see "UDP" in the README.
+# Wildcard UDP requires packet info to answer eligible unicast from the
+# address reached. Each VIP uses its own session. See "UDP" in the README
+# for routing requirements, group traffic and VIP withdrawal.
 listen udp 0.0.0.0:5300 {
+    # cell        dns         # the cell above; without it, `default`
     balance       hash        # source-IP affinity via a consistent-hash table
     # proxy_protocol is refused here: zl4 does not yet send the header in
     # every datagram, as the specification requires for UDP.

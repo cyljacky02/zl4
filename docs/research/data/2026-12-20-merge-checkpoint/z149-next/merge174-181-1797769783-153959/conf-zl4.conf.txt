@@ -1,0 +1,14 @@
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen tcp 127.0.0.1:8400  balance=p2c servers=1 cell=default
+[info ]     server 127.0.0.1:9500 weight=1
+[info ] listen udp 127.0.0.1:8401  balance=p2c servers=1 cell=default
+[info ]     datagrams are relayed whole up to 32724 bytes from clients and 32768 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
+[info ]     server 127.0.0.1:9101 weight=1
+[info ] cell default (implicit: every listener without a `cell` directive): 2 listener(s), 1 tcp and 1 udp; guarantee best_effort, overload refuse_new, recovery pinned, protects nothing
+[info ] cell default limits: max_flows=none min_flows=0; requested only: this build reserves and enforces no per-cell limit
+[info ] cell default enforced by zl4, shared with every other cell: 9000 connection and 9000 session slots per worker; whole datagrams up to 32724 bytes from clients and 32768 from servers, at most 64 in flight per session
+[info ] contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room
+[info ] resources requested: max_conns=9000 workers=1 buffers=2048 buffer_size=32768 sq_entries=4096; max_conns is a limit, not an entitlement
+[info ] resources estimated: per_worker_tcp_slots=9000 per_worker_udp_slots=9000 tcp_slots=9000 udp_slots=9000 per_worker_buffers=2048 buffer_bytes=67108864 descriptors_needed=27000 stats_listener=1 probe_targets=0; descriptors_needed counts relays alone; stats and probes compete for descriptors later
+[info ] resources acquired: none; -t binds nothing and acquires nothing
+[info ] configuration OK: this checked the plan only. Nothing was bound, and no kernel feature, permission or capacity was checked or acquired; a start does that and reports what it got

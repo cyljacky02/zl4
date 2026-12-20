@@ -6,6 +6,7 @@
 //! helpers.
 
 const std = @import("std");
+const pktinfo = @import("pktinfo.zig");
 
 pub const linux = std.os.linux;
 pub const posix = std.posix;
@@ -223,6 +224,64 @@ pub fn presizeFdTable(want: u64) u64 {
     return hi + 1;
 }
 
+/// How many descriptors this process has open, from /proc/self/fd, not
+/// counting the one used to list them; null when /proc cannot say.
+pub fn openDescriptorCount() ?u64 {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const dir: fd_t = @intCast(rc);
+    defer closeFd(dir);
+    var total: u64 = 0;
+    var buffer: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) return null;
+        if (n == 0) return total;
+        var offset: usize = 0;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            offset += entry.reclen;
+            // "." and ".." are not descriptors.
+            const fd = std.fmt.parseInt(u64, std.mem.span(name), 10) catch continue;
+            if (fd == @as(u64, @intCast(dir))) continue;
+            total += 1;
+        }
+    }
+}
+
+/// An inclusive range of ports.
+pub const PortRange = struct {
+    lo: u32,
+    hi: u32,
+
+    pub fn count(r: PortRange) u64 {
+        return if (r.hi < r.lo) 0 else @as(u64, r.hi - r.lo) + 1;
+    }
+};
+
+/// `net.ipv4.ip_local_port_range` in this network namespace: the ports the
+/// kernel picks a source port from for an unbound socket. Null when it
+/// cannot be read. IPv6 sockets draw from the same range.
+pub fn localPortRange() ?PortRange {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/net/ipv4/ip_local_port_range", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: fd_t = @intCast(rc);
+    defer closeFd(fd);
+    var buf: [64]u8 = undefined;
+    const got = linux.read(fd, &buf, buf.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    return parsePortRange(buf[0..got]);
+}
+
+fn parsePortRange(text: []const u8) ?PortRange {
+    var it = std.mem.tokenizeAny(u8, text, " \t\n");
+    const lo = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    const hi = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    return .{ .lo = lo, .hi = hi };
+}
+
 pub fn raiseMemlockLimit() void {
     var rl = posix.getrlimit(.MEMLOCK) catch return;
     if (rl.cur < rl.max) {
@@ -298,6 +357,13 @@ pub const Addr = extern struct {
     pub fn isUnspecified(self: Addr) bool {
         const n: usize = if (self.family == AF_INET) 4 else 16;
         return std.mem.allEqual(u8, self.ip[0..n], 0);
+    }
+
+    /// Mapped addresses cover only IPv4, even when the IPv4 part is zero.
+    pub fn mappedV4(self: Addr) ?[4]u8 {
+        const prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (self.family != AF_INET6 or !std.mem.eql(u8, self.ip[0..12], &prefix)) return null;
+        return self.ip[12..16].*;
     }
 
     pub fn sockLen(self: Addr) linux.socklen_t {
@@ -396,6 +462,15 @@ pub const Addr = extern struct {
     }
 
     /// Render as `1.2.3.4:80` / `[::1]:80` into caller storage.
+    /// Linux binds a scope only for link-local unicast (fe80::/10) and
+    /// interface- or link-local multicast. Use the same identity for
+    /// collision checks, listener logs and metrics.
+    pub fn scoped(self: Addr) bool {
+        if (self.family != AF_INET6) return false;
+        if (self.ip[0] == 0xfe and self.ip[1] & 0xc0 == 0x80) return true;
+        return self.ip[0] == 0xff and (self.ip[1] & 0x0f == 1 or self.ip[1] & 0x0f == 2);
+    }
+
     pub fn str(self: Addr, buf: *[64]u8) []const u8 {
         var n: usize = 0;
         if (self.family == AF_INET) {
@@ -418,6 +493,8 @@ pub const Addr = extern struct {
                 const grp = (@as(u16, self.ip[i * 2]) << 8) | self.ip[i * 2 + 1];
                 n += (std.mem.print(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
             }
+            if (self.scope != 0 and self.scoped())
+                n += (std.mem.print(buf[n..], "%{d}", .{self.scope}) catch unreachable).len;
             buf[n] = ']';
             n += 1;
         } else {
@@ -741,8 +818,14 @@ pub const ListenOpts = struct {
 /// there is no shared accept queue, no thundering herd, and UDP flows keep
 /// worker affinity for free.
 pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
+    const reach = pktinfo.Reach.of(if (opts.stream) .tcp else .udp, addr);
+    // Only wildcard UDP uses SENDMSG with pktinfo. On the floor, O_NONBLOCK
+    // can turn even io-wq's waiting attempt into a terminal EAGAIN (#186).
+    // The worker uses only ring I/O on these sockets, never synchronous reads
+    // or writes. Keep nonblocking files for TCP and the bound UDP SEND path.
     const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
+    const mode: u32 = if (reach == .bound) linux.SOCK.NONBLOCK else 0;
+    const stype: u32 = base | mode | linux.SOCK.CLOEXEC;
     const fd = try socket(addr.family, stype, 0);
     errdefer closeFd(fd);
 
@@ -766,6 +849,8 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
             setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
     }
 
+    // Required before bind: no queued datagram may lack its destination.
+    try reach.ask(fd);
     try bind(fd, addr);
     if (opts.stream) try listenFd(fd, opts.backlog);
     return fd;

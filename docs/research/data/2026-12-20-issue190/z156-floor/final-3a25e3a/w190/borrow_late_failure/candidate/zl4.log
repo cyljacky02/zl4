@@ -1,0 +1,10 @@
+[info ] fd table presized to 640 descriptors
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen tcp 127.0.0.1:21000  balance=p2c servers=1
+[info ]     server 127.0.0.1:22002 weight=1
+[info ] zl4 1.0.0-beta.1 (3a25e3a) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3: 2 workers, 32768 x 65536B buffers per worker, max 256 conns, nofile=524288
+[error] mmap(2147483648) failed: OutOfMemory
+[error] worker 0: Sys
+[error] mmap(2147483648) failed: OutOfMemory
+[error] worker 1: Sys
+[error] fatal: NoWorkers
