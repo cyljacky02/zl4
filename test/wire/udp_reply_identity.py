@@ -11,9 +11,13 @@ datagram that did not arrive.
 Run it inside a trusted, disposable Linux guest, as root in a private network
 namespace, from a directory you own:
 
-    sudo -n timeout 900 unshare -n python3 -IB udp_gate.py \
+    sudo -n timeout 900 unshare -n python3 -IB udp_reply_identity.py \
         --binary ./zl4 --out run.jsonl [--expect-sha256 HEX] \
         [--expect-kernel RELEASE] [--expect-boot-id ID] [--phases wire,refusal,pressure]
+
+or through udp_reply_identity.sh, which adds the namespace and the watchdog.
+The driver keeps root inside the namespaces it builds (veth links, routes,
+qdiscs); the proxy is the part that runs unprivileged.
 
 Nothing outside the namespaces this process creates is changed. Every
 namespace is anonymous: it is held by a descriptor and disappears with the

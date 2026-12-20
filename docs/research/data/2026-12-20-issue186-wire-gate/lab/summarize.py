@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarise udp_gate.py records: identity, then every case group with its
+"""Summarise udp_reply_identity.py records: identity, then every case group with its
 passed and failed checks, invalid preconditions, and the observations that
 are recorded but not judged (group traffic, pressure outcomes).
 

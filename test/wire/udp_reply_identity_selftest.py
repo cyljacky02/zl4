@@ -2,10 +2,11 @@
 """The gate's own controls: it must pass an independent correct relay and
 fail each planted defect for the stated reason (#186).
 
-    python3 selftest.py WORKDIR     # as the unprivileged user with sudo -n
+    python3 udp_reply_identity_selftest.py WORKDIR [PLANT...]   # unprivileged, with sudo -n
 
 Each run is a fresh `sudo -n timeout ... unshare -n` invocation of
-udp_gate.py (phases wire and refusal) against reference_relay.py, clean or
+udp_reply_identity.py (phases wire and refusal) against
+udp_reply_identity_reference.py, clean or
 with one plant. Exit 0 only if the clean relay passed and every plant
 failed with exit 1 and the expected failing check.
 """
@@ -45,13 +46,13 @@ def main():
     for plant in plants:
         wrapper = work / ('ref-' + plant)
         extra = '' if plant == 'clean' else ' --plant ' + plant
-        wrapper.write_text('#!/bin/sh\nexec python3 -IB %s%s "$@"\n' % (HERE / 'reference_relay.py', extra))
+        wrapper.write_text('#!/bin/sh\nexec python3 -IB %s%s "$@"\n' % (HERE / 'udp_reply_identity_reference.py', extra))
         wrapper.chmod(0o755)
         out = work / ('selftest-%s.jsonl' % plant)
         if out.exists():
             out.unlink()
         cmd = ['sudo', '-n', 'GATE_TMP=%s' % (work / 'tmp'), 'timeout', '600', 'unshare', '-n',
-               'python3', '-IB', str(HERE / 'udp_gate.py'), '--binary', str(wrapper), '--out', str(out),
+               'python3', '-IB', str(HERE / 'udp_reply_identity.py'), '--binary', str(wrapper), '--out', str(out),
                '--label', 'reference-' + plant, '--phases', 'wire,refusal', '--budget', '400',
                '--expect-version', 'reference-relay (%s)' % plant]
         p = sp.run(cmd, capture_output=True, text=True)

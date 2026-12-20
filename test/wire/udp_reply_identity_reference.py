@@ -8,7 +8,7 @@ handful of zl4-style counters the gate reads. It is not zl4 and is not a
 product: it shows that the gate can pass, and, with --plant, that each
 defect the gate exists to catch makes it fail.
 
-    reference_relay.py [--plant NAME] -c CONFIG | -V
+    udp_reply_identity_reference.py [--plant NAME] -c CONFIG | -V
 
 Plants: truncate, wrong-source, wrong-recipient, duplicate, foreign,
 drop-counted, prefix-request.
@@ -254,7 +254,7 @@ def main(argv):
     if argv[:1] == ['-V']:
         print('reference-relay (%s)' % plant)
         return 0
-    assert argv[:1] == ['-c'], 'usage: reference_relay.py [--plant NAME] -c CONFIG | -V'
+    assert argv[:1] == ['-c'], 'usage: udp_reply_identity_reference.py [--plant NAME] -c CONFIG | -V'
     relay = Relay(open(argv[1]).read(), plant)
     if relay.stats:
         host, port = relay.stats.rsplit(':', 1)
