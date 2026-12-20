@@ -8,9 +8,27 @@ docs/research/data/** -text
 # spaces, and the archive keeps those bytes. Exempt only these files from
 # whitespace checks, so `git diff --check` stays meaningful for the rest.
 docs/research/data/2026-12-20-cell-8dfb1d2/console/p174.console -whitespace
+docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/log -whitespace
+docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/cand1/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/final-6c80d0c/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/final-749ecd8/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-cand1.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-final.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-final2.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-m1.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-m2.log -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/m568c1d0/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/red3-8dfb1d2/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z156-floor/red3-8dfb1d2/console.txt -whitespace
 # A unified diff kept as source: its empty context lines are a single space.
 docs/research/data/2026-12-20-issue169/native-udp-162/695b76f-on-91636a3.patch -whitespace
+# #174 runner lanes: verbatim runner summaries and lane consoles (padded columns).
+docs/research/data/2026-12-20-issue174-runner/*/*.summary -whitespace
+docs/research/data/2026-12-20-issue174-runner/*/lane-*.out -whitespace
+# #174 + #181 merge lane on z149-next: verbatim runner summaries and lane console.
+docs/research/data/2026-12-20-merge-174-181/z149-next/lane-out/lane-wire.out -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/cell.summary -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/claim.summary -whitespace
+docs/research/data/2026-12-20-merge-174-181/z149-next/wire-2535dc4/plan.summary -whitespace

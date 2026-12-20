@@ -387,19 +387,32 @@ pub const Stats = struct {
 pub const Registry = struct {
     workers: []Stats,
     start_ms: u64,
+    /// Each listener's effective cell, from the run plan (#181).
+    cells: []const ListenerCell = &.{},
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
 
-    /// Bytes the exposition can need: the fixed series plus at most
-    /// `HEALTH_BYTES_PER_SERVER` for each health-checked server.
+    /// Reserve 32 KiB for aggregate series and TYPE lines, then size all
+    /// configuration-dependent families independently. A worker sample is
+    /// at most 60 bytes (four-digit id and signed 64-bit value); a cell
+    /// sample at most 181 (64 bytes each for listener and cell).
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 64 * 1024;
+        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
         for (self.groups) |*g| n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
         return n;
     }
 };
 
-/// Fourteen series of at most ~140 bytes each with 64-byte labels.
+/// One `zl4_listener_cell` series per listener.
+pub const ListenerCell = struct {
+    proto: []const u8,
+    listener: []const u8,
+    cell: []const u8,
+};
+
+/// Per checked backend, including its share of the listener's fail-open
+/// series. Even charging that line per server and using a 62-byte listener
+/// label, 58-byte backend and 20-digit counters takes under 2 KiB.
 const HEALTH_BYTES_PER_SERVER = 2048;
 
 const Field = struct {
@@ -583,6 +596,12 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
             @tagName(reason), refusalTotal(reg, reason),
         }) catch return buf[0..n]).len;
     }
+    n += (std.mem.print(buf[n..], "# TYPE zl4_listener_cell gauge\n", .{}) catch return buf[0..n]).len;
+    for (reg.cells) |c| {
+        n += (std.mem.print(buf[n..], "zl4_listener_cell{{proto=\"{s}\",listener=\"{s}\",cell=\"{s}\"}} 1\n", .{
+            c.proto, c.listener, c.cell,
+        }) catch return buf[0..n]).len;
+    }
     if (SLOT_USED_MASK) {
         n += (std.mem.print(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
             slotUsedMask(reg),
@@ -716,6 +735,10 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
             @tagName(reason), refusalTotal(reg, reason),
         });
     }
+    sys.infoTo(fd, "# TYPE zl4_listener_cell gauge", .{});
+    for (reg.cells) |c| {
+        sys.infoTo(fd, "zl4_listener_cell{{proto=\"{s}\",listener=\"{s}\",cell=\"{s}\"}} 1", .{ c.proto, c.listener, c.cell });
+    }
     if (SLOT_USED_MASK) {
         sys.infoTo(fd, "# TYPE zl4_zc_slot_used_mask gauge", .{});
         sys.infoTo(fd, "zl4_zc_slot_used_mask {d}", .{slotUsedMask(reg)});
@@ -774,7 +797,9 @@ pub const Server = struct {
                 sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
                 return;
             };
-            body = mapped;
+            // Do not rely on mapAnon's huge-page rounding to hide a
+            // short estimate of the exposition size.
+            body = mapped[0..want];
         }
         defer if (mapped.len > 0) sys.unmap(mapped);
         var head: [256]u8 = undefined;

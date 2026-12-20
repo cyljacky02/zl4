@@ -1,0 +1,82 @@
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+               total        used        free      shared  buff/cache   available
+Mem:           2.8Gi       539Mi       1.3Gi       1.6Mi       1.1Gi       2.3Gi
+Swap:             0B          0B          0B
+Sun Dec 20 11:07:12 UTC 2026
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   14G  5.3G  72% /
+abf6fa36f07966ca76d41ffb8894e6c68c54ecac5a1b23ba56e69fe12378af59  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c.tar.gz
+zig build -j1 --release -Dcommit=4bde01c
+b3b63474b38c2bc8fe1f235077ce34a21950fd460610761c9f7688238ece4668  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (4bde01c) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+cells_serve            pass   
+default_cell           pass   
+cells_scopes           pass   
+cells_ephemeral        pass   
+cells_capacity         pass   
+cells_with_health      pass   
+deadline_impossible    pass   
+dup_cell               pass   
+empty_cell             pass   
+guarantee_enforced     pass   
+min_over_max           pass   
+minima_over_capacity   pass   
+overload_unapproved    pass   
+recovery_move          pass   
+reserved_default       pass   
+two_cells              pass   
+undefined_cell         pass   
+deadline_declared      pass   
+deadline_unknown       pass   
+receipts_slots         pass   
+receipts_nofile        pass   
+receipts_ports         pass   
+receipts_blind         pass   
+receipts_aux           pass   
+['Build Summary: 35/35 steps succeeded; 1333/1425 tests passed (92 skipped)\n']
+dual_tcp               pass   
+dual_udp               pass   
+dup_tcp                pass   
+dup_udp                pass   
+mapped_tcp             pass   
+scope_v6_tcp           pass   
+stats_tcp              pass   
+steer_affinity_off     pass   
+steer_too_many         pass   
+steer_udp_only         pass   
+udp_proxy_protocol     pass   
+wild6_tcp              pass   
+wild_tcp               pass   
+wild_udp               pass   
+cross_proto            pass   
+disjoint_tcp           pass   
+disjoint_v6            pass   
+mapped_disjoint        pass   
+other_port             pass   
+stats_other_port       pass   
+steer_ok               pass   
+plan_only              pass   
+optional_kernel        pass   
+deadline               pass   
+deadline_default       pass   
+health_rise            pass   
+health_rise_default    pass   
+rr_weights             pass   
+alias_mapped               pass   
+alias_scoped6              pass   
+alias_specific_over_wild   pass   
+alias_wild4                pass   
+alias_wild6                pass   
+conservative_other_addr    pass   
+same_port_udp              pass   
+same_port_tcp              pass   
+stats_port                 pass   
+final_claim_fails          pass   
+other_port                 pass   
+cross_proto                pass   
+simultaneous               pass   
+withdrawal                 pass   
+residual_socket            pass   
+limit_after_start          pass   
+Sun Dec 20 11:11:26 UTC 2026

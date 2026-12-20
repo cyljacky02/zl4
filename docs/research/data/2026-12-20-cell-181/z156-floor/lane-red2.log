@@ -1,0 +1,43 @@
+run=/home/bread.guest/z167-lab/181-red2-8dfb1d2-1797762494-139562
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Sun Dec 20 18:28:14 CST 2026
+8bb1eb58c112e804ac3b3e89b9826f72abdf2d16adb18d6a902fd44d292a6185  /home/bread.guest/z167-lab/181-base2-tree.tgz
+lock acquired Sun Dec 20 18:33:52 CST 2026
+fmt exit=0
+build exit=0
+27df54d2430aedb81a71aa7f7b0b4af12fb3ee61f352dafd1c3f7af2d2386c44  /home/bread.guest/z167-lab/181-red2-8dfb1d2-1797762494-139562/out/bin/zl4
+zl4 1.0.0-beta.1 (8dfb1d2) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== -t compatibility Sun Dec 20 18:34:40 CST 2026
+conf zl4.conf.example exit=0
+conf bench/conf/nginx-threeway.conf exit=2
+conf bench/conf/nginx.conf exit=2
+conf bench/conf/zl4-bundle.conf exit=0
+conf bench/conf/zl4-lean.conf exit=0
+conf bench/conf/zl4-mem.conf exit=0
+conf bench/conf/zl4-scale.conf exit=0
+conf bench/conf/zl4-tail.conf exit=0
+conf bench/conf/zl4-v6.conf exit=0
+conf bench/conf/zl4-zc.conf exit=0
+conf bench/conf/zl4.conf exit=0
+== wire cells Sun Dec 20 18:34:40 CST 2026
+cells_serve            fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit', 'check_reports_cells', 'launch_reports_cells', 'metrics_report_cells', 'contention_reported', 'acquired_workers_match_os', 'cell_policy_reported', 'default_reported']
+default_cell           fail   ['check_reports_cells', 'launch_reports_cells', 'metrics_report_cells', 'contention_reported', 'acquired_workers_match_os', 'existing_interpretation']
+deadline_impossible    fail   ['names_reason']
+dup_cell               fail   ['names_reason']
+empty_cell             fail   ['names_reason']
+guarantee_enforced     fail   ['names_reason']
+min_over_max           fail   ['names_reason']
+minima_over_capacity   fail   ['names_reason']
+overload_unapproved    fail   ['names_reason']
+recovery_move          fail   ['names_reason']
+reserved_default       fail   ['names_reason']
+two_cells              fail   ['names_reason']
+undefined_cell         fail   ['names_reason']
+deadline_declared      fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit', 'check_reports_cells', 'launch_reports_cells', 'metrics_report_cells', 'contention_reported', 'acquired_workers_match_os', 'objective_reported']
+deadline_unknown       fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit', 'check_reports_cells', 'launch_reports_cells', 'metrics_report_cells', 'contention_reported', 'acquired_workers_match_os', 'objective_reported']
+receipts_slots         fail   ['requested_reported', 'estimated_reported', 'check_acquired_nothing', 'acquired_reported']
+receipts_nofile        fail   ['requested_reported', 'nofile_matches_os', 'bound_below_request', 'says_fewer_than_requested', 'peers_within_bound']
+receipts_ports         fail   ['range_matches_sysctl', 'udp_bound_reported']
+wire exit=1
+done Sun Dec 20 18:36:26 CST 2026
