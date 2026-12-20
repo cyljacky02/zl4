@@ -523,7 +523,8 @@ deadline cannot fail a handshake that beat it. A pass is dated by the
 earliest its handshake can have been, so its age errs long rather than
 short, and a failed check by the deadline it missed. The kernel's time is taken to be
 within 22 ms of the checker's clock (two 10 ms jiffies and rounding;
-`CONFIG_HZ` of 100 or more); on Linux 6.18 at `HZ=1000` it was within 1 ms.
+`CONFIG_HZ` of 100 or more). Measured: within 1 ms on Linux 6.18 at
+`HZ=1000`, and within 4 ms on 6.12 at `HZ=250`.
 
 Passive health runs alongside: a run of connect failures ejects a backend
 without waiting for the active checker. A connect this host could not issue

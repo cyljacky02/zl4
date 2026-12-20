@@ -1,0 +1,7 @@
+r1 PASS greeting:fwd:BQ
+r1 PASS paused:fwd:BQ
+r1 PASS late:fwd:BQ
+r1 PASS cutoff:fwd:BQ
+unit exit 1
+RUN_DIR /home/bread.guest/z167-lab/170h-wip1-1797776275-295583 status 1
+outer rc=0

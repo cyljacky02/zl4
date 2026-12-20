@@ -98,6 +98,8 @@ Session consoles are in `170clock-inputs/`, and binary digests in
 - A backend that sends data first, after a timely handshake, moves
   `tcpi_last_ack_recv` later. If the checker also looks after the deadline,
   the backend is judged late: this errs towards fail, as the naive rule does.
+  Fixed after this record: such a look is now an unknown, never a fail. See
+  [`../2026-12-20-issue170-honesty/`](../2026-12-20-issue170-honesty/README.md).
 - A synchronous connect error such as `EPERM` or `EACCES` from local policy
   still counts as a backend fail (`connectRefusal`'s `else`). It was not
   changed without a wire row that can produce it unemulated.
