@@ -1,0 +1,6 @@
+Build Summary: 4/4 steps succeeded
+install success
++- install zl4 success
+   +- compile exe zl4 fast aarch64-linux success 5s MaxRSS:330M
+      +- options success
+

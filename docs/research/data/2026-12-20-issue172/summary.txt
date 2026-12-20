@@ -1,0 +1,79 @@
+final-adapter-1              full-first    status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[11, 16] errors={} absent=0
+final-adapter-1              nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[13, 16] errors={} absent=0
+final-adapter-2              full-first    status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[8, 16] errors={} absent=0
+final-adapter-2              nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 6] errors={} absent=0
+final-adapter-3              full-first    status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 13] errors={} absent=0
+final-adapter-3              nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=1de0a2893c33 boot=7d8c4f7b occ=[9, 16] errors={} absent=0
+final-base-1                 full-first    status=1 exit=0 zl4=4fe5c18df3e9 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 10] errors={"legacy": 18, "os": 13, "peer": 4} absent=23
+final-base-1                 nonfull-first status=1 exit=0 zl4=4fe5c18df3e9 driver=1de0a2893c33 boot=7d8c4f7b occ=[13, 16] errors={"legacy": 18, "os": 15, "peer": 5} absent=23
+final-base-2                 full-first    status=1 exit=0 zl4=4fe5c18df3e9 driver=1de0a2893c33 boot=7d8c4f7b occ=[15, 16] errors={"legacy": 18, "os": 14, "peer": 5} absent=23
+final-base-2                 nonfull-first status=1 exit=0 zl4=4fe5c18df3e9 driver=1de0a2893c33 boot=7d8c4f7b occ=[13, 16] errors={"legacy": 18, "os": 14, "peer": 5} absent=23
+mutwire-count-twice          full-first    status=1 exit=0 zl4=9496f9a67dfc driver=1de0a2893c33 boot=7d8c4f7b occ=[12, 16] errors={"ledger": 5} absent=0
+mutwire-count-twice          nonfull-first status=1 exit=0 zl4=9496f9a67dfc driver=1de0a2893c33 boot=7d8c4f7b occ=[13, 16] errors={"ledger": 5} absent=0
+mutwire-evict-first          full-first    status=1 exit=0 zl4=9e5984f46105 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 12] errors={"ledger": 13, "legacy": 15, "os": 13, "peer": 4} absent=0
+mutwire-evict-first          nonfull-first status=1 exit=0 zl4=9e5984f46105 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 6] errors={"ledger": 13, "legacy": 15, "os": 14, "peer": 5} absent=0
+mutwire-flow-ledger          full-first    status=1 exit=0 zl4=40700b7bfff7 driver=1de0a2893c33 boot=7d8c4f7b occ=[14, 16] errors={"ledger": 4} absent=0
+mutwire-flow-ledger          nonfull-first status=1 exit=0 zl4=40700b7bfff7 driver=1de0a2893c33 boot=7d8c4f7b occ=[13, 16] errors={"ledger": 4} absent=0
+mutwire-leak-socket          full-first    status=0 exit=0 zl4=e84dbcfe3001 driver=1de0a2893c33 boot=7d8c4f7b occ=[9, 16] errors={} absent=0
+mutwire-leak-socket          nonfull-first status=0 exit=0 zl4=e84dbcfe3001 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 12] errors={} absent=0
+mutwire-no-buffer-check      full-first    status=0 exit=0 zl4=3c16f67361da driver=1de0a2893c33 boot=7d8c4f7b occ=[15, 16] errors={} absent=0
+mutwire-no-buffer-check      nonfull-first status=0 exit=0 zl4=3c16f67361da driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 13] errors={} absent=0
+mutwire-no-sq-check          full-first    status=0 exit=0 zl4=386eea47c6f2 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 8] errors={} absent=0
+mutwire-no-sq-check          nonfull-first status=0 exit=0 zl4=386eea47c6f2 driver=1de0a2893c33 boot=7d8c4f7b occ=[9, 16] errors={} absent=0
+mutwire-no-up-check          full-first    status=0 exit=0 zl4=856bcfb19389 driver=1de0a2893c33 boot=7d8c4f7b occ=[7, 16] errors={} absent=0
+mutwire-no-up-check          nonfull-first status=0 exit=0 zl4=856bcfb19389 driver=1de0a2893c33 boot=7d8c4f7b occ=[16, 8] errors={} absent=0
+probe2-adapter               full-first    status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[14, 16] errors={} absent=0
+probe2-adapter               nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={} absent=0
+probe2-leak                  full-first    status=1 exit=0 zl4=e84dbcfe3001 driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={"os": 2} absent=0
+probe2-leak                  nonfull-first status=1 exit=0 zl4=e84dbcfe3001 driver=6b410ee2633a boot=7d8c4f7b occ=[15, 16] errors={"os": 2} absent=0
+rec-adapter-1                full-first    status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={} absent=0
+rec-adapter-1                nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 15] errors={} absent=0
+rec-adapter-2                full-first    status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={} absent=0
+rec-adapter-2                nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[10, 16] errors={} absent=0
+rec-adapter-3                full-first    status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[10, 16] errors={} absent=0
+rec-adapter-3                nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 14] errors={} absent=0
+rec-base-1                   full-first    status=1 exit=0 zl4=4fe5c18df3e9 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 15] errors={"legacy": 18, "os": 14, "peer": 5} absent=23
+rec-base-1                   nonfull-first status=1 exit=0 zl4=4fe5c18df3e9 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 13] errors={"legacy": 18, "os": 14, "peer": 5} absent=23
+rec-base-2                   full-first    status=1 exit=0 zl4=4fe5c18df3e9 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 14] errors={"legacy": 18, "os": 14, "peer": 4} absent=23
+rec-base-2                   nonfull-first status=1 exit=0 zl4=4fe5c18df3e9 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 9] errors={"legacy": 18, "os": 13, "peer": 4} absent=23
+rec-mut-count-twice          full-first    status=1 exit=0 zl4=9496f9a67dfc driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={"ledger": 5} absent=0
+rec-mut-count-twice          nonfull-first status=1 exit=0 zl4=9496f9a67dfc driver=6b410ee2633a boot=7d8c4f7b occ=[12, 16] errors={"ledger": 5} absent=0
+rec-mut-evict-first          full-first    status=1 exit=0 zl4=9e5984f46105 driver=6b410ee2633a boot=7d8c4f7b occ=[11, 16] errors={"ledger": 13, "legacy": 15, "os": 14, "peer": 5} absent=0
+rec-mut-evict-first          nonfull-first status=1 exit=0 zl4=9e5984f46105 driver=6b410ee2633a boot=7d8c4f7b occ=[11, 16] errors={"ledger": 13, "legacy": 15, "os": 14, "peer": 5} absent=0
+rec-mut-flow-ledger          full-first    status=1 exit=0 zl4=40700b7bfff7 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 14] errors={"ledger": 4} absent=0
+rec-mut-flow-ledger          nonfull-first status=1 exit=0 zl4=40700b7bfff7 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 14] errors={"ledger": 4} absent=0
+rec-mut-leak-socket          full-first    status=1 exit=0 zl4=e84dbcfe3001 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 12] errors={"os": 2} absent=0
+rec-mut-leak-socket          nonfull-first status=1 exit=0 zl4=e84dbcfe3001 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 9] errors={"os": 2} absent=0
+rec-mut-no-buffer-check      full-first    status=0 exit=0 zl4=3c16f67361da driver=6b410ee2633a boot=7d8c4f7b occ=[11, 16] errors={} absent=0
+rec-mut-no-buffer-check      nonfull-first status=0 exit=0 zl4=3c16f67361da driver=6b410ee2633a boot=7d8c4f7b occ=[16, 10] errors={} absent=0
+rec-mut-no-sq-check          full-first    status=0 exit=0 zl4=386eea47c6f2 driver=6b410ee2633a boot=7d8c4f7b occ=[14, 16] errors={} absent=0
+rec-mut-no-sq-check          nonfull-first status=0 exit=0 zl4=386eea47c6f2 driver=6b410ee2633a boot=7d8c4f7b occ=[13, 16] errors={} absent=0
+rec-mut-no-up-check          full-first    status=0 exit=0 zl4=856bcfb19389 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 15] errors={} absent=0
+rec-mut-no-up-check          nonfull-first status=0 exit=0 zl4=856bcfb19389 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 15] errors={} absent=0
+rec-product-nopolicy-1       full-first    status=1 exit=0 zl4=34ec564fff01 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 9] errors={"ledger": 21, "legacy": 28, "os": 1, "peer": 12} absent=0
+rec-product-nopolicy-1       nonfull-first status=1 exit=0 zl4=34ec564fff01 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 12] errors={"ledger": 21, "legacy": 28, "os": 1, "peer": 12} absent=0
+rec-product-nopolicy-2       full-first    status=1 exit=0 zl4=34ec564fff01 driver=6b410ee2633a boot=7d8c4f7b occ=[16, 13] errors={"ledger": 21, "legacy": 28, "os": 1, "peer": 12} absent=0
+rec-product-nopolicy-2       nonfull-first status=1 exit=0 zl4=34ec564fff01 driver=6b410ee2633a boot=7d8c4f7b occ=[15, 16] errors={"ledger": 21, "legacy": 28, "os": 1, "peer": 12} absent=0
+try1-adapter                 full-first    status=0 exit=0 zl4=c2de4c685f36 driver=76736a45daed boot=7d8c4f7b occ=[7, 16] errors={} absent=0
+try1-adapter                 nonfull-first status=0 exit=0 zl4=c2de4c685f36 driver=76736a45daed boot=7d8c4f7b occ=[16, 10] errors={} absent=0
+try1-base                    full-first    status=1 exit=0 zl4=4fe5c18df3e9 driver=76736a45daed boot=7d8c4f7b occ=[16, 15] errors={"legacy": 18, "os": 13, "peer": 4} absent=23
+try1-base                    nonfull-first status=1 exit=0 zl4=4fe5c18df3e9 driver=76736a45daed boot=7d8c4f7b occ=[16, 9] errors={"legacy": 18, "os": 13, "peer": 4} absent=23
+mini-product                 unit 4/4 steps succeeded; 162/186 tests passed (24 skipped) failed_tests=0 []
+mini-product2                unit 4/4 steps succeeded; 173/197 tests passed (24 skipped) failed_tests=0 []
+mutunit-count-twice          unit 2/4 steps succeeded (1 failed); 158/186 tests passed (24 skipped, 4 failed) failed_tests=4 ["udp.test.a move refused for want of a buffer for its return receive keeps the prior binding", "udp.test.a move refused for want of a descriptor keeps the prior binding and takes no descriptor", "udp.test.a move refused for want of a session slot keeps the prior binding, and commits once a slot is free", "udp.test.a move refused for want of submission room keeps the prior binding, and commits once the ring takes submissions"]
+mutunit-evict-first          unit 2/4 steps succeeded (1 failed); 157/186 tests passed (24 skipped, 5 failed) failed_tests=5 ["udp.test.a move refused for want of a buffer for its return receive keeps the prior binding", "udp.test.a move refused for want of a descriptor keeps the prior binding and takes no descriptor", "udp.test.a move refused for want of a session slot keeps the prior binding, and commits once a slot is free", "udp.test.a move refused for want of submission room keeps the prior binding, and commits once the ring takes submissions", "udp.test.a move with no backend up to go to fails and keeps the prior binding"]
+mutunit-flow-ledger          unit 2/4 steps succeeded (1 failed); 159/186 tests passed (24 skipped, 3 failed) failed_tests=3 ["udp.test.a move refused for want of a descriptor keeps the prior binding and takes no descriptor", "udp.test.a move refused for want of a session slot keeps the prior binding, and commits once a slot is free", "udp.test.a move with no backend up to go to fails and keeps the prior binding"]
+mutunit-free-old-early       unit 2/4 steps succeeded (1 failed); 170/197 tests passed (24 skipped, 3 failed) failed_tests=3 ["udp.test.a move refused for want of submission room keeps the prior binding, and commits once the ring takes submissions", "udp.test.a move while the old binding's send is unsettled leaves it to settle once on the old binding, never sent again", "udp.test.a replacement binding is committed only once it is had, and the client's next datagram uses it"]
+mutunit-leak-socket          unit 2/4 steps succeeded (1 failed); 161/186 tests passed (24 skipped, 1 failed) failed_tests=1 ["udp.test.a move with no backend up to go to fails and keeps the prior binding"]
+mutunit-no-buffer-check      unit 2/4 steps succeeded (1 failed); 161/186 tests passed (24 skipped, 1 failed) failed_tests=1 ["udp.test.a move refused for want of a buffer for its return receive keeps the prior binding"]
+mutunit-no-sq-check          unit 2/4 steps succeeded (1 failed); 161/186 tests passed (24 skipped, 1 failed) failed_tests=1 ["udp.test.a move refused for want of submission room keeps the prior binding, and commits once the ring takes submissions"]
+mutunit-no-up-check          unit 2/4 steps succeeded (1 failed); 161/186 tests passed (24 skipped, 1 failed) failed_tests=1 ["udp.test.a move with no backend up to go to fails and keeps the prior binding"]
+unit-adapter                 unit 35/35 steps succeeded; 1315/1413 tests passed (98 skipped) failed_tests=0 []
+unit-b1d08b9-1               unit 35/35 steps succeeded; 1327/1425 tests passed (98 skipped) failed_tests=0 []
+unit-b1d08b9-2               unit 35/35 steps succeeded; 1327/1425 tests passed (98 skipped) failed_tests=0 []
+unit-ee263f0-1               unit 32/35 steps succeeded (2 failed); 1319/1419 tests passed (98 skipped, 2 failed) failed_tests=2 ["claim.test.another port and the other transport are separate claims", "udp.test.a move with no backend up to go to fails and keeps the prior binding"]
+unit-ee263f0-2               unit 35/35 steps succeeded; 1321/1419 tests passed (98 skipped) failed_tests=0 []
+unit-ee263f0-3               unit 35/35 steps succeeded; 1321/1419 tests passed (98 skipped) failed_tests=0 []
+unit-merged                  unit 35/35 steps succeeded; 1285/1383 tests passed (98 skipped) failed_tests=0 []
+unit-merged2                 unit 35/35 steps succeeded; 1315/1413 tests passed (98 skipped) failed_tests=0 []
+unit-product                 unit 35/35 steps succeeded; 1255/1353 tests passed (98 skipped) failed_tests=0 []
