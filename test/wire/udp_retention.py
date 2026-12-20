@@ -357,7 +357,10 @@ def cpu_of(pid):
     f = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     hz = os.sysconf('SC_CLK_TCK')
     hwm = re.search(r'VmHWM:\s+(\d+) kB', Path(f'/proc/{pid}/status').read_text()).group(1)
-    return dict(cpu_s=(int(f[11]) + int(f[12])) / hz, vmhwm_kib=int(hwm))
+    # Clock ticks are 10 ms: too coarse for one row. Every thread's
+    # scheduler run time (ns) is the resolution the cost check needs.
+    run_ns = sum(int((t / 'schedstat').read_text().split()[0]) for t in Path(f'/proc/{pid}/task').iterdir())
+    return dict(cpu_s=(int(f[11]) + int(f[12])) / hz, run_ns=run_ns, vmhwm_kib=int(hwm))
 
 
 with tempfile.TemporaryDirectory() as root:
@@ -583,7 +586,8 @@ with tempfile.TemporaryDirectory() as root:
                                                       if any(a.endswith(f':{port[n]}') for n in names))),
                                 after_drain_held=val(m1, 'zl4_bufs_held'))
         row['cpu'] = dict(cpu_s=round(cpu1['cpu_s'] - cpu0['cpu_s'], 3), vmhwm_kib=cpu1['vmhwm_kib'],
-                          per_offered_us=round((cpu1['cpu_s'] - cpu0['cpu_s']) * 1e6 / max(1, row['busy']['offered']), 2))
+                          run_ms=round((cpu1['run_ns'] - cpu0['run_ns']) / 1e6, 3),
+                          per_offered_us=round((cpu1['run_ns'] - cpu0['run_ns']) / 1e3 / max(1, row['busy']['offered']), 2))
         row['timing'] = dict(offer_s=round(t_offered - t_start, 3), drain_s=round(t_drained - t_offered, 3))
         row['qdisc'] = q_end
 
