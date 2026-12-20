@@ -484,13 +484,19 @@ with tempfile.TemporaryDirectory() as root:
         row['pressure'] = dict(bufs_held=held0, sent=sent, udp_pending=total(before, 'zl4_udp_pending'),
                                cell_held=val(before, 'zl4_cell_buffers_held', cell='bulk'),
                                cell_pending=val(before, 'zl4_cell_pending', cell='bulk'))
+        # Best effort must saturate the arena (the pressure precondition).
+        # With a budget, the level it settles at is the requirement itself:
+        # a wrong level is a violation, never an invalid row.
+        pre_bad = []
         if sc == 'empty':
             if held0 != 0:
-                invalid(f'empty replies held {held0} buffers', row=row)
+                pre_bad.append(f'empty replies held {held0} buffers')
             if on and row['pressure']['cell_pending'] != expect_pending:
-                invalid(f'pressure precondition: pending {row["pressure"]["cell_pending"]} != {expect_pending}', row=row)
+                pre_bad.append(f'pending {row["pressure"]["cell_pending"]} != the budget {expect_pending} under pressure')
         elif expect_held is not None and held0 != expect_held:
-            invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
+            if not on:
+                invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
+            pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
 
         if sc == 'retire':
             time.sleep(1.6)   # idle_timeout 1s with tick 100ms: the binding expires
@@ -541,7 +547,7 @@ with tempfile.TemporaryDirectory() as root:
                                            cell_held=val(mr3, 'zl4_cell_buffers_held', cell='bulk'),
                                            backend_got=late and late.decode(), echo=echo and echo.decode(),
                                            flows=val(mf, 'zl4_cell_flows', cell='bulk'))
-            bad = []
+            bad = list(pre_bad)
             if on:
                 if row['retiring']['flows'] != 1:
                     bad.append(f'retiring flow not charged: zl4_cell_flows {row["retiring"]["flows"]}')
@@ -680,7 +686,7 @@ with tempfile.TemporaryDirectory() as root:
                                                            'stale_gen', 'stale_free', 'bundle_desync')}
 
         # --- verdict ------------------------------------------------------------
-        bad = []
+        bad = list(pre_bad)
         pr = row['protected']
         if with_quiet and pr['quiet_before_relief'] != 12:
             bad.append(f'quiet listener {pr["quiet_before_relief"]}/12 before relief')
