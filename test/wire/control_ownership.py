@@ -1,8 +1,13 @@
-"""#171 Process / Wire: held slots and the other users of a process's fds.
+"""#171 Process / Wire: held slots and the other users of a process's fds
+and ports.
 
 Run via docs/research/data/2026-12-20-issue171/ownership/run.sh in a fresh
 loopback namespace. The proxy gets only 0..2 as allocatable descriptor numbers
 under pressure, all occupied; existing descriptors above the limit still work.
+
+Rows: `mixed-*`/`wait-*` (a held check slot against unfunded checks),
+`precede-*` (the plan's listener and stats ports against the slots' bind),
+`stats-emfile` (the stats endpoint's accept with no descriptor free).
 """
 import json
 import os
@@ -13,6 +18,7 @@ import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 net, exe, row, directory = sys.argv[1:]
@@ -130,7 +136,230 @@ def mixed():
     fill.close()
 
 
-def stop():
+RANGE = range(40000, 40032)
+STATS_OUT = 62200
+
+
+class Holder:
+    """Another program: binds every automatic TCP port of the namespace on
+    the wildcard address, except those named, so the kernel can hand out
+    only those."""
+
+    def __init__(self, free):
+        self.socks = {}
+        for p in RANGE:
+            if p in free:
+                continue
+            s = socket.socket()
+            s.bind(('0.0.0.0', p))
+            self.socks[p] = s
+
+    def give(self, ports):
+        for p in ports:
+            self.socks.pop(p).close()
+
+    def close(self):
+        self.give(list(self.socks))
+
+
+class Witness(threading.Thread):
+    """A backend in its own thread. A connection that ends without data is a
+    check, witnessed by its accept time and source; one that sends data is a
+    relay, echoed and witnessed by its source."""
+
+    def __init__(self, port):
+        super().__init__(daemon=True)
+        self.sock = server(IP, port)
+        self.checks, self.relays = [], []
+        self.done = False
+        self.t0 = clock()
+
+    def run(self):
+        while not self.done:
+            if not select.select([self.sock], [], [], .05)[0]:
+                continue
+            c, addr = self.sock.accept()
+            at = round((clock() - self.t0) * 1000)
+            with c:
+                c.settimeout(.3)
+                try:
+                    data = c.recv(64)
+                except (ConnectionResetError, socket.timeout):
+                    data = b''
+                if data:
+                    self.relays.append((at, addr[1]))
+                    c.sendall(data)
+                else:
+                    self.checks.append((at, addr[1]))
+
+
+def wait_log(pattern, seconds):
+    deadline = clock() + seconds
+    while clock() < deadline:
+        m = re.findall(pattern, log.read_text())
+        if m or proc.poll() is not None:
+            return m
+        time.sleep(.02)
+    return re.findall(pattern, log.read_text())
+
+
+def scrape(port, timeout=1.0):
+    """One GET /metrics; the body, or None when nothing answered."""
+    try:
+        with socket.create_connection((IP, port), timeout=timeout) as c:
+            c.sendall(b'GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n')
+            got = b''
+            while chunk := c.recv(65536):
+                got += chunk
+    except OSError:
+        return None
+    text = got.decode(errors='replace')
+    return text if text.startswith('HTTP/1.1 200 OK') else None
+
+
+def slots(text):
+    """(acquired, unavailable reason) of cell ctl's IPv4 slots on /metrics."""
+    if text is None:
+        return None
+    a = re.search(r'zl4_control_slots\{cell="ctl",family="ipv4",state="acquired"\} (\d+)', text)
+    u = re.search(r'zl4_control_unavailable\{cell="ctl",family="ipv4",reason="(\w+)"\} 1', text)
+    return [int(a.group(1)) if a else None, u.group(1) if u else None]
+
+
+def listening(port):
+    """The pids that own a TCP listener on `port`, from sock_diag."""
+    out = subprocess.run(['ss', '-tlnpH', f'sport = :{port}'], capture_output=True, text=True, timeout=5).stdout
+    return sorted({int(p) for p in re.findall(r'pid=(\d+)', out)})
+
+
+def held_ports(text):
+    m = re.findall(r'holds (\d+) of 2 check slots \(TCP source ports ([^)]*)\)', text)
+    return [(int(n), sorted(int(p) for p in ps.split(',') if p.isdigit())) for n, ps in m]
+
+
+def echo(port):
+    try:
+        with socket.create_connection((IP, port), timeout=1) as c:
+            c.sendall(b'ping')
+            c.settimeout(1)
+            return c.recv(4) == b'ping'
+    except OSError:
+        return False
+
+
+def precede():
+    """The plan's own TCP binds come before the check slots: a slot never
+    takes the port a listener or the stats endpoint binds, whatever the
+    kernel would hand out first. `precede-listener`: only the listener's
+    port is free; `precede-stats`: only the stats port; `precede-both`: both
+    and two more."""
+    kind = row.split('-', 1)[1]
+    lport = 40010 if kind in ('listener', 'both') else 62000
+    sport = 40011 if kind in ('stats', 'both') else STATS_OUT
+    plan_ports = {p for p in (lport, sport) if p in RANGE}
+    spare = {40012, 40013} if kind == 'both' else set()
+    holder = Holder(plan_ports | spare)
+    peer = Witness(62101)
+    peer.start()
+    cfg = FUND + f'stats {IP}:{sport}\n'
+    cfg += f'listen tcp {IP}:{lport} {{ cell ctl health on health_interval 100ms health_timeout 1s server {IP}:62101 }}\n'
+    launch(cfg)
+    wait_log(r'\d+/\d+ workers running', 3)
+    time.sleep(.3)
+    alive = proc.poll() is None
+    check('started and alive', alive)
+    first = held_ports(log.read_text())
+    result['held_at_start'] = first
+    result['listener_pids'] = listening(lport)
+    result['stats_pids'] = listening(sport)
+    check('listener bound by zl4', result['listener_pids'] == [proc.pid])
+    check('stats bound by zl4', result['stats_pids'] == [proc.pid])
+    m = result['metrics_start'] = slots(scrape(sport))
+    want = [2, 'none'] if spare else [0, 'source_port']
+    check(f'stats answers, slots {want[0]} {want[1]}', m == want)
+    check('no slot on a plan port', alive and all(plan_ports.isdisjoint(ps) for n, ps in first))
+    if spare:
+        check('slots on the spare ports', bool(first) and first[-1] == (2, sorted(spare)))
+    else:
+        check('holds 0 of 2 while only plan ports are free', bool(first) and first[-1][0] == 0)
+    # Pressure released: the checker's retry takes two of three freed ports;
+    # the third is left for data.
+    freed = [40020, 40021, 40022] if not spare else [40020]
+    holder.give(freed)
+    deadline = clock() + 1.5
+    while clock() < deadline and not (held_ports(log.read_text()) or [(0, [])])[-1][0] == 2:
+        time.sleep(.02)
+    last = (held_ports(log.read_text()) or [(0, [])])[-1]
+    result['held_after'] = last
+    ok_ports = last[0] == 2 and set(last[1]) <= (set(freed) | spare) and plan_ports.isdisjoint(last[1])
+    check('holds 2 of 2 after release, none a plan port', ok_ports)
+    time.sleep(.6)
+    result['metrics_after'] = slots(scrape(sport))
+    check('stats answers after release, slots 2 none', result['metrics_after'] == [2, 'none'])
+    seen = [p for t, p in peer.checks]
+    result['check_sources'] = sorted(set(seen))
+    check('peer checked from held slots only', len(seen) >= 3 and set(seen) <= set(last[1]))
+    check('listener relays', echo(lport))
+    result['relays'] = peer.relays
+    peer.done = True
+    holder.close()
+
+
+def cpu_ticks(pid):
+    """utime + stime of every thread of `pid`, in clock ticks, by thread."""
+    out = {}
+    for t in Path(f'/proc/{pid}/task').iterdir():
+        try:
+            f = (t / 'stat').read_text().rsplit(')', 1)[1].split()
+        except FileNotFoundError:
+            continue
+        out[int(t.name)] = int(f[11]) + int(f[12])
+    return out
+
+
+def stats_emfile():
+    """A scrape waits in the stats endpoint's accept queue while the process
+    has no descriptor to accept it with. The endpoint must back off, not
+    spin, stay stoppable, and answer once a descriptor is free again."""
+    hz = os.sysconf('SC_CLK_TCK')
+    cfg = f'stats {IP}:{STATS_OUT}\nlisten udp {IP}:62000 {{ server {IP}:62101 }}\n'
+    launch(cfg)
+    wait_log(r'stats endpoint on', 3)
+    check('stats answers before pressure', scrape(STATS_OUT) is not None)
+    limits = pressure()
+    c = socket.create_connection((IP, STATS_OUT), timeout=1)
+    c.sendall(b'GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n')
+    time.sleep(.2)
+    before = cpu_ticks(proc.pid)
+    t0 = clock()
+    time.sleep(1.0)
+    after = cpu_ticks(proc.pid)
+    span = clock() - t0
+    per = {k: after[k] - before.get(k, 0) for k in after}
+    result['cpu_s'] = round(sum(per.values()) / hz, 3)
+    result['busiest_thread_s'] = round(max(per.values()) / hz, 3)
+    result['window_s'] = round(span, 3)
+    check('no accept spin: process CPU under 0.1 s in 1 s of EMFILE', result['cpu_s'] < .1)
+    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limits)
+    t1 = clock()
+    c.settimeout(2)
+    got = b''
+    try:
+        while chunk := c.recv(65536):
+            got += chunk
+    except OSError:
+        pass
+    c.close()
+    result['answer_after_release_ms'] = round((clock() - t1) * 1000)
+    check('queued scrape answered within 1 s of release', got.startswith(b'HTTP/1.1 200 OK') and result['answer_after_release_ms'] < 1000)
+    check('later scrape answered', scrape(STATS_OUT) is not None)
+    # Pressure again with a client queued: the stop must not wait on it.
+    pressure()
+    result['queued_at_stop'] = socket.create_connection((IP, STATS_OUT), timeout=1).getsockname()[1]
+    time.sleep(.3)
+
+
+def stop(ledger=True):
     start = clock()
     if proc.poll() is None:
         proc.terminate()
@@ -142,6 +371,8 @@ def stop():
         raise
     result['stop_ms'] = round((clock()-start)*1000)
     check('stop', result['exit'] == 0 and result['stop_ms'] < 1000)
+    if not ledger:
+        return
     text = log.read_text()
     ledger = re.findall(r'returned (\d+) of (\d+) check slots at stop; granted=(\d+) returned=(\d+)', text)
     check('slot ledger', len(ledger) == 1 and ledger[0][0:2] == ('2', '2') and ledger[0][2] == ledger[0][3])
@@ -151,10 +382,18 @@ proc = None
 try:
     if row in ('mixed-FU', 'mixed-UF', 'wait-FU', 'wait-UF'):
         mixed()
+    elif row in ('precede-listener', 'precede-stats', 'precede-both'):
+        precede()
+    elif row == 'stats-emfile':
+        stats_emfile()
     else:
         raise ValueError(row)
+except Exception as e:
+    result['error'] = repr(e)
+    check('driver ran to the end', False)
+    raise
 finally:
     if proc is not None:
-        stop()
+        stop(ledger=row != 'stats-emfile')
     print(json.dumps(result))
 sys.exit(0 if all(result['checks'].values()) else 1)
