@@ -31,3 +31,7 @@ _Avoid_: default pool, global cell
 **Resource receipt**:
 What a start actually acquired, as distinct from what the configuration requested and what the plan estimated.
 _Avoid_: capacity, entitlement
+
+**Endpoint claim**:
+A run's right, held before its first public bind, to a transport and port across every address in its network namespace; it coordinates zl4 runs only and fences nothing else.
+_Avoid_: lock, lease, port ownership (for exclusion of other programs)

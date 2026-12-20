@@ -63,6 +63,49 @@ kernel is new enough. A start checks the kernel (*Kernel requirements*), binds,
 and reports what it got (`N/N workers running`); a port another program holds
 fails there, with exit status 1.
 
+Before its first bind, a start claims every transport and port it will bind
+(`src/claim.zig`), all of them or none. Without that, a second zl4 run on a
+serving run's port would join its `SO_REUSEPORT` groups, as any socket of the
+same user may, and take part of its traffic the moment it bound. A claim is an
+abstract Unix socket named `zl4/endpoint/<tcp|udp>/<port>`, so it lives in the
+network namespace like the port and is freed when the run exits, crash
+included. One run owns a port across every address: a second run naming
+`0.0.0.0`, `[::]`, a mapped, `%scope` or merely different address of that port
+is refused too, with exit status 1, a line naming its endpoint, the port and
+the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
+port, is another claim. A freed claim does not prove the old sockets have
+left the kernel, so a start also checks that a plain bind of each endpoint is
+not refused with `ADDRINUSE`, and refuses if a socket is still bound there. To
+replace a run, stop it, see it exit, and start the new one; there is no
+overlapping handover.
+
+The claim coordinates zl4 runs and nothing else. It does not stop another
+program binding the port: one of the same user can still join zl4's group
+after zl4 has bound, and any program can occupy a claim's name. It means
+nothing across hosts or network namespaces. Where the port must be exclusive,
+the deployment has to enforce it: a dedicated network namespace, a separate
+user, or a firewall.
+
+Tagged releases are x86_64-linux archives on the repository's GitHub releases;
+[`docs/releases/`](docs/releases/) has each version's notes and how a release
+is cut.
+
+`zig build test` runs the unit tests. The relay's own (`relay:` in `src/tcp.zig`)
+build their worker through `init`, feed it completions, and read back the entries
+it queues on its ring and the buffers it gives back (`src/test_worker.zig`). They
+run in every build, with or without evidence capture.
+
+While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
+the eight Linux test artifacts compiled in Debug and rebuilds on each save. Those are
+the proxy's six build variants, the benchmark's and the attempt store's. After a
+one-file edit, the artifact that changed recompiled in 13–22 ms, against about a
+second for a fresh build. It only compiles, so it also works on a non-Linux host;
+running the tests needs Linux.
+
+The portable evidence roots (recorder, request evidence, payload, manifest, analyzer)
+are not in that step. `zig build test-evidence` builds and runs them on any host, and
+adding `--watch` repeats that on each save.
+
 ### Cells and resource receipts
 
 A **cell** groups listeners the operator allows to interfere with each other,
@@ -132,26 +175,6 @@ The resources are reported on three lines, kept separate:
   `udp_sessions_at_most` (one descriptor and one source port each). A warning
   follows when one of these is below the slots `max_conns` asked for. Other
   programs can still take the source ports, so none is reserved.
-
-Tagged releases are x86_64-linux archives on the repository's GitHub releases;
-[`docs/releases/`](docs/releases/) has each version's notes and how a release
-is cut.
-
-`zig build test` runs the unit tests. The relay's own (`relay:` in `src/tcp.zig`)
-build their worker through `init`, feed it completions, and read back the entries
-it queues on its ring and the buffers it gives back (`src/test_worker.zig`). They
-run in every build, with or without evidence capture.
-
-While editing, `zig build test-compile -Dtarget=x86_64-linux -fincremental --watch` keeps
-the eight Linux test artifacts compiled in Debug and rebuilds on each save. Those are
-the proxy's six build variants, the benchmark's and the attempt store's. After a
-one-file edit, the artifact that changed recompiled in 13–22 ms, against about a
-second for a fresh build. It only compiles, so it also works on a non-Linux host;
-running the tests needs Linux.
-
-The portable evidence roots (recorder, request evidence, payload, manifest, analyzer)
-are not in that step. `zig build test-evidence` builds and runs them on any host, and
-adding `--watch` repeats that on each save.
 
 ---
 
@@ -470,7 +493,7 @@ zl4 must allow `signalfd4`.
 | Status | Meaning | A supervisor should |
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
-| 1 | The start was refused (kernel, io_uring policy, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
+| 1 | The start was refused (kernel, io_uring policy, endpoint claim, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong. | not restart it |
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
@@ -923,6 +946,7 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 |---|---|
 | `src/main.zig` | CLI, auxiliaries, signals, the shutdown order |
 | `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
+| `src/claim.zig` | Endpoint claims taken before any public bind, and what they do not protect |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |

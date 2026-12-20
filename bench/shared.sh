@@ -16,6 +16,9 @@
 #                                        group on one port.
 #   reuseport  W zl4s, 1 worker each,    NO shared userspace state; still one
 #              all on port 8400.         reuseport group on one port.
+#              Since #175 a zl4 run claims its ports before binding, so
+#              runs 2..W of this case are refused: it needs a binary from
+#              before that change.
 #   ports      W zl4s, 1 worker each,    NO shared userspace state, NO shared
 #              on ports 8400..8400+W-1.  group. Generator i talks only to
 #                                        worker i — a fixed, dedicated pair.
