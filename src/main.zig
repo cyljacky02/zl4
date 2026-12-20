@@ -13,6 +13,7 @@ const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
+const control = @import("control.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
@@ -212,8 +213,9 @@ fn summarise(run_plan: plan.Plan) void {
 
 /// What a start got, beside what the workers report: the descriptor limit
 /// and table, and the namespace's automatic port range, before auxiliaries.
-fn acquired(got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64) plan.Acquired {
     return .{
+        .control_slots = control_slots,
         .workers_running = got.running,
         .tcp_slots = got.tcp_slots,
         .udp_slots = got.udp_slots,
@@ -299,6 +301,14 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
+    // --- control capacity (#171) ---------------------------------------
+    // The check slots funded cells declared, planned here and acquired
+    // below, once the plan's own ports are bound.
+    var held_control = control.Control.init(gpa, cfg) catch |e| {
+        inherited.release();
+        return e;
+    };
+    defer held_control.close();
     const cells = try listenerCells(gpa, run_plan);
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
@@ -313,7 +323,21 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         inherited.release();
         return e;
     };
-    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile));
+    // The stats endpoint is bound here too, before any slot: the plan's
+    // listeners and stats port go first, so a slot's bind(0) cannot take one
+    // of them. A stats port another socket holds disables the endpoint, as
+    // it always did.
+    var stats_server = metrics.Server{
+        .reg = undefined,
+        .addr = cfg.stats orelse .{},
+        .stop = &g_stop,
+    };
+    if (cfg.stats != null) stats_server.bind();
+    // Held from here to the stop: no worker serves yet, so Data has not
+    // taken what is free. What cannot be held now is said, and the checker
+    // asks for it again.
+    held_control.acquire();
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held()));
     // Each worker took its own reference to every borrowed socket while it
     // was prepared, before staging; a staged worker holds that reference
     // until it is activated or abandoned. The run's own descriptors would otherwise keep a
@@ -322,7 +346,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
-    var checker = health.Checker{ .shared = &shared };
+    var checker = health.Checker{ .shared = &shared, .control = &held_control };
     const health_thread = std.Thread.spawn(
         .{ .stack_size = 256 * 1024 },
         health.Checker.run,
@@ -338,14 +362,15 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .groups = shared.groups,
         .budgets = &shared.budgets,
         .cell_names = cell_names,
+        .control = held_control.pools,
     };
-    var stats_server = metrics.Server{
-        .reg = &registry,
-        .addr = cfg.stats orelse .{},
-        .stop = &g_stop,
-    };
-    const stats_thread = if (cfg.stats != null)
-        std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch null
+    stats_server.reg = &registry;
+    const stats_thread = if (stats_server.fd >= 0)
+        std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch blk: {
+            sys.err("stats endpoint disabled: no thread to serve it", .{});
+            stats_server.close();
+            break :blk null;
+        }
     else
         null;
 
@@ -621,6 +646,7 @@ fn claimsAfterRaisingTheLimit() !void {
 comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
+    _ = @import("control.zig");
     _ = @import("budget.zig");
     _ = @import("claim.zig");
     _ = @import("inherit.zig");

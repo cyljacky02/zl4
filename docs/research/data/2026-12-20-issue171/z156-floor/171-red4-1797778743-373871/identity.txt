@@ -1,0 +1,11 @@
+2026-12-20T14:59:03Z
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+0.17.0
+be80341d10d0bba188351ab9ac14877c113101fa3afad44e15acc0d8f475a11d  /home/bread.guest/z167-lab/171-inputs/tree-red4.tgz
+12fdeea62ff1950ce524c1232e323b92bda1d2684e2989cbdf4d8995393924ac  /home/bread.guest/z167-lab/171-inputs/guest-run.sh
+commit=4ff5eab
+/dev/vda1        20G   16G  2.7G  86% /
+Mem:            2916         469        1357           2        1316        2447
+build_s=11
+d4a89229bc06ff1cb0da11fc002572e2f4a83f3798fd04e0dbbd263ee7c05be6  zig-out/bin/zl4

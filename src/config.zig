@@ -84,6 +84,12 @@ pub const Cell = struct {
     max_flows: ?u32 = null,
     /// Flows the cell asks to keep room for.
     min_flows: u32 = 0,
+    /// The cell's Control minimum (#171): health checks it keeps funded at
+    /// once, per address family its checks use. Each is a socket held from
+    /// the start, a descriptor and a TCP source port that only this cell's
+    /// checks use. 0 funds nothing: checks then take what is free, as
+    /// before. Needs `protect control`.
+    min_checks: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.
     max_buffers: ?u32 = null,
@@ -549,6 +555,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_flows")) {
             c.min_flows = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "min_checks")) {
+            c.min_checks = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
             c.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_buffers")) {

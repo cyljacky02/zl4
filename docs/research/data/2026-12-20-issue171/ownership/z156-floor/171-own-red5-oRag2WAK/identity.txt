@@ -1,0 +1,11 @@
+Sun Dec 20 16:17:56 UTC 2026
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+80f1eb608024aed68d19469f14cbb2def58bea61
+/home/bread.guest/z167-lab/171-own-red5-oRag2WAK
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        20G   17G  1.8G  91% /
+0.17.0
+594895107afe36241bf3d1595af1d370bec8730eae7ec621021caf8ce8064efd  input.tgz
+75d070ec7035801bef055b6f1d4a1a599c6676389d6139c57c61fb9a103430a8  /home/bread.guest/z167-lab/171-own-red5-oRag2WAK/zig-out/bin/zl4
+c64e7afdad03c6f9e4c0acd51a7ffaa6f11ec1941909002a0aa01021887057fc  test/wire/control_ownership.py

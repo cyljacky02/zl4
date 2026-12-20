@@ -1,0 +1,11 @@
+2026-12-20T16:16:25Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+0.17.0
+0aadead1320e3e4e5f207bdebf2271a75bb6e2b87b641d0b282ed852145429f7  /home/bread.guest/z167-lab/171-inputs/tree-lr-final.tgz
+03b746a719205798fb617206c69ff7cff545be8c406a1639029e0bdbb5033fa9  /home/bread.guest/z167-lab/171-inputs/guest-run.sh
+commit=05ae888
+/dev/vda1        19G   14G  5.2G  72% /
+Mem:            2892         651        1507           2         981        2241
+build_s=14
+2232d797bbabc1a5ad4a63f1f7f25f340060b34fc3f7b12a9125e58ae541ec1d  zig-out/bin/zl4

@@ -1,0 +1,2 @@
+[error] listen tcp [0:0:0:0:0:0:0:0]:21000 (line 13) requires IPv4 and IPv6, but inherited descriptor 4 has IPV6_V6ONLY on: pass a dual-stack listener
+[error] the inherited sockets were left as they were: nothing was bound, shut down or changed

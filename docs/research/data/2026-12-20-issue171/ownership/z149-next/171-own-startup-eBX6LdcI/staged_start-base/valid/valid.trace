@@ -1,0 +1,342 @@
+387312 00:39:26.346454 close(3)         = 0
+387312 00:39:26.346943 close(3)         = 0
+387312 00:39:26.347520 close(3)         = 0
+387312 00:39:26.348211 close(3)         = 0
+387312 00:39:26.348612 close(3)         = 0
+387312 00:39:26.348848 close(3)         = 0
+387312 00:39:26.349003 close(3)         = 0
+387312 00:39:26.349282 close(3)         = 0
+387312 00:39:26.349519 close(3)         = 0
+387312 00:39:26.349714 close(3)         = 0
+387312 00:39:26.349906 close(3)         = 0
+387312 00:39:26.350116 close(3)         = 0
+387312 00:39:26.350270 close(3)         = 0
+387312 00:39:26.350435 close(3)         = 0
+387312 00:39:26.350628 close(3)         = 0
+387312 00:39:26.350833 close(3)         = 0
+387312 00:39:26.351032 close(3)         = 0
+387312 00:39:26.351256 close(3)         = 0
+387312 00:39:26.351465 close(3)         = 0
+387312 00:39:26.351864 close(3)         = 0
+387312 00:39:26.352123 close(3)         = 0
+387312 00:39:26.352752 close(3)         = 0
+387312 00:39:26.353302 close(3)         = 0
+387312 00:39:26.353551 bind(3, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/tcp/21000"}, 25) = 0
+387312 00:39:26.354181 bind(4, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/udp/21000"}, 25) = 0
+387312 00:39:26.354223 setsockopt(5, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+387312 00:39:26.354238 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.354270 close(5)         = 0
+387312 00:39:26.354289 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.354307 close(5)         = 0
+387312 00:39:26.354714 close(8319)      = 0
+387312 00:39:26.354772 close(5)         = 0
+387312 00:39:26.355561 setsockopt(7, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+387312 00:39:26.355632 setsockopt(7, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+387312 00:39:26.355697 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387312 00:39:26.355713 bind(7, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.355731 listen(7, 8192)  = 0
+387312 00:39:26.355749 setsockopt(8, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+387312 00:39:26.355776 setsockopt(8, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+387312 00:39:26.355820 bind(8, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.356023 clone(child_stack=0xfa0a88b54ff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[387315], tls=0xfa0a88b55018, child_tidptr=0xfa0a88b95040) = 387315
+387312 00:39:26.356123 setsockopt(10, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+387312 00:39:26.356228 setsockopt(10, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+387312 00:39:26.356318 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387312 00:39:26.356365 bind(10, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.356417 listen(10, 8192) = 0
+387312 00:39:26.356573 setsockopt(11, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+387312 00:39:26.356663 setsockopt(11, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+387312 00:39:26.356758 bind(11, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+387312 00:39:26.356944 clone(child_stack=0xfa0a88a8fff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[387569], tls=0xfa0a88a90018, child_tidptr=0xfa0a88ad0040) = 387569 (DELAYED)
+387312 00:39:27.863651 close(14)        = 0
+387312 00:39:27.863801 close(14)        = 0
+387312 00:39:27.864027 clone(child_stack=0xfa0a85dbeff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[387572], tls=0xfa0a85dbf018, child_tidptr=0xfa0a85dff040) = 387572
+387569 00:39:27.865776 setsockopt(142, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.865792 setsockopt(141, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.865801 <... setsockopt resumed>) = 0
+387315 00:39:27.865812 <... setsockopt resumed>) = 0
+387569 00:39:27.865909 setsockopt(143, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.865923 setsockopt(144, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.865938 <... setsockopt resumed>) = 0
+387315 00:39:27.865955 <... setsockopt resumed>) = 0
+387569 00:39:27.866031 setsockopt(145, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.866122 setsockopt(146, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.866141 setsockopt(147, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.866162 <... setsockopt resumed>) = 0
+387569 00:39:27.866184 <... setsockopt resumed>) = 0
+387569 00:39:27.866258 setsockopt(149, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.866271 setsockopt(148, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.866283 <... setsockopt resumed>) = 0
+387315 00:39:27.866314 <... setsockopt resumed>) = 0
+387569 00:39:27.866383 setsockopt(150, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.866421 setsockopt(151, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.866517 setsockopt(152, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.866559 setsockopt(153, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.866672 setsockopt(154, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.866765 setsockopt(155, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.866857 setsockopt(156, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.866967 setsockopt(157, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.867060 setsockopt(158, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.867161 setsockopt(159, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.867256 setsockopt(160, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.867352 setsockopt(161, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.867442 setsockopt(162, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.867526 setsockopt(163, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.867625 setsockopt(164, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.867732 setsockopt(165, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.867825 setsockopt(166, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.867934 setsockopt(167, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.868009 setsockopt(168, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.868133 setsockopt(169, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.868196 setsockopt(170, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.868284 setsockopt(171, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.868335 setsockopt(172, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.868345 <... setsockopt resumed>) = 0
+387569 00:39:27.868391 <... setsockopt resumed>) = 0
+387315 00:39:27.868522 setsockopt(173, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.868538 setsockopt(174, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.868585 <... setsockopt resumed>) = 0
+387569 00:39:27.868662 setsockopt(175, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.868739 setsockopt(176, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.868775 setsockopt(177, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.868792 <... setsockopt resumed>) = 0
+387569 00:39:27.868810 <... setsockopt resumed>) = 0
+387315 00:39:27.868890 setsockopt(178, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.868910 setsockopt(179, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.868956 <... setsockopt resumed>) = 0
+387569 00:39:27.869037 setsockopt(180, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.869123 setsockopt(181, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.869163 setsockopt(182, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.869172 <... setsockopt resumed>) = 0
+387569 00:39:27.869188 <... setsockopt resumed>) = 0
+387569 00:39:27.869291 setsockopt(184, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.869310 setsockopt(183, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.869331 <... setsockopt resumed>) = 0
+387315 00:39:27.869350 <... setsockopt resumed>) = 0
+387569 00:39:27.869434 setsockopt(185, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.869453 setsockopt(186, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.869469 <... setsockopt resumed>) = 0
+387315 00:39:27.869486 <... setsockopt resumed>) = 0
+387569 00:39:27.869553 setsockopt(187, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.869606 setsockopt(188, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.869673 setsockopt(189, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.869725 setsockopt(190, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.869786 setsockopt(191, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.869899 setsockopt(192, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.869922 setsockopt(193, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.869933 <... setsockopt resumed>) = 0
+387569 00:39:27.869943 <... setsockopt resumed>) = 0
+387569 00:39:27.870024 setsockopt(194, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.870037 setsockopt(195, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870065 <... setsockopt resumed>) = 0
+387569 00:39:27.870138 setsockopt(196, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870166 setsockopt(197, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870255 setsockopt(198, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870289 setsockopt(199, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870391 setsockopt(200, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870431 setsockopt(201, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870508 setsockopt(202, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870555 setsockopt(203, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870611 setsockopt(204, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870669 setsockopt(205, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.870724 setsockopt(206, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.870796 setsockopt(207, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.870836 setsockopt(208, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.870845 <... setsockopt resumed>) = 0
+387569 00:39:27.870866 <... setsockopt resumed>) = 0
+387569 00:39:27.870932 setsockopt(210, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.870941 setsockopt(209, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.870958 <... setsockopt resumed>) = 0
+387315 00:39:27.870984 <... setsockopt resumed>) = 0
+387569 00:39:27.871031 setsockopt(211, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.871104 setsockopt(212, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871132 setsockopt(213, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.871140 <... setsockopt resumed>) = 0
+387569 00:39:27.871172 <... setsockopt resumed>) = 0
+387569 00:39:27.871228 setsockopt(214, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.871236 setsockopt(215, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871253 <... setsockopt resumed>) = 0
+387315 00:39:27.871271 <... setsockopt resumed>) = 0
+387315 00:39:27.871335 setsockopt(217, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871345 setsockopt(216, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.871352 <... setsockopt resumed>) = 0
+387569 00:39:27.871367 <... setsockopt resumed>) = 0
+387569 00:39:27.871440 setsockopt(218, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.871450 setsockopt(219, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871480 <... setsockopt resumed>) = 0
+387315 00:39:27.871487 <... setsockopt resumed>) = 0
+387569 00:39:27.871556 setsockopt(221, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.871565 setsockopt(220, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871594 <... setsockopt resumed>) = 0
+387315 00:39:27.871601 <... setsockopt resumed>) = 0
+387569 00:39:27.871667 setsockopt(222, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.871707 setsockopt(223, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.871774 setsockopt(224, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.871833 setsockopt(225, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.871879 setsockopt(226, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.871965 setsockopt(227, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.871978 setsockopt(228, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.872015 <... setsockopt resumed>) = 0
+387569 00:39:27.872091 setsockopt(229, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.872134 setsockopt(230, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.872208 setsockopt(231, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.872217 setsockopt(232, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.872249 <... setsockopt resumed>) = 0
+387315 00:39:27.872257 <... setsockopt resumed>) = 0
+387569 00:39:27.872342 setsockopt(233, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.872389 setsockopt(234, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.872525 setsockopt(235, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.872572 setsockopt(236, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.872683 setsockopt(237, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.872758 setsockopt(238, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.872780 setsockopt(239, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.872788 <... setsockopt resumed>) = 0
+387569 00:39:27.872810 <... setsockopt resumed>) = 0
+387569 00:39:27.872879 setsockopt(241, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387315 00:39:27.872892 setsockopt(240, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.872904 <... setsockopt resumed>) = 0
+387315 00:39:27.872913 <... setsockopt resumed>) = 0
+387569 00:39:27.872964 setsockopt(242, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873011 setsockopt(243, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873097 setsockopt(244, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873142 setsockopt(245, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873196 setsockopt(246, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873266 setsockopt(247, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873325 setsockopt(248, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873384 setsockopt(249, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+387569 00:39:27.873417 setsockopt(250, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873443 <... setsockopt resumed>) = 0
+387569 00:39:27.873501 setsockopt(251, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873536 setsockopt(252, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873603 setsockopt(253, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873674 setsockopt(254, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873731 setsockopt(255, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873765 setsockopt(256, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873832 setsockopt(257, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.873904 setsockopt(258, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.873958 setsockopt(259, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874010 setsockopt(260, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.874071 setsockopt(261, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874105 setsockopt(262, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874225 setsockopt(264, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874352 setsockopt(266, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874479 setsockopt(268, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874581 setsockopt(271, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.874706 setsockopt(273, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.887169 setsockopt(147, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.887336 setsockopt(149, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.895168 setsockopt(52, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.907461 setsockopt(16, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.916047 setsockopt(17, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.926280 setsockopt(17, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.936855 setsockopt(19, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.947146 setsockopt(19, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.957743 setsockopt(21, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.968088 setsockopt(21, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.978722 setsockopt(21, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:27.988825 setsockopt(21, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:27.999711 setsockopt(25, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.009616 setsockopt(25, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.020549 setsockopt(25, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.030930 setsockopt(25, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.041577 setsockopt(29, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.051884 setsockopt(30, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.062147 setsockopt(30, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.072654 setsockopt(32, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.083113 setsockopt(32, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.093696 setsockopt(34, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.104194 setsockopt(35, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.114781 setsockopt(37, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.124932 setsockopt(38, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.135318 setsockopt(48, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.145730 setsockopt(48, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.156488 setsockopt(48, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.166861 setsockopt(48, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.177338 setsockopt(53, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.187852 setsockopt(53, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.198550 setsockopt(56, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.208828 setsockopt(57, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.219066 setsockopt(57, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.229592 setsockopt(57, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.239846 setsockopt(57, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.250368 setsockopt(61, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.260674 setsockopt(61, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.271111 setsockopt(61, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.281665 setsockopt(64, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.291963 setsockopt(64, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.302762 setsockopt(66, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.313013 setsockopt(67, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.323515 setsockopt(67, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.334379 setsockopt(69, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.344835 setsockopt(70, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.355234 setsockopt(70, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.365735 setsockopt(72, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.376083 setsockopt(73, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.386379 setsockopt(73, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.396757 setsockopt(73, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.407332 setsockopt(76, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.417821 setsockopt(76, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.428360 setsockopt(78, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.438875 setsockopt(78, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.449396 setsockopt(80, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.459693 setsockopt(80, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.470276 setsockopt(80, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.480685 setsockopt(80, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.491161 setsockopt(84, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.502004 setsockopt(85, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.512309 setsockopt(86, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.522670 setsockopt(86, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.533275 setsockopt(86, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.543846 setsockopt(89, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.554259 setsockopt(89, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.564764 setsockopt(89, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.575392 setsockopt(92, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.585717 setsockopt(92, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.596785 setsockopt(93, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.607251 setsockopt(94, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.617486 setsockopt(95, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.627734 setsockopt(95, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.638242 setsockopt(97, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.648724 setsockopt(98, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.659685 setsockopt(98, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.670770 setsockopt(100, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.681085 setsockopt(101, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.691557 setsockopt(101, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.703797 setsockopt(101, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.714285 setsockopt(104, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.724582 setsockopt(104, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.734984 setsockopt(104, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.748996 setsockopt(107, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.759296 setsockopt(107, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.769686 setsockopt(107, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.780159 setsockopt(110, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:28.790698 setsockopt(111, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.800959 setsockopt(111, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.811389 setsockopt(111, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.821685 setsockopt(111, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.832132 setsockopt(111, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.843049 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.853304 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:28.863638 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.361849 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:31.363344 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.364631 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:31.365848 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387569 00:39:31.367416 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.368568 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.369636 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.370795 setsockopt(116, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+387315 00:39:31.372212 close(7)         = 0
+387569 00:39:31.372269 close(10)        = 0
+387315 00:39:31.372400 close(8 <unfinished ...>
+387569 00:39:31.372427 close(11 <unfinished ...>
+387315 00:39:31.372434 <... close resumed>) = 0
+387569 00:39:31.372453 <... close resumed>) = 0
+387569 00:39:31.379571 close(13)        = 0
+387315 00:39:31.381955 close(12)        = 0
+387312 00:39:31.382262 close(6)         = 0
+387312 00:39:31.382311 close(9)         = 0
+387312 00:39:31.390271 close(5)         = 0
+387312 00:39:31.390319 close(3)         = 0
+387312 00:39:31.390383 close(4)         = 0
+387312 00:39:31.390577 exit_group(0)    = ?
