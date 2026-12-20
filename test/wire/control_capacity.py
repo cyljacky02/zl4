@@ -313,14 +313,17 @@ def control_of(series):
     return c
 
 
+HARD = [None]
+
+
 def scrape_full(limit):
     """A scrape while UDP data holds every descriptor: the stats thread gets
     one more for the scrape's connection, and the limit is put back."""
-    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit + 1, limit + 1))
+    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit + 1, HARD[0]))
     try:
         return scrape()
     finally:
-        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, limit))
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, HARD[0]))
 
 
 def refused(series, reason):
@@ -346,15 +349,22 @@ def sockets_of_zl4():
 
 
 def tcp_bound_by(inodes):
-    """Local TCP ports in the automatic range bound by those sockets, from
-    /proc/net/tcp (the namespace's table), and their states."""
+    """Local TCP ports in the automatic range held by those sockets, and
+    their states, from the namespace's sock_diag: connected or pending ones
+    (`ss -tan`) and bound but unconnected ones (`ss -tanB`, Linux 6.6)."""
     rows = []
-    for ln in Path('/proc/net/tcp').read_text().splitlines()[1:]:
-        f = ln.split()
-        port = int(f[1].split(':')[1], 16)
-        if f[9] in inodes and LO <= port <= HI:
-            rows.append((port, f[3]))
-    return sorted(rows)
+    for flags in ('-tanHe', '-tanBHe'):
+        out = sp.run(['ss', flags], capture_output=True, text=True, timeout=5).stdout
+        for ln in out.splitlines():
+            f = ln.split()
+            ino = re.search(r'ino:(\d+)', ln)
+            if len(f) < 4 or not ino or ino.group(1) not in inodes:
+                continue
+            local = f[3] if flags == '-tanHe' else f[2]
+            port = int(local.rsplit(':', 1)[1])
+            if LO <= port <= HI:
+                rows.append((port, f[0] if flags == '-tanHe' else 'BOUND'))
+    return sorted(set(rows))
 
 
 def data_flow(i, tag, bound=1.0):
@@ -534,7 +544,9 @@ def scenario_saturate():
     limit = n0 + 8
     r0 = refused(scrape(), 'descriptors')
     u0 = {k: evidence_of(scrape(), k)['unissued'].get('descriptor', 0) for k in 'AB'}
-    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, limit))
+    # The soft limit only: raising a hard limit again would need privilege.
+    HARD[0] = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)[1]
+    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, HARD[0]))
     i = 1
     while i < 40 and nfd() < limit:
         c = outside(socket.SOCK_DGRAM, CLIENT_BASE + i)
