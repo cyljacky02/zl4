@@ -13,7 +13,8 @@
 # occurrence of each test the lane's kernel line must skip (LANE_KERNEL=
 # 6.12.115 is on line 6.12). Exits nonzero, after an ::error:: line per
 # problem, on any other skip, on an expected skip that did not happen, on an
-# allowance no suite ran, on a test whose result was not recognised, and on
+# allowance no suite ran, on a test whose result was not recognised, on a
+# test that reported FAIL or LEAK whatever its suite's exit status, and on
 # totals that differ from All suites'.
 #
 #   bash .github/account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]
@@ -279,10 +280,16 @@ check_skips() {
     echo "::error::run directly, the suites ran $ran tests and skipped $lane_skipped; in All suites, $tests and $skipped"
     status=1
   fi
-  while IFS=$'\t' read -r binary test _; do
-    echo "::error::no recognised result on $kernel: $test ($binary)"
+  # Every result is OK, SKIP or a failure, whatever the suite's exit status:
+  # a suite that exits 0 after a FAIL or a LEAK fails the lane too (#192).
+  while IFS=$'\t' read -r binary test result; do
+    case $result in
+      FAIL) echo "::error::failed on $kernel: $test ($binary)" ;;
+      LEAK) echo "::error::leaked on $kernel: $test ($binary)" ;;
+      *) echo "::error::no recognised result on $kernel: $test ($binary)" ;;
+    esac
     status=1
-  done < <(awk -F'\t' '$3 == "?"' "$dir/results.tsv")
+  done < <(awk -F'\t' '$3 != "OK" && $3 != "SKIP"' "$dir/results.tsv")
   comm -23 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-unexpected.tsv"
   comm -13 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-missing.tsv"
   while IFS=$'\t' read -r binary test; do
