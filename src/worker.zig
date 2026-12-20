@@ -1006,12 +1006,47 @@ pub const Worker = struct {
     }
 
     fn waitForCompletions(self: *Worker) !u32 {
-        if (self.mayWait()) return self.ring.submit_and_wait(1);
+        if (self.mayWait()) {
+            if (self.draining) return self.submitAndWaitUntil(self.drainWakeAt());
+            return self.ring.submit_and_wait(1);
+        }
         const submitted = try self.ring.submit();
         // Control recovery must keep making progress without spinning while
         // the kernel still refuses; the next lap also observes shared stop.
         sys.sleepMs(1);
         return submitted;
+    }
+
+    /// When a draining worker must act whether or not anything completes:
+    /// its drain deadline while that is ahead, and its abandonment bound.
+    /// The tick is only a cadence, and may be longer than the grace.
+    fn drainWakeAt(self: *const Worker) u64 {
+        const now = sys.nowMs();
+        if (self.drain_deadline > now and self.drain_deadline < self.abandon_at) return self.drain_deadline;
+        return self.abandon_at;
+    }
+
+    /// `submit_and_wait(1)`, but the wait ends by `at_ms` (a relative timeout
+    /// passed with the enter, IORING_ENTER_EXT_ARG, Linux 5.11): no entry is
+    /// queued for it, so nothing new is left for the kernel to complete.
+    fn submitAndWaitUntil(self: *Worker, at_ms: u64) !u32 {
+        const now = sys.nowMs();
+        const ms = if (at_ms > now) at_ms - now else 0;
+        var ts = linux.kernel_timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+        var arg = linux.io_uring_getevents_arg{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = @intFromPtr(&ts) };
+        const submitted = self.ring.flush_sq();
+        var flags: u32 = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
+        _ = self.ring.sq_ring_needs_enter(&flags);
+        const rc = linux.syscall6(.io_uring_enter, @as(u32, @bitCast(self.ring.fd)), submitted, 1, flags, @intFromPtr(&arg), @sizeOf(linux.io_uring_getevents_arg));
+        return switch (linux.errno(rc)) {
+            .SUCCESS => @intCast(rc),
+            // The bound passed with nothing completed (and nothing submitted).
+            .TIME => 0,
+            .INTR => error.SignalInterrupt,
+            .BUSY => error.CompletionQueueOvercommitted,
+            .AGAIN => error.SystemResources,
+            else => |e| posix.unexpectedErrno(e),
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -1195,6 +1230,10 @@ pub const Worker = struct {
             });
             return .abandoned;
         }
+        // On the lap that reaches it, whatever the tick: a tick longer than
+        // the grace would otherwise close the survivors on the lap that gives
+        // up on them.
+        if (self.now >= self.drain_deadline) self.forceClose();
         if (self.conns.live != 0 or self.sessions.live != 0) return .busy;
         if (self.wake_armed or self.control_inflight != 0) return .busy;
         for (self.listeners) |*l| if (l.arm.inFlight()) return .busy;
