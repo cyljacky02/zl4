@@ -25,7 +25,9 @@ Scenarios (every one prints one JSON row; see `verdict`):
            age and aggregate forwarded work.
   zero     FREE = 0. B's burst must not progress and must not cost the worker
            more than a bounded number of loop turns (no futile resubmission);
-           after relief every request must arrive (recovery).
+           after relief every request must arrive (recovery). With more
+           than one waiter, queue all listeners together behind zero credit;
+           require evidence of a park and a socket backlog for each.
   nopress  No pressure at all: the harness negative control.
 
 Exit status: 0 requirement met, 1 requirement violated with valid
@@ -58,7 +60,7 @@ ap.add_argument('--paced', action='store_true')
 ap.add_argument('--burst', choices=('live', 'stop'), default='live',
                 help='stop: SIGSTOP the proxy while a burst is sent, so it arrives as one batch')
 ap.add_argument('--first', choices=('short', 'long'), default='short')
-ap.add_argument('--waiters', type=int, default=1, help='short listeners in fair')
+ap.add_argument('--waiters', type=int, default=1, help='short listeners in fair or zero')
 ap.add_argument('--stream', action='store_true', help='fair: the long listener gets a steady stream for the whole window')
 ap.add_argument('--rate', type=float, default=1000, help='--stream periods per second')
 ap.add_argument('--batch', type=int, default=1, help='--stream requests sent back to back each period')
@@ -151,7 +153,11 @@ os.setns(parent)
 
 # Listeners after A: the quiet ones (B, or the fair scenario's short ones and
 # the long one), then a control port C that never competes.
-if args.scenario == 'fair':
+bulk = args.scenario == 'zero' and args.waiters > 1
+if bulk:
+    names = [f'B{i}' for i in range(args.waiters)]
+    sizes = {n: 1 for n in names}
+elif args.scenario == 'fair':
     names = [f'short{i}' for i in range(args.waiters)] + ['long']
     sizes = {n: (150 if n == 'long' else 6) for n in names}
 else:
@@ -177,10 +183,11 @@ for n in names_all:
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
            driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-           version=sp.run([binary, '-V'], capture_output=True, text=True).stdout.strip(),
+           version=sp.run([binary, '-V'], capture_output=True, text=True, check=True,
+                          user=uid, group=gid, extra_groups=[]).stdout.strip(),
            scenario=args.scenario, geometry=args.geometry, count=count, free=free, tick=args.tick,
            paced=args.paced, burst=args.burst, first=args.first if args.scenario == 'fair' else None,
-           waiters=args.waiters if args.scenario == 'fair' else None, stream=args.stream, rate=args.rate if args.stream else None, batch=args.batch if args.stream else None, window_s=args.window, label=args.label)
+           waiters=args.waiters if args.scenario == 'fair' or bulk else None, stream=args.stream, rate=args.rate if args.stream else None, batch=args.batch if args.stream else None, window_s=args.window, label=args.label)
 
 with tempfile.TemporaryDirectory() as root:
     cfg, log = Path(root) / 'cfg', Path(root) / 'log'
@@ -320,6 +327,14 @@ with tempfile.TemporaryDirectory() as root:
                 # Whether it still waited when the next one sent: with turns a
                 # short queue may finish first, and then it never competed.
                 row.setdefault('waiting_at_handoff', {})[n] = queued(port[n])[0] > 0
+        elif bulk:
+            if args.burst != 'stop' or args.paced:
+                invalid('many-waiter zero requires --burst stop without pacing')
+            p.send_signal(signal.SIGSTOP)
+            assert os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1])
+            for n in names:
+                send_one(n, 0)
+            p.send_signal(signal.SIGCONT)
         else:
             send_all('B')
         if args.stream:
@@ -358,9 +373,17 @@ with tempfile.TemporaryDirectory() as root:
         row['aggregate_before_relief'] = sum(len(pre[n]) for n in names)
 
         # --- relief: remove A's pressure, send nothing more to the quiet side
+        if bulk:
+            # C is the additional blocked control sent just above.
+            if row['delta']['buf_exhausted'] < len(names) + 1 or any(not b for b, _ in backlog.values()):
+                invalid(f'not all listeners parked: {row["delta"]} {backlog}')
+            row['relief_start_ms'] = rel(time.time_ns())
         if args.scenario != 'nopress':
             cmd('tc qdisc del dev slow root')
         drain(time.monotonic() + 3, lambda: all(len(got[n]) == sizes[n] for n in names))
+        if bulk:
+            row['recovery_ms'] = {n: round(got[n][0] - row['relief_start_ms'], 3) if got[n] else None
+                                  for n in names}
         row['after_relief'] = {n: len(got[n]) for n in names}
         final = metrics()
         row['final'] = {k: final[k] for k in ('bufs_held', 'udp_dropped', 'io_errors', 'sq_full', 'cq_overflow',
@@ -391,6 +414,8 @@ with tempfile.TemporaryDirectory() as root:
                 if len(pre[n]) != sizes[n]:
                     bad.append(f'{n}: {len(pre[n])}/{sizes[n]} before relief with {free} free buffers')
         if args.scenario == 'zero':
+            if bulk and any(t is None or not 0 <= t <= 1000 for t in row['recovery_ms'].values()):
+                bad.append('not every queued listener recovered within 1 s of starting relief')
             if row['aggregate_before_relief']:
                 bad.append('progress at zero credit')
             # Each scrape is one accept and its relay; a futile resubmission
