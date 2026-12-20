@@ -62,12 +62,32 @@ pub const UdpRefusals = struct {
     counts: [@typeInfo(UdpRefusal).@"enum".field_names.len]Counter = @splat(.{}),
 
     pub inline fn inc(self: *UdpRefusals, reason: UdpRefusal) void {
-        self.counts[@intFromEnum(reason)].inc();
+        self.counts[@backingInt(reason)].inc();
     }
     pub inline fn get(self: *const UdpRefusals, reason: UdpRefusal) u64 {
-        return self.counts[@intFromEnum(reason)].get();
+        return self.counts[@backingInt(reason)].get();
     }
 };
+
+/// Per-direction datagrams. Only a received datagram can be rejected; a
+/// parked receive has not taken a datagram yet. Admission is broken down
+/// further by UdpRefusal, not counted again as separate losses.
+pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission };
+
+pub const UdpWork = struct {
+    received: Counter = .{},
+    rejected: [std.enums.values(UdpRejection).len]Counter = @splat(.{}),
+    // No pre-queue waiters in the current relay: it sheds on refusal.
+    deferred: Gauge = .{},
+    pending: Gauge = .{},
+    local_completed: Counter = .{},
+
+    pub inline fn reject(self: *UdpWork, reason: UdpRejection) void {
+        self.rejected[@backingInt(reason)].inc();
+    }
+};
+
+pub const UdpDirection = enum { up, down };
 
 pub const Gauge = struct {
     raw: i64 = 0,
@@ -161,6 +181,7 @@ pub const Stats = struct {
     /// New UDP flows refused before a session existed, by bounded reason
     /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.
     udp_flows_refused: UdpRefusals = .{},
+    udp_work: [2]UdpWork = @splat(.{}),
     udp_packets_up: Counter = .{},
     udp_packets_down: Counter = .{},
     udp_dropped: Counter = .{},
@@ -314,12 +335,13 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 43 scalar counter/gauge fields, the histogram's 18 counter words and
-    // the 8 refusal reasons — this pad excluded — occupy 552 bytes, and the
-    // evidence-only slot-use mask 8 more when compiled in. The count is by hand because the struct
-    // cannot introspect itself mid-definition; the size tests below are the
-    // guard against a missed update.
-    _pad: [(64 - ((69 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    // 69 existing words plus the two directional ledgers. Keep both
+    // builds on whole cache lines; the size tests below guard the count.
+    _pad: [(64 - ((69 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+
+    pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
+        return &self.udp_work[@backingInt(direction)];
+    }
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
@@ -463,6 +485,29 @@ fn refusalTotal(reg: *const Registry, reason: UdpRefusal) u128 {
     return total;
 }
 
+/// The live endpoint and shutdown record must expose exactly the same ledger.
+fn emitUdpWork(reg: *const Registry, out: *ZcSendSizeOutput) bool {
+    inline for (@typeInfo(UdpWork).@"struct".field_names) |name| {
+        const T = @FieldType(UdpWork, name);
+        const kind = if (T == Gauge) "gauge" else "counter";
+        if (!out.line("# TYPE zl4_udp_{s} {s}", .{ name, kind })) return false;
+        for (std.enums.values(UdpDirection)) |dir| {
+            if (T == Counter or T == Gauge) {
+                var total: i128 = 0;
+                for (reg.workers) |*w| total += @field(w.udp(dir), name).get();
+                if (!out.line("zl4_udp_{s}{{direction=\"{s}\"}} {d}", .{ name, @tagName(dir), total })) return false;
+            } else {
+                for (std.enums.values(UdpRejection), 0..) |reason, i| {
+                    var total: u128 = 0;
+                    for (reg.workers) |*w| total += @field(w.udp(dir), name)[i].get();
+                    if (!out.line("zl4_udp_{s}{{direction=\"{s}\",reason=\"{s}\"}} {d}", .{ name, @tagName(dir), @tagName(reason), total })) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 /// Render the Prometheus text exposition into `buf`.
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
@@ -479,6 +524,9 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
+    var udp_out = ZcSendSizeOutput{ .buffer = .{ .buf = buf[n..] } };
+    if (!emitUdpWork(reg, &udp_out)) return buf[0..n];
+    n += udp_out.buffer.n;
     n += (std.mem.print(buf[n..], "# TYPE zl4_udp_flows_refused counter\n", .{}) catch return buf[0..n]).len;
     inline for (comptime std.enums.values(UdpRefusal)) |reason| {
         n += (std.mem.print(buf[n..], "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}\n", .{
@@ -524,6 +572,8 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
     }
     logZcSendSizeHistogramTo(reg, fd);
+    var udp_out = ZcSendSizeOutput{ .log = fd };
+    _ = emitUdpWork(reg, &udp_out);
     sys.infoTo(fd, "# TYPE zl4_udp_flows_refused counter", .{});
     inline for (comptime std.enums.values(UdpRefusal)) |reason| {
         sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
@@ -635,7 +685,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 576) @compileError("Stats is no longer nine cache lines");
+        if (@sizeOf(Stats) != 768) @compileError("Stats is no longer twelve cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
