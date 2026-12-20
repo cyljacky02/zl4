@@ -340,6 +340,42 @@ def run_scopes(exe, root):
                                  [f'[fe80:0:0:0:0:0:0:abcd%{i}]:{P}' for i in scopes])
 
 
+def run_cells_capacity(exe, root, health):
+    """Exercise full scrape cardinality without allocating 262144 sockets.
+
+    The current startup contract can serve with fewer workers than planned;
+    RLIMIT_NOFILE bounds the actual start, not the configured series count.
+    """
+    cname = 'c' * 64
+    addresses = [f'{L4}:{P + i}' for i in range(256)]
+    conf = ('workers 1024\naffinity off\n' + HEAD + f'stats {L4}:{STATS}\n' + cell(cname) +
+            ''.join(block('tcp', addr, [a], [f'cell {cname}'] + (['health on'] if health and i == 0 else []))
+                    for i, addr in enumerate(addresses)))
+    px = Proxy(exe, root, conf, nofile=640)
+    t_rc, _ = px.check()
+    px.launch()
+    end = time.monotonic() + 5
+    body = ''
+    while not body and px.p.poll() is None and time.monotonic() < end:
+        body = scrape(STATS)
+        if not body:
+            time.sleep(0.02)
+    listeners = listen_sockets(P)
+    rc = px.stop()
+    log = px.text()
+    acq, line = fields(log, 'resources acquired:')
+    samples = [ln for ln in body.splitlines() if ln.startswith('zl4_listener_cell{')]
+    workers = re.findall(r'^zl4_worker_conns_active\{worker="(\d+)"\} \d+$', body, re.M)
+    checks = dict(valid=t_rc == 0, clean_exit=rc == 0, stats_ready=bool(body),
+                  bounded_start=listeners == 1 and acq.get('workers') == '1/1024',
+                  cells=len(samples) == 256 and metric_cells(body) == {('tcp', addr): cname for addr in addresses},
+                  health=(f'zl4_listener_fail_open{{listener="tcp/{addresses[0]}"}} ' in body) == health,
+                  all_worker_series=sorted(map(int, workers)) == list(range(1024)))
+    return dict(kind='capacity', acquired=line, os_listeners=listeners, bytes=len(body),
+                cells=len(samples), workers=len(workers), last_line=body.splitlines()[-1:],
+                errors=pw.errors(log)[:3], checks=checks), checks
+
+
 def run_refuse(exe, root, name, text, needles, probes):
     # Every refused configuration names server A; record both transports.
     made = {('udp', A): pw.UdpBackend('A', A), ('tcp', A): pw.TcpBackend('A', A)}
@@ -575,7 +611,7 @@ def run_receipts_ports(exe, root):
                 checks=checks), checks
 
 
-CASES = (['cells_serve', 'default_cell', 'cells_scopes', 'cells_ephemeral'] + sorted(REFUSE) + sorted(OBJECTIVE) +
+CASES = (['cells_serve', 'default_cell', 'cells_scopes', 'cells_ephemeral', 'cells_capacity', 'cells_with_health'] + sorted(REFUSE) + sorted(OBJECTIVE) +
          ['receipts_slots', 'receipts_nofile', 'receipts_ports', 'receipts_blind', 'receipts_aux'])
 
 
@@ -607,6 +643,8 @@ def main():
                     'cell_policy_reported': ('dns_a', ['guarantee best_effort', 'overload refuse_new', 'recovery pinned']),
                     'default_reported': ('default', ['implicit']),
                 })
+            elif c in ('cells_capacity', 'cells_with_health'):
+                obs, checks = run_cells_capacity(exe, root, c == 'cells_with_health')
             elif c == 'cells_ephemeral':
                 obs, checks = run_listener_identity(exe, root, [f'{L4}:0'] * 2, [f'{L4}:0#1', f'{L4}:0#2'])
             elif c == 'cells_scopes':

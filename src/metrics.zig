@@ -392,10 +392,12 @@ pub const Registry = struct {
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
 
-    /// Bytes the exposition can need: the fixed series plus at most
-    /// `HEALTH_BYTES_PER_SERVER` for each health-checked server.
+    /// Reserve 32 KiB for aggregate series and TYPE lines, then size all
+    /// configuration-dependent families independently. A worker sample is
+    /// at most 60 bytes (four-digit id and signed 64-bit value); a cell
+    /// sample at most 181 (64 bytes each for listener and cell).
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 64 * 1024;
+        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
         for (self.groups) |*g| n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
         return n;
     }
@@ -408,7 +410,9 @@ pub const ListenerCell = struct {
     cell: []const u8,
 };
 
-/// Fourteen series of at most ~140 bytes each with 64-byte labels.
+/// Per checked backend, including its share of the listener's fail-open
+/// series. Even charging that line per server and using a 62-byte listener
+/// label, 58-byte backend and 20-digit counters takes under 2 KiB.
 const HEALTH_BYTES_PER_SERVER = 2048;
 
 const Field = struct {
@@ -793,7 +797,9 @@ pub const Server = struct {
                 sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
                 return;
             };
-            body = mapped;
+            // Do not rely on mapAnon's huge-page rounding to hide a
+            // short estimate of the exposition size.
+            body = mapped[0..want];
         }
         defer if (mapped.len > 0) sys.unmap(mapped);
         var head: [256]u8 = undefined;
