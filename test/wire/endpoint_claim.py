@@ -298,7 +298,15 @@ class Run:
         death = ['setpriv', '--pdeathsig', 'KILL']
         px.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', px.trace] + death +
                         [sys.executable, '-IB', '-c', GATE, gate, px.exe, '-c', px.cfg], stdout=px.out, stderr=px.out)
-        px.pid = pw.traced_child(px.p)
+        px.pid = None
+        end = time.monotonic() + 2
+        while px.pid is None and time.monotonic() < end and px.p.poll() is None:
+            try:
+                kids = Path(f'/proc/{px.p.pid}/task/{px.p.pid}/children').read_text().split()
+                px.pid = int(kids[0]) if kids else None
+            except OSError:
+                pass
+            time.sleep(0.002)
         return px.p
 
     @property
