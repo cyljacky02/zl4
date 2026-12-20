@@ -166,6 +166,7 @@ for n in names_all:
     config += f'listen udp {host}:{port[n]} {{\n idle_timeout 0\n server {host}:{backend[n].getsockname()[1]}\n}}\n'
 
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+           driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
            version=sp.run([binary, '-V'], capture_output=True, text=True).stdout.strip(),
            scenario=args.scenario, geometry=args.geometry, count=count, free=free, tick=args.tick,
@@ -271,6 +272,8 @@ with tempfile.TemporaryDirectory() as root:
         drain(start + args.window, lambda: all(len(got[n]) == sizes[n] for n in names))
         # Control: an unrelated listener still answers within the window.
         client['C'].send(b'control')
+        # At zero credit C cannot be served either; do not wait long for it.
+        backend['C'].settimeout(2 if free else .3)
         try:
             ctl = backend['C'].recv(128) == b'control'
         except socket.timeout:
