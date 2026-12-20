@@ -4,10 +4,13 @@
 #   udp_move_transactional.sh ZL4 OUT.jsonl [full-first|nonfull-first ...]
 #
 # Trusted, disposable Linux guest; non-root user with passwordless sudo. Each
-# case gets a fresh network namespace under a watchdog. Nothing outside the
-# namespace is changed. The driver and the proxy run without root or
-# supplementary groups. Appends one JSON row per case to OUT.jsonl; exits
-# nonzero if any case failed or could not run.
+# case gets a fresh network namespace under a watchdog. The only sysctl
+# written is the namespace's own automatic port range (40000-40127, so the
+# source phase can hold every free port); nothing outside the namespace is
+# changed. The driver and the proxy run without root or supplementary groups;
+# the driver lowers only its own child's descriptor limit. Appends one JSON
+# row per case to OUT.jsonl; exits nonzero if any case failed or could not
+# run. Takes no lock: a caller that needs one (timing lab) wraps this script.
 set -euo pipefail
 zl4=$(realpath "$1")
 out=$2
@@ -15,18 +18,21 @@ shift 2
 orders=(full-first nonfull-first)
 [[ $# -eq 0 ]] || orders=("$@")
 here=$(dirname "$(realpath "$0")")
+init_range=$(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range)
 status=0
 for order in "${orders[@]}"; do
   rc=0
-  sudo -n timeout --kill-after=10s 90s unshare --net --fork bash -ec '
+  sudo -n timeout --kill-after=10s 120s unshare --net --fork bash -ec '
     ns=$(readlink /proc/self/ns/net)
     [[ $ns != $(readlink /proc/1/ns/net) ]]
     ip link set lo up
-    export ISOLATED_NET=$ns
+    sysctl -q -w net.ipv4.ip_local_port_range="40000 40127"
+    export ISOLATED_NET=$ns INIT_PORT_RANGE=$4
     exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
       python3 -IuB "$3/udp_move_transactional.py" "$1" --order "$2"
-  ' _ "$zl4" "$order" "$here" >>"$out" || rc=$?
+  ' _ "$zl4" "$order" "$here" "$init_range" >>"$out" || rc=$?
   echo "case order=$order exit=$rc" >&2
   [[ $rc -eq 0 ]] || status=1
 done
+[[ $(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range) == "$init_range" ]] || { echo "guest port range changed" >&2; exit 3; }
 exit $status

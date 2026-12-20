@@ -1,11 +1,40 @@
 #!/usr/bin/env python3
-"""#172 Process / Wire, for the held #162 health candidate only.
+"""#172 Process / Wire, for a build with a movement policy (the held #162
+health candidate, or the local adapter that puts #172 under it).
 
-Two real worker rings in one process, one full, with an unrelated VIP from
-one of the same clients. Stop A's TCP checks but keep listening for UDP on
-A, B and C. Distinguish forwarding to a DOWN peer, eviction without a move,
-and an actual new binding. Exit 2 for invalid preconditions, 1 for a failed
-product check. Run via udp_move_transactional.sh in a disposable guest.
+Two real worker rings in one process, one with a full session table, an
+unrelated sibling VIP and a filler VIP from the same clients. Stop A's TCP
+checks but keep A, B, C and D listening for UDP. Distinguish forwarding to a
+DOWN peer, eviction counted as a move, and an actual new binding.
+
+Phases (the first two in the order given by --order):
+  full      a move on the full worker: refused (sessions); the prior binding,
+            its socket and its source port stay; nothing reaches any peer.
+  nonfull   a move on the other worker: B sees the datagram once, the next
+            one uses the same new binding, a late reply on the old binding
+            reaches no client.
+  descriptors  the proxy's RLIMIT_NOFILE lowered below its lowest free
+            descriptor: a move is refused, the binding stays; restored, the
+            same key's next datagram moves (no replay of the refused one).
+  source    every free port of the namespace's automatic range occupied: a
+            move is refused, the binding stays and no socket leaks; one port
+            released, the next datagram moves through exactly that port.
+  slot      a second move on the full worker is refused; a filler session on
+            that worker ends (its backend's port closed, ICMP refused) and the
+            same key's next datagram moves.
+  back      A's checks restored: the binding kept by the full worker's first
+            refusal reaches A from its original source port; B's bindings and
+            the sibling VIP never changed.
+
+Observations, each checked on its own: the backends' receipts (A, B, C, D)
+and the clients' replies; the kernel's view of the proxy (each ring's armed
+RECVs from fdinfo, the proxy's UDP sockets with their ports from /proc/net);
+and the proxy's counters. A counter series the build does not have is listed
+under `absent`, never compared as zero, so a baseline without the #172/#188
+series still fails or passes on what its peers and the kernel show.
+
+Exit 2 for invalid preconditions, 1 for a failed product check. Run via
+udp_move_transactional.sh in a disposable guest.
 """
 import argparse
 import hashlib
@@ -14,6 +43,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import select
 import socket
 import subprocess as sp
@@ -25,15 +55,27 @@ import time
 HOST = '127.0.0.1'
 VIP = (HOST, 62600)
 SIBLING = ('127.0.0.2', 62600)
+FILLER = ('127.0.0.3', 62600)
 STATS = (HOST, 62602)
-BACKENDS = {'A': (HOST, 62610), 'B': (HOST, 62611), 'C': (HOST, 62612)}
+BACKENDS = {'A': (HOST, 62610), 'B': (HOST, 62611), 'C': (HOST, 62612), 'D': (HOST, 62613)}
 CHECKS = {'A': (HOST, 62620), 'B': (HOST, 62621)}
 CLIENT_BASE = 3000
+FILLER_BASE = 3500
+MAX_CLIENTS = 120
 PER_WORKER = 16
-COUNTERS = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_dropped',
-            'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
-            'sq_full', 'udp_sessions_moved', 'udp_moves_attempted', 'udp_moves_deferred',
-            'udp_moves_failed', 'cq_overflow', 'udp_refused', 'stale_free', 'stale_gen')
+# Present in every build under test (4ca9552 and later).
+LEGACY = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_dropped',
+          'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
+          'sq_full', 'udp_sessions_moved', 'cq_overflow', 'udp_refused')
+MOVE_REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket',
+                'source', 'connect', 'buffers', 'submission')
+FLOW_REASONS = MOVE_REASONS[:8]
+# #172 and #188 series: absent from the baseline.
+LEDGER = (('udp_moves_attempted', 'udp_moves_deferred', 'udp_moves_failed',
+           'udp_rejected{direction="up",reason="move"}',
+           'udp_rejected{direction="up",reason="admission"}')
+          + tuple(f'udp_moves_refused{{reason="{r}"}}' for r in MOVE_REASONS)
+          + tuple(f'udp_flows_refused{{reason="{r}"}}' for r in FLOW_REASONS))
 
 
 class Precondition(Exception):
@@ -49,12 +91,12 @@ def scrape():
     with socket.create_connection(STATS, 1) as s:
         s.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         raw = s.makefile('rb').read().decode()
-    fields = dict(re.findall(r'^zl4_(\w+) (-?\d+)$', raw, re.M))
-    return {k: int(fields[k]) for k in COUNTERS if k in fields}
+    fields = dict(re.findall(r'^zl4_(\w+(?:\{[^}]*\})?) (-?\d+)$', raw, re.M))
+    return {k: int(fields[k]) for k in LEGACY + LEDGER if k in fields}
 
 
 def delta(after, before):
-    return {k: after[k] - before[k] for k in after}
+    return {k: after[k] - before[k] for k in after if k in before}
 
 
 def listen_tcp(addr):
@@ -88,16 +130,52 @@ def rings_for(pid):
     return sorted(rings)
 
 
-def occupancy(rings, count):
-    # c24d70a follow-up/local.py: each idle upstream has one RECV;
+def recvs(rings):
+    # c24d70a follow-up/local.py: each idle upstream has one armed RECV;
     # listener RECVMSGs and the stats/health sockets are not counted.
-    for _ in range(100):
+    for _ in range(50):
         rows = [r.read_text() for r in rings]
-        sizes = [len(re.findall(r'^\s*op=27,', row, re.M)) for row in rows]
-        if all('PollList:' in row for row in rows) and sum(sizes) == count:
+        if all('PollList:' in row for row in rows):
+            return [len(re.findall(r'^\s*op=27,', row, re.M)) for row in rows]
+        time.sleep(.002)
+    raise Precondition('fdinfo without PollList')
+
+
+def occupancy(rings, count):
+    sizes = None
+    for _ in range(100):
+        sizes = recvs(rings)
+        if sum(sizes) == count:
             return sizes
         time.sleep(.002)
     raise Precondition(f'expected {count} RECVs, saw {sizes}')
+
+
+def udp_sockets(pid):
+    """The proxy's UDP sockets as the kernel lists them: inode -> [local port,
+    remote port] (remote 0: a listener or an unconnected socket)."""
+    inodes = set()
+    for fd in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            link = os.readlink(f'/proc/{pid}/fd/{fd}')
+        except FileNotFoundError:
+            continue
+        if link.startswith('socket:['):
+            inodes.add(int(link[8:-1]))
+    rows = {}
+    for line in Path('/proc/net/udp').read_text().splitlines()[1:]:
+        f = line.split()
+        if int(f[9]) in inodes:
+            rows[int(f[9])] = [int(f[1].rsplit(':', 1)[1], 16), int(f[2].rsplit(':', 1)[1], 16)]
+    return rows
+
+
+def lowest_free_fd(pid):
+    used = {int(fd) for fd in os.listdir(f'/proc/{pid}/fd')}
+    n = 0
+    while n in used:
+        n += 1
+    return n
 
 
 def main():
@@ -105,38 +183,51 @@ def main():
     ap.add_argument('zl4', type=Path)
     ap.add_argument('--order', choices=('full-first', 'nonfull-first'), required=True)
     args = ap.parse_args()
-    out = {'issue': 172, 'order': args.order, 'errors': [], 'events': []}
+    out = {'issue': 172, 'order': args.order, 'errors': [], 'events': [], 'phases': {}}
     try:
         require(os.getuid() != 0, 'must not run as root')
         require(socket.if_nameindex() == [(1, 'lo')], 'needs a fresh netns with only lo')
         require(os.environ.get('ISOLATED_NET') == os.readlink('/proc/self/ns/net'), 'not the wrapper netns')
         zl4 = args.zl4.resolve()
+        lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+        explicit = [p for _, p in (VIP, STATS, *BACKENDS.values(), *CHECKS.values())]
+        explicit += [CLIENT_BASE, CLIENT_BASE + MAX_CLIENTS, FILLER_BASE, FILLER_BASE + PER_WORKER]
+        require(all(not lo <= p <= hi for p in explicit), 'clients and servers outside the automatic range')
+        require(hi - lo + 1 >= 4 * PER_WORKER, 'automatic range has room for the sessions')
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        require(hard >= hi - lo + 1 + 1024, 'driver can hold the whole automatic range')
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
         out['identity'] = {
             'uname': ' '.join(platform.uname()), 'uid': os.getuid(), 'netns': os.environ['ISOLATED_NET'],
             'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
             'zl4_sha256': hashlib.sha256(zl4.read_bytes()).hexdigest(),
             'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             'zl4_version': sp.check_output([zl4, '-V'], stderr=sp.STDOUT, text=True).strip(),
-            'port_range': Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split(),
+            'port_range': [lo, hi], 'init_port_range': os.environ.get('INIT_PORT_RANGE'),
+            'python': platform.python_version(),
         }
         with tempfile.TemporaryDirectory() as tmp:
-            run(zl4, Path(tmp), out)
+            run(zl4, Path(tmp), out, lo, hi)
         status = int(bool(out['errors']))
     except (Precondition, OSError, sp.SubprocessError) as e:
-        out['precondition'] = str(e)
+        out['precondition'] = f'{type(e).__name__}: {e}'
         status = 2
     out['status'] = status
     print(json.dumps(out, sort_keys=True))
     return status
 
 
-def run(zl4, tmp, out):
+def run(zl4, tmp, out, lo, hi):
     udp = {k: socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for k in BACKENDS}
     for k, s in udp.items():
         s.bind(BACKENDS[k])
     checks = {k: listen_tcp(a) for k, a in CHECKS.items()}
     cfg = tmp / 'zl4.conf'
     log = tmp / 'zl4.log'
+    # health_fall 3: the descriptor phase holds the proxy's limit for about
+    # 130 ms, so at most two of B's 100 ms checks fall inside it. The held
+    # candidate skips a check whose socket() fails (it logs `socket: MFILE`)
+    # rather than failing it; the margin keeps B up if a build did not.
     cfg.write_text(f'''workers 2
 affinity off
 max_conns {2 * PER_WORKER}
@@ -151,7 +242,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
  health on
  health_interval 100ms
  health_timeout 80ms
- health_fall 2
+ health_fall 3
  health_rise 2
  server {BACKENDS['A'][0]}:{BACKENDS['A'][1]} check={CHECKS['A'][0]}:{CHECKS['A'][1]}
  server {BACKENDS['B'][0]}:{BACKENDS['B'][1]} check={CHECKS['B'][0]}:{CHECKS['B'][1]}
@@ -160,13 +251,19 @@ listen udp {SIBLING[0]}:{SIBLING[1]} {{
  idle_timeout 0
  server {BACKENDS['C'][0]}:{BACKENDS['C'][1]}
 }}
+listen udp {FILLER[0]}:{FILLER[1]} {{
+ idle_timeout 0
+ server {BACKENDS['D'][0]}:{BACKENDS['D'][1]}
+}}
 ''')
     clients = []
     observers = {s: k for k, s in udp.items()}
+    absent = set()
+    refused_tokens = []
 
-    def check(ok, what):
+    def check(ok, cat, what):
         if not ok:
-            out['errors'].append(what)
+            out['errors'].append(f'[{cat}] {what}')
 
     def wait_for(fragment, count=1):
         end = time.monotonic() + 4
@@ -175,6 +272,9 @@ listen udp {SIBLING[0]}:{SIBLING[1]} {{
             time.sleep(.005)
 
     def exchange(client, tag, expected=None, vip=VIP, quiet=.004):
+        """Send `tag`; collect every backend receipt and client reply until
+        quiet. expected None: a setup exchange; '-': nothing may arrive
+        anywhere; 'X': exactly one receipt at X and the reply from `vip`."""
         token = tag.encode()
         client.sendto(token, vip)
         event = dict(tag=tag, client=client.getsockname()[1], vip=vip, ns=time.monotonic_ns(),
@@ -199,77 +299,300 @@ listen udp {SIBLING[0]}:{SIBLING[1]} {{
         if expected is None:
             require(exact, f'setup exchange failed: {tag}')
         elif expected == '-':
-            check(not got and not replies, tag + ': unexpected forwarding')
+            refused_tokens.append(token.hex())
+            check(not got and not replies, 'peer', tag + ': a refused datagram reached a peer or client')
         else:
-            check(exact and got[0][0] == expected, tag + ': wrong peer, bytes or count')
+            check(exact and got[0][0] == expected, 'peer', tag + f': want exactly one at {expected} and its reply')
         return (got[0][0], got[0][2]) if got else (None, None)
+
+    def counters(d, legacy, ledger, what):
+        """Compare a counter delta: every LEGACY series against `legacy`
+        (default 0), every LEDGER series present against `ledger` (default 0)."""
+        for k in LEGACY:
+            check(k in d and d[k] == legacy.get(k, 0), 'legacy', f'{what}: {k} {d.get(k)} != {legacy.get(k, 0)}')
+        for k in LEDGER:
+            if k not in d:
+                absent.add(k)
+                continue
+            check(d[k] == ledger.get(k, 0), 'ledger', f'{what}: {k} {d[k]} != {ledger.get(k, 0)}')
+
+    def settle_sockets(want, what):
+        end = time.monotonic() + 1
+        while (seen := udp_sockets(p.pid)) != want and time.monotonic() < end:
+            time.sleep(.005)
+        check(seen == want, 'os', f'{what}: proxy UDP sockets {seen} != {want}')
+        return seen
+
+    def binding_of(sockets, local_port):
+        hits = [i for i, (lp, rp) in sockets.items() if lp == local_port and rp]
+        return hits[0] if len(hits) == 1 else None
+
+    def refusal(w, client, old, tag, reason, legacy_extra=None, apply=None, relieve=None):
+        """A move that must be refused: nothing reaches any peer, the ring and
+        the proxy's sockets are unchanged, counted once under `reason`.
+        `apply` sets up the shortage after the first scrape and `relieve`
+        ends it before the second (the stats endpoint needs a descriptor)."""
+        before, sockets, ring = scrape(), udp_sockets(p.pid), recvs(rings)
+        extra = apply() if apply else None
+        try:
+            exchange(client, tag, '-')
+        finally:
+            if relieve:
+                relieve()
+        d = delta(scrape(), before)
+        legacy = dict(udp_dropped=1, **(legacy_extra or {}))
+        counters(d, legacy, {'udp_moves_attempted': 1, 'udp_moves_deferred': 1,
+                             'udp_rejected{direction="up",reason="move"}': 1,
+                             f'udp_moves_refused{{reason="{reason}"}}': 1}, tag)
+        check(binding_of(sockets, old[1]) is not None, 'os', f'{tag}: prior binding absent before the move')
+        settle_sockets(sockets, tag + ': binding and sockets kept')
+        check(recvs(rings) == ring, 'os', f'{tag}: ring RECVs changed {ring} -> {recvs(rings)}')
+        return {'delta': d, 'sockets_before': sockets, 'recv': ring, 'pressure': extra}
+
+    def commit(w, client, old, tag):
+        """A move that must commit: B sees the datagram once, the proxy has
+        replaced exactly the old socket by one whose port B saw, and the next
+        datagram uses it."""
+        before, sockets, ring = scrape(), udp_sockets(p.pid), recvs(rings)
+        old_ino = binding_of(sockets, old[1])
+        check(old_ino is not None and sockets[old_ino][1] == BACKENDS['A'][1], 'os', f'{tag}: prior binding not on A')
+        name, new = exchange(client, tag, 'B', quiet=.12)
+        d = delta(scrape(), before)
+        counters(d, dict(udp_sessions_moved=1, udp_sessions_opened=1, udp_packets_up=1),
+                 {'udp_moves_attempted': 1}, tag)
+        phase = {'delta': d, 'sockets_before': sockets, 'recv': ring}
+        if name != 'B':
+            return phase, old
+        check(new != old, 'peer', f'{tag}: B saw the old source port')
+        want = {i: v for i, v in sockets.items() if i != old_ino}
+        fresh = {i: v for i, v in udp_sockets(p.pid).items() if i not in sockets}
+        check(len(fresh) == 1 and list(fresh.values())[0] == [new[1], BACKENDS['B'][1]],
+              'os', f'{tag}: new socket {fresh} is not the binding B saw')
+        want.update(fresh)
+        phase['sockets_after'] = settle_sockets(want, tag + ': old binding retired, new one kept')
+        check(recvs(rings) == ring, 'os', f'{tag}: ring RECVs changed {ring} -> {recvs(rings)}')
+        check(exchange(client, tag + ':next', 'B')[1] == new, 'peer', f'{tag}: next datagram left the new binding')
+        return phase, new
 
     with log.open('w') as stream:
         p = sp.Popen([zl4, '-c', cfg], stdout=stream, stderr=sp.STDOUT)
+    limit = None
     try:
         wait_for('2/2 workers running')
         time.sleep(.3)
         rings = rings_for(p.pid)
         out['rings'] = [r.name for r in rings]
         state = occupancy(rings, 0)
+
+        def open_one(client, tag, vip):
+            """A setup flow. Returns the ring that gained its RECV, or None if
+            it was refused because that ring was full (allowed only then)."""
+            nonlocal state
+            token = tag.encode()
+            client.sendto(token, vip)
+            end = time.monotonic() + .3
+            got = None
+            while time.monotonic() < end and got is None:
+                for s in select.select(list(observers), [], [], max(0, end - time.monotonic()))[0]:
+                    data, peer = s.recvfrom(4096)
+                    require(data == token, f'setup {tag}: stray {data!r}')
+                    got = (observers[s], peer)
+                    s.sendto(b'R' + data, peer)
+            if got is None:
+                require(PER_WORKER in state, f'setup {tag}: refused with no full ring {state}')
+                require(recvs(rings) == state, f'setup {tag}: refused but RECVs changed')
+                out['events'].append(dict(tag=tag, client=client.getsockname()[1], vip=vip, refused=True))
+                return None, None, None
+            r, = select.select([client], [], [], .5)[0] or [None]
+            require(r is not None and client.recvfrom(4096)[0] == b'R' + token, f'setup {tag}: no reply')
+            after = occupancy(rings, sum(state) + 1)
+            change = [a - b for a, b in zip(after, state)]
+            require(sorted(change) == [0, 1], f'ambiguous owner: {change}')
+            state = after
+            out['events'].append(dict(tag=tag, client=client.getsockname()[1], vip=vip, backend=got[0],
+                                      peer=got[1], recv=state))
+            return change.index(1), got[0], got[1]
+
+        def new_client(port):
+            c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            c.bind((HOST, port))
+            clients.append(c)
+            return c
+
         bindings = [[], []]
-        for i in range(2 * PER_WORKER):
-            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            client.bind((HOST, CLIENT_BASE+i))
-            clients.append(client)
-            for vip in ([VIP, SIBLING] if i == 0 else [VIP]):
-                name, peer = exchange(client, f'open:{i}:{vip[0]}', vip=vip)
-                after = occupancy(rings, sum(state)+1)
-                change = [a-b for a, b in zip(after, state)]
-                require(sorted(change) == [0, 1], f'ambiguous owner: {change}')
-                state = after
-                out['events'][-1]['recv'] = state
-                if vip == SIBLING:
-                    require(name == 'C', 'wrong sibling backend')
-                    sibling = peer
-                else:
-                    bindings[change.index(1)].append((name, client, peer))
-            if max(state) == PER_WORKER:
+        c0 = new_client(CLIENT_BASE)
+        w, name, peer = open_one(c0, 'open:0:vip', VIP)
+        bindings[w].append((name, c0, peer))
+        _, name, sibling = open_one(c0, 'open:0:sibling', SIBLING)
+        require(name == 'C', 'wrong sibling backend')
+        filler = [None, None]
+        for j in range(PER_WORKER):
+            if None not in filler:
                 break
+            c = new_client(FILLER_BASE + j)
+            w, name, peer = open_one(c, f'open:filler:{j}', FILLER)
+            require(name == 'D', 'wrong filler backend')
+            if filler[w] is None:
+                filler[w] = (c, peer)
+        require(None not in filler, 'a filler session on each worker')
+
+        def setup_done():
+            if PER_WORKER not in state or 2 * PER_WORKER - sum(state) <= 0:
+                return False
+            f = state.index(PER_WORKER)
+            a = [len([b for b in g if b[0] == 'A']) for g in bindings]
+            b = [len([b for b in g if b[0] == 'B']) for g in bindings]
+            return a[f] >= 2 and a[1 - f] >= 3 and min(b) >= 1
+        for i in range(1, MAX_CLIENTS):
+            if setup_done():
+                break
+            require(state.count(PER_WORKER) < 2, f'both workers full {state}')
+            c = new_client(CLIENT_BASE + i)
+            w, name, peer = open_one(c, f'open:{i}:vip', VIP)
+            if w is not None:
+                bindings[w].append((name, c, peer))
+        require(setup_done(), f'setup: {state}, bindings {[[b[0] for b in g] for g in bindings]}')
         full = state.index(PER_WORKER)
+        nonfull = 1 - full
         out['occupancy'] = state
+        out['full_worker'] = full
         out['global_spare'] = 2 * PER_WORKER - sum(state)
         out['initial'] = scrape()
-        require(out['global_spare'] > 0 and out['initial']['udp_sessions_active'] == sum(state)
-                and out['initial']['conns_rejected'] == 0 and ' is DOWN' not in log.read_text(), 'invalid setup')
-        require(all({b[0] for b in group} == {'A', 'B'} for group in bindings), 'need A and B on both workers')
+        out['initial_sockets'] = udp_sockets(p.pid)
+        require(out['initial']['udp_sessions_active'] == sum(state) and ' is DOWN' not in log.read_text()
+                and len([v for v in out['initial_sockets'].values() if v[1]]) == sum(state), 'invalid setup')
+        fa = [b for b in bindings[full] if b[0] == 'A']
+        na = [b for b in bindings[nonfull] if b[0] == 'A']
+
+        # A is DOWN for the checks; its UDP port stays open and is observed.
         checks['A'].shutdown(socket.SHUT_RDWR)
         checks['A'].close()
-        wait_for('127.0.0.1:62610 is DOWN')
-        check(exchange(clients[0], 'sibling-down', 'C', SIBLING)[1] == sibling, 'sibling moved')
-        order = [full, 1-full] if out['order'] == 'full-first' else [1-full, full]
+        wait_for(f'{HOST}:{BACKENDS["A"][1]} is DOWN')
+        down_from = len(out['events'])
+        check(exchange(c0, 'sibling-down', 'C', SIBLING)[1] == sibling, 'peer', 'sibling moved')
+
+        order = [full, nonfull] if out['order'] == 'full-first' else [nonfull, full]
         for w in order:
-            _, client, old = next(b for b in bindings[w] if b[0] == 'A')
-            before = scrape()
-            _, new = exchange(client, f'move:{w}', '-' if w == full else 'B', quiet=.12)
-            d = delta(scrape(), before)
-            out['events'][-1]['delta'] = d
-            moved = int(w != full)
-            want = dict.fromkeys(COUNTERS, 0)
-            want.update(udp_moves_attempted=1, udp_sessions_moved=moved, udp_sessions_opened=moved,
-                        udp_packets_up=moved, udp_dropped=1-moved, conns_rejected=1-moved,
-                        udp_moves_deferred=1-moved)
-            check(d == want, f'worker {w}: move accounting or occupancy')
             if w == full:
-                preserved = (client, old)
+                _, client, old = fa[0]
+                out['phases']['full'] = refusal(w, client, old, 'move:full', 'sessions',
+                                                {'conns_rejected': 1})
             else:
-                check(new != old and exchange(client, 'next', 'B')[1] == new, 'new binding changed')
+                _, client, old = na[0]
+                phase, new = commit(w, client, old, 'move:nonfull')
+                # A late reply on the retired binding reaches no client.
+                udp['A'].sendto(b'late:A', old)
+                ready_c = select.select(clients, [], [], .12)[0]
+                check(not ready_c, 'peer', 'late reply on the retired binding reached a client')
+                out['phases']['nonfull'] = phase
+
+        # descriptors: no socket() for the proxy while its limit is held.
+        _, client, old = na[1]
+        limit = resource.prlimit(p.pid, resource.RLIMIT_NOFILE)
+
+        def lower():
+            # The minimum over samples skips a health check's brief socket.
+            free = min(lowest_free_fd(p.pid) for _ in range(50))
+            resource.prlimit(p.pid, resource.RLIMIT_NOFILE, (free, limit[1]))
+            # Pressure precondition, independent of zl4's counters.
+            require(lowest_free_fd(p.pid) >= free, 'proxy at its descriptor limit')
+            return {'soft_limit': free, 'limit': list(limit)}
+
+        def restore():
+            phase_fds.append(lowest_free_fd(p.pid))
+            resource.prlimit(p.pid, resource.RLIMIT_NOFILE, limit)
+        phase_fds = []
+        phase = refusal(nonfull, client, old, 'move:nofd', 'descriptors', apply=lower, relieve=restore)
+        phase['lowest_free_at_restore'] = phase_fds
+        phase['recovery'], _ = commit(nonfull, client, old, 'move:nofd:retry')
+        out['phases']['descriptors'] = phase
+
+        # source: every free port of the automatic range held by the driver.
+        _, client, old = na[2]
+        held = {}
+        for port in range(lo, hi + 1):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind((HOST, port))
+                held[port] = s
+            except OSError:
+                s.close()
+        try:
+            taken = {lp for lp, _ in udp_sockets(p.pid).values()}
+            require(all(port in held or port in taken for port in range(lo, hi + 1)), 'automatic range full')
+            phase = refusal(nonfull, client, old, 'move:nosrc', 'source', {'udp_source_unavailable': 1})
+            phase['held'] = len(held)
+            port = min(held)
+            held.pop(port).close()
+            phase['released'] = port
+            phase['recovery'], new = commit(nonfull, client, old, 'move:nosrc:retry')
+            check(new is None or new[1] == port, 'os', f'nosrc: the retry did not take the released port {port}')
+        finally:
+            for s in held.values():
+                s.close()
+        out['phases']['source'] = phase
+
+        # slot: refused while full, then a filler session on the full worker
+        # ends and the same key moves.
+        _, client, old = fa[1]
+        phase = refusal(full, client, old, 'move:slot', 'sessions', {'conns_rejected': 1})
+        fc, fpeer = filler[full]
+        del observers[udp['D']]
+        udp['D'].close()
+        ring = recvs(rings)
+        before, sockets = scrape(), udp_sockets(p.pid)
+        fc.sendto(b'filler-close', FILLER)
+        want = ring[:]
+        want[full] -= 1
+        end = time.monotonic() + 2
+        while recvs(rings) != want and time.monotonic() < end:
+            time.sleep(.005)
+        require(recvs(rings) == want, f'filler session on the full worker ended: {recvs(rings)} != {want}')
+        gone = binding_of(sockets, fpeer[1])
+        settle_sockets({i: v for i, v in sockets.items() if i != gone}, 'filler socket closed')
+        phase['filler_end'] = delta(scrape(), before)
+        check(not select.select(clients, [], [], .05)[0], 'peer', 'filler-close produced a reply')
+        phase['recovery'], _ = commit(full, client, old, 'move:slot:retry')
+        out['phases']['slot'] = phase
+        down_to = len(out['events'])
+
         checks['A'] = listen_tcp(CHECKS['A'])
-        wait_for('127.0.0.1:62610 is UP')
-        check(exchange(preserved[0], 'back', 'A')[1] == preserved[1], 'prior binding not preserved')
+        wait_for(f'{HOST}:{BACKENDS["A"][1]} is UP')
+        _, client, old = fa[0]
+        check(exchange(client, 'back', 'A')[1] == old, 'peer', 'prior binding not preserved')
         for w, group in enumerate(bindings):
             _, client, peer = next(b for b in group if b[0] == 'B')
-            check(exchange(client, f'B:{w}', 'B')[1] == peer, f'B:{w} binding changed')
-        check(exchange(clients[0], 'sibling-after', 'C', SIBLING, .2)[1] == sibling, 'sibling changed')
+            check(exchange(client, f'B:{w}', 'B')[1] == peer, 'peer', f'B:{w} binding changed')
+        check(exchange(c0, 'sibling-after', 'C', SIBLING, .2)[1] == sibling, 'peer', 'sibling changed')
+
+        # Whole-run reconciliation against both backend observers.
+        window = out['events'][down_from:down_to]
+        at = {k: [r for e in window for r in e.get('receipts', []) if r[0] == k] for k in BACKENDS}
+        check(not at['A'], 'peer', f'A received {len(at["A"])} datagrams while DOWN')
+        seen = [r[1] for e in out['events'] for r in e.get('receipts', [])]
+        check(len(seen) == len(set(seen)), 'peer', 'a datagram reached a backend twice')
+        check(not set(refused_tokens) & set(seen), 'peer', 'a refused datagram was relayed later')
         out['final'] = scrape()
-        check(log.read_text().count(' is DOWN') == 1, 'unexpected health transitions')
-        check(out['final']['udp_sessions_active'] == sum(state), 'wrong final session count')
+        total = delta(out['final'], out['initial'])
+        out['total'] = total
+        moved = 4  # nonfull, nofd:retry, nosrc:retry, slot:retry
+        check(total.get('udp_sessions_moved') == moved, 'legacy', f'total moved {total.get("udp_sessions_moved")} != {moved}')
+        check(len(at['B']) == 2 * moved, 'peer', f'B received {len(at["B"])} != {2 * moved} while A was DOWN')
+        if 'udp_moves_attempted' in total:
+            check(total['udp_moves_attempted'] == moved + len(refused_tokens) and
+                  total['udp_moves_deferred'] == len(refused_tokens) and total['udp_moves_failed'] == 0,
+                  'ledger', f'attempted/deferred/failed {total["udp_moves_attempted"]}/'
+                  f'{total["udp_moves_deferred"]}/{total["udp_moves_failed"]}')
+        check(log.read_text().count(' is DOWN') == 1, 'peer', 'unexpected health transitions')
+        check(out['final']['udp_sessions_active'] == sum(state) - 1, 'legacy', 'wrong final session count')
+        check(len([v for v in udp_sockets(p.pid).values() if v[1]]) == sum(state) - 1, 'os',
+              'wrong final upstream socket count')
     finally:
+        if limit is not None:
+            try:
+                resource.prlimit(p.pid, resource.RLIMIT_NOFILE, limit)
+            except OSError:
+                pass
         p.terminate()
         try:
             rc = p.wait(5)
@@ -277,8 +600,13 @@ listen udp {SIBLING[0]}:{SIBLING[1]} {{
             p.kill()
             rc = p.wait()
         out['exit'] = rc
-        out['log_events'] = [x for x in log.read_text().splitlines() if 'zl4_' not in x and '# ' not in x][-40:]
-    check(rc == 0, 'unclean stop')
+        out['absent'] = sorted(absent)
+        out['log_events'] = [x for x in log.read_text().splitlines() if 'zl4_' not in x and '# ' not in x][-60:]
+    check(rc == 0, 'peer', 'unclean stop')
+    cats = {}
+    for e in out['errors']:
+        cats.setdefault(e[1:e.index(']')], []).append(e)
+    out['errors_by_category'] = cats
 
 
 if __name__ == '__main__':
