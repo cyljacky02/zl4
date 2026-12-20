@@ -301,7 +301,13 @@ if with_tcp:
     tsrv.bind((host, 0))
     tsrv.listen(4)
     config += f'listen tcp {host}:{T_PORT} {{\n idle_timeout 0\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
-if sc == 'flows':
+# A third, otherwise idle listener shares the exhausted parent. Its own
+# listener and flow limits cannot be the reason for a shed.
+first = sc == 'isolate' and on and workers == 1 and args.busy == 2
+if first:
+    fresh = udp()
+    fresh.connect((host, F_PORT))
+if sc == 'flows' or first:
     backend['F'] = udp()
     config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout 2s\n'
                f' server {host}:{backend["F"].getsockname()[1]}\n}}\n')
@@ -509,6 +515,30 @@ with tempfile.TemporaryDirectory() as root:
             # checked on its peak below.
             if workers == 1 or held0 > expect_held:
                 pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
+
+        if first:
+            def bindings():
+                # Namespace-local kernel sockets connected to this backend.
+                remote = f'0100007F:{backend["F"].getsockname()[1]:04X}'
+                return [line.split()[1] for line in Path('/proc/net/udp').read_text().splitlines()[1:]
+                        if line.split()[2] == remote]
+
+            def admission(m):
+                return dict(opened=val(m, 'zl4_udp_sessions_opened'), active=val(m, 'zl4_udp_sessions_active'),
+                            flows=val(m, 'zl4_cell_flows', cell='bulk'), peak=val(m, 'zl4_cell_flows_peak', cell='bulk'),
+                            queued=val(m, 'zl4_udp_packets_up'), sockets=bindings(),
+                            shed=val(m, 'zl4_cell_shed', cell='bulk', scope='cell', kind='buffers'),
+                            rejected=val(m, 'zl4_udp_rejected', direction='up', reason='budget'))
+
+            pre = admission(before)
+            fresh.send(b'never-forward')
+            unexpected = select.select([backend['F']], [], [], .1)[0]
+            post = admission(scrape())
+            row['first'] = dict(before=pre, after=post, arrived=bool(unexpected))
+            if pre['sockets'] or pre['flows'] != 4 or held0 != 40 or not pre['shed']:
+                invalid('parent not saturated independently of new client', row=row)
+            if unexpected or post != dict(pre, shed=pre['shed'] + 1, rejected=pre['rejected'] + 1):
+                pre_bad.append('parent shed must not open a binding, take a flow credit or queue a send')
 
         if sc == 'retire':
             time.sleep(1.6)   # idle_timeout 1s with tick 100ms: the binding expires
@@ -723,6 +753,15 @@ with tempfile.TemporaryDirectory() as root:
         if with_quiet:
             drain_quiet(time.monotonic() + 2, len(q_sent))
         time.sleep(.2)
+        if first:
+            fresh.send(b'retry')
+            msg, src = backend['F'].recvfrom(65536)
+            assert msg == b'retry', msg
+            backend['F'].sendto(b'recovered', src)
+            assert fresh.recv(65536) == b'recovered'
+            row['first']['retry'] = dict(source=src, **admission(scrape()))
+            if bindings() != [f'0100007F:{src[1]:04X}'] or select.select([backend['F'], fresh], [], [], .05)[0]:
+                pre_bad.append('expected just the retry and one connected socket after relief')
         fin = scrape()
         shed = total(fin, 'zl4_cell_shed') or 0
         rejected = {k: v for k, v in fin.get('zl4_udp_rejected', {}).items() if v}
@@ -766,7 +805,7 @@ with tempfile.TemporaryDirectory() as root:
             if not shed:
                 bad.append('no shedding counted although the budget bound')
         # Reconciliation: every offered datagram arrived exactly or was shed.
-        offered = sum(sent.values())
+        offered = sum(sent.values()) + int(first)
         row['relief']['qdisc_dropped'] = QDISC_DROPPED[0]
         if sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered:
             bad.append(f'reconcile: received {sum(recv.values())} + shed {shed} + qdisc {QDISC_DROPPED[0]} '
