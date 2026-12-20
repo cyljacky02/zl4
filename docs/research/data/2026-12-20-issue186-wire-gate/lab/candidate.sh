@@ -24,6 +24,16 @@ case $stage in
   gate)
     sha256sum -c binary.sha256
     bash test/wire/udp_reply_identity.sh "$exe" "$PWD/rows.jsonl" --expect-sha256 "$(cut -d' ' -f1 binary.sha256)" --expect-kernel "$k" --expect-boot-id "$b" --expect-version "($rev)" --label "$rev";;
+  options*)
+    sha256sum -c binary.sha256
+    sha256sum test/wire/udp_pktinfo_required.py
+    sudo -n timeout -k 5 90 unshare -n bash -ec '
+      export ISOLATED_NET=$(readlink /proc/self/ns/net)
+      [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
+      ip link set lo up
+      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+        python3 -IuB test/wire/udp_pktinfo_required.py "$1"
+    ' _ "$exe";;
   blocked*)
     sha256sum -c binary.sha256
     sha256sum test/wire/udp_blocked.py
