@@ -692,7 +692,7 @@ pub fn onTimeout(w: *Worker, si: u32) void {
 
 // Every slot now includes a 36-byte source, even for bound listeners.
 test "session record stays compact" {
-    try std.testing.expect(@sizeOf(Session) <= 152);
+    try std.testing.expect(@sizeOf(Session) <= 144);
 }
 
 test "recvmsg layout matches the kernel ABI" {
