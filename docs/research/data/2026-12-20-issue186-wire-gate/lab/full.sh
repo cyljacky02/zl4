@@ -9,8 +9,11 @@ echo "# $(uname -a)"; echo "# boot_id $(cat /proc/sys/kernel/random/boot_id)"; e
 sha256sum wire/*.py wire/*.sh lab/*
 builds=${BUILDS:-dfde24a dba2290 293dd2f trial}
 for b in $builds; do sha256sum "$b/zig-out/bin/zl4"; done
-rm -rf selftest; mkdir -p selftest out
-lock python3 wire/udp_reply_identity_selftest.py "$R/selftest" 2>&1 | grep -v '^\s*$' | cut -c1-400
+mkdir -p out
+if [ "${SELFTEST:-1}" = 1 ]; then  # SELFTEST=0 skips the gate's own controls when an earlier run holds them
+  rm -rf selftest; mkdir -p selftest
+  lock python3 wire/udp_reply_identity_selftest.py "$R/selftest" 2>&1 | grep -v '^\s*$' | cut -c1-400
+fi
 for b in $builds; do
   for phases in wire,refusal pressure; do
     name=${phases%%,*}
