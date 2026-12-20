@@ -968,7 +968,7 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     } else return error.TestDescriptorOutOfRange;
     const loops_before = stats.loop_iterations.get();
     const start_ms = sys.nowMs();
-    _ = try sys.connectNow(client, owned.threads[0].worker.listeners[0].local);
+    _ = try sys.connectStream(client, owned.threads[0].worker.listeners[0].local);
     sys.sleepMs(200); // Twenty ticks out of descriptors.
     const loops = stats.loop_iterations.get() - loops_before;
     const elapsed = sys.nowMs() - start_ms;
@@ -1046,7 +1046,7 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
     var open = true;
     defer if (open) sys.closeFd(client);
-    _ = try sys.connectNow(client, reached);
+    _ = try sys.connectStream(client, reached);
 
     var pfd = [_]linux.pollfd{.{ .fd = backend, .events = linux.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));

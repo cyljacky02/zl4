@@ -307,12 +307,26 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
         return null;
     };
     // A connected datagram socket gives us source filtering and a plain recv
-    // for the return path.
-    _ = sys.connectNow(fd, server.addr) catch {
+    // for the return path. The session exists only once that connect has
+    // succeeded: before it, nothing is published, acquired or counted, and a
+    // refusal undoes the slot and the socket. A socket left unconnected was a
+    // phantom session (#168): looked up for its client's later datagrams,
+    // each send on it failed, and the first one bound the next freed source
+    // port without a peer, so the client never got through and the port was
+    // lost to every other client too.
+    sys.connectDatagram(fd, server.addr) catch |e| {
         sys.closeFd(fd);
         w.sessions.free(si);
-        w.stats.connect_failed.inc();
-        l.group.reportFailure(bi);
+        switch (e) {
+            // No source port or address left here: the proxy's shortage,
+            // not the backend's, so no passive-health penalty. The flow's
+            // next datagram asks again.
+            error.SourceUnavailable => w.stats.udp_source_unavailable.inc(),
+            error.Sys => {
+                w.stats.connect_failed.inc();
+                l.group.reportFailure(bi);
+            },
+        }
         return null;
     };
     s.fd_up = fd;
@@ -577,7 +591,7 @@ const Relay = struct {
         const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
         errdefer sys.closeFd(client);
         const local = try sys.localAddr(listen_fd);
-        _ = try sys.connectNow(client, local);
+        try sys.connectDatagram(client, local);
 
         self.* = .{
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
