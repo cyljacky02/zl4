@@ -1,0 +1,2 @@
+FAIL scarce:fwd:BQ (exit 1)
+PASS scarce:rev:BQ

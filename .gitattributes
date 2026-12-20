@@ -49,3 +49,8 @@ docs/research/data/2026-12-20-issue176/**/*.summary -whitespace
 docs/research/data/2026-12-20-issue176/**/summary.txt -whitespace
 # Integration checkpoint receipts: verbatim lane consoles, summaries and logs.
 docs/research/data/2026-12-20-merge-checkpoint/** -whitespace
+# Verbatim #170 receipts: zl4 logs, console summaries and unit transcripts.
+docs/research/data/2026-12-20-issue170/z*/** -whitespace
+docs/research/data/2026-12-20-issue170/mutants/*.diff -whitespace
+# Verbatim #170 clock receipts: zl4 logs, console summaries and unit transcripts.
+docs/research/data/2026-12-20-issue170-clock/z156-floor/** -whitespace

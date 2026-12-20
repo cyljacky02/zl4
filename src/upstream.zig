@@ -75,6 +75,9 @@ pub const Evidence = struct {
     passes: std.atomic.Value(u64) = .init(0),
     fails: std.atomic.Value(u64) = .init(0),
     unissued: [Unissued.reasons.len]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Turns that began more than one interval after they fell due: a round
+    /// this backend missed while it waited for a slot or a resource (#170).
+    late_turns: std.atomic.Value(u64) = .init(0),
 
     pub fn lastResult(self: *const Evidence) Result {
         return @fromBackingInt(@intCast(self.result.load(.acquire)));
@@ -115,6 +118,13 @@ pub const Group = struct {
     label_len: u8 = 0,
     /// Every backend is DOWN and selection fails open to all of them.
     fail_open: std.atomic.Value(u8) = .init(0),
+    /// The health checker's schedule for this listener (#170), written by
+    /// its thread for /metrics: checks in flight, backends due and not yet
+    /// started, the oldest such wait, and the longest wait a turn has had.
+    health_in_flight: std.atomic.Value(u32) = .init(0),
+    health_waiting: std.atomic.Value(u32) = .init(0),
+    health_oldest_wait_ms: std.atomic.Value(u64) = .init(0),
+    health_turn_wait_max_ms: std.atomic.Value(u64) = .init(0),
 
     pub fn setLabel(self: *Group, listener: *const cfg.Listener) void {
         var buf: [64]u8 = undefined;
