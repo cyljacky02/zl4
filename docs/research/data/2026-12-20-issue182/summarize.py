@@ -42,7 +42,7 @@ for path in sys.argv[1:]:
             pr = r['protected']
             bits.append(f"held={p['bufs_held']} pending={p.get('cell_pending') if p.get('cell_pending') is not None else p.get('udp_pending')}")
             if pr['quiet_before_relief'] is not None:
-                bits.append(f"quiet={pr['quiet_before_relief']}/12 oldest={pr['quiet_oldest_ms']}ms")
+                bits.append(f"quiet={pr['quiet_before_relief']}/{pr.get('quiet_offered', 12)} oldest={pr['quiet_oldest_ms']}ms")
             if pr['tcp']:
                 bits.append(f"tcp={'ok' if pr['tcp']['ok'] else 'stalled'} {pr['tcp']['ms']}ms")
             bits.append(f"peak={w['cell_peak']} lpeak={list(w['listener_peaks'].values())}")

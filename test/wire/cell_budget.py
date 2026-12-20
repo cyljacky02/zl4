@@ -646,10 +646,22 @@ with tempfile.TemporaryDirectory() as root:
             drain_quiet(start + args.window, 12)
         if th:
             th.join()
+        if streamer:
+            # Pressure for the whole window, not only until the protected
+            # work is done; a second quiet burst late in the window must be
+            # served as the first was.
+            time.sleep(max(0, start + args.window / 2 - time.monotonic()))
+            late_from = len(q_sent)
+            for j in range(late_from, late_from + 12):
+                q_sent[j] = rel(time.time_ns())
+                client['Q'].send(bytes([0x51]) + j.to_bytes(2, 'big'))
+            drain_quiet(start + args.window, late_from + 12)
+            time.sleep(max(0, start + args.window - time.monotonic()))
         mid = scrape()
         at_ms = rel(time.time_ns())
         row['protected'] = dict(
             quiet_before_relief=len(q_got) if with_quiet else None,
+            quiet_offered=len(q_sent) if with_quiet else None,
             quiet_oldest_ms=(round(max(q_got.get(j, at_ms) - t for j, t in q_sent.items()), 3) if with_quiet else None),
             tcp=tcp_done or None)
         row['window'] = dict(bufs_held=val(mid, 'zl4_bufs_held'),
@@ -700,7 +712,7 @@ with tempfile.TemporaryDirectory() as root:
                         seen.add(key)
                     recv[n] += 1
         if with_quiet:
-            drain_quiet(time.monotonic() + 2, 12)
+            drain_quiet(time.monotonic() + 2, len(q_sent))
         time.sleep(.2)
         fin = scrape()
         shed = total(fin, 'zl4_cell_shed') or 0
@@ -719,8 +731,8 @@ with tempfile.TemporaryDirectory() as root:
         # --- verdict ------------------------------------------------------------
         bad = list(pre_bad)
         pr = row['protected']
-        if with_quiet and pr['quiet_before_relief'] != 12:
-            bad.append(f'quiet listener {pr["quiet_before_relief"]}/12 before relief')
+        if with_quiet and pr['quiet_before_relief'] != len(q_sent):
+            bad.append(f'quiet listener {pr["quiet_before_relief"]}/{len(q_sent)} before relief')
         if with_tcp and not tcp_done.get('ok'):
             bad.append(f'TCP exchange did not complete before relief: {tcp_done}')
         w = row['window']
