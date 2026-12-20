@@ -25,6 +25,10 @@ first):
   late    a real TCP handshake finishes only after timeout while the proxy
           is paused. A new, timely handshake must still restore health.
   cutoff  stop while polling a silent probe, before its last tick elapses.
+  paused  the converse of `late`: the handshake finishes in time, but the
+          proxy is paused until after the deadline. A late look is this
+          host's delay, not the backend's: it must be a pass, aged from the
+          handshake, and no DOWN.
   stop    a busy listener whose silent probes are waiting on a 3 s timeout,
           with or without (`B`) a quiet listener; SIGTERM must end the sweep
           at once, with no probe started after zl4 says it is shutting down.
@@ -59,7 +63,7 @@ SCENARIO = sys.argv[1]
 EXE = Path(sys.argv[2]).resolve(strict=True)
 SERVERS = sys.argv[3] if len(sys.argv) > 3 else 'fwd'
 LISTENERS = sys.argv[4] if len(sys.argv) > 4 else 'BQ'
-assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
+assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff', 'paused') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
 assert LISTENERS != 'B' or SCENARIO == 'stop'
 ADDR = '127.0.0.1'
 BUSY, QUIET, STATS = 61000, 61001, 61004
@@ -533,6 +537,56 @@ def scenario_late():
     return proc
 
 
+def scenario_paused():
+    # As in `late`, the first SYN is dropped and the proxy is stopped; but
+    # the queue opens at once, so the SYN retry (about 1 s after the first)
+    # completes the handshake well inside the 1.5 s timeout. The proxy stays
+    # stopped past the deadline, so it first looks after it.
+    TO = 1500
+    p = Silent(BASE)
+    verify_silent([p])
+    initial = listen_drops()
+    proc = launch(config([listener_block(BUSY, [BASE], 5000, TO, fall=1, rise=1)]))
+    wait(lambda: listen_drops() > initial, 3, 'first SYN dropped')
+    t0 = now()
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        wait(lambda: 'State:\tT' in Path(f'/proc/{proc.pid}/status').read_text(), .2, 'proxy paused')
+        syn = [s for s in Path('/proc/net/tcp').read_text().splitlines()[1:]
+               if s.split()[2].endswith(f':{BASE:04X}') and s.split()[3] == '02']
+        check('precondition: probe SYN_SENT while paused', len(syn) == 1, syn)
+        p.lsock.settimeout(1.4)
+        filler, _ = p.lsock.accept()
+        filler.close()
+        with p.lsock.accept()[0] as timely:
+            accepted = now()
+            port = timely.getpeername()[1]
+            ms = round((accepted - t0) * 1000)
+            check('precondition: that same probe\'s handshake completed in time',
+                  len(syn) == 1 and port == int(syn[0].split()[1].split(':')[1], 16) and ms < TO - 200,
+                  {'port': port, 'accepted_ms': ms})
+            run_for(max(0, (TO + 250) / 1000 - (now() - t0)))
+            paused = 'State:\tT' in Path(f'/proc/{proc.pid}/status').read_text()
+            check('precondition: proxy still paused past the deadline', paused, round((now() - t0) * 1000))
+            proc.send_signal(signal.SIGCONT)
+            resumed = now()
+            timely.settimeout(.4)
+            check('settled socket promptly closed after resume', timely.recv(1) == b'')
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    run_for(.08)
+    tm = now()
+    m = scrape()
+    counts = [series(m, 'zl4_health_checks', BUSY, 0, outcome=x) for x in ('fail', 'pass')]
+    check('a timely handshake seen late is a pass, not a fail', counts == [0, 1] and not lines('is DOWN'), counts)
+    age = series(m, 'zl4_health_last_result_age_ms', BUSY, 0)
+    want = round((tm - accepted) * 1000)
+    check('its age runs from the handshake, not from the late look (+-60 ms)',
+          age is not None and abs(age - want) <= 60,
+          {'age_ms': age, 'since_handshake_ms': want, 'since_resume_ms': round((tm - resumed) * 1000)})
+    return proc
+
+
 def scenario_cutoff():
     p = Silent(BASE)
     verify_silent([p])
@@ -615,7 +669,7 @@ def main():
         log_path.write_text('')
         try:
             scenarios = {'many': scenario_many, 'scarce': scenario_scarce, 'stop': scenario_stop,
-                         'late': scenario_late, 'cutoff': scenario_cutoff}
+                         'late': scenario_late, 'cutoff': scenario_cutoff, 'paused': scenario_paused}
             scenarios[SCENARIO]()
         except Exception as e:  # a failed wait or a missing series fails the row
             check('scenario ran to completion', False, repr(e))
