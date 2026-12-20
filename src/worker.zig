@@ -4448,6 +4448,117 @@ fn drainWaitBoundedByDeadline(fx: *Fixture) !void {
     try std.testing.expect(sys.nowMs() - start < 1_000);
 }
 
+/// One lap of `run`'s draining loop, without the stop check: wait, dispatch,
+/// settle. Returns how long the wait took, in ms.
+fn drainLap(w: *Worker) !u64 {
+    var cqes: [16]linux.io_uring_cqe = undefined;
+    const before = sys.nowMs();
+    _ = try w.waitForCompletions();
+    const took = sys.nowMs() - before;
+    w.now = sys.nowMs();
+    w.dispatchBatch(cqes[0..try w.ring.copy_cqes(&cqes, 0)]);
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    return took;
+}
+
+// A drain deadline that has already passed when the worker waits, before
+// `settle` has acted on it: a zero `drain_timeout`, or a lap that ran late
+// across the deadline. The next lap is due at once, not at the give-up bound
+// (the grace, 2 s), which would leave the relay to the lap that gives up.
+test "a drain deadline already passed when a draining worker waits takes the next lap at once" {
+    try Fixture.inChild(.{}, drainDeadlinePassedBeforeWait);
+}
+
+fn drainDeadlinePassedBeforeWait(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 0;
+    w.listeners[0].arm = .{};
+    const ci = heldRelay(fx);
+    // No wake read: its cancel's completions would end the wait by themselves.
+    w.armTick();
+    w.now = sys.nowMs();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expect(w.drainWakeAt() <= sys.nowMs());
+    try std.testing.expect(try drainLap(w) < 500);
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(ci).state);
+}
+
+test "a lap delayed across the drain deadline takes the next lap at once" {
+    try Fixture.inChild(.{}, drainLapLateAcrossDeadline);
+}
+
+fn drainLapLateAcrossDeadline(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 200;
+    w.listeners[0].arm = .{};
+    const ci = heldRelay(fx);
+    w.armTick();
+    w.now = sys.nowMs();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.active, w.conns.at(ci).state);
+    // The worker is held up past the deadline between this lap and the next.
+    sys.sleepMs(300);
+    try std.testing.expect(try drainLap(w) < 500);
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(ci).state);
+    // `forceClose` moved the deadline on, so the expired deadline does not
+    // spin: the next wake is a second out (or the give-up, if sooner).
+    try std.testing.expect(w.drainWakeAt() > sys.nowMs() + 500);
+}
+
+// Once nothing is left for the forced close, a passed deadline is not a
+// reason to wake: the worker waits for completions, bounded by the give-up.
+test "a passed drain deadline with nothing left to close does not shorten the wait" {
+    try Fixture.inChild(.{}, drainDeadlinePassedNothingLive);
+}
+
+fn drainDeadlinePassedNothingLive(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 0;
+    w.listeners[0].arm = .{};
+    w.armTick();
+    w.now = sys.nowMs();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expectEqual(w.abandon_at, w.drainWakeAt());
+}
+
+// A cancel the ring refuses during the drain is asked for again on the next
+// lap, and the wait is short while one is owed: with a tick longer than the
+// grace, the tick alone would ask only after the drain had given up.
+test "a drain cancel the ring refused is asked for again on the next lap, not at a longer tick" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedDrainCancelNextLap);
+}
+
+fn refusedDrainCancelNextLap(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 3_000;
+    const listen = try armControlFixture(fx);
+    fx.ringRefuses();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expect(cancelQueuedFor(w, listen) == null);
+    try std.testing.expect(w.retry_due);
+    // Owed, the next lap is due within the recovery cadence.
+    try std.testing.expect(w.drainWakeAt() <= sys.nowMs() + 1);
+
+    // The ring accepts again; no tick completes.
+    try fx.ringAccepts();
+    w.now += 1;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    _ = try cancelCompletion(w, listen, 0);
+    _ = try cancelCompletion(w, .{ .op = .wake }, 0);
+    try std.testing.expect(!w.retry_due);
+    // Nothing owed: the wait is no longer cut short.
+    try std.testing.expect(w.drainWakeAt() > sys.nowMs() + 1_000);
+}
+
 // ---------------------------------------------------------------------------
 // #190: owned and borrowed listeners withdraw differently
 // ---------------------------------------------------------------------------

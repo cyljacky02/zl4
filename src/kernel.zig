@@ -600,6 +600,15 @@ test "recv_bundle is decided by the bundle bit a worker ring reports" {
     try std.testing.expectEqual(@as(?Error, null), outcome.refused);
 }
 
+test "a kernel whose rings lack IORING_FEAT_EXT_ARG is refused as below the floor, whatever the configuration" {
+    // A draining worker bounds its wait with a timeout passed to
+    // io_uring_enter (IORING_ENTER_EXT_ARG, Linux 5.11), unconditionally.
+    var log: [4096]u8 = undefined;
+    const outcome = try (Child{ .without_features = linux.IORING_FEAT_EXT_ARG }).run(&log);
+    try std.testing.expectEqual(@as(?Error, error.KernelTooOld), outcome.refused);
+    try std.testing.expect(std.mem.find(u8, outcome.log, "IORING_FEAT_EXT_ARG") != null);
+}
+
 test "napi_busy_poll is refused before any worker starts where the kernel refuses to register it" {
     var log: [4096]u8 = undefined;
     const napi: Needs = .{ .napi = .{ .busy_poll_us = 50 } };

@@ -46,6 +46,10 @@ Cases (expected outcome in parentheses):
   withhold    every enter after the switch is refused: no final completion
               can arrive (nonzero exit within the bound, with the fail-stop
               named in the log; a status-0 exit is a false green)
+  window_long as window, with `tick 5s` and `drain_timeout 300ms`, SIGTERM
+              0.5 s into the tick period: the next tick comes after the
+              drain gives up, so the refused cancels must be asked for again
+              on the drain's own laps (exit 0, nothing left at exit)
 
 Held-relay cases (#184's smoke geometry: `tick 5s`, `drain_timeout 3s`, so
 the tick is longer than the 2 s grace). A real TCP relay, client to backend,
@@ -281,6 +285,7 @@ CASES = {
     'refuse': (130, 128, 'refuse_submit', False, 'clean_or_failstop'),
     'delay': (1, 128, 'delay', False, 'clean'),
     'withhold': (1, 128, 'refuse_all', False, 'failstop'),
+    'window_long': (130, 128, 'refuse_window', False, 'clean'),
     'held': (1, 128, None, False, 'clean'),
     'held_early': (1, 128, None, False, 'clean'),
     'held_closed': (1, 128, None, False, 'clean'),
@@ -294,6 +299,12 @@ HELD = {
     'held_closed': (5000, 3000, 3.5, True),
 }
 HELD_BOUND_S = 12.0  # past the baseline's tick-late give-up (~6.5 s)
+
+# name: (tick ms, drain_timeout ms, SIGTERM phase s into the tick period).
+# No relay: the tick is longer than the drain and its grace together.
+LONG_TICK = {
+    'window_long': (5000, 300, 0.5),
+}
 
 UDP_BASE = 41000
 TCP_PORT = 40900
@@ -411,11 +422,15 @@ def tcp_replacement_accepts(port, host='127.0.0.1'):
 def run_case(binary, case, round_no):
     udp, sq, mode, traffic, expect = CASES[case]
     tick_ms, drain_ms, phase_s, client_closes = HELD.get(case, (20, 300, None, False))
+    if case in LONG_TICK:
+        tick_ms, drain_ms, phase_s = LONG_TICK[case]
     bound_s = HELD_BOUND_S if case in HELD else BOUND_S
     ports = {UDP_BASE + i for i in range(udp)}
     row = {'case': case, 'round': round_no, 'udp_listeners': udp, 'sq_entries': sq, 'mode': mode}
     if case in HELD:
         row.update(tick_ms=tick_ms, drain_timeout_ms=drain_ms, term_phase_s=phase_s, client_closes_first=client_closes)
+    if case in LONG_TICK:
+        row.update(tick_ms=tick_ms, drain_timeout_ms=drain_ms, term_phase_s=phase_s)
     backend = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     backend.bind(('127.0.0.1', BACKEND))
     backend.settimeout(1)
@@ -487,6 +502,13 @@ def run_case(binary, case, round_no):
                     client_tcp = None
                 else:
                     peers = [PeerEnd(client_tcp, t_term), PeerEnd(backend_tcp, t_term)]
+                wait = running_at + phase_s - time.monotonic()
+                if wait < 0:
+                    row['precondition'] = f'setup overran the phase by {-wait:.3f} s'
+                    return row
+                time.sleep(wait)
+                row['term_at_s'] = round(time.monotonic() - running_at, 3)
+            elif case in LONG_TICK:
                 wait = running_at + phase_s - time.monotonic()
                 if wait < 0:
                     row['precondition'] = f'setup overran the phase by {-wait:.3f} s'
