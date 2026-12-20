@@ -52,7 +52,9 @@ if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
 EXE = Path(sys.argv[1]).resolve(strict=True)
 SCENARIO, ORDER, RANGE, MODE = sys.argv[2:6]
 assert SCENARIO in ('saturate', 'shortfall') and ORDER in ('AB', 'BA')
-assert RANGE in ('small', 'actual') and MODE in ('funded', 'unfunded')
+assert RANGE in ('small', 'actual') and MODE in ('funded', 'unfunded', 'enforced')
+# `enforced`: the funded cell also opts into #182's budgets (they compose).
+FUNDED = MODE in ('funded', 'enforced')
 LO, HI = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
 assert (LO, HI) == ((40000, 40031) if RANGE == 'small' else (32768, 60999)), (LO, HI)
 ADDR = '127.0.0.1'
@@ -466,7 +468,10 @@ def gaps(times, start, end):
 
 def config():
     servers = ''.join(f' server {addr(k)}\n' for k in ORDER)
-    fund = ' min_checks 2\n' if MODE == 'funded' else ''
+    fund = ' min_checks 2\n' if FUNDED else ''
+    if MODE == 'enforced':
+        # #182's budgets on the same cell, none binding before the descriptors.
+        fund += ' guarantee enforced\n overload shed\n max_flows 64\n max_pending 64\n'
     return f'''workers 1
 affinity off
 max_conns 512
@@ -520,7 +525,7 @@ def scenario_saturate():
     ctl0 = control_of(m0)
     zl4_socks = sockets_of_zl4()
     held_by_zl4 = tcp_bound_by(zl4_socks)
-    if MODE == 'funded':
+    if FUNDED:
         check('acquired: requested 2, acquired 2, nothing unavailable, none in use beyond the checks',
               ctl0['slots'].get('requested') == SLOTS and ctl0['slots'].get('acquired') == SLOTS
               and ctl0.get('unavailable') == 'none', ctl0)
@@ -565,7 +570,7 @@ def scenario_saturate():
     extra = data_flow(100, b'one-more', bound=.4)
     run_for(2 * INTERVAL / 1000 + .1, refresh_data)
     full = nfd() >= limit
-    ports_gone = (ok_ports and holder.exhausted()) if MODE == 'funded' else True
+    ports_gone = (ok_ports and holder.exhausted()) if FUNDED else True
     # Unfunded checks close with a FIN, so their TIME_WAIT tuples are not the
     # holder's to take, and loopback tcp_tw_reuse may hand one back after a
     # second: there the descriptor table is what starves them. A funded check
@@ -578,11 +583,11 @@ def scenario_saturate():
     log_mark = len(log())
     # --- the promised checks under saturation --------------------------------
     got, gap, t0, t1 = promised(2.0, 'saturated', refresh_data)
-    still = nfd() >= limit and (holder.exhausted() or MODE == 'unfunded')
+    still = nfd() >= limit and (holder.exhausted() or not FUNDED)
     marks['saturated'] = {'probes': got, 'max_gap_ms': gap, 'nfd': nfd()}
     check('saturated: the pressure held through the window', still, nfd())
     check('saturated: established flow still exact', exchange(est, b'est-1'))
-    if MODE == 'funded':
+    if FUNDED:
         m2 = scrape_full(limit)
         ev = {k: evidence_of(m2, k) for k in 'AB'}
         marks['saturated']['evidence'] = ev
@@ -605,7 +610,7 @@ def scenario_saturate():
                   and lines(rf'backend {addr(k)} health evidence is stale', text) for k in 'AB')
               and not lines(r' is DOWN', text))
     # --- an outage of B, observed under the pressure --------------------------
-    if MODE == 'funded':
+    if FUNDED:
         check('precondition: B is silent (an unanswered SYN)', B.silence())
         t_out = time.monotonic()
         wait(lambda: lines(rf'backend {addr("B")} is DOWN'), 3, 'B DOWN under pressure', refresh_data)
@@ -656,11 +661,11 @@ def scenario_saturate():
               and e.get('stale') == 0, e)
     r5 = refused(m5, 'descriptors')
     check('released: zl4 counted the refused data flows as descriptor refusals', r5 is not None and r5 > (r0 or 0), [r0, r5])
-    if MODE == 'unfunded':
+    if not FUNDED:
         u5 = {k: evidence_of(m5, k)['unissued'].get('descriptor', 0) - u0[k] for k in 'AB'}
         check('counterexample: the checks it could not issue were counted unknown (descriptor)',
               all(v >= 4 for v in u5.values()), u5)
-    if MODE == 'funded':
+    if FUNDED:
         c5 = control_of(m5)
         check('released: still 2 of 2 acquired, ledger balanced',
               c5['slots'].get('acquired') == SLOTS and c5['granted'] - c5['returned'] == c5['slots'].get('in_use'), c5)
@@ -733,7 +738,7 @@ def main():
         with log_path.open('w') as out:
             proc = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out)
         try:
-            if SCENARIO == 'shortfall' and MODE == 'funded':
+            if SCENARIO == 'shortfall' and FUNDED:
                 scenario_shortfall()
             elif SCENARIO == 'saturate':
                 scenario_saturate()
@@ -756,7 +761,7 @@ def main():
     if os.environ.get('RUN_DIR'):
         Path(os.environ['RUN_DIR'], f'{SCENARIO}-{ORDER}-{RANGE}-{MODE}.zl4.log').write_text(text)
     check('proxy exited 0 on SIGTERM', exit_code == 0, exit_code)
-    if MODE == 'funded' and exit_code == 0:
+    if FUNDED and exit_code == 0:
         tail = text[stop_mark:]
         led = re.findall(r'control: cell ctl ipv4 returned (\d+) of (\d+) check slots at stop; granted=(\d+) returned=(\d+)', tail)
         check('stop: every slot returned and closed, granted == returned', len(led) == 1

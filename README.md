@@ -656,6 +656,65 @@ If every backend is down the selector fails open rather than blackholing, and
 lets the connect attempt decide. This matches haproxy and nginx. Entering and
 leaving fail-open is logged.
 
+#### Control capacity for checks (#171)
+
+Checks share the process's descriptors and the network namespace's automatic
+source ports with everything else. When UDP flows hold every descriptor zl4
+may open, or another program holds every free port, a check cannot be issued
+and its backend's evidence goes stale (above). A cell can fund its checks
+instead:
+
+```
+cell dns {
+  protect control
+  min_checks 2      # checks in flight at once, per address family
+}
+listen udp 0.0.0.0:53 { cell dns  health on  server 10.0.0.1:53  server 10.0.0.2:53 }
+```
+
+`min_checks N` is the cell's Control minimum. Before any worker runs, zl4
+acquires N **check slots** per address family the cell's checks use. A slot
+is one TCP socket held for the whole run and bound by number to a free
+automatic source port: one descriptor and one port that only this cell's
+checks use. Data that later fills the descriptor table cannot take the
+descriptor, and neither another program's `connect` nor its `bind` (with
+or without `SO_REUSEADDR`) can take the port. A funded check connects from a
+free slot and, when it settles, returns it with `connect(AF_UNSPEC)`: the
+connection ends with a reset, which leaves no `TIME_WAIT` on the held port,
+and the socket, descriptor and port stay held for the next check. A late
+answer meets a socket that no longer expects it and is reset by the kernel.
+
+The plan refuses `min_checks` without `protect control`, in a cell with no
+`health on` listener, smaller than the cell's checked listeners (each keeps
+one of its slots, as each listener keeps one check above), or larger, with
+every unfunded checked listener's own check, than the 256 checks in flight.
+`protect control` alone funds nothing. There is no default and no spare:
+a cell without `min_checks` checks exactly as before.
+
+What is held is what was acquired, not what was asked for. At the start, and
+whenever it changes, the log says how many of the requested slots the cell
+holds, on which ports, and why the rest are not held (`no descriptor`, `no
+source port`, ...). zl4 asks again every 50 ms. While a funded cell holds
+no slot its checks are not issued: each turn is an unknown with that reason,
+and its backends go stale, never pass or fail. With fewer slots than
+requested, or more due backends than slots, a due check waits for a free
+slot, oldest first. At stop every slot is returned and closed, and the log
+gives the cell's `granted` and `returned` checks, which must be equal.
+
+| Series | Meaning |
+|---|---|
+| `zl4_control_slots` | per cell and `family`: `state` `requested`, `acquired`, `in_use` |
+| `zl4_control_unavailable` | `reason` the slots not held are not (`none` when all are) |
+| `zl4_control_granted` | checks started on a held slot |
+| `zl4_control_returned` | slots given back; `granted - returned` is `in_use` |
+| `zl4_control_acquire_refused` | attempts to hold a slot refused, by `reason` |
+
+A slot does not cover the network's own capacity, kernel memory for the
+connection (`ENOBUFS` still makes a check unknown), or a lost reset, which
+can cost the next check on that tuple a SYN retransmission. The `/metrics`
+endpoint is not funded: while data holds every descriptor it cannot accept a
+scrape.
+
 ### Timers
 
 A lazy hashed timing wheel. Objects are inserted once and only touched again
