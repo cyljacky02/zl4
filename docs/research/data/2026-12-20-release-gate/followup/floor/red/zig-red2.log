@@ -1,0 +1,84 @@
+ok   floor-clean
+ok   runner-clean
+ok   unexpected-skip
+ok   shared-unexpected-skip
+ok   allowance-on-wrong-line
+ok   zero-exit-fail
+ok   zero-exit-leak
+ok   stale-allowance
+ok   build-disabled-missing
+ok   unrecognised-result
+ok   totals-differ
+ok   cached-summary
+ok   cached-without-counts
+ok   no-recognised-summary
+ok   missing-summary
+ok   unwritable-counts
+ok   malformed-summary
+ok   inconsistent-summary
+ok   inventory-missing
+ok   inventory-renamed
+ok   inventory-duplicated
+ok   inventory-renamed-case
+ok   duplicate-case
+ok   policy-read-failure
+ok   missing-policy
+ok   full-counts
+ok   full-results
+ok   truncated-log
+ok   empty-policy
+FAIL contradictory-result: exit 0, wanted 1 missing diagnostic: invalid result stream
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+FAIL cut-off-extra-row: exit 0, wanted 1 missing diagnostic: invalid result stream
+     Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.
+ok   unknown-result-prefix
+ok   inventory-extra
+ok   executable-filtering
+ok   replay-failure
+ok   adapter-failure
+ok   unwritable-replay-log
+ok   replay-failure-unwritable-log
+ok   partial-replay-log
+ok   replay-failure-partial-log
+ok   skipped-differ
+ok   malformed-result
+ok   large-allowance
+ok   unused-allowance
+ok   malformed-expected-set
+ok   unnamed-summary
+ok   diagnostic-preamble
+ok   reused-summary
+ok   missing-summary-header
+ok   diagnostic-only-summary
+ok   relative-artifacts
+ok   default-cache
+ok   paths with spaces
+ok   required-clean
+FAIL required-double-verdict: exit 0, wanted 1 ::error:: lines are not exactly: ::error::invalid result stream in /tmp/tmp.bIufw6AsqL/required/required-double-verdict/step.log
+     3 tests passed in /tmp/tmp.bIufw6AsqL/required/required-double-verdict/step.log.
+ok   required-truncated
+ok   required-duplicate
+ok   required-contradiction
+ok   required-skip
+ok   required-fail
+ok   required-crash
+ok   required-absent
+ok   required-runner-count-disagrees
+ok   required-runner-count-missing
+ok   required-exactly
+ok   required-exactly-renamed
+ok   required-exactly-lost
+ok   required-exactly-added
+ok   required-prefix-count
+ok   required-exactly-and-count
+ok   required-prefix-count-short
+ok   required-prefix-count-over
+ok   required-unknown-argument
+ok   captured-lane
+ok   captured-lane-as-6.18
+ok   captured-worker
+ok   captured-slot-mask
+ok   captured-benchmark
+ok   captured-attempt-store
+ok   captured-attempt-store-short
+::error::account-lane.sh self-test: 3 case(s) failed: contradictory-result cut-off-extra-row required-double-verdict

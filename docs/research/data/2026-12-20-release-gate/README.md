@@ -1,5 +1,9 @@
 # Release gate: live Process / Wire receipt (#192)
 
+**Historical run at `ad7362a`.** See the [follow-up](followup/README.md)
+for the connected workflows, stricter accounting and new live receipts.
+The scope limitations below describe this original run.
+
 What #192 asks: a release decision that depends on complete, attributable
 outcomes of the candidate binary itself, never on aggregate counts, a
 successful wrapper, a source revision alone, or a historical recount.
@@ -87,10 +91,10 @@ lane 6.18.68 (`lab-6.18.68.tsv`). That is a lab lane, not the required
   therefore fails the release manifest, as it should. No x86_64 Process / Wire
   receipt exists. The second required lane, 6.18.60, was not run. The lab's
   6.18 guest boots 6.18.68, which the gate would reject for lane 6.18.60.
-- **`release.yml` and `test.yml` do not call the gate.** Wiring it in needs
+- **At this revision, `release.yml` and `test.yml` did not call the gate.** Wiring it in needed
   an x86_64 lane that runs `wire-lane.sh` against the built release binary
-  on each required kernel, before the draft step. That change is left to the
-  owner (no CI change or dispatch in #192).
+  on each required kernel, before the draft step. The follow-up adds this
+  wiring without dispatching CI.
 - **The Zig suites are not part of the gate.** They are compiled for the
   runner's CPU and do not run the candidate. `account-lane.sh` still accounts
   for them, and now fails a suite that reports FAIL or LEAK and exits 0.
