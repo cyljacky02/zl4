@@ -3696,6 +3696,14 @@ fn refusedDrainCancelsRetry(fx: *Fixture) !void {
     // A continuing completion leaves the receive in flight.
     w.dispatch(posted(listen, negErrno(.INTR), linux.IORING_CQE_F_MORE));
     try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    // While it is, the tick stays the progress source: never cancelled, and
+    // armed again each time it fires.
+    try std.testing.expectError(error.TestExpectedCancel, cancelCompletion(w, tick, 0));
+    const before = queuedTicks(w);
+    fx.tick();
+    try std.testing.expectEqual(before + 1, queuedTicks(w));
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectError(error.TestExpectedCancel, cancelCompletion(w, tick, 0));
     // Its final completion ends it, and the retired listener is not re-armed.
     w.dispatch(posted(listen, negErrno(.CANCELED), 0));
     try std.testing.expect(queuedFor(w, listen) == null);
