@@ -48,7 +48,9 @@ BACKENDS = [(HOST, 62610), (HOST, 62611)]
 CLIENT_BASE = 5000
 BUFFER_SIZE = 4096
 QUIET_MS = 300
-REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket', 'source', 'connect')
+# #182 adds `cell_flows` (an enforced cell's max_flows); none of these cases has an
+# enforced cell, so it must stay present at zero.
+REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket', 'source', 'connect', 'cell_flows')
 COUNTERS = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_packets_down',
             'bytes_up', 'udp_dropped', 'udp_oversized', 'udp_source_unavailable', 'conns_rejected',
             'connect_failed', 'io_errors', 'sq_full')

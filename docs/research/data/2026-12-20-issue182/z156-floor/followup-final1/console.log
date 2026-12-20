@@ -1,0 +1,65 @@
+Sun Dec 20 15:02:32 UTC 2026
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+fdca29e
+final
+/home/bread.guest/z167-lab/182f-06ea28-ZRy4Kf/final1
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        20G   17G  2.7G  86% /
+Python 3.13.5
+0.17.0
+fecb5337a2eea32e87514781c2cbb172571f612e29481a4e4adc6c89fc07e654  src.tgz
+isolate1-on              requirement     PASS
+isolate2-on              requirement     PASS
+reserve-shared-on        requirement     PASS
+reserve-enforced-on      requirement     PASS
+empty-flow-on            requirement     PASS
+empty-cell-on            requirement     PASS
+up-on                    requirement     PASS
+isolate2-w2-on           requirement     PASS
+first-on                 requirement     PASS
+mixed-bytes-on           requirement     PASS
+flows-w2-on              requirement     PASS
+retire-on                requirement     FAIL new flow admitted while the retiring flow held the cell: {'backend_got': None, 'refused': 0}
+isolate1-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1101.486}
+isolate2-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1105.041}
+reserve-shared-off       counterexample  FAIL quiet listener 0/12 before relief
+reserve-enforced-off     counterexample  FAIL quiet listener 0/12 before relief
+empty-flow-off           control         PASS
+empty-cell-off           control         PASS
+up-off                   counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1101.982}
+isolate2-w2-off          counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1105.05}
+flows-w2-off             control         PASS
+retire-off               control         PASS
+== unit 15:04:42
+unit exit=0
+Build Summary: 35/35 steps succeeded; 1609/1707 tests passed (98 skipped)
+== fmt
+fmt exit=0
+== cell_wire (#181)
+exit=0
+28 / 28 pass; []
+== plan_wire (#174)
+exit=0
+== staged_start (#176)
+exit=0
+== udp_local_refusals (#188)
+exit=0
+udp_accounting cohort exit=0
+udp_accounting fail_up exit=0
+udp_accounting fail_down exit=0
+udp_accounting unreachable exit=0
+udp_accounting delayed exit=0
+udp_accounting local_connect exit=0
+udp_accounting kernel exit=0
+udp_accounting unknown exit=0
+== udp_source_exhaustion (#168)
+exit=0
+== udp_move_transactional (#172, pinned)
+exit=0
+== credit (#183)
+credit credit --burst stop exit=0
+credit fair --waiters 8 --first short exit=0
+credit zero --window 1.1 exit=0
+done 15:08:18

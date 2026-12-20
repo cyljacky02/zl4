@@ -55,3 +55,6 @@ docs/research/data/2026-12-20-merge-checkpoint/** -whitespace
 docs/research/data/2026-12-20-issue170/mutants/declorder.diff -whitespace
 docs/research/data/2026-12-20-issue170/mutants/noreserve.diff -whitespace
 docs/research/data/2026-12-20-issue170/z156-floor/170-mut-noreserve-1797771239-320252/build.log -whitespace
+# #182 record: verbatim guest consoles, rows and logs (padded result columns).
+docs/research/data/2026-12-20-issue182/z156-floor/** -whitespace
+docs/research/data/2026-12-20-issue182/z149-next/** -whitespace

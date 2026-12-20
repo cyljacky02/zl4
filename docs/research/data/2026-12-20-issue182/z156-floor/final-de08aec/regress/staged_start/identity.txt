@@ -1,0 +1,9 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+strace -- version 6.13
+setpriv from util-linux 2.41.5
+32c449b68f4d54ea9fabab97f110fa9c78e08e76ce2dc6824ecb08ae6b032a35  /home/bread.guest/z167-lab/182-1797772200-22730/final-de08aec/zl4-de08aec
+8ffeefa6143f7fce65ca654b00e4084c059af4ccc4f4212642136852c3719c1d  /home/bread.guest/z167-lab/182-1797772200-22730/final-de08aec/src/test/wire/staged_start.py
+2c06875c5c4fe1fd0c5d7aa7b849e94d1cb003d62732fa34c4346cd6521c973c  /home/bread.guest/z167-lab/182-1797772200-22730/final-de08aec/src/test/wire/staged_start.sh
+zl4 1.0.0-beta.1 (de08aec) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

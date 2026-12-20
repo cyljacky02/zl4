@@ -1,0 +1,13 @@
+lock acquired 14:06:41 lima-z156-floor
+/dev/vda1        20G   16G  3.3G  83% /
+Mem:            2916         392        1595           2        1109        2524
+lane de08aec rc=0
+lane ac4757f rc=0
+== compat -t (candidate, then baseline)
+compat: 15/15 configs exit the same on candidate and baseline; []
+regress rc=0
+mut-no-cell-cap-isolate2 requirement     FAIL bufs_held 64 != the budget 40 under pressure; quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1101.586}; cell peak 64 per worker (want 40, at most 40); bufs_held 64 above the budget 40 during the window
+mut-no-reserve-reserve   requirement     FAIL bufs_held 64 != the budget 48 under pressure; quiet listener 0/12 before relief; bufs_held 64 above the budget 48 during the window; no shedding counted although the budget bound
+mut-early-release-retire requirement     FAIL retiring flow not charged: zl4_cell_flows 0; new flow admitted while the retiring flow held the cell: {'backend_got': None, 'refused': 0}
+mut-empty-free-empty     requirement     FAIL pending 112 != the budget 20 under pressure; pending peak 112 != 20; no shedding counted although the budget bound
+done 14:13:32

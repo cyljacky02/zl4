@@ -1,0 +1,12 @@
+Sun Dec 20 14:59:18 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+6ae36da
+unit
+/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/green5
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   12G  6.7G  64% /
+Python 3.14.4
+0.17.0
+88e519234ebecf71d8aa7087ae1df1fe52e0d91f94c459aaa0257f128d65f7dd  src.tgz
