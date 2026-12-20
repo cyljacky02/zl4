@@ -229,6 +229,29 @@ pub const Workers = struct {
         self.joined = true;
     }
 
+    /// What the running workers actually set up, summed: the slots each one
+    /// mapped and the buffers it registered. Read once `start` returned, so
+    /// every running worker has crossed the readiness barrier, after which
+    /// it changes none of these until it drains.
+    pub fn acquired(self: *const Workers) Acquired {
+        var a = Acquired{};
+        for (self.threads[0..self.started]) |*t| {
+            if (t.worker.ready.load(.acquire) != 1) continue;
+            a.running += 1;
+            a.tcp_slots += t.worker.conns.cap;
+            a.udp_slots += t.worker.sessions.cap;
+            a.buffers += t.worker.br.count;
+        }
+        return a;
+    }
+
+    pub const Acquired = struct {
+        running: u32 = 0,
+        tcp_slots: u64 = 0,
+        udp_slots: u64 = 0,
+        buffers: u64 = 0,
+    };
+
     /// Consume the handle, after main has joined auxiliary borrowers. Never
     /// clean up a worker's ring or backing here: usable workers released it
     /// before join; unusable rings retain it until process exit. Close the

@@ -223,6 +223,64 @@ pub fn presizeFdTable(want: u64) u64 {
     return hi + 1;
 }
 
+/// How many descriptors this process has open, from /proc/self/fd, not
+/// counting the one used to list them; null when /proc cannot say.
+pub fn openDescriptorCount() ?u64 {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const dir: fd_t = @intCast(rc);
+    defer closeFd(dir);
+    var total: u64 = 0;
+    var buffer: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) return null;
+        if (n == 0) return total;
+        var offset: usize = 0;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            offset += entry.reclen;
+            // "." and ".." are not descriptors.
+            const fd = std.fmt.parseInt(u64, std.mem.span(name), 10) catch continue;
+            if (fd == @as(u64, @intCast(dir))) continue;
+            total += 1;
+        }
+    }
+}
+
+/// An inclusive range of ports.
+pub const PortRange = struct {
+    lo: u32,
+    hi: u32,
+
+    pub fn count(r: PortRange) u64 {
+        return if (r.hi < r.lo) 0 else @as(u64, r.hi - r.lo) + 1;
+    }
+};
+
+/// `net.ipv4.ip_local_port_range` in this network namespace: the ports the
+/// kernel picks a source port from for an unbound socket. Null when it
+/// cannot be read. IPv6 sockets draw from the same range.
+pub fn localPortRange() ?PortRange {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/net/ipv4/ip_local_port_range", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: fd_t = @intCast(rc);
+    defer closeFd(fd);
+    var buf: [64]u8 = undefined;
+    const got = linux.read(fd, &buf, buf.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    return parsePortRange(buf[0..got]);
+}
+
+fn parsePortRange(text: []const u8) ?PortRange {
+    var it = std.mem.tokenizeAny(u8, text, " \t\n");
+    const lo = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    const hi = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    return .{ .lo = lo, .hi = hi };
+}
+
 pub fn raiseMemlockLimit() void {
     var rl = posix.getrlimit(.MEMLOCK) catch return;
     if (rl.cur < rl.max) {

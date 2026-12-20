@@ -36,7 +36,7 @@ const NILB = bufring.NIL;
 
 /// Datagrams in flight towards one peer before we start shedding. UDP has no
 /// flow control, so the only honest response to a backlog is to drop.
-const MAX_INFLIGHT: u16 = 64;
+pub const MAX_INFLIGHT: u16 = 64;
 
 const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);

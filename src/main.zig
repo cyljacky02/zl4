@@ -115,7 +115,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
 
     if (test_only) {
-        summarise(&cfg);
+        summarise(run_plan);
+        sys.info("resources acquired: none; -t binds nothing and acquires nothing", .{});
         sys.info("configuration OK: this checked the plan only. Nothing was bound, and no kernel feature, permission or capacity was checked or acquired; a start does that and reports what it got", .{});
         return 0;
     }
@@ -163,15 +164,16 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf[0..n];
 }
 
-fn summarise(cfg: *const config.Config) void {
+fn summarise(run_plan: plan.Plan) void {
+    const cfg = run_plan.cfg;
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
     sys.info("zero-copy transmit: {d} notification slots per direction (build-time; default 4)", .{send_pipeline.ZC_SLOTS});
     if (metrics.SLOT_USED_MASK)
         sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
-        sys.info("listen {s} {s}  balance={s} servers={d}", .{
-            @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len,
+        sys.info("listen {s} {s}  balance={s} servers={d} cell={s}", .{
+            @tagName(l.proto), l.addr.str(&b1), @tagName(l.balance), l.servers.len, run_plan.cellOf(l).name,
         });
         // The knob's proof of application for a rig, as `recv bundles:` is
         // for recv_bundle: on a small-message load the zero-copy counters
@@ -195,6 +197,42 @@ fn summarise(cfg: *const config.Config) void {
             sys.info("    server {s} weight={d}", .{ s.addr.str(&b2), s.weight });
         }
     }
+    run_plan.report();
+}
+
+/// What a start got, beside what the workers report: the descriptor limit
+/// and table, and the namespace's automatic port range. `auxiliary` counts
+/// the descriptors the stats listener and the health probes open later.
+fn acquired(cfg: *const config.Config, got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
+    var auxiliary: u64 = if (cfg.stats != null) 1 else 0;
+    for (cfg.listeners) |*l| {
+        if (l.health.enabled) auxiliary += l.servers.len;
+    }
+    return .{
+        .workers_running = got.running,
+        .tcp_slots = got.tcp_slots,
+        .udp_slots = got.udp_slots,
+        .buffers = got.buffers,
+        .nofile = nofile,
+        .descriptors_in_use = sys.openDescriptorCount(),
+        .auxiliary = auxiliary,
+        .source_ports = sys.localPortRange(),
+    };
+}
+
+/// `zl4_listener_cell` series, one per listener, rendered once.
+fn listenerCells(gpa: std.mem.Allocator, run_plan: plan.Plan) ![]metrics.ListenerCell {
+    const cfg = run_plan.cfg;
+    const out = try gpa.alloc(metrics.ListenerCell, cfg.listeners.len);
+    for (cfg.listeners, out) |*l, *m| {
+        var b: [64]u8 = undefined;
+        m.* = .{
+            .proto = @tagName(l.proto),
+            .listener = try gpa.dupe(u8, l.addr.str(&b)),
+            .cell = run_plan.cellOf(l).name,
+        };
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +273,8 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     defer signals.close();
 
     // --- workers ------------------------------------------------------------
-    summarise(cfg);
+    summarise(run_plan);
+    const cells = try listenerCells(gpa, run_plan);
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
@@ -245,6 +284,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
     const owned_workers = try worker_set.Workers.start(gpa, &shared);
+    run_plan.reportAcquired(acquired(cfg, owned_workers.acquired(), nofile));
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
@@ -254,7 +294,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
         .{&checker},
     ) catch null;
 
-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs() };
+    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .cells = cells };
     var stats_server = metrics.Server{
         .reg = &registry,
         .addr = cfg.stats orelse .{},

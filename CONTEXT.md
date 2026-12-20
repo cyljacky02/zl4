@@ -19,3 +19,15 @@ _Avoid_: core feature, required feature, baseline feature
 **Optional kernel feature**:
 A kernel capability zl4 uses only when a configuration knob enables it.
 _Avoid_: optional feature, gated feature, fallback
+
+**Cell**:
+A set of listeners the operator allows to interfere with each other, with what they ask for: protected work, flow limits, an overload outcome, a recovery policy and a service objective.
+_Avoid_: service class, pool, TCP/UDP class
+
+**Implicit cell**:
+The cell named `default` that holds every listener without a `cell` directive, with zl4's behaviour from before cells existed.
+_Avoid_: default pool, global cell
+
+**Resource receipt**:
+What a start actually acquired, as distinct from what the configuration requested and what the plan estimated.
+_Avoid_: capacity, entitlement

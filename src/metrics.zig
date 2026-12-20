@@ -386,6 +386,16 @@ pub const Stats = struct {
 pub const Registry = struct {
     workers: []Stats,
     start_ms: u64,
+    /// Each listener's effective cell, from the run plan (#181).
+    cells: []const ListenerCell = &.{},
+};
+
+/// One `zl4_listener_cell` series: a listener and the cell the plan put it
+/// in. One per listener, so the cardinality is the configuration's.
+pub const ListenerCell = struct {
+    proto: []const u8,
+    listener: []const u8,
+    cell: []const u8,
 };
 
 const Field = struct {
@@ -569,6 +579,12 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
             @tagName(reason), refusalTotal(reg, reason),
         }) catch return buf[0..n]).len;
     }
+    n += (std.mem.print(buf[n..], "# TYPE zl4_listener_cell gauge\n", .{}) catch return buf[0..n]).len;
+    for (reg.cells) |c| {
+        n += (std.mem.print(buf[n..], "zl4_listener_cell{{proto=\"{s}\",listener=\"{s}\",cell=\"{s}\"}} 1\n", .{
+            c.proto, c.listener, c.cell,
+        }) catch return buf[0..n]).len;
+    }
     if (SLOT_USED_MASK) {
         n += (std.mem.print(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
             slotUsedMask(reg),
@@ -615,6 +631,10 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
             @tagName(reason), refusalTotal(reg, reason),
         });
+    }
+    sys.infoTo(fd, "# TYPE zl4_listener_cell gauge", .{});
+    for (reg.cells) |c| {
+        sys.infoTo(fd, "zl4_listener_cell{{proto=\"{s}\",listener=\"{s}\",cell=\"{s}\"}} 1", .{ c.proto, c.listener, c.cell });
     }
     if (SLOT_USED_MASK) {
         sys.infoTo(fd, "# TYPE zl4_zc_slot_used_mask gauge", .{});
