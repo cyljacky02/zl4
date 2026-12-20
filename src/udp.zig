@@ -113,7 +113,9 @@ pub const Session = struct {
     /// Same address in kernel form: the destination of every reply, and it
     /// must stay put for as long as a send references it.
     sa: [28]u8 align(8) = @splat(0),
-    sa_len: u32 = 0,
+    // sockaddr_in and sockaddr_in6 are 16 and 28 bytes respectively.
+    // One byte keeps the #188 drop sample within the #149 session budget.
+    sa_len: u8 = 0,
     /// Where the client sent its datagrams, on a wildcard listener: the other
     /// half of the flow key, and the source every reply names. Unnamed on a
     /// listener bound to one address, and for a destination no reply can come
@@ -358,7 +360,7 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source)
     s.gen = gen;
     s.lid = lid;
     s.key = key;
-    s.sa_len = key.toRaw(&s.sa);
+    s.sa_len = @intCast(key.toRaw(&s.sa));
     s.from = from.*;
 
     const l = &w.listeners[lid];
