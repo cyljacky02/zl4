@@ -242,9 +242,11 @@ pub const Worker = struct {
     /// The drain's cancel of the wake read was refused; the tick asks again.
     wake_cancel_owed: bool = false,
     /// Cancels, connect deadlines and credit-turn no-ops submitted whose
-    /// completions have not arrived. Each posts exactly one; none is a reference to an object, but
-    /// the worker is not quiescent until all have (`settle`).
+    /// completions have not arrived. None is an object reference, but the
+    /// worker is not quiescent until all have posted (`settle`).
     control_inflight: u32 = 0,
+    /// At most one credit continuation is outstanding, counted above.
+    turn_armed: bool = false,
     /// Everything else has settled and the tick, the drain's progress source,
     /// is being retired: it is never armed again (`settle`).
     tick_retiring: bool = false,
@@ -900,7 +902,11 @@ pub const Worker = struct {
     /// any accept/receive. Never ask it to wait if a control re-arm failed:
     /// there may be no timeout or wake read among the entries it consumes.
     fn mayWait(self: *const Worker) bool {
-        return self.tick_armed and (self.wake_armed or self.draining);
+        if (!self.tick_armed or (!self.wake_armed and !self.draining)) return false;
+        // If the continuation was refused, take another lap just as for a
+        // missing tick: otherwise idle receives could make the tick our only
+        // way to serve the next waiter despite positive credit.
+        return self.turn_armed or !self.parked.waiting() or self.br.available() == 0;
     }
 
     fn waitForCompletions(self: *Worker) !u32 {
@@ -958,14 +964,21 @@ pub const Worker = struct {
         }
     }
 
+    /// Would a new receive pass buffer admission immediately, without
+    /// parking? A prospective replacement can ask before committing (#172).
+    /// This reserves nothing; SQ room and relay eligibility are separate.
+    pub fn canArmNewReceive(self: *const Worker) bool {
+        return self.parked.canAdmitNew(self.br.available());
+    }
+
     /// Whether the receive `node` names is to be submitted now. One due while
     /// userspace holds every buffer would fail ENOBUFS at once, because
     /// io_uring picks the buffer before it looks for data: it parks instead,
     /// until returned buffers give it a turn (`publishBuffers`), and
-    /// `buf_exhausted` counts it. One due while a few buffers are free but
-    /// other receives wait for them queues behind those, uncounted.
+    /// `buf_exhausted` counts it. One due while buffers are free but other
+    /// receives wait for them queues behind those, uncounted.
     pub fn receiveDue(self: *Worker, node: rearm.Node) bool {
-        switch (self.parked.admit(self, node, self.br.available(), self.br.count)) {
+        switch (self.parked.admit(self, node, self.br.available())) {
             .submit => return true,
             .parked => self.stats.buf_exhausted.inc(),
             .queued, .not_due => {},
@@ -978,13 +991,16 @@ pub const Worker = struct {
     /// which counts it there, or goes ahead or queues because buffers came
     /// back in the meantime; a retired receive's does not count.
     pub fn receiveEnded(self: *Worker, node: rearm.Node, nobufs: bool) void {
-        const counted = self.stats.buf_exhausted.get();
         self.submitArm(node);
-        if (!nobufs or self.stats.buf_exhausted.get() != counted) return;
+        if (!nobufs) return;
         switch (self.armOf(node).state) {
-            .retired, .retired_armed => {},
-            else => self.stats.buf_exhausted.inc(),
+            .retired, .retired_armed => return,
+            // Only a dry park already counted this shortage. Submitting an
+            // arm cannot change buffer ownership or dispatch completions.
+            .short_of_buffers => if (self.br.available() == 0) return,
+            else => {},
         }
+        self.stats.buf_exhausted.inc();
     }
 
     // -----------------------------------------------------------------------
@@ -1067,15 +1083,15 @@ pub const Worker = struct {
 
     /// A draining worker's quiescence, asked once per lap after dispatch.
     /// Empty pools are not enough: every listener arm, the wake read, every
-    /// cancel and connect deadline, and then the tick must have posted its
-    /// final completion. A cancel's completion is not its target's. The tick
+    /// cancel, connect deadline and credit continuation, and then the tick
+    /// must have posted its final completion. A cancel's completion is not its target's. The tick
     /// keeps running while anything else is out, so refused cancels are asked
     /// for again and the drain deadline is enforced; once nothing else is,
     /// it is cancelled, never re-armed, and waited out like the rest.
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
         if (self.now >= self.abandon_at) {
-            sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
+            sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels, deadlines and credit turns {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
                 self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
                 @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
             });
@@ -1093,40 +1109,33 @@ pub const Worker = struct {
         return .busy;
     }
 
-    /// A cancel's or a connect deadline's own completion.
+    /// A cancel's, connect deadline's or credit continuation's completion.
     fn controlEnded(self: *Worker) void {
         std.debug.assert(self.control_inflight > 0);
         // Wrapping keeps a miscount failing safe: never settled, abandoned.
         self.control_inflight -%= 1;
     }
 
-    /// Publish the buffers this iteration released, once, then give the
-    /// parked receives what the free ones allow (rearm.zig). With an eighth
-    /// of the arena free, every one is submitted. Below that, the oldest gets
-    /// a turn each lap while any buffer is free: the held ones may never come
-    /// back (a peer that never reads, `idle_timeout 0`), so waiting for the
-    /// eighth could strand a receive with buffers free (#143, #183). With
-    /// none free, nothing: woken into a dry arena, each would complete ENOBUFS
-    /// and park again, ~100k/s of pure spin (#28).
-    ///
-    /// A turn whose receive finds nothing to read completes nothing, so while
-    /// receives still wait the turn also queues a no-op: its completion is
-    /// the next lap, and the next turn, without a tick. A turn whose receive
-    /// takes the free buffers and runs out parks it behind the others.
+    /// Publish once, then attempt a bounded FIFO batch, or just one below
+    /// an eighth free. A paused or refused arm also spends its turn. Idle
+    /// receives may never complete, so continue on a counted no-op while
+    /// credit and waiters remain. No credit means neither receives nor a
+    /// continuation: submitting into a dry arena would spin on ENOBUFS.
     pub fn publishBuffers(self: *Worker) void {
         _ = self.br.flush();
         if (!self.parked.waiting()) return;
         const available = self.br.available();
-        var due = self.parked.wake(self, available, self.br.count);
-        while (due.next()) |node| self.submitArm(node);
-        const node = self.parked.turn(self, available) orelse return;
-        self.submitArm(node);
-        self.parked.endTurn();
-        if (!self.parked.waiting()) return;
-        // Refused, it leaves the next turn to the next completion or tick.
-        const s = self.sqe() orelse return;
+        if (available == 0) return;
+        for (0..rearm.Parked.budget(available, self.br.count)) |_| {
+            const node = self.parked.turn(self, available) orelse return;
+            self.submitArm(node);
+            self.parked.endTurn();
+        }
+        if (!self.parked.waiting() or self.turn_armed) return;
+        const s = self.sqe() orelse return; // mayWait keeps the next lap live.
         s.prep_nop();
         s.user_data = (UD{ .op = .turn }).pack();
+        self.turn_armed = true;
         self.control_inflight += 1;
     }
 
@@ -1193,7 +1202,11 @@ pub const Worker = struct {
         _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
-            .cancel, .deadline, .turn => self.controlEnded(),
+            .cancel, .deadline => self.controlEnded(),
+            .turn => {
+                self.turn_armed = false;
+                self.controlEnded();
+            },
             .evidence_cancel => {
                 if (evidence_enabled)
                     _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
@@ -3605,6 +3618,7 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
         recv.* = .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = 17 };
     }
+    try std.testing.expect(!w.canArmNewReceive());
     for (expected[0..40]) |recv| udp.armUpstreamRecv(w, recv.idx);
     var it = queuedEntries(w);
     w.publishBuffers();
@@ -3618,6 +3632,7 @@ fn boundedBulkTurns(fx: *Fixture) !void {
     }
     const next = it.next() orelse return error.MissingContinuation;
     try std.testing.expectEqual(linux.IORING_OP.NOP, next.opcode);
+    try std.testing.expect(!w.canArmNewReceive());
     udp.armUpstreamRecv(w, expected[40].idx);
     try std.testing.expect(it.next() == null);
 
@@ -3628,6 +3643,7 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         try std.testing.expectEqual(recv.pack(), sqe.user_data);
     }
     try std.testing.expect(it.next() == null);
+    try std.testing.expect(w.canArmNewReceive());
 }
 
 // #125/#129/#183: returned buffers give a parked return receive a turn even

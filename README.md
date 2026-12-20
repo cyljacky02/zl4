@@ -183,10 +183,11 @@ Two independent mechanisms, both necessary:
   way at once. So a receive due while every buffer is held, a TCP
   connection's or a UDP session's or listener's, is parked on an intrusive
   queue instead. Buffers are published back to the ring once per event-loop
-  iteration rather than once per buffer, and the first publish that leaves
-  an eighth of the ring free re-arms everything parked (#28, #125). Below
-  that, each iteration with any buffer free gives the oldest parked receive
-  one turn, and a receive due while others wait queues behind them, so a
+  iteration rather than once per buffer. With at least an eighth free each
+  iteration tries a batch of up to 32 parked receives, no more than the
+  number of free buffers (#28, #125). Below that, each iteration with any
+  buffer free gives the oldest parked receive one turn. New arrivals queue
+  behind earlier waiters in both cases, so a
   few returned buffers are not stranded behind held ones that may never
   come back (#143, #183). With no buffer free, nothing is submitted.
 
@@ -763,7 +764,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 |---|---|
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
-| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while a few buffers are free is not counted (#183). |
+| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
