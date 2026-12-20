@@ -163,6 +163,7 @@ pub const Listener = struct {
     /// The drain retired this arm while it was in flight, and the ring
     /// refused the cancel: the next tick asks again (`retryRefused`).
     cancel_owed: bool = false,
+    sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
     /// failure until a tick finds the arm standing again. One warning per
     /// episode, however many ticks it lasts (#117).
@@ -264,6 +265,8 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    sample_listener: usize = 0,
+    sample_session: u32 = 0,
     draining: bool = false,
     drain_deadline: u64 = 0,
     /// Published by the worker thread once `init` has settled: 1 when it
@@ -1077,7 +1080,7 @@ pub const Worker = struct {
         std.debug.assert(self.draining);
         if (self.now >= self.abandon_at) {
             sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
-                self.id,                         self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
+                self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
                 @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
             });
             return .abandoned;
@@ -1284,6 +1287,7 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
+            udp.sampleTick(self);
             var idx = self.sess_wheel.advance(self.sessions.items, self.now);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
@@ -1377,6 +1381,7 @@ pub const Worker = struct {
             // cancel is owed, and the tick asks again.
             if (self.parked.retire(self, listenerArm(@intCast(i)))) self.cancelListener(@intCast(i));
             if (l.fd < 0) continue;
+            if (l.cfg.proto == .udp) udp.sampleDrops(self.stats.udp(.up), l.fd, &l.sampled_drops);
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
@@ -3161,6 +3166,42 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     w.dispatch(posted(close, 0, 0));
     try std.testing.expectEqual(udp.State.free, s.state);
     try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+test "UDP cancellation settles only its target and does not consume another pending send" {
+    try Fixture.inChild(.{ .proto = .udp }, udpCancelledSend);
+}
+
+fn udpCancelledSend(fx: *Fixture) !void {
+    const w = &fx.w;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, request.op);
+    // Empty reply: no payload buffer, but a full send obligation.
+    w.dispatch(posted(recv, 0, 0));
+    const reply = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_cli, reply.op);
+    try std.testing.expect(w.cancelByUserData(request.pack()));
+    const cancel = UD.unpack(queued(w, 0).user_data);
+    w.dispatch(posted(cancel, 0, 0));
+    const up = fx.stats.udp(.up);
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), up.cancelled.get());
+    w.dispatch(posted(request, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), up.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), up.local_completed.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    w.dispatch(posted(reply, 0, 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 

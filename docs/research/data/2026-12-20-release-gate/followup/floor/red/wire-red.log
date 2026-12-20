@@ -1,0 +1,45 @@
+ok   known-good
+FAIL no-witness: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+FAIL failed-proxy: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 tcp/bytes-and-eof attempt 1: observations do not establish PASS
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+FAIL unexercised: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+FAIL altered-peer: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+FAIL unknown-observation: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 tcp/bytes-and-eof attempt 1: observations do not establish PASS
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+FAIL false-control: exit 0, wanted 1 ::error:: lines are not exactly: ::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient
+     Release evidence: 1 lanes, 3 cases, 3 attempts, all of candidate 8509b2518c27da650b93efe6b8dfad5acb30ad0f797a1ce5de2f0b0291f146a6 (aarch64) at 0123456789abcdef0123456789abcdef01234567.
+ok   wrong-recipient-outcome
+ok   renamed-case-same-count
+ok   missing-case
+ok   duplicated-case
+ok   duplicated-manifest-case
+ok   missing-lane
+ok   extra-lane
+ok   failed-retry-retained
+ok   blind-control
+ok   skipped-case
+ok   unknown-outcome
+ok   truncated-attempt
+ok   unsealed-lane
+ok   unsealed-attempt
+ok   altered-after-seal
+ok   unreadable-attempt
+ok   unreadable-manifest
+ok   truncated-manifest
+ok   malformed-manifest
+ok   stale-binary
+ok   rebuilt-candidate
+ok   x86_64-candidate
+ok   non-default-build
+ok   wrong-kernel
+ok   two-boots
+ok   wrong-arch-attempt
+ok   root-proxy
+ok   shared-netns
+ok   historical-receipt
+ok   captured-live-receipt
+ok   captured-defective-binary
+::error::release-gate-test.sh: 6 case(s) failed: no-witness failed-proxy unexercised altered-peer unknown-observation false-control

@@ -18,8 +18,9 @@ A version with a hyphen, such as `1.0.0-beta.2`, is a pre-release.
    gh workflow run release.yml --ref main
    ```
 
-   It runs test.yml's six lanes, builds the archive, checks `zl4 -V`, and
-   keeps the archive as a workflow artifact. Nothing is published.
+   It builds one candidate, checks `zl4 -V`, runs test.yml's six lanes and
+   checks the candidate at independent peers on both pinned kernels before
+   packaging that same binary. Nothing is published.
 3. Tag the commit the dry run passed on, and push the tag:
 
    ```
@@ -31,6 +32,26 @@ A version with a hyphen, such as `1.0.0-beta.2`, is a pre-release.
    **draft** release with the archive and `SHA256SUMS` attached, marked as a
    pre-release when the version has a hyphen.
 4. Read the draft, then publish it.
+
+## What authorizes packaging
+
+`release.yml` builds once. Its read-only build job passes the SHA-256 and a
+single candidate artifact to the reusable correctness workflow. All six
+lanes must pass Zig accounting: `.github/zig-suites.tsv` pins each suite and
+one identifying case, the replay checks every outcome and the existing named
+skip policy still applies. This is supporting evidence, not a wire test.
+
+The two fast VM lanes additionally run `.github/wire-lane.sh` against the
+downloaded candidate on 6.12.115 and 6.18.60. Only namespace setup runs as
+guest root. Each lane uploads raw attempts even on failure (`wire-<attempt>-<kernel>`;
+setup output is under `correctness-<kernel>-fast-<attempt>`). The packaging
+job checks the candidate digest again and runs `.github/release-gate.py`
+against `.github/release-evidence.tsv` before writing the archive. It never
+rebuilds, uses a checked-in receipt, or falls back to standalone `test.yml`.
+After a failed run, rerun **all jobs** so every artifact belongs to the same
+run attempt. A kernel pin change must update both the workflow matrix and
+the manifest. The seven named peer cases and controls are not the full #193
+qualification matrix.
 
 The archive holds `zl4`, `LICENSE` (Apache-2.0), `zl4.conf.example`,
 `README.md` and the notes. `zl4` is a static x86_64-linux

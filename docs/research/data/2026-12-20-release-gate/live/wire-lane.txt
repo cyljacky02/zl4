@@ -1,0 +1,16 @@
+udp/exact-recipient attempt 1: PASS
+tcp/bytes-and-eof attempt 1: PASS
+udp/established-under-port-exhaustion attempt 1: PASS
+control/planted-wrong-recipient attempt 1: FAIL wrong-recipient
+control/planted-altered-payload attempt 1: FAIL altered-payload
+control/planted-missing-pressure attempt 1: FAIL missing-pressure
+control/planted-absent-workload attempt 1: FAIL absent-workload
+wire-lane run 1 exit=0
+udp/exact-recipient attempt 2: PASS
+tcp/bytes-and-eof attempt 2: PASS
+udp/established-under-port-exhaustion attempt 2: PASS
+control/planted-wrong-recipient attempt 2: FAIL wrong-recipient
+control/planted-altered-payload attempt 2: FAIL altered-payload
+control/planted-missing-pressure attempt 2: FAIL missing-pressure
+control/planted-absent-workload attempt 2: FAIL absent-workload
+wire-lane run 2 exit=0
