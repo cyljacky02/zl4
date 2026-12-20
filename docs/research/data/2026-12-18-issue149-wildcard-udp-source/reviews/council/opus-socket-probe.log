@@ -1,0 +1,87 @@
+# kernel 6.8.0-117-generic python 3.13.5
+loopback: uid=0 listener 0.0.0.0  client 127.0.0.1->127.0.0.2 reply=sendto   sent; connected client: nothing; unconnected client: got b'r' from 127.0.0.1
+loopback: uid=0 listener 0.0.0.0  client 127.0.0.1->127.0.0.2 reply=pktinfo  sent; connected client: got b'r' from 127.0.0.2; unconnected client: got b'r' from 127.0.0.2
+loopback: uid=0 listener [::]     client 127.0.0.1->127.0.0.2 reply=sendto   sent; connected client: nothing; unconnected client: got b'r' from 127.0.0.1
+loopback: uid=0 listener [::]     client 127.0.0.1->127.0.0.2 reply=pktinfo  sent; connected client: got b'r' from 127.0.0.2; unconnected client: got b'r' from 127.0.0.2
+vip: listener 0.0.0.0 IP_PKTINFO       client->10.9.0.1     cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.1', 12)] reply=sendto   sent       connected client: got b'r' from 10.9.0.1
+vip: listener 0.0.0.0 IP_PKTINFO       client->10.9.0.1     cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.1', 12)] reply=pktinfo  sent       connected client: got b'r' from 10.9.0.1
+vip: listener 0.0.0.0 IP_PKTINFO       client->10.9.0.100   cmsg=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] reply=sendto   sent       connected client: nothing
+vip: listener 0.0.0.0 IP_PKTINFO       client->10.9.0.100   cmsg=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] reply=pktinfo  sent       connected client: got b'r' from 10.9.0.100
+vip: listener [::] IPV6_RECVPKTINFO    client->10.9.0.1     cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.1', 20)] reply=sendto   sent       connected client: got b'r' from 10.9.0.1
+vip: listener [::] IPV6_RECVPKTINFO    client->10.9.0.1     cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.1', 20)] reply=pktinfo  sent       connected client: got b'r' from 10.9.0.1
+vip: listener [::] IPV6_RECVPKTINFO    client->10.9.0.100   cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.100', 20)] reply=sendto   sent       connected client: nothing
+vip: listener [::] IPV6_RECVPKTINFO    client->10.9.0.100   cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.100', 20)] reply=pktinfo  sent       connected client: got b'r' from 10.9.0.100
+vip: listener [::] IPV6_RECVPKTINFO    client->fd00:9::1    cmsg=[('IPV6_PKTINFO', 4, 'fd00:9::1', 20)] reply=sendto   sent       connected client: nothing
+vip: listener [::] IPV6_RECVPKTINFO    client->fd00:9::1    cmsg=[('IPV6_PKTINFO', 4, 'fd00:9::1', 20)] reply=pktinfo  sent       connected client: got b'r' from fd00:9::1
+vip: listener [::] IPV6_RECVPKTINFO    client->fd00:9::100  cmsg=[('IPV6_PKTINFO', 4, 'fd00:9::100', 20)] reply=sendto   sent       connected client: got b'r' from fd00:9::100
+vip: listener [::] IPV6_RECVPKTINFO    client->fd00:9::100  cmsg=[('IPV6_PKTINFO', 4, 'fd00:9::100', 20)] reply=pktinfo  sent       connected client: got b'r' from fd00:9::100
+layout: v4 opts={'v4info': True} dst=10.9.0.100   ancbuf=256 cmsgs=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] space_used=32 MSG_CTRUNC=False
+layout: v4 opts={'v4info': True} dst=10.9.0.100   ancbuf= 32 cmsgs=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] space_used=32 MSG_CTRUNC=False
+layout: v4 opts={'v4info': True} dst=10.9.0.100   ancbuf= 16 cmsgs=[('TRUNCATED', 0, 8, 0)] space_used=16 MSG_CTRUNC=True
+layout: v4 opts={'v4info': True} dst=10.9.0.100   ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=10.9.0.100   ancbuf=256 cmsgs=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.100', 20)] space_used=40 MSG_CTRUNC=False
+layout: dual opts={'v6info': True} dst=10.9.0.100   ancbuf= 32 cmsgs=[('TRUNCATED', 41, 50, 16)] space_used=32 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=10.9.0.100   ancbuf= 16 cmsgs=[('TRUNCATED', 41, 50, 0)] space_used=16 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=10.9.0.100   ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=fd00:9::100  ancbuf=256 cmsgs=[('IPV6_PKTINFO', 4, 'fd00:9::100', 20)] space_used=40 MSG_CTRUNC=False
+layout: dual opts={'v6info': True} dst=fd00:9::100  ancbuf= 32 cmsgs=[('TRUNCATED', 41, 50, 16)] space_used=32 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=fd00:9::100  ancbuf= 16 cmsgs=[('TRUNCATED', 41, 50, 0)] space_used=16 MSG_CTRUNC=True
+layout: dual opts={'v6info': True} dst=fd00:9::100  ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=10.9.0.100   ancbuf=256 cmsgs=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.100', 20), ('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] space_used=72 MSG_CTRUNC=False
+layout: dual opts={'v6info': True, 'v4info': True} dst=10.9.0.100   ancbuf= 32 cmsgs=[('TRUNCATED', 41, 50, 16)] space_used=32 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=10.9.0.100   ancbuf= 16 cmsgs=[('TRUNCATED', 41, 50, 0)] space_used=16 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=10.9.0.100   ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=fd00:9::100  ancbuf=256 cmsgs=[('IPV6_PKTINFO', 4, 'fd00:9::100', 20)] space_used=40 MSG_CTRUNC=False
+layout: dual opts={'v6info': True, 'v4info': True} dst=fd00:9::100  ancbuf= 32 cmsgs=[('TRUNCATED', 41, 50, 16)] space_used=32 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=fd00:9::100  ancbuf= 16 cmsgs=[('TRUNCATED', 41, 50, 0)] space_used=16 MSG_CTRUNC=True
+layout: dual opts={'v6info': True, 'v4info': True} dst=fd00:9::100  ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+layout: dual opts={'v4info': True} dst=10.9.0.100   ancbuf=256 cmsgs=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] space_used=32 MSG_CTRUNC=False
+layout: dual opts={'v4info': True} dst=10.9.0.100   ancbuf= 32 cmsgs=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] space_used=32 MSG_CTRUNC=False
+layout: dual opts={'v4info': True} dst=10.9.0.100   ancbuf= 16 cmsgs=[('TRUNCATED', 0, 8, 0)] space_used=16 MSG_CTRUNC=True
+layout: dual opts={'v4info': True} dst=10.9.0.100   ancbuf=  0 cmsgs=[] space_used=0 MSG_CTRUNC=True
+bcast: 0.0.0.0+IP_PKTINFO     client->10.9.0.255      cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->10.9.0.255      cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=spec_dst   sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->10.9.0.255      cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=header_dst errno ENETUNREACH client sees: nothing
+bcast: 0.0.0.0+IP_PKTINFO     client->255.255.255.255 cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->255.255.255.255 cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=spec_dst   sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->255.255.255.255 cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=header_dst errno EINVAL   client sees: nothing
+bcast: 0.0.0.0+IP_PKTINFO     client->239.1.2.3       cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '239.1.2.3', 12)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->239.1.2.3       cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '239.1.2.3', 12)] reply=spec_dst   sent           client sees: got b'r' from 10.9.0.1
+bcast: 0.0.0.0+IP_PKTINFO     client->239.1.2.3       cmsg=[('IP_PKTINFO', 4, '10.9.0.1', '239.1.2.3', 12)] reply=header_dst errno EINVAL   client sees: nothing
+bcast: [::]+IPV6_RECVPKTINFO  client->10.9.0.255      cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.255', 20)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+IPV6_RECVPKTINFO  client->10.9.0.255      spec_dst: not available (no IP_PKTINFO)
+bcast: [::]+IPV6_RECVPKTINFO  client->10.9.0.255      cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.255', 20)] reply=header_dst errno ENETUNREACH client sees: nothing
+bcast: [::]+IPV6_RECVPKTINFO  client->255.255.255.255 cmsg=[('IPV6_PKTINFO', 4, '::ffff:255.255.255.255', 20)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+IPV6_RECVPKTINFO  client->255.255.255.255 spec_dst: not available (no IP_PKTINFO)
+bcast: [::]+IPV6_RECVPKTINFO  client->255.255.255.255 cmsg=[('IPV6_PKTINFO', 4, '::ffff:255.255.255.255', 20)] reply=header_dst errno EINVAL   client sees: nothing
+bcast: [::]+IPV6_RECVPKTINFO  client->239.1.2.3       listener received nothing
+bcast: [::]+IPV6_RECVPKTINFO  client->239.1.2.3       listener received nothing
+bcast: [::]+IPV6_RECVPKTINFO  client->239.1.2.3       listener received nothing
+bcast: [::]+both              client->10.9.0.255      cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+both              client->10.9.0.255      cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=spec_dst   sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+both              client->10.9.0.255      cmsg=[('IPV6_PKTINFO', 4, '::ffff:10.9.0.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '10.9.0.255', 12)] reply=header_dst errno ENETUNREACH client sees: nothing
+bcast: [::]+both              client->255.255.255.255 cmsg=[('IPV6_PKTINFO', 4, '::ffff:255.255.255.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=sendto     sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+both              client->255.255.255.255 cmsg=[('IPV6_PKTINFO', 4, '::ffff:255.255.255.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=spec_dst   sent           client sees: got b'r' from 10.9.0.1
+bcast: [::]+both              client->255.255.255.255 cmsg=[('IPV6_PKTINFO', 4, '::ffff:255.255.255.255', 20), ('IP_PKTINFO', 4, '10.9.0.1', '255.255.255.255', 12)] reply=header_dst errno EINVAL   client sees: nothing
+bcast: [::]+both              client->239.1.2.3       listener received nothing
+bcast: [::]+both              client->239.1.2.3       listener received nothing
+bcast: [::]+both              client->239.1.2.3       listener received nothing
+linklocal: global client fd00:9::2 -> host link-local fe80::e093:eeff:fe12:44d4: pktinfo ifindex=0: errno EINVAL; client sees nothing
+linklocal: global client fd00:9::2 -> host link-local fe80::e093:eeff:fe12:44d4: pktinfo ifindex=4: sent; client sees got b'r' from fe80::e093:eeff:fe12:44d4
+dnat: client->10.9.0.200 DNAT to .100; cmsg=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] reply=sendto   sent; connected client: nothing
+dnat: client->10.9.0.200 DNAT to .100; cmsg=[('IP_PKTINFO', 4, '10.9.0.100', '10.9.0.100', 12)] reply=pktinfo  sent; connected client: got b'r' from 10.9.0.200
+reuseport: 4 wildcard sockets in one group; of 64 client ports each sending to ['10.9.0.1', '10.9.0.100'], 0 landed on different members
+reuseport: 4 wildcard sockets in one group; of 64 client ports each sending to ['fd00:9::1', 'fd00:9::100'], 0 landed on different members
+removed: 10.9.0.100 removed after the request: pktinfo reply errno ENETUNREACH; sendto reply sent
+removed: fd00:9::100 removed after the request: pktinfo reply errno EINVAL; sendto reply sent
+nonlocal: ip_nonlocal_bind=0 IP_TRANSPARENT=0 source 10.77.0.1  : errno ENETUNREACH
+nonlocal: ip_nonlocal_bind=0 IP_TRANSPARENT=0 source fd00:77::1 : errno EINVAL
+nonlocal: ip_nonlocal_bind=0 IP_TRANSPARENT=1 source 10.77.0.1  : sent
+nonlocal: ip_nonlocal_bind=0 IP_TRANSPARENT=1 source fd00:77::1 : sent
+nonlocal: ip_nonlocal_bind=1 IP_TRANSPARENT=0 source 10.77.0.1  : errno ENETUNREACH
+nonlocal: ip_nonlocal_bind=1 IP_TRANSPARENT=0 source fd00:77::1 : sent
+nonlocal: ip_nonlocal_bind=1 IP_TRANSPARENT=1 source 10.77.0.1  : sent
+nonlocal: ip_nonlocal_bind=1 IP_TRANSPARENT=1 source fd00:77::1 : sent
+asym: request in on vah(ifindex 6), route back via vbh; cmsg=[('IP_PKTINFO', 6, '10.9.9.9', '10.9.9.9', 12)] reply=sendto             sent     connected client: nothing
+asym: request in on vah(ifindex 6), route back via vbh; cmsg=[('IP_PKTINFO', 6, '10.9.9.9', '10.9.9.9', 12)] reply=spec ifindex=0     sent     connected client: got b'r' from 10.9.9.9
+asym: request in on vah(ifindex 6), route back via vbh; cmsg=[('IP_PKTINFO', 6, '10.9.9.9', '10.9.9.9', 12)] reply=spec ifindex=echo  sent     connected client: nothing

@@ -1,0 +1,13 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0] 6.18.68-061868-generic net:[4026532395]
+Traceback (most recent call last):
+  File "/tmp/d149_HlG8it/balanced.py", line 75, in <module>
+    port+=1;row=trial(b,pair,first,build,dual,port,cc,settle);print(json.dumps(row),file=f,flush=True)
+                ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/d149_HlG8it/balanced.py", line 59, in trial
+    collect(exit_time+125_000_000);before=len(seen);burst(1);collect(clock()+8_000_000)
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/d149_HlG8it/balanced.py", line 57, in collect
+    raw,src=s.recvfrom(32);assert raw in data and raw not in seen and cc[raw[1]].getsockname()==src
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

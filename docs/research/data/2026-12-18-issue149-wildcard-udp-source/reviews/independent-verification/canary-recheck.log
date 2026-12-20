@@ -1,0 +1,14 @@
++ set -euo pipefail
++ cd /tmp/d149_HlG8it
+++ readlink /proc/self/ns/mnt
+++ readlink /proc/1/ns/mnt
++ test 'mnt:[4026532445]' '!=' 'mnt:[4026531841]'
+++ readlink /proc/self/ns/net
+++ readlink /proc/1/ns/net
++ test 'net:[4026532446]' '!=' 'net:[4026531840]'
++ mount --make-rprivate /
++ mount -t tmpfs -o mode=755,size=8m dummy-z149 /run
++ mkdir /run/netns
+++ findmnt --target /run -n -o SOURCE
++ test 'tmpfs
+dummy-z149' = dummy-z149

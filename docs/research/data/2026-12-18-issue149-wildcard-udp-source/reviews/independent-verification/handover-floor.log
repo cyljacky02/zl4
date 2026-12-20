@@ -1,0 +1,8 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.12.115+deb13.1-cloud-arm64
+plain->python6 {'rounds': 6, 'old_present': 0, 'old_rx': 0, 'still_old': 0, 'first_lost': 0, 'retry_lost': 0, 'late_first': 0}
+plain->python4 {'rounds': 6, 'old_present': 0, 'old_rx': 0, 'still_old': 0, 'first_lost': 0, 'retry_lost': 0, 'late_first': 0}
+baseline->python6 {'rounds': 6, 'old_present': 6, 'old_rx': 6, 'still_old': 0, 'first_lost': 72, 'retry_lost': 0, 'late_first': 0}
+baseline->python4 {'rounds': 6, 'old_present': 6, 'old_rx': 6, 'still_old': 0, 'first_lost': 54, 'retry_lost': 0, 'late_first': 0}
+candidate->python6 {'rounds': 6, 'old_present': 6, 'old_rx': 6, 'still_old': 0, 'first_lost': 72, 'retry_lost': 0, 'late_first': 0}
+candidate->python4 {'rounds': 6, 'old_present': 6, 'old_rx': 6, 'still_old': 0, 'first_lost': 60, 'retry_lost': 0, 'late_first': 0}

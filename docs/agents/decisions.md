@@ -3,6 +3,32 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-19: wildcard UDP source-address preservation (ADR-0029, Issue 149)
+
+- **Decision.** The owner accepted the four design consequences of ADR-0029
+  as recommended and authorized opening the pull request for Issue 149 (with
+  automatic closure on merge) and posting its selected follow-up comments and
+  issues:
+  1. Wildcard UDP listeners use `SENDMSG` with `Session.from` (36 B; all UDP
+     sessions grow from 112 to 144 B) and per-SQE `reply_msgs` (72 B/SQE on
+     wildcard workers); bound listeners keep plain `SEND`.
+  2. Wildcard UDP max request payload shrinks by 28 B (`0.0.0.0`) or 68 B
+     (`[::]`) rather than introducing a second buffer geometry in the ring.
+  3. `[::]` sets `IP_FREEBIND` so routed IPv6 prefixes work, accepting that
+     replies to a removed IPv6 address continue leaving from it (and refresh
+     `s.last_ms`) until `idle_timeout`.
+  4. No configuration knob to disable wildcard source preservation.
+  No dedicated rented-NIC benchmark gates Issue 149; the two stopped VMs
+  (`z149-floor`, `z149-next`) stay until merge and are deleted afterwards.
+- **Scope.** Wildcard UDP listeners and the Issue 149 branch/follow-ups only
+  (not a general permission to open future pull requests or file future
+  issues). `proxy_protocol` remains refused on UDP (#150), and post-exit UDP
+  listener retention is tracked separately on #142.
+- **Reopen when** a real-NIC measurement shows >10% CPU/reply overhead, a
+  deployment requires the 28/68 B request headroom without raising
+  `buffer_size`, replies sourced from a moved IPv6 VIP cause operational
+  harm, or #150 requires a different reserved-bytes layout.
+
 ## 2026-12-18: `proxy_protocol` is refused on a UDP listener
 
 - **Decision.** zl4 does not start when a `listen udp` block sets

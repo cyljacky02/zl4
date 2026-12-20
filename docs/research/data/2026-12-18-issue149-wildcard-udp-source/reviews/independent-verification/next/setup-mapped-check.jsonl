@@ -1,0 +1,1 @@
+{"block": 0, "pair": 0, "first": "plain", "build": "plain", "dual": false, "port": 24001, "settle_us": 8064, "old": ["19307", "19306", "19305", "19304"], "sigterm_to_wait_ms": 0.012625, "first_ms": 0.060917, "burst_end_ms": 0.165667, "pre": [0.007833, 0.059375, {}], "post": [0.166417, 0.213292, {}], "last": null, "empty": [0.007833, 0.059375, {}], "missing": [0, 0], "late": 0}

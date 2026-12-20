@@ -1021,6 +1021,22 @@ test "a worker out of descriptors retries accept on its tick, then accepts the c
 // listener bound to the wildcard announced its own bound address instead,
 // 0.0.0.0, whichever of the host's addresses the connection arrived on.
 fn wildcardListenerAnnouncesTheAddressReached() !void {
+    // A v2 header for TCP over IPv4: 16 bytes, then source address,
+    // destination address, source port, destination port.
+    try wildcardAnnounces("0.0.0.0:0", 0x11, 28, 20, &.{ 127, 0, 0, 2 });
+}
+
+// `[::ffff:0.0.0.0]` binds every IPv4 address through an IPv6 socket. It was
+// not recognised as a wildcard, so its header announced `::ffff:0.0.0.0`.
+// The header is the IPv6 form, with both addresses IPv4-mapped.
+fn mappedWildcardListenerAnnouncesTheAddressReached() !void {
+    try wildcardAnnounces("[::ffff:0.0.0.0]:0", 0x21, 52, 32, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 2 });
+}
+
+/// A TCP listener bound to `listen` with PROXY v2, reached on 127.0.0.2: the
+/// header has transport byte `transport` and `size` bytes in all, and its
+/// destination address, at `at`, is `reached_bytes`.
+fn wildcardAnnounces(listen: []const u8, transport: u8, comptime size: usize, at: usize, reached_bytes: []const u8) !void {
     var fixture: TestFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1029,7 +1045,7 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     defer sys.closeFd(backend);
     fixture.servers[0].addr = try sys.localAddr(backend);
     fixture.address_lengths[0] = fixture.servers[0].addr.toSockaddr(&fixture.addresses[0]);
-    fixture.listeners[0].addr = try sys.Addr.parse("0.0.0.0:0");
+    fixture.listeners[0].addr = try sys.Addr.parse(listen);
     fixture.listeners[0].proxy_protocol = .v2;
     const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
     var finished = false;
@@ -1054,9 +1070,7 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     const upstream_fd: sys.fd_t = @intCast(rc);
     defer if (open) sys.closeFd(upstream_fd);
-    // A v2 header for TCP over IPv4: 16 bytes, then source address,
-    // destination address, source port, destination port.
-    var header: [28]u8 = undefined;
+    var header: [size]u8 = undefined;
     var got: usize = 0;
     while (got < header.len) {
         pfd[0] = .{ .fd = upstream_fd, .events = linux.POLL.IN, .revents = 0 };
@@ -1068,10 +1082,10 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     }
     try std.testing.expectEqualSlices(u8, "\r\n\r\n\x00\r\nQUIT\n", header[0..12]);
     try std.testing.expectEqual(@as(u8, 0x21), header[12]);
-    try std.testing.expectEqual(@as(u8, 0x11), header[13]);
-    try std.testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, header[14..16], .big));
-    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, header[20..24]);
-    try std.testing.expectEqual(bound.port, std.mem.readInt(u16, header[26..28], .big));
+    try std.testing.expectEqual(transport, header[13]);
+    try std.testing.expectEqual(@as(u16, size - 16), std.mem.readInt(u16, header[14..16], .big));
+    try std.testing.expectEqualSlices(u8, reached_bytes, header[at..][0..reached_bytes.len]);
+    try std.testing.expectEqual(bound.port, std.mem.readInt(u16, header[size - 2 ..][0..2], .big));
 
     // Both ends gone before the stop, so the drain has nothing to wait for.
     sys.closeFd(client);
@@ -1083,6 +1097,78 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
 
 test "a wildcard listener's PROXY header names the address the client reached" {
     try inChild(wildcardListenerAnnouncesTheAddressReached);
+}
+
+test "a listener bound to the IPv4-mapped wildcard announces the address reached too" {
+    try inChild(mappedWildcardListenerAnnouncesTheAddressReached);
+}
+
+// #149, through a worker built and run as `main` builds and runs one:
+// `prepare` asks the kernel where each datagram was sent, `init` lays out the
+// receive template and the headers beside the submission entries, and the
+// worker's own loop relays. udp.zig's tests assemble those pieces by hand.
+// The fixture's ring has eight entries, so a hundred replies wrap it a dozen
+// times; without the headers `init` maps, the first reply writes through an
+// empty slice.
+fn wildcardUdpWorkerAnswersFromTheAddressReached() !void {
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const backend = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = false, .reuseport = false });
+    defer sys.closeFd(backend);
+    fixture.servers[0].addr = try sys.localAddr(backend);
+    fixture.address_lengths[0] = fixture.servers[0].addr.toSockaddr(&fixture.addresses[0]);
+    fixture.listeners[0].proto = .udp;
+    fixture.listeners[0].addr = try sys.Addr.parse("0.0.0.0:0");
+    const owned = try Workers.start(std.heap.page_allocator, &fixture.shared);
+    var finished = false;
+    defer if (!finished) {
+        _ = owned.finish();
+    };
+    const worker = &owned.threads[0].worker;
+    try std.testing.expectEqual(@as(usize, 8), worker.reply_msgs.len);
+
+    // The route back to a loopback client selects 127.0.0.1. This client is
+    // connected to 127.0.0.2, so it is handed a reply only from there.
+    var reached = try sys.Addr.parse("127.0.0.2:0");
+    reached.port = worker.listeners[0].local.port;
+    const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
+    defer sys.closeFd(client);
+    _ = try sys.connectNow(client, reached);
+    try std.testing.expectEqual(@as(usize, 4), linux.write(client, "ping", 4));
+
+    var peer: sys.posix.sockaddr.storage = undefined;
+    var peer_len: linux.socklen_t = @sizeOf(sys.posix.sockaddr.storage);
+    var request: [8]u8 = undefined;
+    var pfd = [_]linux.pollfd{.{ .fd = backend, .events = linux.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+    try std.testing.expectEqual(@as(usize, 4), linux.recvfrom(backend, &request, request.len, 0, @ptrCast(&peer), &peer_len));
+
+    var text: [16]u8 = undefined;
+    var reply: [16]u8 = undefined;
+    var sent: usize = 0;
+    for (0..10) |_| {
+        for (0..10) |_| {
+            const bytes = try std.fmt.bufPrint(&text, "pong {d}", .{sent});
+            try std.testing.expectEqual(bytes.len, linux.sendto(backend, bytes.ptr, bytes.len, 0, @ptrCast(&peer), peer_len));
+            sent += 1;
+        }
+        for (sent - 10..sent) |i| {
+            pfd[0] = .{ .fd = client, .events = linux.POLL.IN, .revents = 0 };
+            try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));
+            const n = linux.recvfrom(client, &reply, reply.len, 0, null, null);
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&text, "pong {d}", .{i}), reply[0..n]);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), fixture.stats[0].io_errors.get());
+    try std.testing.expectEqual(@as(u64, 0), fixture.stats[0].udp_dropped.get());
+    _ = owned.finish();
+    finished = true;
+}
+
+test "a worker's wildcard UDP listener answers from the address the client sent to, through a ring that wraps" {
+    try inChild(wildcardUdpWorkerAnswersFromTheAddressReached);
 }
 
 fn mappedBytes() !usize {

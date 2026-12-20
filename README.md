@@ -246,8 +246,9 @@ receives only through a flush (ADR-0006).
 
 ### UDP
 
-Each flow gets a session keyed on the client address, in a worker-private
-chained hash table. The session owns a **connected** upstream socket, which
+Each flow gets a session keyed on the client address and, on a listener bound
+to the wildcard, the address the client sent to, in a worker-private chained
+hash table. The session owns a **connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
 and the kernel drops replies from anyone but the chosen backend. An ICMP port
 unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
@@ -256,7 +257,8 @@ health machinery.
 Replies go back to the client with send-with-address on the shared listening
 socket, so no `msghdr` round trip is needed. Each session stores the client
 address once in kernel form, in the 28 bytes it actually needs rather than a
-128-byte `sockaddr_storage`.
+128-byte `sockaddr_storage`. A wildcard listener's reply also names its source
+address, which takes a control message and so a `SENDMSG`: see below.
 
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
@@ -268,7 +270,9 @@ peer cannot tell. One relay buffer holds one datagram:
 
 | Direction | Longest datagram relayed | At the default `buffer_size 32k` |
 |---|---|---|
-| client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| client to server, listener bound to one address | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| client to server, listener on `0.0.0.0` | `buffer_size` − 72 (so does where the datagram was sent) | 32,696 bytes |
+| client to server, listener on `[::]` | `buffer_size` − 112 (an IPv4 datagram says it twice) | 32,656 bytes |
 | server to client | `buffer_size` | 32,768 bytes |
 
 A longer one is dropped and counted in `zl4_udp_oversized`. zl4 says the two
@@ -287,14 +291,41 @@ shared a datagram. So zl4 does not start with the setting until it sends the
 specified form (#150). For TCP the header names the address the client reached,
 wildcard or not, and dnsdist accepts it.
 
-**A listener bound to the wildcard answers from the route's address.** Replies
-are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
-their source address from the route back to the client. On a host with one
-address that is the address the client used. On a host with several (a
-secondary address, a keepalived VIP) it need not be, and a client that
-connected its socket, or a stateful firewall on the path, drops such a reply.
-Until zl4 learns the datagram's destination address (`IP_PKTINFO`, #149),
-give each address its own `listen udp` block. TCP listeners are not affected.
+**A listener bound to the wildcard answers from the address the client sent
+to.** Replies are sent on the listening socket, and for `0.0.0.0` or `[::]`
+the kernel would pick their source address from the route back to the client.
+That is the address the client used only by coincidence, and a client that
+connected its socket, or a stateful firewall on the path, drops a reply from
+any other. So such a listener asks the kernel where each datagram was sent
+(`IP_PKTINFO`, `IPV6_RECVPKTINFO`), keeps the answer in the session's key, and
+names it as the source of every reply (ADR-0029, #149):
+
+- It holds for a second address on an interface, an address on another
+  interface, a prefix routed to the host, a DNAT rule in front of the proxy,
+  and in IPv6 for whichever of a host's addresses the kernel does not prefer.
+- A client that reaches two of the host's addresses has two sessions, and the
+  backend sees two clients.
+- A datagram sent to a broadcast or multicast address that reaches the
+  listener is still answered from the route's address: no reply can come from
+  a group (matching plain sockets, `[::]` does not receive IPv4 multicast).
+- Once an address is removed from the host, a reply still owed to it is not
+  sent from another. Over IPv4 the send fails and counts in `zl4_io_errors`;
+  over IPv6 the reply leaves from the address the host no longer has (and
+  replies keep refreshing the session's idle timer until `idle_timeout`).
+- It is not free: in the recorded loopback rate checks, a wildcard listener
+  relayed 0.6 to 3.4% fewer replies per second of CPU (0.6 to 3.6% more CPU
+  per reply; 14 of 18 interquartile ranges spanned zero), and its longest
+  request is shorter, as in the table above. A listener bound to one address
+  pays neither.
+- No wildcard listener runs without the answer. A worker whose socket the
+  kernel refuses one of these options does not start; when that is the first
+  worker, zl4 does not start. A refusal affecting a later worker alone leaves
+  zl4 running with the workers started before it, as any worker that fails to
+  start does (see *Shared-nothing workers*; #151).
+
+A listener bound to one address is as it was: the kernel answers from that
+address, the reply is a plain send, and nothing more is reserved. TCP
+listeners were never affected.
 
 ### Load balancing
 
@@ -402,7 +433,7 @@ workers rely on that check and do not repeat it.
 |---|---|---|
 | Provided buffer rings, multishot accept | 5.19 | core |
 | Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
-| `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
+| `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` (a wildcard listener's on `IORING_OP_SENDMSG`, 5.3, with the control data of a multishot `recvmsg`, 6.0) | 6.1 | core |
 | `zerocopy_min`: `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 | optional |
 | `zl4_zc_copied`: `IORING_SEND_ZC_REPORT_USAGE`, asked on every zero-copy send | 6.2, and 6.1.y from 6.1.2 | with `zerocopy_min` |
 | `napi_busy_poll`, `napi_prefer_busy_poll`: `IORING_REGISTER_NAPI` | 6.9 | optional |
@@ -429,6 +460,12 @@ kernels backport fixes into older sublevels:
   NAPI ids never expire (`9c151648780d`).
 - **6.1**: there is no inline multishot retry cap (`76b367a2d831`, in 6.6.y
   from 6.6.17), so one flooding connection can monopolise a worker.
+- **6.1.y below 6.1.36, every 6.2.y, and 6.3.y below 6.3.13**: a `SENDMSG`
+  that has to wait for room in the socket's send buffer is retried with a
+  control pointer the kernel has overwritten, and fails with `EFAULT`
+  (`cac9e4418f4c`). There, a wildcard UDP listener's reply that has to wait is
+  lost and counted in `zl4_io_errors`. Read in the source of those kernels,
+  not run: all of them are below the floor.
 
 ### Deployment: io_uring must be allowed
 
@@ -606,7 +643,9 @@ stock does here — and on an RSS NIC it is the mechanism that would create that
 alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
-plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+plus about 136 bytes per connection slot and 152 per UDP session slot (a
+144-byte record and two 4-byte buckets). A worker with a wildcard UDP listener
+also keeps 72 bytes per submission entry, 288 KiB at `sq_entries 4096`. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.

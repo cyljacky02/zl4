@@ -1,0 +1,28 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.12.115+deb13.1-cloud-arm64 uid 501 ns net:[4026532445]
+start-IP_PKTINFO-0.0.0.0-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-0.0.0.0-1 refused_call= 3 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-0.0.0.0-2 refused_call= 6 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-1 refused_call= 4 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IPV6_RECVPKTINFO-66-2 refused_call= 10 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-1 refused_call= 5 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-66-2 refused_call= 11 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-1 refused_call= 6 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_FREEBIND-66-2 refused_call= 12 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+plain sockets 0.0.0.0 False unique clients 128 worker hits [128, 104, 156, 124] clients split across destinations 0
+plain sockets :: False unique clients 128 worker hits [128, 116, 160, 108] clients split across destinations 0
+plain sockets :: True unique clients 128 worker hits [116, 140, 100, 156] clients split across destinations 0
+baseline-0.0.0.0-False total 192 wrong 192 [('10.9.0.1', '127.0.0.1'), ('10.9.0.100', '127.0.0.1'), ('127.0.0.42', '127.0.0.1'), ('198.51.100.57', '127.0.0.1')] upstream ports 1 per dst [1, 1, 1, 1] connected timeout max ok 0 max+1 n/a
+Traceback (most recent call last):
+  File "/tmp/d149_HlG8it/independent.py", line 120, in <module>
+    for arg in sys.argv[1:]: {'startcheck':startcheck,'affinity':affinity,'matrix':matrix,'groups':groups}[arg]()
+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/tmp/d149_HlG8it/independent.py", line 89, in matrix
+    tag,peer=b.recvfrom(65536);d=batch[tag];mp[d].add(peer);clients[tag]=peer
+             ~~~~~~~~~~^^^^^^^
+TimeoutError: timed out

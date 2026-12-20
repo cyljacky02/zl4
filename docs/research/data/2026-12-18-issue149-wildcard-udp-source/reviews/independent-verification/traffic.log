@@ -1,0 +1,8 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+Traceback (most recent call last):
+  File "/tmp/d149_HlG8it/independent.py", line 5, in <module>
+    assert os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net')
+                                               ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: '/proc/1/ns/net'

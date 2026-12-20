@@ -1,0 +1,34 @@
+3727  close(3</tmp/d149_HlG8it/idle.conf>) = 0
+3727  close(3<anon_inode:[io_uring]>)   = 0
+3727  close(2175<UNIX-STREAM:[29116]>)  = 0
+3727  close(3<UNIX-STREAM:[29116]>)     = 0
+3727  bind(5<UDP:[29117]>, {sa_family=AF_INET, sin_port=htons(30036), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+3727  bind(7<UDP:[29896]>, {sa_family=AF_INET, sin_port=htons(30036), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+3727  bind(10<UDP:[29899]>, {sa_family=AF_INET, sin_port=htons(30036), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+3727  bind(12<UDP:[26400]>, {sa_family=AF_INET, sin_port=htons(30036), sin_addr=inet_addr("0.0.0.0")}, 16) = 0
+3728  shutdown(5<UDP:[0.0.0.0:30036]>, SHUT_RDWR) = -1 ENOTCONN (Transport endpoint is not connected)
+3729  shutdown(7<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3728  close(5<UDP:[0.0.0.0:30036]> <unfinished ...>
+3729  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3728  <... close resumed>)              = 0
+3731  shutdown(12<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3729  close(7<UDP:[0.0.0.0:30036]> <unfinished ...>
+3731  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3729  <... close resumed>)              = 0
+3730  shutdown(10<UDP:[0.0.0.0:30036]>, SHUT_RDWR <unfinished ...>
+3731  close(12<UDP:[0.0.0.0:30036]> <unfinished ...>
+3730  <... shutdown resumed>)           = -1 ENOTCONN (Transport endpoint is not connected)
+3731  <... close resumed>)              = 0
+3730  close(10<UDP:[0.0.0.0:30036]>)    = 0
+3731  close(15<anon_inode:[io_uring]>)  = 0
+3729  close(14<anon_inode:[io_uring]> <unfinished ...>
+3728  close(8<anon_inode:[io_uring]> <unfinished ...>
+3729  <... close resumed>)              = 0
+3730  close(13<anon_inode:[io_uring]> <unfinished ...>
+3728  <... close resumed>)              = 0
+3730  <... close resumed>)              = 0
+3727  close(4<{eventfd-count=0, eventfd-id=8, eventfd-semaphore=0}>) = 0
+3727  close(6<{eventfd-count=0, eventfd-id=26, eventfd-semaphore=0}>) = 0
+3727  close(9<{eventfd-count=0, eventfd-id=27, eventfd-semaphore=0}>) = 0
+3727  close(11<{eventfd-count=0, eventfd-id=28, eventfd-semaphore=0}>) = 0
+3727  close(3<signalfd:[INT QUIT TERM]>) = 0

@@ -1,0 +1,14 @@
+lo               UNKNOWN        127.0.0.1/8 10.9.0.1/24 10.9.0.100/24 2001:db8:149::2/128 2001:db8:149::1/128 ::1/128 
+6.18.68-061868-generic uid 501 ns net:[4026532346]
+start-IP_PKTINFO-0.0.0.0-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-0.0.0.0-1 refused_call= 3 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-0.0.0.0-2 refused_call= 6 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IPV6_RECVPKTINFO-66-1 refused_call= 4 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IPV6_RECVPKTINFO-66-2 refused_call= 10 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_PKTINFO-66-1 refused_call= 5 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_PKTINFO-66-2 refused_call= 11 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-0 refused_call= None ['[info ] 2/2 workers running'] response= received@10.9.0.100 exit= 0
+start-IP_FREEBIND-66-1 refused_call= 6 ['[error] worker 0 failed to start: Sys', '[error] fatal: NoWorkers'] response= no service exit= 1
+start-IP_FREEBIND-66-2 refused_call= 12 ['[error] worker 1 failed to start: Sys', '[info ] 1/1 workers running'] response= received@10.9.0.100 exit= 0

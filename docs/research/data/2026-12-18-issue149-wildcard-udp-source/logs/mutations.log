@@ -1,0 +1,212 @@
+# kernel=6.12.115+deb13.1-cloud-arm64 zig=0.17.0; 15 mutations, one change each, of the tree at /home/bread.guest/w/src
+
+## 1. replies never name their source
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -431 +431 @@
+    -    const queued = if (s.from.named())
+    +    const queued = if (false and s.from.named())
+
+    green  workers.test.a listener bound to the IPv4-mapped wildcard announces the address reached too
+    red    udp.test.a wildcard listener answers from the address the client sent to, not the one the route selects
+    red    udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to
+    red    udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to
+    red    udp.test.a listener bound to the IPv4-mapped wildcard answers from the address the client sent to
+    red    udp.test.one client reaching two addresses of a wildcard listener has a session for each, answered from each
+    green  udp.test.a datagram sent to a broadcast address is still answered, from the address the route selects
+    green  pktinfo.test.a datagram sent to a broadcast or multicast address leaves its replies unnamed
+
+    3 passed; 0 skipped; 5 failed.
+
+## 2. the key ignores where the datagram was sent
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -150 +150 @@
+    -        if (s.state == .open and s.lid == lid and s.key.eql(key) and s.from.eql(from)) return idx;
+    +        if (s.state == .open and s.lid == lid and s.key.eql(key)) return idx;
+
+    red    udp.test.one client reaching two addresses of a wildcard listener has a session for each, answered from each
+
+    0 passed; 0 skipped; 1 failed.
+
+## 3. the header's destination is named, group or not
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -224 +224 @@
+    -            if (!std.mem.eql(u8, &spec_dst, &dst)) return .{};
+    +            _ = spec_dst;
+
+    red    udp.test.a datagram sent to a broadcast address is still answered, from the address the route selects
+    red    pktinfo.test.a datagram sent to a broadcast or multicast address leaves its replies unnamed
+
+    0 passed; 0 skipped; 2 failed.
+
+## 4. a datagram the kernel said nothing for is relayed, unnamed
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -289 +289,2 @@
+    -        from = pktinfo.Source.learn(l.reach, control) orelse {
+    +        from = pktinfo.Source.learn(l.reach, control) orelse unreported: {
+    +            if (w.now >= 0) break :unreported pktinfo.Source{};
+
+    red    udp.test.a wildcard listener drops a datagram whose destination the kernel did not report
+
+    0 passed; 0 skipped; 1 failed.
+
+## 5. every listener answers with SENDMSG
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -431 +431 @@
+    -    const queued = if (s.from.named())
+    +    const queued = if (true)
+
+    red    udp.test.a listener bound to one address still answers with a plain send, and reserves nothing more
+
+    0 passed; 0 skipped; 1 failed.
+
+## 6. the IPv4-mapped wildcard is not a wildcard
+
+    --- src/sys.zig
+    +++ src/sys.zig (mutated)
+    @@ -303 +303 @@
+    -        return std.mem.allEqual(u8, &self.ip, 0) or std.mem.eql(u8, &self.ip, &mapped_any);
+    +        return std.mem.allEqual(u8, &self.ip, 0) or (false and std.mem.eql(u8, &self.ip, &mapped_any));
+
+    red    workers.test.a listener bound to the IPv4-mapped wildcard announces the address reached too
+    red    udp.test.a listener bound to the IPv4-mapped wildcard answers from the address the client sent to
+    red    pktinfo.test.only a UDP listener bound to the wildcard asks where its datagrams were sent
+    red    sys.test.the wildcard address is recognised in both families, and nothing else is
+
+    0 passed; 0 skipped; 4 failed.
+
+## 7. the control message is handed over at its padded size
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -147 +147 @@
+    -        return self.bytes[0..self.len()];
+    +        return self.bytes[0..@min(SIZE, std.mem.alignForward(usize, self.len(), 8))];
+
+    red    udp.test.a wildcard listener answers from the address the client sent to, not the one the route selects
+    green  udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to
+    green  udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to
+    red    pktinfo.test.the control messages match the kernel ABI, and one of either kind fits the kernel's stack
+    red    pktinfo.test.a reply's control message is the kernel's struct, byte for byte
+
+    2 passed; 0 skipped; 3 failed.
+
+## 8. the interface index is written in the wrong byte order
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -187 +187 @@
+    -        std.mem.writeInt(u32, s.bytes[DATA + 16 ..][0..4], ifindex, .native);
+    +        std.mem.writeInt(u32, s.bytes[DATA + 16 ..][0..4], ifindex, .big);
+
+    green  udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to
+    green  udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to
+    green  pktinfo.test.the control messages match the kernel ABI, and one of either kind fits the kernel's stack
+    green  pktinfo.test.only a UDP listener bound to the wildcard asks where its datagrams were sent
+    green  pktinfo.test.an IPv4 datagram is answered from the address it was sent to, whatever interface it came in on
+    green  pktinfo.test.a datagram sent to a broadcast or multicast address leaves its replies unnamed
+    green  pktinfo.test.an IPv6 datagram is answered from its destination, with the interface only for a link-local one
+    red    pktinfo.test.a reply's control message is the kernel's struct, byte for byte
+    green  pktinfo.test.an IPv4 datagram on an IPv6 socket is answered from its IPv4 destination, mapped
+    green  pktinfo.test.control data that does not say where the datagram was sent is refused, not guessed from
+    green  pktinfo.test.control data is read where it lies, at any offset
+
+    10 passed; 0 skipped; 1 failed.
+
+## 9. control data is read to the end of its reserved space, not to what the kernel reported
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -288 +288 @@
+    -        const control = buf[RECVMSG_HDR + NAME_RESERVED ..][0..@min(out.controllen, l.reach.controlRoom())];
+    +        const control = buf[RECVMSG_HDR + NAME_RESERVED ..][0..l.reach.controlRoom()];
+
+    red    udp.test.what the kernel wrote about an earlier datagram in the same buffer is never read
+
+    0 passed; 0 skipped; 1 failed.
+
+## 10. a session is removed from the bucket of an unnamed one
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -165 +165 @@
+    -    const b = bucketOf(w, s.lid, s.key, &s.from);
+    +    const b = bucketOf(w, s.lid, s.key, &pktinfo.Source{});
+
+    red    udp.test.a closed session of a wildcard listener is in no bucket of the flow table
+
+    0 passed; 0 skipped; 1 failed.
+
+## 11. a worker maps no headers for named replies
+
+    --- src/worker.zig
+    +++ src/worker.zig (mutated)
+    @@ -434 +434 @@
+    -                if (l.reach != .bound) named_replies = self.ring.sq.sqes.len;
+    +                if (l.reach != .bound) named_replies = 0;
+
+    red    workers.test.a worker's wildcard UDP listener answers from the address the client sent to, through a ring that wraps
+
+    0 passed; 0 skipped; 1 failed.
+
+## 12. a listener bound to one address asks for IP_PKTINFO too
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -99,2 +99 @@
+    -            .bound => {},
+    -            .any4 => try sys.setOpt(fd, sys.IPPROTO_IP, linux.IP.PKTINFO, 1),
+    +            .bound, .any4 => try sys.setOpt(fd, sys.IPPROTO_IP, linux.IP.PKTINFO, 1),
+
+    red    udp.test.a listener bound to one address still answers with a plain send, and reserves nothing more
+
+    0 passed; 0 skipped; 1 failed.
+
+## 13. `[::]` does not set IP_FREEBIND
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -110 +110 @@
+    -                try sys.setOpt(fd, sys.IPPROTO_IP, sys.IP_FREEBIND, 1);
+    +
+
+    red    udp.test.an IPv6 wildcard listener answers an IPv4 client from the address it sent to
+    red    udp.test.an IPv6 wildcard listener answers an IPv6 client, naming the address it sent to
+    red    udp.test.a listener bound to the IPv4-mapped wildcard answers from the address the client sent to
+
+    0 passed; 0 skipped; 3 failed.
+
+## 14. link-local is fe80::/16, not /10
+
+    --- src/pktinfo.zig
+    +++ src/pktinfo.zig (mutated)
+    @@ -234 +234 @@
+    -        const link_local = dst[0] == 0xfe and dst[1] & 0xc0 == 0x80;
+    +        const link_local = dst[0] == 0xfe and dst[1] == 0x80;
+
+    red    pktinfo.test.an IPv6 datagram is answered from its destination, with the interface only for a link-local one
+
+    0 passed; 0 skipped; 1 failed.
+
+## 15. the flow table's hash leaves out where the datagram was sent
+
+    --- src/udp.zig
+    +++ src/udp.zig (mutated)
+    @@ -143 +143 @@
+    -    return @intCast((key.hash() ^ from.hash() ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
+    +    return @intCast((key.hash() ^ (from.hash() & 0) ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
+
+    red    udp.test.the flow table spreads one client's sessions by the address each was sent to
+
+    0 passed; 0 skipped; 1 failed.
+
+15 of 15 mutations turned at least one test red.

@@ -1,0 +1,5 @@
+# kernel 6.8.0-117-generic python 3.13.5
+loopback: uid=65534 listener 0.0.0.0  client 127.0.0.1->127.0.0.2 reply=sendto   sent; connected client: nothing; unconnected client: got b'r' from 127.0.0.1
+loopback: uid=65534 listener 0.0.0.0  client 127.0.0.1->127.0.0.2 reply=pktinfo  sent; connected client: got b'r' from 127.0.0.2; unconnected client: got b'r' from 127.0.0.2
+loopback: uid=65534 listener [::]     client 127.0.0.1->127.0.0.2 reply=sendto   sent; connected client: nothing; unconnected client: got b'r' from 127.0.0.1
+loopback: uid=65534 listener [::]     client 127.0.0.1->127.0.0.2 reply=pktinfo  sent; connected client: got b'r' from 127.0.0.2; unconnected client: got b'r' from 127.0.0.2

@@ -1,0 +1,26 @@
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'
+kernel 6.8.0-117-generic
+4: hp@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default qlen 1000 link-netns client
+    inet6 fd9f:1::201/64 scope global tentative 
+       valid_lft forever preferred_lft forever
+    inet6 fd9f:1::12/64 scope global nodad 
+       valid_lft forever preferred_lft forever
+    inet6 fd9f:1::1/64 scope global nodad 
+       valid_lft forever preferred_lft forever
+    inet6 fe80::149/64 scope link nodad 
+       valid_lft forever preferred_lft forever
+    inet6 fe80::8c7f:88ff:fec0:885/64 scope link tentative proto kernel_ll 
+       valid_lft forever preferred_lft forever
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::1 freebind 0 send returned 11
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::1 freebind 1 send returned 11
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::201 freebind 0 send returned errno=22
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::201 freebind 1 send returned 13
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::202 freebind 0 send returned errno=22
+wildcard fd local ('::', 29900, 0, 0) src fd9f:1::202 freebind 1 send returned 13
+wire (b'fd9f:1::1/0', ('fd9f:1::1', 29900, 0, 0))
+wire (b'fd9f:1::1/1', ('fd9f:1::1', 29900, 0, 0))
+wire (b'fd9f:1::201/1', ('fd9f:1::201', 29900, 0, 0))
+wire (b'fd9f:1::202/1', ('fd9f:1::202', 29900, 0, 0))
+bind_nonlocal 0 99
+bind_nonlocal 1 ('fd9f:201::1', 37579, 0, 0)

@@ -1,0 +1,19 @@
+1/1 skip.test.skip control...SKIP
+0 passed; 1 skipped; 0 failed.
+total 352
+drwx------ 2 bread bread     60 Dec 18 23:00 .
+drwx------ 3 bread bread     60 Dec 18 23:00 ..
+-rwx------ 1 bread bread 358848 Dec 18 23:00 zl4
+bread    sshd         2026-12-18 23:00
+    PID ELAPSED COMMAND
+    680     514 systemd
+    685     514 (sd-pam)
+    728     514 rootlesskit
+    771     514 exe
+    845     514 containerd
+   1047     512 sshd-session
+   1076     511 buildkitd
+   1077     511 containerd-star
+   3543       1 bash
+   3561       0 ps
+   3562       0 head
