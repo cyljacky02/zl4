@@ -1,0 +1,14 @@
+cd947702fe625c1ca0ab8040e9733ab35976316337875ff484feb9274ce20c33  tree/src/udp.zig
+c70c9372ed2ec63d69825d195c56480d590f44f5ccaedc798c0bccc2051e547a  tree/test/wire/udp_retention.py
+Mon Dec 21 00:00:26 CST 2026
+6.18.68-061868-generic
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product D burst --label smoke-D-burst
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/smoke/zl4-product B burst --label smoke-B-burst
+label          verdict  useful  late absent    uIPB lastIPB  pUDPms  pTCPms     mem cpu_us notes
+smoke-D-burst  FAIL        141     5    214  156320           1.988    1.24  533504  55.56 proxy exit 1
+smoke-B-burst  FAIL        154   176     30  201799         448.291   1.302  688128  83.33 protected udp: 1 late, 0 missing, 0 stray (max 448.291 ms)
+
+arm D: 0/1 rows pass -> does not qualify
+arm B: 0/1 rows pass -> does not qualify
+Mon Dec 21 00:00:46 CST 2026

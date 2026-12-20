@@ -1,0 +1,30 @@
+2026-12-20T16:07:05Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+0.17.0
+ss utility, iproute2-6.19.0
+tc utility, iproute2-6.19.0, libbpf 1.6.3
+/dev/vda1        19G   14G  5.4G  72% /
+Mem:            2892         600        1338           2        1149        2292
+4
+0.23 0.39 0.47 1/216 357573
+4194304
+212992
+212992
+ba2649bc9e36e454f36489c2a33dcb71c1a043121b45f7d15d6e40beb2de459e  /home/bread.guest/z167-lab/184-1797782080-38489/zl4-184-ed6e3e2.tar.gz
+cd947702fe625c1ca0ab8040e9733ab35976316337875ff484feb9274ce20c33  src-product/src/udp.zig
+3c2ad4ef6884e8fbe6fa741e39d2a82053e117f24c9635dbfaa2cda7cc6a921b  zl4-product
+zl4 1.0.0-beta.1 (ed6e3e2) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+8a1d5e2f4f77d9d25c81cf4a0eba4f42243d52fb447de7371f8d33ace2557a95  src-detach/src/udp.zig
+cea41d89a8b73b5ffce2b30a132f0eb899769e268070710d0b6bfcc63bcd6eb2  zl4-detach
+zl4 1.0.0-beta.1 (ed6e3e2-detach-detach) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+f436cd5bd9c4b6190c469b5e65088795ea4e4a525580d69529b5b045e4b66d99  src-mutant/src/udp.zig
+11ee2fb0d909319de4ccf66358d585e6edede3d5b7fa3978fdcdfb5894cdc564  zl4-mutant
+zl4 1.0.0-beta.1 (ed6e3e2-detach-mutant) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+444dd74a41abe6002718d4116305a8678cff9bd7ef8601ed4f0d4a3863959475  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention.py
+ee15fb793e6aca6ee31b0e63f41add2f1f3b64ffa207fe00a52f1e35f5da1e3a  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention.sh
+6376498591c2707980c72503bfc1927cfcb5c7ddc7d7dcbc9676cf68318e4ace  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention_detach.patch
+6d31ec260b3364f176b461cb0c600d54fd893af3b93eaceb12228615cc0ab417  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention_lane.sh
+c934aaa08d7d44ef173065dfad8bbbb8037e57d8a5b503fbe802574e7543e5de  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention_mutant.patch
+360bad85779003cf174ed866cb28403ed2b5261b3d6cafb2bb64fd8c0114284c  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-ed6e3e2/test/wire/udp_retention_summary.py

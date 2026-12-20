@@ -1,0 +1,25 @@
+2026-12-20T16:01:26Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+0.17.0
+ss utility, iproute2-6.19.0
+tc utility, iproute2-6.19.0, libbpf 1.6.3
+/dev/vda1        19G   13G  5.4G  71% /
+Mem:            2892         560        1565           2         954        2332
+4
+0.33 0.44 0.50 1/215 352466
+4194304
+212992
+212992
+e519cd0f9ec99344dc259704afa18eff0e22f339e5932ec3129a48221c71b941  /home/bread.guest/z167-lab/184-1797782080-38489/zl4-184-14ddf33.tar.gz
+cd947702fe625c1ca0ab8040e9733ab35976316337875ff484feb9274ce20c33  src-product/src/udp.zig
+eecb2cfd7e56791741b60b64b26db3c45b4b58dda9e91995fc1bca4465859389  zl4-product
+zl4 1.0.0-beta.1 (14ddf33) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+8a1d5e2f4f77d9d25c81cf4a0eba4f42243d52fb447de7371f8d33ace2557a95  src-detach/src/udp.zig
+c89ee0761963fc9738de3e924cdf4a808c10020f8f7ab73f08b9267ef03498c4  zl4-detach
+zl4 1.0.0-beta.1 (14ddf33-detach) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+7f3f56122ce11f545a844a758b18e412266e18836a7eef8aacc44ef25d475bea  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-14ddf33/test/wire/udp_retention.py
+ee15fb793e6aca6ee31b0e63f41add2f1f3b64ffa207fe00a52f1e35f5da1e3a  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-14ddf33/test/wire/udp_retention.sh
+1bc5f2e0905e5d52c24abb4c7e37b4eb5a101f157fe771a18f2692ba2cc507a9  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-14ddf33/test/wire/udp_retention_lane.sh
+6376498591c2707980c72503bfc1927cfcb5c7ddc7d7dcbc9676cf68318e4ace  /home/bread.guest/z167-lab/184-1797782080-38489/lane-in-14ddf33/test/wire/udp_retention_detach.patch
