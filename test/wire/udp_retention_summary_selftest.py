@@ -33,6 +33,59 @@ class ReceiptAudit(unittest.TestCase):
         self.assertIn('INVALID', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
 
+    def test_row_identity_matches_the_session_and_build(self):
+        for field, value in [('boot_id', 'other'), ('kernel', 'other'), ('sha256', '0' * 64),
+                             ('driver_sha256', '0' * 64), ('version', 'test'), ('binary', 'zl4-other'),
+                             ('role', 'negative-control')]:
+            with self.subTest(field=field):
+                self.reject(lambda rows: rows[2].update({field: value}))
+        self.reject(lambda rows: rows[7].update(sha256=rows[6]['sha256']))
+        self.reject(lambda rows: rows[0].update(invalid='watchdog'))
+        self.reject(lambda rows: rows[2].update(invalid_reasons=['no pressure']))
+        self.reject(lambda rows: rows[7].update(invalid_reasons=['watchdog']))
+        self.reject(lambda rows: rows[3].pop('violations'))
+
+    def test_loss_ledger_must_reconcile_even_on_negative_controls(self):
+        for key in ('cell_shed', 'explained', 'absent', 'unexplained', 'failed_down', 'local_completed_down'):
+            with self.subTest(counter=key):
+                self.reject(lambda rows: rows[2]['accounting'].update({key: 1}))
+        for key in ('qdisc_drops', 'socket_drops', 'client_rcvbuf_errors', 'rcvbuf_errors'):
+            with self.subTest(kernel=key):
+                self.reject(lambda rows: rows[0]['accounting']['kernel'].update({key: 1}))
+        self.reject(lambda rows: rows[2]['accounting']['proxy_down'].update(budget=183, oversized=31))
+        self.reject(lambda rows: rows[2]['accounting']['proxy_down'].update(backlog=-1, move=1))
+        self.reject(lambda rows: rows[7]['accounting'].update(unexplained=0))
+        self.reject(lambda rows: rows[2]['busy'].update(late=0))
+        self.reject(lambda rows: rows[2]['busy'].update(useful_ip_bytes=999999))
+        self.reject(lambda rows: rows[2]['busy'].update(offered=0))
+        self.reject(lambda rows: rows[8]['busy_last_second'].update(late=0))
+        self.reject(lambda rows: rows[2]['recovery'].update(offered=0, useful=0))
+
+    def test_verdict_text_alone_is_not_a_wire_outcome(self):
+        for name, change in [
+            ('skipped', lambda r: r[2].update(skipped=True)),
+            ('failed check', lambda r: r[2].update(check_rc=1)),
+            ('proxy killed', lambda r: r[2].update(exit='killed')),
+            ('not drained', lambda r: r[2].update(drained=False)),
+            ('pending', lambda r: r[2]['retention']['end'].update(pending_down=1)),
+            ('cap', lambda r: r[2]['retention'].update(cell_buffers_peak=113)),
+            ('pressure', lambda r: r[1]['retention'].update(peak_kernel_t=0)),
+            ('wrong config', lambda r: r[2].update(config=r[3]['config'])),
+            ('memory', lambda r: r[6]['memory'].update(store=0)),
+            ('kernel limit', lambda r: r[2]['memory'].update(busy_kernel_sndbuf=0)),
+            ('probe skipped', lambda r: r[2]['protected']['tcp'].update(during=0)),
+            ('deadline', lambda r: r[2]['protected']['udp'].update(max_ms=51)),
+            ('quiet control', lambda r: r[1]['protected']['udp'].update(late=0, max_ms=1)),
+            ('control failed for wrong reason', lambda r: r[0].update(violations=['other'])),
+            ('clean mutant', lambda r: r[7].update(integrity=r[6]['integrity'])),
+            ('missed mutant', lambda r: r[7].update(violations=[])),
+            ('duplicate', lambda r: r[6]['integrity'].update(duplicates=1)),
+            ('rule 7', lambda r: r[5].update(violations=[])),
+            ('last second', lambda r: r[12].pop('busy_last_second')),
+        ]:
+            with self.subTest(name=name):
+                self.reject(change)
+
     def test_complete_rotated_matrix_once_per_session(self):
         for i in range(3):
             result = self.planted(lambda rows: None, i)
