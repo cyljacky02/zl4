@@ -2763,17 +2763,14 @@ test "a refused wake re-arm still observes shutdown and does not duplicate a que
 /// the queue fills, so a test reads what the relay asked for off the ring and
 /// forges the completions. `pair` stands in for a connection's two sockets.
 const Fixture = struct {
-    stats: metrics.Stats = .{},
+    /// The worker's counters: `shared.stats[0]`.
+    stats: *metrics.Stats,
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Built by the plan from `cfg`, as main builds it.
     shared: Shared,
     lc: config.Listener,
     servers: [2]config.Server,
-    server_state: [2]upstream.ServerState = .{ .{}, .{} },
-    group: upstream.Group,
-    backend_sa: [2]posix.sockaddr.storage = undefined,
-    backend_salen: [2]linux.socklen_t = undefined,
-    connect_ts: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
     listeners: [1]Listener,
     buckets: [4]u32 = @splat(NIL),
     w: Worker,
@@ -2796,38 +2793,34 @@ const Fixture = struct {
         fx.* = .{
             // Process exit, not std.testing's allocator leak check, reclaims
             // successful fixtures whose kernel lifetimes are still outstanding.
-            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10 },
+            .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10, .workers = 1 },
+            .stats = undefined,
             .shared = undefined,
-            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0 },
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin },
             .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
-            .group = undefined,
             .listeners = undefined,
             .w = undefined,
         };
         errdefer fx.cfg.deinit();
-        fx.group = .{ .servers = fx.servers[0..opts.backends], .state = fx.server_state[0..opts.backends], .balance = .round_robin, .health = .{} };
-        for (backends, 0..) |addr, i| fx.backend_salen[i] = addr.toSockaddr(&fx.backend_sa[i]);
-        fx.shared = .{
-            .cfg = &fx.cfg,
-            .groups = (&fx.group)[0..1],
-            .backend_sa = &fx.backend_sa,
-            .backend_salen = &fx.backend_salen,
-            .connect_ts = &fx.connect_ts,
-            .stop = &fx.stop,
-            .stats = &.{},
-        };
-        fx.listeners = .{.{ .cfg = &fx.lc, .group = &fx.group, .arm = .{ .state = .armed } }};
+        fx.lc.servers = fx.servers[0..opts.backends];
+        fx.cfg.listeners = (&fx.lc)[0..1];
+        fx.cfg.servers = fx.servers[0..opts.backends];
+        const run_plan = try @import("plan.zig").compile(&fx.cfg, .{ .cpus = 1 });
+        fx.shared = try run_plan.share(fx.cfg.arena.allocator(), &fx.stop);
+        fx.stats = &fx.shared.stats[0];
+        const group = &fx.shared.groups[0];
+        fx.listeners = .{.{ .cfg = &fx.lc, .group = group, .arm = .{ .state = .armed } }};
         fx.w = .{
             .id = 0,
             .cpu = 0,
             .shared = &fx.shared,
-            .stats = &fx.stats,
+            .stats = fx.stats,
             .listeners = &fx.listeners,
             .buckets = &fx.buckets,
             .bucket_mask = fx.buckets.len - 1,
             .rng = pool.Rng.init(1),
         };
-        try fx.listeners[0].sel.init(&fx.group);
+        try fx.listeners[0].sel.init(group);
         errdefer fx.listeners[0].sel.deinit();
         fx.w.ring = linux.IoUring.init(opts.sq_entries, opts.ring_flags) catch |err| switch (err) {
             error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => {
@@ -3415,7 +3408,7 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     fx.tick();
     const connect = queuedFor(w, .{ .op = .tcp_connect, .idx = 0, .gen = c.gen }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(socket, connect.fd);
-    try std.testing.expectEqual(@intFromPtr(&fx.backend_sa[fx.servers[backend].gid]), connect.addr);
+    try std.testing.expectEqual(@intFromPtr(&fx.shared.backend_sa[fx.servers[backend].gid]), connect.addr);
     try std.testing.expectEqual(backend, c.backend);
     try std.testing.expectEqual(socket, c.fd_u);
 }

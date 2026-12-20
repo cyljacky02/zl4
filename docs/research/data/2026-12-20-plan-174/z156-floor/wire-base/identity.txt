@@ -1,0 +1,8 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+strace -- version 6.13
+ef22ea5cf05a296c17ad6fbfb55e5ee7fa15fd60f8e153e053874bc6969c1902  /home/bread.guest/z167-lab/174-1797755913/base/zig-out/bin/zl4
+ccdbb5830aee1b5ffde6efc3f75714bac3ad8d609ea44ad0e413a9417f26a1c3  /home/bread.guest/z167-lab/174-1797755913/cand/bench/test/plan_wire.py
+81f23491156d6705a5325bbf6691382e46063113df3bd58085c1061e177d6e34  /home/bread.guest/z167-lab/174-1797755913/cand/bench/test/plan-wire.sh
+zl4 1.0.0-beta.1 (dba2290) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

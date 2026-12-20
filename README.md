@@ -23,7 +23,7 @@ Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
 
 ```
   -c, --config <path>   configuration file (default: ./zl4.conf)
-  -t, --test            parse the configuration and exit
+  -t, --test            check the configuration's run plan and exit; binds nothing
   -w, --workers <n>     override the worker count
   -v, --verbose         debug logging (overrides the file's `log` directive)
   -V, --version
@@ -41,6 +41,24 @@ string. The commit comes from `git describe`, which makes each
 `zig build` re-run `build.zig` instead of reusing its cached configuration;
 `-Dcommit=<id>` names the commit instead and skips both, and outside a git
 checkout the binary says `unknown commit`.
+
+`-t` and a start compile the same run plan (`src/plan.zig`), so whatever one
+refuses, the other refuses with the same lines and exit status 2, before
+anything is bound. The plan refuses two endpoints of the same transport and
+port whose addresses overlap, because the kernel, not the file, would then
+decide which block's servers get the traffic: the same address twice, `0.0.0.0`
+with any IPv4 address, `[::]` with anything (zl4 listens dual-stack), and an
+IPv4-mapped IPv6 address with the IPv4 address it maps. The `stats` endpoint
+counts as a TCP endpoint. Different addresses, different ports and TCP beside
+UDP on one port are fine, and port 0 never collides. It also refuses
+`reuseport_steer cpu` that cannot hold whatever the kernel says: with
+`affinity off`, with more workers than CPUs, or with no TCP listener.
+
+A plan is intent. `-t` binds no socket and checks no kernel feature, permission
+or capacity, so `configuration OK` does not mean the ports are free or the
+kernel is new enough. A start checks the kernel (*Kernel requirements*), binds,
+and reports what it got (`N/N workers running`); a port another program holds
+fails there, with exit status 1.
 
 Tagged releases are x86_64-linux archives on the repository's GitHub releases;
 [`docs/releases/`](docs/releases/) has each version's notes and how a release
@@ -836,7 +854,8 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 
 | File | Contents |
 |---|---|
-| `src/main.zig` | CLI, shared state, auxiliaries, signals |
+| `src/main.zig` | CLI, auxiliaries, signals, the shutdown order |
+| `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |
