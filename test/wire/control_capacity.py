@@ -57,6 +57,7 @@ LO, HI = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().spl
 assert (LO, HI) == ((40000, 40031) if RANGE == 'small' else (32768, 60999)), (LO, HI)
 ADDR = '127.0.0.1'
 LISTEN, STATS = 62000, 62004
+NOBODY = 62150
 PORT = {'A': 62101, 'B': 62102}
 INTERVAL, TIMEOUT, FALL, RISE, IDLE = 250, 100, 2, 2, 3000
 SLOTS = 2
@@ -433,10 +434,12 @@ class Holder:
         return ports
 
     def exhausted(self):
-        """The kernel's own answer: a fresh connect towards A has no port."""
+        """The kernel's own answer: a fresh connect has no port. It goes to
+        a port nothing listens on, never to a peer, whose accepts are the
+        witness of zl4's checks."""
         c = socket.socket()
         c.setblocking(False)
-        rc = c.connect_ex((ADDR, PORT['A']))
+        rc = c.connect_ex((ADDR, NOBODY))
         linger0(c)
         c.close()
         return rc == errno.EADDRNOTAVAIL
