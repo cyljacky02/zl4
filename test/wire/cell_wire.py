@@ -193,23 +193,13 @@ class Proxy(pw.Proxy):
             return super().launch()
         # pw.Proxy.launch with the proxy (and the strace in front of it)
         # under RLIMIT_NOFILE soft = hard = `nofile`, set in the child only.
-        self.out = self.log.open('w')
-        death = ['setpriv', '--pdeathsig', 'KILL']
+        # The proxy is identified and held by pw.Proxy's pidfd (#174), so
+        # /proc/<pid> reads and every signal reach the proxy, never one of
+        # strace's probe children or a reused pid.
         limit = self.nofile
         fault = ['-e', 'inject=getdents64:error=EACCES'] if self.deny_fd_count else []
-        self.p = pw.sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind,getdents64', '-o', self.trace] + fault +
-                             death + [self.exe, '-c', self.cfg], stdout=self.out, stderr=self.out,
-                             preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
-        self.pid = None
-        end = time.monotonic() + 2
-        while self.pid is None and time.monotonic() < end and self.p.poll() is None:
-            try:
-                kids = Path(f'/proc/{self.p.pid}/task/{self.p.pid}/children').read_text().split()
-                self.pid = int(kids[0]) if kids else None
-            except OSError:
-                pass
-            time.sleep(0.002)
-        return self.p
+        return super().launch(trace='bind,getdents64', strace_args=fault,
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +664,9 @@ def main():
                        failed=[k for k, v in checks.items() if not v])
         except Exception as e:  # an error row is never a pass
             row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+        row['runner'], problem = pw.runner_audit()
+        if problem and row['verdict'] != 'error':
+            row.update(verdict='error', error=problem)
     print(json.dumps(row), flush=True)
     return 0 if row['verdict'] == 'pass' else 1
 

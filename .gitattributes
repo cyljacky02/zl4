@@ -10,6 +10,14 @@ docs/research/data/** -text
 docs/research/data/2026-12-20-cell-8dfb1d2/console/p174.console -whitespace
 docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/log -whitespace
 docs/research/data/2026-12-20-cell-181/z149-next/full-4bde01c/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/cand1/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/final-6c80d0c/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/final-749ecd8/unit.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-cand1.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-final.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-final2.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-m1.log -whitespace
+docs/research/data/2026-12-20-cell-181/z156-floor/lane-m2.log -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/m568c1d0/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z149-next/red3-8dfb1d2/console.txt -whitespace
 docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespace

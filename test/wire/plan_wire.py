@@ -241,16 +241,20 @@ class Proxy:
         r = sp.run([self.exe, '-t', '-c', self.cfg], capture_output=True, text=True, timeout=10)
         return r.returncode, r.stdout + r.stderr
 
-    def launch(self, inner=None):
+    def launch(self, inner=None, trace='bind', strace_args=(), preexec_fn=None):
         """Start `inner` (default: the proxy on this config) under strace.
-        `inner` must end as the process to signal: it may exec, not fork."""
+        `inner` must end as the process to signal: it may exec, not fork.
+        `trace` is strace's syscall set, `strace_args` extra strace options
+        (e.g. a fault injection) and `preexec_fn` runs in strace's child
+        before exec (e.g. an rlimit both strace and the program inherit)."""
         self.inner = [str(a) for a in (inner or [self.exe, '-c', self.cfg])]
         self.out = self.log.open('w')
         # strace reports the proxy's own exit status. Both die with their
         # parent, so a killed driver cannot leave a proxy serving.
         death = ['setpriv', '--pdeathsig', 'KILL']
-        self.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', str(self.trace)] +
-                          death + self.inner, stdout=self.out, stderr=self.out)
+        self.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', f'trace={trace}', '-o', str(self.trace)] +
+                          [str(a) for a in strace_args] + death + self.inner, stdout=self.out, stderr=self.out,
+                          preexec_fn=preexec_fn)
         self.run = dict(pid=None, identified_s=None, unidentified_at_stop=False, signalled=None, leftovers=[])
         Proxy.RUNS.append(self)
         t0 = time.monotonic()
