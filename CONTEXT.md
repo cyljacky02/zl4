@@ -24,6 +24,10 @@ _Avoid_: optional feature, gated feature, fallback
 A set of listeners the operator allows to interfere with each other, with what they ask for: protected work, flow limits, an overload outcome, a recovery policy and a service objective.
 _Avoid_: service class, pool, TCP/UDP class
 
+**Enforced cell**:
+A cell with `guarantee enforced`, whose budgets bind at the flow, listener, cell and worker reserve, inside the envelope the plan states and outside which it refuses.
+_Avoid_: guaranteed cell, hard isolation (separate processes are that)
+
 **Implicit cell**:
 The cell named `default` that holds every listener without a `cell` directive, with zl4's behaviour from before cells existed.
 _Avoid_: default pool, global cell

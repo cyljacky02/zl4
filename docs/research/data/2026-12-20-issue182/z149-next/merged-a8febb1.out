@@ -1,0 +1,40 @@
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 1 --budget on --label isolate1-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 2 --budget on --label isolate2-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 reserve --busy 2 --bulk-cell implicit --budget on --label reserve-implicit-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 reserve --busy 2 --bulk-cell enforced --budget on --label reserve-enforced-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 empty --busy 1 --flows 1 --budget on --label empty-flow-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 empty --busy 2 --flows 2 --budget on --label empty-cell-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 up --busy 1 --budget on --label up-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 2 --flows 8 --offer 160 --workers 2 --budget on --label isolate2-w2-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 flows --workers 2 --budget on --label flows-w2-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 retire --budget on --label retire-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 1 --budget off --label isolate1-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 2 --budget off --label isolate2-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 reserve --busy 2 --bulk-cell implicit --budget off --label reserve-implicit-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 reserve --busy 2 --bulk-cell enforced --budget off --label reserve-enforced-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 empty --busy 1 --flows 1 --budget off --label empty-flow-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 empty --busy 2 --flows 2 --budget off --label empty-cell-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 up --busy 1 --budget off --label up-off
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 isolate --busy 2 --flows 8 --offer 160 --workers 2 --budget off --label isolate2-w2-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 flows --workers 2 --budget off --label flows-w2-off
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1 retire --budget off --label retire-off
+isolate1-on              requirement     PASS
+isolate2-on              requirement     PASS
+reserve-implicit-on      requirement     PASS
+reserve-enforced-on      requirement     PASS
+empty-flow-on            requirement     PASS
+empty-cell-on            requirement     PASS
+up-on                    requirement     PASS
+isolate2-w2-on           requirement     PASS
+flows-w2-on              requirement     PASS
+retire-on                requirement     PASS
+isolate1-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1109.752}
+isolate2-off             counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1101.435}
+reserve-implicit-off     counterexample  FAIL quiet listener 0/12 before relief
+reserve-enforced-off     counterexample  FAIL quiet listener 0/12 before relief
+empty-flow-off           control         PASS
+empty-cell-off           control         PASS
+up-off                   counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1103.807}
+isolate2-w2-off          counterexample  FAIL quiet listener 0/12 before relief; TCP exchange did not complete before relief: {'ok': False, 'ms': 1105.234}
+flows-w2-off             control         PASS
+retire-off               control         PASS

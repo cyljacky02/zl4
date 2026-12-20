@@ -329,7 +329,16 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .{&checker},
     ) catch null;
 
-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .cells = cells, .groups = shared.groups };
+    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
+    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
+    const registry = metrics.Registry{
+        .workers = stats,
+        .start_ms = sys.nowMs(),
+        .cells = cells,
+        .groups = shared.groups,
+        .budgets = &shared.budgets,
+        .cell_names = cell_names,
+    };
     var stats_server = metrics.Server{
         .reg = &registry,
         .addr = cfg.stats orelse .{},
@@ -612,6 +621,7 @@ fn claimsAfterRaisingTheLimit() !void {
 comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
+    _ = @import("budget.zig");
     _ = @import("claim.zig");
     _ = @import("inherit.zig");
     _ = @import("pool.zig");

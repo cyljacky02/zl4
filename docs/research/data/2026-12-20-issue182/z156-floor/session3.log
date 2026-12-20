@@ -1,0 +1,15 @@
+lock acquired 14:00:41
+no-cell-cap build rc=0
+444cb9f62b48f823a2bdc1ab8330ec92cc49c8af1c31021683942c7b968f54f7  /home/bread.guest/z167-lab/182-1797772200-22730/mut-no-cell-cap/zl4-mut-no-cell-cap
+mut-no-cell-cap-isolate2 requirement     INVALID pressure precondition: bufs_held 64 != 40
+no-reserve build rc=0
+daaca5f03cc96a14ee643aafac0c70a192d5faac06f735bbdca753ebbbd30794  /home/bread.guest/z167-lab/182-1797772200-22730/mut-no-reserve/zl4-mut-no-reserve
+mut-no-reserve-reserve   requirement     INVALID pressure precondition: bufs_held 64 != 48
+early-flow-release build rc=0
+e0b9a18294cc1d02df29d0399f6f6ef5d7a0ae51a4c444b37dc368ff9f6b3271  /home/bread.guest/z167-lab/182-1797772200-22730/mut-early-flow-release/zl4-mut-early-flow-release
+mut-early-release-retire requirement     FAIL retiring flow not charged: zl4_cell_flows 0; new flow admitted while the retiring flow held the cell: {'backend_got': None, 'refused': 0}
+empty-free build rc=0
+5d4c02f1675d7b85f3319d6b768039ae58dc53cd9fd62cd00cf7d83f3055afb0  /home/bread.guest/z167-lab/182-1797772200-22730/mut-empty-free/zl4-mut-empty-free
+mut-empty-free-empty     requirement     INVALID pressure precondition: pending 112 != 20
+z156 product pin rc=0
+done 14:04:27
