@@ -137,12 +137,16 @@ def proc_status(pid):
 def main(argv):
     candidate, suite, case, attempt, revision, record = argv[1:7]
     name = f"{suite}/{case}"
-    planted = suite == "control"
+    # A watchdog or failed writer leaves a partial, unsealable record on
+    # the shared attempt volume rather than only in the guest's /tmp.
+    progress = open(record, "x", buffering=1)
+    print(f"incomplete {name} attempt {attempt} revision {revision}", file=progress)
     work = tempfile.mkdtemp(prefix="wire-")
     observed = []
 
     def observe(*words):
         observed.append("observe " + " ".join(str(w) for w in words))
+        print(observed[-1], file=progress)
 
     header = {
         "suite": suite, "case": case, "attempt": attempt, "revision": revision,
@@ -187,7 +191,7 @@ def main(argv):
         exe = f"/proc/{proxy.pid}/exe"
         if proxy.poll() is None:
             binary_sha = hashlib.sha256(open(exe, "rb").read()).hexdigest()
-            version = subprocess.run([exe, "-V"], capture_output=True, text=True, timeout=10).stdout.strip()
+            version = subprocess.run([exe, "-V"], capture_output=True, text=True, timeout=10, check=True).stdout.strip()
             st = proc_status(proxy.pid)
             policy = (f"uid={st['Uid'].split()[1]} cap_eff={st['CapEff']} no_new_privs={st['NoNewPrivs']} "
                       f"io_uring_disabled={io_uring_disabled} netns={os.readlink(f'/proc/{proxy.pid}/ns/net')} "
@@ -254,7 +258,7 @@ def main(argv):
             except OSError as e:
                 probe_result = errno.errorcode.get(e.errno, str(e.errno))
             probe.close()
-            exhausted = not probe_result.startswith("bound:")
+            exhausted = probe_result == "EAGAIN" and len(held) == 31
             pressure += f" held={len(held)} probe={probe_result} observed={'yes' if exhausted else 'no'}"
             for i in range(1, 9):
                 d = payload(i, 512)
@@ -338,10 +342,12 @@ def main(argv):
     lines += [f"{k} {header[k]}" for k in ("arch", "kernel", "boot-id")]
     lines += [f"policy {policy}", f"workload sent={sent}", f"pressure {pressure}"]
     lines += observed + [f"outcome {outcome}", "end"]
-    with open(record, "w") as f:
+    progress.close()
+    with open(record + ".tmp", "x") as f:
         f.write("\n".join(lines) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    os.replace(record + ".tmp", record)
     print(f"{name} attempt {attempt}: {outcome}")
     return 0
 
