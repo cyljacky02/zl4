@@ -8,12 +8,49 @@ clean AND (rule 8) its median proxy run time per offered busy datagram is
 at most 2x the lowest median among per-row-passing arms in each scenario.
 `Xm` (label prefix) is the mutant negative control: it must fail integrity.
 Exit 0 when the expectations hold: B, T0 and Xm fail; something qualifies."""
+import hashlib
 import json
+from pathlib import Path
 import statistics
 import sys
 from collections import defaultdict
 
-rows = [json.loads(ln) for f in sys.argv[1:] for ln in open(f) if ln.strip()]
+ARMS = ('B', 'T0', 'D', 'Dd', 'T', 'Td', 'X')
+SCENARIOS = ('burst', 'stream')
+# Only this archived session predates the mutant. Absence of Xm is not evidence of age.
+LANE1 = '97773614ddadf38e5a2dc0c0113d8ce31db8ca40f9b19cd001ea8a6d5140da79'
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def load(paths):
+    require(paths, 'expected rows.jsonl [more.jsonl ...]')
+    sessions = {}
+    for path in paths:
+        identity = path.with_name('identity.txt').read_bytes()
+        key = hashlib.sha256(identity).hexdigest()
+        require(key not in sessions, f'{path}: duplicate session')
+        arms = ARMS if key == LANE1 else (*ARMS, 'Xm')
+        expected = [(f'{a}-{sc}-{t}', 'X' if a == 'Xm' else a, sc)
+                    for t in (1, 2) for sc in SCENARIOS
+                    for a in (arms if t == 1 else arms[::-1])]
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        require(len(rows) == len(expected), f'{path}: expected {len(expected)} rows, got {len(rows)}')
+        for r, want in zip(rows, expected):
+            require((r['label'], r['arm'], r['scenario']) == want, f'{path}: expected {want[0]} in rotated order')
+        sessions[key] = rows
+    return sessions
+
+
+try:
+    sessions = load([Path(arg) for arg in sys.argv[1:]])
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(f'INVALID: {exc}', file=sys.stderr)
+    sys.exit(2)
+rows = [r for lane in sessions.values() for r in lane]
 ok = defaultdict(list)
 cost = defaultdict(list)
 integrity_failed = defaultdict(list)
