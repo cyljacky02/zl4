@@ -50,6 +50,9 @@ pub const Op = enum(u6) {
     cancel,
     /// A connect's IORING_OP_LINK_TIMEOUT. It names no object.
     deadline,
+    /// A no-op whose completion is the lap that gives parked receives their
+    /// next credit turn (`publishBuffers`). It names no object.
+    turn,
 };
 
 /// Every submission carries its full identity in `user_data`: which object,
@@ -238,8 +241,8 @@ pub const Worker = struct {
     wake_armed: bool = false,
     /// The drain's cancel of the wake read was refused; the tick asks again.
     wake_cancel_owed: bool = false,
-    /// Cancels and connect deadlines submitted whose completions have not
-    /// arrived. Each posts exactly one; none is a reference to an object, but
+    /// Cancels, connect deadlines and credit-turn no-ops submitted whose
+    /// completions have not arrived. Each posts exactly one; none is a reference to an object, but
     /// the worker is not quiescent until all have (`settle`).
     control_inflight: u32 = 0,
     /// Everything else has settled and the tick, the drain's progress source,
@@ -958,26 +961,28 @@ pub const Worker = struct {
     /// Whether the receive `node` names is to be submitted now. One due while
     /// userspace holds every buffer would fail ENOBUFS at once, because
     /// io_uring picks the buffer before it looks for data: it parks instead,
-    /// until the flush that returns buffers (`publishBuffers`), and
-    /// `buf_exhausted` counts it.
+    /// until returned buffers give it a turn (`publishBuffers`), and
+    /// `buf_exhausted` counts it. One due while a few buffers are free but
+    /// other receives wait for them queues behind those, uncounted.
     pub fn receiveDue(self: *Worker, node: rearm.Node) bool {
-        switch (self.parked.admit(self, node, self.br.available())) {
+        switch (self.parked.admit(self, node, self.br.available(), self.br.count)) {
             .submit => return true,
             .parked => self.stats.buf_exhausted.inc(),
-            .not_due => {},
+            .queued, .not_due => {},
         }
         return false;
     }
 
     /// A receive's completion without MORE: submit it again. An ENOBUFS
     /// (`nobufs`) counts in `buf_exhausted` once, whether its re-arm parks,
-    /// which counts it there, or goes ahead because buffers came back in the
-    /// meantime; a retired receive's does not count.
+    /// which counts it there, or goes ahead or queues because buffers came
+    /// back in the meantime; a retired receive's does not count.
     pub fn receiveEnded(self: *Worker, node: rearm.Node, nobufs: bool) void {
+        const counted = self.stats.buf_exhausted.get();
         self.submitArm(node);
-        if (!nobufs) return;
+        if (!nobufs or self.stats.buf_exhausted.get() != counted) return;
         switch (self.armOf(node).state) {
-            .short_of_buffers, .retired, .retired_armed => {},
+            .retired, .retired_armed => {},
             else => self.stats.buf_exhausted.inc(),
         }
     }
@@ -1095,19 +1100,34 @@ pub const Worker = struct {
         self.control_inflight -%= 1;
     }
 
-    /// Publish the buffers this iteration released, once, then submit every
-    /// receive parked for want of one, if the ring now has headroom. Woken
-    /// into a still-dry arena, each would complete ENOBUFS and park again:
-    /// one no-op submission and completion per parked receive per loop,
-    /// ~100k/s of pure spin derived from ADR-0017's exhaustion window (#28).
-    /// Every availability increase passes through a flush, so a skipped wake
-    /// is retried on the flush that crosses the threshold; the wait is bounded
-    /// by the holders' own recv_high pauses and, at worst, the idle reap
-    /// releasing them.
+    /// Publish the buffers this iteration released, once, then give the
+    /// parked receives what the free ones allow (rearm.zig). With an eighth
+    /// of the arena free, every one is submitted. Below that, the oldest gets
+    /// a turn each lap while any buffer is free: the held ones may never come
+    /// back (a peer that never reads, `idle_timeout 0`), so waiting for the
+    /// eighth could strand a receive with buffers free (#143, #183). With
+    /// none free, nothing: woken into a dry arena, each would complete ENOBUFS
+    /// and park again, ~100k/s of pure spin (#28).
+    ///
+    /// A turn whose receive finds nothing to read completes nothing, so while
+    /// receives still wait the turn also queues a no-op: its completion is
+    /// the next lap, and the next turn, without a tick. A turn whose receive
+    /// takes the free buffers and runs out parks it behind the others.
     pub fn publishBuffers(self: *Worker) void {
-        if (!self.br.flush()) return;
-        var due = self.parked.wake(self, self.br.available(), self.br.count);
+        _ = self.br.flush();
+        if (!self.parked.waiting()) return;
+        const available = self.br.available();
+        var due = self.parked.wake(self, available, self.br.count);
         while (due.next()) |node| self.submitArm(node);
+        const node = self.parked.turn(self, available) orelse return;
+        self.submitArm(node);
+        self.parked.endTurn();
+        if (!self.parked.waiting()) return;
+        // Refused, it leaves the next turn to the next completion or tick.
+        const s = self.sqe() orelse return;
+        s.prep_nop();
+        s.user_data = (UD{ .op = .turn }).pack();
+        self.control_inflight += 1;
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -1173,7 +1193,7 @@ pub const Worker = struct {
         _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
-            .cancel, .deadline => self.controlEnded(),
+            .cancel, .deadline, .turn => self.controlEnded(),
             .evidence_cancel => {
                 if (evidence_enabled)
                     _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
@@ -3563,10 +3583,11 @@ fn refusedTickRearmsOnce(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 2), queuedTicks(w));
 }
 
-// #125/#129: headroom makes a parked return receive due even without an idle
-// deadline. If that flush's submission is refused, the tick must recover that
-// same Arm, not leave it stranded or resurrect a retired neighbor.
-test "a timeout-zero UDP headroom wake refused by the ring queues one return receive at the next tick" {
+// #125/#129/#183: returned buffers give a parked return receive a turn even
+// without an idle deadline, below the bulk wake too. If that turn's
+// submission is refused, the tick must recover that same Arm, not leave it
+// stranded or resurrect a retired neighbor.
+test "a timeout-zero UDP turn refused by the ring queues one return receive at the next tick" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUdpHeadroomWakeRetries);
 }
 
@@ -3597,8 +3618,7 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
     try std.testing.expect(!w.parked.retire(w, Worker.sessionArm(retired_si)));
     try std.testing.expectEqual(Worker.sessionArm(si), w.parked.head);
 
-    // Below the flush threshold, even a dispatch tick leaves it parked.
-    for (0..7) |i| w.br.release(@intCast(i));
+    // Nothing free: neither a flush nor a tick submits anything.
     w.publishBuffers();
     fx.tick();
     try std.testing.expectEqual(rearm.State.short_of_buffers, s.arm.state);
@@ -3607,9 +3627,10 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
 
     fx.ringRefuses();
     const refused_before = fx.stats.sq_full.get();
-    w.br.release(7);
-    // This must traverse publishBuffers -> receiveDue -> submitFor: headroom
-    // removes the parked node, but the disabled/full SQ refuses its receive.
+    // One back, below the bulk wake of eight. This must traverse
+    // publishBuffers -> receiveDue -> submitFor: the turn removes the parked
+    // node, but the disabled/full SQ refuses its receive.
+    w.br.release(0);
     w.publishBuffers();
     try std.testing.expectEqual(refused_before + 1, fx.stats.sq_full.get());
     try std.testing.expectEqual(rearm.State.unarmed, s.arm.state);
@@ -3633,7 +3654,7 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
 
     // Neither another tick nor another publication duplicates that receive.
     fx.tick();
-    for (8..64) |i| w.br.release(@intCast(i));
+    for (1..64) |i| w.br.release(@intCast(i));
     w.publishBuffers();
     var receives: u32 = 0;
     var it = queuedEntries(w);

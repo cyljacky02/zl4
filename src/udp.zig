@@ -918,6 +918,84 @@ fn listenerWaitsForHeadroom(r: *Relay) !void {
     try std.testing.expectEqualStrings("datagram 64", last[0..relayed.len]);
 }
 
+// #143/#183. Below the bulk wake, returned credit is the only thing that will
+// come: the other held buffers may sit behind a peer that never reads. A few
+// returned buffers give the parked receives turns, oldest first, without a
+// tick or another datagram. Here the oldest waiter is a return receive with
+// nothing to read, so its turn takes no buffer and completes nothing: the
+// listener behind it must still get its turn and relay the datagram that
+// waited. The only other completion is a timer far beyond that.
+test "a few returned buffers relay a parked listener's datagram past an idle waiter, with no tick" {
+    try Relay.inChild(0, turnsPassAnIdleWaiter);
+}
+
+fn turnsPassAnIdleWaiter(r: *Relay) !void {
+    const w = &r.w;
+    _ = try r.open();
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    const si: u32 = 0;
+    try std.testing.expect(w.sessions.at(si).state == .open);
+
+    // Every buffer held, as replies stuck behind a slow peer would hold them.
+    var bids: [64]u16 = undefined;
+    var datagram: [16]u8 = undefined;
+    for (0..64) |i| {
+        const text = try std.fmt.bufPrint(&datagram, "fill {d}", .{i});
+        try std.testing.expectEqual(text.len, linux.write(r.client, text.ptr, text.len));
+    }
+    try std.testing.expectEqual(@as(usize, 8), linux.write(r.client, "waiting!", 8));
+    var cqes: [128]linux.io_uring_cqe = undefined;
+    const got = try r.collect(100, &cqes);
+    try std.testing.expectEqual(@as(usize, 65), got.len);
+    for (got[0..64], &bids) |cqe, *bid| {
+        bid.* = wrk.bufferOf(cqe).?;
+        try std.testing.expect(w.br.noteConsumed(bid.*));
+        w.br.take(bid.*, 0, 0);
+    }
+    try std.testing.expectEqual(-@as(i32, @backingInt(linux.E.NOBUFS)), got[64].res);
+
+    // The idle return receive ends (its cancel completes), and parks first;
+    // then the listener's ENOBUFS parks it behind.
+    try std.testing.expect(w.sessions.at(si).arm.inFlight());
+    try std.testing.expect(w.cancelByUserData(recvUd(si, w.sessions.at(si).gen).pack()));
+    var cancelled: [8]linux.io_uring_cqe = undefined;
+    for (try r.collect(50, &cancelled)) |cqe| w.dispatch(cqe);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.sessions.at(si).arm.state);
+    w.dispatch(got[64]);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.listeners[0].arm.state);
+    try std.testing.expectEqual(Worker.sessionArm(si), w.parked.head);
+
+    // Seven come back: below the bulk wake of eight. Turn the loop as
+    // `Worker.run` does, with only a 2 s timer besides what the worker queues.
+    for (bids[0..7]) |bid| w.br.release(bid);
+    w.publishBuffers();
+    var ts: linux.kernel_timespec = undefined;
+    try r.timer(&ts, 2000);
+    const began = sys.nowMs();
+    var relayed = false;
+    var timer_fired = false;
+    while (!relayed and !timer_fired) {
+        _ = try w.ring.submit_and_wait(1);
+        var batch: [64]linux.io_uring_cqe = undefined;
+        const n = try w.ring.copy_cqes(&batch, 0);
+        for (batch[0..n]) |cqe| {
+            if (cqe.user_data == Relay.timer_ud) timer_fired = true else w.dispatch(cqe);
+        }
+        w.publishBuffers();
+        var pfd = [_]linux.pollfd{.{ .fd = r.backend, .events = linux.POLL.IN, .revents = 0 }};
+        relayed = linux.poll(&pfd, 1, 0) == 1;
+    }
+    try std.testing.expect(!timer_fired);
+    try std.testing.expect(sys.nowMs() - began < 1000);
+    var last: [64]u8 = undefined;
+    const out = try Relay.receiveAll(r.backend, 100, &last);
+    try std.testing.expectEqual(@as(usize, 1), out.count);
+    try std.testing.expectEqualStrings("waiting!", last[0..out.len]);
+    // The idle receive had its turn too: it is armed, not parked.
+    try std.testing.expectEqual(rearm.State.armed, w.sessions.at(si).arm.state);
+    try std.testing.expectEqual(rearm.NIL, w.parked.head);
+}
+
 // #125. A session's return receive that ends while userspace holds every
 // buffer cannot be submitted again at once. Retried only at the session's
 // wheel deadline, up to `idle_timeout` away, and with `idle_timeout 0` never,

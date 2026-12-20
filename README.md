@@ -182,9 +182,13 @@ Two independent mechanisms, both necessary:
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
   connection's or a UDP session's or listener's, is parked on an intrusive
-  list instead. Buffers are published back to the ring once per event-loop
+  queue instead. Buffers are published back to the ring once per event-loop
   iteration rather than once per buffer, and the first publish that leaves
-  an eighth of the ring free re-arms everything parked (#28, #125).
+  an eighth of the ring free re-arms everything parked (#28, #125). Below
+  that, each iteration with any buffer free gives the oldest parked receive
+  one turn, and a receive due while others wait queues behind them, so a
+  few returned buffers are not stranded behind held ones that may never
+  come back (#143, #183). With no buffer free, nothing is submitted.
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
@@ -241,8 +245,9 @@ multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
 The worker re-arms tick/wake controls before entering the ring, does not block
 waiting for completions while a required control is missing, and checks stop
 on every run lap. Receive retirement retains in-flight cancellation state
-until the final CQE without re-arming; buffer headroom still wakes parked
-receives only through a flush (ADR-0006).
+until the final CQE without re-arming; parked receives are woken by the
+buffers each event-loop iteration publishes, in bulk at an eighth of the ring
+and one turn at a time below it, never by the tick's retry (ADR-0006, #183).
 
 ### UDP
 
@@ -758,7 +763,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 |---|---|
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
-| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for the ring to have headroom rather than failing again (#28, #125). |
+| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while a few buffers are free is not counted (#183). |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
