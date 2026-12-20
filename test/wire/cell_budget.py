@@ -499,7 +499,13 @@ with tempfile.TemporaryDirectory() as root:
         elif expect_held is not None and held0 != expect_held:
             if not on:
                 invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
-            pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
+            # With several workers the hash decides which listeners' flows a
+            # worker holds: one that holds only one listener's flows stops at
+            # that listener's cap, below the cell's. The aggregate must not
+            # exceed the budget; that the cell cap bound on some worker is
+            # checked on its peak below.
+            if workers == 1 or held0 > expect_held:
+                pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
 
         if sc == 'retire':
             time.sleep(1.6)   # idle_timeout 1s with tick 100ms: the binding expires
