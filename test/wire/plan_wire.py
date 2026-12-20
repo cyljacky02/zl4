@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess as sp
@@ -192,58 +193,192 @@ def inet_binds(trace):
             if re.search(r'\bbind\(\d+, \{sa_family=AF_INET6?\b', line)]
 
 
+def _argv(pid):
+    return Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[:-1]
+
+
+def _ppid(pid):
+    return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
+
+
+def _exited(pidfd):
+    """A pidfd polls readable once its process has exited."""
+    po = select.poll()
+    po.register(pidfd, select.POLLIN)
+    return bool(po.poll(0))
+
+
+def _signal(pidfd, sig):
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 class Proxy:
+    """A program under `strace -f`, found and signalled by a pidfd.
+
+    strace forks short-lived children of its own (ptrace feature probes)
+    before it forks the program, so "strace's first child" can name a probe:
+    a SIGTERM then reaches nobody, or whoever reuses that pid, and the stop
+    turns into a SIGKILL. The program is instead the child of strace whose
+    executable and argv are exactly what was launched, and it is held by a
+    pidfd taken while it is verified alive, so no signal can reach a reused
+    pid. Every launch is recorded in RUNS; `runner_audit` reads them."""
+
+    RUNS = []
+
     def __init__(self, exe, root, conf):
         self.exe, self.root = exe, Path(root)
         self.cfg = self.root / 'zl4.conf'
         self.cfg.write_text(conf)
         self.log = self.root / 'zl4.log'
         self.trace = self.root / 'bind.trace'
+        self.pid = self.pidfd = self.rc = None
 
     def check(self):
         r = sp.run([self.exe, '-t', '-c', self.cfg], capture_output=True, text=True, timeout=10)
         return r.returncode, r.stdout + r.stderr
 
-    def launch(self):
+    def launch(self, inner=None):
+        """Start `inner` (default: the proxy on this config) under strace.
+        `inner` must end as the process to signal: it may exec, not fork."""
+        self.inner = [str(a) for a in (inner or [self.exe, '-c', self.cfg])]
         self.out = self.log.open('w')
         # strace reports the proxy's own exit status. Both die with their
         # parent, so a killed driver cannot leave a proxy serving.
         death = ['setpriv', '--pdeathsig', 'KILL']
-        self.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', self.trace] +
-                          death + [self.exe, '-c', self.cfg], stdout=self.out, stderr=self.out)
-        self.pid = None
-        end = time.monotonic() + 2
-        while self.pid is None and time.monotonic() < end and self.p.poll() is None:
-            try:
-                kids = Path(f'/proc/{self.p.pid}/task/{self.p.pid}/children').read_text().split()
-                self.pid = int(kids[0]) if kids else None
-            except OSError:
-                pass
-            time.sleep(0.002)
+        self.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', str(self.trace)] +
+                          death + self.inner, stdout=self.out, stderr=self.out)
+        self.run = dict(pid=None, identified_s=None, unidentified_at_stop=False, signalled=None, leftovers=[])
+        Proxy.RUNS.append(self)
+        t0 = time.monotonic()
+        self.identify(t0 + 3)
+        if self.pid:
+            self.run.update(pid=self.pid, identified_s=round(time.monotonic() - t0, 4))
         return self.p
 
-    def stop(self, wait=8):
-        """SIGTERM to the proxy itself (strace would only detach), then its status."""
-        if self.p.poll() is None and self.pid:
+    def identify(self, end):
+        """Find the launched program among strace's children, or give up at
+        `end` or when strace exits (a proxy that refused at once)."""
+        exe = os.path.realpath(self.inner[0])
+        argv = [os.fsencode(a) for a in self.inner]
+
+        def matches(k):
+            return os.readlink(f'/proc/{k}/exe') == exe and _argv(k) == argv
+
+        while self.pid is None and time.monotonic() < end and self.p.poll() is None:
             try:
-                os.kill(self.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        try:
-            rc = self.p.wait(wait)
-        except sp.TimeoutExpired:
-            if self.pid:
+                kids = [int(k) for k in Path(f'/proc/{self.p.pid}/task/{self.p.pid}/children').read_text().split()]
+            except OSError:
+                kids = []
+            for k in kids:
+                fd = None
                 try:
-                    os.kill(self.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    if not matches(k):
+                        continue
+                    fd = os.pidfd_open(k)
+                    # Checked again with the pidfd open: if its process is still
+                    # running afterwards, the pid was never released, so the
+                    # checks read that same process and not a reused pid.
+                    if matches(k) and _ppid(k) == self.p.pid and not _exited(fd):
+                        self.pid, self.pidfd, fd = k, fd, None
+                        break
+                except OSError:
                     pass
-            self.p.kill()
-            rc = ('killed', self.p.wait())
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+            else:
+                time.sleep(0.002)
+
+    def leftovers(self):
+        """Processes still carrying this run's config path (unique per run) in
+        argv: strace, its probes, the program or anything it forked."""
+        mark = os.fsencode(str(self.cfg))
+        found = []
+        for d in Path('/proc').iterdir():
+            if d.name.isdigit() and int(d.name) != os.getpid():
+                try:
+                    if mark in d.joinpath('cmdline').read_bytes():
+                        found.append(int(d.name))
+                except OSError:
+                    pass
+        return found
+
+    def stop(self, wait=8):
+        """SIGTERM to the proxy itself (strace would only detach), then its
+        status. Afterwards nothing launched for this run is left alive."""
+        if self.rc is not None:
+            return self.rc
+        if self.p.poll() is None and self.pidfd is None:
+            self.identify(time.monotonic() + 0.5)  # a slow exec, still found
+            if self.pid:
+                self.run.update(pid=self.pid)
+        if self.p.poll() is None:
+            if self.pidfd is None:
+                self.run['unidentified_at_stop'] = True  # nothing safe to signal
+            elif _signal(self.pidfd, signal.SIGTERM):
+                self.run['signalled'] = 'TERM'
+        rc = None
+        if not self.run['unidentified_at_stop']:
+            try:
+                rc = self.p.wait(wait)
+            except sp.TimeoutExpired:
+                pass
+        if rc is None:
+            if self.pidfd is not None and _signal(self.pidfd, signal.SIGKILL):
+                self.run['signalled'] = 'KILL'
+            self.p.kill()  # the program has pdeathsig KILL from strace
+            rc = ('unidentified' if self.run['unidentified_at_stop'] else 'killed', self.p.wait())
+        end = time.monotonic() + 2
+        while (left := self.leftovers()) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.run['leftovers'] = left
+        for k in left:  # recorded above; killed only by a pidfd of that same process
+            try:
+                fd = os.pidfd_open(k)
+            except OSError:
+                continue
+            try:
+                if os.fsencode(str(self.cfg)) in Path(f'/proc/{k}/cmdline').read_bytes():
+                    _signal(fd, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+            self.pidfd = None
         self.out.close()
+        self.rc = rc
         return rc
 
     def text(self):
         return self.log.read_text()
+
+
+def runner_audit():
+    """(summary, problem or None) over every launch of this driver. A proxy
+    the runner could not identify while it ran, or a process left behind,
+    makes the row an error: the harness failed, not the proxy."""
+    unstopped = [px for px in Proxy.RUNS if px.rc is None]
+    for px in unstopped:  # a driver path that never stopped its proxy
+        px.stop()
+    runs = [px.run for px in Proxy.RUNS]
+    summary = dict(unstopped=len(unstopped), launches=len(runs), identified=sum(1 for r in runs if r['pid']),
+                   unidentified_at_stop=sum(1 for r in runs if r['unidentified_at_stop']),
+                   leftovers=[k for r in runs for k in r['leftovers']],
+                   signalled=[r['signalled'] for r in runs])
+    problem = []
+    if unstopped:
+        problem.append(f'{len(unstopped)} launch never stopped')
+    if summary['unidentified_at_stop']:
+        problem.append(f"{summary['unidentified_at_stop']} running proxy not identified")
+    if summary['leftovers']:
+        problem.append(f"left behind: {summary['leftovers']}")
+    return summary, ('runner: ' + '; '.join(problem)) if problem else None
 
 
 def conf(listeners, head='workers 2\naffinity off\n'):
@@ -586,6 +721,9 @@ def main():
                        failed=[k for k, v in checks.items() if not v])
         except Exception as e:  # an error row is never a pass
             row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+        row['runner'], problem = runner_audit()
+        if problem and row['verdict'] != 'error':
+            row.update(verdict='error', error=problem)
     print(json.dumps(row), flush=True)
     return 0 if row['verdict'] == 'pass' else 1
 

@@ -1,0 +1,37 @@
+lock acquired Sun Dec 20 19:53:10 CST 2026 run=/home/bread.guest/z167-lab/174pid-run-1797766959
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+strace -- version 6.19
+== check:final-old:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/old/test/wire/plan_wire.py:pick:--trials 40 19:53:10
+pick final-old fail wrong_picks=1 not_exit_0=1 decoys_harmed=0 ['picked_the_socket_owner', 'exit_0_on_sigterm']
+check exit=1
+== check:final-old-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/old/test/wire/plan_wire.py:pick:--trials 20 --cpu 3 19:53:24
+pick final-old-cpu3 fail wrong_picks=1 not_exit_0=1 decoys_harmed=0 ['picked_the_socket_owner', 'exit_0_on_sigterm']
+check exit=1
+== check:final-old:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/old/test/wire/plan_wire.py:reuse:--trials 20 19:53:33
+reuse final-old pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-old:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/old/test/wire/plan_wire.py:orphan:--trials 5 19:53:36
+orphan final-old pass wrong_picks=None not_exit_0=None decoys_harmed=None 
+check exit=0
+== check:final-new:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire/plan_wire.py:pick:--trials 40 19:53:36
+pick final-new pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new-cpu3:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire/plan_wire.py:pick:--trials 20 --cpu 3 19:53:43
+pick final-new-cpu3 pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire/plan_wire.py:reuse:--trials 20 19:53:45
+reuse final-new pass wrong_picks=0 not_exit_0=0 decoys_harmed=0 
+check exit=0
+== check:final-new:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire/plan_wire.py:orphan:--trials 5 19:53:48
+orphan final-new pass wrong_picks=None not_exit_0=None decoys_harmed=None 
+check exit=0
+== plan:final-new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire:any:all 19:53:48
+plan exit=0
+0
+pass=28
+== claim:final-new-all:72ce168:/home/bread.guest/z167-lab/174pid-run-1797766959/wire:any:all 19:54:12
+claim exit=0
+0
+pass=16
+done Sun Dec 20 19:54:31 CST 2026

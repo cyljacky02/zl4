@@ -14,3 +14,6 @@ docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespa
 docs/research/data/2026-12-20-issue175/z156-floor/red3-8dfb1d2/console.txt -whitespace
 # A unified diff kept as source: its empty context lines are a single space.
 docs/research/data/2026-12-20-issue169/native-udp-162/695b76f-on-91636a3.patch -whitespace
+# #174 runner lanes: verbatim runner summaries and lane consoles (padded columns).
+docs/research/data/2026-12-20-issue174-runner/*/*.summary -whitespace
+docs/research/data/2026-12-20-issue174-runner/*/lane-*.out -whitespace

@@ -1,0 +1,9 @@
+lock Sun Dec 20 19:38:43 CST 2026
+6.18.68-061868-generic
+strace -- version 6.19
+POLL=0.002
+ "first_child_not_target": 27,
+ "more_than_one_child": 27,
+POLL=0
+ "first_child_not_target": 200,
+ "more_than_one_child": 200,

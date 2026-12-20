@@ -293,21 +293,9 @@ class Run:
         self.rc = None
 
     def gated(self, gate):
+        # The gate process execs zl4, so its pid is the proxy's.
         px = self.px
-        px.out = px.log.open('w')
-        death = ['setpriv', '--pdeathsig', 'KILL']
-        px.p = sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', px.trace] + death +
-                        [sys.executable, '-IB', '-c', GATE, gate, px.exe, '-c', px.cfg], stdout=px.out, stderr=px.out)
-        px.pid = None
-        end = time.monotonic() + 2
-        while px.pid is None and time.monotonic() < end and px.p.poll() is None:
-            try:
-                kids = Path(f'/proc/{px.p.pid}/task/{px.p.pid}/children').read_text().split()
-                px.pid = int(kids[0]) if kids else None
-            except OSError:
-                pass
-            time.sleep(0.002)
-        return px.p
+        return px.launch(inner=[sys.executable, '-IB', '-c', GATE, gate, px.exe, '-c', px.cfg])
 
     @property
     def pid(self):
@@ -850,6 +838,9 @@ def main():
         except Exception as e:  # an error row is never a pass
             import traceback
             row.update(verdict='error', error=f'{type(e).__name__}: {e}', trace=traceback.format_exc()[-1500:])
+        row['runner'], problem = pw.runner_audit()
+        if problem and row['verdict'] != 'error':
+            row.update(verdict='error', error=problem)
     print(json.dumps(row, default=list), flush=True)
     return 0 if row['verdict'] == 'pass' else 1
 
