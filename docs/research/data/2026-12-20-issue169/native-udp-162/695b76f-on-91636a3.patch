@@ -1,0 +1,1506 @@
+diff --git a/README.md b/README.md
+index 5b243a259249db3c17407ce4edb53889b3d94865..9d8e728fe76eed108265afc1b0e73d2bd41fd828 100644
+--- a/README.md
++++ b/README.md
+@@ -328,10 +328,39 @@ version counter and rebuild their local view lazily.
+ 
+ On a TCP listener the probe is a TCP connect to the server, or to its
+ `check=` address. Passive health runs alongside: a run of connect failures
+-ejects a backend without waiting for the active checker.
++ejects a backend without waiting for the active checker. A connect this host
++could not issue (no source port, no socket memory) is retried on another
++backend but is not counted against the one it was meant for.
++
++A check has three outcomes. It passes when the TCP handshake completes, or a
++`health_send` datagram is answered, in time; it fails when the backend
++refuses, the network reports it unreachable, or nothing answers within
++`health_timeout`. When this host cannot issue the check at all (no
++descriptor, no automatic source port, no socket memory or send buffer) the
++outcome is unknown: it moves neither the rise nor the fall count, leaves the
++backend UP or DOWN as it was, and does not refresh the time of the last real
++result. The log says once per episode which check was not issued and why.
++
++A backend's last real result is **stale** once it is older than
++`2 x health_interval + health_timeout`, one missed round. Staleness is
++reported, in the log and on `/metrics`, and changes nothing else. The health
++series on `/metrics`, labelled by listener (`proto/address`) and the server's
++index in it:
++
++| Series | Meaning |
++|---|---|
++| `zl4_backend_up` | 1 while the backend takes new work |
++| `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. `transport` is `udp` for a `health_send` check and `tcp` for a TCP connect, including a `check=` on a UDP listener, which says nothing about a UDP response |
++| `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
++| `zl4_health_stale` | 1 once that result is older than the bound |
++| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`), or `none` |
++| `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
++| `zl4_health_unissued` | the unknowns by `reason` |
++| `zl4_listener_fail_open` | 1 while every backend is DOWN |
+ 
+ If every backend is down the selector fails open rather than blackholing, and
+-lets the connect attempt decide. This matches haproxy and nginx.
++lets the connect attempt decide. This matches haproxy and nginx. Entering and
++leaving fail-open is logged.
+ 
+ **A UDP listener has to say what its check is** (ADR-0029). A TCP connect
+ says nothing about a UDP service, and zl4 has no datagram it could send to a
+diff --git a/src/health.zig b/src/health.zig
+index 7aed0841cac0c6a6ade2afd5bd8ae694cb80aa3c..9bb4917bf96877523dbce3ccc9415f9740642aaa 100644
+--- a/src/health.zig
++++ b/src/health.zig
+@@ -44,10 +44,18 @@ pub const Kind = enum {
+     }
+ };
+ 
++const Unissued = upstream.Unissued;
++
+ /// What one probe found. `unknown` is a probe that never left this host (no
+-/// descriptor, no socket memory): it says nothing about the backend, so it
+-/// moves neither count.
+-const Result = enum { pass, fail, unknown };
++/// descriptor, no source port, no socket memory): it says nothing about the
++/// backend, so it moves neither count nor the time of the last real result
++/// (#169). The result it could not refresh is reported stale once it is
++/// older than `upstream.freshnessBoundMs`.
++pub const Result = union(enum) {
++    pass,
++    fail,
++    unknown: Unissued,
++};
+ 
+ pub const Checker = struct {
+     shared: *wrk.Shared,
+@@ -64,19 +72,41 @@ pub const Checker = struct {
+         if (!any) return;
+ 
+         sys.info("health checker started", .{});
++        const since = sys.nowMs();
+         while (!self.shared.stop.load(.acquire)) {
+             const now = sys.nowMs();
+             for (cfg.listeners, 0..) |*l, i| {
+                 if (!l.health.enabled) continue;
+-                if (now < self.next_due[i]) continue;
+-                self.next_due[i] = now + l.health.interval_ms;
+-                probeGroup(&self.shared.groups[i], l);
++                if (now >= self.next_due[i]) {
++                    self.next_due[i] = now + l.health.interval_ms;
++                    probeGroup(&self.shared.groups[i], l);
++                }
++                noteStale(&self.shared.groups[i], since, sys.nowMs());
+             }
+             sys.sleepMs(50);
+         }
+     }
+ };
+ 
++/// Says once when a backend's last real result outlives the freshness bound.
++/// A missing observation never freshens it: only `record` of a pass or fail
++/// clears the flag.
++fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
++    const bound = upstream.freshnessBoundMs(group.health);
++    for (group.evidence, 0..) |*ev, i| {
++        if (ev.stale_logged) continue;
++        const result = ev.lastResult();
++        const at = if (result == .none) since else ev.result_ms.load(.monotonic);
++        const age = now -| at;
++        if (age <= bound) continue;
++        ev.stale_logged = true;
++        var buf: [64]u8 = undefined;
++        sys.warn("backend {s} health evidence is stale: last real result {s} {d} ms ago, bound {d} ms ({s})", .{
++            group.servers[i].addr.str(&buf), @tagName(result), age, bound, ev.unavailableReason().text(),
++        });
++    }
++}
++
+ /// One line per UDP listener: what its check is and what it cannot see.
+ fn describe(l: *const config.Listener) void {
+     var buf: [64]u8 = undefined;
+@@ -100,15 +130,25 @@ fn probeGroup(group: *upstream.Group, l: *const config.Listener) void {
+         if (n == MAX_BATCH) break;
+         const target = if (kind == .udp) srv.addr else srv.check_addr;
+         const stype: u32 = if (kind == .udp) linux.SOCK.DGRAM else linux.SOCK.STREAM;
+-        const fd = sys.socket(
+-            target.family,
+-            stype | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+-            0,
+-        ) catch continue;
+-        const done = sys.connectNow(fd, target) catch {
+-            sys.closeFd(fd);
+-            record(group, @intCast(i), .fail, l);
++        const src = linux.socket(target.family, stype | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
++        if (linux.errno(src) != .SUCCESS) {
++            record(group, @intCast(i), .{ .unknown = socketRefusal(linux.errno(src)) }, l);
+             continue;
++        }
++        const fd: sys.fd_t = @intCast(src);
++        var ss: std.posix.sockaddr.storage = undefined;
++        const salen = target.toSockaddr(&ss);
++        const crc = linux.connect(fd, @ptrCast(&ss), salen);
++        // A datagram socket's connect never pends: EAGAIN there is autobind
++        // finding no free source port, not a connect in progress.
++        const done = switch (linux.errno(crc)) {
++            .SUCCESS => true,
++            .INPROGRESS => false,
++            else => |e| {
++                sys.closeFd(fd);
++                record(group, @intCast(i), connectRefusal(e), l);
++                continue;
++            },
+         };
+         if (kind == .udp) {
+             // Connected, so the kernel hands this socket only what the
+@@ -132,12 +172,26 @@ fn probeGroup(group: *upstream.Group, l: *const config.Listener) void {
+     }
+     if (n == 0) return;
+ 
++    // What an unsettled probe is when the wait ends: unanswered in time,
++    // unless this host stopped waiting for a reason of its own.
++    var unsettled: Result = .fail;
+     const deadline = sys.nowMs() + l.health.timeout_ms;
+     while (true) {
+         const now = sys.nowMs();
+         if (now >= deadline) break;
+         const rc = linux.poll(&fds, @intCast(n), @intCast(deadline - now));
+-        if (linux.errno(rc) != .SUCCESS) break;
++        switch (linux.errno(rc)) {
++            .SUCCESS => {},
++            .INTR => continue,
++            .NOMEM => {
++                unsettled = .{ .unknown = .send_resource };
++                break;
++            },
++            else => {
++                unsettled = .{ .unknown = .local_other };
++                break;
++            },
++        }
+         if (rc == 0) break;
+ 
+         var pending = false;
+@@ -149,8 +203,12 @@ fn probeGroup(group: *upstream.Group, l: *const config.Listener) void {
+             }
+             // An ICMP error for the datagram arrives as POLLERR with the
+             // socket's error set; a refused or reset connect likewise.
+-            const ok = (p.revents & (POLLERR | POLLHUP)) == 0 and sys.sockError(p.fd) == 0;
+-            record(group, owner[k], if (ok) .pass else .fail, l);
++            const so_error = sys.sockError(p.fd);
++            const outcome: Result = if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
++                .pass
++            else
++                completionRefusal(so_error);
++            record(group, owner[k], outcome, l);
+             settled[k] = true;
+             p.events = 0;
+         }
+@@ -160,7 +218,7 @@ fn probeGroup(group: *upstream.Group, l: *const config.Listener) void {
+     // Nothing by the deadline: a connect that did not complete, or a
+     // datagram that drew no answer.
+     for (fds[0..n], 0..) |p, k| {
+-        if (!settled[k]) record(group, owner[k], .fail, l);
++        if (!settled[k]) record(group, owner[k], unsettled, l);
+         sys.closeFd(p.fd);
+     }
+ }
+@@ -171,17 +229,86 @@ fn sendProbe(fd: sys.fd_t, payload: []const u8) Result {
+     return switch (linux.errno(rc)) {
+         .SUCCESS => .pass,
+         // This host could not send it: not evidence about the server.
+-        .AGAIN, .NOBUFS, .NOMEM, .INTR => .unknown,
++        .AGAIN, .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
++        .INTR => .{ .unknown = .local_other },
+         else => .fail,
+     };
+ }
+ 
++/// socket(2) failed: nothing was sent, whatever the reason.
++fn socketRefusal(e: linux.E) Unissued {
++    return switch (e) {
++        .MFILE, .NFILE => .descriptor,
++        .NOBUFS, .NOMEM => .send_resource,
++        else => .local_other,
++    };
++}
++
++/// connect(2) failed at once. Port exhaustion is EADDRNOTAVAIL for TCP and
++/// EAGAIN for UDP autobind; refusals and unreachable routes are the
++/// network's answer about the target.
++fn connectRefusal(e: linux.E) Result {
++    return switch (e) {
++        .ADDRNOTAVAIL, .AGAIN => .{ .unknown = .source_port },
++        .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
++        .INTR => .{ .unknown = .local_other },
++        else => .fail,
++    };
++}
++
++/// A probe that completed with an error. A buffer shortage reported here is
++/// still this host's; anything else came from the path to the backend.
++fn completionRefusal(so_error: i32) Result {
++    const e: linux.E = @fromBackingInt(@as(u16, @intCast(@max(so_error, 0))));
++    return switch (e) {
++        .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
++        else => .fail,
++    };
++}
++
++/// Keeps the evidence #169 exposes. False for an unknown: it changes
++/// nothing else.
++fn noteEvidence(group: *upstream.Group, i: u16, result: Result) bool {
++    if (group.evidence.len <= i) return result != .unknown;
++    const ev = &group.evidence[i];
++    var buf: [64]u8 = undefined;
++    switch (result) {
++        .unknown => |why| {
++            _ = ev.unissued[@backingInt(why) - 1].fetchAdd(1, .monotonic);
++            const prev = ev.unavailableReason();
++            ev.unavailable.store(@backingInt(why), .monotonic);
++            if (prev != why) {
++                const last = ev.lastResult();
++                const age = sys.nowMs() -| ev.result_ms.load(.monotonic);
++                if (last == .none)
++                    sys.warn("backend {s} health check not issued: {s}; no real result yet, backend state unchanged", .{ group.servers[i].addr.str(&buf), why.text() })
++                else
++                    sys.warn("backend {s} health check not issued: {s}; last real result {s} {d} ms ago, backend state unchanged", .{ group.servers[i].addr.str(&buf), why.text(), @tagName(last), age });
++            }
++            return false;
++        },
++        .pass, .fail => {
++            const last: upstream.Result = if (result == .pass) .pass else .fail;
++            _ = (if (last == .pass) &ev.passes else &ev.fails).fetchAdd(1, .monotonic);
++            ev.result_ms.store(sys.nowMs(), .monotonic);
++            ev.result.store(@backingInt(last), .release);
++            ev.unavailable.store(@backingInt(Unissued.none), .monotonic);
++            if (ev.stale_logged) {
++                ev.stale_logged = false;
++                sys.info("backend {s} health evidence is fresh again: {s}", .{ group.servers[i].addr.str(&buf), @tagName(last) });
++            }
++            return true;
++        },
++    }
++}
++
+ fn record(group: *upstream.Group, i: u16, result: Result, l: *const config.Listener) void {
+     const st = &group.state[i];
+     const h = l.health;
+     const kind = Kind.of(l);
+     var addr: [64]u8 = undefined;
+     var why: [128]u8 = undefined;
++    if (!noteEvidence(group, i, result)) return;
+     switch (result) {
+         .unknown => {},
+         .pass => {
+@@ -276,13 +403,13 @@ test "rise and fall count results in a row, and a probe that never left counts f
+     fx.init(.udp, server, &.{0}, false);
+ 
+     record(&fx.group, 0, .fail, &fx.l);
+-    record(&fx.group, 0, .unknown, &fx.l);
++    record(&fx.group, 0, .{ .unknown = .send_resource }, &fx.l);
+     try std.testing.expect(fx.group.isUp(0));
+     record(&fx.group, 0, .fail, &fx.l);
+     try std.testing.expect(!fx.group.isUp(0));
+ 
+     record(&fx.group, 0, .pass, &fx.l);
+-    record(&fx.group, 0, .unknown, &fx.l);
++    record(&fx.group, 0, .{ .unknown = .send_resource }, &fx.l);
+     try std.testing.expect(!fx.group.isUp(0));
+     record(&fx.group, 0, .fail, &fx.l);
+     record(&fx.group, 0, .pass, &fx.l);
+diff --git a/src/main.zig b/src/main.zig
+index c1abe6ba8a6dbfc7e43b9c5455b160fbc91a8fc5..c6252ec70bf0f372a723bdf655015ebbd3f7ebe5 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -227,6 +227,13 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
+             .health = l.health,
+             .passive_fail = if (l.health.enabled) l.health.fall else 0,
+         };
++        groups[i].setLabel(l.proto, l.addr);
++        groups[i].udp_check = health.Kind.of(l) == .udp;
++        if (l.health.enabled) {
++            const ev = try gpa.alloc(upstream.Evidence, l.servers.len);
++            for (ev) |*e| e.* = .{};
++            groups[i].evidence = ev;
++        }
+     }
+ 
+     const backend_sa = try gpa.alloc(posix.sockaddr.storage, cfg.servers.len);
+@@ -280,7 +287,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
+         .{&checker},
+     ) catch null;
+ 
+-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs() };
++    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .groups = groups };
+     var stats_server = metrics.Server{
+         .reg = &registry,
+         .addr = cfg.stats orelse .{},
+diff --git a/src/metrics.zig b/src/metrics.zig
+index e61d006f03de54e26cdb5623c022ff05f6ba7298..70d65cc8c8121ed0fbec17363dbe95e45080154a 100644
+--- a/src/metrics.zig
++++ b/src/metrics.zig
+@@ -8,6 +8,7 @@ const std = @import("std");
+ const sys = @import("sys.zig");
+ const linux = sys.linux;
+ const build_options = @import("build_options");
++const upstream = @import("upstream.zig");
+ 
+ /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
+ /// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
+@@ -294,8 +295,21 @@ pub const Stats = struct {
+ pub const Registry = struct {
+     workers: []Stats,
+     start_ms: u64,
++    /// One per listener; health series are rendered for those with checks.
++    groups: []const upstream.Group = &.{},
++
++    /// Bytes the exposition can need: the fixed series plus at most
++    /// `HEALTH_BYTES_PER_SERVER` for each health-checked server.
++    pub fn bodyBytes(self: *const Registry) usize {
++        var n: usize = 64 * 1024;
++        for (self.groups) |*g| n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
++        return n;
++    }
+ };
+ 
++/// Fourteen series of at most ~140 bytes each with 64-byte labels.
++const HEALTH_BYTES_PER_SERVER = 2048;
++
+ const Field = struct {
+     name: []const u8,
+     kind: enum { counter, gauge },
+@@ -440,6 +454,8 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
+         }) catch return buf[0..n]).len;
+     }
+ 
++    n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
++
+     // Per-worker series for the one figure whose distribution matters as
+     // much as its total: the reuseport hash deals connections to workers,
+     // and a skewed deal is invisible in the aggregate. ADR-0002 measured
+@@ -455,6 +471,96 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
+     return buf[0..n];
+ }
+ 
++/// What each health-checked backend's last check tested and when (#169).
++/// Labels are the listener (`proto/address`), the server's index within it,
++/// and fixed enumerations, so the series count is bounded by configuration:
++///
++///   zl4_backend_up                 1 while selectable for new work
++///   zl4_health_last_result         result="pass|fail|none" of the last real
++///                                  check, with its transport and target
++///   zl4_health_last_result_age_ms  absent while there is none
++///   zl4_health_stale               1 once that result is older than
++///                                  2 x health_interval + health_timeout
++///   zl4_health_unavailable         reason="none" when the latest check was
++///                                  issued, else why this host could not
++///   zl4_health_checks              outcome="pass|fail|unknown" counters
++///   zl4_health_unissued            the unknowns by reason
++///   zl4_listener_fail_open         1 while every backend is DOWN
++fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
++    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
++    const Series = enum { up, result, age, stale, unavailable, checks, unissued };
++    inline for (comptime std.enums.values(Series)) |series| {
++        const name = switch (series) {
++            .up => "zl4_backend_up",
++            .result => "zl4_health_last_result",
++            .age => "zl4_health_last_result_age_ms",
++            .stale => "zl4_health_stale",
++            .unavailable => "zl4_health_unavailable",
++            .checks => "zl4_health_checks",
++            .unissued => "zl4_health_unissued",
++        };
++        const kind = if (series == .checks or series == .unissued) "counter" else "gauge";
++        var any = false;
++        for (reg.groups) |*g| any = any or g.evidence.len > 0;
++        if (any and !out.line("# TYPE {s} {s}", .{ name, kind })) return null;
++        for (reg.groups) |*g| {
++            for (g.evidence, 0..) |*ev, i| {
++                var abuf: [64]u8 = undefined;
++                const lst = g.label();
++                const result = ev.lastResult();
++                const ok = switch (series) {
++                    .up => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
++                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(g.isUp(@intCast(i))),
++                    }),
++                    // What the check tested: a `health_send` answer from the
++                    // server's own UDP port, or a TCP connect to `check=`,
++                    // which never says anything about a UDP response.
++                    .result => out.line("{s}{{listener=\"{s}\",server=\"{d}\",transport=\"{s}\",target=\"{s}\",result=\"{s}\"}} 1", .{
++                        name,
++                        lst,
++                        i,
++                        if (g.udp_check) "udp" else "tcp",
++                        (if (g.udp_check) g.servers[i].addr else g.servers[i].check_addr).str(&abuf),
++                        @tagName(result),
++                    }),
++                    .age => result == .none or out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
++                        name, lst, i, now -| ev.result_ms.load(.monotonic),
++                    }),
++                    .stale => blk: {
++                        const at = if (result == .none) reg.start_ms else ev.result_ms.load(.monotonic);
++                        break :blk out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
++                            name, lst, i, @intFromBool(now -| at > upstream.freshnessBoundMs(g.health)),
++                        });
++                    },
++                    .unavailable => out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} 1", .{
++                        name, lst, i, @tagName(ev.unavailableReason()),
++                    }),
++                    .checks => out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"pass\"}} {d}", .{ name, lst, i, ev.passes.load(.monotonic) }) and
++                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"fail\"}} {d}", .{ name, lst, i, ev.fails.load(.monotonic) }) and
++                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"unknown\"}} {d}", .{ name, lst, i, ev.unknowns() }),
++                    .unissued => blk: {
++                        for (upstream.Unissued.reasons, 0..) |r, k| {
++                            if (!out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} {d}", .{
++                                name, lst, i, @tagName(r), ev.unissued[k].load(.monotonic),
++                            })) break :blk false;
++                        }
++                        break :blk true;
++                    },
++                };
++                if (!ok) return null;
++            }
++        }
++    }
++    var any = false;
++    for (reg.groups) |*g| any = any or g.evidence.len > 0;
++    if (any and !out.line("# TYPE zl4_listener_fail_open gauge", .{})) return null;
++    for (reg.groups) |*g| {
++        if (g.evidence.len == 0) continue;
++        if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), g.fail_open.load(.monotonic) })) return null;
++    }
++    return out.buffer.n;
++}
++
+ /// Log every final metric separately so registry growth cannot exceed the
+ /// logger's per-message buffer and discard the whole shutdown record (#67).
+ pub fn logFinalCounters(reg: *const Registry) void {
+@@ -522,7 +628,18 @@ pub const Server = struct {
+ 
+     /// Answers clients on the bound `fd` until `stop` is set.
+     fn serve(self: *Server) void {
+-        var body: [64 * 1024]u8 = undefined;
++        var fixed: [64 * 1024]u8 = undefined;
++        var body: []u8 = &fixed;
++        const want = self.reg.bodyBytes();
++        var mapped: []align(sys.page_size) u8 = &.{};
++        if (want > fixed.len) {
++            mapped = sys.mapAnon(want) catch {
++                sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
++                return;
++            };
++            body = mapped;
++        }
++        defer if (mapped.len > 0) sys.unmap(mapped);
+         var head: [256]u8 = undefined;
+ 
+         while (!self.stop.load(.acquire)) {
+@@ -544,7 +661,7 @@ pub const Server = struct {
+             var scratch: [1024]u8 = undefined;
+             while (linux.errno(linux.read(cfd, &scratch, scratch.len)) == .INTR) {}
+ 
+-            const payload = render(self.reg, &body);
++            const payload = render(self.reg, body);
+             const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
+             sys.writeAll(cfd, hdr);
+             sys.writeAll(cfd, payload);
+diff --git a/src/tcp.zig b/src/tcp.zig
+index 2de52bbec35761c768fc68773f65c0fd531c9941..aa94ae1bc9866398b0ef9c4804c4a71c3659d5fa 100644
+--- a/src/tcp.zig
++++ b/src/tcp.zig
+@@ -331,6 +331,14 @@ fn connectUpstream(w: *Worker, ci: u32) void {
+     if (submitted) c.connect_armed = true;
+ }
+ 
++/// Errnos with which this host, not the backend, refused a connect.
++pub fn isLocalConnectRefusal(e: linux.E) bool {
++    return switch (e) {
++        .ADDRNOTAVAIL, .AGAIN, .NOBUFS, .NOMEM => true,
++        else => false,
++    };
++}
++
+ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
+     const c = w.conns.at(ci);
+     // A connect completes once, so this is its final completion.
+@@ -339,7 +347,10 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
+ 
+     const l = &w.listeners[c.lid];
+     if (cqe.res < 0) {
+-        l.group.reportFailure(c.backend, "connects failed");
++        // A connect this host could not issue (no source port, no socket
++        // memory) says nothing about the backend: it is retried elsewhere
++        // like any failure, but it is not a vote to eject the backend (#169).
++        if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend, "connects failed");
+         if (c.fd_u >= 0) {
+             sys.closeFd(c.fd_u);
+             c.fd_u = -1;
+diff --git a/src/upstream.zig b/src/upstream.zig
+index 7d5ede30823ffd46613bf880bda935081461d397..67bc16419a9291139cb68fa0d1a7401aa43c4795 100644
+--- a/src/upstream.zig
++++ b/src/upstream.zig
+@@ -30,6 +30,74 @@ pub const ServerState = struct {
+     }
+ };
+ 
++/// Why a health check was not issued: this host could not send it, so it is
++/// evidence about neither the backend nor its absence (#169). The set is
++/// fixed, so a metric labelled with it has bounded cardinality.
++pub const Unissued = enum(u8) {
++    none,
++    /// No descriptor for the probe's socket (EMFILE, ENFILE).
++    descriptor,
++    /// No automatic source port towards the target (EADDRNOTAVAIL, EAGAIN).
++    source_port,
++    /// No socket memory or buffer for the probe (ENOBUFS, ENOMEM).
++    send_resource,
++    /// Any other refusal by this host before the probe left it.
++    local_other,
++
++    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other };
++
++    pub fn text(self: Unissued) []const u8 {
++        return switch (self) {
++            .none => "issued",
++            .descriptor => "no descriptor",
++            .source_port => "no source port",
++            .send_resource => "no send resources",
++            .local_other => "a local error",
++        };
++    }
++};
++
++/// The last real health result of a backend: a probe that left this host and
++/// was answered (`pass`) or was refused or unanswered in time (`fail`).
++pub const Result = enum(u8) { none, pass, fail };
++
++/// What the health checker last learnt about one backend, and when. Written
++/// by the health thread only; read by the stats thread.
++pub const Evidence = struct {
++    result: std.atomic.Value(u8) = .init(@backingInt(Result.none)),
++    /// `sys.nowMs()` of the last real result. Only a real result moves it.
++    result_ms: std.atomic.Value(u64) = .init(0),
++    /// Why the latest attempt was not issued, `.none` if it was.
++    unavailable: std.atomic.Value(u8) = .init(@backingInt(Unissued.none)),
++    /// Set by the health thread when the result outlives the freshness bound
++    /// and it has said so in the log; cleared by the next real result.
++    stale_logged: bool = false,
++    passes: std.atomic.Value(u64) = .init(0),
++    fails: std.atomic.Value(u64) = .init(0),
++    unissued: [Unissued.reasons.len]std.atomic.Value(u64) = @splat(.init(0)),
++
++    pub fn lastResult(self: *const Evidence) Result {
++        return @fromBackingInt(@intCast(self.result.load(.acquire)));
++    }
++
++    pub fn unavailableReason(self: *const Evidence) Unissued {
++        return @fromBackingInt(@intCast(self.unavailable.load(.monotonic)));
++    }
++
++    pub fn unknowns(self: *const Evidence) u64 {
++        var n: u64 = 0;
++        for (&self.unissued) |*c| n += c.load(.monotonic);
++        return n;
++    }
++};
++
++/// How old a real result may grow before it is reported stale: one missed
++/// round. A check is due every `interval_ms` and settles within `timeout_ms`,
++/// so results normally arrive at most `interval + timeout` apart.
++pub fn freshnessBoundMs(h: cfg.Health) u64 {
++    return 2 * @as(u64, h.interval_ms) + h.timeout_ms;
++}
++
+ pub const Group = struct {
+     servers: []const cfg.Server,
+     state: []ServerState,
+@@ -39,6 +107,26 @@ pub const Group = struct {
+     version: std.atomic.Value(u32) = .init(1),
+     /// Passive-failure threshold before ejecting a backend (0 = never).
+     passive_fail: u32 = 0,
++    /// One per server when health checks are on, else empty.
++    evidence: []Evidence = &.{},
++    /// `proto/address` of the listener, for the log and metrics.
++    label_buf: [72]u8 = @splat(0),
++    label_len: u8 = 0,
++    /// The active check sends `health_send` datagrams to `addr` rather than
++    /// connecting to `check_addr` over TCP (ADR-0029).
++    udp_check: bool = false,
++    /// Every backend is DOWN and selection fails open to all of them.
++    fail_open: std.atomic.Value(u8) = .init(0),
++
++    pub fn setLabel(self: *Group, proto: cfg.Proto, addr: sys.Addr) void {
++        var buf: [64]u8 = undefined;
++        const s = std.mem.print(&self.label_buf, "{s}/{s}", .{ @tagName(proto), addr.str(&buf) }) catch "";
++        self.label_len = @intCast(s.len);
++    }
++
++    pub fn label(self: *const Group) []const u8 {
++        return self.label_buf[0..self.label_len];
++    }
+ 
+     pub fn isUp(self: *const Group, i: u16) bool {
+         return self.state[i].up.load(.monotonic) != 0;
+@@ -60,6 +148,21 @@ pub const Group = struct {
+             } else {
+                 sys.warn("backend {s} is DOWN: {s}", .{ self.servers[i].addr.str(&buf), why });
+             }
++            self.noteFailOpen(i);
++        }
++    }
++
++    /// Says when selection starts and stops failing open (`Selector.refresh`
++    /// picks from every backend while none is up). Once per transition, from
++    /// whichever thread made it.
++    fn noteFailOpen(self: *Group, i: u16) void {
++        var buf: [64]u8 = undefined;
++        const open = !self.anyUp();
++        if (open) {
++            if (self.fail_open.swap(1, .acq_rel) == 0)
++                sys.warn("listener {s}: every backend is DOWN, failing open to all {d}", .{ self.label(), self.servers.len });
++        } else if (self.fail_open.swap(0, .acq_rel) == 1) {
++            sys.info("listener {s}: backend {s} is UP, fail-open ended", .{ self.label(), self.servers[i].addr.str(&buf) });
+         }
+     }
+ 
+diff --git a/test/wire/health_evidence.py b/test/wire/health_evidence.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f74f7d36a9be7cbb9ea03cfbd8e3337704e7781f
+--- /dev/null
++++ b/test/wire/health_evidence.py
+@@ -0,0 +1,793 @@
++"""Process / Wire acceptance for #169: what the last health check tested, and when.
++
++Runs the real zl4 binary, unprivileged, in a fresh network namespace made by
++`run-health-evidence.sh`. Backends are real sockets on loopback. Their own
++accept counts are the independent witness for whether a probe left this host;
++zl4's metrics and log are compared against them, not trusted on their own.
++
++    python3 -IuB health_evidence.py <scenario> <zl4> [order]
++
++Scenarios:
++  evidence     responding A, silent B, responding C whose every source port
++               is held (an unissuable probe); then release, rise, fall,
++               fail-open and recovery with no local pressure.
++  descriptors  the process runs out of descriptors (a real RLIMIT_NOFILE);
++               the checker cannot open a socket.
++  sendres      connect() returns ENOBUFS (send resources), injected at the
++               syscall boundary by a seccomp user-notification supervisor
++               (the one emulated shortage here; the others are real).
++  udp          #162 candidate only: a UDP listener with `health_send`.
++               Answering A, silent B; every automatic UDP port held (UDP
++               autobind is not per destination, so every probe is
++               unissuable); then rise, fall, fail-open, recovery.
++
++Prints one JSON row and exits 1 if any check failed. A missing metric, a
++timeout or an unexpected exit is a failed check, never a skip.
++"""
++import ctypes
++import errno
++import hashlib
++import json
++import os
++from pathlib import Path
++import platform
++import re
++import resource
++import select
++import signal
++import socket
++import struct
++import subprocess as sp
++import sys
++import tempfile
++import threading
++import time
++
++if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
++        os.readlink('/proc/self/ns/net') != os.environ.get('ISOLATED_NET'):
++    raise SystemExit('nonroot isolated loopback required')
++LO, HI = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
++assert (LO, HI) == (40000, 40031), (LO, HI)
++
++SCENARIO = sys.argv[1]
++EXE = Path(sys.argv[2]).resolve(strict=True)
++ORDER = sys.argv[3] if len(sys.argv) > 3 else 'ABC'
++assert SCENARIO in ('evidence', 'descriptors', 'sendres', 'udp')
++PROTO = 'udp' if SCENARIO == 'udp' else 'tcp'
++PROBE = bytes.fromhex('f00d')
++ADDR = '127.0.0.1'
++LISTEN, STATS, UDP_LISTEN, UDP_ECHO = 62000, 62004, 62010, 62110
++PORT = {'A': 62101, 'B': 62102, 'C': 62103}
++INTERVAL, TIMEOUT, FALL, RISE = 250, 100, 2, 2
++# The documented freshness bound: one missed round (README, "Health checks").
++BOUND = 2 * INTERVAL + TIMEOUT
++resource.setrlimit(resource.RLIMIT_NOFILE, (65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
++
++checks = []
++
++
++def check(name, ok, detail=None):
++    checks.append({'check': name, 'ok': bool(ok), 'detail': detail})
++    return bool(ok)
++
++
++def linger0(s):
++    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
++
++
++class Peer:
++    """A TCP backend. `responsive`: accepts, echoes data, counts probes (a
++    connection that ends with no data). `silent`: a full accept queue, so
++    SYNs are dropped. `closed`: nothing listens, so connects are refused."""
++
++    def __init__(self, name):
++        self.name, self.port = name, PORT[name]
++        self.lsock, self.mode = None, 'closed'
++        self.conns = {}  # sock -> [peer_port, got_data]
++        self.probes = []  # (t, peer_port) of probe connections
++        self.tags = []
++        self.fill = []
++        self.exclude = set()  # harness-owned client ports
++
++    def listen(self, backlog=64):
++        s = socket.socket()
++        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        s.bind((ADDR, self.port))
++        s.listen(backlog)
++        s.setblocking(False)
++        return s
++
++    def respond(self):
++        self.close()
++        self.lsock, self.mode = self.listen(), 'responsive'
++
++    def close(self):
++        for s in self.fill:
++            linger0(s)
++            s.close()
++        self.fill = []
++        if self.lsock:
++            self.lsock.close()
++        self.lsock, self.mode = None, 'closed'
++
++    def silence(self):
++        """Proves the silence: the last filler's SYN is not answered."""
++        self.close()
++        self.lsock, self.mode = self.listen(0), 'silent'
++        for _ in range(8):
++            c = socket.socket()
++            c.setblocking(False)
++            c.connect_ex((ADDR, self.port))
++            self.fill.append(c)
++            _, w, _ = select.select([], [c], [], .2)
++            if not w:
++                return True
++        return False
++
++    def sockets(self):
++        out = list(self.conns)
++        if self.mode == 'responsive':
++            out.append(self.lsock)
++        return out
++
++    def ready(self, s):
++        if s is self.lsock:
++            try:
++                c, peer = s.accept()
++            except BlockingIOError:
++                return
++            c.setblocking(False)
++            self.conns[c] = [peer[1], False]
++            return
++        try:
++            data = s.recv(4096)
++        except (ConnectionResetError, BlockingIOError):
++            data = b''
++        port, got = self.conns[s]
++        if data:
++            self.conns[s][1] = True
++            self.tags.append(data)
++            try:
++                s.sendall(data)
++            except OSError:
++                pass
++            return
++        del self.conns[s]
++        s.close()
++        if not got and port not in self.exclude:
++            self.probes.append((time.monotonic(), port))
++
++
++class UdpPeer:
++    """A UDP backend. Every `health_send` datagram it receives is a probe
++    (the witness); it answers it and any other datagram unless silent."""
++
++    def __init__(self, name):
++        self.name, self.port = name, PORT[name]
++        self.lsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        self.lsock.bind((ADDR, self.port))
++        self.lsock.setblocking(False)
++        self.mode, self.probes, self.tags, self.conns = 'responsive', [], [], {}
++
++    def respond(self):
++        self.mode = 'responsive'
++
++    def silence(self):
++        self.mode = 'silent'
++        return True
++
++    def close(self):
++        self.mode = 'silent'
++
++    def sockets(self):
++        return [self.lsock]
++
++    def ready(self, s):
++        try:
++            while True:
++                d, a = s.recvfrom(2048)
++                if d == PROBE:
++                    self.probes.append((time.monotonic(), a[1]))
++                else:
++                    self.tags.append(d)
++                if self.mode == 'responsive':
++                    s.sendto(d, a)
++        except BlockingIOError:
++            pass
++
++
++peers = {k: (UdpPeer(k) if SCENARIO == 'udp' else Peer(k)) for k in 'ABC'}
++udp_echo = None
++log_path = None
++
++
++def step(t=.005):
++    socks = [s for p in peers.values() for s in p.sockets()]
++    if udp_echo:
++        socks.append(udp_echo)
++    for s in select.select(socks, [], [], t)[0]:
++        if s is udp_echo:
++            try:
++                while True:
++                    d, a = s.recvfrom(2048)
++                    s.sendto(d, a)
++            except BlockingIOError:
++                pass
++            continue
++        for p in peers.values():
++            if s is p.lsock or s in p.conns:
++                p.ready(s)
++                break
++
++
++def run_for(seconds, also=None):
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        step()
++        if also:
++            also()
++
++
++def log():
++    return log_path.read_text(errors='replace')
++
++
++def wait(cond, bound, what):
++    end = time.monotonic() + bound
++    while not cond():
++        if time.monotonic() > end:
++            check('wait: ' + what, False, log()[-1500:])
++            raise TimeoutError(what)
++        step()
++
++
++def addr(k):
++    return f'{ADDR}:{PORT[k]}'
++
++
++def lines(pattern):
++    return [s for s in log().splitlines() if re.search(pattern, s)]
++
++
++def scrape():
++    """Every series on /metrics as (name, labels, value)."""
++    with socket.create_connection((ADDR, STATS), 2) as c:
++        c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
++        c.settimeout(2)
++        body = b''
++        while True:
++            d = c.recv(65536)
++            if not d:
++                break
++            body += d
++    out = []
++    for s in body.decode().split('\r\n\r\n', 1)[-1].splitlines():
++        m = re.match(r'^(zl4_\w+)(?:\{(.*)\})? (-?\d+)$', s)
++        if m:
++            labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(2) or ''))
++            out.append((m.group(1), labels, int(m.group(3))))
++    return out
++
++
++def evidence_of(series, k):
++    """What /metrics says about server `k` of the listener under test."""
++    idx = str(ORDER.index(k))
++    lst = f'{PROTO}/{ADDR}:{LISTEN}'
++    e = {'unissued': {}, 'checks': {}}
++    for name, lab, v in series:
++        if lab.get('listener') != lst or lab.get('server') != idx:
++            continue
++        if name == 'zl4_backend_up':
++            e['up'] = v
++            e['addr'] = lab.get('addr')
++        elif name == 'zl4_health_last_result':
++            e['result'], e['transport'], e['target'] = lab.get('result'), lab.get('transport'), lab.get('target')
++        elif name == 'zl4_health_last_result_age_ms':
++            e['age_ms'] = v
++        elif name == 'zl4_health_stale':
++            e['stale'] = v
++        elif name == 'zl4_health_unavailable':
++            e['unavailable'] = lab.get('reason')
++        elif name == 'zl4_health_checks':
++            e['checks'][lab.get('outcome')] = v
++        elif name == 'zl4_health_unissued':
++            e['unissued'][lab.get('reason')] = v
++    return e
++
++
++def fail_open(series):
++    return next((v for n, lab, v in series if n == 'zl4_listener_fail_open'
++                 and lab.get('listener') == f'{PROTO}/{ADDR}:{LISTEN}'), None)
++
++
++def exchange(i, tag):
++    """One client connection through the proxy; the exact echo or None."""
++    c = socket.socket()
++    c.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    c.bind((ADDR, 24000 + i))
++    c.setblocking(False)
++    c.connect_ex((ADDR, LISTEN))
++    got, end = b'', time.monotonic() + 2
++    sent = False
++    try:
++        while time.monotonic() < end and len(got) < len(tag):
++            step(.002)
++            r, w, _ = select.select([c], [] if sent else [c], [], .002)
++            if w and not sent:
++                if c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
++                    return None
++                c.sendall(tag)
++                sent = True
++            if r:
++                try:
++                    d = c.recv(4096)
++                except OSError:
++                    return None
++                if not d:
++                    break
++                got += d
++    finally:
++        linger0(c)
++        c.close()
++    return got if got == tag else None
++
++
++def config(extra=''):
++    servers = ''.join(f' server {addr(k)}\n' for k in ORDER)
++    proto_lines = ' health_send f00d\n' if PROTO == 'udp' else ' connect_timeout 300ms\n retries 2\n'
++    return f'''workers 1
++affinity off
++max_conns 512
++buffers 256
++buffer_size 4096
++sq_entries 256
++stats {ADDR}:{STATS}
++listen {PROTO} {ADDR}:{LISTEN} {{
++ balance round_robin
++{proto_lines} health on
++ health_interval {INTERVAL}ms
++ health_timeout {TIMEOUT}ms
++ health_fall {FALL}
++ health_rise {RISE}
++{servers}}}
++{extra}'''
++
++
++# --- seccomp user notification: connect() -> ENOBUFS on demand -------------
++
++AUDIT = {'aarch64': (0xC00000B7, 203, 277), 'x86_64': (0xC000003E, 42, 317)}
++
++
++class Injector:
++    """Traps every connect(2) of the proxy. zl4's data path connects through
++    io_uring, which seccomp does not see; only the health checker calls
++    connect(2) on a TCP listener. While `on`, the call fails with ENOBUFS
++    without reaching the network; otherwise it continues unchanged."""
++
++    def __init__(self):
++        self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
++        self.on, self.injected, self.passed, self.fd = False, 0, 0, None
++        self.stop = False
++
++    def preexec(self):
++        libc = ctypes.CDLL(None, use_errno=True)
++        arch, nr, sys_seccomp = AUDIT[platform.machine()]
++        ins = [(0x20, 0, 0, 4), (0x15, 0, 3, arch), (0x20, 0, 0, 0), (0x15, 0, 1, nr),
++               (0x06, 0, 0, 0x7fc00000), (0x06, 0, 0, 0x7fff0000)]
++        filt = b''.join(struct.pack('HBBI', *i) for i in ins)
++        buf = ctypes.create_string_buffer(filt)
++        prog = struct.pack('HxxxxxxQ', len(ins), ctypes.addressof(buf))
++        pbuf = ctypes.create_string_buffer(prog)
++        if libc.prctl(38, 1, 0, 0, 0) != 0:
++            os._exit(97)
++        fd = libc.syscall(sys_seccomp, 1, 8, pbuf)
++        if fd < 0:
++            os._exit(98)
++        socket.send_fds(self.child, [b'l'], [fd])
++        os.close(fd)
++
++    def start(self):
++        _, fds, _, _ = socket.recv_fds(self.parent, 8, 1)
++        self.fd = fds[0]
++        threading.Thread(target=self.serve, daemon=True).start()
++
++    def serve(self):
++        import fcntl
++        while not self.stop:
++            r, _, _ = select.select([self.fd], [], [], .1)
++            if not r:
++                continue
++            notif = bytearray(80)
++            try:
++                fcntl.ioctl(self.fd, 0xC0502100, notif)
++            except OSError:
++                continue
++            nid = struct.unpack_from('Q', notif, 0)[0]
++            if self.on:
++                resp = struct.pack('QqiI', nid, 0, -errno.ENOBUFS, 0)
++                self.injected += 1
++            else:
++                resp = struct.pack('QqiI', nid, 0, 0, 1)
++                self.passed += 1
++            try:
++                fcntl.ioctl(self.fd, 0xC0182101, bytearray(resp))
++            except OSError:
++                pass
++
++
++# --- scenarios --------------------------------------------------------------
++
++def settle():
++    """B silent and DOWN, A and C answered at least twice."""
++    wait(lambda: '1/1 workers running' in log(), 5, 'workers running')
++    wait(lambda: lines(rf'backend {addr("B")} is DOWN'), 5, 'B DOWN')
++    wait(lambda: len(peers['A'].probes) >= 2, 5, 'A probed')
++    if 'C' in ORDER and peers['C'].mode == 'responsive':
++        wait(lambda: len(peers['C'].probes) >= 2, 5, 'C probed')
++    run_for(.05)
++    m = scrape()
++    for k, res in (('A', 'pass'), ('B', 'fail')) + ((('C', 'pass'),) if 'C' in ORDER else ()):
++        e = evidence_of(m, k)
++        check(f'settled {k}: result {res}, transport {PROTO}, its target, fresh, issued',
++              e.get('result') == res and e.get('transport') == PROTO and e.get('target') == addr(k)
++              and e.get('stale') == 0 and e.get('unavailable') == 'none'
++              and 0 <= e.get('age_ms', -1) <= INTERVAL + TIMEOUT + 150, e)
++    return m
++
++
++def hold_all_ports(dst):
++    """Hold every automatic source port towards `dst` until the kernel says
++    EADDRNOTAVAIL for a full second (TIME_WAIT tuples free within one)."""
++    held, last_new, saw = [], time.monotonic(), False
++    while time.monotonic() - last_new < 1.2:
++        c = socket.socket()
++        c.setblocking(False)
++        rc = c.connect_ex((ADDR, dst))
++        if rc in (0, errno.EINPROGRESS):
++            held.append(c)
++            peers['C'].exclude.add(c.getsockname()[1])
++            last_new = time.monotonic()
++        else:
++            c.close()
++            saw = saw or rc == errno.EADDRNOTAVAIL
++            run_for(.05)
++    c = socket.socket()
++    rc = c.connect_ex((ADDR, dst))
++    c.close()
++    return held, saw and rc == errno.EADDRNOTAVAIL
++
++
++def scenario_evidence():
++    A, B, C = peers['A'], peers['B'], peers['C']
++    settle()
++    # --- C: a responding peer that no probe can reach from this host ------
++    held, exhausted = hold_all_ports(PORT['C'])
++    probe_a = socket.socket()
++    reach_a = probe_a.connect_ex((ADDR, PORT['A'])) in (0, errno.EINPROGRESS)
++    linger0(probe_a)
++    probe_a.close()
++    check('precondition: every source port towards C held, A still reachable',
++          exhausted and reach_a, {'held': len(held), 'width': HI - LO + 1})
++    t0, c_before, a_before = time.monotonic(), len(C.probes), len(A.probes)
++    run_for(1.0)
++    echoes = [exchange(i, f'during-{i}'.encode()) for i in range(6)]
++    run_for(max(0, 2.2 - (time.monotonic() - t0)))
++    m1 = scrape()
++    ec, ea, eb = evidence_of(m1, 'C'), evidence_of(m1, 'A'), evidence_of(m1, 'B')
++    check('unissuable: C received no probe (peer witness)', len(C.probes) == c_before,
++          len(C.probes) - c_before)
++    check('unissuable: A kept being probed (peer witness)', len(A.probes) - a_before >= 6,
++          len(A.probes) - a_before)
++    check('unissuable: no false DOWN for C (log)', not lines(rf'backend {addr("C")} is DOWN'))
++    check('unissuable: C up, last real result still pass, unavailable source_port',
++          ec.get('up') == 1 and ec.get('result') == 'pass' and ec.get('unavailable') == 'source_port', ec)
++    check('unissuable: C age not reset, stale past the bound',
++          ec.get('age_ms', 0) >= 2000 and ec.get('stale') == 1, ec)
++    check('unissuable: C unknown outcomes counted with their reason',
++          ec['unissued'].get('source_port', 0) >= 4 and ec['checks'].get('unknown', 0) >= 4, ec)
++    check('unissuable: the log names the reason once per episode',
++          len(lines(rf'backend {addr("C")} health check not issued: no source port')) == 1)
++    check('unissuable: the log says the evidence went stale',
++          len(lines(rf'backend {addr("C")} health evidence is stale')) == 1)
++    check('unissuable: A fresh pass, B fail and still DOWN (no false UP)',
++          ea.get('result') == 'pass' and ea.get('stale') == 0 and eb.get('result') == 'fail'
++          and eb.get('up') == 0 and not lines(rf'backend {addr("B")} is UP'), [ea, eb])
++    check('unissuable: data path answered every client exactly, all at A',
++          all(echoes) and sum(t.startswith(b'during-') for t in A.tags) == 6
++          and not any(t.startswith(b'during-') for t in C.tags), echoes)
++    # --- release ------------------------------------------------------------
++    for c in held:
++        linger0(c)
++        c.close()
++    # C sees the resets as connections without data; only then can zl4 reuse
++    # those ports for probes that count.
++    run_for(.1)
++    C.exclude.clear()
++    wait(lambda: len(C.probes) > c_before, 2, 'C probed after release')
++    run_for(.05)
++    ec = evidence_of(scrape(), 'C')
++    check('released: C fresh pass, issued again',
++          ec.get('result') == 'pass' and ec.get('stale') == 0 and ec.get('unavailable') == 'none'
++          and ec.get('age_ms', 9999) <= INTERVAL + TIMEOUT + 150, ec)
++    check('released: the log says C is fresh again',
++          len(lines(rf'backend {addr("C")} health evidence is fresh again')) == 1)
++    # --- rise, fall, fail-open, recovery with no local pressure -------------
++    b0 = len(B.probes)
++    B.respond()
++    wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP')
++    # zl4 logs UP when the handshake completes; B sees that probe's end a
++    # moment later. The next probe is an interval away.
++    run_for(INTERVAL / 2500)
++    check(f'rise: B UP after exactly {RISE} answered probes (peer witness)',
++          len(B.probes) - b0 == RISE, len(B.probes) - b0)
++    m = scrape()
++    check('rise: B up with a fresh pass', evidence_of(m, 'B').get('up') == 1
++          and evidence_of(m, 'B').get('result') == 'pass', evidence_of(m, 'B'))
++    c0 = len(C.probes)
++    A.close()
++    wait(lambda: lines(rf'backend {addr("A")} is DOWN'), 3, 'A DOWN')
++    rounds = len(C.probes) - c0
++    check(f'fall: A DOWN after {FALL} refused rounds (C round clock)', FALL - 1 <= rounds <= FALL + 1, rounds)
++    ea = evidence_of(scrape(), 'A')
++    check('fall: A down, last result fail, fresh', ea.get('up') == 0 and ea.get('result') == 'fail'
++          and ea.get('stale') == 0, ea)
++    check('fail-open: not yet', fail_open(scrape()) == 0 and not lines('failing open'))
++    B.close()
++    C.close()
++    wait(lambda: lines(rf'backend {addr("B")} is DOWN') and lines(rf'backend {addr("C")} is DOWN'), 3, 'B, C DOWN')
++    wait(lambda: lines('failing open'), 1, 'fail-open logged')
++    check('fail-open: logged once, gauge 1', len(lines('failing open')) == 1 and fail_open(scrape()) == 1,
++          lines('failing open'))
++    A.respond()
++    wait(lambda: len(lines(rf'backend {addr("A")} is UP')) >= 1, 3, 'A UP')
++    wait(lambda: lines('fail-open ended'), 1, 'fail-open end logged')
++    check('recovery: fail-open ended, gauge 0', len(lines('fail-open ended')) == 1 and fail_open(scrape()) == 0)
++    check('recovery: a client gets its exact echo from A', exchange(10, b'after') == b'after' and b'after' in A.tags)
++
++
++def scenario_descriptors(proc):
++    global udp_echo
++    A = peers['A']
++    settle()
++    limit = int(re.search(r'Max open files\s+(\d+)', Path(f'/proc/{proc.pid}/limits').read_text()).group(1))
++    nfd = lambda: len(os.listdir(f'/proc/{proc.pid}/fd'))
++    clients = []
++    # One upstream descriptor per new flow; flows past the limit are refused.
++    for i in range(2 * limit):
++        if nfd() >= limit:
++            break
++        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        u.bind((ADDR, 20000 + i))
++        u.setblocking(False)
++        u.sendto(b'f', (ADDR, UDP_LISTEN))
++        clients.append(u)
++        run_for(.01)
++    run_for(.1)
++    check('precondition: every descriptor of the proxy in use', nfd() >= limit, (nfd(), limit))
++
++    def refresh(state={'t': 0}):
++        if time.monotonic() - state['t'] > .5:
++            state['t'] = time.monotonic()
++            for u in clients:
++                u.sendto(b'f', (ADDR, UDP_LISTEN))
++                try:
++                    while u.recv(64):
++                        pass
++                except BlockingIOError:
++                    pass
++    a0 = len(A.probes)
++    run_for(2.2, refresh)
++    check('descriptors: still exhausted at the end of the window', nfd() >= limit, nfd())
++    check('descriptors: A received no probe (peer witness)', len(A.probes) == a0, len(A.probes) - a0)
++    check('descriptors: no false DOWN for A, no false UP for B',
++          not lines(rf'backend {addr("A")} is DOWN') and not lines(rf'backend {addr("B")} is UP'))
++    for k in 'AB':
++        check(f'descriptors: the log names the reason for {k} once',
++              len(lines(rf'backend {addr(k)} health check not issued: no descriptor')) == 1)
++        stale = lines(rf'backend {addr(k)} health evidence is stale')
++        age = [int(x) for x in re.findall(r'(\d+) ms ago', ''.join(stale))]
++        check(f'descriptors: the log says {k} went stale, with its real age', len(stale) == 1 and age and age[0] >= BOUND,
++              stale)
++    for u in clients:
++        u.close()
++    wait(lambda: nfd() < limit - 4, 8, 'descriptors return after idle expiry')
++    wait(lambda: len(A.probes) > a0, 2, 'A probed after relief')
++    run_for(.05)
++    m = scrape()
++    ea, eb = evidence_of(m, 'A'), evidence_of(m, 'B')
++    check('relieved: A fresh pass, unknown outcomes counted as descriptor',
++          ea.get('result') == 'pass' and ea.get('stale') == 0 and ea.get('up') == 1
++          and ea['unissued'].get('descriptor', 0) >= 4, ea)
++    check('relieved: B still DOWN with a fail', eb.get('up') == 0 and eb.get('result') == 'fail'
++          and eb['unissued'].get('descriptor', 0) >= 4, eb)
++
++
++def scenario_sendres(inj):
++    A, B = peers['A'], peers['B']
++    settle()
++    a0 = len(A.probes)
++    inj.on = True
++    n0 = inj.injected
++    run_for(2.2)
++    m = scrape()
++    inj.on = False
++    ea, eb = evidence_of(m, 'A'), evidence_of(m, 'B')
++    check('sendres: the supervisor refused the checker\'s connects', inj.injected - n0 >= 8, inj.injected - n0)
++    check('sendres: A received no probe (peer witness)', len(A.probes) == a0, len(A.probes) - a0)
++    check('sendres: no false DOWN for A, no false UP for B',
++          not lines(rf'backend {addr("A")} is DOWN') and not lines(rf'backend {addr("B")} is UP'))
++    check('sendres: A up, pass kept, unavailable send_resource, age not reset, stale',
++          ea.get('up') == 1 and ea.get('result') == 'pass' and ea.get('unavailable') == 'send_resource'
++          and ea.get('age_ms', 0) >= 2000 and ea.get('stale') == 1, ea)
++    check('sendres: B down, fail kept, unavailable send_resource, stale',
++          eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('unavailable') == 'send_resource'
++          and eb.get('stale') == 1, eb)
++    wait(lambda: len(A.probes) > a0, 2, 'A probed after relief')
++    run_for(.05)
++    ea = evidence_of(scrape(), 'A')
++    check('relieved: A fresh pass, unknown counted as send_resource',
++          ea.get('result') == 'pass' and ea.get('stale') == 0 and ea.get('unavailable') == 'none'
++          and ea['unissued'].get('send_resource', 0) >= 4, ea)
++
++
++def udp_exchange(i, tag):
++    """One datagram from a fixed client port through the proxy; the exact
++    reply from the listener's address, or None within 1 s."""
++    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++    u.bind((ADDR, 24000 + i))
++    u.setblocking(False)
++    u.sendto(tag, (ADDR, LISTEN))
++    end = time.monotonic() + 1
++    try:
++        while time.monotonic() < end:
++            step(.002)
++            try:
++                d, a = u.recvfrom(2048)
++                return d if (d, a) == (tag, (ADDR, LISTEN)) else None
++            except BlockingIOError:
++                pass
++    finally:
++        u.close()
++    return None
++
++
++def hold_udp_ports():
++    """Bind every free automatic UDP port, retrying for half a second after
++    the last success those a probe socket held. A port an established
++    session holds stays its own; the kernel's EAGAIN is the precondition."""
++    held, want, last = [], set(range(LO, HI + 1)), time.monotonic()
++    while want and time.monotonic() - last < .5:
++        for port in sorted(want):
++            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++            try:
++                u.bind((ADDR, port))
++            except OSError:
++                u.close()
++                continue
++            held.append(u)
++            want.discard(port)
++            last = time.monotonic()
++        run_for(.01)
++    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++    rc = c.connect_ex((ADDR, PORT['A']))
++    c.close()
++    return held, rc == errno.EAGAIN
++
++
++def scenario_udp():
++    A, B = peers['A'], peers['B']
++    settle()
++    first = udp_exchange(0, b'before')
++    check('udp: a client is answered exactly before the pressure', first == b'before', first)
++    held, exhausted = hold_udp_ports()
++    check('precondition: every automatic UDP port held (autobind EAGAIN)', exhausted, {'held': len(held), 'width': HI - LO + 1})
++    a0, b0 = len(A.probes), len(B.probes)
++    run_for(2.2)
++    m = scrape()
++    ea, eb = evidence_of(m, 'A'), evidence_of(m, 'B')
++    check('udp unissuable: neither peer received a probe (peer witness)',
++          len(A.probes) == a0 and len(B.probes) == b0, (len(A.probes) - a0, len(B.probes) - b0))
++    check('udp unissuable: no false DOWN for A, no false UP for B',
++          not lines(rf'backend {addr("A")} is DOWN') and not lines(rf'backend {addr("B")} is UP'))
++    check('udp unissuable: A up, pass kept, unavailable source_port, age not reset, stale',
++          ea.get('up') == 1 and ea.get('result') == 'pass' and ea.get('unavailable') == 'source_port'
++          and ea.get('age_ms', 0) >= 2000 and ea.get('stale') == 1 and ea['unissued'].get('source_port', 0) >= 4, ea)
++    check('udp unissuable: B down, fail kept, unavailable source_port, stale',
++          eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('unavailable') == 'source_port'
++          and eb.get('stale') == 1, eb)
++    for k in 'AB':
++        check(f'udp unissuable: the log names the reason for {k} once',
++              len(lines(rf'backend {addr(k)} health check not issued: no source port')) == 1)
++    for u in held:
++        u.close()
++    wait(lambda: len(A.probes) > a0, 2, 'A probed after release')
++    run_for(.05)
++    ea = evidence_of(scrape(), 'A')
++    check('udp released: A fresh pass, transport udp', ea.get('result') == 'pass' and ea.get('stale') == 0
++          and ea.get('unavailable') == 'none' and ea.get('transport') == 'udp', ea)
++    b1 = len(B.probes)
++    B.respond()
++    wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP')
++    run_for(INTERVAL / 2500)
++    check(f'udp rise: B UP after exactly {RISE} answered probes (peer witness)', len(B.probes) - b1 == RISE,
++          len(B.probes) - b1)
++    a1 = len(A.probes)
++    A.silence()
++    wait(lambda: lines(rf'backend {addr("A")} is DOWN'), 3, 'A DOWN')
++    check(f'udp fall: A DOWN after exactly {FALL} unanswered probes (peer witness)',
++          len(A.probes) - a1 == FALL, len(A.probes) - a1)
++    check('udp fail-open: not yet', fail_open(scrape()) == 0 and not lines('failing open'))
++    B.silence()
++    wait(lambda: len(lines(rf'backend {addr("B")} is DOWN')) >= 1 and lines('failing open'), 3, 'fail-open')
++    check('udp fail-open: logged once, gauge 1', len(lines('failing open')) == 1 and fail_open(scrape()) == 1)
++    A.respond()
++    wait(lambda: lines('fail-open ended'), 3, 'fail-open ended')
++    check('udp recovery: fail-open ended, gauge 0, A up',
++          fail_open(scrape()) == 0 and evidence_of(scrape(), 'A').get('up') == 1)
++    reply = udp_exchange(1, b'after')
++    check('udp recovery: a new client is answered exactly by A', reply == b'after' and b'after' in A.tags, reply)
++
++
++def main():
++    global log_path, udp_echo
++    peers['A'].respond()
++    check('precondition: B is silent', peers['B'].silence())
++    servers = 'ABC' if SCENARIO == 'evidence' else 'AB'
++    global ORDER
++    ORDER = ''.join(k for k in ORDER if k in servers)
++    if 'C' in ORDER:
++        peers['C'].respond()
++    extra, preexec, inj = '', None, None
++    if SCENARIO == 'descriptors':
++        udp_echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        udp_echo.bind((ADDR, UDP_ECHO))
++        udp_echo.setblocking(False)
++        extra = f'listen udp {ADDR}:{UDP_LISTEN} {{\n idle_timeout 2s\n server {ADDR}:{UDP_ECHO}\n}}\n'
++        preexec = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (96, 96))
++    if SCENARIO == 'sendres':
++        inj = Injector()
++        preexec = inj.preexec
++    exit_code, err = None, None
++    with tempfile.TemporaryDirectory(dir=os.environ.get('RUN_DIR')) as td:
++        cfg, log_path = Path(td) / 'cfg', Path(td) / 'log'
++        cfg.write_text(config(extra))
++        with log_path.open('w') as out:
++            p = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out, preexec_fn=preexec)
++        try:
++            if inj:
++                inj.start()
++            if SCENARIO == 'evidence':
++                scenario_evidence()
++            elif SCENARIO == 'descriptors':
++                scenario_descriptors(p)
++            elif SCENARIO == 'udp':
++                scenario_udp()
++            else:
++                scenario_sendres(inj)
++        except Exception as e:  # a failed wait or a missing series fails the row
++            err = repr(e)
++            check('scenario ran to completion', False, err)
++        finally:
++            p.send_signal(signal.SIGTERM)
++            try:
++                exit_code = p.wait(8)
++            except sp.TimeoutExpired:
++                p.kill()
++                p.wait()
++            if inj:
++                inj.stop = True
++            text = log()
++    if os.environ.get('RUN_DIR'):
++        Path(os.environ['RUN_DIR'], f'{SCENARIO}-{sys.argv[3] if len(sys.argv) > 3 else ORDER}.zl4.log').write_text(text)
++    check('proxy exited 0 on SIGTERM', exit_code == 0, exit_code)
++    row = dict(scenario=SCENARIO, order=ORDER, kernel=os.uname().release,
++               boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
++               sha256=hashlib.sha256(EXE.read_bytes()).hexdigest(), version_line=text.splitlines()[0] if text else '',
++               ok=all(c['ok'] for c in checks), failed=[c['check'] for c in checks if not c['ok']],
++               checks=checks, probes={k: len(p.probes) for k, p in peers.items()},
++               transitions=[s for s in text.splitlines() if re.search(r' is (UP|DOWN)|fail-open|failing open|not issued|stale|fresh again', s)])
++    print(json.dumps(row, default=repr))
++    sys.exit(0 if row['ok'] else 1)
++
++
++main()
+diff --git a/test/wire/run-health-evidence.sh b/test/wire/run-health-evidence.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2da9fd1cd4b423fc49c24cb3cb93fb3a6cb7535f
+--- /dev/null
++++ b/test/wire/run-health-evidence.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Process / Wire acceptance for #169. Run on a trusted, disposable Linux guest
++# from a scratch copy of test/wire (not a read-only mount):
++#
++#   bash run-health-evidence.sh <zl4 binary> <output directory> [scenario...]
++#
++# Each row gets a fresh network namespace (only `lo`, a 32-port automatic
++# range set inside it) and a watchdog. Root is used only to make the namespace;
++# the driver and zl4 run as the calling user with no capabilities and
++# no_new_privs. These rows hold timing and pressure windows, so they take the
++# guest's exclusive timing lock. Exit status: 0 only if every row passed.
++set -euo pipefail
++exe=$(readlink -f "${1:?zl4 binary}")
++out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
++shift 2
++scenarios=("$@")
++[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(evidence:ABC evidence:CBA descriptors:AB sendres:AB)
++here=$(cd "$(dirname "$0")" && pwd)
++lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
++{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
++status=0
++for s in "${scenarios[@]}"; do
++  name=${s%%:*} order=${s#*:}
++  row="$out/$name-$order.json"
++  if flock -w 900 "$lock" sudo -n timeout 90s unshare -n bash -ec '
++      export ISOLATED_NET=$(readlink /proc/self/ns/net)
++      [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
++      ip link set lo up
++      sysctl -q -w net.ipv4.ip_local_port_range="40000 40031"
++      cd "$1"
++      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
++        env RUN_DIR="$5" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_evidence.py "$2" "$3" "$4"
++    ' _ "$here" "$name" "$exe" "$order" "$out" > "$row" 2> "$out/$name-$order.err"; then
++    echo "PASS $name $order"
++  else
++    echo "FAIL $name $order (exit $?)"; status=1
++  fi
++done
++exit $status

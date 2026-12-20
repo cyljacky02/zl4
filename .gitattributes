@@ -4,3 +4,13 @@ docs/research/data/** -text
 # Test output captured from a lane is a fixture: keep it byte-for-byte as the
 # lane wrote it, so a Windows checkout does not turn its lines into CRLF.
 .github/account-lane-test/** -text
+# Verbatim console transcripts: the drivers pad result columns with trailing
+# spaces, and the archive keeps those bytes. Exempt only these files from
+# whitespace checks, so `git diff --check` stays meaningful for the rest.
+docs/research/data/2026-12-20-cell-8dfb1d2/console/p174.console -whitespace
+docs/research/data/2026-12-20-issue175/z149-next/m568c1d0/console.txt -whitespace
+docs/research/data/2026-12-20-issue175/z149-next/red3-8dfb1d2/console.txt -whitespace
+docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespace
+docs/research/data/2026-12-20-issue175/z156-floor/red3-8dfb1d2/console.txt -whitespace
+# A unified diff kept as source: its empty context lines are a single space.
+docs/research/data/2026-12-20-issue169/native-udp-162/695b76f-on-91636a3.patch -whitespace

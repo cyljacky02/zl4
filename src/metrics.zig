@@ -8,6 +8,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const linux = sys.linux;
 const build_options = @import("build_options");
+const upstream = @import("upstream.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
 /// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
@@ -388,15 +389,27 @@ pub const Registry = struct {
     start_ms: u64,
     /// Each listener's effective cell, from the run plan (#181).
     cells: []const ListenerCell = &.{},
+    /// One per listener; health series are rendered for those with checks.
+    groups: []const upstream.Group = &.{},
+
+    /// Bytes the exposition can need: the fixed series plus at most
+    /// `HEALTH_BYTES_PER_SERVER` for each health-checked server.
+    pub fn bodyBytes(self: *const Registry) usize {
+        var n: usize = 64 * 1024;
+        for (self.groups) |*g| n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
+        return n;
+    }
 };
 
-/// One `zl4_listener_cell` series: a listener and the cell the plan put it
-/// in. One per listener, so the cardinality is the configuration's.
+/// One `zl4_listener_cell` series per listener.
 pub const ListenerCell = struct {
     proto: []const u8,
     listener: []const u8,
     cell: []const u8,
 };
+
+/// Fourteen series of at most ~140 bytes each with 64-byte labels.
+const HEALTH_BYTES_PER_SERVER = 2048;
 
 const Field = struct {
     name: []const u8,
@@ -591,6 +604,8 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
 
+    n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
+
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
     // and a skewed deal is invisible in the aggregate. ADR-0002 measured
@@ -604,6 +619,90 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     return buf[0..n];
+}
+
+/// What each health-checked backend's last check tested and when (#169).
+/// Labels are the listener (`proto/address`), the server's index within it,
+/// and fixed enumerations, so the series count is bounded by configuration:
+///
+///   zl4_backend_up                 1 while selectable for new work
+///   zl4_health_last_result         result="pass|fail|none" of the last real
+///                                  check, with its transport and target
+///   zl4_health_last_result_age_ms  absent while there is none
+///   zl4_health_stale               1 once that result is older than
+///                                  2 x health_interval + health_timeout
+///   zl4_health_unavailable         reason="none" when the latest check was
+///                                  issued, else why this host could not
+///   zl4_health_checks              outcome="pass|fail|unknown" counters
+///   zl4_health_unissued            the unknowns by reason
+///   zl4_listener_fail_open         1 while every backend is DOWN
+fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    const Series = enum { up, result, age, stale, unavailable, checks, unissued };
+    inline for (comptime std.enums.values(Series)) |series| {
+        const name = switch (series) {
+            .up => "zl4_backend_up",
+            .result => "zl4_health_last_result",
+            .age => "zl4_health_last_result_age_ms",
+            .stale => "zl4_health_stale",
+            .unavailable => "zl4_health_unavailable",
+            .checks => "zl4_health_checks",
+            .unissued => "zl4_health_unissued",
+        };
+        const kind = if (series == .checks or series == .unissued) "counter" else "gauge";
+        var any = false;
+        for (reg.groups) |*g| any = any or g.evidence.len > 0;
+        if (any and !out.line("# TYPE {s} {s}", .{ name, kind })) return null;
+        for (reg.groups) |*g| {
+            for (g.evidence, 0..) |*ev, i| {
+                var abuf: [64]u8 = undefined;
+                const lst = g.label();
+                const result = ev.lastResult();
+                const ok = switch (series) {
+                    .up => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(g.isUp(@intCast(i))),
+                    }),
+                    // The connect check is the only one on this build: it
+                    // tests a TCP port, never a UDP response.
+                    .result => out.line("{s}{{listener=\"{s}\",server=\"{d}\",transport=\"tcp\",target=\"{s}\",result=\"{s}\"}} 1", .{
+                        name, lst, i, g.servers[i].check_addr.str(&abuf), @tagName(result),
+                    }),
+                    .age => result == .none or out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
+                        name, lst, i, now -| ev.result_ms.load(.monotonic),
+                    }),
+                    .stale => blk: {
+                        const at = if (result == .none) reg.start_ms else ev.result_ms.load(.monotonic);
+                        break :blk out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
+                            name, lst, i, @intFromBool(now -| at > g.fresh_bound_ms),
+                        });
+                    },
+                    .unavailable => out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} 1", .{
+                        name, lst, i, @tagName(ev.unavailableReason()),
+                    }),
+                    .checks => out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"pass\"}} {d}", .{ name, lst, i, ev.passes.load(.monotonic) }) and
+                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"fail\"}} {d}", .{ name, lst, i, ev.fails.load(.monotonic) }) and
+                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"unknown\"}} {d}", .{ name, lst, i, ev.unknowns() }),
+                    .unissued => blk: {
+                        for (upstream.Unissued.reasons, 0..) |r, k| {
+                            if (!out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} {d}", .{
+                                name, lst, i, @tagName(r), ev.unissued[k].load(.monotonic),
+                            })) break :blk false;
+                        }
+                        break :blk true;
+                    },
+                };
+                if (!ok) return null;
+            }
+        }
+    }
+    var any = false;
+    for (reg.groups) |*g| any = any or g.evidence.len > 0;
+    if (any and !out.line("# TYPE zl4_listener_fail_open gauge", .{})) return null;
+    for (reg.groups) |*g| {
+        if (g.evidence.len == 0) continue;
+        if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), g.fail_open.load(.monotonic) })) return null;
+    }
+    return out.buffer.n;
 }
 
 /// Log every final metric separately so registry growth cannot exceed the
@@ -685,7 +784,18 @@ pub const Server = struct {
 
     /// Answers clients on the bound `fd` until `stop` is set.
     fn serve(self: *Server) void {
-        var body: [64 * 1024]u8 = undefined;
+        var fixed: [64 * 1024]u8 = undefined;
+        var body: []u8 = &fixed;
+        const want = self.reg.bodyBytes();
+        var mapped: []align(sys.page_size) u8 = &.{};
+        if (want > fixed.len) {
+            mapped = sys.mapAnon(want) catch {
+                sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
+                return;
+            };
+            body = mapped;
+        }
+        defer if (mapped.len > 0) sys.unmap(mapped);
         var head: [256]u8 = undefined;
 
         while (!self.stop.load(.acquire)) {
@@ -707,7 +817,7 @@ pub const Server = struct {
             var scratch: [1024]u8 = undefined;
             while (linux.errno(linux.read(cfd, &scratch, scratch.len)) == .INTR) {}
 
-            const payload = render(self.reg, &body);
+            const payload = render(self.reg, body);
             const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
             sys.writeAll(cfd, hdr);
             sys.writeAll(cfd, payload);
