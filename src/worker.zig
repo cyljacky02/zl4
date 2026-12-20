@@ -1035,8 +1035,10 @@ pub const Worker = struct {
         var ts = linux.kernel_timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
         var arg = linux.io_uring_getevents_arg{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = @intFromPtr(&ts) };
         const submitted = self.ring.flush_sq();
-        var flags: u32 = linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
+        // std asserts the flags it is given start at zero.
+        var flags: u32 = 0;
         _ = self.ring.sq_ring_needs_enter(&flags);
+        flags |= linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
         const rc = linux.syscall6(.io_uring_enter, @as(u32, @bitCast(self.ring.fd)), submitted, 1, flags, @intFromPtr(&arg), @sizeOf(linux.io_uring_getevents_arg));
         return switch (linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
