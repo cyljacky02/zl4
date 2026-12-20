@@ -22,6 +22,9 @@ first):
           free descriptor (RLIMIT_NOFILE lowered on the running process). No
           backend may be starved by its position; turns that run late are
           counted; nothing the prober did not see is reported.
+  late    a real TCP handshake finishes only after timeout while the proxy
+          is paused. A new, timely handshake must still restore health.
+  cutoff  stop while polling a silent probe, before its last tick elapses.
   stop    a busy listener whose silent probes are waiting on a 3 s timeout,
           with or without (`B`) a quiet listener; SIGTERM must end the sweep
           at once, with no probe started after zl4 says it is shutting down.
@@ -56,7 +59,7 @@ SCENARIO = sys.argv[1]
 EXE = Path(sys.argv[2]).resolve(strict=True)
 SERVERS = sys.argv[3] if len(sys.argv) > 3 else 'fwd'
 LISTENERS = sys.argv[4] if len(sys.argv) > 4 else 'BQ'
-assert SCENARIO in ('many', 'scarce', 'stop') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
+assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
 assert LISTENERS != 'B' or SCENARIO == 'stop'
 ADDR = '127.0.0.1'
 BUSY, QUIET, STATS = 61000, 61001, 61004
@@ -484,6 +487,70 @@ def scenario_scarce():
     return proc
 
 
+def scenario_late():
+    # Leave the queue full until the deadline is in the past. A SYN retry
+    # then succeeds while the process is stopped, so poll sees real readiness
+    # on resume, not an emulated syscall result or just a delayed accept.
+    p = Silent(BASE)
+    verify_silent([p])
+    initial = listen_drops()
+    proc = launch(config([listener_block(BUSY, [BASE], 2000, 400, fall=1, rise=1)]))
+    wait(lambda: listen_drops() > initial, 3, 'first SYN dropped')
+    t0 = now()
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        wait(lambda: 'State:\tT' in Path(f'/proc/{proc.pid}/status').read_text(), .2, 'proxy paused')
+        run_for(.55)
+        syn = [s for s in Path('/proc/net/tcp').read_text().splitlines()[1:]
+               if s.split()[2].endswith(f':{BASE:04X}') and s.split()[3] == '02']
+        check('precondition: probe still SYN_SENT after 400 ms', len(syn) == 1, syn)
+        p.lsock.settimeout(1.2)
+        filler, _ = p.lsock.accept()
+        filler.close()
+        ms = round((now() - t0) * 1000)
+        with p.lsock.accept()[0] as late:
+            port = late.getpeername()[1]
+            check('late handshake from that same probe before resume',
+                  len(syn) == 1 and port == int(syn[0].split()[1].split(':')[1], 16) and ms > 400,
+                  {'port': port, 'queue_open_ms': ms, 'accepted_ms': round((now() - t0) * 1000)})
+            proc.send_signal(signal.SIGCONT)
+            late.settimeout(.4)
+            check('expired socket promptly closed', late.recv(1) == b'')
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    run_for(.08)
+    def counts():
+        m = scrape()
+        return [series(m, 'zl4_health_checks', BUSY, 0, outcome=x) for x in ('fail', 'pass')]
+    first = counts()
+    check('late handshake cannot pass', first == [1, 0] and lines('is DOWN'), first)
+    with p.lsock.accept()[0] as timely:
+        timely.settimeout(.4)
+        check('fresh handshake closes', timely.recv(1) == b'', round((now() - t0) * 1000))
+    run_for(.08)
+    second = counts()
+    check('fresh handshake alone restores health', second == [1, 1] and lines('is UP'), second)
+    return proc
+
+
+def scenario_cutoff():
+    p = Silent(BASE)
+    verify_silent([p])
+    initial = listen_drops()
+    proc = launch(config([listener_block(BUSY, [BASE], 5000, 550, fall=1)]))
+    wait(lambda: listen_drops() > initial, 3, 'probe pending')
+    t0 = now()
+    run_for(.525)
+    proc.terminate()
+    wait(lambda: 'shutting down' in log(), .2, 'acknowledged stop')
+    ms = round((now() - t0) * 1000)
+    check('stop acknowledged before timeout', 520 <= ms < 545, ms)
+    proc.wait(1)
+    check('stop abandons pending check without a DOWN',
+          '1 checks in flight closed without a result' in log() and not lines('is DOWN'))
+    return proc
+
+
 # --- stop -----------------------------------------------------------------
 
 def scenario_stop():
@@ -531,21 +598,25 @@ def scenario_stop():
 # --- main -----------------------------------------------------------------
 
 def launch(text):
+    global proc
     cfg = Path(TD) / 'cfg'
     cfg.write_text(text)
     with log_path.open('w') as out:
-        return sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out)
+        proc = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out)
+        return proc
 
 
 def main():
-    global log_path, TD
+    global log_path, TD, proc
     exit_code, proc = None, None
     with tempfile.TemporaryDirectory(dir=os.environ.get('RUN_DIR')) as td:
         TD = td
         log_path = Path(td) / 'log'
         log_path.write_text('')
         try:
-            proc = {'many': scenario_many, 'scarce': scenario_scarce, 'stop': scenario_stop}[SCENARIO]()
+            scenarios = {'many': scenario_many, 'scarce': scenario_scarce, 'stop': scenario_stop,
+                         'late': scenario_late, 'cutoff': scenario_cutoff}
+            scenarios[SCENARIO]()
         except Exception as e:  # a failed wait or a missing series fails the row
             check('scenario ran to completion', False, repr(e))
         finally:

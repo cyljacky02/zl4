@@ -15,7 +15,7 @@ exe=$(readlink -f "${1:?zl4 binary}")
 out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
 shift 2
 rows=("$@")
-[[ ${#rows[@]} -gt 0 ]] || rows=(many:fwd:BQ many:rev:QB scarce:fwd:BQ scarce:rev:BQ stop:fwd:BQ stop:fwd:QB stop:rev:B)
+[[ ${#rows[@]} -gt 0 ]] || rows=(many:fwd:BQ many:rev:QB scarce:fwd:BQ scarce:rev:BQ stop:fwd:BQ stop:fwd:QB stop:rev:B late:fwd:BQ cutoff:fwd:BQ)
 here=$(cd "$(dirname "$0")" && pwd)
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
