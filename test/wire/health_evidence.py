@@ -446,6 +446,7 @@ def scenario_evidence():
           exhausted and reach_a, {'held': len(held), 'width': HI - LO + 1,
                                   'not_held': tuples_to(PORT['C'], held_ports)})
     t0, c_before, a_before = time.monotonic(), len(C.probes), len(A.probes)
+    log_t0 = len(log())
     regrabbed = []
 
     def keep_holding(state={'t': 0}):
@@ -482,8 +483,16 @@ def scenario_evidence():
     # The window's episode: everything since C's last real result. A port
     # the harness had not yet taken can give C a real pass while the ports
     # are being taken; that ends an earlier episode, not this one.
-    episode = log().rsplit(f'backend {addr("C")} health evidence is fresh again', 1)[-1]
+    fresh = f'backend {addr("C")} health evidence is fresh again'
+    text = log()
+    episode = text.rsplit(fresh, 1)[-1]
     in_episode = lambda pattern: [s for s in episode.splitlines() if re.search(pattern, s)]
+    # That is only this window's episode if it began before the window did:
+    # a real C result inside the window would leave a shorter episode that
+    # the counts below could pass on.
+    check('unissuable: the episode spans the whole window (no real C result inside it)',
+          text.count(fresh, log_t0) == 0 and len(text) - len(episode) <= log_t0,
+          {'fresh_before_window': text.count(fresh, 0, log_t0), 'fresh_in_window': text.count(fresh, log_t0)})
     check('unissuable: the log names the reason once per episode',
           len(in_episode(rf'backend {addr("C")} health check not issued: no source port')) == 1,
           {'episodes': len(lines(rf'backend {addr("C")} health check not issued'))})
