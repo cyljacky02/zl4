@@ -1,0 +1,12 @@
+# A lab manifest, not a release one: the cases of .github/release-evidence.tsv
+# for an aarch64 candidate built with -Dtarget=aarch64-linux -Dcpu=baseline,
+# on the one 6.12.115 guest this lab has. It qualifies nothing for release.
+target	aarch64	 -Dtarget=aarch64-linux.5.10...7.2-musl
+lane	6.18.68
+case	udp	exact-recipient	PASS
+case	tcp	bytes-and-eof	PASS
+case	udp	established-under-port-exhaustion	PASS
+case	control	planted-wrong-recipient	FAIL wrong-recipient
+case	control	planted-altered-payload	FAIL altered-payload
+case	control	planted-missing-pressure	FAIL missing-pressure
+case	control	planted-absent-workload	FAIL absent-workload

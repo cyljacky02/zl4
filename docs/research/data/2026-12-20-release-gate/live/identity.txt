@@ -1,0 +1,3 @@
+revision ad7362ad4833714fa026d8434e8de3ffe1858e09  dirty: 0 paths
+zig 0.17.0  Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+boot-id 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
