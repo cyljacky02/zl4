@@ -649,6 +649,20 @@ with tempfile.TemporaryDirectory() as root:
         row['violations'] = [f'harness assertion: {e!r}']
         status = 2
     finally:
+        # Close the protected TCP connection both ways before the stop, so
+        # the stop measures this lane's work. Stopping with an idle relay
+        # still open is #191's shutdown matrix (it failed WorkerUnsettled in
+        # this lane's early smoke rows; receipts kept).
+        tcp_eof = None
+        if 'tcp' in locals():
+            try:
+                tcp.shutdown(socket.SHUT_WR)
+                tcp.settimeout(1)
+                tcp_eof = tcp.recv(1) == b''
+            except OSError:
+                tcp_eof = False
+            tcp.close()
+        row['tcp_closed_before_stop'] = tcp_eof
         stop_srv.set()
         p.send_signal(15)
         try:
