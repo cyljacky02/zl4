@@ -95,14 +95,19 @@ pub const Plan = struct {
     pub fn report(self: Plan) void {
         const cfg = self.cfg;
         for (cfg.cells, 0..) |*c, i| self.reportCell(c, @intCast(i));
-        sys.info("contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports", .{});
+        sys.info("contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{});
         sys.info("resources requested: max_conns={d} workers={d} buffers={d} buffer_size={d} sq_entries={d}; max_conns is a limit, not an entitlement", .{
             cfg.max_conns, cfg.workers, cfg.buffers, cfg.buffer_size, cfg.sq_entries,
         });
+        var probe_targets: usize = 0;
+        for (cfg.listeners) |*l| {
+            if (l.health.enabled) probe_targets += l.servers.len;
+        }
         const e = self.estimate();
-        sys.info("resources estimated: per_worker_tcp_slots={d} per_worker_udp_slots={d} tcp_slots={d} udp_slots={d} per_worker_buffers={d} buffer_bytes={d} descriptors_needed={d}; per worker, and the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{
+        sys.info("resources estimated: per_worker_tcp_slots={d} per_worker_udp_slots={d} tcp_slots={d} udp_slots={d} per_worker_buffers={d} buffer_bytes={d} descriptors_needed={d} stats_listener={d} probe_targets={d}; descriptors_needed counts relays alone; stats and probes compete for descriptors later", .{
             e.per_worker_tcp_slots, e.per_worker_udp_slots,         e.tcpSlots(),          e.udpSlots(),
-            e.per_worker_buffers,   e.bufferBytes(cfg.buffer_size), e.descriptorsNeeded(),
+            e.per_worker_buffers,   e.bufferBytes(cfg.buffer_size), e.descriptorsNeeded(), @intFromBool(cfg.stats != null),
+            probe_targets,
         });
     }
 
@@ -165,19 +170,22 @@ pub const Plan = struct {
     pub fn reportAcquired(self: Plan, a: Acquired) void {
         const b = a.bounds();
         var ib: [24]u8 = undefined;
+        var fb: [24]u8 = undefined;
         var pb: [32]u8 = undefined;
         var nb: [24]u8 = undefined;
         const in_use = if (a.descriptors_in_use) |n| std.mem.print(&ib, "{d}", .{n}) catch "?" else "unknown";
+        const free = if (b.descriptors_free) |n| std.mem.print(&fb, "{d}", .{n}) catch "?" else "unknown";
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={d} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s}; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved", .{
-            a.workers_running,  self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
-            b.descriptors_free, b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,
+        const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s}; before stats and probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved", .{
+            a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
+            free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
-            sys.warn("resources acquired: the descriptor limit allows {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
+            sys.warn("resources acquired: the descriptor limit allows at most {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
         if (b.udp_sessions_at_most < a.udp_slots)
-            sys.warn("resources acquired: descriptors and automatic source ports allow {d} UDP sessions at once, fewer than the {d} session slots max_conns asked for. Each session holds one descriptor and one source port, shared with every other socket in this network namespace", .{ b.udp_sessions_at_most, a.udp_slots });
+            sys.warn("resources acquired: descriptors and automatic source ports allow at most {d} UDP sessions at once, fewer than the {d} session slots max_conns asked for. Each session holds one descriptor and one source port, shared with every other socket in this network namespace", .{ b.udp_sessions_at_most, a.udp_slots });
     }
 
     /// Every public bind the run makes, listeners in file order and then the
@@ -268,14 +276,11 @@ pub const Acquired = struct {
     nofile: u64,
     /// Open descriptors once the workers run; null when /proc cannot say.
     descriptors_in_use: ?u64,
-    /// Descriptors the auxiliaries will open after this count: the stats
-    /// listener and one probe per actively checked server.
-    auxiliary: u64 = 0,
     /// `net.ipv4.ip_local_port_range`; null when it cannot be read.
     source_ports: ?sys.PortRange,
 
     pub const Bounds = struct {
-        descriptors_free: u64,
+        descriptors_free: ?u64,
         /// TCP relays the process can hold at once if nothing else used a
         /// descriptor: a slot and two descriptors each.
         tcp_relays_at_most: u64,
@@ -285,12 +290,15 @@ pub const Acquired = struct {
     };
 
     pub fn bounds(a: Acquired) Bounds {
-        const free = a.nofile -| (a.descriptors_in_use orelse 0) -| a.auxiliary;
-        var dgram = @min(a.udp_slots, free);
+        const free = if (a.descriptors_in_use) |used| a.nofile -| used else null;
+        // Even without a table snapshot, NOFILE imposes a ceiling; it
+        // does not tell us how many descriptors are free.
+        const ceiling = free orelse a.nofile;
+        var dgram = @min(a.udp_slots, ceiling);
         if (a.source_ports) |r| dgram = @min(dgram, r.count());
         return .{
             .descriptors_free = free,
-            .tcp_relays_at_most = @min(a.tcp_slots, free / 2),
+            .tcp_relays_at_most = @min(a.tcp_slots, ceiling / 2),
             .udp_sessions_at_most = dgram,
         };
     }
@@ -855,12 +863,11 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
         .buffers = 256,
         .nofile = 128,
         .descriptors_in_use = 12,
-        .auxiliary = 1,
         .source_ports = .{ .lo = 40000, .hi = 40031 },
     };
     const b = a.bounds();
-    try testing.expectEqual(@as(u64, 115), b.descriptors_free);
-    try testing.expectEqual(@as(u64, 57), b.tcp_relays_at_most);
+    try testing.expectEqual(@as(u64, 116), b.descriptors_free);
+    try testing.expectEqual(@as(u64, 58), b.tcp_relays_at_most);
     try testing.expectEqual(@as(u64, 32), b.udp_sessions_at_most);
     // Plenty of descriptors and ports: the slots bind.
     const roomy = Acquired{ .workers_running = 2, .tcp_slots = 40, .udp_slots = 40, .buffers = 0, .nofile = 1 << 19, .descriptors_in_use = 30, .source_ports = .{ .lo = 32768, .hi = 60999 } };
@@ -868,5 +875,6 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     try testing.expectEqual(@as(u64, 40), roomy.bounds().udp_sessions_at_most);
     // Nothing known about /proc: only the limit and the slots bound.
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
+    try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
 }

@@ -182,9 +182,10 @@ def final_counter(text, name):
 
 
 class Proxy(pw.Proxy):
-    def __init__(self, exe, root, conf, nofile=None):
+    def __init__(self, exe, root, conf, nofile=None, deny_fd_count=False):
         super().__init__(exe, root, conf)
         self.nofile = nofile
+        self.deny_fd_count = deny_fd_count
 
     def launch(self):
         if self.nofile is None:
@@ -194,7 +195,8 @@ class Proxy(pw.Proxy):
         self.out = self.log.open('w')
         death = ['setpriv', '--pdeathsig', 'KILL']
         limit = self.nofile
-        self.p = pw.sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind', '-o', self.trace] +
+        fault = ['-e', 'inject=getdents64:error=EACCES'] if self.deny_fd_count else []
+        self.p = pw.sp.Popen(death + ['strace', '-f', '-qq', '-e', 'trace=bind,getdents64', '-o', self.trace] + fault +
                              death + [self.exe, '-c', self.cfg], stdout=self.out, stderr=self.out,
                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
         self.pid = None
@@ -459,6 +461,44 @@ def run_receipts_nofile(exe, root):
                 acquired=acq_line, launch_rc=rc, checks=checks), checks
 
 
+def run_receipts_blind(exe, root):
+    """Deny directory reads in the proxy alone. The observer can still count fds."""
+    px = Proxy(exe, root, BASE + one('tcp'), nofile=128, deny_fd_count=True)
+    px.launch()
+    time.sleep(0.3)
+    observed = len(os.listdir(f'/proc/{px.pid}/fd'))
+    rc = px.stop()
+    acq, line = fields(px.text(), 'resources acquired:')
+    denied = [ln for ln in px.trace.read_text().splitlines() if 'getdents64(' in ln and 'EACCES' in ln]
+    checks = dict(denied=bool(denied), observer_sees_open_fds=0 < observed < 128, clean_exit=rc == 0,
+                  usage_unknown=acq.get('descriptors_in_use') == 'unknown',
+                  free_unknown=acq.get('descriptors_free') == 'unknown',
+                  limit_known=acq.get('nofile') == '128')
+    return dict(kind='receipts', acquired=line, denied=denied, os_open=observed, checks=checks), checks
+
+
+def run_receipts_aux(exe, root):
+    """Two completed health checks consume no descriptors between sweeps."""
+    backends = [pw.TcpBackend('A', A), pw.TcpBackend('B', B)]
+    px = Proxy(exe, root, BASE + one('tcp', 'health on', 'health_interval 30s', servers=(a, b)), nofile=128)
+    t_rc, t_out = px.check()
+    px.launch()
+    end = time.monotonic() + 2
+    while not all(bk.events for bk in backends) and time.monotonic() < end:
+        time.sleep(0.01)
+    observed = len(os.listdir(f'/proc/{px.pid}/fd'))
+    rc = px.stop()
+    acq, line = fields(px.text(), 'resources acquired:')
+    est, estimate = fields(t_out, 'resources estimated:')
+    probes = [sum(event == 'probe' for _, event, _ in bk.events) for bk in backends]
+    checks = dict(check_ok=t_rc == 0, both_probed=probes == [1, 1], clean_exit=rc == 0,
+                  observed_usage=acq.get('descriptors_in_use') == str(observed),
+                  free_matches_os=acq.get('descriptors_free') == str(128 - observed),
+                  tcp_ceiling=acq.get('tcp_relays_at_most') == str((128 - observed) // 2),
+                  estimated_probes=est.get('probe_targets') == '2')
+    return dict(kind='receipts', acquired=line, estimated=estimate, os_open=observed, probes=probes, checks=checks), checks
+
+
 def run_receipts_ports(exe, root):
     """A UDP listener in a namespace whose automatic port range has 32 ports."""
     lo, hi = (int(x) for x in Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
@@ -500,7 +540,7 @@ def run_receipts_ports(exe, root):
 
 
 CASES = (['cells_serve', 'default_cell'] + sorted(REFUSE) + sorted(OBJECTIVE) +
-         ['receipts_slots', 'receipts_nofile', 'receipts_ports'])
+         ['receipts_slots', 'receipts_nofile', 'receipts_ports', 'receipts_blind', 'receipts_aux'])
 
 
 def main():
@@ -542,6 +582,10 @@ def main():
                 obs, checks = run_receipts_slots(exe, root)
             elif c == 'receipts_nofile':
                 obs, checks = run_receipts_nofile(exe, root)
+            elif c == 'receipts_aux':
+                obs, checks = run_receipts_aux(exe, root)
+            elif c == 'receipts_blind':
+                obs, checks = run_receipts_blind(exe, root)
             else:
                 obs, checks = run_receipts_ports(exe, root)
             row.update(obs, verdict='pass' if all(checks.values()) else 'fail',

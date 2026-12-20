@@ -202,13 +202,8 @@ fn summarise(run_plan: plan.Plan) void {
 }
 
 /// What a start got, beside what the workers report: the descriptor limit
-/// and table, and the namespace's automatic port range. `auxiliary` counts
-/// the descriptors the stats listener and the health probes open later.
-fn acquired(cfg: *const config.Config, got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
-    var auxiliary: u64 = if (cfg.stats != null) 1 else 0;
-    for (cfg.listeners) |*l| {
-        if (l.health.enabled) auxiliary += l.servers.len;
-    }
+/// and table, and the namespace's automatic port range, before auxiliaries.
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64) plan.Acquired {
     return .{
         .workers_running = got.running,
         .tcp_slots = got.tcp_slots,
@@ -216,7 +211,6 @@ fn acquired(cfg: *const config.Config, got: worker_set.Workers.Acquired, nofile:
         .buffers = got.buffers,
         .nofile = nofile,
         .descriptors_in_use = sys.openDescriptorCount(),
-        .auxiliary = auxiliary,
         .source_ports = sys.localPortRange(),
     };
 }
@@ -292,7 +286,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
     const owned_workers = try worker_set.Workers.start(gpa, &shared);
-    run_plan.reportAcquired(acquired(cfg, owned_workers.acquired(), nofile));
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile));
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
