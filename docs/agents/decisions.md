@@ -3,6 +3,18 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-20: delivery graph for the cell architecture spec
+
+- **Decision.** The owner approved the 26 vertical slices of [Issue 167](https://github.com/cyljacky02/zl4/issues/167),
+  their 34 direct blocking edges and seven initial entry points (01, 02,
+  07, 16, 19, 22, 25). Slice 18 depends directly on 16 and 17; 15 is
+  already required through 17. The gates order outcomes, not a requirement
+  to finish every ticket in one gate before starting the next.
+- **Scope.** Publish as GitHub sub-issues with native dependencies and the
+  `ready-for-agent` label. The spec's policy and release gates still apply.
+- **Reopen when** a slice cannot be independently verified as scoped, or
+  integration reveals a missing or unnecessary prerequisite.
+
 ## 2026-12-20: acceptance seams for the cell architecture spec
 
 - **Decision.** The owner approved Process / Wire as the final acceptance
