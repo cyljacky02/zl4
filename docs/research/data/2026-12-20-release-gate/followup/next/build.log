@@ -1,0 +1,10 @@
++ zig version
+0.17.0
++ zig build -j2 --release -Dtarget=aarch64-linux -Dcpu=baseline -Dcommit=8adbc6ef4561 --prefix /home/bread.guest/z167-lab/192b-0816/src/../build/lab
++ cd /home/bread.guest/z167-lab/192b-0816/src/../build
++ file lab/bin/zl4
+lab/bin/zl4: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
++ sha256sum lab/bin/zl4
+11022969f8cfbbae843b73b5959cd08371fb734ab951365799a2f7cbc045eef4  lab/bin/zl4
++ lab/bin/zl4 -V
+zl4 1.0.0-beta.1 (8adbc6ef4561) -Dtarget=aarch64-linux.5.10...7.2-musl

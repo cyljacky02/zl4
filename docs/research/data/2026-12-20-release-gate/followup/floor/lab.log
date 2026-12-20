@@ -1,0 +1,14 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+8adbc6ef4561f88e8725b4c98db87727f3ed19da
+11022969f8cfbbae843b73b5959cd08371fb734ab951365799a2f7cbc045eef4  ../build/lab/bin/zl4
+udp/exact-recipient attempt 1: PASS
+tcp/bytes-and-eof attempt 1: PASS
+udp/established-under-port-exhaustion attempt 1: PASS
+control/planted-wrong-recipient attempt 1: FAIL wrong-recipient
+control/planted-altered-payload attempt 1: FAIL altered-payload
+control/planted-missing-pressure attempt 1: FAIL missing-pressure
+control/planted-absent-workload attempt 1: FAIL absent-workload
+wire-lane exit=0
+Release evidence: 1 lanes, 7 cases, 7 attempts, all of candidate 11022969f8cfbbae843b73b5959cd08371fb734ab951365799a2f7cbc045eef4 (aarch64) at 8adbc6ef4561f88e8725b4c98db87727f3ed19da.
+gate exit=0

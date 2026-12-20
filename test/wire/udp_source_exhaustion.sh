@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Process / Wire acceptance for #168 (udp_source_exhaustion.py).
+#
+#   udp_source_exhaustion.sh ZL4 OUT.jsonl [small|actual ...]
+#
+# Run in a trusted, disposable Linux guest as a non-root user with
+# passwordless sudo. Each case gets a fresh network namespace under a
+# watchdog; the only sysctl written is the namespace's own port range
+# (`small`). The driver and the proxy run without root or supplementary
+# groups. `actual` keeps the namespace's default range, checked equal to the
+# guest's. Appends one JSON row per case to OUT.jsonl; exits nonzero if any
+# case failed or could not run.
+set -euo pipefail
+zl4=$(realpath "$1")
+out=$2
+shift 2
+widths=(small actual)
+[[ $# -eq 0 ]] || widths=("$@")
+here=$(dirname "$(realpath "$0")")
+init_range=$(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range)
+status=0
+for width in "${widths[@]}"; do
+  for order in retry-first fresh-first; do
+    limit=90s
+    [[ $width == actual ]] && limit=600s
+    rc=0
+    sudo -n timeout --kill-after=10s "$limit" unshare --net --fork bash -ec '
+      ns=$(readlink /proc/self/ns/net)
+      [[ $ns != $(readlink /proc/1/ns/net) ]]
+      ip link set lo up
+      case $1 in
+        small) sysctl -q -w net.ipv4.ip_local_port_range="40000 40031" ;;
+        actual) [[ $(tr -s "\t " " " </proc/sys/net/ipv4/ip_local_port_range) == "$5" ]] ;;
+        *) exit 2 ;;
+      esac
+      export ISOLATED_NET=$ns INIT_PORT_RANGE=$5
+      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+        python3 -IuB "$4/udp_source_exhaustion.py" "$2" --order "$3"
+    ' _ "$width" "$zl4" "$order" "$here" "$init_range" >>"$out" || rc=$?
+    echo "case width=$width order=$order exit=$rc" >&2
+    [[ $rc -eq 0 ]] || status=1
+  done
+done
+exit $status

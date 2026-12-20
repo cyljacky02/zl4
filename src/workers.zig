@@ -21,6 +21,10 @@ pub const Completion = struct {
     /// Any such worker also set the stop flag, so the others drained because
     /// of it and not because a signal asked.
     ring_unusable: u32 = 0,
+    /// Workers whose drain gave up waiting for final completions (#189): they
+    /// retained their backing like an unusable ring, and also set the stop
+    /// flag. The stop did not complete as asked.
+    unsettled: u32 = 0,
 };
 
 pub const Workers = struct {
@@ -242,7 +246,11 @@ pub const Workers = struct {
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
             // A worker that never became ready kept the default: it did not run.
-            if (t.end == .ring_unusable) completion.ring_unusable += 1;
+            switch (t.end) {
+                .drained => {},
+                .ring_unusable => completion.ring_unusable += 1,
+                .unsettled => completion.unsettled += 1,
+            }
             sys.closeFd(t.worker.wake_fd);
         }
         const allocator = self.allocator;
@@ -278,7 +286,7 @@ fn workerMain(t: *Workers.WorkerThread) void {
     w.recordTerminal(.worker_stopped);
     switch (t.end) {
         .drained => w.deinit(),
-        .ring_unusable => w.retainAfterRingFailure(),
+        .ring_unusable, .unsettled => w.retainAfterRingFailure(),
     }
 }
 
@@ -968,7 +976,7 @@ fn exhaustedDescriptorsPaceAcceptByTheTick() !void {
     } else return error.TestDescriptorOutOfRange;
     const loops_before = stats.loop_iterations.get();
     const start_ms = sys.nowMs();
-    _ = try sys.connectNow(client, owned.threads[0].worker.listeners[0].local);
+    _ = try sys.connectStream(client, owned.threads[0].worker.listeners[0].local);
     sys.sleepMs(200); // Twenty ticks out of descriptors.
     const loops = stats.loop_iterations.get() - loops_before;
     const elapsed = sys.nowMs() - start_ms;
@@ -1046,7 +1054,7 @@ fn wildcardListenerAnnouncesTheAddressReached() !void {
     const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, true, .{});
     var open = true;
     defer if (open) sys.closeFd(client);
-    _ = try sys.connectNow(client, reached);
+    _ = try sys.connectStream(client, reached);
 
     var pfd = [_]linux.pollfd{.{ .fd = backend, .events = linux.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 5_000));

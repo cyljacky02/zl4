@@ -113,6 +113,13 @@ pub const Stats = struct {
 
     udp_sessions_opened: Counter = .{},
     udp_sessions_active: Gauge = .{},
+    /// New UDP flows refused because this host had no local source for their
+    /// upstream socket: its connect found no free port in the automatic
+    /// range, or no usable source address. Each refused flow's datagram is
+    /// also in `udp_dropped`. The proxy's shortage, so neither
+    /// `connect_failed` nor the backend's passive health moves, and no
+    /// session is opened: the flow's next datagram asks again (#168).
+    udp_source_unavailable: Counter = .{},
     udp_packets_up: Counter = .{},
     udp_packets_down: Counter = .{},
     udp_dropped: Counter = .{},
@@ -266,12 +273,12 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 42 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 480 bytes, and the evidence-only slot-use
+    // 43 scalar counter/gauge fields plus the histogram's 18 counter words —
+    // this pad excluded — occupy 488 bytes, and the evidence-only slot-use
     // mask 8 more when compiled in. The count is by hand because the struct
     // cannot introspect itself mid-definition; the size tests below are the
     // guard against a missed update.
-    _pad: [(64 - ((60 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((61 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {

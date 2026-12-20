@@ -57,7 +57,7 @@ pub const Checker = struct {
                 linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
                 0,
             ) catch continue;
-            const done = sys.connectNow(fd, srv.check_addr) catch {
+            const done = sys.connectStream(fd, srv.check_addr) catch {
                 sys.closeFd(fd);
                 record(group, @intCast(i), false, l.health);
                 continue;

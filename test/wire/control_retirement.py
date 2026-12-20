@@ -1,0 +1,460 @@
+"""Process / Wire: a stopping worker retires its control operations (#189).
+
+Runs the real zl4 binary, unprivileged, in a private loopback-only network
+namespace (see control_retirement.sh). Every case is one fresh process. A seccomp user
+notification supervisor sits between zl4 and the kernel on io_uring_enter
+only: it lets every enter through until the case switches it, just before
+SIGTERM, to refuse or delay enters. That is an external process control, not
+a patched binary.
+
+Independent observations, none taken from zl4's own accounting:
+
+- exit status and TERM-to-exit time, with an external watchdog;
+- the kernel's socket table (/proc/net/udp) scanned the moment the process
+  has been reaped: a listener socket still present outlived the process that
+  claimed it had released it;
+- a plain replacement bind (no SO_REUSEPORT) on every listener port right
+  after exit, which fails with EADDRINUSE while the old socket exists, and a
+  plain replacement TCP listen on the TCP listener's port;
+- a UDP echo exchanged through the proxy before the stop (positive control);
+- the supervisor's own count of enters it refused or delayed during the stop
+  (pressure precondition), and the log line zl4 prints when its submission
+  queue refuses (`submission queue exhausted`), a second witness of it.
+
+Scanner controls run once per invocation: a socket the driver still holds
+must be seen by the scan and refuse the replacement bind (planted positive),
+and one it closed must not (negative).
+
+Cases (expected outcome in parentheses):
+
+  idle        one UDP and one TCP listener, no flows, no fault
+              (exit 0, nothing left at exit)
+  traffic     as idle, with one live UDP session at SIGTERM
+              (exit 0, nothing left at exit)
+  window      130 UDP listeners and a 128-entry queue; for 100 ms after the
+              switch the supervisor refuses every enter, so the drain's
+              listener cancels overflow the queue and the last are refused,
+              then the ring accepts again (exit 0 once the refused cancels
+              are retried, nothing left at exit)
+  refuse      as window, but from the switch on every enter that only
+              submits is refused for good, while enters that also wait pass
+              (exit 0 with nothing left, or the fail-stop: nonzero, named in
+              the log; never exit 0 with sockets left)
+  delay       every enter after the switch is held 30 ms: final completions
+              arrive late (exit 0, nothing left at exit)
+  withhold    every enter after the switch is refused: no final completion
+              can arrive (nonzero exit within the bound, with the fail-stop
+              named in the log; a status-0 exit is a false green)
+
+Output: one JSON row per run on stdout. Exit status 1 if any row violates its
+case's expectation, 2 if a precondition failed (the row is not evidence).
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import select
+import signal
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# seccomp user notification, io_uring_enter only
+# ---------------------------------------------------------------------------
+
+ARCH = {
+    'aarch64': (0xC00000B7, 277),  # AUDIT_ARCH_AARCH64, __NR_seccomp
+    'x86_64': (0xC000003E, 317),
+}
+NR_IO_URING_ENTER = 426
+SECCOMP_SET_MODE_FILTER = 1
+SECCOMP_FILTER_FLAG_NEW_LISTENER = 1 << 3
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_USER_NOTIF = 0x7FC00000
+SECCOMP_USER_NOTIF_FLAG_CONTINUE = 1
+NOTIF_SIZE = 80  # struct seccomp_notif
+RESP_SIZE = 24  # struct seccomp_notif_resp
+
+
+def _iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord('!') << 8) | nr
+
+
+IOCTL_RECV = _iowr(0, NOTIF_SIZE)
+IOCTL_SEND = _iowr(1, RESP_SIZE)
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def install_notify_filter():
+    """In the child, before exec: io_uring_enter goes to the supervisor."""
+    audit, nr_seccomp = ARCH[platform.machine()]
+    ins = [
+        (0x20, 0, 0, 4),  # ld arch
+        (0x15, 0, 3, audit),  # jeq audit ? next : allow
+        (0x20, 0, 0, 0),  # ld nr
+        (0x15, 0, 1, NR_IO_URING_ENTER),
+        (0x06, 0, 0, SECCOMP_RET_USER_NOTIF),
+        (0x06, 0, 0, SECCOMP_RET_ALLOW),
+    ]
+    raw = b''.join(struct.pack('=HBBI', *i) for i in ins)
+    filt = ctypes.create_string_buffer(raw)
+    prog = struct.pack('@HP', len(ins), ctypes.addressof(filt))
+    prog_buf = ctypes.create_string_buffer(prog)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        raise OSError(ctypes.get_errno(), 'prctl')
+    fd = libc.syscall(nr_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, prog_buf)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), 'seccomp')
+    return fd
+
+
+class Supervisor(threading.Thread):
+    """Answers zl4's io_uring_enter calls: pass, refuse or delay them."""
+
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.mode = 'pass'
+        self.delay_s = 0.0
+        self.lock = threading.Lock()
+        self.counts = {'passed': 0, 'refused': 0, 'delayed': 0, 'after_switch': 0}
+        self.done = False
+        self.until = 0.0
+
+    def switch(self, mode, delay_ms=0, window_ms=0):
+        with self.lock:
+            self.mode = mode
+            self.delay_s = delay_ms / 1000
+            self.until = time.monotonic() + window_ms / 1000
+
+    def run(self):
+        poller = select.poll()
+        poller.register(self.fd, select.POLLIN)
+        notif = ctypes.create_string_buffer(NOTIF_SIZE)
+        while not self.done:
+            events = poller.poll(50)
+            if not events:
+                continue
+            if any(ev & (select.POLLHUP | select.POLLERR) for _, ev in events) and not any(ev & select.POLLIN for _, ev in events):
+                return
+            ctypes.memset(notif, 0, NOTIF_SIZE)
+            if libc.ioctl(self.fd, ctypes.c_ulong(IOCTL_RECV), notif) != 0:
+                if ctypes.get_errno() in (4, 2):  # EINTR, ENOENT (caller gone)
+                    continue
+                return
+            nid, _pid, _flags, nr, _arch, _ip = struct.unpack_from('=QIIiIQ', notif.raw, 0)
+            args = struct.unpack_from('=6Q', notif.raw, 32)
+            with self.lock:
+                mode, delay = self.mode, self.delay_s
+                if mode == 'refuse_window' and time.monotonic() >= self.until:
+                    mode = 'pass'
+            to_submit, min_complete = args[1] & 0xFFFFFFFF, args[2] & 0xFFFFFFFF
+            refuse = mode in ('refuse_all', 'refuse_window') or (mode == 'refuse_submit' and min_complete == 0 and to_submit > 0)
+            if self.mode != 'pass':
+                self.counts['after_switch'] += 1
+            if refuse:
+                self.counts['refused'] += 1
+                resp = struct.pack('=QqiI', nid, 0, -11, 0)  # EAGAIN
+            else:
+                if mode == 'delay':
+                    self.counts['delayed'] += 1
+                    time.sleep(delay)
+                self.counts['passed'] += 1
+                resp = struct.pack('=QqiI', nid, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+            buf = ctypes.create_string_buffer(resp, RESP_SIZE)
+            libc.ioctl(self.fd, ctypes.c_ulong(IOCTL_SEND), buf)
+
+
+# ---------------------------------------------------------------------------
+# independent observers
+# ---------------------------------------------------------------------------
+
+def udp_sockets_on(ports):
+    """Inodes of UDP sockets in this namespace bound to any of `ports`."""
+    found = []
+    for table in ('/proc/net/udp', '/proc/net/udp6'):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for row in rows:
+            cols = row.split()
+            port = int(cols[1].rsplit(':', 1)[1], 16)
+            if port in ports:
+                found.append((port, int(cols[9])))
+    return found
+
+
+def replacement_bind_failures(ports, host='127.0.0.1'):
+    """Ports a plain replacement (no SO_REUSEPORT) cannot bind yet."""
+    failed = []
+    for port in sorted(ports):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind((host, port))
+        except OSError:
+            failed.append(port)
+        finally:
+            s.close()
+    return failed
+
+
+def tcp_bind_refused(port, host='127.0.0.1'):
+    """Whether a plain replacement cannot listen on the TCP port yet."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        s.listen(1)
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def scanner_controls(port):
+    """The observers must see a socket that exists and not one that does not."""
+    held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    held.bind(('127.0.0.1', port))
+    planted = bool(udp_sockets_on({port})) and replacement_bind_failures({port}) == [port]
+    held.close()
+    negative = not udp_sockets_on({port}) and replacement_bind_failures({port}) == []
+    return planted and negative
+
+
+# ---------------------------------------------------------------------------
+# one run
+# ---------------------------------------------------------------------------
+
+CASES = {
+    # name: (udp listeners, sq_entries, supervisor mode, traffic, expected end)
+    'idle': (1, 128, None, False, 'clean'),
+    'traffic': (1, 128, None, True, 'clean'),
+    'window': (130, 128, 'refuse_window', False, 'clean'),
+    'refuse': (130, 128, 'refuse_submit', False, 'clean_or_failstop'),
+    'delay': (1, 128, 'delay', False, 'clean'),
+    'withhold': (1, 128, 'refuse_all', False, 'failstop'),
+}
+
+UDP_BASE = 41000
+TCP_PORT = 40900
+BACKEND = 40990
+BOUND_S = 5.0  # external watchdog: TERM to exit
+
+
+def write_config(root, udp, sq):
+    lines = [
+        'workers 1', 'affinity off', 'buffers 64', 'buffer_size 4096', 'max_conns 128',
+        f'sq_entries {sq}', 'tick 20ms', 'drain_timeout 300ms', 'log info',
+        f'listen tcp 127.0.0.1:{TCP_PORT} {{', f'    server 127.0.0.1:{BACKEND}', '}',
+    ]
+    for i in range(udp):
+        lines += [f'listen udp 127.0.0.1:{UDP_BASE + i} {{', f'    server 127.0.0.1:{BACKEND}', '}']
+    path = Path(root) / 'zl4.conf'
+    path.write_text('\n'.join(lines) + '\n')
+    return path
+
+
+def launch(binary, cfg, log, notify):
+    """Fork, optionally install the notify filter, exec zl4. Returns (pid, fd)."""
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            parent_sock.close()
+            os.dup2(out, 1)
+            os.dup2(out, 2)
+            if notify:
+                fd = install_notify_filter()
+                socket.send_fds(child_sock, [b'n'], [fd])
+                os.close(fd)
+            child_sock.close()
+            os.execv(binary, [binary, '-c', str(cfg)])
+        except BaseException as e:  # noqa: BLE001 - child must never return
+            os.write(2, f'launcher: {e!r}\n'.encode())
+        os._exit(127)
+    os.close(out)
+    child_sock.close()
+    fd = None
+    if notify:
+        _, fds, _, _ = socket.recv_fds(parent_sock, 1, 1)
+        fd = fds[0]
+    parent_sock.close()
+    return pid, fd
+
+
+class Child:
+    """The launched zl4: reaped at most once, the instant it exits."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.pidfd = os.pidfd_open(pid)
+        self.status = None
+
+    def wait(self, timeout):
+        """Reap within `timeout` s. Returns (status or None, seconds)."""
+        start = time.monotonic()
+        if self.status is None:
+            ready, _, _ = select.select([self.pidfd], [], [], timeout)
+            if ready:
+                _, self.status = os.waitpid(self.pid, 0)
+        return self.status, time.monotonic() - start
+
+    def kill(self):
+        if self.status is None:
+            os.kill(self.pid, signal.SIGKILL)
+            _, self.status = os.waitpid(self.pid, 0)
+        os.close(self.pidfd)
+
+
+def run_case(binary, case, round_no):
+    udp, sq, mode, traffic, expect = CASES[case]
+    ports = {UDP_BASE + i for i in range(udp)}
+    row = {'case': case, 'round': round_no, 'udp_listeners': udp, 'sq_entries': sq, 'mode': mode}
+    backend = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    backend.bind(('127.0.0.1', BACKEND))
+    backend.settimeout(1)
+    with tempfile.TemporaryDirectory(prefix='zl4-189-') as root:
+        cfg = write_config(root, udp, sq)
+        log = Path(root) / 'log'
+        pid, fd = launch(binary, cfg, log, notify=mode is not None)
+        child = Child(pid)
+        sup = None
+        if fd is not None:
+            sup = Supervisor(fd)
+            sup.start()
+        try:
+            deadline = time.monotonic() + 10
+            while '1/1 workers running' not in log.read_text():
+                if time.monotonic() > deadline or child.wait(0)[0] is not None:
+                    row['precondition'] = 'not running: ' + log.read_text()[-400:]
+                    return row
+                time.sleep(0.005)
+            # Every listener armed: the kernel holds a socket for each port.
+            seen = {p for p, _ in udp_sockets_on(ports)}
+            row['listeners_seen_before'] = len(seen)
+            if seen != ports:
+                row['precondition'] = 'listeners missing before stop'
+                return row
+            if traffic:
+                client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                client.settimeout(1)
+                client.bind(('127.0.0.1', 0))
+                client.sendto(b'189-ping', ('127.0.0.1', UDP_BASE))
+                data, src = backend.recvfrom(2048)
+                backend.sendto(b'189-pong:' + data, src)
+                reply, via = client.recvfrom(2048)
+                row['echo_ok'] = reply == b'189-pong:189-ping' and via == ('127.0.0.1', UDP_BASE)
+                if not row['echo_ok']:
+                    row['precondition'] = 'echo through proxy failed'
+                    return row
+            time.sleep(0.1)  # several ticks with everything armed
+            if sup is not None:
+                sup.switch(mode, delay_ms=30, window_ms=100)
+            os.kill(pid, signal.SIGTERM)
+            status, took = child.wait(BOUND_S)
+            # Observed the instant the process is gone, before anything else.
+            left = udp_sockets_on(ports)
+            refused_bind = replacement_bind_failures(ports)
+            row['term_to_exit_ms'] = round(took * 1000, 1)
+            if status is None:
+                row['exit'] = 'watchdog'
+            elif os.WIFEXITED(status):
+                row['exit'] = os.WEXITSTATUS(status)
+            else:
+                row['exit'] = f'signal {os.WTERMSIG(status)}'
+            row['sockets_left_at_exit'] = len(left)
+            row['replacement_bind_refused'] = len(refused_bind)
+            # How long the leftovers lasted (diagnostic, not a pass condition).
+            t = time.monotonic()
+            while udp_sockets_on(ports) and time.monotonic() - t < 1:
+                time.sleep(0.0005)
+            row['leftover_gone_ms'] = round((time.monotonic() - t) * 1000, 2)
+            row['tcp_replacement_bind_refused'] = tcp_bind_refused(TCP_PORT)
+            text = log.read_text()
+            drain_at = text.find('draining')
+            row['log_draining'] = drain_at >= 0
+            row['log_sq_refusals'] = text.count('submission queue exhausted')
+            # Refusals while the stop was under way, not at startup.
+            row['log_sq_refusals_in_drain'] = text[max(drain_at, 0):].count('submission queue exhausted') if drain_at >= 0 else 0
+            row['log_fail_stop'] = [m for m in ('ring unusable', 'retaining worker memory', 'WorkerRingUnusable', 'WorkerUnsettled') if m in text]
+            row['log_tail'] = [l for l in text.splitlines() if 'worker 0' in l or 'fatal' in l][-4:]
+            if sup is not None:
+                sup.done = True
+                sup.join(1)
+                row['supervisor'] = dict(sup.counts)
+        finally:
+            child.kill()
+            if fd is not None:
+                os.close(fd)
+            backend.close()
+    # Pressure precondition: the fault must actually have been exercised.
+    if mode in ('refuse_submit', 'refuse_window') and (row['supervisor']['refused'] == 0 or row['log_sq_refusals_in_drain'] == 0):
+        row['precondition'] = 'no submission refused during the stop'
+    if mode == 'refuse_all' and row['supervisor']['refused'] == 0:
+        row['precondition'] = 'no enter refused during the stop'
+    if mode == 'delay' and row['supervisor']['delayed'] == 0:
+        row['precondition'] = 'no enter delayed during the stop'
+    if 'precondition' in row:
+        return row
+    clean = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
+             and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
+    # The documented fail-stop, said in the log, within the external bound.
+    failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < BOUND_S and bool(row['log_fail_stop'])
+    row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
+    row['ok'] = row['end'] in expect.split('_or_')
+    return row
+
+
+def identity(binary):
+    data = Path(binary).read_bytes()
+    out = os.popen(f'{binary} -V').read().strip()
+    return {
+        'binary_sha256': hashlib.sha256(data).hexdigest(),
+        'version': out,
+        'uname': ' '.join(os.uname()),
+        'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        'netns': os.readlink('/proc/self/ns/net'),
+        'uid': os.getuid(),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('binary')
+    ap.add_argument('--cases', default=','.join(CASES))
+    ap.add_argument('--rounds', type=int, default=5)
+    args = ap.parse_args()
+    if os.getuid() == 0 or [n for _, n in socket.if_nameindex()] != ['lo']:
+        raise SystemExit('run unprivileged in a private loopback-only namespace (control_retirement.sh)')
+    ident = identity(os.path.abspath(args.binary))
+    print(json.dumps({'identity': ident}), flush=True)
+    controls = scanner_controls(UDP_BASE + 999)
+    print(json.dumps({'scanner_controls_ok': controls}), flush=True)
+    if not controls:
+        return 2
+    bad = pre = 0
+    for r in range(args.rounds):
+        for case in args.cases.split(','):
+            row = run_case(os.path.abspath(args.binary), case, r)
+            row['binary_sha256'] = ident['binary_sha256']
+            print(json.dumps(row), flush=True)
+            if 'precondition' in row:
+                pre += 1
+            elif not row['ok']:
+                bad += 1
+    print(json.dumps({'summary': {'violations': bad, 'precondition_failures': pre}}), flush=True)
+    return 2 if pre else (1 if bad else 0)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
