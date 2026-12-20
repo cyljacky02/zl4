@@ -3,8 +3,9 @@
 Issue #182 (G2.15 of #167). Branch `cyljacky02/issue-182-hierarchical-admission`,
 cut from local integration `ac4757f` (#181 declarations, #188 accounting, #172
 transactional replacement, #183 FIFO turns, #186 identity). The product change
-is `a044328`; later commits change only tests and documentation. Final tree
-`de08aec`.
+is `a044328`; later commits change only tests and documentation. The tree
+recorded below is `de08aec`. The branch then merged integration `0fac93e` as
+`f7cbd2e` and was retested (see "After merging the latest integration").
 
 ## What changed
 
@@ -183,6 +184,44 @@ New supporting tests:
   stays charged until each send's own completion and its close, after which the
   refused client is admitted.
 - `metrics.zig`: the series are bounded and absent when no cell is enforced.
+
+## After merging the latest integration (`f7cbd2e`)
+
+While this work was in progress, local integration moved from `ac4757f` to
+`0fac93e`. That brought #170: health clock correctness, and an intentionally RED
+#170 honesty test commit. `f7cbd2e` merges it. The conflicts were the
+`Registry.bodyBytes` sizing, which keeps both the #182 budget series and #170's
+per-listener health series, and `.gitattributes`, where both sets of entries are
+kept. `src/budget.zig` and `src/udp.zig` merged without a conflict. Binaries:
+z156-floor `ccb3544e…eb108`, z149-next `b7d2aa75…c4c65`. Both guests have the
+same kernels and boots as above. `session5.log` and `merged-f7cbd2e/` hold the
+records.
+
+- **#182 lane:** all 10 requirement rows pass on both guests. The best-effort
+  counterexamples fail as before, and the controls pass.
+- **Continued pressure** (`merged-f7cbd2e/stream.jsonl`): `isolate2`, `reserve`
+  and `up` pass on both guests. The 2-worker stream row passes on z156-floor.
+  On z149-next it failed the driver's old equality check: the cell held 72, not
+  80. Each listener's peak was 32 and the cell's 40, so one worker held flows
+  from only one listener and stopped at that listener's cap, which is correct
+  hierarchical behaviour. The driver (`ff4f586`) now requires, with several
+  workers, that the aggregate not exceed the budget and that the cell cap bind on
+  some worker. Rerun under that rule (`merged-f7cbd2e/w2.jsonl`), 2 stream and 2
+  static 2-worker rows pass on each guest. The failed row is kept.
+- **Unit suite:**
+  - The merged tree fails only #170's RED health tests, which the integration
+    tip also fails. A control run of the suite on `0fac93e` alone is in
+    `integ-0fac93e/failed.txt`.
+  - The failing set is #170's three or four `health.test.*` "late look" tests.
+    `a handshake completed in time is a pass however late this thread looks` is
+    flaky in both trees: it failed on integration but not on the merge on
+    z149-next, and the other way round on z156-floor.
+  - Every #182, plan, worker, udp and metrics test passes. Summary lines: 1572 of
+    1689 on z156-floor (98 skipped, 19 failed, all #170 health) and 1579 of 1689
+    on z149-next (92 skipped, 18 failed).
+- **Regression suites:** fmt clean. All exit 0: #181 `cell_wire` (24/24), #174,
+  #176, #188 (refusals and all 8 accounting cases), #168 small, the #172 pinned
+  mode and the three #183 credit rows.
 
 ## Gaps and limits
 

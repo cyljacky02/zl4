@@ -1,0 +1,31 @@
+== unit 14:23:41
+unit exit=1
+Build Summary: 28/35 steps succeeded (6 failed); 1572/1689 tests passed (98 skipped, 19 failed)
+== fmt
+fmt exit=0
+== cell_wire (#181)
+exit=0
+24 / 24 pass; []
+== plan_wire (#174)
+exit=0
+== staged_start (#176)
+exit=0
+== udp_local_refusals (#188)
+exit=0
+udp_accounting cohort exit=0
+udp_accounting fail_up exit=0
+udp_accounting fail_down exit=0
+udp_accounting unreachable exit=0
+udp_accounting delayed exit=0
+udp_accounting local_connect exit=0
+udp_accounting kernel exit=0
+udp_accounting unknown exit=0
+== udp_source_exhaustion (#168)
+exit=0
+== udp_move_transactional (#172, pinned)
+exit=0
+== credit (#183)
+credit credit --burst stop exit=0
+credit fair --waiters 8 --first short exit=0
+credit zero --window 1.1 exit=0
+done 14:27:09
