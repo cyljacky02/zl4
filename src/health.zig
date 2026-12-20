@@ -195,7 +195,7 @@ fn connectRefusal(e: linux.E) Outcome {
 /// A connect that completed with an error. A buffer shortage reported here
 /// is still this host's; anything else came from the path to the backend.
 fn completionRefusal(so_error: i32) Outcome {
-    const e: linux.E = @enumFromInt(@as(u16, @intCast(@max(so_error, 0))));
+    const e: linux.E = @fromBackingInt(@as(u16, @intCast(@max(so_error, 0))));
     return switch (e) {
         .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
         else => .fail,
@@ -209,9 +209,9 @@ fn record(group: *upstream.Group, i: u16, outcome: Outcome, h: config.Health) vo
         const ev = &group.evidence[i];
         switch (outcome) {
             .unknown => |why| {
-                _ = ev.unissued[@intFromEnum(why) - 1].fetchAdd(1, .monotonic);
+                _ = ev.unissued[@backingInt(why) - 1].fetchAdd(1, .monotonic);
                 const prev = ev.unavailableReason();
-                ev.unavailable.store(@intFromEnum(why), .monotonic);
+                ev.unavailable.store(@backingInt(why), .monotonic);
                 if (prev != why) {
                     const result = ev.lastResult();
                     const age = sys.nowMs() -| ev.result_ms.load(.monotonic);
@@ -226,8 +226,8 @@ fn record(group: *upstream.Group, i: u16, outcome: Outcome, h: config.Health) vo
                 const result: upstream.Result = if (outcome == .pass) .pass else .fail;
                 _ = (if (result == .pass) &ev.passes else &ev.fails).fetchAdd(1, .monotonic);
                 ev.result_ms.store(sys.nowMs(), .monotonic);
-                ev.result.store(@intFromEnum(result), .release);
-                ev.unavailable.store(@intFromEnum(Unissued.none), .monotonic);
+                ev.result.store(@backingInt(result), .release);
+                ev.unavailable.store(@backingInt(Unissued.none), .monotonic);
                 if (ev.stale_logged) {
                     ev.stale_logged = false;
                     sys.info("backend {s} health evidence is fresh again: {s}", .{ group.servers[i].addr.str(&buf), @tagName(result) });

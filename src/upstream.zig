@@ -64,11 +64,11 @@ pub const Result = enum(u8) { none, pass, fail };
 /// What the health checker last learnt about one backend, and when. Written
 /// by the health thread only; read by the stats thread.
 pub const Evidence = struct {
-    result: std.atomic.Value(u8) = .init(@intFromEnum(Result.none)),
+    result: std.atomic.Value(u8) = .init(@backingInt(Result.none)),
     /// `sys.nowMs()` of the last real result. Only a real result moves it.
     result_ms: std.atomic.Value(u64) = .init(0),
     /// Why the latest attempt was not issued, `.none` if it was.
-    unavailable: std.atomic.Value(u8) = .init(@intFromEnum(Unissued.none)),
+    unavailable: std.atomic.Value(u8) = .init(@backingInt(Unissued.none)),
     /// Set by the health thread when the result outlives the freshness bound
     /// and it has said so in the log; cleared by the next real result.
     stale_logged: bool = false,
@@ -77,11 +77,11 @@ pub const Evidence = struct {
     unissued: [Unissued.reasons.len]std.atomic.Value(u64) = @splat(.init(0)),
 
     pub fn lastResult(self: *const Evidence) Result {
-        return @enumFromInt(self.result.load(.acquire));
+        return @fromBackingInt(@intCast(self.result.load(.acquire)));
     }
 
     pub fn unavailableReason(self: *const Evidence) Unissued {
-        return @enumFromInt(self.unavailable.load(.monotonic));
+        return @fromBackingInt(@intCast(self.unavailable.load(.monotonic)));
     }
 
     pub fn unknowns(self: *const Evidence) u64 {
