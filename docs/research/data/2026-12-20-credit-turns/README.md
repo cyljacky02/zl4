@@ -1,5 +1,10 @@
 # #183: returned credit gives parked receives a turn (Process / Wire)
 
+**Follow-up:** [bounded bulk turns](bounded/README.md) covers the unbounded
+headroom wake left in these first builds, including the oversized-queue RED,
+repeated matrix and 40-listener zero-credit recovery. This page retains the
+original revisions and results.
+
 Issue #183 (G2.16 of #167). One Debian 13 arm64 guest, `z156-floor`, kernel
 `6.12.115+deb13.1-cloud-arm64`, boot `7d8c4f7b-e26b-4c53-a16b-7c985cfe129b`,
 Python 3.13.5, Zig 0.17.0, native release builds made in the guest. Identity

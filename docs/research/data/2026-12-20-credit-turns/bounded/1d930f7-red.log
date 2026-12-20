@@ -1,0 +1,31 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+uid=501(bread) gid=1000(bread) groups=1000(bread)
+Sun Dec 20 09:32:49 UTC 2026
+net:[4026532345]
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+0.17.0
+5165c9a2d17938a8173839b3adf81d025b558d38d9e9711237a6fa5b8d8bb3f7  /home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/zig
+425113a2fc3c7759e7bcbfa2b5e6c45adbf6812baafaaeedefab800ee263d843  src/worker.zig
+d0ec19924f7114fae453874c4cac388b5f4aeff19cb3322e4ce4218bb20e6984  src/rearm.zig
+c158778c90f2a989914b68ad2059da181cc6f05a63354e8ada43a3765e93405e  src/udp.zig
++ case $1 in
++ /home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/zig test -j1 --dep build_options -Mroot=src/main.zig -Mbuild_options=/home/bread.guest/z167-lab/183-bulk.v0SoYxUW/options.zig --test-filter 'bulk credit batches'
+1/1 worker.test.bulk credit batches at most 32 parked receives per lap and continues oldest first...expected .NOP, found .RECV
+worker submission child: TestExpectedEqual
+expected 0, found 1
+FAIL (TestExpectedEqual)
+/home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/lib/std/testing.zig:93:17: 0x119a467 in expectEqualInner__func_975 (root)
+                return error.TestExpectedEqual;
+                ^
+/home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/lib/std/testing.zig:57:5: 0x119a933 in expectEqual (root)
+    return expectEqualInner(T, expected, actual);
+    ^
+/home/bread.guest/z167-lab/183-bulk.v0SoYxUW/1d930f7/src/worker.zig:2905:9: 0x119a973 in inChild__func_961 (root)
+        try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
+        ^
+/home/bread.guest/z167-lab/183-bulk.v0SoYxUW/1d930f7/src/worker.zig:3592:5: 0x119a9df in test.bulk credit batches at most 32 parked receives per lap and continues oldest first (root)
+    try Fixture.inChild(.{ .proto = .udp, .sq_entries = 64, .sessions = 41 }, boundedBulkTurns);
+    ^
+0 passed; 0 skipped; 1 failed.
+error: the following test command failed with exit code 1:
+.zig-cache/o/c9d01a0b32898318cf75f28e061a412b/root --seed=0x138b660a
