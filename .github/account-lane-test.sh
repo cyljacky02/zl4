@@ -295,6 +295,15 @@ EOF
       ;;
     allowance-on-wrong-line) diagnostic='neither build-disabled nor allowed' ;;
     unrecognised-result) diagnostic='no recognised result' ;;
+    # A suite that exits 0 after reporting FAIL or LEAK: the build summary
+    # and the replay agree on every count, and the stand-in's status is 0,
+    # so only the per-test result can fail the lane (#192).
+    zero-exit-fail)
+      errors='::error::failed on 6.12.115: sys.test.dynamic napi (test)'
+      ;;
+    zero-exit-leak)
+      errors='::error::leaked on 6.12.115: sys.test.dynamic napi (test-zc-slots-8)'
+      ;;
   esac
   if [ "$name" = runner-clean ]; then
     verdict='Run directly: 8 tests, 1 skips; 1 build-disabled, 0 allowed for this kernel line.'
@@ -455,6 +464,8 @@ base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ ru
 base_log | sed '0,/dynamic napi...OK/s//dynamic napi...SKIP/' | case_ unexpected-skip 1 6.12.115
 base_log | sed 's/dynamic napi...OK/dynamic napi...SKIP/' | case_ shared-unexpected-skip 1 6.12.115
 base_log | case_ allowance-on-wrong-line 1 6.18.60
+base_log | sed '0,/dynamic napi...OK/s//dynamic napi...FAIL (TestUnexpectedResult)/' | case_ zero-exit-fail 1 6.12.115
+base_log | awk '/^== test-zc/ { z = 1 } z && /dynamic napi\.\.\.OK/ { sub(/OK$/, "LEAK") } { print }' | case_ zero-exit-leak 1 6.12.115
 base_log | sed 's/static napi (6.13)...SKIP/static napi (6.13)...OK/' | case_ stale-allowance 1 6.12.115
 base_log | sed '0,/evidence only...SKIP/s//evidence only...OK/' | case_ build-disabled-missing 1 6.12.115
 base_log | sed 's/^OK$/the test printed this too/' | case_ unrecognised-result 1 6.12.115
