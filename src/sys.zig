@@ -658,14 +658,40 @@ pub fn listenFd(fd: fd_t, backlog: u32) Error!void {
     return check("listen", linux.listen(fd, backlog));
 }
 
-/// Non-blocking connect; `false` means the connect is still in flight.
-pub fn connectNow(fd: fd_t, addr: Addr) Error!bool {
+/// Non-blocking connect of a stream socket; `false` means the connect is
+/// still in flight, and its outcome comes later (POLLOUT, SO_ERROR).
+/// Datagram sockets use `connectDatagram`: they have no connect in flight.
+pub fn connectStream(fd: fd_t, addr: Addr) Error!bool {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
     const rc = linux.connect(fd, @ptrCast(&ss), len);
     return switch (linux.errno(rc)) {
         .SUCCESS => true,
         .INPROGRESS, .AGAIN => false,
+        else => fail("connect", rc),
+    };
+}
+
+pub const DatagramConnectError = error{
+    /// The kernel had no local source for the socket: no free port in the
+    /// automatic range (EAGAIN from the implicit bind) or no usable source
+    /// address (EADDRNOTAVAIL). A local shortage, not the peer's failure.
+    SourceUnavailable,
+} || Error;
+
+/// Connect a datagram socket. It completes in the call or not at all: a
+/// datagram socket has no connect in flight, so the EAGAIN that a stream
+/// connect could read as pending is a refusal here. The socket is usable for
+/// `send` and filters its receives to `addr` only when this returns.
+/// `SourceUnavailable` is not logged: it is counted by the caller, and can
+/// recur once per datagram while the shortage lasts.
+pub fn connectDatagram(fd: fd_t, addr: Addr) DatagramConnectError!void {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const rc = linux.connect(fd, @ptrCast(&ss), len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AGAIN, .ADDRNOTAVAIL => error.SourceUnavailable,
         else => fail("connect", rc),
     };
 }
