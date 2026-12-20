@@ -41,7 +41,9 @@ it. Binaries differ per guest (target is the native kernel).
   recorded.
 - `udp` (#162 candidate only): `health_send`, A answers, B silent, every
   automatic UDP port bound by the harness (precondition: autobind EAGAIN),
-  then rise, fall, fail-open, recovery against the named peers.
+  then rise, fall, fail-open, recovery against the named peers. The
+  candidate is not merged; its source is kept as a patch on published
+  `91636a3` in [`native-udp-162/`](native-udp-162/README.md).
 
 The freshness bound is `2 x health_interval + health_timeout` (600 ms
 here). Stale is reported, never acted on.
