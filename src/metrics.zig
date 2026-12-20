@@ -101,6 +101,8 @@ pub const UdpMoveRefusal = enum {
     source,
     connect,
     cell_flows,
+    /// A move trigger would exceed a prequeue send budget.
+    budget,
     /// Every buffer was held in userspace: the replacement's return receive
     /// would park instead of being armed.
     buffers,
@@ -112,7 +114,7 @@ pub const UdpMoveRefusal = enum {
     /// `buffers` or `submission`.
     pub fn flow(self: UdpMoveRefusal) UdpRefusal {
         return switch (self) {
-            .buffers, .submission => unreachable,
+            .buffers, .submission, .budget => unreachable,
             inline else => |r| @field(UdpRefusal, @tagName(r)),
         };
     }

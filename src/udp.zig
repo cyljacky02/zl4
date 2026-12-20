@@ -394,10 +394,20 @@ inline fn charge(w: *Worker, lid: u16, buffer: bool, bytes: u32) void {
 /// One move is counted once in `udp_moves_attempted` and in exactly one of
 /// `udp_sessions_moved` (committed), `udp_moves_deferred` and
 /// `udp_moves_failed`.
-pub fn replaceSession(w: *Worker, old: u32) Refusal!u32 {
+pub fn replaceSession(w: *Worker, old: u32, trigger_bytes: u32) (Refusal || error{Budget})!u32 {
     const s = w.sessions.at(old);
     std.debug.assert(s.state == .open);
     w.stats.udp_moves_attempted.inc();
+    // The trigger is part of admission. This issuer has exclusive use of
+    // the ledger through the immediate send, just as for ensureSqRoom.
+    // No credit is charged until queueing succeeds. On Budget the caller
+    // must reject this datagram once as .budget, not also as .move.
+    _ = trigger_bytes;
+    if (overBudget(w, s.lid, s.inflight, true)) {
+        w.stats.udp_moves_deferred.inc();
+        w.stats.udp_moves_refused.inc(.budget);
+        return error.Budget;
+    }
     const si = admitSession(w, s.lid, s.key, &s.from, old) catch |e| {
         switch (e) {
             error.Deferred => w.stats.udp_moves_deferred.inc(),
@@ -1473,7 +1483,7 @@ fn replacementCommits(r: *Relay) !void {
     const old = lookup(&r.w, 0, key, &.{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(old).backend);
 
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expect(si != old);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
@@ -1541,7 +1551,7 @@ fn moveWithSendUnsettled(r: *Relay) !void {
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(old).inflight);
     try std.testing.expectEqual(@as(i64, 1), up.pending.get());
 
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expect(si != old);
     try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(si).inflight);
     try r.settle();
@@ -1634,7 +1644,7 @@ fn fullTableDefersMove(r: *Relay) !void {
 
     const before = try Binding.of(r, key);
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_moves_attempted.get());
@@ -1659,7 +1669,7 @@ fn fullTableDefersMove(r: *Relay) !void {
     closeSession(&r.w, other);
     try r.settle();
     try std.testing.expectEqual(@as(u32, 3), r.w.sessions.live);
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
     try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_attempted.get());
@@ -1686,7 +1696,7 @@ fn noDescriptorDefersMove(r: *Relay) !void {
     const fd_free = try lowestFreeFd();
     const tight: linux.rlimit = .{ .cur = @intCast(fd_free), .max = limit.max };
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &limit)));
 
     try std.testing.expectEqual(before, try Binding.of(r, key));
@@ -1699,7 +1709,7 @@ fn noDescriptorDefersMove(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), r.stats.connect_failed.get());
     try std.testing.expectEqual(@as(u32, 0), r.states[1].consec_fail.load(.monotonic));
 
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(si).backend);
     try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_attempted.get());
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
@@ -1717,14 +1727,14 @@ fn noBackendFailsMove(r: *Relay) !void {
     _ = try r.open(); // one backend: nowhere else to go
     const key = try sys.localAddr(r.client);
     const before = try Binding.of(r, key);
-    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
 
     try r.twoBackends();
     r.group.setUp(0, false);
     r.group.setUp(1, false);
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Failed, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
@@ -1769,7 +1779,7 @@ fn ringRefusalDefersMove(r: *Relay) !void {
     } else |_| {}
 
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, old));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, old, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
@@ -1780,7 +1790,7 @@ fn ringRefusalDefersMove(r: *Relay) !void {
 
     if (linux.errno(linux.io_uring_register(r.w.ring.fd, .REGISTER_ENABLE_RINGS, null, 0)) != .SUCCESS)
         return error.Unexpected;
-    const si = try replaceSession(&r.w, old);
+    const si = try replaceSession(&r.w, old, 0);
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
 
@@ -1833,7 +1843,7 @@ fn noBufferDefersMove(r: *Relay) !void {
 
     const exhausted = r.stats.buf_exhausted.get();
     const fd_free = try lowestFreeFd();
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
     try std.testing.expectEqual(exhausted + 1, r.stats.buf_exhausted.get());
@@ -1847,7 +1857,7 @@ fn noBufferDefersMove(r: *Relay) !void {
     r.w.br.release(bids[0]);
     try std.testing.expectEqual(@as(u32, 1), r.w.br.available());
     try std.testing.expectEqual(rearm.State.short_of_buffers, r.w.listeners[0].arm.state);
-    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si));
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
     try std.testing.expectEqual(before, try Binding.of(r, key));
     try std.testing.expect(r.w.sessions.at(before.si).arm.inFlight());
     try std.testing.expectEqual(fd_free, try lowestFreeFd());
@@ -1859,7 +1869,7 @@ fn noBufferDefersMove(r: *Relay) !void {
     for (bids[1..]) |bid| r.w.br.release(bid);
     r.w.publishBuffers();
     try std.testing.expect(r.w.listeners[0].arm.inFlight());
-    const si = try replaceSession(&r.w, before.si);
+    const si = try replaceSession(&r.w, before.si, 0);
     try std.testing.expect(r.w.sessions.at(si).arm.inFlight());
     try std.testing.expectEqual(@as(?u32, si), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
