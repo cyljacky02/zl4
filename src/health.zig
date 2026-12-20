@@ -160,6 +160,8 @@ const Sweep = struct {
             self.startDue(now);
             const wake = self.nextWake(now);
             const rc = linux.poll(&self.fds, @intCast(self.n), @intCast(wake -| now));
+            // A stop that arrived while polling: nothing it saw is a result.
+            if (stop.load(.acquire)) break;
             now = sys.nowMs();
             switch (linux.errno(rc)) {
                 .SUCCESS => self.settle(now),
@@ -333,14 +335,15 @@ const Sweep = struct {
         var k = self.n;
         while (k > 0) {
             k -= 1;
+            if (self.shared.stop.load(.acquire)) return;
             const p = self.fds[k];
+            const expired = now >= self.probes[k].deadline_ms;
             const outcome: Outcome = if (p.revents != 0) blk: {
                 const so_error = sys.sockError(p.fd);
-                break :blk if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
-                    .pass
-                else
-                    completionRefusal(so_error);
-            } else if (now >= self.probes[k].deadline_ms) .fail else continue;
+                if ((p.revents & (POLLERR | POLLHUP)) == 0 and so_error == 0)
+                    break :blk if (expired) .fail else .pass;
+                break :blk completionRefusal(so_error);
+            } else if (expired) .fail else continue;
             const t = &self.targets[self.probes[k].target];
             self.remove(k);
             self.recordTarget(t, outcome);
