@@ -358,6 +358,11 @@ with the signal blocked in every other thread so only one observes it):
    A worker still waiting `drain_timeout` + 2 s after the stop began gives
    up: it keeps its memory, and the process exits 1 (`fatal:
    WorkerUnsettled`) instead of reporting a clean stop (#189).
+   This grace is worker-local: the worker checks it only when it observes
+   the stop and returns from its own system calls. A worker blocked inside
+   one never reaches it, so it does not bound how long the process takes to
+   stop; a process-wide bound is #191. The 2 s value is a candidate awaiting
+   owner review, not a settled policy.
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
