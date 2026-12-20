@@ -74,16 +74,42 @@ pub const UdpRefusals = struct {
 /// further by UdpRefusal, not counted again as separate losses.
 pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission };
 
+pub const UdpFailure = enum { message_size, local_resource, interrupted, socket, short };
+pub const UdpReceiveError = enum { buffers, interrupted, refused, socket };
+
+fn Reasons(comptime Reason: type) type {
+    return struct {
+        const labels = std.enums.values(Reason);
+        counts: [labels.len]Counter = @splat(.{}),
+
+        pub inline fn inc(self: *@This(), reason: Reason) void {
+            self.counts[@backingInt(reason)].inc();
+        }
+    };
+}
+
 pub const UdpWork = struct {
     received: Counter = .{},
-    rejected: [std.enums.values(UdpRejection).len]Counter = @splat(.{}),
+    rejected: Reasons(UdpRejection) = .{},
     // No pre-queue waiters in the current relay: it sheds on refusal.
     deferred: Gauge = .{},
     pending: Gauge = .{},
     local_completed: Counter = .{},
 
-    pub inline fn reject(self: *UdpWork, reason: UdpRejection) void {
-        self.rejected[@backingInt(reason)].inc();
+    failed: Reasons(UdpFailure) = .{},
+    cancelled: Counter = .{},
+    // Negative receive completions do not identify lost datagrams.
+    receive_cancelled: Counter = .{},
+    receive_errors: Reasons(UdpReceiveError) = .{},
+
+    pub fn receiveError(self: *UdpWork, err: linux.E) void {
+        self.receive_errors.inc(switch (err) {
+            .CANCELED => return self.receive_cancelled.inc(),
+            .NOBUFS => .buffers,
+            .INTR => .interrupted,
+            .CONNREFUSED => .refused,
+            else => .socket,
+        });
     }
 };
 
@@ -497,9 +523,9 @@ fn emitUdpWork(reg: *const Registry, out: *ZcSendSizeOutput) bool {
                 for (reg.workers) |*w| total += @field(w.udp(dir), name).get();
                 if (!out.line("zl4_udp_{s}{{direction=\"{s}\"}} {d}", .{ name, @tagName(dir), total })) return false;
             } else {
-                for (std.enums.values(UdpRejection), 0..) |reason, i| {
+                for (T.labels, 0..) |reason, i| {
                     var total: u128 = 0;
-                    for (reg.workers) |*w| total += @field(w.udp(dir), name)[i].get();
+                    for (reg.workers) |*w| total += @field(w.udp(dir), name).counts[i].get();
                     if (!out.line("zl4_udp_{s}{{direction=\"{s}\",reason=\"{s}\"}} {d}", .{ name, @tagName(dir), @tagName(reason), total })) return false;
                 }
             }
@@ -685,7 +711,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 768) @compileError("Stats is no longer twelve cache lines");
+        if (@sizeOf(Stats) != 896) @compileError("Stats is no longer fourteen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
@@ -779,16 +805,17 @@ test "final counters log reaches the last registry series" {
     workers[1].recordZcSend(.no_slot, 128 * 1024);
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
 
-    var fds: [2]sys.fd_t = undefined;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
-    defer _ = linux.close(fds[0]);
-    logFinalCountersTo(&reg, fds[1]);
-    _ = linux.close(fds[1]);
+    // A full ledger can exceed an 8 KiB pipe before this thread reads it.
+    const rc_fd = linux.memfd_create("zl4-final", 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc_fd));
+    const fd: sys.fd_t = @intCast(rc_fd);
+    defer _ = linux.close(fd);
+    logFinalCountersTo(&reg, fd);
 
     var got: [16 * 1024]u8 = undefined;
     var n: usize = 0;
     while (n < got.len) {
-        const rc = linux.read(fds[0], got[n..].ptr, got.len - n);
+        const rc = linux.pread(fd, got[n..].ptr, got.len - n, @intCast(n));
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
         if (rc == 0) break;
         n += rc;

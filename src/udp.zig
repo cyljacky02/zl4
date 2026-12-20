@@ -60,7 +60,7 @@ pub fn replyRoom(buffer_size: u32) u32 {
 /// `udp_oversized` by itself, because the remedy differs: a larger
 /// `buffer_size`, not less load.
 fn reject(w: *Worker, direction: metrics.UdpDirection, bid: u16, reason: metrics.UdpRejection) void {
-    w.stats.udp(direction).reject(reason);
+    w.stats.udp(direction).rejected.inc(reason);
     if (reason == .oversized) w.stats.udp_oversized.inc();
     w.stats.udp_dropped.inc();
     if (bid != NILB) dropBuffer(w, bid);
@@ -198,6 +198,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     defer if (!more) w.receiveEnded(Worker.listenerArm(lid), wrk.outOfBuffers(cqe));
 
     if (cqe.res <= 0) {
+        if (cqe.res < 0) w.stats.udp(.up).receiveError(cqe.err());
         if (cqe.res < 0) switch (cqe.err()) {
             .NOBUFS, .CANCELED, .INTR => {},
             else => w.stats.io_errors.inc(),
@@ -435,6 +436,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         }
         reply(w, si, NILB, 0);
     } else {
+        w.stats.udp(.down).receiveError(cqe.err());
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
@@ -464,15 +466,27 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
     work.pending.add(-1);
-    if (cqe.res == expected) work.local_completed.inc();
-    if (cqe.res < 0) {
-        switch (cqe.err()) {
-            .CANCELED => {},
-            // A datagram lost to a signal is a shed datagram like any
-            // other: UDP's honest answer is to count it, not retry (#30).
-            .INTR => w.stats.udp_dropped.inc(),
-            else => w.stats.io_errors.inc(),
-        }
+    // A UDP SEND is a single-shot operation. Only this target completion
+    // settles the datagram, never a cancel request or a receive error.
+    if (cqe.res == expected) return work.local_completed.inc();
+    if (cqe.res >= 0) {
+        w.stats.io_errors.inc();
+        return work.failed.inc(.short);
+    }
+    switch (cqe.err()) {
+        .CANCELED => work.cancelled.inc(),
+        .INTR => {
+            w.stats.udp_dropped.inc(); // legacy overlap (#30), never retried
+            work.failed.inc(.interrupted);
+        },
+        else => |err| {
+            w.stats.io_errors.inc();
+            work.failed.inc(switch (err) {
+                .MSGSIZE => .message_size,
+                .NOBUFS, .NOMEM, .AGAIN, .MFILE, .NFILE, .ADDRNOTAVAIL => .local_resource,
+                else => .socket,
+            });
+        },
     }
 }
 
