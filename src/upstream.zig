@@ -34,7 +34,6 @@ pub const Group = struct {
     servers: []const cfg.Server,
     state: []ServerState,
     balance: cfg.Balance,
-    health: cfg.Health,
     /// Bumped whenever the healthy set changes; workers watch it.
     version: std.atomic.Value(u32) = .init(1),
     /// Passive-failure threshold before ejecting a backend (0 = never).
@@ -296,7 +295,6 @@ fn testGroup(n: usize, balance: cfg.Balance, buf_s: []cfg.Server, buf_st: []Serv
         .servers = buf_s[0..n],
         .state = buf_st[0..n],
         .balance = balance,
-        .health = .{},
     };
 }
 
