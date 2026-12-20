@@ -13,8 +13,12 @@ datagram.
 | `udp_reply_identity_reference.py` | A second, independent relay (Python, `IP_PKTINFO`/`IPV6_PKTINFO`) that the gate must pass. `--plant NAME` injects one defect. Not a product. |
 | `udp_reply_identity_selftest.py WORKDIR` | The gate's own controls: the clean relay must pass; each of seven plants must fail for its stated reason. |
 
-Lab scripts (prepare sources, build `-j2` in a guest, run the matrix, summarise)
-and the first runs: `docs/research/data/2026-12-20-issue186-wire-gate/`.
+Lab scripts and the original counterexamples: `docs/research/data/2026-12-20-issue186-wire-gate/`.
+The [integrated candidate record](../../docs/research/data/2026-12-20-issue186-wire-gate/candidate/README.md)
+includes `-j1` reproduction commands for the unchanged gate plus
+`udp_blocked.py` (blocked return, relief, session expiry, TERM and actual file
+flags) and `udp_pktinfo_required.py` (mandatory option refusals). These
+supplements do not change the original gate or count towards its 715 checks.
 
 ## What it checks
 
