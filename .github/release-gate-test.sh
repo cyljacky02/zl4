@@ -198,6 +198,35 @@ historical() {
 }
 historical
 
+# The live receipt of #192, captured from a guest, is historical here: the
+# binary that made it is not in the repository. However it is recounted, it
+# cannot qualify another binary, even of its own revision; and the genuine
+# negative outcome captured with it stays a failure of its product cases.
+live="$here/../docs/research/data/2026-12-20-release-gate"
+live_rev=ad7362ad4833714fa026d8434e8de3ffe1858e09
+live_sha=31e3a39d5b4699f8ef536cb57a37d6a679d16632afff369959bd97521d459b4c
+captured() { # name, evidence, then the lines the output must hold exactly
+  local name=$1 evidence=$2 root="$work/$1" got=0 problem=''
+  shift 2
+  mkdir -p "$root"
+  candidate "$root/zl4" b7 another-build
+  python3 "$here/release-gate.py" "$live/lab-6.12.115.tsv" "$root/zl4" "$live_rev" "$version" "$evidence" \
+    > "$root/out.txt" 2>&1 || got=$?
+  [ "$got" = 1 ] || problem="exit $got, wanted 1"
+  if [ "$(grep '^::error::' "$root/out.txt" | grep -v 'not the candidate' || true)" != "$(printf '%s\n' "$@" | sed '/^$/d')" ]; then
+    problem="$problem ::error:: lines other than the candidate's are not exactly: $*"
+  fi
+  [ "$(grep -c "ran binary [0-9a-f]*, not the candidate" "$root/out.txt")" = "$(ls "$evidence"/6.12.115/*.log | wc -l)" ] \
+    || problem="$problem not every attempt rejected for its binary"
+  report "$name" "$problem" "$root/out.txt"
+}
+captured captured-live-receipt "$live/live/evidence" ''
+captured captured-defective-binary "$live/live/neg-mutant" \
+  '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS' \
+  '::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS'
+grep -q "binary-sha256 $live_sha" "$live/live/evidence/6.12.115/udp.exact-recipient.1.log" \
+  || { echo "FAIL captured-live-receipt: the receipt does not name $live_sha"; echo captured-identity >> "$failed"; }
+
 if [ "${RELEASE_GATE_TEST_CANARY-}" = 1 ]; then
   case_ canary 0 '' 'rm "$lane/udp.exact-recipient.1.log"; seal "$lane"'
 fi
