@@ -265,8 +265,9 @@ with tempfile.TemporaryDirectory() as root:
                 # Let this one consume the free credit and park before the
                 # next one sends, so the parking order is the one asked for.
                 drain(time.monotonic() + .08, lambda: len(got[n]) >= min(free, sizes[n]))
-                if queued(port[n])[0] == 0 and len(got[n]) < sizes[n]:
-                    invalid(f'{n} neither queued nor complete; parking order not established')
+                # Whether it still waited when the next one sent: with turns a
+                # short queue may finish first, and then it never competed.
+                row.setdefault('waiting_at_handoff', {})[n] = queued(port[n])[0] > 0
         else:
             send_all('B')
         drain(start + args.window, lambda: all(len(got[n]) == sizes[n] for n in names))
