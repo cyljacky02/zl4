@@ -1,0 +1,19 @@
+# Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+# boot_id ee87f85e-cbb3-4693-b763-9cfcd5366afc
+# zig 0.17.0
+0023f58f99bed51537100225c27f1d9e9d4c29a2011110d6a49a07a5c136ffc7  77d1c36/zig-out/bin/zl4
+8fa25d1651829bf8595fbeddef08a5438e4af0d638496d345da377dc872658b2  77d1c36/src/udp.zig
+5e1f99dbfacd330c9a5605b187f186d1779aa564b79697034f7aac7b17336c1e  77d1c36/src/sys.zig
+zl4 1.0.0-beta.1 (77d1c36) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+a3c79362d3301ff5dacb1636c0e7929b835e7bcf361cba1a27c363b07b62a2be  dba2290/zig-out/bin/zl4
+8fa25d1651829bf8595fbeddef08a5438e4af0d638496d345da377dc872658b2  dba2290/src/udp.zig
+5e1f99dbfacd330c9a5605b187f186d1779aa564b79697034f7aac7b17336c1e  dba2290/src/sys.zig
+zl4 1.0.0-beta.1 (dba2290) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+2d917ad74f03e9e65b7abaa19df2e11213e4e476f6f4b5ac971e5569905e61f2  293dd2f/zig-out/bin/zl4
+9f69d90b278af4a8b094e83488b7aad21efca477f4bedab7f14b69c7001149ba  293dd2f/src/udp.zig
+61027c01f65ef6dd1b2ce2e9304bbba7c549788ed3d2b04689771138c0642192  293dd2f/src/sys.zig
+zl4 1.0.0-beta.1 (293dd2f) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+c68e9304dc3a1d0f42fabe9710a20e5ebe631f491ab8ea640168a25b1243ec71  trial/zig-out/bin/zl4
+9f69d90b278af4a8b094e83488b7aad21efca477f4bedab7f14b69c7001149ba  trial/src/udp.zig
+86af93ec9a994a1db634bf3e88daf84d6a57af4d865069f322a6a6f82dd33397  trial/src/sys.zig
+zl4 1.0.0-beta.1 (trial) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

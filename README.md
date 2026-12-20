@@ -296,17 +296,24 @@ and one turn at a time below it, never by the tick's retry (ADR-0006, #183).
 
 ### UDP
 
-Each flow gets a session keyed on the client address, in a worker-private
-chained hash table. The session owns a **connected** upstream socket, which
+Each flow gets a session keyed on the listener, client address and port, and
+eligible reply source, in a worker-private chained hash table. One client
+reaching two unicast VIPs uses two sessions and two upstream sockets. The
+`hash` balancer still uses only the client's IP. Each session owns a
+**connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
 and the kernel drops replies from anyone but the chosen backend. An ICMP port
 unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
 health machinery.
 
-Replies go back to the client with send-with-address on the shared listening
-socket, so no `msghdr` round trip is needed. Each session stores the client
-address once in kernel form, in the 28 bytes it actually needs rather than a
-128-byte `sockaddr_storage`.
+Replies leave on the listening socket, from the listener's port. A bound
+listener keeps send-with-address (`SEND`), with no `msghdr` round trip.
+A wildcard listener names the eligible unicast source with `SENDMSG`. The
+worker uses ring I/O only. For wildcard UDP only, the file is blocking so a
+kernel worker can wait for send space: nonblocking `SENDMSG` lost replies
+under pressure on Linux 6.12.115. There is no kernel-version switch, retry
+queue or ordering guarantee. A successful local send is not proof of receipt;
+stopping the proxy can still cut off pending replies.
 
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
@@ -318,7 +325,9 @@ peer cannot tell. One relay buffer holds one datagram:
 
 | Direction | Longest datagram relayed | At the default `buffer_size 32k` |
 |---|---|---|
-| client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| client to server, bound | `buffer_size` − 44 (receive header and client address) | 32,724 bytes |
+| client to server, `0.0.0.0` | `buffer_size` − 72 (also packet info) | 32,696 bytes |
+| client to server, `[::]` or `[::ffff:0.0.0.0]` | `buffer_size` − 112 | 32,656 bytes |
 | server to client | `buffer_size` | 32,768 bytes |
 
 A longer one is dropped and counted in `zl4_udp_oversized`. zl4 says the two
@@ -337,14 +346,26 @@ shared a datagram. So zl4 does not start with the setting until it sends the
 specified form (#150). For TCP the header names the address the client reached,
 wildcard or not, and dnsdist accepts it.
 
-**A listener bound to the wildcard answers from the route's address.** Replies
-are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
-their source address from the route back to the client. On a host with one
-address that is the address the client used. On a host with several (a
-secondary address, a keepalived VIP) it need not be, and a client that
-connected its socket, or a stateful firewall on the path, drops such a reply.
-Until zl4 learns the datagram's destination address (`IP_PKTINFO`, #149),
-give each address its own `listen udp` block. TCP listeners are not affected.
+**Wildcard UDP replies use the eligible unicast address reached** (#149,
+#186). `0.0.0.0` requires `IP_PKTINFO`. `[::]` (dual-stack) and
+`[::ffff:0.0.0.0]` (IPv4 only) also require `IPV6_RECVPKTINFO` and
+`IP_FREEBIND`. `-t` reports intent, not acquisition. A refusal fails that
+worker's startup, not a silent fallback. With no serving worker startup
+fails; an ordinary build can keep already serving workers after a later
+failure. Evidence builds require all workers. A datagram missing the required
+metadata is dropped and counted. The route selects the outgoing interface,
+except that a link-local IPv6 address keeps its scope. Broadcast and multicast
+are not unicast sources: where received, replies keep route-selected sources,
+and multiple workers may forward the same group traffic (#165).
+
+For routed prefixes, arrange a local route and a usable return route. An IPv4
+VIP in a custom routing table alone can fail to send even with freebind;
+effective transparent routing is a separate deployment prerequisite where
+needed. There is no substitute source. Removing a VIP is not fencing: IPv6
+freebind and effective transparent IPv4 can still allow replies from the old
+host, and queued replies refresh idle time. Fence old egress or verify
+withdrawal before exclusive takeover. This does not establish VRF support
+or preserve a translated destination port.
 
 ### Load balancing
 

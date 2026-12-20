@@ -18,6 +18,7 @@ const metrics = @import("metrics.zig");
 const tcp = @import("tcp.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const udp = @import("udp.zig");
+const pktinfo = @import("pktinfo.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 pub const evidence_capacity = @import("build_options").evidence_events;
@@ -178,6 +179,31 @@ pub const Listener = struct {
     local: sys.Addr = .{},
     /// True when the client address must be resolved for every connection.
     needs_peer: bool = false,
+    /// How a UDP listener learns where each datagram was sent: asked of the
+    /// kernel when the socket was made (`prepare`), and here what its receive
+    /// reserves room for and its replies name (pktinfo.zig).
+    reach: pktinfo.Reach = .bound,
+    /// This worker has said that the kernel reported no destination for one
+    /// of this listener's datagrams. Once is enough: whatever causes it holds
+    /// for every datagram, and each is counted.
+    said_unreported: bool = false,
+
+    /// The template of a UDP listener's multishot recvmsg, which says how
+    /// much of every buffer the kernel keeps for the client's address and for
+    /// control data. `udp.forward` reads a buffer by the same two sizes.
+    pub fn initReceive(l: *Listener) void {
+        l.reach = .of(l.cfg.proto, l.cfg.addr);
+        l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
+        l.msg = .{
+            .name = null,
+            .namelen = @sizeOf(posix.sockaddr.in6),
+            .iov = @ptrCast(&l.iov_dummy),
+            .iovlen = 0,
+            .control = null,
+            .controllen = l.reach.controlRoom(),
+            .flags = 0,
+        };
+    }
 };
 
 pub const SendCtx = send_pipeline.SendCtx;
@@ -211,10 +237,16 @@ pub const Worker = struct {
     conn_wheel: pool.Wheel(tcp.Conn) = .{},
     sess_wheel: pool.Wheel(udp.Session) = .{},
 
-    /// UDP flow table: client address -> session index.
+    /// UDP flow table: client address, and on a wildcard listener the address
+    /// it sent to -> session index.
     buckets: []u32 = &.{},
     bucket_mask: u32 = 0,
+    /// One mapping for the flow table and, behind it, `reply_msgs`.
     buckets_mem: []align(sys.page_size) u8 = &.{},
+    /// One header and iovec beside every submission entry, for the replies
+    /// that name their source (`replyMsg`). Empty unless a UDP listener is
+    /// bound to the wildcard.
+    reply_msgs: []udp.ReplyMsg = &.{},
 
     listeners: []Listener = &.{},
     listeners_mem: []align(sys.page_size) u8 = &.{},
@@ -420,11 +452,19 @@ pub const Worker = struct {
             try self.sessions.init(per_worker);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
-            self.buckets_mem = try sys.mapAnon(@as(usize, nbuckets) * @sizeOf(u32));
+            // A power of two of u32s ends on the alignment `ReplyMsg` needs.
+            const bucket_bytes = std.mem.alignForward(usize, @as(usize, nbuckets) * @sizeOf(u32), @alignOf(udp.ReplyMsg));
+            var named_replies: usize = 0;
+            for (self.listeners) |*l| {
+                if (l.reach != .bound) named_replies = self.ring.sq.sqes.len;
+            }
+            self.buckets_mem = try sys.mapAnon(bucket_bytes + named_replies * @sizeOf(udp.ReplyMsg));
             const bp: [*]u32 = @ptrCast(@alignCast(self.buckets_mem.ptr));
             self.buckets = bp[0..nbuckets];
             @memset(self.buckets, NIL);
             self.bucket_mask = nbuckets - 1;
+            const rp: [*]udp.ReplyMsg = @ptrCast(@alignCast(self.buckets_mem.ptr + bucket_bytes));
+            self.reply_msgs = rp[0..named_replies];
         }
 
         for (self.listeners) |*l| try l.sel.init(l.group);
@@ -461,16 +501,7 @@ pub const Worker = struct {
             self.listener_fds[i] = -1;
             l.local = sys.localAddr(l.fd) catch lc.addr;
             l.needs_peer = lc.proxy_protocol != .none or lc.balance == .hash;
-            l.iov_dummy = .{ .base = @ptrCast(&l.iov_dummy), .len = 0 };
-            l.msg = .{
-                .name = null,
-                .namelen = @sizeOf(posix.sockaddr.in6),
-                .iov = @ptrCast(&l.iov_dummy),
-                .iovlen = 0,
-                .control = null,
-                .controllen = 0,
-                .flags = 0,
-            };
+            l.initReceive();
         }
     }
 
@@ -631,6 +662,7 @@ pub const Worker = struct {
         self.listeners_mem = &.{};
         if (self.buckets_mem.len > 0) sys.unmap(self.buckets_mem);
         self.buckets = &.{};
+        self.reply_msgs = &.{};
         self.buckets_mem = &.{};
         self.conns.deinit();
         self.sessions.deinit();
@@ -691,6 +723,15 @@ pub const Worker = struct {
     /// One entry; see `reserve`.
     pub fn sqe(self: *Worker) ?*linux.io_uring_sqe {
         return (self.reserve(1) orelse return null)[0];
+    }
+
+    /// The header and iovec that go with submission entry `e`, for a SENDMSG
+    /// it is about to describe. The kernel copies both when it consumes the
+    /// entry, and the ring hands an entry out again only after that, so the
+    /// pair is free to be rewritten exactly when its entry is.
+    pub fn replyMsg(self: *Worker, e: *const linux.io_uring_sqe) *udp.ReplyMsg {
+        const at = (@intFromPtr(e) - @intFromPtr(self.ring.sq.sqes.ptr)) / @sizeOf(linux.io_uring_sqe);
+        return &self.reply_msgs[at];
     }
 
     /// The one step by which a submission comes to name a connection or a
@@ -1385,7 +1426,8 @@ pub const Worker = struct {
         });
         // Entries queued so far may name a listening socket: a UDP reply is
         // sent on one. Submitted now, each takes its file while the
-        // descriptor still names that socket, and the reply goes out. Left
+        // descriptor still names that socket. This is not a delivery
+        // guarantee: a pending reply can still fail at shutdown. Left
         // queued past the close below, the kernel would resolve the number
         // afterwards: refused if it is still free, and sent on whatever
         // another thread has opened under it if it is not.
@@ -3222,6 +3264,59 @@ fn udpCancelledSend(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(i64, 0), down.pending.get());
     try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+test "UDP cancellation of a named reply releases the session only at the target completion" {
+    try Fixture.inChild(.{ .proto = .udp }, cancelledNamedReply);
+}
+
+fn cancelledNamedReply(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.addr = try sys.Addr.parse("0.0.0.0:5300");
+    fx.listeners[0].initReceive();
+    w.reply_msgs = try fx.cfg.arena.allocator().alloc(udp.ReplyMsg, w.ring.sq.sqes.len);
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    // Empty IPv4 request, Linux cmsghdr + in_pktinfo. A recycled buffer
+    // with the same bytes but no reported control data must not open a flow.
+    const n = datagram(w, 0, client, "");
+    const ctl = w.br.data(0)[n..][0..28];
+    std.mem.writeInt(usize, ctl[0..8], 28, .native);
+    std.mem.writeInt(i32, ctl[8..12], linux.IPPROTO.IP, .native);
+    std.mem.writeInt(i32, ctl[12..16], linux.IP.PKTINFO, .native);
+    std.mem.writeInt(i32, ctl[16..20], 1, .native);
+    ctl[20..28].* = .{ 127, 0, 0, 2, 127, 0, 0, 2 };
+    const hdr: *linux.io_uring_recvmsg_out = @ptrCast(@alignCast(w.br.data(0).ptr));
+    @memcpy(w.br.data(2)[0 .. n + 28], w.br.data(0)[0 .. n + 28]);
+    hdr.controllen = 28;
+    const listen = UD{ .op = .udp_recv_listen };
+    w.dispatch(posted(listen, @intCast(n + 28), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    w.dispatch(posted(request, 0, 0));
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    const reply = UD.unpack(queued(w, 0).user_data);
+    try std.testing.expectEqual(linux.IORING_OP.SENDMSG, queued(w, 0).opcode);
+    try std.testing.expect(w.cancelByUserData(reply.pack()));
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), 0, 0));
+    udp.closeSession(w, 0);
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    w.dispatch(posted(.{ .op = .udp_close, .gen = recv.gen }, 0, 0));
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
+    w.dispatch(posted(reply, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), down.local_completed.get());
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+
+    w.dispatch(posted(listen, @intCast(n + 28), F_MORE | F_BUFFER | (2 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.counts[@backingInt(metrics.UdpRejection.malformed)].get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 

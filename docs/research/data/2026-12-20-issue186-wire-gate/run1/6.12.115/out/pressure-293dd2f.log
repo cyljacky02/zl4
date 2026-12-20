@@ -1,0 +1,8 @@
+FAIL pressure small.pressure every-reply-delivered-exactly {"missing": 67, "counted_errors": 67, "bad": [], "bad_total": 0}
+FAIL pressure small.pressure no-local-errors {"delta": {"udp_packets_down": 324, "udp_dropped": 0, "udp_oversized": 0, "buf_exhausted": 0, "io_errors": 67, "sq_full": 0, "cq_overflow": 0}}
+FAIL pressure vip.pressure every-reply-delivered-exactly {"missing": 67, "counted_errors": 67, "bad": [], "bad_total": 0}
+FAIL pressure vip.pressure no-local-errors {"delta": {"udp_packets_down": 324, "udp_dropped": 0, "udp_oversized": 0, "buf_exhausted": 0, "io_errors": 67, "sq_full": 0, "cq_overflow": 0}}
+FAIL pressure defaults.pressure every-reply-delivered-exactly {"missing": 1286, "counted_errors": 1286, "bad": [], "bad_total": 0}
+FAIL pressure defaults.pressure no-local-errors {"delta": {"udp_packets_down": 7680, "udp_dropped": 0, "udp_oversized": 0, "buf_exhausted": 0, "io_errors": 1286, "sq_full": 0, "cq_overflow": 0}}
+{"kind": "summary", "status": "fail", "passed": 18, "failed": 6, "invalid": 0, "phases_done": ["pressure"], "phases_not_run": []}
+gate rc=1 out=out/293dd2f-6.12.115+deb13.1-cloud-arm64-1797756532.jsonl

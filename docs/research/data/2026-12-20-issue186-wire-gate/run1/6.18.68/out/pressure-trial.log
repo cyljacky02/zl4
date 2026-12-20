@@ -1,0 +1,2 @@
+{"kind": "summary", "status": "pass", "passed": 24, "failed": 0, "invalid": 0, "phases_done": ["pressure"], "phases_not_run": []}
+gate rc=0 out=out/trial-6.18.68-061868-generic-1797756635.jsonl

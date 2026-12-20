@@ -16,6 +16,11 @@
 //! Each direction reads the kernel's own verdict on whether the datagram fit
 //! its buffer (`forward`, `onUpstreamRecv`); a datagram that did not is
 //! `zl4_udp_oversized`.
+//!
+//! A reply leaves from the address its client sent to. A listener bound to
+//! one address gets that from the kernel. One bound to the wildcard has to
+//! ask where each datagram was sent, keep the answer in the session's key,
+//! and name it on every eligible unicast reply (pktinfo.zig, #164's ADR-0029).
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -25,6 +30,7 @@ const bufring = @import("bufring.zig");
 const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
+const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 
 const linux = sys.linux;
@@ -42,11 +48,20 @@ const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
 
-/// The longest datagram a client can send through a `buffer_size` buffer:
-/// the listener's receive writes its header and the client's address ahead of
-/// the payload.
-pub fn requestRoom(buffer_size: u32) u32 {
-    return buffer_size -| (RECVMSG_HDR + NAME_RESERVED);
+/// Where the payload of a client's datagram starts in its buffer: the
+/// listener's receive writes its header first, then leaves the space its
+/// template reserved for the client's address and, on a wildcard listener,
+/// for the control data that says where the datagram was sent. The reserved
+/// sizes, whatever the kernel wrote into them.
+inline fn payloadOffset(reach: pktinfo.Reach) u32 {
+    return RECVMSG_HDR + NAME_RESERVED + reach.controlRoom();
+}
+
+/// The longest datagram a client can send a listener through a `buffer_size`
+/// buffer: what `payloadOffset` leaves. 44 bytes less than the buffer on a
+/// listener bound to one address, 72 less on `0.0.0.0`, 112 less on `[::]`.
+pub fn requestRoom(buffer_size: u32, reach: pktinfo.Reach) u32 {
+    return buffer_size -| payloadOffset(reach);
 }
 
 /// The longest datagram a server can answer with: the return receive is on a
@@ -93,12 +108,31 @@ pub const Session = struct {
     sampled_drops: u32 = 0,
     last_ms: u64 = 0,
 
-    /// Flow key.
+    /// Flow key: the client's address, and with it `from`.
     key: sys.Addr = .{},
     /// Same address in kernel form: the destination of every reply, and it
     /// must stay put for as long as a send references it.
     sa: [28]u8 align(8) = @splat(0),
-    sa_len: u32 = 0,
+    // sockaddr_in and sockaddr_in6 are 16 and 28 bytes respectively.
+    // One byte keeps the #188 drop sample within the #149 session budget.
+    sa_len: u8 = 0,
+    /// Where the client sent its datagrams, on a wildcard listener: the other
+    /// half of the flow key, and the source every reply names. Unnamed on a
+    /// listener bound to one address, and for a destination no reply can come
+    /// from (pktinfo.zig). Like `sa` it stays put while a send references it,
+    /// and this one the kernel does read again after the submission.
+    from: pktinfo.Source = .{},
+};
+
+/// What a named reply's SENDMSG reads at its submission and not again: the
+/// header and its one iovec. The worker keeps one beside every submission
+/// entry (`Worker.replyMsg`), so it lives exactly as long as the entry does
+/// and a reply allocates nothing. What the kernel reads later, the client's
+/// address aside, is the control message and the payload: the session and
+/// the relay buffer hold those until the completion.
+pub const ReplyMsg = extern struct {
+    msg: linux.msghdr_const,
+    iov: posix.iovec_const,
 };
 
 /// Linux SO_MEMINFO, uapi/linux/sock_diag.h: SK_MEMINFO_DROPS is the
@@ -143,15 +177,15 @@ inline fn recvUd(si: u32, gen: u16) UD {
 // flow table
 // ---------------------------------------------------------------------------
 
-inline fn bucketOf(w: *Worker, lid: u16, key: sys.Addr) u32 {
-    return @intCast((key.hash() ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
+inline fn bucketOf(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) u32 {
+    return @intCast((key.hash() ^ from.hash() ^ (@as(u64, lid) *% 0x9E3779B97F4A7C15)) & w.bucket_mask);
 }
 
-fn lookup(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
-    var idx = w.buckets[bucketOf(w, lid, key)];
+fn lookup(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) ?u32 {
+    var idx = w.buckets[bucketOf(w, lid, key, from)];
     while (idx != NIL) {
         const s = w.sessions.at(idx);
-        if (s.state == .open and s.lid == lid and s.key.eql(key)) return idx;
+        if (s.state == .open and s.lid == lid and s.key.eql(key) and s.from.eql(from)) return idx;
         idx = s.hash_next;
     }
     return null;
@@ -159,14 +193,14 @@ fn lookup(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
 
 fn hashInsert(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
-    const b = bucketOf(w, s.lid, s.key);
+    const b = bucketOf(w, s.lid, s.key, &s.from);
     s.hash_next = w.buckets[b];
     w.buckets[b] = si;
 }
 
 fn hashRemove(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
-    const b = bucketOf(w, s.lid, s.key);
+    const b = bucketOf(w, s.lid, s.key, &s.from);
     var idx = w.buckets[b];
     var prev: u32 = NIL;
     while (idx != NIL) {
@@ -255,8 +289,9 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
 }
 
 fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
+    const l = &w.listeners[lid];
     const buf = w.br.data(bid);
-    const payload_off: u32 = RECVMSG_HDR + NAME_RESERVED;
+    const payload_off = payloadOffset(l.reach);
     if (total < payload_off) return reject(w, .up, bid, .malformed);
 
     // A buffer starts at a multiple of `buffer_size`, which need not be a
@@ -270,9 +305,24 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 
     const key = sys.Addr.fromRaw(buf.ptr + RECVMSG_HDR, out.namelen);
     if (key.family == 0) return reject(w, .up, bid, .malformed);
+    // Where it was sent, on a listener that takes datagrams for more than
+    // one address. The kernel always says; a datagram it said nothing for is
+    // dropped, because its reply would come from a guessed address.
+    var from: pktinfo.Source = .{};
+    if (l.reach != .bound) {
+        const control = buf[RECVMSG_HDR + NAME_RESERVED ..][0..@min(out.controllen, l.reach.controlRoom())];
+        from = pktinfo.Source.learn(l.reach, control) orelse {
+            if (!l.said_unreported) {
+                l.said_unreported = true;
+                var b: [64]u8 = undefined;
+                sys.warn("worker {d}: listen udp {s}: the kernel did not say where a datagram was sent ({d} bytes of control data, flags 0x{x}). It is dropped and counted in zl4_udp_dropped, as each one like it will be: its reply would leave from a guessed address. Something has changed this socket's options, or asked it for other control data", .{ w.id, l.local.str(&b), out.controllen, out.flags });
+            }
+            return reject(w, .up, bid, .malformed);
+        };
+    }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse
+    const si = lookup(w, lid, key, &from) orelse openSession(w, lid, key, &from) orelse
         return reject(w, .up, bid, .admission);
 
     const s = w.sessions.at(si);
@@ -294,7 +344,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 /// Opens a session for a new flow, or refuses it and counts the refusal once
 /// under its bounded reason (`metrics.UdpRefusal`); the caller drops the
 /// datagram, also once (#188).
-fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
+fn openSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) ?u32 {
     if (w.draining) {
         w.stats.udp_flows_refused.inc(.draining);
         return null;
@@ -310,7 +360,8 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     s.gen = gen;
     s.lid = lid;
     s.key = key;
-    s.sa_len = key.toRaw(&s.sa);
+    s.sa_len = @intCast(key.toRaw(&s.sa));
+    s.from = from.*;
 
     const l = &w.listeners[lid];
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
@@ -422,18 +473,26 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
-    var op: linux.io_uring_sqe = undefined;
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
-    op.prep_send(w.listeners[s.lid].fd, payload, wrk.MSG_NOSIGNAL);
-    // Send-with-address: the reply goes back to the client on the
-    // shared listening socket without a msghdr round trip.
-    op.off = @intFromPtr(&s.sa);
-    op.splice_fd_in = @intCast(s.sa_len);
-    if (!w.submitFor(s, .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid }, op)) {
-        return reject(w, .down, bid, .submission);
-    }
+    const ud: UD = .{ .op = .udp_send_cli, .idx = @intCast(si), .gen = s.gen, .aux = bid };
+    const fd = w.listeners[s.lid].fd;
+    const queued = if (s.from.named())
+        // A wildcard listener's reply names its source, which takes a
+        // control message and so a SENDMSG.
+        w.submitForPrepared(s, ud, NamedReply{ .w = w, .s = s, .fd = fd, .payload = payload, .ud = ud }, NamedReply.prepare)
+    else sent: {
+        // Send-with-address: the reply goes back to the client on the
+        // shared listening socket without a msghdr round trip, from the one
+        // address the socket has or, with nothing to name, the route's.
+        var op: linux.io_uring_sqe = undefined;
+        op.prep_send(fd, payload, wrk.MSG_NOSIGNAL);
+        op.off = @intFromPtr(&s.sa);
+        op.splice_fd_in = @intCast(s.sa_len);
+        break :sent w.submitFor(s, ud, op);
+    };
+    if (!queued) return reject(w, .down, bid, .submission);
     w.stats.udp(.down).pending.add(1);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
@@ -441,6 +500,33 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     w.stats.udp_packets_down.inc();
     w.stats.bytes_down.add(len);
 }
+
+/// A reply that names its source: the header and iovec go beside the entry,
+/// and point at the session's address and control message and at the payload.
+const NamedReply = struct {
+    w: *Worker,
+    s: *Session,
+    fd: sys.fd_t,
+    payload: []const u8,
+    ud: UD,
+
+    fn prepare(r: NamedReply, e: *linux.io_uring_sqe) UD {
+        const m = r.w.replyMsg(e);
+        const control = r.s.from.control();
+        m.iov = .{ .base = r.payload.ptr, .len = r.payload.len };
+        m.msg = .{
+            .name = @ptrCast(&r.s.sa),
+            .namelen = r.s.sa_len,
+            .iov = @ptrCast(&m.iov),
+            .iovlen = 1,
+            .control = control.ptr,
+            .controllen = control.len,
+            .flags = 0,
+        };
+        e.prep_sendmsg(r.fd, &m.msg, wrk.MSG_NOSIGNAL);
+        return r.ud;
+    }
+};
 
 fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const s = w.sessions.at(si);
@@ -606,8 +692,9 @@ pub fn onTimeout(w: *Worker, si: u32) void {
 // tests
 // ---------------------------------------------------------------------------
 
+// Every slot now includes a 36-byte source, even for bound listeners.
 test "session record stays compact" {
-    try std.testing.expect(@sizeOf(Session) <= 128);
+    try std.testing.expect(@sizeOf(Session) <= 144);
 }
 
 test "recvmsg layout matches the kernel ABI" {
@@ -1125,7 +1212,7 @@ test "a request is relayed whole up to the buffer's room, empty ones included, a
 }
 
 fn requestsAreWholeOrDropped(r: *Relay) !void {
-    const room = requestRoom(r.w.br.bsize);
+    const room = requestRoom(r.w.br.bsize, .bound);
     try std.testing.expectEqual(@as(u32, 4096 - 44), room);
     const big = patterned(4096);
     for ([_][]const u8{ big[0..room], big[0 .. room + 1], "", "after" }) |datagram| {
