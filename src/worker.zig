@@ -1006,12 +1006,49 @@ pub const Worker = struct {
     }
 
     fn waitForCompletions(self: *Worker) !u32 {
-        if (self.mayWait()) return self.ring.submit_and_wait(1);
+        if (self.mayWait()) {
+            if (self.draining) return self.submitAndWaitUntil(self.drainWakeAt());
+            return self.ring.submit_and_wait(1);
+        }
         const submitted = try self.ring.submit();
         // Control recovery must keep making progress without spinning while
         // the kernel still refuses; the next lap also observes shared stop.
         sys.sleepMs(1);
         return submitted;
+    }
+
+    /// When a draining worker must act whether or not anything completes:
+    /// its drain deadline while that is ahead, and its abandonment bound.
+    /// The tick is only a cadence, and may be longer than the grace.
+    fn drainWakeAt(self: *const Worker) u64 {
+        const now = sys.nowMs();
+        if (self.drain_deadline > now and self.drain_deadline < self.abandon_at) return self.drain_deadline;
+        return self.abandon_at;
+    }
+
+    /// `submit_and_wait(1)`, but the wait ends by `at_ms` (a relative timeout
+    /// passed with the enter, IORING_ENTER_EXT_ARG, Linux 5.11): no entry is
+    /// queued for it, so nothing new is left for the kernel to complete.
+    fn submitAndWaitUntil(self: *Worker, at_ms: u64) !u32 {
+        const now = sys.nowMs();
+        const ms = if (at_ms > now) at_ms - now else 0;
+        var ts = linux.kernel_timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+        var arg = linux.io_uring_getevents_arg{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = @intFromPtr(&ts) };
+        const submitted = self.ring.flush_sq();
+        // std asserts the flags it is given start at zero.
+        var flags: u32 = 0;
+        _ = self.ring.sq_ring_needs_enter(&flags);
+        flags |= linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG;
+        const rc = linux.syscall6(.io_uring_enter, @as(u32, @bitCast(self.ring.fd)), submitted, 1, flags, @intFromPtr(&arg), @sizeOf(linux.io_uring_getevents_arg));
+        return switch (linux.errno(rc)) {
+            .SUCCESS => @intCast(rc),
+            // The bound passed with nothing completed (and nothing submitted).
+            .TIME => 0,
+            .INTR => error.SignalInterrupt,
+            .BUSY => error.CompletionQueueOvercommitted,
+            .AGAIN => error.SystemResources,
+            else => |e| posix.unexpectedErrno(e),
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -1195,6 +1232,10 @@ pub const Worker = struct {
             });
             return .abandoned;
         }
+        // On the lap that reaches it, whatever the tick: a tick longer than
+        // the grace would otherwise close the survivors on the lap that gives
+        // up on them.
+        if (self.now >= self.drain_deadline) self.forceClose();
         if (self.conns.live != 0 or self.sessions.live != 0) return .busy;
         if (self.wake_armed or self.control_inflight != 0) return .busy;
         for (self.listeners) |*l| if (l.arm.inFlight()) return .busy;
@@ -4311,6 +4352,100 @@ fn withheldFinalCompletion(fx: *Fixture) !void {
     // so: nothing has proved the backing free.
     w.now = start + fx.cfg.drain_timeout_ms + 2_000;
     try std.testing.expectEqual(Worker.Settle.abandoned, w.settle());
+}
+
+/// An idle relay held open at the stop: both receives armed, nothing to send.
+fn heldRelay(fx: *Fixture) u32 {
+    const w = &fx.w;
+    const ci = w.conns.alloc().?;
+    w.conns.at(ci).* = .{ .gen = 3, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1] };
+    tcp.armRecv(w, ci, 0);
+    tcp.armRecv(w, ci, 1);
+    return ci;
+}
+
+// The drain deadline and the 2 s grace are the worker's own, the tick only
+// its cadence. A tick longer than the grace (#184's smoke: `tick 5s`,
+// `drain_timeout 3s`) left the forced close to the first tick past the
+// deadline, the same lap that gave up: `WorkerUnsettled` with the relay's
+// cancels just written.
+test "a held relay is closed on the lap that reaches the drain deadline, not at a later tick" {
+    try Fixture.inChild(.{}, heldRelayClosedAtDeadline);
+}
+
+fn heldRelayClosedAtDeadline(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 3_000;
+    const listen = try armControlFixture(fx);
+    const ci = heldRelay(fx);
+    const c = w.conns.at(ci);
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    w.dispatch(try cancelCompletion(w, listen, 0));
+    w.dispatch(posted(listen, negErrno(.CANCELED), 0));
+    w.dispatch(try cancelCompletion(w, .{ .op = .wake }, 0));
+    w.dispatch(posted(.{ .op = .wake }, negErrno(.CANCELED), 0));
+    // Before the deadline the relay keeps running.
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.active, c.state);
+
+    // The deadline falls between ticks: no tick completes here.
+    w.now = w.drain_deadline;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    const recv = [2]UD{
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 3 },
+        .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 1, .gen = 3 },
+    };
+    const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 3 };
+    for (recv) |r| {
+        w.dispatch(try cancelCompletion(w, r, 0));
+        w.dispatch(posted(r, negErrno(.CANCELED), 0));
+    }
+    w.dispatch(posted(close, 0, 0));
+    w.dispatch(posted(close, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+
+    // Inside the grace, the tick is retired and waited out like the rest.
+    w.now += 1;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    const tick = UD{ .op = .tick };
+    const tick_cancel = try cancelCompletion(w, tick, 0);
+    w.dispatch(posted(tick, negErrno(.CANCELED), 0));
+    w.dispatch(tick_cancel);
+    try std.testing.expectEqual(Worker.Settle.retired, w.settle());
+}
+
+// The same, through the ring: a draining worker's wait must end by its next
+// deadline. Nothing completes here unless the worker acts, and the only timer
+// armed is a 5 s tick.
+test "a draining worker's wait ends at its drain deadline, not at a longer tick" {
+    try Fixture.inChild(.{}, drainWaitBoundedByDeadline);
+}
+
+fn drainWaitBoundedByDeadline(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.cfg.tick_ms = 5_000;
+    fx.cfg.drain_timeout_ms = 200;
+    w.listeners[0].arm = .{};
+    const ci = heldRelay(fx);
+    w.armTick();
+    w.armWake();
+    w.now = sys.nowMs();
+    const start = w.now;
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    var cqes: [16]linux.io_uring_cqe = undefined;
+    while (w.conns.at(ci).state == .active and sys.nowMs() - start < 4_000) {
+        _ = try w.waitForCompletions();
+        w.now = sys.nowMs();
+        w.dispatchBatch(cqes[0..try w.ring.copy_cqes(&cqes, 0)]);
+        try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    }
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(ci).state);
+    // Closed at the deadline (200 ms), well before the tick (5 s).
+    try std.testing.expect(sys.nowMs() - start < 1_000);
 }
 
 // ---------------------------------------------------------------------------

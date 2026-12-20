@@ -1,0 +1,68 @@
+== session 2026-12-21T01:14:10+08:00 kernel 6.12.115+deb13.1-cloud-arm64 boot 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b free 1623184KiB zig 0.17.0
+== 2026-12-21T01:14:10+08:00 step build:base:zl4-189u-00d61a1.tar.gz:00d61a1
+build rc=0
+d1ba9bc384a03a034af1642b394f9d9add4f83e5b2410fa5a2661c4a8e10a4c6  /home/bread.guest/z167-lab/189u-1797786840-446532/base/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (00d61a1) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== 2026-12-21T01:15:08+08:00 step wire:base:held,held_early,held_closed:3:red
+wire rc=1
+{'identity': {'binary_sha256': 'd1ba9bc384a03a034af1642b394f9d9add4f83e5b2410fa5a2661c4a8e10a4c6', 'version': 'zl4 1.0.0-beta.1 (00d61a1) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3', 'uname': 'Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64', 'boot_id': '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b', 'netns': 'net:[4026532345]', 'uid': 501}}
+{'scanner_controls_ok': True}
+held 0 end= failstop ok= False exit= 1 took= 6500.4 peer= ['eof', 'eof'] [6505.9, 6506.0] repl= True fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.502
+held_early 0 end= clean ok= True exit= 0 took= 4494.3 peer= ['eof', 'eof'] [4494.1, 4494.1] repl= True fs= [] pre= None at= 0.51
+held_closed 0 end= clean ok= True exit= 0 took= 0.5 peer= [] [] repl= True fs= [] pre= None at= 3.506
+held 1 end= failstop ok= False exit= 1 took= 6510.6 peer= ['eof', 'eof'] [6521.0, 6521.1] repl= True fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.509
+held_early 1 end= clean ok= True exit= 0 took= 4497.9 peer= ['eof', 'eof'] [4497.9, 4497.8] repl= True fs= [] pre= None at= 0.51
+held_closed 1 end= clean ok= True exit= 0 took= 0.4 peer= [] [] repl= True fs= [] pre= None at= 3.505
+held 2 end= failstop ok= False exit= 1 took= 6492.3 peer= ['eof', 'eof'] [6496.8, 6496.9] repl= True fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.509
+held_early 2 end= clean ok= True exit= 0 took= 4507.0 peer= ['eof', 'eof'] [4506.7, 4506.6] repl= True fs= [] pre= None at= 0.501
+held_closed 2 end= clean ok= True exit= 0 took= 0.5 peer= [] [] repl= True fs= [] pre= None at= 3.502
+{'summary': {'violations': 3, 'precondition_failures': 0}}
+== 2026-12-21T01:16:04+08:00 step build:fix2:zl4-189u-3c10874.tar.gz:3c10874
+build rc=0
+f5f5cbf3173654d461d9bea117ec93b90a41645f970fb80fba9dfd582f0e5262  /home/bread.guest/z167-lab/189u-1797786840-446532/fix2/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (3c10874) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== 2026-12-21T01:16:16+08:00 step wire:fix2:held,held_early,held_closed,idle,traffic,window,refuse,delay,withhold:3:green
+wire rc=0
+{'identity': {'binary_sha256': 'f5f5cbf3173654d461d9bea117ec93b90a41645f970fb80fba9dfd582f0e5262', 'version': 'zl4 1.0.0-beta.1 (3c10874) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3', 'uname': 'Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64', 'boot_id': '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b', 'netns': 'net:[4026532345]', 'uid': 501}}
+{'scanner_controls_ok': True}
+held 0 end= clean ok= True exit= 0 took= 3004.3 peer= ['eof', 'eof'] [3004.5, 3004.4] repl= True fs= [] pre= None at= 3.503
+held_early 0 end= clean ok= True exit= 0 took= 3005.0 peer= ['eof', 'eof'] [3004.3, 3004.1] repl= True fs= [] pre= None at= 0.51
+held_closed 0 end= clean ok= True exit= 0 took= 1.4 peer= [] [] repl= True fs= [] pre= None at= 3.51
+idle 0 end= clean ok= True exit= 0 took= 1.1 peer= None None repl= None fs= [] pre= None at= None
+traffic 0 end= clean ok= True exit= 0 took= 1.0 peer= None None repl= None fs= [] pre= None at= None
+window 0 end= clean ok= True exit= 0 took= 103.3 peer= None None repl= None fs= [] pre= None at= None
+refuse 0 end= clean ok= True exit= 0 took= 2.0 peer= None None repl= None fs= [] pre= None at= None
+delay 0 end= clean ok= True exit= 0 took= 151.7 peer= None None repl= None fs= [] pre= None at= None
+withhold 0 end= failstop ok= True exit= 1 took= 389.6 peer= None None repl= None fs= ['ring unusable', 'WorkerRingUnusable'] pre= None at= None
+held 1 end= clean ok= True exit= 0 took= 3005.9 peer= ['eof', 'eof'] [3005.2, 3005.0] repl= True fs= [] pre= None at= 3.51
+held_early 1 end= clean ok= True exit= 0 took= 3001.4 peer= ['eof', 'eof'] [3001.3, 3001.2] repl= True fs= [] pre= None at= 0.504
+held_closed 1 end= clean ok= True exit= 0 took= 1.3 peer= [] [] repl= True fs= [] pre= None at= 3.509
+idle 1 end= clean ok= True exit= 0 took= 1.1 peer= None None repl= None fs= [] pre= None at= None
+traffic 1 end= clean ok= True exit= 0 took= 1.1 peer= None None repl= None fs= [] pre= None at= None
+window 1 end= clean ok= True exit= 0 took= 106.0 peer= None None repl= None fs= [] pre= None at= None
+refuse 1 end= clean ok= True exit= 0 took= 1.7 peer= None None repl= None fs= [] pre= None at= None
+delay 1 end= clean ok= True exit= 0 took= 154.7 peer= None None repl= None fs= [] pre= None at= None
+withhold 1 end= failstop ok= True exit= 1 took= 392.7 peer= None None repl= None fs= ['ring unusable', 'WorkerRingUnusable'] pre= None at= None
+held 2 end= clean ok= True exit= 0 took= 3008.1 peer= ['eof', 'eof'] [3007.8, 3007.7] repl= True fs= [] pre= None at= 3.508
+held_early 2 end= clean ok= True exit= 0 took= 3009.5 peer= ['eof', 'eof'] [3009.2, 3009.1] repl= True fs= [] pre= None at= 0.509
+held_closed 2 end= clean ok= True exit= 0 took= 1.1 peer= [] [] repl= True fs= [] pre= None at= 3.51
+idle 2 end= clean ok= True exit= 0 took= 1.2 peer= None None repl= None fs= [] pre= None at= None
+traffic 2 end= clean ok= True exit= 0 took= 0.4 peer= None None repl= None fs= [] pre= None at= None
+window 2 end= clean ok= True exit= 0 took= 106.2 peer= None None repl= None fs= [] pre= None at= None
+refuse 2 end= clean ok= True exit= 0 took= 20.6 peer= None None repl= None fs= [] pre= None at= None
+delay 2 end= clean ok= True exit= 0 took= 154.3 peer= None None repl= None fs= [] pre= None at= None
+withhold 2 end= failstop ok= True exit= 1 took= 385.3 peer= None None repl= None fs= ['ring unusable', 'WorkerRingUnusable'] pre= None at= None
+{'summary': {'violations': 0, 'precondition_failures': 0}}
+== 2026-12-21T01:17:01+08:00 step unit:units:zl4-189u-3c10874.tar.gz:drain deadline
+unit rc=0
+1/2 worker.test.a held relay is closed on the lap that reaches the drain deadline, not at a later tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+2/2 worker.test.a draining worker's wait ends at its drain deadline, not at a longer tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+All 2 tests passed.
+== end 2026-12-21T01:17:12+08:00 rc_all=1
+rc=0

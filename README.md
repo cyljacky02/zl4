@@ -745,7 +745,10 @@ with the signal blocked in every other thread so only one observes it):
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
-3. Anything still alive after `drain_timeout` is closed.
+3. Anything still alive after `drain_timeout` is closed, at the deadline
+   itself: a draining worker's wait ends by its drain deadline and by the
+   bound in step 4, whatever `tick` is, so a `tick` longer than the grace
+   does not push the close onto the lap that gives up.
 4. A worker releases its memory only once every operation it gave the kernel
    has posted its final completion: connections and sessions, and also each
    listener's accept or receive, the wake read, every cancel and connect
