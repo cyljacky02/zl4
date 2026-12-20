@@ -29,6 +29,14 @@ lock=/tmp/zl4-167-timing.lock
   done
   echo "== wire cells $(date)"
   ZL4_TIMING_LOCK=none bash test/wire/cell_wire.sh "$R/out/bin/zl4" "$R/wire" "181-$label" "$@"; echo "wire exit=$?"
+  if [ "${REGRESS:-no}" = yes ]; then
+    echo "== regression: #174 plan wire $(date)"
+    ZL4_TIMING_LOCK=none bash test/wire/plan_wire.sh "$R/out/bin/zl4" "$R/regress-plan" "181-$label"; echo "plan wire exit=$?"
+    if [ -f test/wire/endpoint_claim.sh ]; then
+      echo "== regression: #175 endpoint claim $(date)"
+      ZL4_TIMING_LOCK=none bash test/wire/endpoint_claim.sh "$R/out/bin/zl4" "$R/regress-claim" "181-$label"; echo "claim wire exit=$?"
+    fi
+  fi
   if [ "$unit" = yes ]; then
     echo "== full unit suite $(date)"
     sudo -n timeout -k 10 1500 unshare -n --fork bash -ec '
