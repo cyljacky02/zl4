@@ -1,0 +1,36 @@
+== session 2026-12-21T00:27:48+08:00 kernel 6.18.68-061868-generic boot ee87f85e-cbb3-4693-b763-9cfcd5366afc free 5286772KiB zig 0.17.0
+== 2026-12-21T00:27:48+08:00 step build:base:zl4-189u-3b53574.tar.gz:3b53574
+build rc=0
+e525a64d3ab5b45ae813c1e0b79e969b339a3d87a0be7c2b5edc111d3c5c5b85  /home/bread.guest/z167-lab/189u-1797784048-375601/base/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (3b53574) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== 2026-12-21T00:28:44+08:00 step wire:base:held,held_early,held_closed,idle:3:red
+wire rc=1
+{'identity': {'binary_sha256': 'e525a64d3ab5b45ae813c1e0b79e969b339a3d87a0be7c2b5edc111d3c5c5b85', 'version': 'zl4 1.0.0-beta.1 (3b53574) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3', 'uname': 'Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64', 'boot_id': 'ee87f85e-cbb3-4693-b763-9cfcd5366afc', 'netns': 'net:[4026532342]', 'uid': 501}}
+{'scanner_controls_ok': True}
+held 0 end= failstop ok= False exit= 1 took= 6505.8 peer= ['eof', 'eof'] [6509.1, 6509.3] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.5
+held_early 0 end= violation ok= False exit= 0 took= 4495.3 peer= ['eof', 'eof'] [4495.3, 4495.1] repl= False fs= [] pre= None at= 0.503
+held_closed 0 end= failstop ok= False exit= 1 took= 6502.5 peer= [] [] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.505
+idle 0 end= violation ok= False exit= 0 took= 1.0 peer= None None repl= None fs= [] pre= None at= None
+held 1 end= failstop ok= False exit= 1 took= 6501.4 peer= ['eof', 'eof'] [6503.6, 6503.7] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.505
+held_early 1 end= violation ok= False exit= 0 took= 4501.9 peer= ['eof', 'eof'] [4501.2, 4501.0] repl= False fs= [] pre= None at= 0.503
+held_closed 1 end= failstop ok= False exit= 1 took= 6506.5 peer= [] [] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.503
+idle 1 end= violation ok= False exit= 0 took= 1.5 peer= None None repl= None fs= [] pre= None at= None
+held 2 end= failstop ok= False exit= 1 took= 6500.8 peer= ['eof', 'eof'] [6503.6, 6503.7] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.505
+held_early 2 end= violation ok= False exit= 0 took= 4499.6 peer= ['eof', 'eof'] [4499.5, 4499.4] repl= False fs= [] pre= None at= 0.505
+held_closed 2 end= failstop ok= False exit= 1 took= 6501.0 peer= [] [] repl= False fs= ['retaining worker memory', 'WorkerUnsettled'] pre= None at= 3.504
+idle 2 end= violation ok= False exit= 0 took= 0.5 peer= None None repl= None fs= [] pre= None at= None
+{'summary': {'violations': 12, 'precondition_failures': 0}}
+== 2026-12-21T00:30:00+08:00 step unit:redtests:zl4-189u-b061fc2.tar.gz:drain deadline|withheld past the drain bound
+unit rc=1
+src/worker.zig:4337:18: error: cannot assign to constant
+    fx.shared.cfg.tick_ms = 5_000;
+    ~~~~~~~~~~~~~^~~~~~~~
+referenced by:
+    runScenario__func_1081: src/worker.zig:3053:21
+    inChild__func_1080: src/worker.zig:3021:39
+    2 reference(s) hidden; use '-freference-trace=4' to see all references
+src/worker.zig:4388:18: error: cannot assign to constant
+    fx.shared.cfg.tick_ms = 5_000;
+    ~~~~~~~~~~~~~^~~~~~~~
+== end 2026-12-21T00:30:02+08:00 rc_all=1
+rc=0

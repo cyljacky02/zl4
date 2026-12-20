@@ -68,3 +68,11 @@ test/wire/udp_retention_detach.patch -whitespace
 test/wire/udp_retention_mutant.patch -whitespace
 docs/research/data/2026-12-20-issue184/z149-next/lane1-14ddf33/lane1.out -whitespace
 docs/research/data/2026-12-20-issue184/z149-next/smoke/smoke2.out -whitespace
+# #189 tick-vs-grace receipts: the scripts exactly as run in the guest, and verbatim
+# zig build test transcripts and summaries (padded columns, trailing blank line).
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/debug/debug.sh -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite-full-debug.log -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite-full-release.log -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite-suite-rf.log -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite2.sh -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suites.out -whitespace
