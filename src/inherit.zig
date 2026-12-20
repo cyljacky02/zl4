@@ -144,20 +144,26 @@ pub fn adopt(cfg: *const config.Config, fds: []const sys.fd_t) Error!Inherited {
     return self;
 }
 
-fn getInt(fd: sys.fd_t, level: i32, opt: u32) ?i32 {
-    var v: i32 = 0;
+/// An unreadable or short result is not an option set to zero.
+fn getInt(fd: sys.fd_t, level: i32, opt: u32, name: []const u8) ?i32 {
+    var v: i32 = undefined;
     var len: linux.socklen_t = @sizeOf(i32);
-    if (linux.errno(linux.getsockopt(fd, level, opt, @ptrCast(&v), &len)) != .SUCCESS) return null;
+    const err = linux.errno(linux.getsockopt(fd, level, opt, @ptrCast(&v), &len));
+    if (err != .SUCCESS) {
+        sys.err("inherited descriptor {d}: cannot read {s}: {s}", .{ fd, name, @tagName(err) });
+        return null;
+    }
+    if (len != @sizeOf(i32)) {
+        sys.err("inherited descriptor {d}: expected an integer for {s}, got {d} bytes", .{ fd, name, len });
+        return null;
+    }
     return v;
 }
 
 /// The listener `fd` belongs to, or null after logging why it belongs to none.
 fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
-    const stype = getInt(fd, sys.SOL_SOCKET, linux.SO.TYPE) orelse {
-        sys.err("inherited descriptor {d} is not a socket", .{fd});
-        return null;
-    };
-    const domain = getInt(fd, sys.SOL_SOCKET, linux.SO.DOMAIN) orelse 0;
+    const stype = getInt(fd, sys.SOL_SOCKET, linux.SO.TYPE, "SO_TYPE") orelse return null;
+    const domain = getInt(fd, sys.SOL_SOCKET, linux.SO.DOMAIN, "SO_DOMAIN") orelse return null;
     if (domain != linux.AF.INET and domain != linux.AF.INET6) {
         sys.err("inherited descriptor {d} is not an IPv4 or IPv6 socket", .{fd});
         return null;
@@ -168,10 +174,7 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
     };
     var ab: [64]u8 = undefined;
     const where = local.str(&ab);
-    const protocol = getInt(fd, sys.SOL_SOCKET, linux.SO.PROTOCOL) orelse {
-        sys.err("inherited descriptor {d} ({s}): cannot read SO_PROTOCOL", .{ fd, where });
-        return null;
-    };
+    const protocol = getInt(fd, sys.SOL_SOCKET, linux.SO.PROTOCOL, "SO_PROTOCOL") orelse return null;
     if (stype == linux.SOCK.DGRAM and protocol == linux.IPPROTO.UDP) {
         sys.err("inherited descriptor {d} is a UDP socket ({s}): zl4 borrows TCP listeners only. A successor handed a UDP socket would receive datagrams of flows it never saw while the replies owed to them were lost; restart a UDP listener by letting its run stop and the next bind it", .{ fd, where });
         return null;
@@ -180,7 +183,8 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
         sys.err("inherited descriptor {d} ({s}) has SO_TYPE {d}, SO_PROTOCOL {d}: zl4 borrows TCP listeners only", .{ fd, where, stype, protocol });
         return null;
     }
-    if ((getInt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN) orelse 0) != 1) {
+    const listening = getInt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN, "SO_ACCEPTCONN") orelse return null;
+    if (listening != 1) {
         sys.err("inherited descriptor {d} ({s}) is a TCP socket that is not listening", .{ fd, where });
         return null;
     }
@@ -194,17 +198,14 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
     // Only [::] promises both families (plan.Cover). Linux also reports
     // V6ONLY on specific IPv6 binds; those need no IPv4 coverage.
     if (!local.isV4() and local.isUnspecified()) {
-        const only = getInt(fd, sys.IPPROTO_IPV6, sys.IPV6_V6ONLY) orelse {
-            sys.err("inherited descriptor {d} ({s}): cannot read IPV6_V6ONLY", .{ fd, where });
-            return null;
-        };
+        const only = getInt(fd, sys.IPPROTO_IPV6, sys.IPV6_V6ONLY, "IPV6_V6ONLY") orelse return null;
         if (only != 0) {
             sys.err("listen tcp {s} (line {d}) requires IPv4 and IPv6, but inherited descriptor {d} has IPV6_V6ONLY on: pass a dual-stack listener", .{ where, l.line, fd });
             return null;
         }
     }
     var ok = true;
-    const nodelay = (getInt(fd, sys.IPPROTO_TCP, linux.TCP.NODELAY) orelse 0) != 0;
+    const nodelay = (getInt(fd, sys.IPPROTO_TCP, linux.TCP.NODELAY, "TCP_NODELAY") orelse return null) != 0;
     if (nodelay != l.nodelay) {
         sys.err("listen tcp {s} (line {d}) says nodelay {s}, but the inherited socket's TCP_NODELAY is {s}, and accepted connections inherit it: zl4 does not change a socket it borrows. Set it on the holder's socket, or match the listen block to it", .{
             where, l.line, if (l.nodelay) "on" else "off", if (nodelay) "on" else "off",
@@ -259,7 +260,7 @@ fn holderSocket(stream: bool, nodelay: bool) !sys.fd_t {
 }
 
 fn accepting(fd: sys.fd_t) bool {
-    return (getInt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN) orelse 0) == 1;
+    return getInt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN, "SO_ACCEPTCONN") == 1;
 }
 
 test "a passed count is honoured only for this process" {

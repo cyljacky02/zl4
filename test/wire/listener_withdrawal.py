@@ -65,9 +65,11 @@ Cases:
   borrow_dual          [::] serves both families through the same inherited socket
   borrow_v6_bound      [::1] needs only IPv6 coverage
   borrow_mptcp         a listening INET stream is not necessarily TCP
+  borrow_unreadable_*  deny one option read in the child, not the holder
 """
 import argparse
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -366,11 +368,45 @@ def conf(listeners, workers=2, drain='3s', sq=256, buffers=256, buffer_size=4096
     return text
 
 
+OPTIONS = {
+    'SO_TYPE': (socket.SOL_SOCKET, socket.SO_TYPE),
+    'SO_DOMAIN': (socket.SOL_SOCKET, socket.SO_DOMAIN),
+    'SO_PROTOCOL': (socket.SOL_SOCKET, socket.SO_PROTOCOL),
+    'SO_ACCEPTCONN': (socket.SOL_SOCKET, socket.SO_ACCEPTCONN),
+    'IPV6_V6ONLY': (socket.IPPROTO_IPV6, socket.IPV6_V6ONLY),
+    'TCP_NODELAY': (socket.IPPROTO_TCP, socket.TCP_NODELAY),
+}
+
+
+def deny_option(name):
+    """Child only: deny getsockopt(3, level, option, ...) and verify the fault."""
+    class Arg(ctypes.Structure):  # libseccomp scmp_arg_cmp
+        _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int),
+                    ('a', ctypes.c_uint64), ('b', ctypes.c_uint64)]
+
+    lib = ctypes.CDLL('libseccomp.so.2')
+    lib.seccomp_init.restype = ctypes.c_void_p
+    ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
+    nr = lib.seccomp_syscall_resolve_name(b'getsockopt')
+    args = (3, *OPTIONS[name])
+    match = (Arg * 3)(*(Arg(i, 4, v, 0) for i, v in enumerate(args)))  # SCMP_CMP_EQ
+    if not ctx or nr < 0 or lib.seccomp_rule_add_array(ctx, 0x50000 | errno.EPERM, nr, 3, match) != 0:
+        raise RuntimeError('seccomp rule failed')
+    if lib.seccomp_load(ctx) != 0:
+        raise RuntimeError('seccomp load failed')
+    lib.seccomp_release(ctx)
+    value = ctypes.c_int()
+    length = ctypes.c_uint(ctypes.sizeof(value))
+    if libc.getsockopt(*args, ctypes.byref(value), ctypes.byref(length)) != -1 or ctypes.get_errno() != errno.EPERM:
+        raise RuntimeError('expected EPERM')
+    os.write(2, f'launcher: denied {name} on fd 3: EPERM\n'.encode())
+
+
 class Zl4:
     """zl4 forked and exec'd directly, so its pid is known before exec:
     LISTEN_PID names it. Dies with the driver (PR_SET_PDEATHSIG)."""
 
-    def __init__(self, exe, root, name, text, inherit=None, notify=False, rlimit_as=None):
+    def __init__(self, exe, root, name, text, inherit=None, notify=False, rlimit_as=None, deny=None):
         d = Path(root) / name
         d.mkdir()
         self.dir = d
@@ -409,6 +445,8 @@ class Zl4:
                     os.dup2(keep, 3)  # inheritable, unlike every other descriptor
                     env['LISTEN_FDS'] = '1'
                     env['LISTEN_PID'] = str(os.getpid())
+                if deny:
+                    deny_option(deny)
                 os.execve(exe, [exe, '-c', str(self.cfg)], env)
             except BaseException as e:  # noqa: BLE001 - the child must never return
                 os.write(2, f'launcher: {e!r}\n'.encode())
@@ -829,10 +867,10 @@ def borrow_failed_start(exe, root, variant):
         h.close()
 
 
-def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TCP):
+def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TCP, deny=None):
     """Queue a request *before* launch. A refused run must not consume it."""
     obs, checks, pre = {}, {}, {}
-    reason = None
+    reason = deny
     if addr == '::' and only:
         reason = 'IPV6_V6ONLY'
     if protocol != socket.IPPROTO_TCP:
@@ -861,11 +899,13 @@ def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TC
         with socket.create_connection(('::1', P), timeout=1) as queued:
             queued.sendall(b'queued\n')
             queued.shutdown(socket.SHUT_WR)
-            run = Zl4(exe, root, 'candidate', text, inherit=h.fileno())
+            run = Zl4(exe, root, 'candidate', text, inherit=h.fileno(), deny=deny)
             try:
                 if reason:
                     obs['exit'] = run.wait(2)
                     obs['errors'] = run.errors()
+                    if deny:
+                        pre['fault_verified'] = f'launcher: denied {deny} on fd 3: EPERM' in run.log()
                     checks['named_refusal'] = obs['exit'] == 2 and reason in '\n'.join(obs['errors'])
                     obs['other'] = exchange(P2, 'other')
                     checks['no_other_service'] = obs['other'] == 'refused'
@@ -908,6 +948,8 @@ CASES = {
     'borrow_late_failure': lambda e, r: borrow_failed_start(e, r, 'late'),
     'borrow_mismatch': lambda e, r: borrow_failed_start(e, r, 'mismatch'),
     'borrow_udp': lambda e, r: borrow_failed_start(e, r, 'udp'),
+    **{f'borrow_unreadable_{name.lower()}': lambda e, r, n=name: borrow_coverage(e, r, deny=n)
+       for name in OPTIONS},
 }
 
 
