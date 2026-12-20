@@ -337,6 +337,14 @@ fn connectUpstream(w: *Worker, ci: u32) void {
     if (submitted) c.connect_armed = true;
 }
 
+/// Errnos with which this host, not the backend, refused a connect.
+pub fn isLocalConnectRefusal(e: linux.E) bool {
+    return switch (e) {
+        .ADDRNOTAVAIL, .AGAIN, .NOBUFS, .NOMEM => true,
+        else => false,
+    };
+}
+
 fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
     const c = w.conns.at(ci);
     // A connect completes once, so this is its final completion.
@@ -345,7 +353,10 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
 
     const l = &w.listeners[c.lid];
     if (cqe.res < 0) {
-        l.group.reportFailure(c.backend);
+        // A connect this host could not issue (no source port, no socket
+        // memory) says nothing about the backend: it is retried elsewhere
+        // like any failure, but it is not a vote to eject the backend (#169).
+        if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend);
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;
