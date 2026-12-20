@@ -117,7 +117,8 @@ on 6.12.115 (missing with reconciled counters).
   `224.0.0.1` or `ff02::1` datagram reached the backend twice, every build.
 - Listener retention (#142): right after a clean exit the control listener's
   port is still bound (`EADDRINUSE`) on `dba2290`, `293dd2f` and `trial`, both
-  kernels; on `dfde24a` it is free (#189 landed there). One observation per run.
+  kernels; on `dfde24a` it is free. Which integrated change did that is not
+  established here. One observation per run.
 - UDP `proxy_protocol` v1 and v2: refused, exit 2, port left free (#150).
 
 ## Gaps
