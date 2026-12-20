@@ -1,0 +1,45 @@
+case | build | rows ok/n | quiet before relief | oldest eligible age ms (max) | aggregate before relief | parked (buf_exhausted) | loop turns | kernel drops busy
+credit def live     free7 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.099 | 12,12 | 2,2 | 7,6 | 0,0
+credit def live     free7 win1.1 | (426193 | 1/2 | 7/12,12/12 | 1100.45 | 7,12 | 1,2 | 4,7 | 0,0
+credit def stop     free7 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.171 | 12,12 | 1,1 | 7,7 | 0,0
+credit def stop     free7 win1.1 | (426193 | 0/2 | 7/12,7/12 | 1101.795 | 7,7 | 1,1 | 5,5 | 0,0
+credit sma live     free7 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.103 | 12,12 | 1,2 | 6,8 | 0,0
+credit sma live     free7 win1.1 | (426193 | 2/2 | 12/12,12/12 | 0.122 | 12,12 | 2,2 | 7,7 | 0,0
+credit sma live paced    free7 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.26 | 12,12 | 0,0 | 26,26 | 0,0
+credit sma live paced    free7 win1.1 | (426193 | 2/2 | 12/12,12/12 | 0.207 | 12,12 | 0,0 | 26,26 | 0,0
+credit sma stop     free1 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.616 | 12,12 | 13,13 | 27,27 | 0,0
+credit sma stop     free1 win1.1 | (426193 | 0/2 | 1/12,1/12 | 1106.224 | 1,1 | 2,2 | 5,5 | 0,0
+credit sma stop     free7 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.194 | 12,12 | 1,1 | 7,7 | 0,0
+credit sma stop     free7 win1.1 | (426193 | 0/2 | 7/12,7/12 | 1107.4 | 7,7 | 1,1 | 5,5 | 0,0
+fair def live  long 32 stream500x16 free3 win1.1 | (2b3ab0 | 2/2 | 192/192,192/192 | 0.524 | 8992,8992 | 2780,2842 | 7074,7000 | 0,0
+fair def live  long 32 stream500x16 free3 win1.1 | (426193 | 0/2 | 3/192,74/192 | 1000.305 | 9,77 | 33,43 | 12,70 | 8572,8578
+fair def live  short 32 stream500x16 free3 win1.1 | (2b3ab0 | 2/2 | 192/192,192/192 | 6.454 | 8992,8977 | 2563,2586 | 7617,7596 | 0,0
+fair def live  short 32 stream500x16 free3 win1.1 | (426193 | 0/2 | 3/192,3/192 | 1111.646 | 3,3 | 33,33 | 5,5 | 8642,8594
+fair def stop  long 32  free3 win1.1 | (2b3ab0 | 2/2 | 192/192,192/192 | 1.119 | 342,342 | 114,114 | 263,263 | 0,0
+fair def stop  long 32  free3 win1.1 | (426193 | 0/2 | 96/192,96/192 | 1100.485 | 99,99 | 33,33 | 101,101 | 0,0
+fair def stop  short 32  free3 win1.1 | (2b3ab0 | 2/2 | 192/192,192/192 | 0.58 | 342,342 | 114,114 | 263,263 | 0,0
+fair def stop  short 32  free3 win1.1 | (426193 | 0/2 | 96/192,96/192 | 1108.843 | 99,99 | 33,33 | 101,101 | 0,0
+fair sma live  long 8 stream1000x1 free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 0.062 | 1148,1148 | 24,5 | 2248,2263 | 0,0
+fair sma live  long 8 stream1000x1 free3 win1.1 | (426193 | 0/2 | 45/48,28/48 | 1000.132 | 1145,1128 | 7,7 | 2250,2226 | 0,0
+fair sma live  long 8 stream500x16 free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 0.385 | 8848,8848 | 2381,2692 | 7762,7038 | 0,0
+fair sma live  long 8 stream500x16 free3 win1.1 | (426193 | 0/2 | 42/48,26/48 | 1006.199 | 64,29 | 10,14 | 80,25 | 8559,8626
+fair sma live  short 8 stream500x16 free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 6.191 | 8848,8833 | 2701,2690 | 6990,6927 | 0,0
+fair sma live  short 8 stream500x16 free3 win1.1 | (426193 | 0/2 | 3/48,3/48 | 1105.666 | 3,3 | 9,9 | 5,5 | 8594,8578
+fair sma stop  long 1  free3 win1.1 | (2b3ab0 | 2/2 | 6/6,6/6 | 0.091 | 156,156 | 52,52 | 108,108 | 0,0
+fair sma stop  long 1  free3 win1.1 | (426193 | 0/2 | 3/6,3/6 | 1108.699 | 6,6 | 2,2 | 8,8 | 0,0
+fair sma stop  long 8  free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 0.38 | 198,198 | 66,66 | 143,143 | 0,0
+fair sma stop  long 8  free3 win1.1 | (426193 | 0/2 | 24/48,24/48 | 1104.183 | 27,27 | 9,9 | 29,29 | 0,0
+fair sma stop  short 1  free3 win1.1 | (2b3ab0 | 2/2 | 6/6,6/6 | 0.25 | 156,156 | 52,52 | 108,108 | 0,0
+fair sma stop  short 1  free3 win1.1 | (426193 | 0/2 | 3/6,3/6 | 1105.509 | 6,6 | 2,2 | 8,8 | 0,0
+fair sma stop  short 8  free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 0.13 | 198,198 | 66,66 | 143,143 | 0,0
+fair sma stop  short 8  free3 win1.1 | (426193 | 0/2 | 24/48,24/48 | 1103.635 | 27,27 | 9,9 | 29,29 | 0,0
+fair sma stop paced short 8  free3 win1.1 | (2b3ab0 | 2/2 | 48/48,48/48 | 1.939 | 198,198 | 0,0 | 398,398 | 0,0
+fair sma stop paced short 8  free3 win1.1 | (426193 | 2/2 | 48/48,48/48 | 1.0 | 198,198 | 0,0 | 398,398 | 0,0
+nopress sma live     free64 win1.1 | (2b3ab0 | 2/2 | 12/12,12/12 | 0.066 | 12,12 | 0,0 | 4,8 | 0,0
+nopress sma live     free64 win1.1 | (426193 | 2/2 | 12/12,12/12 | 0.048 | 12,12 | 0,0 | 13,5 | 0,0
+zero def stop     free0 win1.1 | (2b3ab0 | 2/2 | 0/12,0/12 | 1412.342 | 0,0 | 2,2 | 3,3 | 0,0
+zero def stop     free0 win1.1 | (426193 | 2/2 | 0/12,0/12 | 1416.211 | 0,0 | 2,2 | 3,3 | 0,0
+zero sma stop     free0 win1.1 | (2b3ab0 | 2/2 | 0/12,0/12 | 1412.315 | 0,0 | 2,2 | 3,3 | 0,0
+zero sma stop     free0 win1.1 | (426193 | 2/2 | 0/12,0/12 | 1418.417 | 0,0 | 2,2 | 3,3 | 0,0
+zero sma stop     free0 win4.0 | (2b3ab0 | 2/2 | 0/12,0/12 | 4311.174 | 0,0 | 2,2 | 3,3 | 0,0
+zero sma stop     free0 win4.0 | (426193 | 2/2 | 0/12,0/12 | 4314.793 | 0,0 | 2,2 | 3,3 | 0,0

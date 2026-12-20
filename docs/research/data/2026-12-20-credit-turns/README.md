@@ -80,10 +80,28 @@ one lap per request (6,726–9,102 laps for 8,848 requests in the small-arena st
 At zero credit both builds turn 3 laps in 1.1 s and in 4 s: nothing is
 submitted into a dry ring (#28).
 
+## After merging the integration tip (`matrix-m4.jsonl`, `summary-m4.txt`)
+
+The local integration moved to `4261937` (#188, #189, #192) during this work.
+Merged as `2b3ab0a`; the conflict was in `worker.zig`, where #189 counts control
+operations before a draining worker may release its backing, so the turn's
+no-op became a counted control (`Op.turn`). Same guest and boot, same driver
+(`b2ca3c2b…`), builds `-j1` under the exclusive lock, digests in
+[`identity-m4.txt`](identity-m4.txt). Same 22 cases, ABBA, 88 rows, none
+invalid.
+
+- Merged candidate `2b3ab0a`: 44/44 meet the requirement.
+- Integration tip `4261937`, the applicable baseline now: fails every pressure
+  row with free credit and a burst or stream (7/12, 1/12, 3/6, 24/48, 96/192;
+  streams 3/48 to 42/48 and 3/192 to 74/192 with about 8,600 busy requests
+  overflowing their socket). Both `credit small live` rows and one of two
+  `credit default live` rows passed on the tip: a live burst need not exhaust
+  the arena. Controls (paced, zero, nopress) pass on both.
+
 ## Supporting seam: Worker Dispatch
 
 `zig build test` (all 35 steps, rerun four times each on candidate and
-baseline trees, rc 0; the `failed command` lines in the logs are steps that
+baseline trees, rc 0, and once on the merge with `-j1`, rc 0; the `failed command` lines in the logs are steps that
 print expected warnings). New or changed cases:
 
 - `src/rearm.zig`: oldest-first turn at 1 free and none at 0; a newly due
