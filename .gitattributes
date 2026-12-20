@@ -14,3 +14,5 @@ docs/research/data/2026-12-20-issue175/z156-floor/m568c1d0/console.txt -whitespa
 docs/research/data/2026-12-20-issue175/z156-floor/red3-8dfb1d2/console.txt -whitespace
 # A unified diff kept as source: its empty context lines are a single space.
 docs/research/data/2026-12-20-issue169/native-udp-162/695b76f-on-91636a3.patch -whitespace
+# Verbatim `zig build test` transcript; it ends with a blank line.
+docs/research/data/2026-12-20-issue169/z149-next/merge-234b38d/m234b38d.unit.log -whitespace
