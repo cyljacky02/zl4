@@ -321,6 +321,8 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
                 w.stats.udp_source_unavailable.inc();
                 w.stats.udp_flows_refused.inc(.source);
             },
+            error.MemoryUnavailable => w.stats.udp_flows_refused.inc(.memory),
+            error.DescriptorsUnavailable => w.stats.udp_flows_refused.inc(.descriptors),
             error.Sys => {
                 w.stats.udp_flows_refused.inc(.connect);
                 w.stats.connect_failed.inc();

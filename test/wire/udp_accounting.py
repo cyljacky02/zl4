@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """#188 Process / Wire. Run via udp_accounting.sh ZL4 OUT.jsonl CASE."""
+import ctypes
+import errno
 import hashlib
 import http.client
 import json
@@ -150,6 +152,68 @@ def verify_failure(m):
         check(m, d, 2 + bad, 2 + bad, 2, {'message_size': int(bad)})
 
 
+def deny_syscall(name, err):
+    # Fault injection confined to the unprivileged child, before exec. The
+    # peers still use normal sockets and independently verify non-delivery.
+    lib = ctypes.CDLL('libseccomp.so.2')
+    lib.seccomp_init.restype = ctypes.c_void_p
+    ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
+    nr = lib.seccomp_syscall_resolve_name(name.encode())
+    require(ctx and nr >= 0, 'seccomp setup')
+    require(lib.seccomp_rule_add(ctx, 0x50000 | err, nr, 0) == 0, 'seccomp errno rule')
+    require(lib.seccomp_load(ctx) == 0, 'seccomp load')
+    lib.seccomp_release(ctx)
+
+
+def local_connect(client, server):
+    for i in range(3):
+        client.sendto(bytes([i]), VIP)
+    quiet(client, server)
+
+
+def verify_local_connect(m):
+    expect(m, 'connect_failed', 0)
+    expect(m, 'udp_sessions_opened', 0)
+    expect(m, 'udp_dropped', 3)
+    expect(m, 'udp_flows_refused{reason="memory"}', 3)
+    expect(m, 'udp_flows_refused{reason="connect"}', 0)
+    check(m, 'up', 3, 0, 0, admission=3)
+    check(m, 'down', 0, 0, 0)
+
+
+def delayed(client, server):
+    client.sendto(b'open', VIP)
+    peer = receive(server, b'open')
+    for i in range(16):
+        server.sendto(bytes([i]) * 1200, peer)
+    # Two reads before significant credit returns. Refuse a run where the
+    # intended pressure didn't happen, even if the final totals are right.
+    time.sleep(.03)
+    ROW['during'] = [scrape(), scrape()]
+    for sample in ROW['during']:
+        require(sample['bufs_held'] >= 8, 'delayed completion precondition')
+        expect(sample, 'udp_packets_down', 16)
+    remaining = set(range(16))
+    while remaining:
+        data, addr = client.recvfrom(65536)
+        require(addr == VIP and len(data) == 1200 and data == data[:1] * len(data), 'wrong reply or source')
+        remaining.remove(data[0])
+        ROW['receipts'].append([time.monotonic_ns(), addr, len(data), data[0]])
+    quiet(client, server)
+    for sample in ROW['during']:
+        pending = sample[key('pending', 'down')]
+        require(pending >= 8, 'missing pending sends')
+        expect(sample, key('local_completed', 'down'), 16 - pending)
+        expect(sample, key('deferred', 'down'), 0)
+
+
+def verify_delayed(m):
+    check(m, 'up', 1, 1, 1)
+    check(m, 'down', 16, 16, 16)
+    expect(m, 'udp_dropped', 0)
+    expect(m, 'io_errors', 0)
+
+
 def unreachable(client, server):
     # Independent sentinel proves the route, then close the port. Linux
     # reports ICMP on the connected receive; no second datagram existed.
@@ -179,6 +243,8 @@ def main():
     require(os.geteuid() != 0 and os.getenv('ISOLATED_NET') == ROW['netns'] and
             socket.if_nameindex() == [(1, 'lo')], 'requires launcher and private netns')
     run, verify = {'cohort': (cohort, verify_cohort), 'fail_up': (too_large, verify_failure),
+                   'local_connect': (local_connect, verify_local_connect),
+                   'delayed': (delayed, verify_delayed),
                    'fail_down': (too_large, verify_failure), 'unreachable': (unreachable, verify_unreachable)}[CASE]
     if CASE == 'fail_up':
         VIP = ('::1', VIP[1], 0, 0)
@@ -193,6 +259,7 @@ max_conns 16
 drain_timeout 2s
 listen udp {endpoint(VIP)} {{
  idle_timeout 0
+ sndbuf {1 if CASE == 'delayed' else 0}
  server {endpoint(SERVER)}
 }}
 '''
@@ -206,8 +273,9 @@ listen udp {endpoint(VIP)} {{
         client.bind((VIP[0], 63003))
         client.settimeout(2)
         server.settimeout(2)
+        fault = (lambda: deny_syscall('connect', errno.ENOMEM)) if CASE == 'local_connect' else None
         with log.open('w') as out:
-            proc = subprocess.Popen([BIN, '-c', cfg], stderr=out, stdout=out)
+            proc = subprocess.Popen([BIN, '-c', cfg], stderr=out, stdout=out, preexec_fn=fault)
         try:
             deadline = time.monotonic() + 5
             while True:

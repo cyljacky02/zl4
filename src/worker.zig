@@ -3155,6 +3155,42 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
+test "UDP cancellation settles only its target and does not consume another pending send" {
+    try Fixture.inChild(.{ .proto = .udp }, udpCancelledSend);
+}
+
+fn udpCancelledSend(fx: *Fixture) !void {
+    const w = &fx.w;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const n = datagram(w, 0, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const request = UD.unpack(queued(w, 0).user_data);
+    const recv = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, request.op);
+    // Empty reply: no payload buffer, but a full send obligation.
+    w.dispatch(posted(recv, 0, 0));
+    const reply = UD.unpack(queued(w, 1).user_data);
+    try std.testing.expectEqual(Op.udp_send_cli, reply.op);
+    try std.testing.expect(w.cancelByUserData(request.pack()));
+    const cancel = UD.unpack(queued(w, 0).user_data);
+    w.dispatch(posted(cancel, 0, 0));
+    const up = fx.stats.udp(.up);
+    const down = fx.stats.udp(.down);
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), up.cancelled.get());
+    w.dispatch(posted(request, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), up.cancelled.get());
+    try std.testing.expectEqual(@as(u64, 0), up.local_completed.get());
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    w.dispatch(posted(reply, 0, 0));
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
 /// The entries queued since the last submit, oldest first.
 const Queued = struct {
     w: *Worker,
