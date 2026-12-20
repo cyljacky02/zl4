@@ -40,9 +40,12 @@ udp_move_transactional.sh in a disposable guest.
 health_send checks. One client reaches several local addresses. On each
 worker its first A and B are separate bindings; the B sibling stays put
 through the refusal or replacement of A. --pinned tests the product without
-the held policy on the same topology, using explicit TCP checks.
+the held policy on the same topology, using explicit TCP checks. The separate connect-failure
+case gives B a reachable check port but no UDP route: one real failed
+replacement, distinct from a local deferral.
 """
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -223,10 +226,12 @@ def lowest_free_fd(pid):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('zl4', type=Path)
-    ap.add_argument('--order', choices=('full-first', 'nonfull-first'), required=True)
+    ap.add_argument('--order', choices=('full-first', 'nonfull-first', 'connect-failure'), required=True)
     ap.add_argument('--wildcard', action='store_true')
     ap.add_argument('--pinned', action='store_true')
     args = ap.parse_args()
+    if args.order == 'connect-failure' and (not args.wildcard or args.pinned):
+        ap.error('connect-failure requires --wildcard and the held policy')
     if args.pinned and not args.wildcard:
         ap.error('--pinned requires --wildcard')
     out = {'issue': 172, 'order': args.order, 'errors': [], 'events': [], 'phases': {},
@@ -265,11 +270,21 @@ def main():
 
 
 def run(zl4, tmp, out, lo, hi):
-    udp = {k: socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for k in BACKENDS}
-    for k, s in udp.items():
-        s.bind(BACKENDS[k])
     wildcard, pinned = out['wildcard'], out['pinned']
-    native = wildcard and not pinned
+    failed = out['order'] == 'connect-failure'
+    native = wildcard and not (pinned or failed)
+    targets = BACKENDS.copy()
+    udp = {k: socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for k in BACKENDS}
+    if failed:
+        # No external route exists in this namespace. Bind the observer
+        # without installing a local route or changing any network setting.
+        targets['B'] = ('192.0.2.1', BACKENDS['B'][1])
+        udp['B'].setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_FREEBIND', 15), 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+            out['connect_errno'] = control.connect_ex(targets['B'])
+            require(out['connect_errno'] == errno.ENETUNREACH, 'B must have no UDP route')
+    for k, s in udp.items():
+        s.bind(targets[k])
     filler_vip = (FILLER[0], 62601) if wildcard else FILLER
     listener = '0.0.0.0' if wildcard else VIP[0]
     checks = {} if native else {k: listen_tcp(a) for k, a in CHECKS.items()}
@@ -278,7 +293,7 @@ def run(zl4, tmp, out, lo, hi):
     # probes. The port refusal here is the move's, not a probe collision.
     settings = ('health_interval 2500ms\n health_timeout 80ms\n health_fall 1\n health_rise 1\n health_send f00d'
                 if native else 'health_interval 100ms\n health_timeout 80ms\n health_fall 3\n health_rise 2')
-    servers = '\n '.join(f'server {HOST}:{BACKENDS[k][1]}' + ('' if native else f' check={HOST}:{CHECKS[k][1]}')
+    servers = '\n '.join(f'server {targets[k][0]}:{targets[k][1]}' + ('' if native else f' check={HOST}:{CHECKS[k][1]}')
                          for k in 'AB')
     sibling_listener = '' if wildcard else f'''listen udp {SIBLING[0]}:{SIBLING[1]} {{
  idle_timeout 0
@@ -410,7 +425,8 @@ listen udp {listener}:{VIP[1]} {{
                 relieve()
         d = delta(scrape(), before)
         legacy = dict(udp_dropped=1, **(legacy_extra or {}))
-        counters(d, legacy, {'udp_moves_attempted': 1, 'udp_moves_deferred': 1,
+        outcome = 'udp_moves_failed' if reason == 'connect' else 'udp_moves_deferred'
+        counters(d, legacy, {'udp_moves_attempted': 1, outcome: 1,
                              'udp_rejected{direction="up",reason="move"}': 1,
                              f'udp_moves_refused{{reason="{reason}"}}': 1}, tag)
         check(binding_of(sockets, old[1]) is not None, 'os', f'{tag}: prior binding absent before the move')
@@ -496,6 +512,25 @@ listen udp {listener}:{VIP[1]} {{
 
         bindings = [[], []]
         c0 = new_client(CLIENT_BASE)
+        if failed:
+            addr = ('127.0.0.4', VIP[1])
+            w, name, old = open_one(c0, 'open:failed', addr)
+            require(name == 'A', 'primary was not A')
+            checks['A'].shutdown(socket.SHUT_RDWR)
+            checks['A'].close()
+            wait_for(f'{HOST}:{BACKENDS["A"][1]} is DOWN')
+            out['health_down'] = {}
+            out['initial'] = scrape(out['health_down'])
+            require(any('transport="tcp",target="127.0.0.1:62621",result="pass"' in metric
+                        for metric in out['health_down']), 'B check port not healthy')
+            out['phases']['connect'] = refusal(w, c0, old, 'move:no-route', 'connect', {'connect_failed': 1}, vip=addr)
+            checks['A'] = listen_tcp(CHECKS['A'])
+            wait_for(f'{HOST}:{BACKENDS["A"][1]} is UP')
+            check(exchange(c0, 'back', 'A', addr, .2)[1] == old, 'peer', 'failed move lost the prior binding')
+            out['final'] = scrape()
+            out['total'] = delta(out['final'], out['initial'])
+            check(out['total'].get('udp_sessions_moved') == 0, 'ledger', 'failure counted as movement')
+            return
         twins = [None, None]
         if wildcard:
             # The reuseport hash may differ across reached addresses. Require

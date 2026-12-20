@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Process / Wire acceptance for #172 (udp_move_transactional.py).
 #
-#   udp_move_transactional.sh ZL4 OUT.jsonl [--wildcard [--pinned]] [full-first|nonfull-first ...]
+#   udp_move_transactional.sh ZL4 OUT.jsonl [--wildcard [--pinned]] [full-first|nonfull-first|connect-failure ...]
 #
 # Trusted, disposable Linux guest; non-root user with passwordless sudo. Each
 # case gets a fresh network namespace under a watchdog. The only sysctl

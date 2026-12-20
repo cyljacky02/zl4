@@ -31,7 +31,11 @@ case $mode in
     timeout -k 5 360 "$Z" build --release -Dtarget=aarch64-linux -Dcommit="$label" -j1 --summary all
     sha256sum zig-out/bin/zl4
     flags=(--wildcard)
-    if [[ $mode == pin ]]; then flags+=(--pinned); fi
+    if [[ $mode == pin ]]; then
+      flags+=(--pinned)
+    else
+      flags+=(full-first nonfull-first connect-failure)
+    fi
     timeout -k 5 280 bash test/wire/udp_move_transactional.sh zig-out/bin/zl4 out.jsonl "${flags[@]}" ;;
   *) exit 2 ;;
 esac
