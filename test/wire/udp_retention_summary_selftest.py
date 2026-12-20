@@ -17,14 +17,14 @@ def audit(*paths):
 
 
 class ReceiptAudit(unittest.TestCase):
-    def planted(self, change, lane=1):
+    def planted(self, change, lane=1, *, sort_keys=False):
         source = LANES[lane]
         rows = [json.loads(line) for line in source.read_text().splitlines()]
         change(rows)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'rows.jsonl'
             path.with_name('identity.txt').write_bytes(source.with_name('identity.txt').read_bytes())
-            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            path.write_text(''.join(json.dumps(row, sort_keys=sort_keys) + '\n' for row in rows))
             return audit(path)
 
     def reject(self, change, lane=1):
@@ -126,6 +126,25 @@ class ReceiptAudit(unittest.TestCase):
             'total X 5760 2197 2267 1296 8639040 2996749 2464475 3177816',
         ):
             self.assertIn(line, result.stdout)
+
+    def test_json_key_order_does_not_change_a_mutant_verdict(self):
+        result = self.planted(lambda rows: None, sort_keys=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Xm caught 4/4', result.stdout)
+        self.reject(lambda rows: rows[7]['violations'].__setitem__(0, 'integrity: skipped'))
+
+    def test_incomplete_or_contradictory_samples_are_not_trials(self):
+        for change in (
+            lambda rows: rows[2]['retention'].pop('peak_kernel_t'),
+            lambda rows: rows[2].update(timing={}),
+            lambda rows: rows[2]['protected']['tcp'].update(n=10000),
+            lambda rows: rows[2]['retention'].update(peak_cell_bytes=-1),
+            lambda rows: rows[2]['retention'].update(cell_bytes_peak=0, peak_cell_bytes=0),
+            lambda rows: rows[2].update(exit=False),
+            lambda rows: rows[2]['cpu'].update(cpu_s=0.0300004),
+        ):
+            with self.subTest(change=change):
+                self.reject(change)
 
     def test_complete_rotated_matrix_once_per_session(self):
         for i in range(3):

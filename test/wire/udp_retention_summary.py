@@ -6,6 +6,7 @@ Exit 2: invalid/incomplete evidence or failed controls. Exit 1: no common
 contract qualifier. Exit 0: at least one arm qualifies in every supplied
 session. Never pool clocks, sessions or mutants for the CPU comparison.
 """
+import ast
 import hashlib
 import json
 import math
@@ -137,14 +138,15 @@ def check_limits(r, mutant):
     require(m == dict(arena=buffers * 4096, store=store, busy_kernel_sndbuf=tb, total=total,
                       cap=524288 * 1.05, receive_queues_rb=[212992]) and ret['busy_tb'] == tb,
             'payload budget or socket limits')
-    require(0 < ret['peak_held'] <= buffers and ret['after_drain_held'] == 0, 'arena bounds')
+    require(0 < ret['peak_held'] <= buffers and ret['after_drain_held'] == 0 and ret['peak_kernel_t'] > 0,
+            'arena bounds or missing kernel pressure')
     if arm.startswith('T'):
         require(ret['peak_kernel_t'] > tb / 2, 'kernel pressure not reached')
     require((r['accounting']['cell_shed'] > 0) == (enforced and not mutant), 'budget pressure')
     if enforced:
         require(0 <= ret['peak_cell_held'] <= ret['cell_buffers_peak'] <= cap, 'cell buffer limit')
         if not mutant:
-            require(0 <= ret['peak_cell_bytes'] <= ret['cell_bytes_peak'] <= (byte_cap or cap * 4096 + store),
+            require(0 < ret['peak_cell_bytes'] <= ret['cell_bytes_peak'] <= (byte_cap or cap * 4096 + store),
                     'cell byte limit')
             require(ret['cell_buffers_peak'] == cap or byte_cap and ret['cell_bytes_peak'] > byte_cap - 4096,
                     'no observed binding limit')
@@ -155,6 +157,15 @@ def check_limits(r, mutant):
             (end['cell_bytes'] > 0 if mutant else end['cell_bytes'] == (0 if enforced else None)), 'not quiescent')
 
 
+def violation_value(text):
+    # The mutant driver embeds Python dicts in three diagnostics. JSON object
+    # order can change in transit; compare the contents, not the repr order.
+    prefix, _, detail = text.partition(': ')
+    if prefix in ('integrity', 'not quiescent', 'recovery'):
+        return prefix, ast.literal_eval(detail)
+    return text
+
+
 def check_outcome(r, mutant):
     fields = set('kernel boot_id driver_sha256 binary sha256 version arm scenario label role config wmem_max '
                  'wmem_default rmem_default check_rc launch_cell_lines memory drained busy recovery integrity '
@@ -162,8 +173,11 @@ def check_outcome(r, mutant):
                  'exit log_tail'.split())
     if r['scenario'] == 'stream':
         fields.add('busy_last_second')
-    require(set(r) == fields and r['check_rc'] == r['exit'] == 0 and r['tcp_closed_before_stop'] is True,
-            'incomplete or unsuccessful trial')
+    require(set(r) == fields and r['tcp_closed_before_stop'] is True and
+            all(type(r[k]) is int and r[k] == 0 for k in ('check_rc', 'exit')), 'incomplete or unsuccessful trial')
+    timing = r['timing']
+    require(0 < timing['drain_s'] <= 14 and 0 < timing['offer_s'] < math.inf and
+            (r['scenario'] != 'stream' or timing['offer_s'] >= 1.993), 'missing or inconsistent timing')
     q = r['qdisc']
     counts(q, 'drops backlog qlen packets')
     require(r['drained'] is True and q['packets'] > 0 and q['qlen'] == q['backlog'] == 0, 'not drained')
@@ -182,6 +196,7 @@ def check_outcome(r, mutant):
                 f'inconsistent protected {kind}')
         if p['late']:
             violations.append(f'protected {kind}: {p["late"]} late, 0 missing, 0 stray (max {p["max_ms"]} ms)')
+    require(r['protected']['udp']['n'] == r['protected']['tcp']['n'], 'incomplete paired probes')
     require(bool(r['protected']['udp']['late']) == control and bool(violations) == control,
             'expected protected deadline failure only on B/T0')
     it = r['integrity']
@@ -200,7 +215,8 @@ def check_outcome(r, mutant):
     useful = r.get('busy_last_second', r['busy'])['useful_ip_bytes']
     if useful < 76800:
         violations.append(f'useful-by-deadline {useful} IP bytes < 76800')
-    require(r['violations'] == violations, 'driver verdict disagrees with wire evidence')
+    require(list(map(violation_value, r['violations'])) == list(map(violation_value, violations)),
+            'driver verdict disagrees with wire evidence')
 
 
 def check_cpu(r, legacy):
@@ -212,7 +228,7 @@ def check_cpu(r, legacy):
                 f'unusable CPU measurement: {field}')
     offered = r['busy']['offered']
     ticks_us = round(cpu['cpu_s'] * 1e6)
-    require(ticks_us > 0 and ticks_us % 10000 == 0, 'expected 10 ms stat ticks')
+    require(round(cpu['cpu_s'], 2) == cpu['cpu_s'] and ticks_us > 0, 'expected 10 ms stat ticks')
     raw_us = ticks_us if legacy else cpu['run_ms'] * 1000
     # The driver independently rounded run_ms to 1 us and per_offered_us to 0.01 us.
     require(abs(raw_us - cpu['per_offered_us'] * offered) <= 0.5 + 0.005 * offered,
@@ -239,7 +255,7 @@ def load(paths):
             try:
                 check_outcome(r, r['label'].startswith('Xm-'))
                 check_cpu(r, key == LANE1)
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, SyntaxError) as exc:
                 raise ValueError(f'{path} {r["label"]}: {exc}') from exc
         sessions[key] = rows
     return sessions
