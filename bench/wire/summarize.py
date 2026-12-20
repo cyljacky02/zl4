@@ -3,9 +3,10 @@
 passed and failed checks, invalid preconditions, and the observations that
 are recorded but not judged (group traffic, pressure outcomes).
 
-    python3 summarize.py run.jsonl [run.jsonl ...]
+    python3 summarize.py run.jsonl[.gz] [...]
 """
 import collections
+import gzip
 import json
 import sys
 
@@ -15,7 +16,9 @@ def group_of(case):
 
 
 def summarize(path):
-    rows = [json.loads(l) for l in open(path)]
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt') as f:
+        rows = [json.loads(l) for l in f]
     ident = next((r for r in rows if r['kind'] == 'identity'), {})
     summary = next((r for r in rows if r['kind'] == 'summary'), {'status': 'incomplete (no summary)'})
     print('== %s' % path)
