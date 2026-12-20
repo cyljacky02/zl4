@@ -12,10 +12,12 @@
 //!   descriptors, files or kernel memory. That one waits for the tick: nothing
 //!   else tells the worker one has been freed.
 //! - A receive due while userspace holds every buffer parks instead of being
-//!   submitted, and the first flush that leaves an eighth of the arena free
-//!   makes every parked receive due again: every buffer comes back through a
-//!   flush. An ENOBUFS completion is an end like any other, and the re-arm
-//!   after it parks only if no buffer is left.
+//!   submitted. With any free buffers, the oldest waiters get a bounded
+//!   turn each lap (#143, #183): a batch at an eighth free or more, one
+//!   otherwise. The held buffers may never come back, so the bulk wake
+//!   alone could strand a receive with buffers free. A newly due receive
+//!   queues behind earlier waiters even with headroom. Zero credit gives
+//!   no turn, so nothing is submitted into a dry ring (#28).
 //! - A retired arm (its listener drains, its connection or session closes)
 //!   is never due again. Retiring one in flight owes a cancel.
 //!
@@ -37,8 +39,8 @@ pub const State = enum(u3) {
     /// An accept that ran out of descriptors, files or kernel memory. Nothing
     /// tells the worker when one frees, so the tick tries again.
     short_of_descriptors,
-    /// A receive that was due while userspace held every buffer. It waits on
-    /// its worker's `Parked` list: every buffer comes back through a flush.
+    /// A due receive waiting on its worker's `Parked` list for a buffer
+    /// or for earlier waiters to take their turns.
     short_of_buffers,
     /// Never submitted again: its listener drains, or its connection or
     /// session closes.
@@ -115,42 +117,85 @@ pub const Arm = packed struct(u32) {
     }
 };
 
-/// One worker's receives parked for want of a buffer, linked through the arms
-/// themselves, so parking allocates nothing. The worker passes itself as
-/// `host`, and `host.armOf(node)` is the arm `node` names.
+/// One worker's receives parked for want of a buffer, in the order they
+/// parked, linked through the arms themselves, so parking allocates nothing.
+/// The worker passes itself as `host`, and `host.armOf(node)` is the arm
+/// `node` names.
 pub const Parked = struct {
+    /// The oldest waiter, which the next turn goes to.
     head: Node = NIL,
+    /// The newest waiter, behind which the next one parks.
+    tail: Node = NIL,
+    /// The waiter `turn` let through, until `endTurn`: admitted ahead of the
+    /// queue once.
+    granted: Node = NIL,
 
     pub const Admission = enum {
         /// Due, with a buffer left: the worker submits it now.
         submit,
-        /// Due while userspace holds every buffer: parked until `wake`.
+        /// Due while userspace holds every buffer: parked until a turn.
         parked,
+        /// Due with buffers free, but behind receives already waiting:
+        /// queued until its turn. It does not count as a shortage.
+        queued,
         /// In flight, parked already, short of descriptors, or retired.
         not_due,
     };
 
-    /// The receive at `node`, about to be submitted, with `available`
-    /// buffers not held by userspace. With none, it would fail ENOBUFS at
-    /// once, so it parks instead.
+    /// Attempts per lap, not successful submissions. Keep bulk re-arms to
+    /// at most a quarter of the smallest configured SQ (128 entries), even
+    /// when the entire arena comes back. A multishot can take more than one
+    /// buffer; this is a bound on worker work, not a reservation of buffers.
+    pub fn budget(available: u32, count: u32) u32 {
+        if (available < count / 8) return @min(available, 1);
+        return @min(available, 32);
+    }
+
+    /// A new arm is never the waiter granted the current turn. This check
+    /// does not link a provisional arm into the queue or reserve a buffer.
+    pub fn canAdmitNew(self: *const Parked, available: u32) bool {
+        return available != 0 and !self.waiting();
+    }
+
+    /// Even with bulk headroom, only a granted waiter may pass the queue.
     pub fn admit(self: *Parked, host: anytype, node: Node, available: u32) Admission {
         const a = host.armOf(node);
         if (!a.due()) return .not_due;
-        if (available != 0) return .submit;
+        if (self.canAdmitNew(available) or (available != 0 and node == self.granted))
+            return .submit;
         a.state = .short_of_buffers;
-        a.next = self.head;
-        self.head = node;
-        return .parked;
+        a.next = NIL;
+        if (self.tail == NIL) self.head = node else host.armOf(self.tail).next = node;
+        self.tail = node;
+        return if (available == 0) .parked else .queued;
     }
 
-    /// A flush published buffers and left `available` of the arena's `count`
-    /// free. From an eighth free on, every parked arm is due again, and the
-    /// result yields each for the worker to submit; below that, none.
-    pub fn wake(self: *Parked, host: anytype, available: u32, count: u32) Woken(@TypeOf(host)) {
-        if (available < count / 8) return .{ .host = host, .node = NIL };
-        const head = self.head;
-        self.head = NIL;
-        return .{ .host = host, .node = head };
+    /// With `available` buffers free, the oldest waiter's turn: it leaves the
+    /// queue due, and `admit` lets it past the queue until `endTurn`. With
+    /// none free, or nobody waiting, no turn. One receive per turn: the work
+    /// a turn admits is what that one receive takes of `available`.
+    pub fn turn(self: *Parked, host: anytype, available: u32) ?Node {
+        if (available == 0 or self.head == NIL) return null;
+        const node = self.head;
+        const a = host.armOf(node);
+        std.debug.assert(a.state == .short_of_buffers);
+        self.head = a.next;
+        if (self.head == NIL) self.tail = NIL;
+        a.next = NIL;
+        a.state = .unarmed;
+        self.granted = node;
+        return node;
+    }
+
+    /// The worker has submitted the turn's receive, or could not: the turn is
+    /// spent either way.
+    pub fn endTurn(self: *Parked) void {
+        self.granted = NIL;
+    }
+
+    /// Whether a receive waits.
+    pub fn waiting(self: *const Parked) bool {
+        return self.head != NIL;
     }
 
     /// Never again. Returns whether a cancel is owed: the arm was in flight.
@@ -177,6 +222,7 @@ pub const Parked = struct {
             const next = host.armOf(at).next;
             if (at == node) {
                 if (prev == NIL) self.head = next else host.armOf(prev).next = next;
+                if (self.tail == node) self.tail = prev;
                 host.armOf(node).next = NIL;
                 return;
             }
@@ -185,26 +231,6 @@ pub const Parked = struct {
         }
     }
 };
-
-/// The arms one `Parked.wake` made due, in no promised order. Each is due
-/// before `next` yields it, and its link is read first, so submitting one
-/// may park it again.
-pub fn Woken(comptime Host: type) type {
-    return struct {
-        host: Host,
-        node: Node,
-
-        pub fn next(self: *@This()) ?Node {
-            const node = self.node;
-            if (node == NIL) return null;
-            const a = self.host.armOf(node);
-            self.node = a.next;
-            a.next = NIL;
-            if (a.state == .short_of_buffers) a.state = .unarmed;
-            return node;
-        }
-    };
-}
 
 /// How long an accept stayed out of what it needs, for the log: one warning
 /// when it begins, one line when it ends (#117).
@@ -271,24 +297,13 @@ const TestArms = struct {
     pub fn armOf(self: *TestArms, node: Node) *Arm {
         return &self.arms[node];
     }
-
-    /// Every node `woken` yields, as a set.
-    fn yielded(woken: anytype) !std.bit_set.Static(8) {
-        var set: std.bit_set.Static(8) = .empty;
-        while (woken.next()) |node| {
-            try testing.expect(!set.isSet(node));
-            set.set(node);
-        }
-        return set;
-    }
 };
 
 // #28. A receive submitted into an empty ring fails at once with ENOBUFS,
 // data or no data: io_uring picks the buffer before it looks for data. A
 // receive due while userspace holds every buffer parks instead, and the tick
-// does not move it. Every buffer comes back through a flush, and the first
-// flush that leaves an eighth of the arena free wakes every parked arm.
-test "a receive due while every buffer is held parks until a flush leaves the arena headroom" {
+// does not move it. Returned credit permits one or a batch of attempts.
+test "a dry ring parks receives and returned credit sets a bounded budget" {
     var arms: TestArms = .{};
     var parked: Parked = .{};
     // One buffer left is enough: submitted at once.
@@ -300,19 +315,10 @@ test "a receive due while every buffer is held parks until a flush leaves the ar
     try testing.expect(!arms.armOf(4).due());
     try testing.expectEqual(Arm.Tick.waiting, arms.armOf(1).tick());
 
-    // A 64-buffer arena with 7 free is still starved: nothing moves.
-    var starved = parked.wake(&arms, 7, 64);
-    try testing.expectEqual(@as(usize, 0), (try TestArms.yielded(&starved)).count());
-    try testing.expect(!arms.armOf(4).due());
-
-    // 8 free is headroom: both are due again, and none is left parked.
-    var woken = parked.wake(&arms, 8, 64);
-    const set = try TestArms.yielded(&woken);
-    try testing.expectEqual(@as(usize, 2), set.count());
-    try testing.expect(set.isSet(1) and set.isSet(4));
-    try testing.expect(arms.armOf(1).due() and arms.armOf(4).due());
-    var after = parked.wake(&arms, 64, 64);
-    try testing.expectEqual(@as(usize, 0), (try TestArms.yielded(&after)).count());
+    try testing.expectEqual(@as(u32, 0), Parked.budget(0, 64));
+    try testing.expectEqual(@as(u32, 1), Parked.budget(7, 64));
+    try testing.expectEqual(@as(u32, 8), Parked.budget(8, 64));
+    try testing.expectEqual(@as(u32, 32), Parked.budget(8192, 8192));
 }
 
 // Cancellation, an error, ENOBUFS, the kernel ending a multishot: whatever
@@ -362,14 +368,120 @@ test "a retired arm is never due again, and leaves the parked list whole" {
     // Parked, in the middle of the list: no cancel, and the arms on either
     // side of it still wake; it does not.
     try testing.expect(!parked.retire(&arms, 3));
-    var woken = parked.wake(&arms, 64, 64);
-    const set = try TestArms.yielded(&woken);
-    try testing.expectEqual(@as(usize, 2), set.count());
-    try testing.expect(set.isSet(2) and set.isSet(4));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 2, 4 }, try turns(&arms, &parked, 64, &order));
     try testing.expect(!arms.armOf(3).due());
 
     // Never submitted (a connection that never connected): nothing owed.
     try testing.expect(!parked.retire(&arms, 5));
     try testing.expect(!arms.armOf(5).due());
     try testing.expectEqual(Arm.Tick.waiting, arms.armOf(5).tick());
+}
+
+/// Turns until `parked` has none to give at `available`, each admitted and
+/// submitted as the worker would, as the nodes they went to, in order.
+fn turns(arms: *TestArms, parked: *Parked, available: u32, out: []Node) ![]Node {
+    var n: usize = 0;
+    while (parked.turn(arms, available)) |node| {
+        try testing.expectEqual(Parked.Admission.submit, parked.admit(arms, node, available));
+        parked.endTurn();
+        arms.armOf(node).submitted();
+        out[n] = node;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+// #143/#183. A 64-buffer arena with 1 to 7 free is below the bulk wake, and
+// nothing else may ever return a buffer: the held ones can sit behind a peer
+// that never reads. Positive credit still gives a parked receive a turn, the
+// oldest first, one receive per turn. Zero credit gives none (#28).
+test "positive credit below the bulk wake gives the oldest parked receive a turn, and zero credit none" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    for ([_]Node{ 1, 4, 2 }) |node| try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, node, 0));
+    // Zero credit: no turn, nobody due.
+    try testing.expectEqual(@as(?Node, null), parked.turn(&arms, 0));
+    try testing.expect(!arms.armOf(1).due());
+
+    // One free buffer: the oldest gets the turn, and only it.
+    try testing.expectEqual(@as(?Node, 1), parked.turn(&arms, 1));
+    try testing.expect(arms.armOf(1).due() and !arms.armOf(4).due() and !arms.armOf(2).due());
+    try testing.expectEqual(Parked.Admission.submit, parked.admit(&arms, 1, 1));
+    parked.endTurn();
+    arms.armOf(1).submitted();
+    // Its turn took the buffer, and its receive ran out again: it waits
+    // behind the others now, not ahead of them.
+    arms.armOf(1).ended();
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 1, 0));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 4, 2, 1 }, try turns(&arms, &parked, 3, &order));
+    try testing.expectEqual(@as(?Node, null), parked.turn(&arms, 3));
+}
+
+// Without a queue, a receive that ends while a few buffers are free would be
+// submitted at once and take them, ahead of every receive already waiting:
+// a busy one could pass a quiet one forever. This holds above the bulk
+// threshold too: there can be more waiters than fit in a single batch.
+test "a due receive queues behind earlier waiters at any credit" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 1, 0));
+    try testing.expectEqual(Parked.Admission.queued, parked.admit(&arms, 3, 5));
+    try testing.expect(!arms.armOf(3).due());
+    try testing.expectEqual(Parked.Admission.queued, parked.admit(&arms, 5, 8));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 1, 3, 5 }, try turns(&arms, &parked, 8, &order));
+    // Nobody waiting: a due receive with any credit goes at once.
+    try testing.expectEqual(Parked.Admission.submit, parked.admit(&arms, 6, 1));
+}
+
+// Retirement can take any waiter out: the head, one in the middle, the tail.
+// The queue stays whole and in order, a receive parked after it still gets
+// its turn, and a retired arm is never handed one.
+test "retiring a waiter at the head, middle or tail leaves the queue whole and in order" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    for ([_]Node{ 0, 1, 2, 3, 4 }) |node| try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, node, 0));
+    for ([_]Node{ 0, 2, 4 }) |node| try testing.expect(!parked.retire(&arms, node));
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 5, 0));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 1, 3, 5 }, try turns(&arms, &parked, 1, &order));
+    for ([_]Node{ 0, 2, 4 }) |node| try testing.expectEqual(State.retired, arms.armOf(node).state);
+    // Emptied by retirement alone, it takes new waiters as before.
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 6, 0));
+    try testing.expect(!parked.retire(&arms, 6));
+    try testing.expectEqual(@as(?Node, null), parked.turn(&arms, 64));
+    try testing.expectEqual(Parked.Admission.submit, parked.admit(&arms, 7, 1));
+}
+
+// A turn the worker could not use (a paused TCP direction is not submitted,
+// a full ring refuses) is spent: the next due receive is not mistaken for it.
+test "an unused turn does not let a later receive past the queue" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    for ([_]Node{ 1, 2 }) |node| try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, node, 0));
+    try testing.expectEqual(@as(?Node, 1), parked.turn(&arms, 2));
+    parked.endTurn();
+    try testing.expectEqual(Parked.Admission.queued, parked.admit(&arms, 3, 2));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 2, 3 }, try turns(&arms, &parked, 2, &order));
+    // Arm 1 kept its turn's state: due, so the worker's own retry submits it.
+    try testing.expect(arms.armOf(1).due());
+}
+
+// A session or connection closes while its receive waits, and its slot is
+// reused at once by a new one (a new generation of the same node). The old
+// waiter left the queue when it retired; the new one is a new waiter, behind
+// those already waiting, and nobody is cut off or served twice.
+test "a waiter retired and its slot reused at once rejoins at the tail, cutting nobody off" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    for ([_]Node{ 1, 2, 3 }) |node| try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, node, 0));
+    try testing.expect(!parked.retire(&arms, 2));
+    arms.armOf(2).* = .{};
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 2, 0));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 1, 3, 2 }, try turns(&arms, &parked, 1, &order));
+    try testing.expectEqual(@as(?Node, null), parked.turn(&arms, 1));
 }
