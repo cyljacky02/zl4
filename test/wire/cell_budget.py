@@ -36,6 +36,9 @@ valid preconditions or a budget configuration the binary refused, 2 invalid):
            min(8 x flows, 20) and no buffer is held for them.
   up       The client -> server direction: the backend sits behind the veth.
            Listener `max_buffers 24`.
+  bytes    Two 1200-byte replies stay pending. Requests with 100/200/300
+           bytes left at flow/listener/cell fit exactly, not one byte more.
+           Empty requests and replies still consume an operation.
   flows    `max_flows 4` across WORKERS workers: 8 new clients, exactly 4
            admitted; the rest refused under `cell_flows`; after idle expiry
            the refused clients are admitted without a restart.
@@ -66,7 +69,7 @@ SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
-ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'retire'))
+ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'retire', 'bytes'))
 ap.add_argument('--busy', type=int, default=1, help='busy listeners')
 ap.add_argument('--flows', type=int, default=2, help='slow flows per busy listener')
 ap.add_argument('--offer', type=int, default=80, help='busy datagrams per listener')
@@ -201,6 +204,10 @@ def in_child(make):
 
 
 busy_names = [f'A{i}' for i in range(args.busy)] if sc in ('isolate', 'reserve', 'empty', 'up') else []
+if sc == 'bytes':
+    if not on or workers != 1 or args.flows != 2 or args.stream:
+        invalid('bytes needs one worker, two flows and enforced static budgets')
+    busy_names = ['A0', 'A1']
 if sc == 'retire':
     busy_names = ['A0']
     args.flows = 1
@@ -211,6 +218,8 @@ if sc == 'isolate':
     expect_held = min(32 * args.busy, 40) if on else COUNT
 elif sc == 'reserve':
     expect_held = 48 if on else COUNT
+elif sc == 'bytes':
+    expect_held = 2
 elif sc == 'up':
     expect_held = 24 if on else COUNT
 elif sc == 'retire':
@@ -253,13 +262,17 @@ elif sc == 'empty':
     config += cell_block('bulk', *enforced('max_pending 20', 'flow_max_pending 8'))
 elif sc == 'up':
     config += cell_block('bulk', *enforced())
+elif sc == 'bytes':
+    config += cell_block('bulk', *enforced('flow_max_bytes 2500', 'max_bytes 2700', 'max_pending 3'))
 elif sc == 'flows':
     config += cell_block('bulk', 'guarantee enforced max_flows 4' if on else 'guarantee best_effort')
 elif sc == 'retire':
     config += cell_block('bulk', *enforced('max_flows 1', 'max_buffers 8'))
 
 
-def listener_budget():
+def listener_budget(n):
+    if sc == 'bytes' and n == 'A0':
+        return ' max_bytes 2600\n'
     if not on or (sc == 'reserve' and args.bulk_cell == 'shared'):
         return ''
     if sc == 'isolate':
@@ -288,11 +301,11 @@ for n in busy_names:
     addr = backend[n].getsockname()
     config += (f'listen udp {"0.0.0.0" if sc != "up" else host}:{busy_port[n]} {{\n'
                f'{" cell " + bulk_cell + chr(10) if bulk_cell else ""}'
-               f' idle_timeout {"1s" if sc == "retire" else "0"}\n sndbuf 1\n{listener_budget()}'
+               f' idle_timeout {"1s" if sc == "retire" else "0"}\n sndbuf 1\n{listener_budget(n)}'
                f' server {addr[0]}:{addr[1]}\n}}\n')
 
-with_quiet = sc in ('isolate', 'reserve', 'empty', 'up', 'retire')
-with_tcp = sc in ('isolate', 'empty', 'up')
+with_quiet = sc in ('isolate', 'reserve', 'empty', 'up', 'retire', 'bytes')
+with_tcp = sc in ('isolate', 'empty', 'up', 'bytes')
 if with_quiet:
     backend['Q'] = udp()
     backend['Q'].setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
@@ -510,8 +523,10 @@ with tempfile.TemporaryDirectory() as root:
         offer = 20 if sc == 'retire' else args.offer
         cmd('tc qdisc add dev slow root tbf rate 1kbit burst 1540 limit 262144')
         for n in busy_names:
+            if sc == 'bytes' and n != 'A0':
+                continue
             for j in range(offer):
-                f = j % len(client[n])
+                f = 0 if sc == 'bytes' else j % len(client[n])
                 if sc == 'up':
                     client[n][f].send(busy_payload(n, f, j))
                 elif sc == 'empty':
@@ -519,6 +534,8 @@ with tempfile.TemporaryDirectory() as root:
                 else:
                     backend[n].sendto(busy_payload(n, f, j), dsts[n][f])
                 sent[n] += 1
+                if sc == 'bytes':
+                    time.sleep(.002)  # let initial kernel-accepted sends complete
         time.sleep(.4)
         before = scrape()
         held0 = val(before, 'zl4_bufs_held')
@@ -544,6 +561,48 @@ with tempfile.TemporaryDirectory() as root:
             # checked on its peak below.
             if workers == 1 or held0 > expect_held:
                 pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
+
+        extra_rejected = int(first)
+        if sc == 'bytes':
+            def byte_use(m):
+                return dict(pending=val(m, 'zl4_cell_pending', cell='bulk'),
+                            payload=val(m, 'zl4_cell_pending_bytes', cell='bulk'),
+                            peak=val(m, 'zl4_cell_pending_bytes_peak', cell='bulk'),
+                            listeners=[val(m, 'zl4_listener_pending_bytes_peak', proto='udp',
+                                           listener=f'0.0.0.0:{busy_port[n]}') for n in busy_names],
+                            shed={k: v for k, v in m.get('zl4_cell_shed', {}).items() if v})
+
+            row['held'] = byte_use(before)
+            if row['held']['payload'] != 2400 or row['held']['pending'] != 2 or held0 != 2:
+                invalid('two 1200-byte replies must remain pending', row=row)
+            row['probes'] = []
+            for n, f, room, scope in [('A0', 0, 100, 'flow'), ('A0', 1, 200, 'listener'), ('A1', 0, 300, 'cell')]:
+                for size in (0, room, room + 1):
+                    msg = bytes([size % 251]) * size
+                    old = scrape()
+                    client[n][f].send(msg)
+                    ready = select.select([backend[n]], [], [], .1)[0]
+                    observed = backend[n].recvfrom(65536) if ready else None
+                    now = scrape()
+                    delta = (val(now, 'zl4_cell_shed', cell='bulk', scope=scope, kind='bytes') -
+                             val(old, 'zl4_cell_shed', cell='bulk', scope=scope, kind='bytes'))
+                    row['probes'].append(dict(scope=scope, sent=size, got=len(observed[0]) if observed else None,
+                                              source=observed and observed[1], denied=delta))
+                    if observed != ((msg, dsts[n][f]) if size <= room else None) or delta != int(size > room):
+                        pre_bad.append(f'{scope} request {size}: wrong peer, payload or shed reason')
+                extra_rejected += 1
+            if select.select(list(backend[n] for n in busy_names), [], [], .03)[0]:
+                pre_bad.append('unexpected duplicate or late request')
+            for _ in range(2):
+                backend['A0'].sendto(b'', dsts['A0'][0])
+                sent['A0'] += 1
+                time.sleep(.05)
+            now = scrape()
+            row['mixed'] = byte_use(now)
+            if (row['mixed']['payload'], row['mixed']['pending'], row['mixed']['peak'], row['mixed']['listeners']) != (2400, 3, 2700, [2600, 300]):
+                pre_bad.append('wrong retained bytes or operation count')
+            if val(now, 'zl4_cell_shed', cell='bulk', scope='cell', kind='pending') != 1:
+                pre_bad.append('second empty reply not shed at operation cap')
 
         if first:
             def bindings():
@@ -772,7 +831,7 @@ with tempfile.TemporaryDirectory() as root:
                     except BlockingIOError:
                         break
                     quiet_until = time.monotonic() + 1.0
-                    if sc == 'empty':
+                    if sc == 'empty' or (sc == 'bytes' and not msg):
                         assert msg == b'', msg[:8]
                     elif msg == b'start':
                         continue
@@ -824,8 +883,11 @@ with tempfile.TemporaryDirectory() as root:
         w = row['window']
         charged = not (sc == 'reserve' and args.bulk_cell == 'shared')
         if on:
-            budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0}[sc]
-            if charged and sc != 'empty':
+            budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0, 'bytes': 3}[sc]
+            if charged and sc == 'bytes':
+                if w['cell_peak'] != 3 or w['cell_pending_peak'] != 3:
+                    bad.append('empty send, operation or buffer charge missing')
+            elif charged and sc != 'empty':
                 if w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or \
                         (sc != 'empty' and w['cell_peak'] != expect_held // workers):
                     bad.append(f'cell peak {w["cell_peak"]} per worker (want {expect_held // workers}, at most {budget_held})')
@@ -844,7 +906,7 @@ with tempfile.TemporaryDirectory() as root:
             if not shed:
                 bad.append('no shedding counted although the budget bound')
         # Reconciliation: every offered datagram arrived exactly or was shed.
-        offered = sum(sent.values()) + int(first)
+        offered = sum(sent.values()) + extra_rejected
         row['relief']['qdisc_dropped'] = QDISC_DROPPED[0]
         if sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered:
             bad.append(f'reconcile: received {sum(recv.values())} + shed {shed} + qdisc {QDISC_DROPPED[0]} '
