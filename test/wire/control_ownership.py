@@ -87,15 +87,20 @@ def mixed():
     # One slot is tied up for 3s by a full accept queue. The other must
     # continue rotating among three fast peers despite a faster unfunded due.
     reverse = row.endswith('UF')
+    transient = row.startswith('wait-')
     slow = server(IP, 62100, 0)
     fill = socket.create_connection(slow.getsockname(), timeout=.2)
+    if transient:
+        other = server(IP, 62105, 0)
+        other_fill = socket.create_connection(other.getsockname(), timeout=.2)
     peers = [server(IP, p) for p in (62101, 62102, 62103, 62104)]
     targets = [62100, 62101, 62102, 62103]
     if reverse:
         targets.reverse()
     funded = 'listen udp 127.0.0.1:62000 { cell ctl health on health_interval 120ms health_timeout 3s\n'
     funded += ''.join(f' server {IP}:{p}\n' for p in targets) + '}\n'
-    plain = 'listen udp 127.0.0.1:62001 { health on health_interval 60ms server 127.0.0.1:62104 }\n'
+    extra = 'server 127.0.0.1:62105 ' if transient else ''
+    plain = 'listen udp 127.0.0.1:62001 { health on health_interval 60ms health_timeout 3s ' + extra + 'server 127.0.0.1:62104 }\n'
     launch(FUND + (plain + funded if reverse else funded + plain))
     warm = result['warm'] = observe(peers, .35)
     assert all(warm.values()) and proc.poll() is None
@@ -103,20 +108,25 @@ def mixed():
     # Verify a held check really remains in SYN_SENT, not merely that a
     # filler connected. One poll entry is enough to reproduce the bug.
     def pending():
-        return [int(t[1].split(':')[1], 16) for line in Path('/proc/net/tcp').read_text().splitlines()[1:]
-                if (t := line.split())[3] == '02' and t[2].endswith(f':{62100:X}')]
+        return {int(t[2].split(':')[1], 16): int(t[1].split(':')[1], 16)
+                for line in Path('/proc/net/tcp').read_text().splitlines()[1:]
+                if (t := line.split())[3] == '02'}
     result['silent_before'] = pending()
     observe(peers, .12)
     got = result['pressure'] = observe(peers, 1.1)
     result['silent_after'] = pending()
-    assert len(result['silent_before']) == 1 and result['silent_before'] == result['silent_after']
-    check('unfunded refused', not got[62104] and '62104 health check not issued: no descriptor' in log.read_text())
+    assert set(result['silent_before']) == ({62100, 62105} if transient else {62100})
+    assert result['silent_before'] == result['silent_after']
+    check('unfunded waiting' if transient else 'unfunded refused',
+          not got[62104] and ('62104 health check not issued: no descriptor' in log.read_text()) != transient)
     ports = set()
     for p in (62101, 62102, 62103):
         times = [0] + [t for t, addr in got[p]] + [1100]
         ports.update(addr[1] for t, addr in got[p])
         check(f'{p} at least 7, no gap over 240ms', len(got[p]) >= 7 and max(b-a for a, b in zip(times, times[1:])) <= 240)
-    check('shared one held port', len(ports) == 1 and ports.isdisjoint(result['silent_before']))
+    check('shared one held port', len(ports) == 1 and ports.isdisjoint(result['silent_before'].values()))
+    if transient:
+        other_fill.close()
     fill.close()
 
 
@@ -139,7 +149,7 @@ def stop():
 
 proc = None
 try:
-    if row in ('mixed-FU', 'mixed-UF'):
+    if row in ('mixed-FU', 'mixed-UF', 'wait-FU', 'wait-UF'):
         mixed()
     else:
         raise ValueError(row)
