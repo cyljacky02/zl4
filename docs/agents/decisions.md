@@ -3,6 +3,18 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-20: acceptance seams for the cell architecture spec
+
+- **Decision.** The owner approved Process / Wire as the final acceptance
+  seam. Use the existing Worker Dispatch seam for deterministic I/O schedules
+  and a new Plan / Admission seam for capacity and policy decisions. Neither
+  supporting seam substitutes for the real process and independent peers.
+- **Scope.** [Issue 167](https://github.com/cyljacky02/zl4/issues/167),
+  including isolation of Data, Control and Recovery. Publication does not
+  change the Kernel floor, approve a migration default or authorize a merge.
+- **Reopen when** a required observable outcome cannot be tested through
+  these three seams or the product's externally promised behavior changes.
+
 ## 2026-12-19: design from zero installed base
 
 - **Decision.** The owner confirms there are no production users. For the
