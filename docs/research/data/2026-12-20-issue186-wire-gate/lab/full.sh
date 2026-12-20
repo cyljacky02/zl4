@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # full.sh RUNDIR : the whole #186 matrix in one guest, from a directory made by prepare.sh
 # and built by guest-build.sh. The gate's own controls first, then every build: wire and
-# refusal, then pressure. Each step holds the lab's exclusive lock (wall-clock windows).
+# refusal, then pressure. Each step holds the lab's exclusive lock, one at a time (no nesting).
 set -uo pipefail
 R=$1; cd "$R"
-lock() { flock -w 900 /tmp/zl4-167-timing.lock "$@"; }
+lock() { flock -x -w 1200 /tmp/zl4-167-timing.lock "$@"; }
 echo "# $(uname -a)"; echo "# boot_id $(cat /proc/sys/kernel/random/boot_id)"; echo "# python $(python3 --version)"
 sha256sum wire/*.py wire/*.sh lab/*
 builds=${BUILDS:-dfde24a dba2290 293dd2f trial}

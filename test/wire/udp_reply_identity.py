@@ -919,7 +919,13 @@ def pressure_case(g, args, lab, workdir, uid, gid, name, shaped):
             send_all(backend, payload, peers[i])
             if spec['large'] and i == flows - 1:
                 time.sleep(0.0004)
-        sampled = proxy.metrics().get('bufs_held', 0)
+        # The most replies the proxy held at once soon after the burst: one
+        # early sample can land before the proxy has taken the burst in. The
+        # client sockets have room for all of it meanwhile.
+        sampled = 0
+        for _ in range(15):
+            sampled = max(sampled, proxy.metrics().get('bufs_held', 0))
+            time.sleep(0.02)
         seen, bad = set(), []
         last = time.monotonic()
         while time.monotonic() - start < 30:
