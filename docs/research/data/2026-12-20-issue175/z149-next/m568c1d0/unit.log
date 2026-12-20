@@ -1,0 +1,730 @@
+test
++- run test test-zc-slots-8-slot-mask w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:44272 (line 1) needs udp port 44272, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:44277 (line 1) needs udp port 44277, which another zl4 run in this network namespace already owns (pid 77267). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:44280 (line 1): zl4's claim on udp port 44280 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:44280 (line 1): zl4's claim on tcp port 44280 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 1: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 219 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/d7e89b4206117dd7720935a530425280/test-zc-slots-8-slot-mask --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+test
++- run test test-zc-slots-4-evidence-256 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:46064 (line 1) needs udp port 46064, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:46069 (line 1) needs udp port 46069, which another zl4 run in this network namespace already owns (pid 77379). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:46072 (line 1): zl4's claim on udp port 46072 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:46072 (line 1): zl4's claim on tcp port 46072 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[error] worker 1: EvidenceOpenFailed
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 217 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/c77d469451a8b51cb5ec4795dca39cde/test-zc-slots-4-evidence-256 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+test
++- run test test-zc-slots-4-slot-mask w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:47488 (line 1) needs udp port 47488, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:47493 (line 1) needs udp port 47493, which another zl4 run in this network namespace already owns (pid 77468). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:47496 (line 1): zl4's claim on udp port 47496 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:47496 (line 1): zl4's claim on tcp port 47496 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 0: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 1: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 219 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/68146727fe8d2729bf8dbea5f72b7102/test-zc-slots-4-slot-mask --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+test
++- run test test-zc-slots-4-evidence-0 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:49568 (line 1) needs udp port 49568, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:49573 (line 1) needs udp port 49573, which another zl4 run in this network namespace already owns (pid 77598). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:49576 (line 1): zl4's claim on udp port 49576 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:49576 (line 1): zl4's claim on tcp port 49576 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 219 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/3970683180169ebee78738c5467b5f9c/test-zc-slots-4-evidence-0 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+test
++- run test test-zc-slots-8-evidence-256 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:50992 (line 1) needs udp port 50992, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:50997 (line 1) needs udp port 50997, which another zl4 run in this network namespace already owns (pid 77687). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:51000 (line 1): zl4's claim on udp port 51000 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:51000 (line 1): zl4's claim on tcp port 51000 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[error] worker 1: EvidenceOpenFailed
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 221 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/bd84fa719314d20bcce25810ff1d4d58/test-zc-slots-8-evidence-256 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+test
++- run test test-zc-slots-8-evidence-0 w
+[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [2001:db8:0:0:0:0:0:1]:53 (line 1) and listen udp [2001:db8:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [fec0:0:0:0:0:0:0:1]:53 (line 1) and listen udp [fec0:0:0:0:0:0:0:1]:53 (line 2) claim the same datagrams: they are the same IPv6 address (the kernel ignores a %scope on an address that is not link-local). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+[error] listen udp 127.0.0.1:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 0.0.0.0:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:0]:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:ffff:7f00:1]:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.2:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp [0:0:0:0:0:0:0:1]:52400 (line 1) needs udp port 52400, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:52405 (line 1) needs udp port 52405, which another zl4 run in this network namespace already owns (pid 77775). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound; the 2 claims taken before it were released. Stop that run and confirm its sockets are gone, or give this one another port
+[error] listen udp 127.0.0.1:52408 (line 1): zl4's claim on udp port 52408 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[error] listen tcp 127.0.0.1:52408 (line 1): zl4's claim on tcp port 52408 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free
+[warn ] backend 0.0.0.0:1002 is DOWN
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels and deadlines 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 223 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[info ] worker 0: draining 0 connections, closing 1 udp sessions
+[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] napi_tracking static is on, but kernel 6.18.68-061868-generic lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.18.68-061868-generic with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.18.68-061868-generic is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] io_uring_setup was refused on kernel 6.18.68-061868-generic although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_register was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+[error] io_uring_enter was refused on kernel 6.18.68-061868-generic with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+failed command: ./.zig-cache/o/fcecd6279b02fce4b845104b79c9f07b/test-zc-slots-8-evidence-0 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+
+Build Summary: 35/35 steps succeeded; 1279/1371 tests passed (92 skipped)

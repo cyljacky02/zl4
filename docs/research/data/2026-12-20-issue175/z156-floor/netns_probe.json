@@ -1,0 +1,1 @@
+{"kernel": "6.12.115+deb13.1-cloud-arm64", "holder_netns": "net:[4026532407]", "same_netns": {"netns": "net:[4026532407]", "result": "Address already in use"}, "fresh_netns": {"netns": "net:[4026532345]", "result": "bound"}}

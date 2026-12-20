@@ -1,0 +1,72 @@
+run=/home/bread.guest/z167-lab/175-m568c1d0-1797762020-75030
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Sun Dec 20 18:20:20 CST 2026
+8aa2369697190707973fb9dcc7b54dd646792a1712cf33bd267794b69aa1241f  /home/bread.guest/z167-lab/175-inputs/m568c1d0.tgz
+lock acquired Sun Dec 20 18:20:23 CST 2026
+fmt exit=0
+build exit=0
+44b0bf5fed7be74a85504ab882618ce9e2761c2a550c3edebab39769565a7bd7  /home/bread.guest/z167-lab/175-m568c1d0-1797762020-75030/out/bin/zl4
+zl4 1.0.0-beta.1 (568c1d0) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== wire endpoint_claim Sun Dec 20 18:21:16 CST 2026
+alias_mapped               pass   
+alias_scoped6              pass   
+alias_specific_over_wild   pass   
+alias_wild4                pass   
+alias_wild6                pass   
+conservative_other_addr    pass   
+same_port_udp              pass   
+same_port_tcp              pass   
+stats_port                 pass   
+final_claim_fails          pass   
+other_port                 pass   
+cross_proto                pass   
+simultaneous               pass   
+withdrawal                 pass   
+residual_socket            pass   
+limit_after_start          pass   
+claim exit=0
+== wire plan Sun Dec 20 18:21:36 CST 2026
+plan exit=0
+28
+== regress other wire suites Sun Dec 20 18:21:59 CST 2026
+p189 exit=0
+{"summary": {"violations": 0, "precondition_failures": 0}}
+p168 small exit=0
+p188 refusals exit=0
+p188 accounting cohort exit=0
+p188 accounting local_connect exit=0
+p188 accounting delayed exit=0
+== full unit suite Sun Dec 20 18:22:14 CST 2026
+unit exit=0
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+failed command: ./.zig-cache/o/c77d469451a8b51cb5ec4795dca39cde/test-zc-slots-4-evidence-256 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+failed command: ./.zig-cache/o/68146727fe8d2729bf8dbea5f72b7102/test-zc-slots-4-slot-mask --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+failed command: ./.zig-cache/o/3970683180169ebee78738c5467b5f9c/test-zc-slots-4-evidence-0 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+failed command: ./.zig-cache/o/bd84fa719314d20bcce25810ff1d4d58/test-zc-slots-8-evidence-256 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+failed command: ./.zig-cache/o/fcecd6279b02fce4b845104b79c9f07b/test-zc-slots-8-evidence-0 --cache-dir=./.zig-cache --seed=0xe09ddc45 --listen=-
+Build Summary: 35/35 steps succeeded; 1279/1371 tests passed (92 skipped)
+done Sun Dec 20 18:24:55 CST 2026
