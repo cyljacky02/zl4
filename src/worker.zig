@@ -2771,6 +2771,8 @@ const Fixture = struct {
         /// IORING_SETUP_R_DISABLED for a ring that refuses (`ringRefuses`).
         ring_flags: u32 = 0,
         backends: u16 = 1,
+        sq_entries: u16 = 16,
+        sessions: u32 = 2,
     };
 
     fn init(fx: *Fixture, opts: Options) !void {
@@ -2814,7 +2816,7 @@ const Fixture = struct {
         };
         try fx.listeners[0].sel.init(&fx.group);
         errdefer fx.listeners[0].sel.deinit();
-        fx.w.ring = linux.IoUring.init(16, opts.ring_flags) catch |err| switch (err) {
+        fx.w.ring = linux.IoUring.init(opts.sq_entries, opts.ring_flags) catch |err| switch (err) {
             error.PermissionDenied, error.SystemOutdated, error.ArgumentsInvalid => {
                 // Keep policy/unsupported setup distinct from a test failure.
                 // Required Linux coverage must still reject every named skip.
@@ -2828,7 +2830,7 @@ const Fixture = struct {
         errdefer fx.w.br.deinit();
         try fx.w.conns.init(2);
         errdefer fx.w.conns.deinit();
-        try fx.w.sessions.init(2);
+        try fx.w.sessions.init(opts.sessions);
         errdefer fx.w.sessions.deinit();
         if (opts.proto == .tcp) try fx.w.sends.init(64);
         errdefer fx.w.sends.deinit();
@@ -3581,6 +3583,51 @@ fn refusedTickRearmsOnce(fx: *Fixture) !void {
     fx.tick();
     w.armTickIfLost();
     try std.testing.expectEqual(@as(u32, 2), queuedTicks(w));
+}
+
+// #183. More waiters than a bulk turn, even with the entire arena back.
+// Observe only submitted identities and the continuation's completion. No
+// traffic or tick helps the second batch, and a latecomer cannot pass it.
+test "bulk credit batches at most 32 parked receives per lap and continues oldest first" {
+    try Fixture.inChild(.{ .proto = .udp, .sq_entries = 64, .sessions = 41 }, boundedBulkTurns);
+}
+
+fn boundedBulkTurns(fx: *Fixture) !void {
+    const w = &fx.w;
+    for (0..64) |i| {
+        const bid: u16 = @intCast(i);
+        try std.testing.expect(w.br.noteConsumed(bid));
+        w.br.take(bid, 0, 1);
+    }
+    var expected: [41]UD = undefined;
+    for (&expected) |*recv| {
+        const si = w.sessions.alloc().?;
+        w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
+        recv.* = .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = 17 };
+    }
+    for (expected[0..40]) |recv| udp.armUpstreamRecv(w, recv.idx);
+    var it = queuedEntries(w);
+    w.publishBuffers();
+    try std.testing.expect(it.next() == null);
+
+    for (0..64) |i| w.br.release(@intCast(i));
+    w.publishBuffers();
+    for (expected[0..32]) |recv| {
+        const sqe = it.next() orelse return error.MissingBulkReceive;
+        try std.testing.expectEqual(recv.pack(), sqe.user_data);
+    }
+    const next = it.next() orelse return error.MissingContinuation;
+    try std.testing.expectEqual(linux.IORING_OP.NOP, next.opcode);
+    udp.armUpstreamRecv(w, expected[40].idx);
+    try std.testing.expect(it.next() == null);
+
+    w.dispatch(posted(UD.unpack(next.user_data), 0, 0));
+    w.publishBuffers();
+    for (expected[32..]) |recv| {
+        const sqe = it.next() orelse return error.MissingBulkReceive;
+        try std.testing.expectEqual(recv.pack(), sqe.user_data);
+    }
+    try std.testing.expect(it.next() == null);
 }
 
 // #125/#129/#183: returned buffers give a parked return receive a turn even
