@@ -25,8 +25,8 @@ guest-global change. `python3 -B check.py` recounts every row below and exits
 * `src/health.zig`: the #170 scheduler is unchanged for unfunded listeners
   (oldest first, one in-flight check kept per listener, interruptible, late
   and undated looks as before); funded targets draw on their cell's slots with
-  the same per-listener reservation. The slots are taken out of the 256
-  checks in flight the unfunded listeners share.
+  the same per-listener reservation. Requested slots count against the
+  global cap of 256 checks in flight; unfunded listeners share the remainder.
 * `src/plan.zig` refuses `min_checks` without `protect control`, with no
   `health on` listener in the cell, below the cell's checked listeners, or
   above what the checker keeps in flight. `/metrics`: `zl4_control_slots`
@@ -228,7 +228,7 @@ rebase onto the merged product.
 * What cannot be acquired does not refuse the start: it is reported and
   retried; checks without a slot are unknowns.
 * Each checked listener of a funded cell keeps one of its slots (#170's
-  rule); the slots are outside the 256 unfunded checks in flight.
+  rule); the slots count toward the same global cap of 256 checks in flight.
 
 ## Not shown, and gaps
 

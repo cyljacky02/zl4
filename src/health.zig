@@ -10,11 +10,10 @@
 //! go oldest first, by the time a probe last left this host for them, so a
 //! target that could not be probed goes ahead of one that was, whatever its
 //! position in the configuration. At most `MAX_IN_FLIGHT` checks are in
-//! flight, and every listener with checks keeps one of those slots for
-//! itself: a quiet listener never queues behind a congested one. A settled
-//! check closes its socket at once and an unanswered one at its deadline, so
-//! a late answer has nothing left to reach. With N checked servers on H
-//! listeners, a due check starts within ceil(N / (256 - H + 1)) x the longest
+//! flight, and every listener with checks keeps one slot for itself. With
+//! N checked servers on H listeners sharing C slots in one fully acquired
+//! pool (C = 256 when no checks are funded), a due check starts within
+//! ceil(N / (C - H + 1)) x the longest
 //! `health_timeout` (plus one tick), but only while this host can issue
 //! checks, this thread runs, and issuing and settling checks take next to no
 //! time: a pass starts checks for at most one tick and then looks at those in
@@ -30,11 +29,10 @@
 //! reason, and the result it could not refresh is reported stale once it is
 //! older than `upstream.freshnessBoundMs`.
 //!
-//! A probe refused a descriptor or socket memory while the checker's own
-//! probes are in flight waits for one of them to settle: that shortage is the
-//! checker's, and the next settled probe hands its descriptor to the oldest
-//! waiting target. With nothing of its own in flight the shortage is the
-//! host's, and the turn is spent as an unknown. Turns that begin more than one
+//! An unfunded probe refused a descriptor or socket memory waits only if
+//! other unfunded probes are in flight: their sockets close when settled.
+//! Returning a funded slot does not free a descriptor for anyone else. With
+//! no unfunded check in flight the turn is spent as an unknown. Turns more than one
 //! interval late are counted, and what is waiting is on /metrics. A stop ends
 //! the sweep within one tick: no probe starts after it, and the checks in
 //! flight, including any the last poll saw settle, are closed without a
@@ -63,8 +61,8 @@
 //! first. A due funded target with no free slot waits for one; with no slot
 //! acquired at all its turn is an unknown, with the reason the slots could
 //! not be acquired. A settled funded check returns its slot with a reset
-//! (`connect(AF_UNSPEC)`), not a close. The slots are no part of the 256
-//! checks in flight that unfunded listeners share.
+//! (`connect(AF_UNSPEC)`), not a close. All requested slots count against
+//! the same 256 checks in flight. Unfunded listeners share the remainder.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -200,8 +198,8 @@ const Sweep = struct {
     /// rest are the funded cells' held slots.
     unfunded_n: usize = 0,
     unfunded_cap: usize = MAX_IN_FLIGHT,
-    /// No start before this (a target is waiting on the checker's own probes).
-    retry_ms: u64 = 0,
+    /// Only unfunded starts wait on another probe's transient descriptor.
+    unfunded_retry_ms: u64 = 0,
     /// Due targets were left for the next pass when its time ran out.
     more: bool = false,
     stale_ms: u64 = 0,
@@ -274,10 +272,10 @@ const Sweep = struct {
     /// seen, within a tick however many targets fall due at once.
     fn startDue(self: *Sweep, now: u64) void {
         self.more = false;
-        if (now < self.retry_ms) return;
         var m: usize = 0;
         for (self.targets, 0..) |*t, i| {
             if (t.in_flight or t.due_ms > now) continue;
+            if (t.pool == null and now < self.unfunded_retry_ms) continue;
             self.order[m] = @intCast(i);
             m += 1;
         }
@@ -294,11 +292,9 @@ const Sweep = struct {
                 self.startFunded(i, pi);
                 continue;
             }
-            if (!self.canStart(self.targets[i].group)) continue;
-            if (!self.start(i)) {
-                self.retry_ms = sys.nowMs() + RETRY_MS;
-                return;
-            }
+            // A refusal earlier in this pass blocks only fresh sockets.
+            if (now < self.unfunded_retry_ms or !self.canStart(self.targets[i].group)) continue;
+            if (!self.start(i)) self.unfunded_retry_ms = sys.nowMs() + RETRY_MS;
         }
     }
 
@@ -441,7 +437,7 @@ const Sweep = struct {
     /// the checker's own probes hold comes back when one of them settles, so
     /// the target waits for it. Otherwise the turn is spent as an unknown.
     fn refused(self: *Sweep, t: *Target, why: Unissued, now: u64) bool {
-        if (self.n > 0 and (why == .descriptor or why == .send_resource)) return false;
+        if (self.unfunded_n > 0 and (why == .descriptor or why == .send_resource)) return false;
         self.turn(t, now, false);
         self.recordTarget(t, .{ .outcome = .{ .unknown = why }, .at_ms = now });
         return true;
@@ -470,7 +466,7 @@ const Sweep = struct {
         // A pass that ran out of time continues at once.
         var wake = if (self.more) now else now + TICK_MS;
         for (self.probes[0..self.n]) |p| wake = @min(wake, p.deadline_ms);
-        if (self.retry_ms > now) wake = @min(wake, self.retry_ms);
+        if (self.unfunded_retry_ms > now) wake = @min(wake, self.unfunded_retry_ms);
         var waiting: [config.MAX_LISTENERS_HINT]u32 = @splat(0);
         var oldest: [config.MAX_LISTENERS_HINT]u64 = @splat(0);
         for (self.targets) |*t| {
@@ -530,12 +526,11 @@ const Sweep = struct {
             sys.closeFd(self.fds[k].fd);
             if (self.per_group[t.group] > 0) self.shared_used -= 1;
             self.unfunded_n -= 1;
+            self.unfunded_retry_ms = 0;
         }
         self.n -= 1;
         self.fds[k] = self.fds[self.n];
         self.probes[k] = self.probes[self.n];
-        // A descriptor is free again: a waiting target may ask now.
-        self.retry_ms = 0;
         _ = self.group(t).health_in_flight.fetchSub(1, .monotonic);
     }
 };

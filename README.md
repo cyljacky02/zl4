@@ -575,17 +575,18 @@ their local view lazily.
 Every checked backend has its own turn, due `health_interval` after its
 previous one began. Due backends go oldest first, by when a check last left
 this host for them, so neither their position in the configuration nor a
-slow listener decides who is checked. At most 256 checks are in flight, and
-every listener with checks keeps one of those for itself: a quiet listener is
-not queued behind a listener whose checks are waiting out their timeouts. With
-N checked backends on H listeners, a due check starts within
-ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
+slow listener decides who is checked. At most 256 checks are in flight across
+all listeners. Each funded pool below takes its requested slots out of that
+cap; unfunded listeners share the remainder. With N checked backends on H
+listeners sharing C fully acquired slots (C = 256 if none are funded), each
+listener keeps one for itself, and a due check starts within
+ceil(N / (C - H + 1)) x the longest `health_timeout`, plus the checker's
 50 ms tick. That bound is conditional, not a guarantee: it holds while this
 host can issue checks, the checker thread runs, and issuing and settling
 checks take next to no time. One pass of the checker starts checks for at
 most one tick and then looks at those in flight, so slow `socket` or
 `connect` calls, or a paused or starved checker, stretch it by that time.
-`zl4_health_turn_wait_max_ms` reports what was actually waited. A check that
+`zl4_health_turn_wait_max_ms` reports what was actually waited. An unfunded check that
 settles closes its socket at once; one that is not answered in time is
 closed at its deadline, so a late answer cannot count for it or for the next
 check. A stop interrupts the sweep within a tick: no check starts after
@@ -626,9 +627,10 @@ result. The log says once per episode which check was not issued and why.
 An issued check whose answer this host could not read (its socket error
 could not be read, or a late look could not date it) is an unknown of the
 same kind, counted as `local_other` and logged every time.
-A check refused a descriptor or socket memory while the checker's own checks
-hold some waits for one of them to settle and then goes first; with none of
-its own in flight the shortage is the host's, and the turn is an unknown.
+An unfunded check refused a descriptor or socket memory waits if another
+unfunded check is in flight; otherwise its turn is an unknown. A funded
+check returns its socket to its own pool, not to this queue. An unfunded
+waiter cannot delay checks that already hold their descriptors.
 
 A backend's last real result is **stale** once it is older than
 `2 x health_interval + health_timeout`, one missed round. Staleness is
