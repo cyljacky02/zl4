@@ -208,14 +208,14 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // turns on, before anything else touches the kernel (ADR-0027).
     try kernel.check(.of(cfg));
     // Every transport and port this run binds is claimed before the first
-    // public bind, or the start is refused with nothing bound: a second zl4
-    // run must not join a serving run's SO_REUSEPORT groups (#175). Held
+    // public bind, or the start is refused with no listener bound: a second
+    // zl4 run must not join a serving run's SO_REUSEPORT groups (#175). Held
     // until the listeners have been closed below; the kernel frees them if
     // the process dies. claim.zig says what a claim does not protect from.
-    var claims = try claim.Claims.acquire(run_plan);
-    defer claims.release();
     sys.ignoreSigpipe();
-    const nofile = sys.raiseFileLimit();
+    var admitted = try admitEndpoints(run_plan);
+    defer admitted.claims.release();
+    const nofile = admitted.nofile;
     const run_id = if (comptime wrk.evidence_enabled)
         @import("evidence_linux.zig").publishStartup(evidence_dir.?)
     else {};
@@ -292,6 +292,16 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // A drain that could not prove its operations finished retained their
     // memory instead of releasing it: not a clean stop either (#189).
     if (completion.unsettled > 0) return error.WorkerUnsettled;
+}
+
+const Admitted = struct { claims: claim.Claims, nofile: u64 };
+
+/// The descriptor limit raised, then every endpoint claimed. A claim is a
+/// descriptor, so a soft limit below the claim count that the hard limit
+/// would allow must not refuse the start before it has been raised.
+fn admitEndpoints(run_plan: plan.Plan) claim.Error!Admitted {
+    const nofile = sys.raiseFileLimit();
+    return .{ .claims = try claim.Claims.acquire(run_plan), .nofile = nofile };
 }
 
 /// The signals that stop zl4, and the descriptor that reads them.
@@ -497,6 +507,35 @@ fn signalOrFlagEndsTheWait() !void {
     }.run, .{&stop});
     try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop));
     setter.join();
+}
+
+// A claim is a descriptor, one per transport and port, up to 257 of them. A
+// soft descriptor limit lower than that, which startup raises to the hard
+// limit anyway, must not refuse the start on the way there (#175).
+test "endpoint claims are taken once the descriptor limit has been raised" {
+    try inChild(claimsAfterRaisingTheLimit);
+}
+
+fn claimsAfterRaisingTheLimit() !void {
+    const ports = 48;
+    var rl = try posix.getrlimit(.NOFILE);
+    if (rl.max < 256) return error.SkipZigTest;
+    rl.cur = 32;
+    try posix.setrlimit(.NOFILE, rl);
+    // Above the default ephemeral range, and apart per test binary.
+    const base: u16 = @intCast(61000 + @as(u32, @intCast(linux.getpid())) % 60 * 64);
+    var text: [ports * 64]u8 = undefined;
+    var n: usize = 0;
+    for (0..ports) |i| {
+        n += (try std.mem.print(text[n..], "listen udp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}\n", .{base + i})).len;
+    }
+    var cfg = try config.parse(std.heap.page_allocator, text[0..n]);
+    defer cfg.deinit();
+    const p = try plan.compile(&cfg, .{ .cpus = 4 });
+    var admitted = try admitEndpoints(p);
+    defer admitted.claims.release();
+    try std.testing.expectEqual(@as(usize, ports), admitted.claims.n);
+    try std.testing.expect(admitted.nofile >= 256);
 }
 
 comptime {
