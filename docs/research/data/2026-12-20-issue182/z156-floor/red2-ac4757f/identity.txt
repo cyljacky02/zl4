@@ -1,0 +1,14 @@
+2026-12-20T13:15:13Z
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+0.17.0
+/dev/vda1        20G   15G  4.2G  78% /
+Mem:            2916         496        1386           1        1259        2420
+32768	60999
+cf87d49fe0fc26bb9194dc5c6e9db834a7edfe4097286b1fa63c303b110fdfd1  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/src-ac4757f.tar.gz
+ec5954de61e3ae0eedb7798ecebb837f8a643ad142a5b5e4881c0b6d131030fb  zl4-ac4757f
+e808377bd564466bd9672a3769b44bae372e9a2f962be58e25da49700a22338a  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/cell_budget.py
+d76e48fc9678c0c93630d06834e4edc81110d64e1593cc808d976dc5eacf24a4  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/cell_budget.sh
+8dc90f4dda2a373bce6aff742a0c1e0b12fbfe782737696a059ba426010c11d1  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/cell_budget_lane.sh
+zl4 1.0.0-beta.1 (ac4757f) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

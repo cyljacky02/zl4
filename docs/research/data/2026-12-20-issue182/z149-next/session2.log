@@ -1,0 +1,7 @@
+lock acquired 13:53:12
+/dev/vda1        19G   11G  7.6G  59% /
+Mem:            2892         549        1459           1        1089        2342
+lane a15cd2f rc=0
+lane ac4757f rc=0
+regress rc=0
+done 13:59:51

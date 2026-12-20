@@ -49,3 +49,6 @@ docs/research/data/2026-12-20-issue176/**/*.summary -whitespace
 docs/research/data/2026-12-20-issue176/**/summary.txt -whitespace
 # Integration checkpoint receipts: verbatim lane consoles, summaries and logs.
 docs/research/data/2026-12-20-merge-checkpoint/** -whitespace
+# #182 record: verbatim guest consoles, rows and logs (padded result columns).
+docs/research/data/2026-12-20-issue182/z156-floor/** -whitespace
+docs/research/data/2026-12-20-issue182/z149-next/** -whitespace
