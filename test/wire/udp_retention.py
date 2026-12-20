@@ -562,7 +562,11 @@ with tempfile.TemporaryDirectory() as root:
                       client_rcvbuf_errors=child_snmp1['RcvbufErrors'] - child_snmp0['RcvbufErrors'],
                       qdisc_drops=q_end['drops'] if q_end else None,
                       socket_drops=sum(v.get('d', 0) for v in kern2.values()) - sum(v.get('d', 0) for v in kern0.values()))
-        explained = sum(proxy_down.values()) + kernel['sndbuf_errors'] + kernel['rcvbuf_errors'] + kernel['client_rcvbuf_errors']
+        # Udp SndbufErrors also counts every EAGAIN on a full send queue,
+        # which io_uring retries on POLLOUT: a retry, not a loss (the first
+        # smoke D row counted 2364 against 360 offered). Recorded, not used
+        # to explain absence; qdisc drops are checked separately (must be 0).
+        explained = sum(proxy_down.values()) + kernel['rcvbuf_errors'] + kernel['client_rcvbuf_errors']
         absent = row['busy']['absent'] + row['recovery']['absent']
         row['accounting'] = dict(proxy_down=proxy_down, cell_shed=delta('zl4_cell_shed', cell='bulk'), kernel=kernel,
                                  absent=absent, explained=explained, unexplained=absent - explained,
@@ -652,7 +656,7 @@ with tempfile.TemporaryDirectory() as root:
         except sp.TimeoutExpired:
             p.kill()
             row['exit'] = 'killed'
-        row['log_tail'] = log.read_text().splitlines()[-6:]
+        row['log_tail'] = log.read_text().splitlines()[-6 if row.get('exit') == 0 else -80:]
     if row.get('exit') not in (0,):
         row.setdefault('violations', []).append(f'proxy exit {row.get("exit")}')
         status = max(status, 1)
