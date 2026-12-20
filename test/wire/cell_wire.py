@@ -425,6 +425,15 @@ REFUSE = {
                            ['cell alpha', 'guarantee enforced', 'not supported']),
     'overload_unapproved': (BASE + cell('alpha', 'overload shed') + one('udp', 'cell alpha'),
                             ['cell alpha', 'overload shed', 'not supported']),
+    'implicit_shed': (BASE + cell('alpha', 'guarantee enforced', 'max_buffers 8') + one('udp', 'cell alpha'),
+                      ['cell alpha', 'overload shed']),
+    'refuse_new_shed': (BASE + cell('alpha', 'guarantee enforced', 'overload refuse_new') +
+                        one('udp', 'cell alpha', 'max_pending 8'), ['cell alpha', 'overload shed']),
+    'reserve_implicit': (BASE + cell('alpha', 'guarantee enforced', 'overload shed', 'min_buffers 8') +
+                         one('udp', 'cell alpha') + one('udp', port=P + 1), ['default', 'overload shed']),
+    'reserve_nonconsenting': (BASE + cell('alpha', 'guarantee enforced', 'overload shed', 'min_buffers 8') +
+                              cell('beta', 'overload refuse_new') + one('udp', 'cell alpha') +
+                              one('udp', 'cell beta', port=P + 1), ['cell beta', 'overload shed']),
     'recovery_move': (BASE + cell('alpha', 'recovery move') + one('udp', 'cell alpha'),
                       ['cell alpha', 'recovery move', 'not supported']),
     # 323 x 1200 B in 500 ms on a declared 1024 kbit/s link (#167 prior art):
@@ -433,6 +442,9 @@ REFUSE = {
                             one('udp', 'cell alpha'), ['cell alpha', '387600', '65536']),
 }
 REFUSE_PROBES = {k: [('udp', P)] + ([('tcp', P + 1)] if k == 'minima_over_capacity' else []) for k in REFUSE}
+
+for name in ('reserve_implicit', 'reserve_nonconsenting'):
+    REFUSE_PROBES[name].append(('udp', P + 1))
 
 OBJECTIVE = {
     'deadline_unknown': ('alpha', ['deadline 500ms', 'burst 64k'],
