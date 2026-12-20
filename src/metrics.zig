@@ -101,6 +101,11 @@ pub const UdpWork = struct {
     // Negative receive completions do not identify lost datagrams.
     receive_cancelled: Counter = .{},
     receive_errors: Reasons(UdpReceiveError) = .{},
+    // Socket observations are outside the datagram ledger. Omit the loss
+    // series entirely until a successful observation in that direction.
+    kernel_drops_observed: Counter = .{},
+    kernel_drop_samples: Counter = .{},
+    kernel_drop_sample_errors: Counter = .{},
 
     pub fn receiveError(self: *UdpWork, err: linux.E) void {
         self.receive_errors.inc(switch (err) {
@@ -519,6 +524,11 @@ fn emitUdpWork(reg: *const Registry, out: *ZcSendSizeOutput) bool {
         if (!out.line("# TYPE zl4_udp_{s} {s}", .{ name, kind })) return false;
         for (std.enums.values(UdpDirection)) |dir| {
             if (T == Counter or T == Gauge) {
+                if (comptime std.mem.eql(u8, name, "kernel_drops_observed")) {
+                    for (reg.workers) |*w| {
+                        if (w.udp(dir).kernel_drop_samples.get() != 0) break;
+                    } else continue;
+                }
                 var total: i128 = 0;
                 for (reg.workers) |*w| total += @field(w.udp(dir), name).get();
                 if (!out.line("zl4_udp_{s}{{direction=\"{s}\"}} {d}", .{ name, @tagName(dir), total })) return false;
@@ -711,7 +721,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 896) @compileError("Stats is no longer fourteen cache lines");
+        if (@sizeOf(Stats) != 960) @compileError("Stats is no longer fifteen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }

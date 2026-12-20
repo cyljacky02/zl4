@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -56,7 +57,8 @@ def settled():
     for _ in range(50):
         time.sleep(.05)
         new = scrape()
-        if last == new:
+        stable = lambda m: {k: v for k, v in m.items() if not k.startswith('udp_kernel_drop_sample')}
+        if stable(last) == stable(new):
             return new
         last = new
     raise AssertionError('traffic did not quiesce')
@@ -165,6 +167,55 @@ def deny_syscall(name, err):
     lib.seccomp_release(ctx)
 
 
+def kernel_drops(client, server):
+    client.sendto(b'open', VIP)
+    peer = receive(server, b'open')
+    server.sendto(b'warm', peer)
+    receive(client, b'warm', VIP)
+    pid = ROW['pid']
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        _, status = os.waitpid(pid, os.WUNTRACED)
+        require(os.WIFSTOPPED(status), 'not stopped')
+        for i in range(300):
+            payload = i.to_bytes(2, 'big') * 500
+            client.sendto(payload, VIP)
+            server.sendto(payload, peer)
+        rows = [line.split() for line in Path('/proc/net/udp').read_text().splitlines()[1:]]
+        ROW['proc_drops'] = {}
+        for d, port in [('up', VIP[1]), ('down', peer[1])]:
+            (drops,) = [int(r[-1]) for r in rows if int(r[1].split(':')[1], 16) == port]
+            require(0 < drops < 300, 'did not overflow socket')
+            ROW['proc_drops'][d] = drops
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    for d, sock, sender in [('up', server, peer), ('down', client, VIP)]:
+        seq = set()
+        for _ in range(300 - ROW['proc_drops'][d]):
+            data, addr = sock.recvfrom(65536)
+            i = int.from_bytes(data[:2], 'big')
+            require(addr == sender and i < 300 and i not in seq and data == data[:2] * 500, 'corrupt or duplicate')
+            seq.add(i)
+            ROW['receipts'].append([time.monotonic_ns(), d, addr, i])
+    quiet(client, server)
+    # Allow repeated tick observations, then another one during shutdown.
+    time.sleep(.35)
+
+
+def verify_kernel(m):
+    for d in ('up', 'down'):
+        dropped = ROW['proc_drops'][d]
+        n = 301 - dropped
+        check(m, d, n, n, n)
+        if CASE == 'unknown':
+            require(key('kernel_drops_observed', d) not in m, 'fabricated observation')
+            require(m[key('kernel_drop_sample_errors', d)] > 0, 'missing observation error')
+        else:
+            expect(m, key('kernel_drops_observed', d), dropped)
+            require(m[key('kernel_drop_samples', d)] >= 2, 'missing repeat sample')
+    expect(m, 'udp_dropped', 0)
+
+
 def local_connect(client, server):
     for i in range(3):
         client.sendto(bytes([i]), VIP)
@@ -243,6 +294,7 @@ def main():
     require(os.geteuid() != 0 and os.getenv('ISOLATED_NET') == ROW['netns'] and
             socket.if_nameindex() == [(1, 'lo')], 'requires launcher and private netns')
     run, verify = {'cohort': (cohort, verify_cohort), 'fail_up': (too_large, verify_failure),
+                   'kernel': (kernel_drops, verify_kernel), 'unknown': (kernel_drops, verify_kernel),
                    'local_connect': (local_connect, verify_local_connect),
                    'delayed': (delayed, verify_delayed),
                    'fail_down': (too_large, verify_failure), 'unreachable': (unreachable, verify_unreachable)}[CASE]
@@ -254,11 +306,13 @@ def main():
 affinity off
 stats {STATS[0]}:{STATS[1]}
 buffers 128
+tick 20ms
 buffer_size {4096 if CASE == 'cohort' else 65600}
 max_conns 16
 drain_timeout 2s
 listen udp {endpoint(VIP)} {{
  idle_timeout 0
+ rcvbuf {4096 if CASE in ('kernel', 'unknown') else 0}
  sndbuf {1 if CASE == 'delayed' else 0}
  server {endpoint(SERVER)}
 }}
@@ -273,9 +327,11 @@ listen udp {endpoint(VIP)} {{
         client.bind((VIP[0], 63003))
         client.settimeout(2)
         server.settimeout(2)
-        fault = (lambda: deny_syscall('connect', errno.ENOMEM)) if CASE == 'local_connect' else None
+        fault = {'local_connect': lambda: deny_syscall('connect', errno.ENOMEM),
+                 'unknown': lambda: deny_syscall('getsockopt', errno.ENOPROTOOPT)}.get(CASE)
         with log.open('w') as out:
             proc = subprocess.Popen([BIN, '-c', cfg], stderr=out, stdout=out, preexec_fn=fault)
+        ROW['pid'] = proc.pid
         try:
             deadline = time.monotonic() + 5
             while True:

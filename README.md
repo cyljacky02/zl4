@@ -783,6 +783,47 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 worker, so a skewed deal from the reuseport hash shows up in the metrics
 rather than only under external CPU sampling.
 
+### Reconciling UDP work
+
+Use quiescent scrapes from the same process, or its final counters. A scrape
+reads independent worker counters, not an atomic snapshot. `direction="up"`
+is client to backend; `down` is backend to client. For each direction, take
+changes in the following `zl4_udp_` series, summing only the reasons within
+one series:
+
+```
+received = rejected + packets_up (or packets_down) + change in deferred
+packets_up (or packets_down) = local_completed + failed + cancelled + change in pending
+```
+
+* `received` counts datagrams taken off a socket, even empty and oversized
+  ones. `rejected{direction,reason}` partitions pre-queue losses into
+  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`.
+  `flows_refused` breaks down `admission`. `deferred` is a gauge of datagrams
+  retained before queueing, currently zero: a refused send is shed, never
+  retried. A parked receive hasn't taken another datagram yet.
+* `packets_up` and `packets_down` keep their original **queue-time** meaning,
+  as do UDP contributions to `zl4_bytes_up` and `zl4_bytes_down`. `pending`
+  counts queued sends still awaiting their own completion, including empty
+  ones. `local_completed` means the kernel returned exactly the payload length;
+  **none of these series means the peer received anything**.
+* `failed{direction,reason}` partitions terminal send failures into
+  `message_size`, `local_resource`, `interrupted`, `socket`, `short`.
+  `cancelled` counts a send's own cancellation result. Legacy `dropped`
+  overlaps all rejections and interrupted sends; `oversized`, `io_errors`
+  and the refusal counters are not extra losses. `receive_cancelled` and
+  `receive_errors{direction,reason}` (`buffers`, `interrupted`, `refused`,
+  `socket`) describe operations, **not** datagrams. For instance, ICMP can
+  arrive after a locally completed send.
+* `kernel_drops_observed` counts sampled socket drops (`SO_MEMINFO`) outside
+  this ledger. Each worker visits one listener and one session slot per tick
+  in rotation and samples again before closing. The count is a lower bound:
+  unsampled sockets or intervals, multiple 32-bit wraps and losses after the
+  last sample are unknown. No series until the first successful sample in
+  that direction; never fill an absent value with zero. `kernel_drop_samples`
+  and `kernel_drop_sample_errors` count successful and failed reads. They
+  don't establish coverage of every socket or count end-to-end loss.
+
 ---
 
 ## Layout

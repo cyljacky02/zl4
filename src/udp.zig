@@ -90,6 +90,7 @@ pub const Session = struct {
     arm: rearm.Arm = .{},
 
     fd_up: sys.fd_t = -1,
+    sampled_drops: u32 = 0,
     last_ms: u64 = 0,
 
     /// Flow key.
@@ -99,6 +100,40 @@ pub const Session = struct {
     sa: [28]u8 align(8) = @splat(0),
     sa_len: u32 = 0,
 };
+
+/// Linux SO_MEMINFO, uapi/linux/sock_diag.h: SK_MEMINFO_DROPS is the
+/// ninth u32. Read while we still own the fd. The kernel reports a running
+/// per-socket count; charge only the delta, including across one wrap.
+/// Multiple wraps and drops after our last observation remain unknown.
+pub fn sampleDrops(work: *metrics.UdpWork, fd: sys.fd_t, previous: *u32) void {
+    var info: [9]u32 = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(info));
+    const rc = linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.MEMINFO, @ptrCast(&info), &len);
+    if (linux.errno(rc) != .SUCCESS or len < @sizeOf(@TypeOf(info))) {
+        work.kernel_drop_sample_errors.inc();
+        return;
+    }
+    work.kernel_drops_observed.add(info[8] -% previous.*);
+    previous.* = info[8];
+    work.kernel_drop_samples.inc();
+}
+
+/// At most one listener slot and one session slot per tick, not a sweep
+/// of a potentially huge pool. Sample again on retirement. The pool's peak
+/// bounds all ever-used indices because the free list first visits unused
+/// slots in ascending order, reusing freed slots first.
+pub fn sampleTick(w: *Worker) void {
+    if (w.listeners.len != 0) {
+        const l = &w.listeners[w.sample_listener];
+        w.sample_listener = (w.sample_listener + 1) % w.listeners.len;
+        if (l.cfg.proto == .udp and l.fd >= 0) sampleDrops(w.stats.udp(.up), l.fd, &l.sampled_drops);
+    }
+    if (w.sessions.live != 0) {
+        const s = w.sessions.at(w.sample_session);
+        w.sample_session = (w.sample_session + 1) % w.sessions.peak;
+        if (s.state == .open) sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
+    }
+}
 
 inline fn recvUd(si: u32, gen: u16) UD {
     return .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = gen };
@@ -500,6 +535,7 @@ pub fn closeSession(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     s.state = .closing;
+    sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
     // Unlink a parked receive now; an in-flight one stays retired_armed
     // until its final CQE, so teardown can retry a refused cancellation.
     _ = w.parked.retire(w, Worker.sessionArm(si));

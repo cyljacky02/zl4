@@ -163,6 +163,7 @@ pub const Listener = struct {
     /// The drain retired this arm while it was in flight, and the ring
     /// refused the cancel: the next tick asks again (`retryRefused`).
     cancel_owed: bool = false,
+    sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
     /// failure until a tick finds the arm standing again. One warning per
     /// episode, however many ticks it lasts (#117).
@@ -264,6 +265,8 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    sample_listener: usize = 0,
+    sample_session: u32 = 0,
     draining: bool = false,
     drain_deadline: u64 = 0,
     /// Published by the worker thread once `init` has settled: 1 when it
@@ -1068,7 +1071,7 @@ pub const Worker = struct {
         std.debug.assert(self.draining);
         if (self.now >= self.abandon_at) {
             sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
-                self.id,                         self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
+                self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
                 @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
             });
             return .abandoned;
@@ -1275,6 +1278,7 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
+            udp.sampleTick(self);
             var idx = self.sess_wheel.advance(self.sessions.items, self.now);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
@@ -1368,6 +1372,7 @@ pub const Worker = struct {
             // cancel is owed, and the tick asks again.
             if (self.parked.retire(self, listenerArm(@intCast(i)))) self.cancelListener(@intCast(i));
             if (l.fd < 0) continue;
+            if (l.cfg.proto == .udp) udp.sampleDrops(self.stats.udp(.up), l.fd, &l.sampled_drops);
             _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
