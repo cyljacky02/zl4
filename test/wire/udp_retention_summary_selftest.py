@@ -86,6 +86,31 @@ class ReceiptAudit(unittest.TestCase):
             with self.subTest(name=name):
                 self.reject(change)
 
+    def test_rule_8_uses_each_row_and_the_contract_clock(self):
+        floor = audit(LANES[2])
+        self.assertEqual(floor.returncode, 0, floor.stderr)
+        # 10 ms T-stream-1 => 20 ms limit. D, Dd and X stream-2 cost 40/30/50 ms.
+        self.assertIn('contract stat: qualifies=T', floor.stdout)
+        self.assertIn('stat stream: floor=16.67 us/offered', floor.stdout)
+        for row in ('D-stream-2', 'Dd-stream-2', 'X-stream-2', 'X-burst-1'):
+            self.assertIn('stat over: ' + row, floor.stdout)
+        self.assertIn('sensitivity schedstat: qualifies=Dd,T', floor.stdout)
+        self.assertIn('sensitivity schedstat median: qualifies=D,Dd,T,X', floor.stdout)
+        self.assertIn('schedstat over: D-stream-2', floor.stdout)
+        # The older session has no schedstat. Exactly 2x is allowed.
+        old = audit(LANES[0])
+        self.assertIn('contract stat: qualifies=D,Dd,X', old.stdout)
+        self.assertNotIn('sensitivity schedstat:', old.stdout)
+        combined = audit(*LANES)
+        self.assertEqual(combined.returncode, 1, combined.stderr)
+        self.assertIn('common contract qualifiers: none', combined.stdout)
+        for key in ('cpu_s', 'per_offered_us', 'vmhwm_kib', 'run_ms'):
+            with self.subTest(cpu=key):
+                self.reject(lambda rows: rows[2]['cpu'].pop(key))
+        self.reject(lambda rows: rows[2]['cpu'].update(cpu_s=float('nan')))
+        self.reject(lambda rows: rows[2]['cpu'].update(per_offered_us=1))
+        self.reject(lambda rows: rows[2]['cpu'].update(cpu_s=0))
+
     def test_complete_rotated_matrix_once_per_session(self):
         for i in range(3):
             result = self.planted(lambda rows: None, i)

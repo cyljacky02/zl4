@@ -1,13 +1,11 @@
-"""Summarise udp_retention.py rows (#184): one line per row, then per arm.
+"""Audit complete #184 sessions (one rows.jsonl and sibling identity.txt each).
 
     python3 udp_retention_summary.py rows.jsonl [more.jsonl ...]
 
-Reads only fields the driver wrote. An invalid row counts against its arm.
-Per the contract an arm qualifies only when every one of its rows exited
-clean AND (rule 8) its median proxy run time per offered busy datagram is
-at most 2x the lowest median among per-row-passing arms in each scenario.
-`Xm` (label prefix) is the mutant negative control: it must fail integrity.
-Exit 0 when the expectations hold: B, T0 and Xm fail; something qualifies."""
+Exit 2: invalid/incomplete evidence or failed controls. Exit 1: no common
+contract qualifier. Exit 0: at least one arm qualifies in every supplied
+session. Never pool clocks, sessions or mutants for the CPU comparison.
+"""
 import hashlib
 import json
 import math
@@ -15,7 +13,6 @@ from pathlib import Path
 import re
 import statistics
 import sys
-from collections import defaultdict
 
 ARMS = ('B', 'T0', 'D', 'Dd', 'T', 'Td', 'X')
 SCENARIOS = ('burst', 'stream')
@@ -206,6 +203,22 @@ def check_outcome(r, mutant):
     require(r['violations'] == violations, 'driver verdict disagrees with wire evidence')
 
 
+def check_cpu(r, legacy):
+    cpu = r['cpu']
+    require(legacy == ('run_ms' not in cpu) and type(cpu['vmhwm_kib']) is int and cpu['vmhwm_kib'] > 0,
+            'missing CPU/HWM evidence or wrong clock')
+    for field in cpu:
+        require(type(cpu[field]) in (float, int) and math.isfinite(cpu[field]) and cpu[field] > 0,
+                f'unusable CPU measurement: {field}')
+    offered = r['busy']['offered']
+    ticks_us = round(cpu['cpu_s'] * 1e6)
+    require(ticks_us > 0 and ticks_us % 10000 == 0, 'expected 10 ms stat ticks')
+    raw_us = ticks_us if legacy else cpu['run_ms'] * 1000
+    # The driver independently rounded run_ms to 1 us and per_offered_us to 0.01 us.
+    require(abs(raw_us - cpu['per_offered_us'] * offered) <= 0.5 + 0.005 * offered,
+            'CPU per-offered denominator')
+
+
 def load(paths):
     require(paths, 'expected rows.jsonl [more.jsonl ...]')
     sessions = {}
@@ -225,63 +238,72 @@ def load(paths):
         for r in rows:
             try:
                 check_outcome(r, r['label'].startswith('Xm-'))
+                check_cpu(r, key == LANE1)
             except (ValueError, KeyError, TypeError) as exc:
                 raise ValueError(f'{path} {r["label"]}: {exc}') from exc
         sessions[key] = rows
     return sessions
 
 
-try:
-    sessions = load([Path(arg) for arg in sys.argv[1:]])
-except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-    print(f'INVALID: {exc}', file=sys.stderr)
-    sys.exit(2)
-rows = [r for lane in sessions.values() for r in lane]
-ok = defaultdict(list)
-cost = defaultdict(list)
-integrity_failed = defaultdict(list)
-print(f'{"label":14} {"verdict":8} {"useful":>6} {"late":>5} {"absent":>6} {"uIPB":>7} {"lastIPB":>7} '
-      f'{"pUDPms":>8} {"pTCPms":>7} {"mem":>7} {"run_us":>6} notes')
-for r in rows:
-    label = r.get('label') or r.get('args', '?')
-    arm = label.split('-')[0] if label.startswith('Xm-') else r.get('arm', '?')
-    if 'invalid' in r:
-        print(f'{label:14} INVALID  {r["invalid"]}')
-        ok[arm].append(False)
-        continue
-    inv, bad = r.get('invalid_reasons', []), r.get('violations', [])
-    verdict = 'INVALID' if inv else ('FAIL' if bad else 'PASS')
-    ok[arm].append(verdict == 'PASS')
-    integrity_failed[arm].append(any(v.startswith('integrity') for v in bad))
-    if 'per_offered_us' in r.get('cpu', {}):
-        cost[(arm, r['scenario'])].append(r['cpu']['per_offered_us'])
-    b = r.get('busy', {})
-    last = r.get('busy_last_second', {}).get('useful_ip_bytes', '')
-    pu, pt = r.get('protected', {}).get('udp', {}), r.get('protected', {}).get('tcp', {})
-    print(f'{label:14} {verdict:8} {b.get("useful", ""):>6} {b.get("late", ""):>5} {b.get("absent", ""):>6} '
-          f'{b.get("useful_ip_bytes", ""):>7} {last:>7} {pu.get("max_ms") or "-":>8} {pt.get("max_ms") or "-":>7} '
-          f'{r.get("memory", {}).get("total", ""):>7} {r.get("cpu", {}).get("per_offered_us", ""):>6} '
-          f'{"; ".join(inv + bad)[:200]}'.rstrip())
-print()
-rowpass = {a for a, v in ok.items() if v and all(v) and a != 'Xm'}
-medians = {k: statistics.median(v) for k, v in cost.items()}
-over = set()
-for sc in ('burst', 'stream'):
-    floor = min((medians[(a, sc)] for a in rowpass if (a, sc) in medians), default=None)
-    for a in rowpass:
-        if floor and (a, sc) in medians and medians[(a, sc)] > 2 * floor:
-            over.add(a)
-    print(f'{sc}: median run us/offered ' + ', '.join(f'{a}={medians[(a, sc)]}' for a in ok if (a, sc) in medians)
-          + (f'; lowest passing {floor}' if floor else ''))
-qualified = rowpass - over
-for a, v in ok.items():
-    if a == 'Xm':
-        caught = v and all(integrity_failed[a])
-        print(f'arm Xm (mutant): {sum(integrity_failed[a])}/{len(v)} rows failed integrity -> {"caught" if caught else "NOT CAUGHT"}')
-        continue
-    why = 'qualifies' if a in qualified else ('cost above 2x' if a in over else 'does not qualify')
-    print(f'arm {a}: {sum(v)}/{len(v)} rows pass -> {why}')
-expect = (not ({'B', 'T0'} & qualified)) and bool(qualified) and \
-    ('Xm' not in ok or (ok['Xm'] and all(integrity_failed['Xm'])))
-print('expectations (B, T0 and Xm fail; some arm qualifies):', 'held' if expect else 'VIOLATED')
-sys.exit(0 if expect else 1)
+def names(arms):
+    return ','.join(sorted(arms)) or 'none'
+
+
+def audit_cpu(rows, eligible, clock):
+    # Freeze the set of all-four-row passers *before* the CPU test. Never
+    # remove an expensive row and then promote another arm by moving the floor.
+    strict, med = set(eligible), set(eligible)
+    for sc in SCENARIOS:
+        if not eligible:
+            break
+        group = [r for r in rows if r['scenario'] == sc and r['arm'] in eligible]
+        # Equal denominators within a scenario: compare unrounded totals in us.
+        n = group[0]['busy']['offered']
+        costs = [(r, round(r['cpu']['cpu_s'] * 1e6 if clock == 'stat' else r['cpu']['run_ms'] * 1000))
+                 for r in group]
+        low = min(v for r, v in costs)
+        print(f'{clock} {sc}: floor={low / n:.2f} us/offered limit={2 * low / n:.2f}')
+        for r, v in costs:
+            if v > 2 * low:
+                print(f'{clock} over: {r["label"]} {v / n:.2f} us/offered')
+                strict.discard(r['arm'])
+        medians = {a: statistics.median(v for r, v in costs if r['arm'] == a) for a in eligible}
+        med -= {a for a, v in medians.items() if v > 2 * min(medians.values())}
+    mode = 'contract' if clock == 'stat' else 'sensitivity'
+    print(f'{mode} {clock}: qualifies={names(strict)}')
+    print(f'sensitivity {clock} median: qualifies={names(med)}')
+    return strict
+
+
+def report(rows, legacy):
+    print(f'\n{Path(rows[0]["binary"]).parent.name} {rows[0]["kernel"]}: ' +
+          ('Xm not run (legacy)' if legacy else 'Xm caught 4/4 (invalid pressure; excluded)'))
+    real = [r for r in rows if not r['label'].startswith('Xm-')]
+    eligible = set()
+    for arm in ARMS:
+        group = [r for r in real if r['arm'] == arm]
+        passed = sum(not r['violations'] and r['memory']['total'] <= r['memory']['cap'] for r in group)
+        print(f'{arm}: {passed}/4 before CPU')
+        if passed == 4:
+            eligible.add(arm)
+    strict = audit_cpu(real, eligible, 'stat')
+    if not legacy:
+        audit_cpu(real, eligible, 'schedstat')
+    return strict
+
+
+def main():
+    try:
+        sessions = load([Path(arg) for arg in sys.argv[1:]])
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        print(f'INVALID: {exc}', file=sys.stderr)
+        return 2
+    common = set(ARMS)
+    for key, rows in sessions.items():
+        common &= report(rows, key == LANE1)
+    print(f'common contract qualifiers: {names(common)}')
+    return 0 if common else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
