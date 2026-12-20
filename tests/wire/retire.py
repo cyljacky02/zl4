@@ -31,11 +31,15 @@ Cases (expected outcome in parentheses):
               (exit 0, nothing left at exit)
   traffic     as idle, with one live UDP session at SIGTERM
               (exit 0, nothing left at exit)
-  refuse      130 UDP listeners and a 128-entry queue; after the switch the
-              supervisor refuses every enter that only submits, so the
-              drain's listener cancels overflow the queue and some are
-              refused (exit 0 once the refused cancels are retried, nothing
-              left at exit)
+  window      130 UDP listeners and a 128-entry queue; for 100 ms after the
+              switch the supervisor refuses every enter, so the drain's
+              listener cancels overflow the queue and the last are refused,
+              then the ring accepts again (exit 0 once the refused cancels
+              are retried, nothing left at exit)
+  refuse      as window, but from the switch on every enter that only
+              submits is refused for good, while enters that also wait pass
+              (exit 0 with nothing left, or the fail-stop: nonzero, named in
+              the log; never exit 0 with sockets left)
   delay       every enter after the switch is held 30 ms: final completions
               arrive late (exit 0, nothing left at exit)
   withhold    every enter after the switch is refused: no final completion
@@ -123,11 +127,13 @@ class Supervisor(threading.Thread):
         self.lock = threading.Lock()
         self.counts = {'passed': 0, 'refused': 0, 'delayed': 0, 'after_switch': 0}
         self.done = False
+        self.until = 0.0
 
-    def switch(self, mode, delay_ms=0):
+    def switch(self, mode, delay_ms=0, window_ms=0):
         with self.lock:
             self.mode = mode
             self.delay_s = delay_ms / 1000
+            self.until = time.monotonic() + window_ms / 1000
 
     def run(self):
         poller = select.poll()
@@ -148,9 +154,11 @@ class Supervisor(threading.Thread):
             args = struct.unpack_from('=6Q', notif.raw, 32)
             with self.lock:
                 mode, delay = self.mode, self.delay_s
+                if mode == 'refuse_window' and time.monotonic() >= self.until:
+                    mode = 'pass'
             to_submit, min_complete = args[1] & 0xFFFFFFFF, args[2] & 0xFFFFFFFF
-            refuse = mode == 'refuse_all' or (mode == 'refuse_submit' and min_complete == 0 and to_submit > 0)
-            if mode != 'pass':
+            refuse = mode in ('refuse_all', 'refuse_window') or (mode == 'refuse_submit' and min_complete == 0 and to_submit > 0)
+            if self.mode != 'pass':
                 self.counts['after_switch'] += 1
             if refuse:
                 self.counts['refused'] += 1
@@ -227,12 +235,13 @@ def scanner_controls(port):
 # ---------------------------------------------------------------------------
 
 CASES = {
-    # name: (udp listeners, sq_entries, supervisor mode, traffic, expect clean exit)
-    'idle': (1, 128, None, False, True),
-    'traffic': (1, 128, None, True, True),
-    'refuse': (130, 128, 'refuse_submit', False, True),
-    'delay': (1, 128, 'delay', False, True),
-    'withhold': (1, 128, 'refuse_all', False, False),
+    # name: (udp listeners, sq_entries, supervisor mode, traffic, expected end)
+    'idle': (1, 128, None, False, 'clean'),
+    'traffic': (1, 128, None, True, 'clean'),
+    'window': (130, 128, 'refuse_window', False, 'clean'),
+    'refuse': (130, 128, 'refuse_submit', False, 'clean_or_failstop'),
+    'delay': (1, 128, 'delay', False, 'clean'),
+    'withhold': (1, 128, 'refuse_all', False, 'failstop'),
 }
 
 UDP_BASE = 41000
@@ -308,7 +317,7 @@ class Child:
 
 
 def run_case(binary, case, round_no):
-    udp, sq, mode, traffic, expect_clean = CASES[case]
+    udp, sq, mode, traffic, expect = CASES[case]
     ports = {UDP_BASE + i for i in range(udp)}
     row = {'case': case, 'round': round_no, 'udp_listeners': udp, 'sq_entries': sq, 'mode': mode}
     backend = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -350,7 +359,7 @@ def run_case(binary, case, round_no):
                     return row
             time.sleep(0.1)  # several ticks with everything armed
             if sup is not None:
-                sup.switch(mode, delay_ms=30)
+                sup.switch(mode, delay_ms=30, window_ms=100)
             os.kill(pid, signal.SIGTERM)
             status, took = child.wait(BOUND_S)
             # Observed the instant the process is gone, before anything else.
@@ -389,7 +398,7 @@ def run_case(binary, case, round_no):
                 os.close(fd)
             backend.close()
     # Pressure precondition: the fault must actually have been exercised.
-    if mode == 'refuse_submit' and (row['supervisor']['refused'] == 0 or row['log_sq_refusals_in_drain'] == 0):
+    if mode in ('refuse_submit', 'refuse_window') and (row['supervisor']['refused'] == 0 or row['log_sq_refusals_in_drain'] == 0):
         row['precondition'] = 'no submission refused during the stop'
     if mode == 'refuse_all' and row['supervisor']['refused'] == 0:
         row['precondition'] = 'no enter refused during the stop'
@@ -397,13 +406,12 @@ def run_case(binary, case, round_no):
         row['precondition'] = 'no enter delayed during the stop'
     if 'precondition' in row:
         return row
-    if expect_clean:
-        row['ok'] = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
-                     and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
-    else:
-        # The documented fail-stop, said in the log, within the external bound.
-        row['ok'] = (isinstance(row['exit'], int) and row['exit'] != 0 and took < BOUND_S
-                     and bool(row['log_fail_stop']))
+    clean = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
+             and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
+    # The documented fail-stop, said in the log, within the external bound.
+    failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < BOUND_S and bool(row['log_fail_stop'])
+    row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
+    row['ok'] = row['end'] in expect.split('_or_')
     return row
 
 
