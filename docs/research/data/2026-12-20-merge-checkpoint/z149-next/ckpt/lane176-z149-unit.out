@@ -1,0 +1,12 @@
+run=/home/bread.guest/z167-lab/ckpt176-z149u-1797770388-168322
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Sun Dec 20 20:39:48 CST 2026
+343b0ea87a22f810922c7f3531ebd289fe447165047542025c9c4810cabbac3a  /home/bread.guest/z167-lab/ckpt/tree-94a6f99.tgz
+lock acquired Sun Dec 20 20:40:06 CST 2026
+== full unit suite 20:40:06
+unit exit=0
+Build Summary: 35/35 steps succeeded; 1501/1593 tests passed (92 skipped)
+leftover zl4 processes: 0
+done Sun Dec 20 20:41:37 CST 2026
