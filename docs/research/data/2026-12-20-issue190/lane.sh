@@ -54,6 +54,10 @@ lock=/tmp/zl4-167-timing.lock
     for c in cohort local_connect delayed; do
       bash test/wire/udp_accounting.sh "$R/out/bin/zl4" "$R/regress/p188-accounting.jsonl" $c > /dev/null 2>> "$R/regress/p188a.err"; echo "p188 accounting $c exit=$?"
     done
+    if [ -f test/wire/run-health-evidence.sh ]; then
+      # Its per-row flock takes a scratch file, not the timing lock this lane holds.
+      (cd "$R" && ZL4_TIMING_LOCK="$R/regress/no-nested-lock" bash "$R/src/test/wire/run-health-evidence.sh" "$R/out/bin/zl4" "$R/regress/p169" > "$R/regress/p169.out" 2>&1); echo "p169 health exit=$?"
+    fi
   fi
   if [[ $steps == *unit* ]]; then
     echo "== full unit suite $(date)"
