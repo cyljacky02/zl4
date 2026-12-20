@@ -21,6 +21,10 @@ pub const Completion = struct {
     /// Any such worker also set the stop flag, so the others drained because
     /// of it and not because a signal asked.
     ring_unusable: u32 = 0,
+    /// Workers whose drain gave up waiting for final completions (#189): they
+    /// retained their backing like an unusable ring, and also set the stop
+    /// flag. The stop did not complete as asked.
+    unsettled: u32 = 0,
 };
 
 pub const Workers = struct {
@@ -242,7 +246,11 @@ pub const Workers = struct {
         for (self.threads[0..self.started]) |*t| {
             if (wrk.evidence_enabled and t.worker.trace.failed) completion.evidence_incomplete = true;
             // A worker that never became ready kept the default: it did not run.
-            if (t.end == .ring_unusable) completion.ring_unusable += 1;
+            switch (t.end) {
+                .drained => {},
+                .ring_unusable => completion.ring_unusable += 1,
+                .unsettled => completion.unsettled += 1,
+            }
             sys.closeFd(t.worker.wake_fd);
         }
         const allocator = self.allocator;
@@ -278,7 +286,7 @@ fn workerMain(t: *Workers.WorkerThread) void {
     w.recordTerminal(.worker_stopped);
     switch (t.end) {
         .drained => w.deinit(),
-        .ring_unusable => w.retainAfterRingFailure(),
+        .ring_unusable, .unsettled => w.retainAfterRingFailure(),
     }
 }
 
