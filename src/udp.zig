@@ -325,13 +325,19 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key, &from) orelse admitSession(w, lid, key, &from, null) catch
+    const found = lookup(w, lid, key, &from);
+    if (found) |idx| {
+        if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
+    }
+    // A first send has no binding yet. Check its worker-local costs before
+    // acquiring a slot, flow credit or socket. This issuer cannot dispatch
+    // another send between this check and queueing. Even an empty request
+    // retains the listener's recvmsg buffer.
+    const pending = if (found) |idx| w.sessions.at(idx).inflight else 0;
+    if (overBudget(w, lid, pending, true)) return reject(w, .up, bid, .budget);
+    const si = found orelse admitSession(w, lid, key, &from, null) catch
         return reject(w, .up, bid, .admission);
-
     const s = w.sessions.at(si);
-    if (s.inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
-    // Even an empty datagram from a client arrives in a buffer.
-    if (overBudget(w, s, true)) return reject(w, .up, bid, .budget);
 
     var op: linux.io_uring_sqe = undefined;
     op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
@@ -355,15 +361,15 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 /// being acquired).
 pub const Refusal = error{ Deferred, Failed };
 
-/// The enforced budgets' verdict on one more send for `s` (#182): true, and
+/// The enforced budgets' verdict on one more send (#182): true, and
 /// counted under its scope and kind, when the datagram is to be shed whole.
 /// Always false when no cell is enforced.
-inline fn overBudget(w: *Worker, s: *const Session, buffer: bool) bool {
+inline fn overBudget(w: *Worker, lid: u16, pending: u32, buffer: bool) bool {
     const b = &w.shared.budgets;
     if (!b.active) return false;
     const led = &b.ledgers[w.id];
-    const why = b.admit(led, s.lid, s.inflight, buffer, w.br.held, w.br.count) orelse return false;
-    b.shed(led, s.lid, why);
+    const why = b.admit(led, lid, pending, buffer, w.br.held, w.br.count) orelse return false;
+    b.shed(led, lid, why);
     return true;
 }
 
@@ -570,7 +576,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
-    if (overBudget(w, s, bid != NILB)) return reject(w, .down, bid, .budget);
+    if (overBudget(w, s.lid, s.inflight, bid != NILB)) return reject(w, .down, bid, .budget);
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];

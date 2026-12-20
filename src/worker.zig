@@ -3390,12 +3390,13 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 3), cell.pending.getPeak());
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
 
-    // A second client while the one credit is held: refused, counted once
-    // under `cell_flows`, its datagram dropped once, nothing opened.
+    // The parent is full as well as the flow pool. The send is shed
+    // before claiming any flow credit: no second rejection for cell_flows.
     const other = try sys.Addr.parse("127.0.0.1:4001");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 3, other, "x")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.cell_flows));
-    try std.testing.expectEqual(@as(u64, 1), b.flows[0].refused.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_flows_refused.get(.cell_flows));
+    try std.testing.expectEqual(@as(u64, 0), b.flows[0].refused.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u32, 2), w.br.held);
 
@@ -3416,6 +3417,11 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 0), cell.pending.get());
     try std.testing.expectEqual(@as(u32, 0), cell.held.get());
     try std.testing.expectEqual(@as(u64, 0), cell.pendingBytes());
+    // Send capacity is now available, but retirement still owns the
+    // flow credit. The same client is refused exactly once at that limit.
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 4, other, "x")), F_MORE | F_BUFFER | (4 << shift)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.cell_flows));
+    try std.testing.expectEqual(@as(u64, 1), b.flows[0].refused.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
     w.dispatch(posted(recv, negErrno(.CANCELED), 0));
     w.dispatch(posted(close, 0, 0));
