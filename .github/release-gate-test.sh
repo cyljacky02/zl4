@@ -98,6 +98,10 @@ case_() {
   report "$name" "$problem" "$root/out.txt"
 }
 
+case_ reversed-product-policy 1 '::error::malformed manifest row 4: case	udp	exact-recipient	FAIL wrong-recipient' \
+  'sed -i "4s/PASS/FAIL wrong-recipient/" manifest.tsv; sed -i "s/^outcome PASS/outcome FAIL wrong-recipient/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ reversed-control-policy 1 '::error::malformed manifest row 6: case	control	planted-wrong-recipient	PASS' \
+  'sed -i "6s/FAIL wrong-recipient/PASS/" manifest.tsv; sed -i "s/^outcome FAIL wrong-recipient/outcome PASS/" "$lane/control.planted-wrong-recipient.1.log"; seal "$lane"'
 case_ known-good 0 '' ':'
 case_ negative-counter 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \

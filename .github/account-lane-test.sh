@@ -129,6 +129,14 @@ EOF
       diagnostic='::error::the expected set could not be read'
       before_replay=1
       ;;
+    summary-writer-failure)
+      diagnostic='::error::could not write step summary'
+      ;;
+    allowed-skip-required-case)
+      printf '*\tsys.test.dynamic napi\t6.12\n' >> "$root/expected.tsv"
+      sed -i 's/2 pass, 2 skip/1 pass, 3 skip/; s/3 pass, 1 skip/2 pass, 2 skip/' "$dir/all-suites.log"
+      diagnostic='skipped required case'
+      ;;
     full-counts|full-results)
       if [ "$name" = full-counts ]; then
         ln -s /dev/full "$dir/all-suites-counts.txt"
@@ -364,6 +372,7 @@ EOF
     export LANE_KERNEL=$kernel EXPECTED_SKIPS="$root/expected.tsv" \
       ZIG_LOCAL_CACHE_DIR="$cache" PATH="$root/bin:$PATH" \
       GITHUB_STEP_SUMMARY="$root/step-summary.md" LANE_OPTIMIZE=debug
+    if [ "$name" = summary-writer-failure ]; then export GITHUB_STEP_SUMMARY=/dev/full; fi
     if [ "$name" = default-cache ]; then unset ZIG_LOCAL_CACHE_DIR; fi
     if [ "$name" = relative-artifacts ]; then dir=artifacts; fi
     bash .github/account-lane.sh "$dir"
@@ -377,6 +386,11 @@ EOF
   fi
   if [ -n "$errors" ]; then
     problem+=$(exact_errors "$dir/out.txt" "$errors")
+  fi
+  # A write failure must be visible even when all results are good.
+  if [ "$name" = summary-writer-failure ]; then
+    report "$name" "$problem" "$dir/out.txt"
+    return
   fi
   # However the accounting ends, the step summary names the lane.
   if [ "$(head -n 1 "$root/step-summary.md" 2> /dev/null)" != "### All suites, $kernel, debug" ]; then
@@ -544,6 +558,8 @@ base_log | sed 's/sys.test.check prints first/sys.test.dynamic napi/' | case_ du
 base_log | case_ policy-read-failure 1 6.12.115
 base_log | case_ missing-policy 1 6.12.115
 base_log | case_ full-counts 1 6.12.115
+base_log | case_ summary-writer-failure 1 6.12.115
+base_log | sed 's/dynamic napi...OK/dynamic napi...SKIP/' | case_ allowed-skip-required-case 1 6.12.115
 base_log | case_ full-results 1 6.12.115
 base_log | case_ truncated-log 1 6.12.115
 base_log | sed 's/SKIP/OK/g' | case_ empty-policy 0 6.12.115

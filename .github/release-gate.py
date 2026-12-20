@@ -85,8 +85,10 @@ def parse_manifest(path):
             if f[1] in lanes:
                 error(f"the manifest names lane {f[1]} twice")
             lanes.append(f[1])
-        elif f[0] == "case" and len(f) == 4 and NAME.match(f[1]) and NAME.match(f[2]) and \
-                (f[3] == "PASS" or (f[3].startswith("FAIL ") and f[3][5:] in REASONS)):
+        elif (f[0] == "case" and len(f) == 4 and NAME.match(f[1]) and NAME.match(f[2]) and
+              ((f[1] != "control" and f[3] == "PASS") or
+               (f[1] == "control" and f[3].startswith("FAIL ") and f[3][5:] in REASONS and
+                f[2] == "planted-" + f[3][5:]))):
             if (f[1], f[2]) in cases:
                 error(f"the manifest names case {f[1]}/{f[2]} twice")
             cases[(f[1], f[2])] = f[3]

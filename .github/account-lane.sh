@@ -183,7 +183,8 @@ expected=${EXPECTED_SKIPS:-.github/expected-skips.tsv}
 
 # The step summary, however the accounting ends: All suites' own summary
 # line, the direct run's verdict once the skip check reaches it, and the
-# lane's skips by name. It is best effort, and decides nothing.
+# lane's skips by name. It cannot authorize a pass, but when requested,
+# failure to persist it is a writer failure too.
 verdict=''
 write_step_summary() {
   if [ -z "${GITHUB_STEP_SUMMARY-}" ]; then return; fi
@@ -199,7 +200,10 @@ write_step_summary() {
     if [ -f "$dir/skips-lane.tsv" ]; then
       cut -f 2 "$dir/skips-lane.tsv" | sort | uniq -c | sed 's/^/    /'
     fi
-  } >> "$GITHUB_STEP_SUMMARY" || true
+  } | cat >> "$GITHUB_STEP_SUMMARY" || {
+    echo "::error::could not write step summary to $GITHUB_STEP_SUMMARY" >&2
+    exit 1
+  }
 }
 trap write_step_summary EXIT
 if ! : > "$dir/all-suites-counts.txt"; then
@@ -325,7 +329,10 @@ check_skips() {
     FILENAME == ARGV[1] { required[$1] = $2; next }
     FILENAME == ARGV[2] { split($0, f, " "); totals[f[1]]=f[4]; skips[f[1]]=f[3]; next }
     { if (seen[$1,$2]++) { print "::error::duplicate test: " $2 " (" $1 ")"; bad=1 }
-      if ($3 == "SKIP") skipped[$1]++
+      if ($3 == "SKIP") {
+        skipped[$1]++
+        if ($2 == required[$1]) { print "::error::skipped required case: " $2 " (" $1 ")"; bad=1 }
+      }
       ran[$1]++ }
     END { for (b in required) {
       if (!seen[b,required[b]]) { print "::error::missing required case: " required[b] " (" b ")"; bad=1 }
