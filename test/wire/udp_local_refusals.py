@@ -125,7 +125,7 @@ def lowest_free_fd(pid):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('zl4')
-    ap.add_argument('--refusals', type=int, default=8)
+    ap.add_argument('--refusals', type=int, default=24)
     args = ap.parse_args()
 
     result = dict(checks={}, kernel=platform.release(), machine=platform.machine(),
@@ -321,8 +321,12 @@ listen udp {VIP[0]}:{VIP[1]} {{
                 check('descriptors: no backend penalty or I/O error',
                       d['connect_failed'] == 0 and d['io_errors'] == 0
                       and not any('DOWN' in line for line in log_lines), delta=d)
+                # The active checks' own sockets fail too while the limit
+                # holds (a few per health interval): those are the probes',
+                # not the flows'. One line per refused datagram is the flood.
+                socket_lines = sum('socket' in line for line in log_lines)
                 check('descriptors: refusals are counted, not logged once per datagram',
-                      sum('socket' in line for line in log_lines) <= 1, lines=log_lines[:5])
+                      socket_lines < args.refusals // 2, socket_lines=socket_lines, lines=log_lines[:5])
                 check('descriptors: the refused key is admitted after the limit returns',
                       isinstance(retried, list) and d_retry['udp_sessions_opened'] == 1
                       and refusals_only(d_retry, None, 0), retried=retried, delta=d_retry)
