@@ -364,7 +364,11 @@ def tcp_bound_by(inodes):
             port = int(local.rsplit(':', 1)[1])
             if LO <= port <= HI:
                 rows.append((port, f[0] if flags == '-tanHe' else 'BOUND'))
-    return sorted(set(rows))
+    # One row per port; ss lists a bound socket under both views.
+    by = {}
+    for port, state in rows:
+        by.setdefault(port, set()).add(state)
+    return sorted((port, '/'.join(sorted(st))) for port, st in by.items())
 
 
 def data_flow(i, tag, bound=1.0):
