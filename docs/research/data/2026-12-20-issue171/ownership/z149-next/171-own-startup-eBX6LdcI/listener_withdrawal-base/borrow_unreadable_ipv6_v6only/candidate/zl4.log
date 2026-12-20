@@ -1,0 +1,3 @@
+launcher: denied IPV6_V6ONLY on fd 4: EPERM
+[error] inherited descriptor 4: cannot read IPV6_V6ONLY: PERM
+[error] the inherited sockets were left as they were: nothing was bound, shut down or changed

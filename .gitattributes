@@ -71,3 +71,14 @@ docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/staged_start
 docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/unit.log -whitespace
 docs/research/data/2026-12-20-issue171/adapter/udp-adapter-45ed233-on-82aa1d7.diff -whitespace
 docs/research/data/2026-12-20-issue171/adapter/quarantine-cb39c0e.diff -whitespace
+# #171 local-resources follow-up: the rebased adapter diff (context lines end
+# in a space), the guests' verbatim unit logs, the earlier slices' suite
+# consoles (padded result columns) and #182's regression consoles.
+docs/research/data/2026-12-20-issue171/adapter/udp-adapter-bbd5bcd-on-05ae888.diff -whitespace
+docs/research/data/2026-12-20-issue171/ownership/*/171-own-final5-*/unit.log -whitespace
+docs/research/data/2026-12-20-issue171/ownership/*/171-own-lr-adapter-*/unit.log -whitespace
+docs/research/data/2026-12-20-issue171/ownership/*/171-own-startup-*/*.log -whitespace
+docs/research/data/2026-12-20-issue171/*/171-lr-final-*/budget/regress/cell_wire.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-lr-final-*/budget/regress/plan_wire.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-lr-final-*/budget/regress/staged_start.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-lr-final-*/budget/regress/unit.log -whitespace
