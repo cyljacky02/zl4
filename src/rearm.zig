@@ -527,3 +527,19 @@ test "an unused turn does not let a later receive past the queue" {
     // Arm 1 kept its turn's state: due, so the worker's own retry submits it.
     try testing.expect(arms.armOf(1).due());
 }
+
+// A session or connection closes while its receive waits, and its slot is
+// reused at once by a new one (a new generation of the same node). The old
+// waiter left the queue when it retired; the new one is a new waiter, behind
+// those already waiting, and nobody is cut off or served twice.
+test "a waiter retired and its slot reused at once rejoins at the tail, cutting nobody off" {
+    var arms: TestArms = .{};
+    var parked: Parked = .{};
+    for ([_]Node{ 1, 2, 3 }) |node| try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, node, 0, 64));
+    try testing.expect(!parked.retire(&arms, 2));
+    arms.armOf(2).* = .{};
+    try testing.expectEqual(Parked.Admission.parked, parked.admit(&arms, 2, 0, 64));
+    var order: [8]Node = undefined;
+    try testing.expectEqualSlices(Node, &.{ 1, 3, 2 }, try turns(&arms, &parked, 1, &order));
+    try testing.expectEqual(@as(?Node, null), parked.turn(&arms, 1));
+}

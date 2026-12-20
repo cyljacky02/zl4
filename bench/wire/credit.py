@@ -42,8 +42,12 @@ import signal
 import socket
 import subprocess as sp
 import sys
+import struct
 import tempfile
+import threading
 import time
+
+SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
@@ -55,6 +59,9 @@ ap.add_argument('--burst', choices=('live', 'stop'), default='live',
                 help='stop: SIGSTOP the proxy while a burst is sent, so it arrives as one batch')
 ap.add_argument('--first', choices=('short', 'long'), default='short')
 ap.add_argument('--waiters', type=int, default=1, help='short listeners in fair')
+ap.add_argument('--stream', action='store_true', help='fair: the long listener gets a steady stream for the whole window')
+ap.add_argument('--rate', type=float, default=1000, help='--stream periods per second')
+ap.add_argument('--batch', type=int, default=1, help='--stream requests sent back to back each period')
 ap.add_argument('--tick', default='5s', help='worker tick; long by default so a tick cannot be the recovery path')
 ap.add_argument('--window', type=float, default=1.1, help='seconds observed before relief')
 ap.add_argument('--label', default='')
@@ -157,6 +164,8 @@ client = {n: udp() for n in names_all}
 for n in names_all:
     client[n].connect((host, port[n]))
 by_backend = {backend[n]: n for n in names}
+for n in names:
+    backend[n].setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
 
 config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\n'
 if not large:
@@ -171,7 +180,7 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            version=sp.run([binary, '-V'], capture_output=True, text=True).stdout.strip(),
            scenario=args.scenario, geometry=args.geometry, count=count, free=free, tick=args.tick,
            paced=args.paced, burst=args.burst, first=args.first if args.scenario == 'fair' else None,
-           waiters=args.waiters if args.scenario == 'fair' else None, window_s=args.window, label=args.label)
+           waiters=args.waiters if args.scenario == 'fair' else None, stream=args.stream, rate=args.rate if args.stream else None, batch=args.batch if args.stream else None, window_s=args.window, label=args.label)
 
 with tempfile.TemporaryDirectory() as root:
     cfg, log = Path(root) / 'cfg', Path(root) / 'log'
@@ -225,40 +234,83 @@ with tempfile.TemporaryDirectory() as root:
             invalid(f'pressure precondition: held {before["bufs_held"]} != {held_target}')
 
         # --- offered work ---------------------------------------------------
-        got = {n: {} for n in names}   # index -> receipt ms since start
+        # Times are CLOCK_REALTIME ms since `start_ns`: sends as the client
+        # made them, receipts as the backend's kernel stamped them
+        # (SO_TIMESTAMPNS), so harness scheduling does not inflate an age.
+        got = {n: {} for n in names}   # index -> receipt ms
         sent_at = {n: {} for n in names}
+        start_ns = time.time_ns()
         start = time.monotonic()
 
-        def ms():
-            return round((time.monotonic() - start) * 1000, 2)
+        def rel(ns):
+            return round((ns - start_ns) / 1e6, 3)
 
         def drain(until, done=lambda: False):
             while not done() and time.monotonic() < until:
-                ready = select.select(list(by_backend), [], [], max(0, until - time.monotonic()))[0]
+                ready = select.select(list(by_backend), [], [], max(0, min(.05, until - time.monotonic())))[0]
                 for s in ready:
                     n = by_backend[s]
-                    msg, src = s.recvfrom(256)
+                    msg, anc, _, src = s.recvmsg(256, 64)
+                    stamp = [struct.unpack('qq', d[:16]) for lvl, typ, d in anc
+                             if lvl == socket.SOL_SOCKET and typ == SO_TIMESTAMPNS]
+                    assert len(stamp) == 1, anc
                     # Independent peer check: exact bytes, from the session's
                     # upstream tuple, never twice.
                     assert src == peer[n], (n, src, peer[n])
-                    assert len(msg) == 2 and msg[0] == names.index(n) and msg[1] < sizes[n], msg
-                    assert msg[1] not in got[n], ('duplicate', n, msg[1])
-                    got[n][msg[1]] = ms()
+                    j = int.from_bytes(msg[1:3], 'big')
+                    assert len(msg) == 3 and msg[0] == names.index(n) and j in sent_at[n], msg
+                    assert j not in got[n], ('duplicate', n, j)
+                    got[n][j] = rel(stamp[0][0] * 10**9 + stamp[0][1])
 
-        def send_all(n):
-            stopped = args.burst == 'stop' and not args.paced
+        def send_one(n, j):
+            sent_at[n][j] = rel(time.time_ns())
+            client[n].send(bytes([names.index(n)]) + j.to_bytes(2, 'big'))
+
+        def send_all(n, stop=True):
+            stopped = stop and args.burst == 'stop' and not args.paced
             if stopped:
                 p.send_signal(signal.SIGSTOP)
                 assert os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1])
             for j in range(sizes[n]):
-                sent_at[n][j] = ms()
-                client[n].send(bytes([names.index(n), j]))
+                send_one(n, j)
                 if args.paced:
                     time.sleep(.003)
             if stopped:
                 p.send_signal(signal.SIGCONT)
 
-        if args.scenario == 'fair':
+        streaming = threading.Event()
+
+        def stream():
+            # A busy listener that never runs dry: one request per period for
+            # the whole window, paced by the clock, not by the proxy.
+            period = 1 / args.rate
+            j, due = 0, time.monotonic()
+            while streaming.is_set() and j + args.batch < 65535:
+                for _ in range(args.batch):
+                    send_one('long', j)
+                    j += 1
+                due += period
+                time.sleep(max(0, due - time.monotonic()))
+
+        streamer = threading.Thread(target=stream, daemon=True)
+        if args.scenario == 'fair' and args.stream:
+            shorts = [n for n in names if n != 'long']
+            streaming.set()
+            if args.first == 'long':
+                streamer.start()
+                drain(time.monotonic() + .1)
+                for n in shorts:
+                    send_all(n)
+            else:
+                # Every short queue is on its socket before the stream begins.
+                p.send_signal(signal.SIGSTOP)
+                assert os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1])
+                for n in shorts:
+                    send_all(n, stop=False)
+                streamer.start()
+                time.sleep(.005)
+                p.send_signal(signal.SIGCONT)
+        elif args.scenario == 'fair':
             order = list(names) if args.first == 'short' else ['long'] + [n for n in names if n != 'long']
             for n in order:
                 send_all(n)
@@ -270,6 +322,11 @@ with tempfile.TemporaryDirectory() as root:
                 row.setdefault('waiting_at_handoff', {})[n] = queued(port[n])[0] > 0
         else:
             send_all('B')
+        if args.stream:
+            drain(start + args.window)
+            streaming.clear()
+            streamer.join()
+            sizes['long'] = len(sent_at['long'])
         drain(start + args.window, lambda: all(len(got[n]) == sizes[n] for n in names))
         # Control: an unrelated listener still answers within the window.
         client['C'].send(b'control')
@@ -280,7 +337,7 @@ with tempfile.TemporaryDirectory() as root:
         except socket.timeout:
             ctl = False
         drain(start + args.window)
-        at_ms = ms()
+        at_ms = rel(time.time_ns())
         after = metrics()
         backlog = {n: queued(port[n]) for n in names}
         a_received = 0
@@ -293,8 +350,11 @@ with tempfile.TemporaryDirectory() as root:
         row['complete_ms'] = {n: (max(pre[n].values()) if len(pre[n]) == sizes[n] else None) for n in names}
         # Oldest eligible age: for each request, receipt minus send, or the
         # whole window for one still waiting at relief.
-        ages = [pre[n].get(j, at_ms) - sent_at[n][j] for n in names for j in range(sizes[n])]
-        row['oldest_eligible_age_ms'] = round(max(ages), 2)
+        def age(n):
+            return max(pre[n].get(j, at_ms) - t for j, t in sent_at[n].items())
+        row['oldest_eligible_age_ms'] = round(max(age(n) for n in names), 3)
+        row['oldest_age_ms_by_listener'] = {n: round(age(n), 3) for n in names}
+        row['offered'] = {n: len(sent_at[n]) for n in names}
         row['aggregate_before_relief'] = sum(len(pre[n]) for n in names)
 
         # --- relief: remove A's pressure, send nothing more to the quiet side
@@ -312,12 +372,17 @@ with tempfile.TemporaryDirectory() as root:
             bad.append('control port did not answer')
         if args.scenario != 'nopress' and after['bufs_held'] != held_target:
             invalid(f'pressure changed during the window: held {after["bufs_held"]}')
-        if any(v[1] for v in backlog.values()):
+        if any(v[1] for n, v in backlog.items() if n != 'long'):
             invalid(f'socket drops on a quiet listener: {backlog}')
+        # The busy listener's own socket overflows only if the proxy stopped
+        # reading it: with free buffers, that is the stall itself.
+        long_drops = backlog['long'][1] if 'long' in backlog else 0
+        if long_drops:
+            bad.append(f'long: {long_drops} requests overflowed its socket while {free} buffers were free')
         if any(row['final'][k] for k in ('udp_dropped', 'io_errors', 'sq_full', 'cq_overflow', 'stale_gen',
                                           'stale_free', 'bundle_desync')):
             bad.append(f'unexpected counters {row["final"]}')
-        if any(len(got[n]) != sizes[n] for n in names):
+        if any(len(got[n]) != sizes[n] - (long_drops if n == 'long' else 0) for n in names):
             bad.append('not every request arrived after relief (no recovery)')
         if args.scenario in ('credit', 'fair', 'nopress'):
             for n in names:
