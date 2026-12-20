@@ -954,7 +954,7 @@ test "relay: an accepted client connects upstream with its deadline linked, then
     try std.testing.expect(connect.flags & linux.IOSQE_IO_LINK != 0);
     const deadline = try t.expectSqe(.LINK_TIMEOUT);
     try std.testing.expectEqual(@intFromPtr(&t.deadlines[0]), deadline.addr);
-    try std.testing.expectEqual(wrk.Op.ignore, UD.unpack(deadline.user_data).op);
+    try std.testing.expectEqual(wrk.Op.deadline, UD.unpack(deadline.user_data).op);
     try t.expectNoSqe();
 
     // Connected: one multishot receive per side, each picking its buffer
