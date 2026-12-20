@@ -1294,6 +1294,67 @@ fn replacementCommits(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), r.stats.io_errors.get());
 }
 
+test "a move while the old binding's send is unsettled leaves it to settle once on the old binding, never sent again" {
+    try Relay.inChild(60_000, moveWithSendUnsettled);
+}
+
+fn failedTotal(work: *const metrics.UdpWork) u64 {
+    var n: u64 = 0;
+    for (work.failed.counts) |c| n += c.get();
+    return n;
+}
+
+// #172: an ambiguously executed send. When the move commits, the old binding
+// has a datagram queued for its backend whose outcome the worker has not
+// seen. That send settles once, on the old generation: at most one copy
+// reaches the old backend, none the new one, and the new binding never sends
+// it again. Its completion lands on no other slot.
+fn moveWithSendUnsettled(r: *Relay) !void {
+    try r.twoBackends();
+    _ = try r.open(); // round robin: the first session is the first backend's
+    const key = try sys.localAddr(r.client);
+    const old = lookup(&r.w, 0, key) orelse return error.TestUnexpectedResult;
+    const up = r.stats.udp(.up);
+    const settled = up.local_completed.get() + up.cancelled.get() + failedTotal(up);
+
+    // The listener's completion for the datagram, dispatched alone: the send
+    // on the old binding is queued and has no outcome yet.
+    try std.testing.expectEqual(@as(usize, 9), linux.write(r.client, "unsettled", 9));
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    const got = try r.collect(50, &cqes);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    r.w.dispatch(got[0]);
+    try std.testing.expectEqual(@as(u16, 1), r.w.sessions.at(old).inflight);
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+
+    const si = try replaceSession(&r.w, old);
+    try std.testing.expect(si != old);
+    try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(si).inflight);
+    try r.settle();
+
+    var buf: [16]u8 = undefined;
+    const at_old = try Relay.receiveAll(r.backend, 50, &buf);
+    try std.testing.expect(at_old.count <= 1);
+    if (at_old.count == 1) try std.testing.expectEqualStrings("unsettled", buf[0..at_old.len]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend2, 20, &buf));
+    // Settled once, as a completion, a cancellation or a failure.
+    try std.testing.expectEqual(settled + 1, up.local_completed.get() + up.cancelled.get() + failedTotal(up));
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u32, 1), r.w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.stale_gen.get());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.stale_free.get());
+
+    // The client's next datagram reaches the new backend once, by itself.
+    try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "next", 4));
+    try r.settle();
+    const at_new = try Relay.receiveAll(r.backend2, 50, &buf);
+    try std.testing.expectEqual(@as(usize, 1), at_new.count);
+    try std.testing.expectEqualStrings("next", buf[0..at_new.len]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend, 20, &buf));
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_moves_attempted.get());
+}
+
 /// Open one more flow from a fresh client socket, as `open` opens the
 /// fixture's own: one datagram, relayed and read at the backend it went to.
 fn openAnother(r: *Relay) !sys.fd_t {

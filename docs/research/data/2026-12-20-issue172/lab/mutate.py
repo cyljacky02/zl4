@@ -23,6 +23,9 @@ MUT = {
                      "    if (moving) w.stats.udp_moves_refused.inc(why);\n"
                      "    if (why != .buffers and why != .submission) w.stats.udp_flows_refused.inc(why.flow());")],
     'leak-socket': [("    errdefer sys.closeFd(fd);", "")],
+    # the old generation's slot given back while its send is still owed
+    'free-old-early': [("    if (old) |idx| closeSession(w, idx);",
+                        "    if (old) |idx| {\n        closeSession(w, idx);\n        w.sessions.free(idx);\n    }")],
     'count-twice': [("            error.Deferred => w.stats.udp_moves_deferred.inc(),",
                      "            error.Deferred => { w.stats.udp_moves_deferred.inc(); w.stats.udp_moves_deferred.inc(); },")],
 }
