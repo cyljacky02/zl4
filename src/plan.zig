@@ -155,7 +155,16 @@ const Cover = union(enum) {
             const v4 = a.ip[12..16].*;
             return if (std.mem.allEqual(u8, &v4, 0)) .ipv4_any else .{ .ipv4 = v4 };
         }
-        return .{ .ipv6 = .{ .ip = a.ip, .scope = a.scope } };
+        return .{ .ipv6 = .{ .ip = a.ip, .scope = if (scoped(a.ip)) a.scope else 0 } };
+    }
+
+    /// Whether Linux binds `ip` to the interface its scope names. It does so
+    /// only for link-local unicast (fe80::/10) and interface- or link-local
+    /// multicast (ff01::/16, ff02::/16); for every other address `bind`
+    /// ignores `sin6_scope_id`, so `[::1%1]` and `[::1%2]` are one endpoint.
+    fn scoped(ip: [16]u8) bool {
+        if (ip[0] == 0xfe and ip[1] & 0xc0 == 0x80) return true;
+        return ip[0] == 0xff and (ip[1] & 0x0f == 1 or ip[1] & 0x0f == 2);
     }
 
     /// Why two covers share traffic, or null when they do not.
@@ -216,14 +225,17 @@ fn endpointsDisjoint(cfg: *const config.Config) bool {
             if (a.proto != b.proto or a.addr.port != b.addr.port or a.addr.port == 0) continue;
             const why = Cover.overlap(.of(a.addr), .of(b.addr)) orelse continue;
             const mapped = a.addr.isV4() != b.addr.isV4() and !a.addr.isUnspecified() and !b.addr.isUnspecified();
+            const unscoped = !a.addr.isV4() and !b.addr.isV4() and a.addr.scope != b.addr.scope and
+                !Cover.scoped(a.addr.ip) and !Cover.scoped(b.addr.ip);
             var ba: [128]u8 = undefined;
             var bb: [128]u8 = undefined;
-            sys.err("{s} and {s} claim the same {s}: {s}{s}. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap", .{
+            sys.err("{s} and {s} claim the same {s}: {s}{s}{s}. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap", .{
                 a.describe(&ba),
                 b.describe(&bb),
                 if (a.proto == .tcp) "connections" else "datagrams",
                 why,
                 if (mapped) " (an IPv4-mapped IPv6 address is the IPv4 address it maps)" else "",
+                if (unscoped) " (the kernel ignores a %scope on an address that is not link-local)" else "",
             });
             ok = false;
         }
@@ -270,6 +282,10 @@ test "listeners that claim the same traffic are refused before anything is bound
         "stats 127.0.0.1:9600\nlisten tcp 0.0.0.0:9600 { server 10.0.0.1:1 }",
         // same link-local address, one without a scope
         "listen tcp [fe80::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [fe80::1]:80 { server 10.0.0.2:1 }",
+        // the kernel ignores a scope on an address that is not link-local
+        "listen tcp [::1%1]:80 { server 10.0.0.1:1 }\nlisten tcp [::1%2]:80 { server 10.0.0.2:1 }",
+        "listen udp [2001:db8::1%1]:53 { server 10.0.0.1:1 }\nlisten udp [2001:db8::1]:53 { server 10.0.0.2:1 }",
+        "listen udp [fec0::1%1]:53 { server 10.0.0.1:1 }\nlisten udp [fec0::1%2]:53 { server 10.0.0.2:1 }",
     }) |text| expectRefused(text) catch |e| {
         std.debug.print("not refused:\n{s}\n", .{text});
         return e;
@@ -285,6 +301,11 @@ test "disjoint addresses, other ports and other transports compile" {
         "listen tcp 0.0.0.0:80 { server 10.0.0.1:1 }\nlisten tcp [::1]:80 { server 10.0.0.2:1 }",
         "listen tcp [::ffff:127.0.0.2]:80 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 10.0.0.2:1 }",
         "listen tcp [fe80::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [fe80::1%3]:80 { server 10.0.0.2:1 }",
+        "listen tcp [febf::1%2]:80 { server 10.0.0.1:1 }\nlisten tcp [febf::1%3]:80 { server 10.0.0.2:1 }",
+        // interface- and link-local multicast are scoped too
+        "listen udp [ff02::1%2]:53 { server 10.0.0.1:1 }\nlisten udp [ff02::1%3]:53 { server 10.0.0.2:1 }",
+        "listen udp [ff01::1%1]:53 { server 10.0.0.1:1 }\nlisten udp [ff01::1%2]:53 { server 10.0.0.2:1 }",
+        "listen tcp [::1%1]:80 { server 10.0.0.1:1 }\nlisten udp [::1%2]:80 { server 10.0.0.2:1 }",
         "listen tcp 127.0.0.1:0 { server 10.0.0.1:1 }\nlisten tcp 127.0.0.1:0 { server 10.0.0.2:1 }",
         "stats 127.0.0.1:9600\nlisten tcp 127.0.0.1:80 { server 10.0.0.1:1 }\nlisten udp 127.0.0.1:9600 { server 10.0.0.1:1 }",
     }) |text| {

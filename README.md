@@ -48,7 +48,10 @@ anything is bound. The plan refuses two endpoints of the same transport and
 port whose addresses overlap, because the kernel, not the file, would then
 decide which block's servers get the traffic: the same address twice, `0.0.0.0`
 with any IPv4 address, `[::]` with anything (zl4 listens dual-stack), and an
-IPv4-mapped IPv6 address with the IPv4 address it maps. The `stats` endpoint
+IPv4-mapped IPv6 address with the IPv4 address it maps. A `%scope` separates
+two IPv6 endpoints only on a link-local address (`fe80::/10`) or `ff01::`/`ff02::`
+multicast; Linux ignores it on any other address, so `[::1%1]` and `[::1%2]`
+are the same endpoint. The `stats` endpoint
 counts as a TCP endpoint. Different addresses, different ports and TCP beside
 UDP on one port are fine, and port 0 never collides. It also refuses
 `reuseport_steer cpu` that cannot hold whatever the kernel says: with
