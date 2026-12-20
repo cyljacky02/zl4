@@ -618,6 +618,7 @@ with tempfile.TemporaryDirectory() as root:
                             shed=val(m, 'zl4_cell_shed', cell='bulk', scope='cell', kind='buffers'),
                             moved=val(m, 'zl4_udp_sessions_moved'), attempts=val(m, 'zl4_udp_moves_attempted'),
                             deferred=val(m, 'zl4_udp_moves_deferred'),
+                            move_budget=val(m, 'zl4_udp_moves_refused', reason='budget'),
                             rejected=val(m, 'zl4_udp_rejected', direction='up', reason='budget'))
 
             pre = admission(before)
@@ -629,7 +630,7 @@ with tempfile.TemporaryDirectory() as root:
                 invalid('parent not saturated independently of new client', row=row)
             expected = dict(pre, shed=pre['shed'] + 1, rejected=pre['rejected'] + 1)
             if args.move_adapter:
-                expected.update(attempts=1, deferred=1)
+                expected.update(attempts=1, deferred=1, move_budget=1)
             if unexpected or post != expected:
                 pre_bad.append('parent shed must not open a binding, take a flow credit or queue a send')
 

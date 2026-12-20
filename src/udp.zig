@@ -334,6 +334,12 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     // another send between this check and queueing. Even an empty request
     // retains the listener's recvmsg buffer.
     if (overBudget(w, lid, found, true, len)) return reject(w, .up, bid, .budget);
+    // A budgeted first binding must be able to queue its trigger too.
+    // One send plus at most one return receive; the latter can park.
+    // Preserve legacy non-enforced retry semantics on a refusing ring.
+    const b = &w.shared.budgets;
+    if (found == null and b.active and b.listeners[lid].enforced and !w.ensureSqRoom(2))
+        return reject(w, .up, bid, .submission);
     const si = found orelse admitSession(w, lid, key, &from, null) catch
         return reject(w, .up, bid, .admission);
     const s = w.sessions.at(si);

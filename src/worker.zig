@@ -3802,6 +3802,41 @@ fn refusedClosesKeepConnection(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), w.conns.live);
 }
 
+test "a move cannot reset an unsettled send's byte credit and cancellation releases only the old charge" {
+    try Fixture.inChild(.{
+        .proto = .udp,
+        .backends = 2,
+        .cell = .{ .name = "small", .guarantee = .enforced, .overload = .shed, .max_flows = 2, .flow_max_bytes = 7 },
+    }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const b = &w.shared.budgets;
+            const client = try sys.Addr.parse("127.0.0.1:4000");
+            const listen = UD{ .op = .udp_recv_listen };
+            const shift = linux.IORING_CQE_BUFFER_SHIFT;
+            w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "old!")), F_MORE | F_BUFFER));
+            const old = UD.unpack(queued(w, 0).user_data);
+            try std.testing.expectEqual(Op.udp_send_up, old.op);
+            try std.testing.expectError(error.Budget, udp.replaceSession(w, old.idx, 4));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_moves_refused.get(.budget));
+            try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
+            const next = try udp.replaceSession(w, old.idx, 3);
+            w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "new")), F_MORE | F_BUFFER | (1 << shift)));
+            const send = UD.unpack(queued(w, 0).user_data);
+            try std.testing.expectEqual(Op.udp_send_up, send.op);
+            try std.testing.expectEqual(next, send.idx);
+            w.dispatch(posted(listen, @intCast(datagram(w, 2, client, "x")), F_MORE | F_BUFFER | (2 << shift)));
+            try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_packets_up.get());
+            try std.testing.expectEqual(@as(u64, 7), b.ledgers[0].cells[0].pendingBytes());
+            w.dispatch(posted(old, negErrno(.CANCELED), 0));
+            try std.testing.expectEqual(@as(u64, 3), b.ledgers[0].cells[0].pendingBytes());
+            w.dispatch(posted(listen, @intCast(datagram(w, 3, client, "fits")), F_MORE | F_BUFFER | (3 << shift)));
+            try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_packets_up.get());
+            try std.testing.expectEqual(@as(u64, 7), b.ledgers[0].cells[0].pendingBytes());
+        }
+    }.scenario);
+}
+
 test "a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation" {
     try Fixture.inChild(.{
         .proto = .udp,
