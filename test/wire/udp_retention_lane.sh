@@ -37,7 +37,7 @@ cd "$run"
 build() {  # build NAME [PATCH]
   mkdir "src-$1"
   tar -xzf "$tarball" -C "src-$1"
-  if [ -n "${2:-}" ]; then (cd "src-$1" && patch -p1 < "$2") || { echo "patch failed" >&2; exit 2; }; fi
+  if [ -n "${2:-}" ]; then (cd "src-$1" && if command -v patch >/dev/null; then patch -p1 < "$2"; else git apply "$2"; fi) || { echo "patch failed" >&2; exit 2; }; fi
   ( cd "src-$1" && ZIG_GLOBAL_CACHE_DIR="$run/gcache" "$zig" build -j1 --release -Dcommit="$commit${2:+-detach-$1}" ) > "build-$1.log" 2>&1
   cp "src-$1/zig-out/bin/zl4" "zl4-$1"
   rm -rf "src-$1/.zig-cache" "src-$1/zig-out"

@@ -1,0 +1,83 @@
+Mon Dec 21 00:07:05 CST 2026
+Mem:            2892         586        1347           2        1149        2305
+/dev/vda1        19G   14G  5.4G  72% /
+0.23 0.39 0.47 1/216 357552
+patching file src/udp.zig
+patching file src/udp.zig
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product B burst --label B-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T0 burst --label T0-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product D burst --label D-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Dd burst --label Dd-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T burst --label T-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Td burst --label Td-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-detach X burst --label X-burst-1
+rc=2 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-mutant X burst --label Xm-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product B stream --label B-stream-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T0 stream --label T0-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product D stream --label D-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Dd stream --label Dd-stream-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T stream --label T-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Td stream --label Td-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-detach X stream --label X-stream-1
+rc=2 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-mutant X stream --label Xm-stream-1
+rc=2 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-mutant X burst --label Xm-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-detach X burst --label X-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Td burst --label Td-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T burst --label T-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Dd burst --label Dd-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product D burst --label D-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T0 burst --label T0-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product B burst --label B-burst-2
+rc=2 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-mutant X stream --label Xm-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-detach X stream --label X-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Td stream --label Td-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T stream --label T-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product Dd stream --label Dd-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product D stream --label D-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product T0 stream --label T0-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane2/zl4-product B stream --label B-stream-2
+label          verdict  useful  late absent    uIPB lastIPB   pUDPms  pTCPms     mem run_us notes
+B-burst-1      FAIL        156   174     30  202752          413.228    1.55  688128 111.39 protected udp: 1 late, 0 missing, 0 stray (max 413.228 ms)
+T0-burst-1     FAIL        130   200     30  161918         1437.091   1.148  524288  97.92 protected udp: 1 late, 0 missing, 0 stray (max 1437.091 ms)
+D-burst-1      PASS        143     3    214  156440            1.406   1.252  533504  85.74
+Dd-burst-1     PASS        109     0    251  103220            1.153   1.211  533504  73.45
+T-burst-1      PASS        142     0    218  154455            1.353   1.135  524288  89.45
+Td-burst-1     FAIL         81     0    279   67273            1.497   1.099  360448  67.69 useful-by-deadline 67273 IP bytes < 76800
+X-burst-1      PASS        133   122    105  157420            1.152   2.166  533504 114.24
+Xm-burst-1     INVALID      18    20    322    9497            1.445   1.945  533504 140.17 pressure precondition: no budget shed, the busy limit never bound; integrity: {'corrupt': [{'n': 'A1', 'f': 5, 'j': 29, 'len': 1200}, {'n': 'A1', 'f': 5, 'j': 29, 'len': 1200}, {'n': 'A1', 'f': 5, 'j'
+B-stream-1     FAIL        280   270     50  369430   62396  854.128   1.093  688128 100.76 protected udp: 1 late, 0 missing, 0 stray (max 854.128 ms); useful-by-deadline 62396 IP bytes < 76800
+T0-stream-1    FAIL        284   266     50  373142   73536 1120.031     1.9  524288  90.47 protected udp: 1 late, 0 missing, 0 stray (max 1120.031 ms); useful-by-deadline 73536 IP bytes < 76800
+D-stream-1     PASS        300    99    201  336517  158010    1.173   1.177  533504  93.56
+Dd-stream-1    PASS        337    76    187  321915  153267    1.796   1.189  533504  86.84
+T-stream-1     FAIL        289   109    202  356636   49602    1.226   1.093  524288  45.63 useful-by-deadline 49602 IP bytes < 76800
+Td-stream-1    PASS        362    18    220  361073  141356    0.613   1.242  360448   41.5
+X-stream-1     PASS        223   252    125  325308  174884    1.769   1.308  533504  81.11
+Xm-stream-1    INVALID     173    42    385  249368  112346    1.328   1.479  533504 116.24 pressure precondition: no budget shed, the busy limit never bound; integrity: {'corrupt': [{'n': 'A1', 'f': 5, 'j': 49, 'len': 1200}, {'n': 'A1', 'f': 5, 'j': 49, 'len': 1200}, {'n': 'A1', 'f': 5, 'j'
+Xm-burst-2     INVALID      15    20    325    7813            1.177   1.736  533504 143.18 pressure precondition: no budget shed, the busy limit never bound; integrity: {'corrupt': [{'n': 'A1', 'f': 5, 'j': 29, 'len': 1200}, {'n': 'A1', 'f': 5, 'j': 29, 'len': 1200}, {'n': 'A1', 'f': 5, 'j'
+X-burst-2      PASS        126   131    103  156423            1.977   1.435  533504 121.74
+Td-burst-2     FAIL         81     0    279   67273            1.709   1.602  360448  69.95 useful-by-deadline 67273 IP bytes < 76800
+T-burst-2      PASS        142     0    218  154455            1.269   1.218  524288  82.68
+Dd-burst-2     PASS        109     0    251  103220            1.565   1.311  533504  76.94
+D-burst-2      PASS        139     7    214  152744            1.523   1.423  533504  77.41
+T0-burst-2     FAIL        130   200     30  161918         1447.174   1.012  524288  53.81 protected udp: 1 late, 0 missing, 0 stray (max 1447.174 ms)
+B-burst-2      FAIL        151   179     30  200151          417.005   1.006  688128  58.79 protected udp: 1 late, 0 missing, 0 stray (max 417.005 ms)
+Xm-stream-2    INVALID     155    41    404  234377  127291    0.956   1.298  533504 104.75 pressure precondition: no budget shed, the busy limit never bound; integrity: {'corrupt': [{'n': 'A1', 'f': 5, 'j': 49, 'len': 1200}, {'n': 'A1', 'f': 5, 'j': 49, 'len': 1200}, {'n': 'A1', 'f': 5, 'j'
+X-stream-2     PASS        231   249    120  337942  191736    1.515   1.829  533504 115.57
+Td-stream-2    PASS        364    14    222  380378  138006    1.243   1.169  360448  78.95
+T-stream-2     FAIL        304    99    197  377794   72836    1.604    1.48  524288  88.01 useful-by-deadline 72836 IP bytes < 76800
+Dd-stream-2    PASS        348    66    186  339786  155439     1.47   2.109  533504  90.76
+D-stream-2     PASS        295   102    203  331945  177309    1.541   1.251  533504  99.52
+T0-stream-2    FAIL        282   268     50  370750   64944 1074.728 274.244  524288  90.47 protected udp: 1 late, 0 missing, 0 stray (max 1074.728 ms); protected tcp: 1 late, 0 missing, 0 stray (max 274.244 ms); useful-by-deadline 64944 IP bytes < 76800
+B-stream-2     FAIL        282   268     50  371038   64004  855.285   1.425  688128  95.71 protected udp: 1 late, 0 missing, 0 stray (max 855.285 ms); useful-by-deadline 64004 IP bytes < 76800
+
+burst: median run us/offered B=85.09, T0=75.86500000000001, D=81.57499999999999, Dd=75.195, T=86.065, Td=68.82, X=117.99, Xm=141.675; lowest passing 75.195
+stream: median run us/offered B=98.235, T0=90.47, D=96.53999999999999, Dd=88.80000000000001, T=66.82000000000001, Td=60.225, X=98.34, Xm=110.495; lowest passing 88.80000000000001
+arm B: 0/4 rows pass -> does not qualify
+arm T0: 0/4 rows pass -> does not qualify
+arm D: 4/4 rows pass -> qualifies
+arm Dd: 4/4 rows pass -> qualifies
+arm T: 2/4 rows pass -> does not qualify
+arm Td: 2/4 rows pass -> does not qualify
+arm X: 4/4 rows pass -> qualifies
+arm Xm (mutant): 4/4 rows failed integrity -> caught
+expectations (B, T0 and Xm fail; some arm qualifies): held
