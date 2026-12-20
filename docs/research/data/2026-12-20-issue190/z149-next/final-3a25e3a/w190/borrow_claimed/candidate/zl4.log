@@ -1,0 +1,2 @@
+[error] listen tcp 127.0.0.1:21000 (line 10) needs tcp port 21000, which another zl4 run in this network namespace already owns (pid 113537). One run owns a transport and port across all of its addresses: a wildcard, [::], an IPv4-mapped or %scope form of the port is the same claim. Nothing was bound. Stop that run and confirm its sockets are gone, or give this one another port
+[error] fatal: EndpointClaimed

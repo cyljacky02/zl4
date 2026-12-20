@@ -548,6 +548,46 @@ socket, which step 1 closes, so a session kept open would relay nothing and
 only hold the stop until `drain_timeout`. A reply zl4 has already received is
 sent first. One the server sends afterwards is not delivered: see ADR-0008.
 
+Once a worker's listeners are withdrawn it logs `worker N: listeners
+withdrawn`: the worker has closed its listener descriptors and seen the final
+completion of every accept or receive armed on them. This does not say when
+the port is free. A submitted UDP reply can still hold the socket, as can
+another worker or the supervisor. Check availability with a real replacement
+bind (and listen for TCP), not the log line or the pool counts. The endpoint
+claim still keeps another zl4 run off that port until this one exits (#175):
+restarting zl4 on the same port interrupts the service between the old run's
+withdrawal and the new run's start.
+
+### Borrowed listeners
+
+A supervisor can bind and listen on a TCP socket itself and pass it to zl4
+with the `sd_listen_fds(3)` protocol: the socket at descriptor 3 (and on),
+`LISTEN_FDS` saying how many and `LISTEN_PID` set to zl4's own pid. zl4 then
+borrows the listener whose `listen tcp` block names that address: it binds
+nothing there, changes none of the socket's options, and its workers take
+their own references to it. At a stop each worker cancels its own accept and
+closes its own reference, but does not shut the socket down, so the socket
+keeps listening for the supervisor. Connections that arrive while no run
+accepts wait in its backlog, and the next run the supervisor passes the
+socket to accepts them. A connection the old run's accept takes before its
+cancel lands is relayed by the old run, as its drain allows. Listeners zl4
+binds itself are shut down as above, whoever else holds them.
+
+This is not a live takeover. The borrowing run still holds the port's
+endpoint claim, so the next run is refused until the old one has exited, and
+connections the old run accepted end with its drain. The start is refused
+(exit status 2) before serving any listener if a passed socket is not a
+listening TCP stream, matches no `listen tcp` block, or has `IPV6_V6ONLY`
+on for `[::]`. This wildcard must accept both IPv4 and IPv6; a specific
+IPv6 address such as `[::1]` need not.
+zl4 must be able to read the required options, including `SO_PROTOCOL` and
+`TCP_NODELAY`. `nodelay` must agree with the socket's `TCP_NODELAY`.
+`defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
+`transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
+the inherited sockets untouched. A worker
+whose ring becomes unusable cannot cancel its accept: it closes its
+descriptor, says so, and its ring's reference lasts until the process exits.
+
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
 could end the process, and that drains nothing. A seccomp profile written for
@@ -559,7 +599,7 @@ zl4 must allow `signalfd4`.
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
 | 1 | The start was refused (kernel, io_uring policy, endpoint claim, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
-| 2 | The command line or the configuration is wrong. | not restart it |
+| 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
 drain as for a signal, and the process then exits 1, not 0. Under systemd that
@@ -1014,6 +1054,7 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 | `src/main.zig` | CLI, auxiliaries, signals, the shutdown order |
 | `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
 | `src/claim.zig` | Endpoint claims taken before any public bind, and what they do not protect |
+| `src/inherit.zig` | Listening sockets borrowed from the parent (`LISTEN_FDS`), and what borrowing is not |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |

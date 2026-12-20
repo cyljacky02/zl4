@@ -38,3 +38,7 @@ docs/research/data/2026-12-20-issue172/adapter/*.diff -whitespace
 docs/research/data/2026-12-20-issue172/unit/** -whitespace
 docs/research/data/2026-12-20-issue172/builds/** -whitespace
 docs/research/data/2026-12-20-issue172/lab/sessions/** -whitespace
+# #190 record: verbatim consoles and runner summaries.
+docs/research/data/2026-12-20-issue190/*/console*.txt -whitespace
+docs/research/data/2026-12-20-issue190/*/*/console.txt -whitespace
+docs/research/data/2026-12-20-issue190/*/*/*.summary -whitespace

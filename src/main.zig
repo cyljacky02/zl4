@@ -8,6 +8,7 @@ const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const plan = @import("plan.zig");
 const claim = @import("claim.zig");
+const inherit = @import("inherit.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
@@ -128,7 +129,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
 
-    run(gpa, run_plan, evidence_dir) catch |e| {
+    // Listening sockets the process that started this one passed to it
+    // (inherit.zig). Matched to the plan before anything is claimed or bound;
+    // a mismatch is the configuration's or the supervisor's to fix, not a
+    // start to retry, and it leaves the sockets listening.
+    var inherited = adoptInherited(init.environ, &cfg) catch return 2;
+    defer inherited.release();
+
+    run(gpa, run_plan, evidence_dir, &inherited) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
         return 1;
     };
@@ -235,7 +243,15 @@ fn listenerCells(gpa: std.mem.Allocator, run_plan: plan.Plan) ![]metrics.Listene
 // startup
 // ---------------------------------------------------------------------------
 
-fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !void {
+fn adoptInherited(environ: std.process.Environ, cfg: *const config.Config) inherit.Error!inherit.Inherited {
+    const n = try inherit.passedCount(environ.getPosix("LISTEN_PID"), environ.getPosix("LISTEN_FDS"), linux.getpid()) orelse
+        return .{ .nlisteners = cfg.listeners.len };
+    var fds: [plan.max_endpoints]sys.fd_t = undefined;
+    for (fds[0..n], 0..) |*fd, i| fd.* = inherit.first_fd + @as(sys.fd_t, @intCast(i));
+    return inherit.adopt(cfg, fds[0..n]);
+}
+
+fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, inherited: *inherit.Inherited) !void {
     const cfg = run_plan.cfg;
     // Every core kernel feature, and every optional one the configuration
     // turns on, before anything else touches the kernel (ADR-0027).
@@ -246,7 +262,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // until the listeners have been closed below; the kernel frees them if
     // the process dies. claim.zig says what a claim does not protect from.
     sys.ignoreSigpipe();
-    var admitted = try admitEndpoints(run_plan);
+    var admitted = try admitEndpoints(run_plan, inherited.row());
     defer admitted.claims.release();
     const nofile = admitted.nofile;
     const run_id = if (comptime wrk.evidence_enabled)
@@ -268,6 +284,12 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     const stats = shared.stats;
     shared.evidence_dir = evidence_dir;
     shared.run_id = run_id;
+    shared.inherited = inherited.row();
+    if (inherited.any()) {
+        const borrowed = try gpa.alloc(bool, cfg.listeners.len);
+        for (borrowed, inherited.row()) |*b, fd| b.* = fd >= 0;
+        shared.borrowed = borrowed;
+    }
 
     // --- signals ------------------------------------------------------------
     // Before any thread exists, and before any listener is bound: a start
@@ -286,8 +308,16 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
 
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
-    const owned_workers = try worker_set.Workers.start(gpa, &shared);
+    const owned_workers = worker_set.Workers.start(gpa, &shared) catch |e| {
+        inherited.release();
+        return e;
+    };
     run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile));
+    // Each worker took its own reference to every borrowed socket while it
+    // was prepared. The run's own descriptors would otherwise keep a
+    // reference until the process ends, past the workers' withdrawal.
+    shared.inherited = &.{};
+    inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
     var checker = health.Checker{ .shared = &shared };
@@ -334,9 +364,9 @@ const Admitted = struct { claims: claim.Claims, nofile: u64 };
 /// The descriptor limit raised, then every endpoint claimed. A claim is a
 /// descriptor, so a soft limit below the claim count that the hard limit
 /// would allow must not refuse the start before it has been raised.
-fn admitEndpoints(run_plan: plan.Plan) claim.Error!Admitted {
+fn admitEndpoints(run_plan: plan.Plan, borrowed: []const sys.fd_t) claim.Error!Admitted {
     const nofile = sys.raiseFileLimit();
-    return .{ .claims = try claim.Claims.acquire(run_plan), .nofile = nofile };
+    return .{ .claims = try claim.Claims.acquire(run_plan, borrowed), .nofile = nofile };
 }
 
 /// The signals that stop zl4, and the descriptor that reads them.
@@ -567,7 +597,7 @@ fn claimsAfterRaisingTheLimit() !void {
     var cfg = try config.parse(std.heap.page_allocator, text[0..n]);
     defer cfg.deinit();
     const p = try plan.compile(&cfg, .{ .cpus = 4 });
-    var admitted = try admitEndpoints(p);
+    var admitted = try admitEndpoints(p, &.{});
     defer admitted.claims.release();
     try std.testing.expectEqual(@as(usize, ports), admitted.claims.n);
     try std.testing.expect(admitted.nofile >= 256);
@@ -577,6 +607,7 @@ comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
     _ = @import("claim.zig");
+    _ = @import("inherit.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
