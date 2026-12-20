@@ -6,6 +6,29 @@ This is a **local arm64 test of accounting**, not a GitHub Actions run, a
 pinned x86_64 result or #193 qualification. The guest directories
 `~/z167-lab/192b-0816` were retained. No release was created.
 
+## Integrated retest, including #189
+
+[Integrated results](integrated/) are for clean revision
+`9cdda29de8eebc21eed89fcba14f8e74f74f2dd7` after merging `99b1b9d`.
+Unlike the independent rebuilds below, the floor guest built **one** arm64
+proxy (`10d53662df75f1b9e13dbe9ffe4432169aaa8f0693c3b8fac7b27b4a1db0fe86`)
+and transferred it unchanged to the second guest. Same kernels, boots, locks
+and isolation. `combined/` is the two unmodified lane directories; the lab
+manifest accepted 14/14 attempts. The mutant again exited zero at the
+producer and failed the gate. The real archive command again rejected these
+receipts for the x86_64 build (`36e1a936…`), before `dist/` existed. See
+`integrated/{build,combined,mutant,rejected}.log` and both `lab.log` files.
+
+On the second guest the `test.yml` wire shell step and `lane.sh --wire` ran
+with **only VM transport substituted**: `integrated/next/local-transport.txt`
+stands in for `vng` by running the generated guest bootstrap in the
+already-booted disposable Lima VM. The `virtme-ng guest` label in its log is
+from `lane.sh`, not proof of KVM. `wire-step.txt` is the YAML command body
+(without the extraction tool's extra newline). Actual Linux namespace setup,
+peer processes, receipts and checks ran. `next/*.test` are separate synthetic
+and captured-fixture self-tests. GitHub artifact transport, virtme-ng boot,
+x86_64 execution and the required 6.18.60 guest remain untested here.
+
 ## Red before the changes
 
 - `floor/red/wire-red.log`: the old gate accepted six resealed contradictions,
