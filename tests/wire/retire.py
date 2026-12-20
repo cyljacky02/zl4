@@ -14,7 +14,8 @@ Independent observations, none taken from zl4's own accounting:
   has been reaped: a listener socket still present outlived the process that
   claimed it had released it;
 - a plain replacement bind (no SO_REUSEPORT) on every listener port right
-  after exit, which fails with EADDRINUSE while the old socket exists;
+  after exit, which fails with EADDRINUSE while the old socket exists, and a
+  plain replacement TCP listen on the TCP listener's port;
 - a UDP echo exchanged through the proxy before the stop (positive control);
 - the supervisor's own count of enters it refused or delayed during the stop
   (pressure precondition), and the log line zl4 prints when its submission
@@ -38,8 +39,8 @@ Cases (expected outcome in parentheses):
   delay       every enter after the switch is held 30 ms: final completions
               arrive late (exit 0, nothing left at exit)
   withhold    every enter after the switch is refused: no final completion
-              can arrive (nonzero exit within the bound; a status-0 exit
-              is a false green)
+              can arrive (nonzero exit within the bound, with the fail-stop
+              named in the log; a status-0 exit is a false green)
 
 Output: one JSON row per run on stdout. Exit status 1 if any row violates its
 case's expectation, 2 if a precondition failed (the row is not evidence).
@@ -196,6 +197,19 @@ def replacement_bind_failures(ports, host='127.0.0.1'):
         finally:
             s.close()
     return failed
+
+
+def tcp_bind_refused(port, host='127.0.0.1'):
+    """Whether a plain replacement cannot listen on the TCP port yet."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        s.listen(1)
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
 
 
 def scanner_controls(port):
@@ -356,12 +370,18 @@ def run_case(binary, case, round_no):
             while udp_sockets_on(ports) and time.monotonic() - t < 1:
                 time.sleep(0.0005)
             row['leftover_gone_ms'] = round((time.monotonic() - t) * 1000, 2)
+            row['tcp_replacement_bind_refused'] = tcp_bind_refused(TCP_PORT)
             text = log.read_text()
-            row['log_draining'] = 'draining' in text
+            drain_at = text.find('draining')
+            row['log_draining'] = drain_at >= 0
             row['log_sq_refusals'] = text.count('submission queue exhausted')
+            # Refusals while the stop was under way, not at startup.
+            row['log_sq_refusals_in_drain'] = text[max(drain_at, 0):].count('submission queue exhausted') if drain_at >= 0 else 0
+            row['log_fail_stop'] = [m for m in ('ring unusable', 'retaining worker memory', 'WorkerRingUnusable', 'WorkerUnsettled') if m in text]
             row['log_tail'] = [l for l in text.splitlines() if 'worker 0' in l or 'fatal' in l][-4:]
             if sup is not None:
                 sup.done = True
+                sup.join(1)
                 row['supervisor'] = dict(sup.counts)
         finally:
             child.kill()
@@ -369,7 +389,7 @@ def run_case(binary, case, round_no):
                 os.close(fd)
             backend.close()
     # Pressure precondition: the fault must actually have been exercised.
-    if mode == 'refuse_submit' and (row['supervisor']['refused'] == 0 or row['log_sq_refusals'] == 0):
+    if mode == 'refuse_submit' and (row['supervisor']['refused'] == 0 or row['log_sq_refusals_in_drain'] == 0):
         row['precondition'] = 'no submission refused during the stop'
     if mode == 'refuse_all' and row['supervisor']['refused'] == 0:
         row['precondition'] = 'no enter refused during the stop'
@@ -378,9 +398,12 @@ def run_case(binary, case, round_no):
     if 'precondition' in row:
         return row
     if expect_clean:
-        row['ok'] = row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
+        row['ok'] = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
+                     and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
     else:
-        row['ok'] = row['exit'] not in (0, 'watchdog') and isinstance(row['exit'], int) and took < BOUND_S
+        # The documented fail-stop, said in the log, within the external bound.
+        row['ok'] = (isinstance(row['exit'], int) and row['exit'] != 0 and took < BOUND_S
+                     and bool(row['log_fail_stop']))
     return row
 
 
