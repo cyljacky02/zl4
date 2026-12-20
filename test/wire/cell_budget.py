@@ -139,6 +139,11 @@ def total(m, name, **labels):
     return sum(hits) if hits else None
 
 
+def mac(dev):
+    """The device's address in the current namespace (sysfs shows another)."""
+    return re.search(r'link/ether ([0-9a-f:]{17})', cmd(f'ip -o link show dev {dev}')).group(1)
+
+
 # --- topology ---------------------------------------------------------------
 # lo for the quiet side; a private veth to a second namespace for the slow
 # peers, shaped only on the proxy's side ('slow').
@@ -149,12 +154,21 @@ os.setns(parent)
 cmd('ip link set lo up')
 cmd('ip link add slow type veth peer name peer')
 cmd(f'ip link set peer netns /proc/{os.getpid()}/fd/{child}')
+# Only the relayed datagrams may cross the shaped link: no IPv6 autoconf or
+# neighbour discovery, no ARP (static neighbours), so the qdisc backlog the
+# relief discards is exactly the proxy's datagrams. Namespace-local sysctls.
+cmd('sysctl -q -w net.ipv6.conf.slow.disable_ipv6=1')
 cmd('ip addr add 10.52.1.1/24 dev slow')
 cmd('ip link set slow up')
+slow_mac = mac('slow')
 os.setns(child)
+cmd('sysctl -q -w net.ipv6.conf.peer.disable_ipv6=1')
 cmd('ip addr add 10.52.1.2/24 dev peer')
 cmd('ip link set peer up')
+peer_mac = mac('peer')
+cmd(f'ip neigh replace 10.52.1.1 lladdr {slow_mac} dev peer nud permanent')
 os.setns(parent)
+cmd(f'ip neigh replace 10.52.1.2 lladdr {peer_mac} dev slow nud permanent')
 
 
 QDISC_DROPPED = [0]
