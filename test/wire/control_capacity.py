@@ -488,10 +488,11 @@ def healthy():
 def promised(window_s, label, also):
     """Both peers' own accepts over a window: the promised turns."""
     t0 = time.monotonic()
-    before = {k: len(p.probes) for k, p in peers.items()}
     run_for(window_s, also)
     t1 = time.monotonic()
-    got = {k: len(p.probes) - before[k] for k, p in peers.items()}
+    # Let the peers see the window's last checks end; count by accept time.
+    run_for(.15, also)
+    got = {k: sum(t0 <= x <= t1 for x in p.probes) for k, p in peers.items()}
     gap = {k: round(1000 * gaps(p.probes, t0, t1)) for k, p in peers.items()}
     return got, gap, t0, t1
 
