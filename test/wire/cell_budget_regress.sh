@@ -42,7 +42,10 @@ for c in cohort fail_up fail_down unreachable delayed local_connect kernel unkno
   bash $w/udp_accounting.sh "$bin" "$reg/accounting.jsonl" "$c" > /dev/null 2>> "$reg/accounting.err"; echo "udp_accounting $c exit=$?"
 done
 echo "== udp_source_exhaustion (#168)"; bash $w/udp_source_exhaustion.sh "$bin" "$reg/source.jsonl" small > "$reg/source.out" 2>&1; echo "exit=$?"
-echo "== udp_move_transactional (#172)"; bash $w/udp_move_transactional.sh "$bin" "$reg/move.jsonl" > "$reg/move.out" 2>&1; echo "exit=$?"
+# The product has no move caller, so on a product binary the #172 driver runs
+# its pinned mode (no movement); its move cases need the #172 adapter, which
+# applies to the pinned cc64c05 tree only (merge-checkpoint README).
+echo "== udp_move_transactional (#172, pinned)"; bash $w/udp_move_transactional.sh "$bin" "$reg/pin.jsonl" --wildcard --pinned > "$reg/pin.out" 2>&1; echo "exit=$?"
 echo "== credit (#183)"
 for a in "credit --burst stop" "fair --waiters 8 --first short" "zero --window 1.1"; do
   # shellcheck disable=SC2086
