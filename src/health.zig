@@ -370,12 +370,7 @@ const Sweep = struct {
             if (self.shared.stop.load(.acquire)) return;
             const p = self.fds[k];
             const probe = self.probes[k];
-            const s: Settled = if (p.revents != 0)
-                answer(p.fd, p.revents, probe)
-            else if (now >= probe.deadline_ms)
-                .{ .outcome = .fail, .at_ms = probe.deadline_ms }
-            else
-                continue;
+            const s = look(p.fd, p.revents, probe, now) orelse continue;
             const t = &self.targets[probe.target];
             self.remove(k);
             self.recordTarget(t, s);
@@ -423,6 +418,15 @@ fn noteStale(group: *upstream.Group, since: u64, now: u64) void {
             group.servers[i].addr.str(&buf), @tagName(result), age, bound, ev.unavailableReason().text(),
         });
     }
+}
+
+/// What a probe's socket counts as when this thread looks at it: `revents`
+/// from a poll that returned no later than `now`. Null while it is pending
+/// before its deadline.
+fn look(fd: sys.fd_t, revents: i16, probe: Probe, now: u64) ?Settled {
+    if (revents != 0) return answer(fd, revents, probe);
+    if (now >= probe.deadline_ms) return .{ .outcome = .fail, .at_ms = probe.deadline_ms };
+    return null;
 }
 
 /// What a check that became ready says, and when the backend said it. The
@@ -557,4 +561,147 @@ fn record(group: *upstream.Group, i: u16, s: Settled, h: config.Health) void {
             group.setUp(i, false);
         }
     }
+}
+
+// Probe sockets on loopback, judged by `look` the way `settle` judges them.
+// The kernel completes and dates these handshakes for real; only the probe's
+// issue time and deadline are placed around the connect by the test.
+
+const testing = std.testing;
+
+const TestPeer = struct {
+    listener: sys.fd_t,
+    addr: sys.Addr,
+
+    fn open(backlog: u32) !TestPeer {
+        const fd = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .reuseport = false, .nodelay = false, .backlog = backlog });
+        return .{ .listener = fd, .addr = try sys.localAddr(fd) };
+    }
+
+    fn close(self: TestPeer) void {
+        sys.closeFd(self.listener);
+    }
+
+    /// The backend's side of the next queued connection.
+    fn accept(self: TestPeer) !sys.fd_t {
+        try testing.expect(waitFor(self.listener, linux.POLL.IN, 1000));
+        const rc = linux.accept4(self.listener, null, null, linux.SOCK.CLOEXEC);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        return @intCast(rc);
+    }
+};
+
+/// A probe's connect, as `start` issues it, and the coarse clock either side
+/// of its handshake: before the connect and after its socket is writable.
+const TestProbe = struct {
+    fd: sys.fd_t,
+    before_ms: u64,
+    after_ms: u64,
+
+    fn connect(peer: TestPeer, wait: bool) !TestProbe {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: sys.fd_t = @intCast(rc);
+        errdefer sys.closeFd(fd);
+        const before = sys.nowMs();
+        _ = try sys.connectStream(fd, peer.addr);
+        if (wait) try testing.expect(waitFor(fd, POLLOUT, 1000));
+        return .{ .fd = fd, .before_ms = before, .after_ms = sys.nowMs() };
+    }
+};
+
+fn waitFor(fd: sys.fd_t, events: i16, ms: i32) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+    return linux.poll(&pfd, 1, ms) == 1 and (pfd[0].revents & events) != 0;
+}
+
+fn testProbe(issued_ms: u64, deadline_ms: u64) Probe {
+    return .{ .target = 0, .issued_ms = issued_ms, .deadline_ms = deadline_ms };
+}
+
+test "a probe whose socket error cannot be read is unknown, never a pass" {
+    // An eventfd is writable at once, as a connected probe would be, but it
+    // is no socket: SO_ERROR cannot be read from it, so nothing about a
+    // backend was learnt.
+    const fd = try sys.eventFd();
+    defer sys.closeFd(fd);
+    const now = sys.nowMs();
+    const s = look(fd, POLLOUT, testProbe(now -| 5, now + 5000), now).?;
+    try testing.expectEqual(Outcome{ .unknown = .local_other }, s.outcome);
+}
+
+test "a handshake completed in time is a pass however late this thread looks" {
+    const peer = try TestPeer.open(16);
+    defer peer.close();
+    const c = try TestProbe.connect(peer, true);
+    defer sys.closeFd(c.fd);
+    sys.sleepMs(150);
+    const deadline = c.after_ms + 60;
+    const s = look(c.fd, POLLOUT, testProbe(c.before_ms, deadline), sys.nowMs()).?;
+    try testing.expectEqual(Outcome.pass, s.outcome);
+    // Dated no later than the handshake, and not before the probe left.
+    try testing.expect(s.at_ms >= c.before_ms and s.at_ms <= c.after_ms);
+}
+
+test "a handshake completed after the deadline is a fail, dated by the deadline" {
+    const peer = try TestPeer.open(16);
+    defer peer.close();
+    const c = try TestProbe.connect(peer, true);
+    defer sys.closeFd(c.fd);
+    sys.sleepMs(20);
+    const deadline = c.before_ms -| 100;
+    const s = look(c.fd, POLLOUT, testProbe(c.before_ms -| 300, deadline), sys.nowMs()).?;
+    try testing.expectEqual(Outcome.fail, s.outcome);
+    try testing.expectEqual(deadline, s.at_ms);
+}
+
+test "a greeting after a timely handshake, looked at late, is no fail" {
+    // The backend answers in time, then sends a banner after the deadline.
+    // The kernel's last-ACK time is then the banner's, not the handshake's:
+    // this thread cannot tell when the handshake was, so it is no evidence
+    // either way, and above all no fail.
+    const peer = try TestPeer.open(16);
+    defer peer.close();
+    const c = try TestProbe.connect(peer, true);
+    defer sys.closeFd(c.fd);
+    const served = try peer.accept();
+    defer sys.closeFd(served);
+    const deadline = c.after_ms + 60;
+    sys.sleepMs(120);
+    try testing.expectEqual(@as(usize, 6), linux.write(served, "hello\n", 6));
+    try testing.expect(waitFor(c.fd, linux.POLL.IN, 1000));
+    sys.sleepMs(30);
+    const s = look(c.fd, POLLOUT | linux.POLL.IN, testProbe(c.before_ms, deadline), sys.nowMs()).?;
+    try testing.expectEqual(Outcome{ .unknown = .local_other }, s.outcome);
+}
+
+test "a probe the last poll saw pending is no fail if its handshake beat the deadline" {
+    // The poll looked before the deadline and saw nothing; the handshake
+    // completed after that poll but before the deadline, and this thread got
+    // round to the probe only after it.
+    const peer = try TestPeer.open(16);
+    defer peer.close();
+    const c = try TestProbe.connect(peer, true);
+    defer sys.closeFd(c.fd);
+    sys.sleepMs(100);
+    const s = look(c.fd, 0, testProbe(c.before_ms, c.after_ms + 40), sys.nowMs()).?;
+    try testing.expectEqual(Outcome.pass, s.outcome);
+}
+
+test "a probe still pending after its deadline is a fail, dated by the deadline" {
+    // A full accept queue drops the probe's SYN: no handshake at all.
+    const peer = try TestPeer.open(0);
+    defer peer.close();
+    const filler = try TestProbe.connect(peer, true);
+    defer sys.closeFd(filler.fd);
+    const c = try TestProbe.connect(peer, false);
+    defer sys.closeFd(c.fd);
+    sys.sleepMs(20);
+    try testing.expect(!waitFor(c.fd, POLLOUT, 0));
+    const deadline = c.before_ms + 10;
+    const s = look(c.fd, 0, testProbe(c.before_ms, deadline), sys.nowMs()).?;
+    try testing.expectEqual(Outcome.fail, s.outcome);
+    try testing.expectEqual(deadline, s.at_ms);
+    // Before its deadline it is still pending.
+    try testing.expectEqual(@as(?Settled, null), look(c.fd, 0, testProbe(c.before_ms, c.before_ms + 5000), sys.nowMs()));
 }

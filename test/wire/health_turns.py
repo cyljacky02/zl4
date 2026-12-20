@@ -29,6 +29,11 @@ first):
           proxy is paused until after the deadline. A late look is this
           host's delay, not the backend's: it must be a pass, aged from the
           handshake, and no DOWN.
+  greeting  as `paused`, but the backend sends a banner after the deadline,
+          before the proxy resumes. The kernel's last-ACK time is then the
+          banner's, so the late look cannot date the handshake: the check
+          must be an unknown that names the missed deadline, never a fail
+          or a DOWN, and it must not freshen the backend's result.
   stop    a busy listener whose silent probes are waiting on a 3 s timeout,
           with or without (`B`) a quiet listener; SIGTERM must end the sweep
           at once, with no probe started after zl4 says it is shutting down.
@@ -63,7 +68,7 @@ SCENARIO = sys.argv[1]
 EXE = Path(sys.argv[2]).resolve(strict=True)
 SERVERS = sys.argv[3] if len(sys.argv) > 3 else 'fwd'
 LISTENERS = sys.argv[4] if len(sys.argv) > 4 else 'BQ'
-assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff', 'paused') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
+assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff', 'paused', 'greeting') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
 assert LISTENERS != 'B' or SCENARIO == 'stop'
 ADDR = '127.0.0.1'
 BUSY, QUIET, STATS = 61000, 61001, 61004
@@ -587,6 +592,67 @@ def scenario_paused():
     return proc
 
 
+def scenario_greeting():
+    # As in `paused`: the SYN retry completes the handshake in time while the
+    # proxy is stopped. The backend then greets after the deadline, so the
+    # banner is the last segment the probe received before the late look.
+    TO = 1500
+    p = Silent(BASE)
+    verify_silent([p])
+    initial = listen_drops()
+    proc = launch(config([listener_block(BUSY, [BASE], 5000, TO, fall=1, rise=1)]))
+    wait(lambda: listen_drops() > initial, 3, 'first SYN dropped')
+    t0 = now()
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        wait(lambda: 'State:\tT' in Path(f'/proc/{proc.pid}/status').read_text(), .2, 'proxy paused')
+        syn = [s for s in Path('/proc/net/tcp').read_text().splitlines()[1:]
+               if s.split()[2].endswith(f':{BASE:04X}') and s.split()[3] == '02']
+        check('precondition: probe SYN_SENT while paused', len(syn) == 1, syn)
+        p.lsock.settimeout(1.4)
+        filler, _ = p.lsock.accept()
+        filler.close()
+        with p.lsock.accept()[0] as timely:
+            accepted = now()
+            port = timely.getpeername()[1]
+            ms = round((accepted - t0) * 1000)
+            check('precondition: that same probe\'s handshake completed in time',
+                  len(syn) == 1 and port == int(syn[0].split()[1].split(':')[1], 16) and ms < TO - 200,
+                  {'port': port, 'accepted_ms': ms})
+            run_for(max(0, (TO + 150) / 1000 - (now() - t0)))
+            timely.sendall(b'220 greeting\r\n')
+            greeted = round((now() - t0) * 1000)
+            run_for(.15)
+            paused = 'State:\tT' in Path(f'/proc/{proc.pid}/status').read_text()
+            check('precondition: greeting sent after the deadline, proxy still paused',
+                  paused and greeted > TO, {'greeted_ms': greeted, 'paused': paused})
+            proc.send_signal(signal.SIGCONT)
+            timely.settimeout(.4)
+            try:
+                closed = timely.recv(1) == b''
+            except ConnectionResetError:  # the probe closed with the banner unread
+                closed = True
+            check('settled socket promptly closed after resume', closed)
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    run_for(.08)
+    m = scrape()
+    counts = [series(m, 'zl4_health_checks', BUSY, 0, outcome=x) for x in ('fail', 'pass', 'unknown')]
+    check('an undatable late look is an unknown: no fail, no pass, no DOWN',
+          counts == [0, 0, 1] and not lines('is DOWN'), counts)
+    check('it is counted as this host\'s, and the backend has no real result',
+          series(m, 'zl4_health_unissued', BUSY, 0, reason='local_other') == 1
+          and series(m, 'zl4_health_last_result', BUSY, 0, result='none') == 1
+          and series(m, 'zl4_health_last_result_age_ms', BUSY, 0) is None,
+          {'local_other': series(m, 'zl4_health_unissued', BUSY, 0, reason='local_other'),
+           'last_none': series(m, 'zl4_health_last_result', BUSY, 0, result='none'),
+           'age_ms': series(m, 'zl4_health_last_result_age_ms', BUSY, 0)})
+    said = lines(rf'backend {ADDR}:{BASE} health check unresolved')
+    check('the log names the late look and the deadline it missed',
+          len(said) == 1 and re.search(r'looked \d+ ms after its deadline', said[0]), said)
+    return proc
+
+
 def scenario_cutoff():
     # The checker sleeps at most one tick (50 ms) at a time, and each sleep
     # starts where the last ended, so the tick boundaries drift. With a 100 ms
@@ -675,7 +741,8 @@ def main():
         log_path.write_text('')
         try:
             scenarios = {'many': scenario_many, 'scarce': scenario_scarce, 'stop': scenario_stop,
-                         'late': scenario_late, 'cutoff': scenario_cutoff, 'paused': scenario_paused}
+                         'late': scenario_late, 'cutoff': scenario_cutoff, 'paused': scenario_paused,
+                         'greeting': scenario_greeting}
             scenarios[SCENARIO]()
         except Exception as e:  # a failed wait or a missing series fails the row
             check('scenario ran to completion', False, repr(e))
