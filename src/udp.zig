@@ -249,7 +249,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     }
     const len = total - payload_off;
 
-    const si = lookup(w, lid, key) orelse openSession(w, lid, key) orelse {
+    const si = lookup(w, lid, key) orelse admitSession(w, lid, key, null) catch {
         w.stats.udp_dropped.inc();
         dropBuffer(w, bid);
         return;
@@ -276,12 +276,17 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     w.stats.bytes_up.add(len);
 }
 
-fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
-    if (w.draining) return null;
+/// The caller owns eligibility. A non-null `old` is the open binding for
+/// this key and requests a replacement, never an eviction. Until commit,
+/// neither lookup nor the kernel knows about the provisional slot, so the
+/// two errdefers below are its complete rollback (no async references).
+fn admitSession(w: *Worker, lid: u16, key: sys.Addr, old: ?u32) error{ Deferred, Failed, SocketUnavailable }!u32 {
+    if (w.draining) return error.Deferred;
     const si = w.sessions.alloc() orelse {
         w.stats.conns_rejected.inc();
-        return null;
+        return error.Deferred;
     };
+    errdefer w.sessions.free(si);
     const s = w.sessions.at(si);
     const gen = s.gen;
     s.* = .{};
@@ -292,20 +297,16 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
 
     const l = &w.listeners[lid];
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
-    const bi = l.sel.pick(&w.rng, hash_key, upstream.NO_SERVER) orelse {
-        w.sessions.free(si);
-        return null;
-    };
+    const avoid = if (old) |idx| w.sessions.at(idx).backend else upstream.NO_SERVER;
+    const bi = l.sel.pick(&w.rng, hash_key, avoid) orelse return error.Failed;
     s.backend = bi;
 
     const server = l.group.servers[bi];
     const fd = sys.makeUpstreamSocket(server.addr.family, false, .{
         .sndbuf = l.cfg.sndbuf,
         .rcvbuf = l.cfg.rcvbuf,
-    }) catch {
-        w.sessions.free(si);
-        return null;
-    };
+    }) catch return error.SocketUnavailable;
+    errdefer sys.closeFd(fd);
     // A connected datagram socket gives us source filtering and a plain recv
     // for the return path. The session exists only once that connect has
     // succeeded: before it, nothing is published, acquired or counted, and a
@@ -315,20 +316,36 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
     // port without a peer, so the client never got through and the port was
     // lost to every other client too.
     sys.connectDatagram(fd, server.addr) catch |e| {
-        sys.closeFd(fd);
-        w.sessions.free(si);
         switch (e) {
             // No source port or address left here: the proxy's shortage,
             // not the backend's, so no passive-health penalty. The flow's
             // next datagram asks again.
-            error.SourceUnavailable => w.stats.udp_source_unavailable.inc(),
+            error.SourceUnavailable => {
+                w.stats.udp_source_unavailable.inc();
+                return error.Deferred;
+            },
             error.Sys => {
                 w.stats.connect_failed.inc();
                 l.group.reportFailure(bi);
+                return error.Failed;
             },
         }
-        return null;
     };
+    if (old != null) {
+        // No other issuer or dispatch between here and forward's send:
+        // one new RECV, at most cancel + close, then the triggering SEND.
+        // Keep the ordinary admission/re-arm rules for first assignments.
+        if (w.br.available() <= 1) {
+            w.stats.buf_exhausted.inc();
+            return error.Deferred;
+        }
+        if (!w.ensureSqRoom(4)) return error.Deferred;
+        // Selection can race another health update (including fail-open).
+        if (!l.group.isUp(bi)) return error.Failed;
+    }
+
+    // Commit. Publish at the head of the bucket before unlinking the old
+    // generation by index. Its existing operations still own their refs.
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;
@@ -342,6 +359,7 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
 
     w.stats.udp_sessions_opened.inc();
     w.stats.udp_sessions_active.add(1);
+    if (old) |idx| closeSession(w, idx);
     return si;
 }
 
