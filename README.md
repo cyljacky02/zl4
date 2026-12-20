@@ -324,10 +324,38 @@ and fall thresholds are configurable. Workers notice through one atomic
 version counter and rebuild their local view lazily.
 
 Passive health runs alongside: a run of connect failures ejects a backend
-without waiting for the active checker.
+without waiting for the active checker. A connect this host could not issue
+(no source port, no socket memory) is retried on another backend but is not
+counted against the one it was meant for.
+
+A check has three outcomes. It passes when the TCP handshake completes in
+time, and fails when the backend refuses, the network reports it unreachable,
+or nothing answers within `health_timeout`. When this host cannot issue the
+check at all (no descriptor, no automatic source port, no socket memory) the
+outcome is unknown: it moves neither the rise nor the fall count, leaves the
+backend UP or DOWN as it was, and does not refresh the time of the last real
+result. The log says once per episode which check was not issued and why.
+
+A backend's last real result is **stale** once it is older than
+`2 x health_interval + health_timeout`, one missed round. Staleness is
+reported, in the log and on `/metrics`, and changes nothing else. The health
+series on `/metrics`, labelled by listener (`proto/address`) and the server's
+index in it:
+
+| Series | Meaning |
+|---|---|
+| `zl4_backend_up` | 1 while the backend takes new work |
+| `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
+| `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
+| `zl4_health_stale` | 1 once that result is older than the bound |
+| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`), or `none` |
+| `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
+| `zl4_health_unissued` | the unknowns by `reason` |
+| `zl4_listener_fail_open` | 1 while every backend is DOWN |
 
 If every backend is down the selector fails open rather than blackholing, and
-lets the connect attempt decide. This matches haproxy and nginx.
+lets the connect attempt decide. This matches haproxy and nginx. Entering and
+leaving fail-open is logged.
 
 ### Timers
 

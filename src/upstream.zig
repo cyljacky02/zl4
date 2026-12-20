@@ -30,6 +30,74 @@ pub const ServerState = struct {
     }
 };
 
+/// Why a health check was not issued: this host could not send it, so it is
+/// evidence about neither the backend nor its absence (#169). The set is
+/// fixed, so a metric labelled with it has bounded cardinality.
+pub const Unissued = enum(u8) {
+    none,
+    /// No descriptor for the probe's socket (EMFILE, ENFILE).
+    descriptor,
+    /// No automatic source port towards the target (EADDRNOTAVAIL, EAGAIN).
+    source_port,
+    /// No socket memory or buffer for the probe (ENOBUFS, ENOMEM).
+    send_resource,
+    /// Any other refusal by this host before the probe left it.
+    local_other,
+
+    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other };
+
+    pub fn text(self: Unissued) []const u8 {
+        return switch (self) {
+            .none => "issued",
+            .descriptor => "no descriptor",
+            .source_port => "no source port",
+            .send_resource => "no send resources",
+            .local_other => "a local error",
+        };
+    }
+};
+
+/// The last real health result of a backend: a probe that left this host and
+/// was answered (`pass`) or was refused or unanswered in time (`fail`).
+pub const Result = enum(u8) { none, pass, fail };
+
+/// What the health checker last learnt about one backend, and when. Written
+/// by the health thread only; read by the stats thread.
+pub const Evidence = struct {
+    result: std.atomic.Value(u8) = .init(@intFromEnum(Result.none)),
+    /// `sys.nowMs()` of the last real result. Only a real result moves it.
+    result_ms: std.atomic.Value(u64) = .init(0),
+    /// Why the latest attempt was not issued, `.none` if it was.
+    unavailable: std.atomic.Value(u8) = .init(@intFromEnum(Unissued.none)),
+    /// Set by the health thread when the result outlives the freshness bound
+    /// and it has said so in the log; cleared by the next real result.
+    stale_logged: bool = false,
+    passes: std.atomic.Value(u64) = .init(0),
+    fails: std.atomic.Value(u64) = .init(0),
+    unissued: [Unissued.reasons.len]std.atomic.Value(u64) = @splat(.init(0)),
+
+    pub fn lastResult(self: *const Evidence) Result {
+        return @enumFromInt(self.result.load(.acquire));
+    }
+
+    pub fn unavailableReason(self: *const Evidence) Unissued {
+        return @enumFromInt(self.unavailable.load(.monotonic));
+    }
+
+    pub fn unknowns(self: *const Evidence) u64 {
+        var n: u64 = 0;
+        for (&self.unissued) |*c| n += c.load(.monotonic);
+        return n;
+    }
+};
+
+/// How old a real result may grow before it is reported stale: one missed
+/// round. A check is due every `interval_ms` and settles within `timeout_ms`,
+/// so results normally arrive at most `interval + timeout` apart.
+pub fn freshnessBoundMs(h: cfg.Health) u64 {
+    return 2 * @as(u64, h.interval_ms) + h.timeout_ms;
+}
+
 pub const Group = struct {
     servers: []const cfg.Server,
     state: []ServerState,
@@ -39,6 +107,23 @@ pub const Group = struct {
     version: std.atomic.Value(u32) = .init(1),
     /// Passive-failure threshold before ejecting a backend (0 = never).
     passive_fail: u32 = 0,
+    /// One per server when health checks are on, else empty.
+    evidence: []Evidence = &.{},
+    /// `proto/address` of the listener, for the log and metrics.
+    label_buf: [72]u8 = @splat(0),
+    label_len: u8 = 0,
+    /// Every backend is DOWN and selection fails open to all of them.
+    fail_open: std.atomic.Value(u8) = .init(0),
+
+    pub fn setLabel(self: *Group, proto: cfg.Proto, addr: sys.Addr) void {
+        var buf: [64]u8 = undefined;
+        const s = std.mem.print(&self.label_buf, "{s}/{s}", .{ @tagName(proto), addr.str(&buf) }) catch "";
+        self.label_len = @intCast(s.len);
+    }
+
+    pub fn label(self: *const Group) []const u8 {
+        return self.label_buf[0..self.label_len];
+    }
 
     pub fn isUp(self: *const Group, i: u16) bool {
         return self.state[i].up.load(.monotonic) != 0;
@@ -55,6 +140,21 @@ pub const Group = struct {
             } else {
                 sys.warn("backend {s} is DOWN", .{self.servers[i].addr.str(&buf)});
             }
+            self.noteFailOpen(i);
+        }
+    }
+
+    /// Says when selection starts and stops failing open (`Selector.refresh`
+    /// picks from every backend while none is up). Once per transition, from
+    /// whichever thread made it.
+    fn noteFailOpen(self: *Group, i: u16) void {
+        var buf: [64]u8 = undefined;
+        const open = !self.anyUp();
+        if (open) {
+            if (self.fail_open.swap(1, .acq_rel) == 0)
+                sys.warn("listener {s}: every backend is DOWN, failing open to all {d}", .{ self.label(), self.servers.len });
+        } else if (self.fail_open.swap(0, .acq_rel) == 1) {
+            sys.info("listener {s}: backend {s} is UP, fail-open ended", .{ self.label(), self.servers[i].addr.str(&buf) });
         }
     }
 

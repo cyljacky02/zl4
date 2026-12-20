@@ -227,6 +227,12 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
             .health = l.health,
             .passive_fail = if (l.health.enabled) l.health.fall else 0,
         };
+        groups[i].setLabel(l.proto, l.addr);
+        if (l.health.enabled) {
+            const ev = try gpa.alloc(upstream.Evidence, l.servers.len);
+            for (ev) |*e| e.* = .{};
+            groups[i].evidence = ev;
+        }
     }
 
     const backend_sa = try gpa.alloc(posix.sockaddr.storage, cfg.servers.len);
@@ -280,7 +286,7 @@ fn run(gpa: std.mem.Allocator, cfg: *config.Config, evidence_dir: ?[]const u8) !
         .{&checker},
     ) catch null;
 
-    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs() };
+    const registry = metrics.Registry{ .workers = stats, .start_ms = sys.nowMs(), .groups = groups };
     var stats_server = metrics.Server{
         .reg = &registry,
         .addr = cfg.stats orelse .{},
