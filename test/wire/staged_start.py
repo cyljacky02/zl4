@@ -428,7 +428,10 @@ class Proxy:
 
 
 def conf(head, listeners):
-    text = head + 'max_conns 256\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 500ms\n'
+    # Room for every tagged flow: each tagged datagram comes from a socket of
+    # its own, so a session each, and a full table would refuse the exact
+    # exchanges at the end for a reason that is not under test.
+    text = head + 'max_conns 4096\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 500ms\n'
     for proto, addr, server in listeners:
         text += f'listen {proto} {addr} {{\n  server {server}\n}}\n'
     return text
