@@ -1,7 +1,8 @@
 """Process / Wire acceptance for #181: declared service cells and resource receipts.
 
-One case per invocation, in a fresh loopback-only network namespace, as a
-non-root user without capabilities (see cell_wire.sh). Each case prints one
+One case per invocation, in a fresh network namespace (loopback only except
+for a local dummy link in cells_scopes), as a non-root user without
+capabilities (see cell_wire.sh). Each case prints one
 JSON row: the identity of the binary and booted kernel, what the peers
 observed, what the OS observed (bind syscalls under strace, /proc) and the
 verdict. A failed precondition or a driver error is an error row, never a pass.
@@ -545,6 +546,7 @@ def run_receipts_blind(exe, root):
     checks = dict(denied=bool(denied), observer_sees_open_fds=0 < observed < 128, clean_exit=rc == 0,
                   usage_unknown=acq.get('descriptors_in_use') == 'unknown',
                   free_unknown=acq.get('descriptors_free') == 'unknown',
+                  limit_only=acq.get('descriptor_ceiling') == 'limit_only',
                   limit_known=acq.get('nofile') == '128')
     return dict(kind='receipts', acquired=line, denied=denied, os_open=observed, checks=checks), checks
 
@@ -564,6 +566,7 @@ def run_receipts_aux(exe, root):
     est, estimate = fields(t_out, 'resources estimated:')
     probes = [sum(event == 'probe' for _, event, _ in bk.events) for bk in backends]
     checks = dict(check_ok=t_rc == 0, both_probed=probes == [1, 1], clean_exit=rc == 0,
+                  snapshot=acq.get('descriptor_ceiling') == 'snapshot',
                   observed_usage=acq.get('descriptors_in_use') == str(observed),
                   free_matches_os=acq.get('descriptors_free') == str(128 - observed),
                   tcp_ceiling=acq.get('tcp_relays_at_most') == str((128 - observed) // 2),

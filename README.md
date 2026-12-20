@@ -159,6 +159,10 @@ verified bounds, such as slots per worker and whole datagrams.
 
 Each listener's line names its effective cell (`cell=dns`). The stats
 endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.
+The listener label retains the numeric `%scope` where Linux binds an IPv6
+address to an interface. Port zero asks for a fresh port per bind; `:0#2`
+identifies the second `listen` directive, not a port assigned by the kernel.
+The health series use the same listener identity prefixed with `tcp/` or `udp/`.
 
 The resources are reported on three lines, kept separate:
 
@@ -167,14 +171,20 @@ The resources are reported on three lines, kept separate:
 - `resources estimated:` is what that means per worker: `max_conns` split
   evenly, at least 16 slots per worker for each transport served. The
   kernel's hash picks each flow's worker, so one worker can refuse a flow
-  while another has room.
+  while another has room. `descriptors_needed` counts full relay slots alone.
+  `stats_listener` and `probe_targets` describe configured auxiliary demand,
+  not open sockets or a reservation.
 - `resources acquired:` comes from a start only; `-t` says `none`. It reports
   the running workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
   the descriptors open and free, and the namespace's automatic port range.
-  From these it derives `tcp_relays_at_most` (two descriptors each) and
-  `udp_sessions_at_most` (one descriptor and one source port each). A warning
-  follows when one of these is below the slots `max_conns` asked for. Other
-  programs can still take the source ports, so none is reserved.
+  The descriptor snapshot precedes the stats listener and health probes.
+  If `/proc/self/fd` cannot be read, both counts are `unknown` and
+  `descriptor_ceiling=limit_only`: only `RLIMIT_NOFILE` constrains the
+  descriptor part of the calculation. The figures `tcp_relays_at_most`
+  (two descriptors each) and `udp_sessions_at_most` (one descriptor and one
+  source port each) are separate ceilings, not simultaneously available
+  capacity. A warning follows when one is below the number of slots.
+  Other programs can still take source ports, so none is reserved.
 
 ---
 
