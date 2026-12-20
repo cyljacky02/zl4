@@ -175,9 +175,9 @@ pub const Plan = struct {
         if (c.min_checks > 0) {
             const fams = control.familiesOf(cfg, index);
             sys.info("cell {s} control: min_checks={d} for each address family its checks use ({s}{s}{s}), {d} check slots in all; funded only by what the start acquires: each slot is a socket held for the run, one descriptor and one TCP source port that only this cell's checks use; a funded check ends with a reset, so its port is never left in TIME_WAIT", .{
-                c.name,                                       c.min_checks,
-                if (fams & 1 != 0) "ipv4" else "",            if (fams == 3) "," else "",
-                if (fams & 2 != 0) "ipv6" else "",            @as(u64, c.min_checks) * @popCount(fams),
+                c.name,                            c.min_checks,
+                if (fams & 1 != 0) "ipv4" else "", if (fams == 3) "," else "",
+                if (fams & 2 != 0) "ipv6" else "", @as(u64, c.min_checks) * @popCount(fams),
             });
         } else if (c.protect.control) {
             sys.info("cell {s} control: protect control without min_checks funds nothing: its checks take free descriptors and source ports like any other socket", .{c.name});
@@ -274,8 +274,7 @@ pub const Plan = struct {
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
         sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
             a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
-            free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,
-            a.control_slots,
+            free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
             sys.warn("resources acquired: the descriptor limit allows at most {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
