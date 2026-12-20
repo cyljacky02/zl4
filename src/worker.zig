@@ -3802,6 +3802,33 @@ fn refusedClosesKeepConnection(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), w.conns.live);
 }
 
+test "a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation" {
+    try Fixture.inChild(.{
+        .proto = .udp,
+        .ring_flags = linux.IORING_SETUP_R_DISABLED,
+        .cell = .{ .name = "small", .guarantee = .enforced, .overload = .shed, .max_flows = 1, .flow_max_bytes = 4 },
+    }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const b = &w.shared.budgets;
+            const client = try sys.Addr.parse("127.0.0.1:4000");
+            fx.ringRefuses();
+            const listen = UD{ .op = .udp_recv_listen };
+            w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.submission));
+            try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_sessions_opened.get());
+            try std.testing.expectEqual(@as(u32, 0), b.flows[0].live.load(.monotonic));
+            try std.testing.expectEqual(@as(u32, 0), b.ledgers[0].cells[0].pending.get());
+            try std.testing.expectEqual(@as(u64, 0), b.ledgers[0].cells[0].pendingBytes());
+            try std.testing.expectEqual(@as(u32, 0), w.br.held);
+            try fx.ringAccepts();
+            w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "next")), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_packets_up.get());
+            try std.testing.expectEqual(@as(u64, 4), b.ledgers[0].cells[0].pendingBytes());
+        }
+    }.scenario);
+}
+
 test "a session's return receive the ring refuses is armed at the next tick" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReturnReceiveRetries);
 }
