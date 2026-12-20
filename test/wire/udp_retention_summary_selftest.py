@@ -111,6 +111,22 @@ class ReceiptAudit(unittest.TestCase):
         self.reject(lambda rows: rows[2]['cpu'].update(per_offered_us=1))
         self.reject(lambda rows: rows[2]['cpu'].update(cpu_s=0))
 
+    def test_lane_totals_exclude_recovery_and_mutants_not_oversize(self):
+        result = audit(*LANES)
+        # Counts and useful bytes also tallied from laneN.out; e.g. lane2 X
+        # 133+126+223+231 useful, 157420+156423+325308+337942 useful IP bytes.
+        for line in (
+            'lane1 all 13440 5896 3201 4343 20157760 6950743 3786236 9420781',
+            'lane2 all 13440 5953 3172 4315 20157760 6953316 3752116 9452328',
+            'lane3 all 13440 6001 3157 4282 20157760 7025274 3740811 9391675',
+            'lane2 X 1920 713 754 453 2879680 977093 822401 1080186',
+            'lane2 X/stream 1200 454 501 245 1799800 663250 509622 626928 366620',
+            'total all 40320 17850 9530 12940 60473280 20929333 11279163 28264784',
+            'total D 5760 2574 639 2547 8639040 2919387 766858 4952795',
+            'total X 5760 2197 2267 1296 8639040 2996749 2464475 3177816',
+        ):
+            self.assertIn(line, result.stdout)
+
     def test_complete_rotated_matrix_once_per_session(self):
         for i in range(3):
             result = self.planted(lambda rows: None, i)

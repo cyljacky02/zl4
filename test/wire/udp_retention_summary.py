@@ -275,17 +275,32 @@ def audit_cpu(rows, eligible, clock):
     return strict
 
 
-def report(rows, legacy):
-    print(f'\n{Path(rows[0]["binary"]).parent.name} {rows[0]["kernel"]}: ' +
+def totals(lane, arm, rows):
+    offered, useful, late, missing, uip, lip = (
+        sum(r['busy'][k] for r in rows)
+        for k in ('offered', 'useful', 'late', 'absent', 'useful_ip_bytes', 'late_ip_bytes'))
+    offered_ip = sum(sum(s + 28 for s in OFFERS[r['scenario']]) for r in rows)
+    last = sum(r['busy_last_second']['useful_ip_bytes'] for r in rows if r['scenario'] == 'stream')
+    print(lane, arm, offered, useful, late, missing, offered_ip, uip, lip, offered_ip - uip - lip, last)
+
+
+def report(lane, real, legacy):
+    print(f'\n{lane} {real[0]["kernel"]}: ' +
           ('Xm not run (legacy)' if legacy else 'Xm caught 4/4 (invalid pressure; excluded)'))
-    real = [r for r in rows if not r['label'].startswith('Xm-')]
     eligible = set()
     for arm in ARMS:
         group = [r for r in real if r['arm'] == arm]
+        for sc in SCENARIOS:
+            totals(lane, f'{arm}/{sc}', [r for r in group if r['scenario'] == sc])
+        totals(lane, arm, group)
         passed = sum(not r['violations'] and r['memory']['total'] <= r['memory']['cap'] for r in group)
-        print(f'{arm}: {passed}/4 before CPU')
+        hwm = [r['cpu']['vmhwm_kib'] for r in group]
+        m = group[0]['memory']
+        print(f'{arm}: {passed}/4 before CPU; arena+store+tb={m["arena"]}+{m["store"]}+'
+              f'{m["busy_kernel_sndbuf"]}={m["total"]} B; VmHWM={min(hwm)}..{max(hwm)} KiB')
         if passed == 4:
             eligible.add(arm)
+    totals(lane, 'all', real)
     strict = audit_cpu(real, eligible, 'stat')
     if not legacy:
         audit_cpu(real, eligible, 'schedstat')
@@ -298,9 +313,17 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         print(f'INVALID: {exc}', file=sys.stderr)
         return 2
+    print('lane arm offered useful late missing offeredIPB usefulIPB lateIPB missingIPB lastStreamUsefulIPB')
     common = set(ARMS)
+    combined = []
     for key, rows in sessions.items():
-        common &= report(rows, key == LANE1)
+        real = [r for r in rows if not r['label'].startswith('Xm-')]
+        common &= report(Path(real[0]['binary']).parent.name, real, key == LANE1)
+        combined.extend(real)
+    if len(sessions) > 1:
+        for arm in ARMS:
+            totals('total', arm, [r for r in combined if r['arm'] == arm])
+        totals('total', 'all', combined)
     print(f'common contract qualifiers: {names(common)}')
     return 0 if common else 1
 
