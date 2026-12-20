@@ -7,6 +7,7 @@ const sys = @import("sys.zig");
 const kernel = @import("kernel.zig");
 const config = @import("config.zig");
 const plan = @import("plan.zig");
+const claim = @import("claim.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
@@ -207,6 +208,13 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // Every core kernel feature, and every optional one the configuration
     // turns on, before anything else touches the kernel (ADR-0027).
     try kernel.check(.of(cfg));
+    // Every transport and port this run binds is claimed before the first
+    // public bind, or the start is refused with nothing bound: a second zl4
+    // run must not join a serving run's SO_REUSEPORT groups (#175). Held
+    // until the listeners have been closed below; the kernel frees them if
+    // the process dies. claim.zig says what a claim does not protect from.
+    var claims = try claim.Claims.acquire(run_plan);
+    defer claims.release();
     sys.ignoreSigpipe();
     const nofile = sys.raiseFileLimit();
     const run_id = if (comptime wrk.evidence_enabled)
@@ -495,6 +503,7 @@ fn signalOrFlagEndsTheWait() !void {
 comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
+    _ = @import("claim.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");

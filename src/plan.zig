@@ -10,7 +10,8 @@
 //! A plan states intent. It binds nothing and asks the kernel nothing, so a
 //! plan that compiles is not a claim that a port, a permission, a kernel
 //! feature or any capacity is available. Startup acquires those afterwards
-//! and reports what it got (`kernel.check`, `Workers.start`).
+//! and reports what it got (`kernel.check`, `claim.Claims.acquire`,
+//! `Workers.start`).
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -46,6 +47,12 @@ pub const Plan = struct {
 
     pub fn workers(self: Plan) u32 {
         return self.cfg.workers;
+    }
+
+    /// Every public bind the run makes, listeners in file order and then the
+    /// stats endpoint: what `claim.zig` claims before any of them is bound.
+    pub fn endpoints(self: Plan, buf: *[max_endpoints]Endpoint) []const Endpoint {
+        return endpointsOf(self.cfg, buf);
     }
 
     /// The run's shared, read-mostly state, allocated from `gpa`: one backend
@@ -184,15 +191,18 @@ const Cover = union(enum) {
     }
 };
 
+/// The most public binds one run makes: every listener and the stats endpoint.
+pub const max_endpoints = config.MAX_LISTENERS_HINT + 1;
+
 /// One public bind the run makes.
-const Claim = struct {
+pub const Endpoint = struct {
     proto: config.Proto,
     addr: Addr,
     /// The `listen` directive's line; 0 when not parsed from a file.
     line: u32 = 0,
     stats: bool = false,
 
-    fn describe(self: Claim, buf: []u8) []const u8 {
+    pub fn describe(self: Endpoint, buf: []u8) []const u8 {
         var addr: [64]u8 = undefined;
         const text = self.addr.str(&addr);
         if (self.stats) return std.mem.print(buf, "stats {s}", .{text}) catch buf;
@@ -201,25 +211,30 @@ const Claim = struct {
     }
 };
 
+fn endpointsOf(cfg: *const config.Config, buf: *[max_endpoints]Endpoint) []const Endpoint {
+    var n: usize = 0;
+    for (cfg.listeners) |*l| {
+        buf[n] = .{ .proto = l.proto, .addr = l.addr, .line = l.line };
+        n += 1;
+    }
+    if (cfg.stats) |s| {
+        buf[n] = .{ .proto = .tcp, .addr = s, .stats = true };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
 /// Whether every pair of public binds is disjoint; logs each pair that is
 /// not. Same transport and port, and addresses whose covers overlap, is a
 /// pair the kernel would have to choose between: hashed across both blocks'
 /// sockets, or always to one of them, but in no case what the file says.
 /// Port 0 asks for a fresh port per bind, so it never collides.
 fn endpointsDisjoint(cfg: *const config.Config) bool {
-    var claims: [config.MAX_LISTENERS_HINT + 1]Claim = undefined;
-    var n: usize = 0;
-    for (cfg.listeners) |*l| {
-        claims[n] = .{ .proto = l.proto, .addr = l.addr, .line = l.line };
-        n += 1;
-    }
-    if (cfg.stats) |s| {
-        claims[n] = .{ .proto = .tcp, .addr = s, .stats = true };
-        n += 1;
-    }
+    var buf: [max_endpoints]Endpoint = undefined;
+    const all = endpointsOf(cfg, &buf);
     var ok = true;
-    for (claims[0..n], 0..) |a, i| {
-        for (claims[i + 1 .. n]) |b| {
+    for (all, 0..) |a, i| {
+        for (all[i + 1 ..]) |b| {
             if (a.proto != b.proto or a.addr.port != b.addr.port or a.addr.port == 0) continue;
             const why = Cover.overlap(.of(a.addr), .of(b.addr)) orelse continue;
             const mapped = a.addr.isV4() != b.addr.isV4() and !a.addr.isUnspecified() and !b.addr.isUnspecified();
