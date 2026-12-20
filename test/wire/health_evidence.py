@@ -602,7 +602,10 @@ def main():
         udp_echo.bind((ADDR, UDP_ECHO))
         udp_echo.setblocking(False)
         extra = f'listen udp {ADDR}:{UDP_LISTEN} {{\n idle_timeout 2s\n server {ADDR}:{UDP_ECHO}\n}}\n'
-        preexec = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (96, 96))
+        # Each filler flow costs one descriptor and one automatic UDP port,
+        # and the namespace has 32 ports: the limit must be reachable with
+        # fewer flows than that once #168 refuses a flow without a port.
+        preexec = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
     if SCENARIO == 'sendres':
         inj = Injector()
         preexec = inj.preexec
