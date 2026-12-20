@@ -1,0 +1,2 @@
+r1 FAIL shortfall:AB:small:funded (exit 1)
+r1 FAIL shortfall:BA:actual:funded (exit 1)

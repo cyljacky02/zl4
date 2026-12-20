@@ -1,0 +1,11 @@
+Sun Dec 20 15:56:30 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+488afbdb5b7c41ea0688c0fbbaa573300702f104
+/home/bread.guest/z167-lab/171-own-red2-jBUWTLY3
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   13G  5.4G  71% /
+0.17.0
+f262e6be54e4030cf524eb0079b7cc73a8183a64e9b1612e0e81b34adb2900fe  input.tgz
+17648ff45c4365bdbf44518084fe7e3448b7ff6d5e1f9773977aac7dabe7edb9  /home/bread.guest/z167-lab/171-own-red2-jBUWTLY3/zig-out/bin/zl4
+04396198949374bce3d36ac17792dc6d4cd8b9731d5f0bc344ccdeb54f1be51e  test/wire/control_ownership.py

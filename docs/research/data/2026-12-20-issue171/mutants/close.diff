@@ -1,0 +1,13 @@
+diff --git a/src/control.zig b/src/control.zig
+index f0479a1..1c270e7 100644
+--- a/src/control.zig
++++ b/src/control.zig
+@@ -177,7 +177,7 @@ pub const Pool = struct {
+         s.busy = false;
+         _ = self.in_use.fetchSub(1, .monotonic);
+         _ = self.returned.fetchAdd(1, .monotonic);
+-        if (disconnect(s.fd)) return;
++        if (false and disconnect(s.fd)) return; // MUTANT close: a returned slot is closed, not kept
+         sys.warn("control: cell {s} {s} check slot on port {d} could not be reset to unconnected; closed, and asked for again", .{ self.cell_name, @tagName(self.family), s.port });
+         sys.closeFd(s.fd);
+         s.* = .{};

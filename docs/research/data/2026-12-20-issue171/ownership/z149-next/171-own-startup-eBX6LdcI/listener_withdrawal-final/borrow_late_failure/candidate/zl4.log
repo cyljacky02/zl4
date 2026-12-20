@@ -1,0 +1,16 @@
+[info ] fd table presized to 640 descriptors
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen tcp 127.0.0.1:21000  balance=p2c servers=1 cell=default
+[info ]     server 127.0.0.1:22002 weight=1
+[info ] cell default (implicit: every listener without a `cell` directive): 1 listener(s), 1 tcp and 0 udp; guarantee best_effort, overload refuse_new, recovery pinned, protects nothing
+[info ] cell default limits: max_flows=none min_flows=0; requested only: a best_effort cell reserves and enforces no per-cell limit
+[info ] cell default enforced by zl4, shared with every other cell: 128 connection and 0 session slots per worker
+[info ] contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room
+[info ] resources requested: max_conns=256 workers=2 buffers=32768 buffer_size=65536 sq_entries=256; max_conns is a limit, not an entitlement
+[info ] resources estimated: per_worker_tcp_slots=128 per_worker_udp_slots=0 tcp_slots=256 udp_slots=0 per_worker_buffers=32768 buffer_bytes=4294967296 descriptors_needed=512 stats_listener=0 probe_targets=0; descriptors_needed counts relays alone; stats and probes compete for descriptors later
+[info ] zl4 1.0.0-beta.1 (05ae888) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3: 2 workers, 32768 x 65536B buffers per worker, max 256 conns, nofile=524288
+[error] mmap(2147483648) failed: OutOfMemory
+[error] mmap(2147483648) failed: OutOfMemory
+[error] worker 1: Sys
+[error] worker 0: Sys
+[error] fatal: NoWorkers

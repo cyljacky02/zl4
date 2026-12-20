@@ -9,6 +9,7 @@ const sys = @import("sys.zig");
 const linux = sys.linux;
 const build_options = @import("build_options");
 const upstream = @import("upstream.zig");
+const control = @import("control.zig");
 const budget = @import("budget.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
@@ -461,6 +462,8 @@ pub const Registry = struct {
     cells: []const ListenerCell = &.{},
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
+    /// The funded cells' check slots (#171), one pool per cell and family.
+    control: []const control.Pool = &.{},
     /// The enforced cells' budgets and ledgers (#182), and each cell's name
     /// in plan order; the budget series are absent unless `active`.
     budgets: ?*const budget.Budgets = null,
@@ -472,7 +475,7 @@ pub const Registry = struct {
     /// sample at most 181 (64 bytes each for listener and cell). Budget
     /// series: 21 per cell and 6 per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192;
+        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
         n += (self.cell_names.len * (9 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
@@ -495,6 +498,8 @@ pub const ListenerCell = struct {
 const HEALTH_BYTES_PER_SERVER = 2048;
 /// Five per-listener series of at most ~140 bytes each.
 const HEALTH_BYTES_PER_LISTENER = 1024;
+/// Eleven series of at most ~150 bytes each (a 64-byte cell name).
+const CONTROL_BYTES_PER_POOL = 2048;
 
 const Field = struct {
     name: []const u8,
@@ -774,6 +779,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     }
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
+    n += renderControl(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -899,6 +905,48 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     return out.buffer.n;
 }
 
+/// What each funded cell's check slots are doing (#171), per cell and
+/// address family, absent when no cell funds its checks:
+///
+///   zl4_control_slots           state="requested|acquired|in_use"
+///   zl4_control_unavailable     reason="none" when every requested slot is
+///                               held, else why the rest are not
+///   zl4_control_granted         checks started on a held slot
+///   zl4_control_returned        slots given back when their check settled,
+///                               was abandoned at stop or failed to start;
+///                               granted - returned is in_use
+///   zl4_control_acquire_refused attempts to hold a slot refused, by reason
+fn renderControl(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (reg.control.len == 0) return 0;
+    if (!out.line("# TYPE zl4_control_slots gauge", .{})) return null;
+    for (reg.control) |*p| {
+        const fam = @tagName(p.family);
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"requested\"}} {d}", .{ p.cell_name, fam, p.requested() })) return null;
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"acquired\"}} {d}", .{ p.cell_name, fam, p.acquired.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"in_use\"}} {d}", .{ p.cell_name, fam, p.in_use.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_unavailable gauge", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_unavailable{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} 1", .{ p.cell_name, @tagName(p.family), @tagName(p.unavailableReason()) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_granted counter", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_granted{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.granted.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_returned counter", .{})) return null;
+    for (reg.control) |*p| {
+        if (!out.line("zl4_control_returned{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.returned.load(.monotonic) })) return null;
+    }
+    if (!out.line("# TYPE zl4_control_acquire_refused counter", .{})) return null;
+    for (reg.control) |*p| {
+        for (upstream.Unissued.reasons, 0..) |r, k| {
+            if (!out.line("zl4_control_acquire_refused{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
+        }
+    }
+    return out.buffer.n;
+}
+
 /// Log every final metric separately so registry growth cannot exceed the
 /// logger's per-message buffer and discard the whole shutdown record (#67).
 pub fn logFinalCounters(reg: *const Registry) void {
@@ -959,7 +1007,10 @@ pub const Server = struct {
     /// (#109).
     client_timeout_ms: u32 = 2000,
 
-    pub fn run(self: *Server) void {
+    /// Binds and listens on `addr`, on the caller's thread, so `main` can
+    /// order it before the control check slots (#171). On failure the
+    /// endpoint is disabled and `fd` stays -1.
+    pub fn bind(self: *Server) void {
         self.fd = sys.makeListener(self.addr, .{
             .stream = true,
             .backlog = 16,
@@ -969,14 +1020,34 @@ pub const Server = struct {
             sys.err("stats endpoint disabled: cannot bind", .{});
             return;
         };
-        defer sys.closeFd(self.fd);
-
         var addr_buf: [64]u8 = undefined;
         sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+    }
+
+    pub fn close(self: *Server) void {
+        if (self.fd < 0) return;
+        sys.closeFd(self.fd);
+        self.fd = -1;
+    }
+
+    /// Serves the endpoint `bind` opened until `stop` is set, then closes it.
+    pub fn run(self: *Server) void {
+        if (self.fd < 0) return;
+        defer self.close();
         self.serve();
     }
 
     /// Answers clients on the bound `fd` until `stop` is set.
+    ///
+    /// An accept refused for a reason that persists (no descriptor, no
+    /// kernel memory) leaves the client in the listen queue, so the listener
+    /// stays readable and asking again at once would spin this thread for as
+    /// long as the shortage lasts. It pauses instead, ACCEPT_PAUSE_MIN_MS
+    /// doubling to ACCEPT_PAUSE_MAX_MS, in steps of at most
+    /// ACCEPT_PAUSE_STEP_MS between looks at `stop`; the first accept that
+    /// works ends the episode. A queued scrape is answered at most one pause
+    /// after a descriptor is free again; the log says once per episode that
+    /// accepts are refused and when they work again.
     fn serve(self: *Server) void {
         var fixed: [64 * 1024]u8 = undefined;
         var body: []u8 = &fixed;
@@ -993,14 +1064,33 @@ pub const Server = struct {
         }
         defer if (mapped.len > 0) sys.unmap(mapped);
         var head: [256]u8 = undefined;
+        var pause_ms: u32 = 0;
+        var refused: u64 = 0;
 
         while (!self.stop.load(.acquire)) {
+            if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
             var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = 0x0001, .revents = 0 }};
             const ready = linux.poll(&pfd, 1, 200);
             if (linux.errno(ready) != .SUCCESS or ready == 0) continue;
 
             const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
-            if (linux.errno(rc) != .SUCCESS) continue;
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                // Gone or interrupted: nothing is left in the queue for it.
+                .AGAIN, .INTR, .CONNABORTED => continue,
+                else => |e| {
+                    if (refused == 0)
+                        sys.warn("stats endpoint: accept refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
+                    refused += 1;
+                    pause_ms = nextAcceptPause(pause_ms);
+                    continue;
+                },
+            }
+            if (refused > 0) {
+                sys.info("stats endpoint: accepting again after {d} refused accepts", .{refused});
+                refused = 0;
+                pause_ms = 0;
+            }
             const cfd: sys.fd_t = @intCast(rc);
             defer sys.closeFd(cfd);
             if (!boundIo(cfd, self.client_timeout_ms)) continue;
@@ -1020,6 +1110,27 @@ pub const Server = struct {
         }
     }
 };
+
+const ACCEPT_PAUSE_MIN_MS: u32 = 10;
+const ACCEPT_PAUSE_MAX_MS: u32 = 500;
+const ACCEPT_PAUSE_STEP_MS: u32 = 50;
+
+fn nextAcceptPause(ms: u32) u32 {
+    return if (ms == 0) ACCEPT_PAUSE_MIN_MS else @min(ms * 2, ACCEPT_PAUSE_MAX_MS);
+}
+
+/// Sleeps `ms` in steps of at most ACCEPT_PAUSE_STEP_MS; false as soon as
+/// `stop` is seen set.
+fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: u32) bool {
+    var left = ms;
+    while (left > 0) {
+        if (stop.load(.acquire)) return false;
+        const step = @min(left, ACCEPT_PAUSE_STEP_MS);
+        sys.sleepMs(step);
+        left -= step;
+    }
+    return !stop.load(.acquire);
+}
 
 /// Bounds every blocking read and write on `fd` to `ms` milliseconds
 /// (`SO_RCVTIMEO`, `SO_SNDTIMEO`). A call that runs out fails with EAGAIN,

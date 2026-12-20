@@ -88,6 +88,19 @@ log            info          # err | warn | info | debug
 #     burst      64k
 #     link_rate  unknown       # bits/s, as declared; never measured
 # }
+#
+# A cell can fund its health checks (#171): `min_checks N` with
+# `protect control` holds N check slots per address family its checks use,
+# each a socket with its own descriptor and TCP source port, from the start
+# to the stop. Data and other programs cannot take them. What is held is
+# logged and on /metrics (zl4_control_*). No default: without it, checks
+# take free descriptors and ports as before. See "Control capacity for
+# checks" in the README.
+#
+# cell dns {
+#     protect    control
+#     min_checks 2
+# }
 
 # ---------------------------------------------------------------------------
 # TCP service

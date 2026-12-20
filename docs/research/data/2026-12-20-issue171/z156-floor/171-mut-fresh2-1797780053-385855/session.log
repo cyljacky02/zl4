@@ -1,0 +1,3 @@
+r1 FAIL saturate:AB:small:funded (exit 1)
+r1 FAIL saturate:BA:actual:funded (exit 1)
+RUN_DIR /home/bread.guest/z167-lab/171-mut-fresh2-1797780053-385855 status 1

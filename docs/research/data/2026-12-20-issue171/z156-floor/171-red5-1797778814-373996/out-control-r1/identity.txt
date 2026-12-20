@@ -1,0 +1,7 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+guest ip_local_port_range: 32768	60999
+898374a33b8800304c1ee0f12bd4af5c8605c2ef0465d4ba779eb47d33d98e41  /home/bread.guest/z167-lab/171-red5-1797778814-373996/zl4-711658b
+2bdbdd7f3dd26e64ecb9d0a3b71c6bddb11fec333ab174ca05624f78070fcacd  /home/bread.guest/z167-lab/171-red5-1797778814-373996/src/test/wire/control_capacity.py
+3332b364371a11133a7c12d8ecce1626821a179e1ba439f0b042edf4345135a6  test/wire/control_capacity.sh
+zl4 1.0.0-beta.1 (711658b) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

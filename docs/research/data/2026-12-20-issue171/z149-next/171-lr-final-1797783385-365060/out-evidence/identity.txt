@@ -1,0 +1,6 @@
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+2232d797bbabc1a5ad4a63f1f7f25f340060b34fc3f7b12a9125e58ae541ec1d  /home/bread.guest/z167-lab/171-lr-final-1797783385-365060/zl4-05ae888
+42bea28f1b03532a8a4d870b8c83fa839382ede5125c17803b36d9d2db716244  /home/bread.guest/z167-lab/171-lr-final-1797783385-365060/src/test/wire/health_evidence.py
+8e7390d1751c6f5b105c45b15a16a8a54f594b7c1ab4906c50f5c7ce9f95c031  test/wire/run-health-evidence.sh
+zl4 1.0.0-beta.1 (05ae888) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

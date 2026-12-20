@@ -1,0 +1,3 @@
+launcher: denied SO_ACCEPTCONN on fd 4: EPERM
+[error] inherited descriptor 4: cannot read SO_ACCEPTCONN: PERM
+[error] the inherited sockets were left as they were: nothing was bound, shut down or changed
