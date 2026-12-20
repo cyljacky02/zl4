@@ -645,15 +645,11 @@ pub const Worker = struct {
     // submission
     // -----------------------------------------------------------------------
 
-    /// Reserves `n` submission entries in one go, submitting the ring
-    /// first if fewer than `n` slots are free. Returns null only if the
-    /// kernel refuses to drain, which callers treat as backpressure rather
-    /// than as a fatal error. Entries that belong together (a request and
-    /// its linked timeout) must come from one call: the submit inside a
-    /// later call flushes every slot handed out so far, filled in or not,
-    /// and the kernel then runs whatever the slot's memory held while the
-    /// request written into it afterwards never leaves userspace (#54).
-    pub fn reserve(self: *Worker, comptime n: u32) ?[n]*linux.io_uring_sqe {
+    /// Establish capacity without handing out uninitialized SQEs. The
+    /// worker is the sole issuer; until the next dispatch or reservation,
+    /// nothing can consume this room. A synchronous transaction can then
+    /// use the normal submission owners, within its checked entry budget.
+    pub fn ensureSqRoom(self: *Worker, n: u32) bool {
         const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
         while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
@@ -666,8 +662,21 @@ pub const Worker = struct {
             // so it must be visible.
             self.stats.sq_full.inc();
             sys.warn("worker {d}: submission queue exhausted", .{self.id});
-            return null;
+            return false;
         }
+        return true;
+    }
+
+    /// Reserves `n` submission entries in one go, submitting the ring
+    /// first if fewer than `n` slots are free. Returns null only if the
+    /// kernel refuses to drain, which callers treat as backpressure rather
+    /// than as a fatal error. Entries that belong together (a request and
+    /// its linked timeout) must come from one call: the submit inside a
+    /// later call flushes every slot handed out so far, filled in or not,
+    /// and the kernel then runs whatever the slot's memory held while the
+    /// request written into it afterwards never leaves userspace (#54).
+    pub fn reserve(self: *Worker, comptime n: u32) ?[n]*linux.io_uring_sqe {
+        if (!self.ensureSqRoom(n)) return null;
         var out: [n]*linux.io_uring_sqe = undefined;
         for (&out) |*slot| {
             // The loop above made room for all `n`, and nothing else
