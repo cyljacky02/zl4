@@ -73,6 +73,9 @@ ap.add_argument('--budget', choices=('on', 'off'), default='on')
 ap.add_argument('--bulk-cell', choices=('enforced', 'implicit'), default='enforced')
 ap.add_argument('--workers', type=int, default=1)
 ap.add_argument('--window', type=float, default=1.1, help='seconds observed before relief')
+ap.add_argument('--stream', type=float, default=0,
+                help='isolate/reserve/up: each busy listener keeps receiving this many datagrams per second '
+                     'through the window, so shedding races the protected work')
 ap.add_argument('--label', default='')
 args = ap.parse_args()
 
@@ -305,7 +308,7 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
            version=sp.run([binary, '-V'], capture_output=True, text=True, check=True,
                           user=uid, group=gid, extra_groups=[]).stdout.strip(),
-           scenario=sc, budget=args.budget, busy=len(busy_names), flows=args.flows, offer=args.offer,
+           scenario=sc, budget=args.budget, stream=args.stream, busy=len(busy_names), flows=args.flows, offer=args.offer,
            bulk_cell=args.bulk_cell if sc == 'reserve' else None, workers=workers, window_s=args.window,
            expect_held=expect_held, expect_pending=expect_pending, label=args.label, config=config,
            # requirement: must pass. counterexample: best effort, expected to
@@ -566,6 +569,30 @@ with tempfile.TemporaryDirectory() as root:
             raise StopIteration
 
         # --- offered protected work ------------------------------------------
+        streaming = threading.Event()
+
+        def stream():
+            # Continued pressure: one datagram per listener per period, paced
+            # by the clock, round robin over its flows, counted as offered.
+            period, due, j = 1 / args.stream, time.monotonic(), offer
+            while streaming.is_set():
+                for n in busy_names:
+                    f = j % len(client[n])
+                    if sc == 'up':
+                        client[n][f].send(busy_payload(n, f, j))
+                    else:
+                        backend[n].sendto(busy_payload(n, f, j), dsts[n][f])
+                    sent[n] += 1
+                j += 1
+                due += period
+                time.sleep(max(0, due - time.monotonic()))
+
+        streamer = None
+        if args.stream and sc in ('isolate', 'reserve', 'up'):
+            streaming.set()
+            streamer = threading.Thread(target=stream, daemon=True)
+            streamer.start()
+            time.sleep(.05)
         start_ns = time.time_ns()
         start = time.monotonic()
 
@@ -635,6 +662,10 @@ with tempfile.TemporaryDirectory() as root:
                                              for n in busy_names},
                              shed={k: v for k, v in mid.get('zl4_cell_shed', {}).items() if v})
 
+        if streamer:
+            streaming.clear()
+            streamer.join()
+            time.sleep(.05)
         # --- relief -------------------------------------------------------------
         relieve()
         recv = {n: 0 for n in busy_names}
