@@ -247,7 +247,13 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
 
 pub fn onAccept(w: *Worker, lid: u16, fd: sys.fd_t) void {
     w.stats.conns_accepted.inc();
-    if (w.draining) {
+    // An owned listener is shut down when the drain begins, so a connection
+    // reaching here afterwards was accepted before it, and is refused with
+    // the rest. A borrowed listener stays listening for its holder, and its
+    // accept runs until the drain's cancel lands: the connection it took is
+    // already out of the holder's backlog, where a successor would have
+    // found it, so it is relayed like any connection the drain lets finish.
+    if (w.draining and !w.listeners[lid].borrowed) {
         sys.closeFd(fd);
         return;
     }

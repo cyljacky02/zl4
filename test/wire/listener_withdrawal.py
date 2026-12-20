@@ -573,9 +573,15 @@ def case_own_withdraw(exe, root):
         time.sleep(0.05)  # the relay is established before the stop
         t0 = time.monotonic()
         old.term()
+        # Diagnostic only: `draining` is printed before the listeners are
+        # withdrawn, so a replacement attempted there races the withdrawal.
+        obs['draining_logged'] = old.wait_log(DRAINING, count=2, timeout=2.0)
+        early = plain_listen(P)
+        obs['at_draining'] = dict(replacement='ok' if not isinstance(early, int) else early,
+                                  tcp_listen_inodes=len(listen_inodes(P, 'tcp')))
+        if not isinstance(early, int):
+            early.close()
         obs['receipt'] = old.wait_log(RECEIPT, count=2, timeout=2.0)
-        if not obs['receipt']:
-            obs['draining_logged'] = old.wait_log(DRAINING, count=2, timeout=1.0)
         t1 = time.monotonic()
         obs['trigger_ms'] = round((t1 - t0) * 1000, 1)
         obs['alive_at_trigger'] = old.alive()

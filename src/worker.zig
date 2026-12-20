@@ -144,6 +144,14 @@ pub const Shared = struct {
     stats: []metrics.Stats,
     evidence_dir: ?[]const u8 = null,
     run_id: if (evidence_enabled) ?evidence.RunId else void = if (evidence_enabled) null else {},
+    /// Per listener, while the workers are being prepared on the main thread:
+    /// the inherited descriptor a borrowed listener's workers take their own
+    /// reference from, or -1 (inherit.zig). Empty when nothing is borrowed,
+    /// and emptied once the workers have started: main has closed them.
+    inherited: []const sys.fd_t = &.{},
+    /// Per listener, for the whole run: whether it is borrowed. Empty when
+    /// none is.
+    borrowed: []const bool = &.{},
 };
 
 // ---------------------------------------------------------------------------
@@ -175,6 +183,10 @@ pub const Listener = struct {
     local: sys.Addr = .{},
     /// True when the client address must be resolved for every connection.
     needs_peer: bool = false,
+    /// The socket is borrowed (inherit.zig): `fd` is this worker's reference
+    /// to a socket its holder keeps listening. Withdrawal closes the
+    /// reference and never shuts the socket down.
+    borrowed: bool = false,
 };
 
 pub const SendCtx = send_pipeline.SendCtx;
@@ -269,6 +281,8 @@ pub const Worker = struct {
     sample_session: u32 = 0,
     draining: bool = false,
     drain_deadline: u64 = 0,
+    /// The drain has said its listeners are withdrawn (`noteWithdrawn`).
+    withdrawn: bool = false,
     /// Published by the worker thread once `init` has settled: 1 when it
     /// succeeded, 2 when it failed, and then only once `deinit` has run, so
     /// the worker's listening sockets are already closed.
@@ -317,7 +331,16 @@ pub const Worker = struct {
 
         self.wake_fd = try sys.eventFd();
 
+        const inherited = self.shared.inherited;
         for (cfg.listeners, 0..) |*lc, i| {
+            // A borrowed listener: this worker's own reference to the
+            // holder's socket. Nothing is bound and no option is set.
+            if (i < inherited.len and inherited[i] >= 0) {
+                const rc = linux.fcntl(inherited[i], linux.F.DUPFD_CLOEXEC, 0);
+                if (linux.errno(rc) != .SUCCESS) return sys.fail("fcntl(F_DUPFD_CLOEXEC) of an inherited listener", rc);
+                fds[i] = @intCast(rc);
+                continue;
+            }
             fds[i] = try sys.makeListener(lc.addr, .{
                 .stream = lc.proto == .tcp,
                 .backlog = lc.backlog,
@@ -452,7 +475,8 @@ pub const Worker = struct {
         // stdin.
         for (cfg.listeners, 0..) |*lc, i| {
             const l = &self.listeners[i];
-            l.* = .{ .cfg = lc, .group = &self.shared.groups[i], .fd = self.listener_fds[i] };
+            const borrowed = i < self.shared.borrowed.len and self.shared.borrowed[i];
+            l.* = .{ .cfg = lc, .group = &self.shared.groups[i], .fd = self.listener_fds[i], .borrowed = borrowed };
             self.listener_fds[i] = -1;
             l.local = sys.localAddr(l.fd) catch lc.addr;
             l.needs_peer = lc.proxy_protocol != .none or lc.balance == .hash;
@@ -594,10 +618,23 @@ pub const Worker = struct {
     /// Ring close alone is not quiescence, nor can zero-copy notifications be
     /// synchronously cancelled as a shortcut. Retain everything until process
     /// exit; no callbacks or further ring operations run on this worker.
+    ///
+    /// An owned listener is shut down, which takes it out of service whatever
+    /// still references it. A borrowed one is not: shutdown(2) would disable
+    /// the holder's socket, and its successor's, too. Only this worker's
+    /// descriptor is closed. The accept this ring armed on the socket cannot
+    /// be cancelled through an unusable ring, so it keeps a reference until
+    /// the process exits, and is said so; the run's endpoint claim, held
+    /// until then too, keeps a successor from starting before it has gone.
     pub fn retainAfterRingFailure(self: *Worker) void {
         for (self.listeners) |*l| {
             if (l.fd < 0) continue;
-            _ = linux.shutdown(l.fd, SHUT_RDWR);
+            if (l.borrowed) {
+                var ab: [64]u8 = undefined;
+                sys.err("worker {d}: borrowed listener tcp {s} not shut down: its holder keeps it listening. This worker's descriptor is closed; the accept its unusable ring armed is released only when this process exits, before which no successor can claim the port", .{
+                    self.id, l.local.str(&ab),
+                });
+            } else _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
         }
@@ -1069,6 +1106,7 @@ pub const Worker = struct {
     /// it is cancelled, never re-armed, and waited out like the rest.
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
+        if (!self.withdrawn) self.noteWithdrawn();
         if (self.now >= self.abandon_at) {
             sys.err("worker {d}: operations still in flight {d} ms past drain_timeout (connections {d}, sessions {d}, cancels and deadlines {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
                 self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
@@ -1086,6 +1124,26 @@ pub const Worker = struct {
             _ = self.cancelByUserData((UD{ .op = .tick }).pack());
         }
         return .busy;
+    }
+
+    /// Say, once, when every listener of this draining worker is withdrawn:
+    /// each descriptor closed and each accept or receive armed on it ended by
+    /// its final completion, so nothing of this worker references the
+    /// sockets any more. An owned socket has left the kernel then, unless
+    /// another process holds it, and its port can be bound again while the
+    /// worker still drains its connections. A borrowed one listens on for its
+    /// holder. Before this line the port is not free, however the pools look.
+    fn noteWithdrawn(self: *Worker) void {
+        var owned: usize = 0;
+        var borrowed: usize = 0;
+        for (self.listeners) |*l| {
+            if (l.fd >= 0 or l.arm.inFlight()) return;
+            if (l.borrowed) borrowed += 1 else owned += 1;
+        }
+        self.withdrawn = true;
+        sys.info("worker {d}: listeners withdrawn: {d} owned shut down and released, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
+            self.id, owned, borrowed, self.conns.live,
+        });
     }
 
     /// A cancel's or a connect deadline's own completion.
@@ -1370,10 +1428,18 @@ pub const Worker = struct {
             // the arm is never submitted again, whatever completes it, and
             // the worker stays until that completion (`settle`). A refused
             // cancel is owed, and the tick asks again.
+            //
+            // A borrowed socket is not this worker's to take out of service:
+            // shutdown(2) acts on the socket, not on a reference, and would
+            // disable it for its holder and for the successor the holder
+            // passes it to. Its withdrawal is the cancel above and the close
+            // below. Until the cancel lands, the accept may still take a
+            // connection; `tcp.onAccept` relays it like any connection this
+            // run already holds.
             if (self.parked.retire(self, listenerArm(@intCast(i)))) self.cancelListener(@intCast(i));
             if (l.fd < 0) continue;
             if (l.cfg.proto == .udp) udp.sampleDrops(self.stats.udp(.up), l.fd, &l.sampled_drops);
-            _ = linux.shutdown(l.fd, SHUT_RDWR);
+            if (!l.borrowed) _ = linux.shutdown(l.fd, SHUT_RDWR);
             sys.closeFd(l.fd);
             l.fd = -1;
         }
@@ -3818,4 +3884,118 @@ fn withheldFinalCompletion(fx: *Fixture) !void {
     // so: nothing has proved the backing free.
     w.now = start + fx.cfg.drain_timeout_ms + 2_000;
     try std.testing.expectEqual(Worker.Settle.abandoned, w.settle());
+}
+
+// ---------------------------------------------------------------------------
+// #190: owned and borrowed listeners withdraw differently
+// ---------------------------------------------------------------------------
+
+/// A holder's listening socket, and the fixture's listener holding a second
+/// reference to it with an accept armed, as `prepare` and `run` leave a
+/// worker's listener. The holder's descriptor stays the test's.
+fn armSharedListener(fx: *Fixture, borrowed: bool) !sys.fd_t {
+    const holder = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = true, .reuseport = false, .backlog = 8 });
+    const w = &fx.w;
+    const l = &w.listeners[0];
+    const rc = linux.fcntl(holder, linux.F.DUPFD_CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    l.fd = @intCast(rc);
+    l.borrowed = borrowed;
+    l.arm = .{};
+    w.armListener(0);
+    w.armTick();
+    w.armWake();
+    try std.testing.expect(l.arm.inFlight());
+    return holder;
+}
+
+fn listening(fd: sys.fd_t) bool {
+    var v: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    if (linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN, @ptrCast(&v), &len)) != .SUCCESS) return false;
+    return v == 1;
+}
+
+fn descriptorOpen(fd: sys.fd_t) bool {
+    return linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS;
+}
+
+test "a drain closes a borrowed listener's reference and leaves its holder's socket listening" {
+    try Fixture.inChild(.{}, borrowedListenerDrain);
+}
+
+fn borrowedListenerDrain(fx: *Fixture) !void {
+    const w = &fx.w;
+    const holder = try armSharedListener(fx, true);
+    const accept = UD{ .op = .accept, .idx = 0 };
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    // The worker's reference is gone and its accept is being cancelled; the
+    // socket itself still listens for its holder.
+    try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
+    try std.testing.expect(cancelQueuedFor(w, accept) != null);
+    try std.testing.expect(listening(holder));
+    // Withdrawal ends with the accept's final completion, not the cancel's,
+    // and the retired accept is never armed again.
+    w.dispatch(try cancelCompletion(w, accept, 0));
+    try std.testing.expect(w.listeners[0].arm.inFlight());
+    w.dispatch(posted(accept, negErrno(.CANCELED), 0));
+    try std.testing.expect(!w.listeners[0].arm.inFlight());
+    try std.testing.expect(queuedFor(w, accept) == null);
+    try std.testing.expect(listening(holder));
+}
+
+test "a drain still takes an owned listener out of service whoever else holds it (ADR-0008)" {
+    try Fixture.inChild(.{}, ownedListenerDrain);
+}
+
+fn ownedListenerDrain(fx: *Fixture) !void {
+    const w = &fx.w;
+    const stray = try armSharedListener(fx, false);
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
+    try std.testing.expect(!listening(stray));
+}
+
+test "a connection a borrowed listener accepts during the drain is relayed, an owned listener's is closed" {
+    inline for (.{ true, false }) |borrowed| {
+        try Fixture.inChild(.{}, struct {
+            fn scenario(fx: *Fixture) !void {
+                const w = &fx.w;
+                const holder = try armSharedListener(fx, borrowed);
+                _ = holder;
+                fx.stop.store(true, .release);
+                w.beginDrain();
+                // The accept took a connection before its cancel landed.
+                var pair: [2]i32 = undefined;
+                if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS)
+                    return error.Unexpected;
+                w.dispatch(posted(.{ .op = .accept, .idx = 0 }, pair[0], linux.IORING_CQE_F_MORE));
+                if (borrowed) {
+                    // Out of the holder's backlog, where a successor would
+                    // have found it: this run relays it as the drain allows.
+                    try std.testing.expectEqual(@as(u32, 1), w.conns.live);
+                    try std.testing.expect(descriptorOpen(pair[0]));
+                } else {
+                    try std.testing.expectEqual(@as(u32, 0), w.conns.live);
+                    try std.testing.expect(!descriptorOpen(pair[0]));
+                }
+            }
+        }.scenario);
+    }
+}
+
+test "a fatal ring stop closes a borrowed listener's reference without shutting the socket down" {
+    inline for (.{ true, false }) |borrowed| {
+        try Fixture.inChild(.{}, struct {
+            fn scenario(fx: *Fixture) !void {
+                const w = &fx.w;
+                const holder = try armSharedListener(fx, borrowed);
+                w.retainAfterRingFailure();
+                try std.testing.expectEqual(@as(sys.fd_t, -1), w.listeners[0].fd);
+                try std.testing.expectEqual(borrowed, listening(holder));
+            }
+        }.scenario);
+    }
 }

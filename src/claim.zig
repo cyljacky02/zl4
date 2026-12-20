@@ -31,6 +31,12 @@
 //!   check's socket is bound for that instant and closed before `acquire`
 //!   returns, so a refused start leaves no public socket behind.
 //! - Anything across hosts.
+//!
+//! A borrowed listener (inherit.zig) is claimed like any other: one run per
+//! transport and port, so a successor is refused while its predecessor
+//! lives. Its endpoint is exempt from the plain-bind check alone, because
+//! the run binds nothing there and the socket bound there is the one it was
+//! given; nothing joins a group by borrowing.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -77,8 +83,10 @@ pub const Claims = struct {
     /// that no socket is still bound to any of its endpoints. On any refusal
     /// every claim taken so far is released, the reason is logged naming the
     /// endpoint, and no listener has been bound. Port 0 asks the kernel for a
-    /// fresh port, so it needs no claim.
-    pub fn acquire(p: plan.Plan) Error!Claims {
+    /// fresh port, so it needs no claim. `borrowed` is the per-listener row of
+    /// inherited descriptors (`inherit.Inherited.row`, empty when none): a
+    /// listener borrowing one is not checked for a socket still bound.
+    pub fn acquire(p: plan.Plan, borrowed: []const sys.fd_t) Error!Claims {
         var eps_buf: [plan.max_endpoints]plan.Endpoint = undefined;
         const eps = p.endpoints(&eps_buf);
         var keys: [plan.max_endpoints]Key = undefined;
@@ -101,7 +109,9 @@ pub const Claims = struct {
             self.fds[self.n] = try take(k, self.n, eps);
             self.n += 1;
         }
-        for (eps) |e| {
+        for (eps, 0..) |e, i| {
+            // Endpoints are the listeners in file order, then stats.
+            if (!e.stats and i < borrowed.len and borrowed[i] >= 0) continue;
             if (e.addr.port == 0 or !stillBound(e)) continue;
             var eb: [160]u8 = undefined;
             sys.err("{s}: zl4's claim on {s} port {d} was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. No listener was bound (the check's own plain binds were closed at once) and the claims were released; start again once the port is free", .{
@@ -307,7 +317,7 @@ const Planned = struct {
     }
 
     fn acquire(self: *Planned) Error!Claims {
-        return Claims.acquire(.{ .cfg = &self.cfg });
+        return Claims.acquire(.{ .cfg = &self.cfg }, &.{});
     }
 
     fn deinit(self: *Planned) void {
@@ -406,4 +416,30 @@ test "a socket still bound without a claim refuses the start and releases the cl
         var got = try run.acquire();
         got.release();
     }
+}
+
+test "a borrowed listener is still claimed, and only its own socket is exempt from the bound check" {
+    const p = basePort() + 10;
+    var listening = try sys.Addr.parse("127.0.0.1:0");
+    listening.port = p;
+    // The holder's socket, listening where the run's listen block points.
+    const holder = try sys.makeListener(listening, .{ .stream = true, .reuseport = false });
+    defer sys.closeFd(holder);
+    var run = try Planned.init("listen tcp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}\nlisten udp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}", .{ p, p + 1 });
+    defer run.deinit();
+    // Bound there and not borrowed: refused, as before.
+    try testing.expectError(error.EndpointStillBound, run.acquire());
+    // Borrowed: claimed, and a second run is refused by the claim.
+    var held = try Claims.acquire(.{ .cfg = &run.cfg }, &.{ holder, -1 });
+    defer held.release();
+    try testing.expectEqual(@as(usize, 2), held.n);
+    try testing.expectError(error.EndpointClaimed, Claims.acquire(.{ .cfg = &run.cfg }, &.{ holder, -1 }));
+    held.release();
+    // The exemption covers the borrowing listener only: a socket still bound
+    // under the owned UDP listener refuses the start.
+    var udp_addr = listening;
+    udp_addr.port = p + 1;
+    const stray = try sys.makeListener(udp_addr, .{ .stream = false, .reuseport = true });
+    defer sys.closeFd(stray);
+    try testing.expectError(error.EndpointStillBound, Claims.acquire(.{ .cfg = &run.cfg }, &.{ holder, -1 }));
 }
