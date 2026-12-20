@@ -94,11 +94,14 @@ def require(cond, what):
         raise Precondition(what)
 
 
-def scrape():
+def scrape(health=None):
     with socket.create_connection(STATS, 1) as s:
         s.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         raw = s.makefile('rb').read().decode()
     fields = dict(re.findall(r'^zl4_(\w+(?:\{[^}]*\})?) (-?\d+)$', raw, re.M))
+    if health is not None:
+        health.update({k: int(v) for k, v in fields.items()
+                       if k.startswith(('health_last_result{', 'backend_up{'))})
     return {k: int(fields[k]) for k in LEGACY + LEDGER if k in fields}
 
 
@@ -158,8 +161,21 @@ def occupancy(rings, count):
     raise Precondition(f'expected {count} RECVs, saw {sizes}')
 
 
+def endpoint_claims(pid):
+    """Match #175 Unix endpoints to owned fds. Never ignore unknown sockets."""
+    links = set()
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            links.add(os.readlink(fd))
+        except FileNotFoundError:
+            pass
+    return {int(f[6]): f[7] for line in Path('/proc/net/unix').read_text().splitlines()[1:]
+            if len(f := line.split()) == 8 and f[7].startswith('@zl4/endpoint/')
+            and f'socket:[{f[6]}]' in links}
+
+
 def udp_sockets(pid):
-    """The proxy's sockets other than TCP, as the kernel lists them: inode ->
+    """The proxy's sockets other than TCP and endpoint claims: inode ->
     [local port, remote port] for a UDP socket (remote 0: a listener), [-1, -1]
     for a socket in no table (an unbound one, such as a datagram socket whose
     connect found no source port: /proc/net/udp lists only bound sockets)."""
@@ -178,7 +194,7 @@ def udp_sockets(pid):
             rows[int(f[9])] = [int(f[1].rsplit(':', 1)[1], 16), int(f[2].rsplit(':', 1)[1], 16)]
     tcp = {int(line.split()[9]) for name in ('/proc/net/tcp', '/proc/net/tcp6')
            for line in Path(name).read_text().splitlines()[1:]}
-    for i in inodes - rows.keys() - tcp:
+    for i in inodes - rows.keys() - tcp - endpoint_claims(pid).keys():
         rows[i] = [-1, -1]
     return rows
 
@@ -540,7 +556,12 @@ listen udp {listener}:{VIP[1]} {{
         out['full_worker'] = full
         out['global_spare'] = 2 * PER_WORKER - sum(state)
         out['initial'] = scrape()
+        out['claims'] = endpoint_claims(p.pid)
+        if wildcard:
+            require(set(out['claims'].values()) == {'@zl4/endpoint/udp/62600', '@zl4/endpoint/udp/62601',
+                                                   '@zl4/endpoint/tcp/62602'}, 'expected three endpoint claims')
         out['initial_sockets'] = stable_sockets(p.pid)
+        require(all(lp >= 0 for lp, _ in out['initial_sockets'].values()), 'unaccounted socket at setup')
         require(out['initial']['udp_sessions_active'] == sum(state) and ' is DOWN' not in log.read_text()
                 and len([v for v in out['initial_sockets'].values() if v[1] > 0]) == sum(state), 'invalid setup')
         fa = [b for b in bindings[full] if b[0] == 'A']
@@ -554,6 +575,16 @@ listen udp {listener}:{VIP[1]} {{
             checks['A'].close()
         wait_for(f'{HOST}:{BACKENDS["A"][1]} is DOWN')
         if wildcard:
+            health = out['health_down'] = {}
+            scrape(health)
+            for i, k in enumerate('AB'):
+                target = (BACKENDS if native else CHECKS)[k]
+                result = 'fail' if k == 'A' else 'pass'
+                transport = 'udp' if native else 'tcp'
+                label = f'listener="udp/{listener}:{VIP[1]}",server="{i}"'
+                metric = (f'health_last_result{{{label},transport="{transport}",'
+                          f'target="{target[0]}:{target[1]}",result="{result}"}}')
+                require(health.get(metric) == 1, f'missing probe evidence {metric}')
             for w, (client, peer) in enumerate(twins):
                 check(exchange(client, f'sibling-down:{w}', 'B', SIBLING)[1] == peer, 'peer', 'sibling moved')
         else:
@@ -702,6 +733,7 @@ listen udp {listener}:{VIP[1]} {{
         check(out['final']['udp_sessions_active'] == sum(state) - 1, 'legacy', 'wrong final session count')
         final_sockets = stable_sockets(p.pid)
         out['final_sockets'] = final_sockets
+        check(endpoint_claims(p.pid) == out['claims'], 'os', 'endpoint claims changed')
         check(len([v for v in final_sockets.values() if v[1] > 0]) == sum(state) - 1, 'os',
               'wrong final upstream socket count')
         check(not [v for v in final_sockets.values() if v[0] < 0], 'os', 'proxy holds a socket in no table')
