@@ -293,13 +293,6 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         shared.borrowed = borrowed;
     }
 
-    // --- control capacity (#171) --------------------------------------------
-    // The check slots funded cells declared, held from here to the stop:
-    // before any worker runs, so Data has not taken what is free. What
-    // cannot be held now is said, and the checker asks for it again.
-    var held_control = try control.Control.acquire(gpa, cfg);
-    defer held_control.close();
-
     // --- signals ------------------------------------------------------------
     // Before any thread exists, and before any listener is bound: a start
     // that could not be stopped again is refused here (`StopSignals`).
@@ -308,6 +301,15 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
+    // --- control capacity (#171) ---------------------------------------
+    // The check slots funded cells declared, held from here to the stop:
+    // before any worker runs, so Data has not taken what is free. What
+    // cannot be held now is said, and the checker asks for it again.
+    var held_control = control.Control.acquire(gpa, cfg) catch |e| {
+        inherited.release();
+        return e;
+    };
+    defer held_control.close();
     const cells = try listenerCells(gpa, run_plan);
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
