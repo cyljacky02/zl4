@@ -636,7 +636,9 @@ pub const Worker = struct {
         if (self.ring.fd >= 0) self.ring.deinit();
     }
 
-    fn perWorkerCap(cfg: *const config.Config) u32 {
+    /// Slots each worker maps per transport it serves: `max_conns` split
+    /// evenly, at least 16. The run plan reports the same figure.
+    pub fn perWorkerCap(cfg: *const config.Config) u32 {
         const n = if (cfg.workers == 0) sys.cpuCount() else cfg.workers;
         return @max(16, @divCeil(cfg.max_conns, n));
     }

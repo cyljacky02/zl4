@@ -42,10 +42,65 @@ pub const Health = struct {
     fall: u8 = 3,
 };
 
+/// What a cell promises when its declared limits bind. Only `best_effort`
+/// exists in this build: nothing yet enforces a per-cell limit, so the plan
+/// refuses `enforced` rather than accept a promise it cannot keep.
+pub const Guarantee = enum { best_effort, enforced };
+
+/// What happens to new work when a cell runs out. `refuse_new` is what zl4
+/// does today: a flow that finds no slot, descriptor or source port is
+/// refused and counted, and established flows carry on. `shed` and `queue`
+/// are named so that asking for them is refused, not misread.
+pub const Overload = enum { refuse_new, shed, queue };
+
+/// What happens to an established flow when its backend fails. `pinned` is
+/// what zl4 does today: health decides only new assignments, and an existing
+/// TCP relay or UDP binding keeps its backend. `move` is an unapproved
+/// migration policy (#162, #167) and is refused.
+pub const Recovery = enum { pinned, move };
+
+/// The work a cell declares it protects.
+pub const Protect = struct {
+    data: bool = false,
+    control: bool = false,
+    recovery: bool = false,
+};
+
+/// One `cell <name> { ... }` block: listeners that may interfere with each
+/// other, and what the operator asks of them. A declaration states intent;
+/// `plan.compile` decides whether it can be honoured.
+pub const Cell = struct {
+    name: []const u8 = "",
+    /// The `cell` directive's line; 0 when not parsed, or for the implicit cell.
+    line: u32 = 0,
+    /// The plan's cell for every listener without a `cell` directive.
+    implicit: bool = false,
+    guarantee: Guarantee = .best_effort,
+    overload: Overload = .refuse_new,
+    recovery: Recovery = .pinned,
+    protect: Protect = .{},
+    /// Flows the cell may hold at once; null when the cell asks for no cap.
+    max_flows: ?u32 = null,
+    /// Flows the cell asks to keep room for.
+    min_flows: u32 = 0,
+    /// A service objective: `burst` bytes delivered within `deadline_ms`.
+    deadline_ms: ?u32 = null,
+    burst: ?u64 = null,
+    /// The link's rate in bits per second as the operator declares it; null
+    /// when unknown. zl4 never measures it.
+    link_rate: ?u64 = null,
+};
+
 pub const Listener = struct {
     id: u16 = 0,
     /// The line of its `listen` directive, for messages; 0 when not parsed.
     line: u32 = 0,
+    /// The `cell` directive's name as written; empty when the block has none.
+    cell: []const u8 = "",
+    /// A second `cell` directive in the same block, which the plan refuses.
+    cell_also: []const u8 = "",
+    /// Index into `Config.cells`, set by `plan.compile`.
+    cell_index: u16 = 0,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
@@ -79,6 +134,16 @@ pub const Listener = struct {
     transparent: bool = false,
 
     health: Health = .{},
+
+    /// Identity shared by the plan, cell and health reports. Port zero
+    /// requests a separate ephemeral port per bind, so identify that
+    /// directive by its one-based position, not a made-up bound port.
+    pub fn label(self: *const Listener, buf: *[64]u8) []const u8 {
+        const addr = self.addr.str(buf);
+        if (self.addr.port != 0) return addr;
+        const suffix = std.mem.print(buf[addr.len..], "#{d}", .{self.id + 1}) catch unreachable;
+        return buf[0 .. addr.len + suffix.len];
+    }
 
     pub fn totalWeight(self: *const Listener) u32 {
         var t: u32 = 0;
@@ -155,6 +220,10 @@ pub const Config = struct {
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
     stats: ?Addr = null,
+    /// The `cell` blocks as written, then, after `plan.compile`, the run's
+    /// cells: each declared one, and the implicit `default` when a listener
+    /// names none.
+    cells: []Cell = &.{},
     listeners: []Listener = &.{},
     /// Flat view of every server across every listener (health checker input).
     servers: []Server = &.{},
@@ -302,10 +371,24 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
     var servers = try alloc.alloc(Server, MAX_SERVERS);
     var nservers: usize = 0;
     var gid: u16 = 0;
+    var cells = try alloc.alloc(Cell, MAX_LISTENERS);
+    var ncells: usize = 0;
 
     var lx = Lexer{ .text = text };
 
     while (lx.next()) |tok| {
+        if (std.mem.eql(u8, tok, "cell")) {
+            const cell_line = lx.line;
+            if (ncells == MAX_LISTENERS) return error.TooMany;
+            const name = try cellName(lx.next() orelse return error.BadSyntax, cell_line);
+            const open = lx.next() orelse return error.BadSyntax;
+            if (!std.mem.eql(u8, open, "{")) return error.BadSyntax;
+            var c = Cell{ .name = try alloc.dupe(u8, name), .line = cell_line };
+            try parseCellBlock(&lx, &c);
+            cells[ncells] = c;
+            ncells += 1;
+            continue;
+        }
         if (std.mem.eql(u8, tok, "listen")) {
             const listen_line = lx.line;
             if (nlisteners == MAX_LISTENERS) return error.TooMany;
@@ -397,8 +480,63 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
 
     cfg.listeners = listeners[0..nlisteners];
     cfg.servers = servers[0..nservers];
+    cfg.cells = cells[0..ncells];
+    for (cfg.listeners) |*l| {
+        if (l.cell.len > 0) l.cell = try alloc.dupe(u8, l.cell);
+        if (l.cell_also.len > 0) l.cell_also = try alloc.dupe(u8, l.cell_also);
+    }
     try validate(&cfg);
     return cfg;
+}
+
+/// A cell's name: letters, digits, `_` and `-`, at most 64 bytes, so it can
+/// stand in a log line and a metric label as written.
+fn cellName(txt: []const u8, line: u32) ParseError![]const u8 {
+    const ok = txt.len > 0 and txt.len <= 64 and for (txt) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') break false;
+    } else true;
+    if (!ok) {
+        sys.err("cell name '{s}' near line {d}: use letters, digits, '_' and '-', at most 64", .{ txt, line });
+        return error.BadValue;
+    }
+    return txt;
+}
+
+fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
+    while (lx.next()) |tok| {
+        if (std.mem.eql(u8, tok, "}")) return;
+        const val = lx.next() orelse return error.BadSyntax;
+        if (std.mem.eql(u8, tok, "protect")) {
+            // Repeated, one class each: `protect data` then `protect control`.
+            if (std.mem.eql(u8, val, "data")) {
+                c.protect.data = true;
+            } else if (std.mem.eql(u8, val, "control")) {
+                c.protect.control = true;
+            } else if (std.mem.eql(u8, val, "recovery")) {
+                c.protect.recovery = true;
+            } else return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "guarantee")) {
+            c.guarantee = std.meta.stringToEnum(Guarantee, val) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "overload")) {
+            c.overload = std.meta.stringToEnum(Overload, val) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "recovery")) {
+            c.recovery = std.meta.stringToEnum(Recovery, val) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "max_flows")) {
+            c.max_flows = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "min_flows")) {
+            c.min_flows = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "deadline")) {
+            c.deadline_ms = std.math.cast(u32, try parseDuration(val)) orelse return error.BadValue;
+        } else if (std.mem.eql(u8, tok, "burst")) {
+            c.burst = try parseSize(val);
+        } else if (std.mem.eql(u8, tok, "link_rate")) {
+            c.link_rate = if (std.mem.eql(u8, val, "unknown")) null else try parseSize(val);
+        } else {
+            sys.err("unknown directive '{s}' in cell block near line {d}", .{ tok, lx.line });
+            return error.BadSyntax;
+        }
+    }
+    return error.BadSyntax; // unterminated block
 }
 
 fn parseListenerBlock(
@@ -446,7 +584,10 @@ fn parseListenerBlock(
         }
 
         const val = lx.next() orelse return error.BadSyntax;
-        if (std.mem.eql(u8, tok, "balance")) {
+        if (std.mem.eql(u8, tok, "cell")) {
+            // Kept, not overwritten: the plan refuses a block in two cells.
+            if (l.cell.len == 0) l.cell = val else if (l.cell_also.len == 0) l.cell_also = val;
+        } else if (std.mem.eql(u8, tok, "balance")) {
             l.balance = if (std.mem.eql(u8, val, "round_robin") or std.mem.eql(u8, val, "rr"))
                 .round_robin
             else if (std.mem.eql(u8, val, "least_conn"))
@@ -658,4 +799,51 @@ test "static tracking without a poll is refused" {
     };
     cfg.deinit();
     return error.TestUnexpectedResult;
+}
+
+test "a cell block parses each request, and a listener keeps a second cell for the plan to refuse" {
+    var cfg = try parse(std.testing.allocator,
+        \\cell dns-a {
+        \\  protect data
+        \\  protect recovery
+        \\  guarantee best_effort
+        \\  overload refuse_new
+        \\  recovery pinned
+        \\  max_flows 1k
+        \\  min_flows 16
+        \\  deadline 500ms
+        \\  burst 64k
+        \\  link_rate 10m
+        \\}
+        \\cell b { link_rate unknown }
+        \\listen udp :53 { cell dns-a cell b server 10.0.0.1:1 }
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), cfg.cells.len);
+    const c = cfg.cells[0];
+    try std.testing.expectEqualStrings("dns-a", c.name);
+    try std.testing.expectEqual(@as(u32, 1), c.line);
+    try std.testing.expect(c.protect.data and c.protect.recovery and !c.protect.control);
+    try std.testing.expectEqual(@as(?u32, 1024), c.max_flows);
+    try std.testing.expectEqual(@as(u32, 16), c.min_flows);
+    try std.testing.expectEqual(@as(?u32, 500), c.deadline_ms);
+    try std.testing.expectEqual(@as(?u64, 65536), c.burst);
+    try std.testing.expectEqual(@as(?u64, 10 * 1024 * 1024), c.link_rate);
+    try std.testing.expectEqual(@as(?u64, null), cfg.cells[1].link_rate);
+    try std.testing.expectEqualStrings("dns-a", cfg.listeners[0].cell);
+    try std.testing.expectEqualStrings("b", cfg.listeners[0].cell_also);
+    for ([_][]const u8{
+        "cell a { overload maybe }\nlisten udp :53 { server 10.0.0.1:1 }",
+        "cell a { protect everything }\nlisten udp :53 { server 10.0.0.1:1 }",
+        "cell a { colour red }\nlisten udp :53 { server 10.0.0.1:1 }",
+        "cell a.b { }\nlisten udp :53 { server 10.0.0.1:1 }",
+        "cell a { max_flows 1\nlisten udp :53 { server 10.0.0.1:1 }",
+    }) |text| {
+        if (parse(std.testing.allocator, text)) |parsed| {
+            var bad = parsed;
+            bad.deinit();
+            std.debug.print("parsed:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
 }

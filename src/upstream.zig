@@ -116,9 +116,9 @@ pub const Group = struct {
     /// Every backend is DOWN and selection fails open to all of them.
     fail_open: std.atomic.Value(u8) = .init(0),
 
-    pub fn setLabel(self: *Group, proto: cfg.Proto, addr: sys.Addr) void {
+    pub fn setLabel(self: *Group, listener: *const cfg.Listener) void {
         var buf: [64]u8 = undefined;
-        const s = std.mem.print(&self.label_buf, "{s}/{s}", .{ @tagName(proto), addr.str(&buf) }) catch "";
+        const s = std.mem.print(&self.label_buf, "{s}/{s}", .{ @tagName(listener.proto), listener.label(&buf) }) catch unreachable;
         self.label_len = @intCast(s.len);
     }
 

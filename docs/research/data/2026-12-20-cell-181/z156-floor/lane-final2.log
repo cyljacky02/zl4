@@ -1,0 +1,106 @@
+run=/home/bread.guest/z167-lab/181-final-749ecd8-1797763555-149447
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Sun Dec 20 18:45:55 CST 2026
+3c48ed96b8c78437f047b4dc98477892f0c1825ec14300e90af434d345eef375  /home/bread.guest/z167-lab/181-final2-tree.tgz
+lock acquired Sun Dec 20 18:46:07 CST 2026
+fmt exit=0
+build exit=0
+a3a6feac4e118c91fe411d5a475d8631e2360b590a45f92b7282a5635d27b104  /home/bread.guest/z167-lab/181-final-749ecd8-1797763555-149447/out/bin/zl4
+zl4 1.0.0-beta.1 (749ecd8) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== -t compatibility Sun Dec 20 18:47:01 CST 2026
+conf zl4.conf.example exit=0
+conf bench/conf/nginx-threeway.conf exit=2
+conf bench/conf/nginx.conf exit=2
+conf bench/conf/zl4-bundle.conf exit=0
+conf bench/conf/zl4-lean.conf exit=0
+conf bench/conf/zl4-mem.conf exit=0
+conf bench/conf/zl4-scale.conf exit=0
+conf bench/conf/zl4-tail.conf exit=0
+conf bench/conf/zl4-v6.conf exit=0
+conf bench/conf/zl4-zc.conf exit=0
+conf bench/conf/zl4.conf exit=0
+== wire cells Sun Dec 20 18:47:01 CST 2026
+cells_serve            pass   
+default_cell           pass   
+deadline_impossible    pass   
+dup_cell               pass   
+empty_cell             pass   
+guarantee_enforced     pass   
+min_over_max           pass   
+minima_over_capacity   pass   
+overload_unapproved    pass   
+recovery_move          pass   
+reserved_default       pass   
+two_cells              pass   
+undefined_cell         pass   
+deadline_declared      pass   
+deadline_unknown       pass   
+receipts_slots         pass   
+receipts_nofile        pass   
+receipts_ports         pass   
+wire exit=0
+== regression: #174 plan wire Sun Dec 20 18:47:15 CST 2026
+dual_tcp               pass   
+dual_udp               pass   
+dup_tcp                pass   
+dup_udp                pass   
+mapped_tcp             pass   
+scope_v6_tcp           pass   
+stats_tcp              pass   
+steer_affinity_off     pass   
+steer_too_many         pass   
+steer_udp_only         pass   
+udp_proxy_protocol     pass   
+wild6_tcp              pass   
+wild_tcp               pass   
+wild_udp               pass   
+cross_proto            pass   
+disjoint_tcp           pass   
+disjoint_v6            pass   
+mapped_disjoint        pass   
+other_port             pass   
+stats_other_port       pass   
+steer_ok               pass   
+plan_only              pass   
+optional_kernel        pass   
+deadline               pass   
+deadline_default       pass   
+health_rise            pass   
+health_rise_default    pass   
+rr_weights             pass   
+plan wire exit=0
+== regression: #175 endpoint claim Sun Dec 20 18:47:47 CST 2026
+alias_mapped               pass   
+alias_scoped6              pass   
+alias_specific_over_wild   pass   
+alias_wild4                pass   
+alias_wild6                pass   
+conservative_other_addr    pass   
+same_port_udp              pass   
+same_port_tcp              pass   
+stats_port                 pass   
+final_claim_fails          pass   
+other_port                 pass   
+cross_proto                pass   
+simultaneous               pass   
+withdrawal                 pass   
+residual_socket            pass   
+limit_after_start          pass   
+claim wire exit=0
+== full unit suite Sun Dec 20 18:48:06 CST 2026
+unit exit=0
++- run test test-zc-slots-4-slot-mask w
++- run test test-zc-slots-8-evidence-256 w
++- run test test-zc-slots-4-evidence-0 w
++- run test test-zc-slots-4-evidence-256 w
++- run test test-zc-slots-8-slot-mask w
++- run test test-zc-slots-8-evidence-0 w
+Build Summary: 35/35 steps succeeded; 1321/1419 tests passed (98 skipped)
++- run test test-zc-slots-4-evidence-0 173 pass, 24 skip (197 total) 2s MaxRSS:18M
++- run test test-zc-slots-4-evidence-256 198 pass, 2 skip (200 total) 2s MaxRSS:20M
++- run test test-zc-slots-4-slot-mask 174 pass, 23 skip (197 total) 2s MaxRSS:18M
++- run test test-zc-slots-8-evidence-0 173 pass, 24 skip (197 total) 2s MaxRSS:18M
++- run test test-zc-slots-8-evidence-256 198 pass, 2 skip (200 total) 2s MaxRSS:20M
++- run test test-zc-slots-8-slot-mask 174 pass, 23 skip (197 total) 2s MaxRSS:18M
+done Sun Dec 20 18:50:44 CST 2026

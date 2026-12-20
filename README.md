@@ -106,6 +106,86 @@ The portable evidence roots (recorder, request evidence, payload, manifest, anal
 are not in that step. `zig build test-evidence` builds and runs them on any host, and
 adding `--watch` repeats that on each save.
 
+### Cells and resource receipts
+
+A **cell** groups listeners the operator allows to interfere with each other,
+and says what they ask for. A listener joins one with a `cell <name>`
+directive:
+
+```
+cell dns {
+    protect    data           # data | control | recovery; repeat for more
+    max_flows  4096           # a cap the cell asks for
+    min_flows  256            # room the cell asks to keep
+    guarantee  best_effort    # the only guarantee this build has
+    overload   refuse_new     # the only overload outcome this build has
+    recovery   pinned         # the only recovery policy this build has
+    deadline   500ms          # objective: `burst` bytes within `deadline`
+    burst      64k
+    link_rate  unknown        # bits/s as you declare it; zl4 never measures it
+}
+listen udp 192.0.2.10:53 { cell dns  server 10.0.0.9:53 }
+```
+
+**A configuration without `cell` keeps its meaning.** Every listener that
+names no cell is in the implicit cell `default`: best effort,
+`overload refuse_new`, `recovery pinned`, protecting nothing. That is what
+zl4 did before cells existed. A new flow that finds no slot, descriptor or
+source port is refused and counted, and established flows carry on. Health
+checks choose only new assignments: an established TCP relay or UDP binding
+keeps its backend. No overload or migration policy is selected for you.
+
+**Declared is not enforced.** This build reserves nothing per cell. Every
+cell shares each worker's connection and session slots, relay buffers and
+submission queue. They also share the process's descriptors and the network
+namespace's automatic source ports. `-t` and a start say so on a
+`contention:` line. The plan refuses what it cannot keep, or what contradicts
+itself, with exit status 2 before any bind. It refuses:
+
+- a listener naming two cells or an undeclared one, a cell declared twice,
+  a cell with no listener, and a cell named `default`
+- `min_flows` above the cell's own `max_flows`
+- minima that add up to more than `max_conns`
+- `guarantee enforced`, `overload shed` or `queue`, and `recovery move`
+- a `burst` without a `deadline`
+- a `burst` that the declared `link_rate` cannot carry within the deadline.
+  At 1024k bit/s, 500 ms carries 65,536 bytes.
+
+The plan accepts the rest as requests, and labels each objective by what
+backs it. `status=unverified` means the link rate is unknown.
+`status=declared` means the operator stated the rate and zl4 did not measure
+it. Neither is a bound zl4 verified. Only the `enforced by zl4` line lists
+verified bounds, such as slots per worker and whole datagrams.
+
+Each listener's line names its effective cell (`cell=dns`). The stats
+endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.
+The listener label retains the numeric `%scope` where Linux binds an IPv6
+address to an interface. Port zero asks for a fresh port per bind; `:0#2`
+identifies the second `listen` directive, not a port assigned by the kernel.
+The health series use the same listener identity prefixed with `tcp/` or `udp/`.
+
+The resources are reported on three lines, kept separate:
+
+- `resources requested:` is what the file asks for. `max_conns` is a limit,
+  not an entitlement.
+- `resources estimated:` is what that means per worker: `max_conns` split
+  evenly, at least 16 slots per worker for each transport served. The
+  kernel's hash picks each flow's worker, so one worker can refuse a flow
+  while another has room. `descriptors_needed` counts full relay slots alone.
+  `stats_listener` and `probe_targets` describe configured auxiliary demand,
+  not open sockets or a reservation.
+- `resources acquired:` comes from a start only; `-t` says `none`. It reports
+  the running workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
+  the descriptors open and free, and the namespace's automatic port range.
+  The descriptor snapshot precedes the stats listener and health probes.
+  If `/proc/self/fd` cannot be read, both counts are `unknown` and
+  `descriptor_ceiling=limit_only`: only `RLIMIT_NOFILE` constrains the
+  descriptor part of the calculation. The figures `tcp_relays_at_most`
+  (two descriptors each) and `udp_sessions_at_most` (one descriptor and one
+  source port each) are separate ceilings, not simultaneously available
+  capacity. A warning follows when one is below the number of slots.
+  Other programs can still take source ports, so none is reserved.
+
 ---
 
 ## Architecture
