@@ -406,11 +406,10 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         // the old receive's cancel and the old socket's close, and the
         // triggering datagram's send. The worker is the only issuer, and
         // nothing between here and that send dispatches or reserves. The
-        // return receive must be armed, not parked: with every buffer held
-        // in userspace it would wait for a flush (`armUpstreamRecv`), and a
-        // first assignment may, but a replacement is not a usable return
-        // path until it is armed.
-        if (w.br.available() == 0) {
+        // return receive must be armed, not parked. Even with credit it
+        // would queue behind older waiters (#183). A first assignment may
+        // wait; a replacement is not usable until its receive is armed.
+        if (!w.canArmNewReceive()) {
             w.stats.buf_exhausted.inc();
             return refuse(w, moving, .buffers);
         }
