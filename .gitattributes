@@ -101,3 +101,11 @@ docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suites.out -whitespa
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/merged.out -whitespace
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/suite-debug.log -whitespace
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/suite-release.log -whitespace
+# #189 drain-wake follow-up receipts: verbatim session transcripts, #190 summaries
+# and zig build test logs (padded columns, trailing blank line).
+docs/research/data/2026-12-21-issue189-drain-wake/z149-next/sessionB.out -whitespace
+docs/research/data/2026-12-21-issue189-drain-wake/z149-next/suite-fix-debug.log -whitespace
+docs/research/data/2026-12-21-issue189-drain-wake/z149-next/suite-fix-release.log -whitespace
+docs/research/data/2026-12-21-issue189-drain-wake/z149-next/w190-fix.out -whitespace
+docs/research/data/2026-12-21-issue189-drain-wake/z156-floor/session.out -whitespace
+docs/research/data/2026-12-21-issue189-drain-wake/z156-floor/w190-fix.out -whitespace

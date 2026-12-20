@@ -96,7 +96,7 @@ Guest scratch (kept): z149-next `~/z167-lab/189u-1797784048-375601`, z156-floor 
 
 ## Not shown, gaps
 
-- A cancel that the ring **refuses** during the drain is still asked for again only at the next tick. With a tick longer than the grace, a forced close whose cancels are refused can still reach the give-up. That case is not exercised (#189's `window` uses `tick 20ms`) and is not fixed here.
+- A cancel that the ring **refuses** during the drain is still asked for again only at the next tick. With a tick longer than the grace, a forced close whose cancels are refused can still reach the give-up. That case is not exercised (#189's `window` uses `tick 20ms`) and is not fixed here. *(Fixed afterwards: [`2026-12-21-issue189-drain-wake`](../2026-12-21-issue189-drain-wake/README.md), with the `window_long` wire case.)*
 - The give-up bound is still worker-local. A worker blocked inside a system call never reaches it (#191).
 - The replacement is a plain listener, not a zl4 successor. Health/metrics threads and an active (non-idle) stream at the stop are not exercised.
 - Two arm64 guests, one worker. This is not release qualification.

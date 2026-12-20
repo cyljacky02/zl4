@@ -1,0 +1,102 @@
+== session 2026-12-21T01:53:12+08:00 kernel 6.12.115+deb13.1-cloud-arm64 boot 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b free 1554204KiB mem_avail 2516224KiB zig 0.17.0
+== 2026-12-21T01:53:12+08:00 step unit:fix:zl4-189f-b49a2ae.tar.gz:drain deadline already passed|lap delayed across the drain deadline|passed drain deadline with nothing|drain cancel the ring refused|IORING_FEAT_EXT_ARG|held relay is closed on the lap|wait ends at its drain deadline|listener and wake cancel refused during drain|tick refused while it is being retired|withheld past the drain bound|recv_bundle is decided
+unit rc=0
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+OK
+2/11 worker.test.a tick refused while it is being retired is waited out, not asked for again...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+[warn ] worker 0: submission queue exhausted
+OK
+3/11 worker.test.a final completion withheld past the drain bound is given up on, not released...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels, deadlines and credit turns 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+OK
+4/11 worker.test.a held relay is closed on the lap that reaches the drain deadline, not at a later tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+5/11 worker.test.a draining worker's wait ends at its drain deadline, not at a longer tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+6/11 worker.test.a drain deadline already passed when a draining worker waits takes the next lap at once...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+7/11 worker.test.a lap delayed across the drain deadline takes the next lap at once...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+8/11 worker.test.a passed drain deadline with nothing left to close does not shorten the wait...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+9/11 worker.test.a drain cancel the ring refused is asked for again on the next lap, not at a longer tick...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+10/11 kernel.test.recv_bundle is decided by the bundle bit a worker ring reports...[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+OK
+11/11 kernel.test.a kernel whose rings lack IORING_FEAT_EXT_ARG is refused as below the floor, whatever the configuration...[error] kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_EXT_ARG (Linux 5.11), which zl4 always uses; the supported floor is 6.12
+OK
+All 11 tests passed.
+== 2026-12-21T01:53:25+08:00 step build:red:zl4-189f-634b628.tar.gz:634b628
+build rc=0
+99d2d68a18330a24aa6238f73fb8a1b8df87e30de80465620948e2f753e9a6e9  /home/bread.guest/z167-lab/189f-1797789191-54629/red/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (634b628) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== 2026-12-21T01:54:21+08:00 step build:fix:zl4-189f-b49a2ae.tar.gz:b49a2ae
+build rc=0
+2760d51ecec7d48c53890b7bb5150d1cbb591183352a0d3bacd0097f53b89cfc  /home/bread.guest/z167-lab/189f-1797789191-54629/fix/zig-out/bin/zl4
+zl4 1.0.0-beta.1 (b49a2ae) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== 2026-12-21T01:54:35+08:00 step wire:red:window_long:1:red
+wire rc=1
+{'identity': {'binary_sha256': '99d2d68a18330a24aa6238f73fb8a1b8df87e30de80465620948e2f753e9a6e9', 'version': 'zl4 1.0.0-beta.1 (634b628) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3', 'uname': 'Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64', 'boot_id': '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b', 'netns': 'net:[4026532345]', 'uid': 501}}
+{'scanner_controls_ok': True}
+window_long 0 end= failstop ok= False exit= 1 took= 2309.3 peer= None None repl= None fs= ['retaining worker memory', 'WorkerUnsettled'] sqref= 3 sup= {'passed': 7, 'refused': 22, 'delayed': 0, 'after_switch': 25} pre= None at= 0.51
+{'summary': {'violations': 1, 'precondition_failures': 0}}
+== 2026-12-21T01:54:37+08:00 step wire:fix:held,held_early,held_closed,window_long,idle,window,refuse,withhold:2:green
+wire rc=0
+{'identity': {'binary_sha256': '2760d51ecec7d48c53890b7bb5150d1cbb591183352a0d3bacd0097f53b89cfc', 'version': 'zl4 1.0.0-beta.1 (b49a2ae) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3', 'uname': 'Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64', 'boot_id': '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b', 'netns': 'net:[4026532406]', 'uid': 501}}
+{'scanner_controls_ok': True}
+held 0 end= clean ok= True exit= 0 took= 3010.9 peer= ['eof', 'eof'] [3010.9, 3010.8] repl= True fs= [] sqref= 0 sup= None pre= None at= 3.502
+held_early 0 end= clean ok= True exit= 0 took= 3002.4 peer= ['eof', 'eof'] [3002.0, 3001.9] repl= True fs= [] sqref= 0 sup= None pre= None at= 0.502
+held_closed 0 end= clean ok= True exit= 0 took= 1.1 peer= [] [] repl= True fs= [] sqref= 0 sup= None pre= None at= 3.5
+window_long 0 end= clean ok= True exit= 0 took= 105.5 peer= None None repl= None fs= [] sqref= 48 sup= {'passed': 9, 'refused': 65, 'delayed': 0, 'after_switch': 70} pre= None at= 0.51
+idle 0 end= clean ok= True exit= 0 took= 0.3 peer= None None repl= None fs= [] sqref= 0 sup= None pre= None at= None
+window 0 end= clean ok= True exit= 0 took= 101.6 peer= None None repl= None fs= [] sqref= 60 sup= {'passed': 13, 'refused': 81, 'delayed': 0, 'after_switch': 86} pre= None at= None
+refuse 0 end= clean ok= True exit= 0 took= 1.5 peer= None None repl= None fs= [] sqref= 6 sup= {'passed': 14, 'refused': 7, 'delayed': 0, 'after_switch': 12} pre= None at= None
+withhold 0 end= failstop ok= True exit= 1 took= 368.4 peer= None None repl= None fs= ['ring unusable', 'WorkerRingUnusable'] sqref= 0 sup= {'passed': 8, 'refused': 67, 'delayed': 0, 'after_switch': 67} pre= None at= None
+held 1 end= clean ok= True exit= 0 took= 3010.1 peer= ['eof', 'eof'] [3009.9, 3009.8] repl= True fs= [] sqref= 0 sup= None pre= None at= 3.507
+held_early 1 end= clean ok= True exit= 0 took= 3002.1 peer= ['eof', 'eof'] [3001.9, 3001.8] repl= True fs= [] sqref= 0 sup= None pre= None at= 0.508
+held_closed 1 end= clean ok= True exit= 0 took= 0.4 peer= [] [] repl= True fs= [] sqref= 0 sup= None pre= None at= 3.504
+window_long 1 end= clean ok= True exit= 0 took= 103.5 peer= None None repl= None fs= [] sqref= 54 sup= {'passed': 9, 'refused': 73, 'delayed': 0, 'after_switch': 78} pre= None at= 0.507
+idle 1 end= clean ok= True exit= 0 took= 0.4 peer= None None repl= None fs= [] sqref= 0 sup= None pre= None at= None
+window 1 end= clean ok= True exit= 0 took= 102.3 peer= None None repl= None fs= [] sqref= 60 sup= {'passed': 14, 'refused': 81, 'delayed': 0, 'after_switch': 86} pre= None at= None
+refuse 1 end= clean ok= True exit= 0 took= 1.7 peer= None None repl= None fs= [] sqref= 6 sup= {'passed': 14, 'refused': 7, 'delayed': 0, 'after_switch': 12} pre= None at= None
+withhold 1 end= failstop ok= True exit= 1 took= 354.6 peer= None None repl= None fs= ['ring unusable', 'WorkerRingUnusable'] sqref= 0 sup= {'passed': 8, 'refused': 67, 'delayed': 0, 'after_switch': 67} pre= None at= None
+{'summary': {'violations': 0, 'precondition_failures': 0}}
+== 2026-12-21T01:55:08+08:00 step w190:fix
+w190 rc=0
+borrow_mptcp           pass  
+borrow_v6only          pass  
+borrow_dual            pass  
+borrow_v6_bound        pass  
+inherit_control        pass  
+own_stray              pass  
+own_withdraw           pass  
+borrow_idle            pass  
+borrow_active          pass  
+borrow_refused         pass  
+borrow_fatal           pass  
+borrow_claimed         pass  
+borrow_late_failure    pass  
+borrow_mismatch        pass  
+borrow_udp             pass  
+borrow_unreadable_so_type pass  
+borrow_unreadable_so_domain pass  
+borrow_unreadable_so_protocol pass  
+borrow_unreadable_so_acceptconn pass  
+borrow_unreadable_ipv6_v6only pass  
+borrow_unreadable_tcp_nodelay pass  
+== end 2026-12-21T01:55:14+08:00 rc_all=0 free 1432364KiB

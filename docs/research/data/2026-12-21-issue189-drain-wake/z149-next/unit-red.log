@@ -1,0 +1,46 @@
+1/11 worker.test.a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+OK
+2/11 worker.test.a tick refused while it is being retired is waited out, not asked for again...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+[warn ] worker 0: submission queue exhausted
+OK
+3/11 worker.test.a final completion withheld past the drain bound is given up on, not released...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels, deadlines and credit turns 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+OK
+4/11 worker.test.a held relay is closed on the lap that reaches the drain deadline, not at a later tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+5/11 worker.test.a draining worker's wait ends at its drain deadline, not at a longer tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+6/11 worker.test.a drain deadline already passed when a draining worker waits takes the next lap at once...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+worker submission child: TestUnexpectedResult
+expected 0, found 1
+FAIL (TestExpectedEqual)
+7/11 worker.test.a lap delayed across the drain deadline takes the next lap at once...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[error] worker 0: operations still in flight 2010 ms past drain_timeout (connections 1, sessions 0, cancels, deadlines and credit turns 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+expected .busy, found .abandoned
+worker submission child: TestExpectedEqual
+expected 0, found 1
+FAIL (TestExpectedEqual)
+8/11 worker.test.a passed drain deadline with nothing left to close does not shorten the wait...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+9/11 worker.test.a drain cancel the ring refused is asked for again on the next lap, not at a longer tick...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+worker submission child: TestUnexpectedResult
+expected 0, found 1
+FAIL (TestExpectedEqual)
+10/11 kernel.test.recv_bundle is decided by the bundle bit a worker ring reports...[error] recv_bundle is on, but kernel 6.18.68-061868-generic lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+OK
+11/11 kernel.test.a kernel whose rings lack IORING_FEAT_EXT_ARG is refused as below the floor, whatever the configuration...expected error.KernelTooOld, found null
+FAIL (TestExpectedEqual)
+7 passed; 0 skipped; 4 failed.
+error: the following test command failed with exit code 1:
+.zig-cache/o/85851eda16756b33f74735ce8b500d9b/root --seed=0x6f26399c
