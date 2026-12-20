@@ -64,6 +64,7 @@ Cases:
   borrow_v6only        [::] must cover IPv4 too; refusal preserves a queued client
   borrow_dual          [::] serves both families through the same inherited socket
   borrow_v6_bound      [::1] needs only IPv6 coverage
+  borrow_mptcp         a listening INET stream is not necessarily TCP
 """
 import argparse
 import ctypes
@@ -828,11 +829,15 @@ def borrow_failed_start(exe, root, variant):
         h.close()
 
 
-def borrow_coverage(exe, root, addr, only):
+def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TCP):
     """Queue a request *before* launch. A refused run must not consume it."""
     obs, checks, pre = {}, {}, {}
-    refused = addr == '::' and only
-    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as h:
+    reason = None
+    if addr == '::' and only:
+        reason = 'IPV6_V6ONLY'
+    if protocol != socket.IPPROTO_TCP:
+        reason = 'SO_PROTOCOL'
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM, protocol) as h:
         h.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, only)
         h.bind((addr, P))
         h.listen(8)
@@ -840,11 +845,13 @@ def borrow_coverage(exe, root, addr, only):
 
         def options():
             return dict(accepting=accepting(h), inode=inode_of(h),
+                        protocol=h.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL),
                         v6only=h.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY),
                         nodelay=h.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
 
         obs['before'] = options()
-        pre['configured_holder'] = obs['before']['v6only'] == only and obs['before']['nodelay'] == 0
+        pre['configured_holder'] = (obs['before']['v6only'] == only and obs['before']['nodelay'] == 0
+                                    and obs['before']['protocol'] == protocol)
         if only:
             obs['v4_before'] = exchange(P, 'probe')
             pre['ipv6_only'] = obs['v4_before'] == 'refused'
@@ -853,12 +860,13 @@ def borrow_coverage(exe, root, addr, only):
         text += f'listen tcp [{addr}]:{P} {{\n  nodelay off\n  server {L4}:{B_PORT}\n}}\n'
         with socket.create_connection(('::1', P), timeout=1) as queued:
             queued.sendall(b'queued\n')
+            queued.shutdown(socket.SHUT_WR)
             run = Zl4(exe, root, 'candidate', text, inherit=h.fileno())
             try:
-                if refused:
+                if reason:
                     obs['exit'] = run.wait(2)
                     obs['errors'] = run.errors()
-                    checks['named_refusal'] = obs['exit'] == 2 and 'IPV6_V6ONLY' in '\n'.join(obs['errors'])
+                    checks['named_refusal'] = obs['exit'] == 2 and reason in '\n'.join(obs['errors'])
                     obs['other'] = exchange(P2, 'other')
                     checks['no_other_service'] = obs['other'] == 'refused'
                     if obs['exit'] is not None:
@@ -875,7 +883,8 @@ def borrow_coverage(exe, root, addr, only):
                     obs['exit'] = run.stop()
                     checks['clean_stop'] = obs['exit'] == 0
                 obs['tags'] = list(backend.tags)
-                checks['exact_recipient'] = obs['tags'] == ([] if refused else ['queued'] if only else ['queued', 'v4'])
+                expected = ['queued'] if only else ['queued', 'v4']
+                checks['exact_recipient'] = obs['tags'] == ([] if reason else expected)
                 obs['after'] = options()
                 checks['intact'] = obs['before'] == obs['after'] and obs['after']['accepting'] == 1
                 return obs, checks, pre
@@ -884,8 +893,9 @@ def borrow_coverage(exe, root, addr, only):
 
 
 CASES = {
-    'borrow_v6only': lambda e, r: borrow_coverage(e, r, '::', True),
-    'borrow_dual': lambda e, r: borrow_coverage(e, r, '::', False),
+    'borrow_mptcp': lambda e, r: borrow_coverage(e, r, protocol=socket.IPPROTO_MPTCP),
+    'borrow_v6only': lambda e, r: borrow_coverage(e, r, only=True),
+    'borrow_dual': borrow_coverage,
     'borrow_v6_bound': lambda e, r: borrow_coverage(e, r, '::1', True),
     'inherit_control': case_inherit_control,
     'own_stray': case_own_stray,

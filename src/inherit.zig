@@ -168,12 +168,16 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
     };
     var ab: [64]u8 = undefined;
     const where = local.str(&ab);
-    if (stype == linux.SOCK.DGRAM) {
+    const protocol = getInt(fd, sys.SOL_SOCKET, linux.SO.PROTOCOL) orelse {
+        sys.err("inherited descriptor {d} ({s}): cannot read SO_PROTOCOL", .{ fd, where });
+        return null;
+    };
+    if (stype == linux.SOCK.DGRAM and protocol == linux.IPPROTO.UDP) {
         sys.err("inherited descriptor {d} is a UDP socket ({s}): zl4 borrows TCP listeners only. A successor handed a UDP socket would receive datagrams of flows it never saw while the replies owed to them were lost; restart a UDP listener by letting its run stop and the next bind it", .{ fd, where });
         return null;
     }
-    if (stype != linux.SOCK.STREAM) {
-        sys.err("inherited descriptor {d} ({s}) is neither a TCP nor a UDP socket", .{ fd, where });
+    if (stype != linux.SOCK.STREAM or protocol != sys.IPPROTO_TCP) {
+        sys.err("inherited descriptor {d} ({s}) has SO_TYPE {d}, SO_PROTOCOL {d}: zl4 borrows TCP listeners only", .{ fd, where, stype, protocol });
         return null;
     }
     if ((getInt(fd, sys.SOL_SOCKET, linux.SO.ACCEPTCONN) orelse 0) != 1) {
