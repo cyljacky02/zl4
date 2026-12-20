@@ -306,6 +306,14 @@ The same `05ae888`, other suites, same boots:
 | #182 lane / regress | exit 0 / exit 0 | exit 0 / exit 0 | `budget-lane.txt`, `budget-regress.txt` |
 | #175 endpoint_claim, #176 staged_start, #174 plan_wire, #181 cell_wire, #190 listener_withdrawal | 16, 6, 28, 28, 21 pass | the same | `ownership/*/171-own-startup-*` (`startup-suites.sh`) |
 
+After merging local integration `00d61a1` (#184 tests and records; no
+`src/` change) as `204220f`, the branch was retested on both guests
+(`ownership/*/171-own-post-*`): isolated unit (same counts), mixed/wait
+4/4, the four new rows 4/4 (`stats-emfile` 0.00 s CPU, answered 42 / 86 ms
+after release), `control_capacity` 14/14 and #170 turns 11/11. The adapter
+diff applies to `204220f` and gives `bbd5bcd`'s `src/` and its
+`test/wire` plus #184's new files.
+
 The startup suites ran on the `05ae888` and `80f1eb6` binaries alike (the
 final tree's drivers, one lock hold): both pass every row, so moving the
 stats bind and the slot acquisition after staging changed no outcome those

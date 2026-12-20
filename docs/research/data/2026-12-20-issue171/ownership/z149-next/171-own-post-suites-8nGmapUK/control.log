@@ -1,0 +1,14 @@
+PASS saturate:AB:small:funded
+PASS saturate:AB:small:unfunded
+PASS shortfall:AB:small:funded
+PASS saturate:BA:small:funded
+PASS saturate:BA:small:unfunded
+PASS shortfall:BA:small:funded
+PASS saturate:AB:actual:funded
+PASS saturate:AB:actual:unfunded
+PASS shortfall:AB:actual:funded
+PASS saturate:BA:actual:funded
+PASS saturate:BA:actual:unfunded
+PASS shortfall:BA:actual:funded
+PASS saturate:AB:small:enforced
+PASS saturate:BA:actual:enforced

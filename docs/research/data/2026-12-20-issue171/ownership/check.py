@@ -22,7 +22,7 @@ problems = []
 
 
 def one(pattern):
-    got = sorted(glob.glob(pattern))
+    got = sorted(g for g in glob.glob(pattern) if 'post-suites' in pattern or '-post-suites-' not in g)
     if len(got) != 1:
         problems.append(f'{pattern}: {len(got)} matches, expected 1')
         return None
@@ -59,6 +59,8 @@ for vm in BOOTS:
         ('red4', '9806fff', MIXED + NEW, {**{r: 0 for r in MIXED}, **{r: 1 for r in NEW}}),
         ('red5', '80f1eb6', MIXED + NEW, {**{r: 0 for r in MIXED}, **{r: 1 for r in NEW}}),
         ('final5', '05ae888', ['unit'] + MIXED + NEW, {r: 0 for r in ['unit'] + MIXED + NEW}),
+        # After merging integration 00d61a1 (#184, no src change): 204220f.
+        ('post', '204220f', ['unit'] + MIXED + NEW, {r: 0 for r in ['unit'] + MIXED + NEW}),
     ):
         d = one(f'{HERE}/{vm}/171-own-{label}-*')
         if not d:
@@ -77,12 +79,12 @@ for vm in BOOTS:
                 print(f'  {label} stats-emfile cpu_s={cpu} window_s={row["window_s"]} answer_after_release_ms={row["answer_after_release_ms"]} stop_ms={row["stop_ms"]}')
             else:
                 print(f'  {label} {r}: held_at_start={row.get("held_at_start")} listener_pids={row.get("listener_pids")} stats_pids={row.get("stats_pids")} exit={row.get("exit")}')
-        if label == 'final5':
+        if label in ('final5', 'post'):
             u = open(os.path.join(d, 'unit.log')).read()
             m = re.search(r'Build Summary: (\d+)/(\d+) steps succeeded; (\d+)/(\d+) tests passed \((\d+) skipped\)', u)
             # The same counts as 82aa1d7 on each kernel (*/171-final-*/unit-tests.txt).
             exp_unit = ('35', '35', '1627', '1719', '92') if vm == 'z149-next' else ('35', '35', '1621', '1719', '98')
-            want(f'{vm} final5 unit summary', m and m.groups(), exp_unit)
+            want(f'{vm} {label} unit summary', m and m.groups(), exp_unit)
 
     # Startup and stats-bearing suites of earlier slices, final and baseline binaries.
     d = one(f'{HERE}/{vm}/171-own-startup-*')
@@ -116,6 +118,14 @@ for vm in BOOTS:
         want(f'{vm} 05ae888 #182 lane / regress',
              ('budget lane exit 0' in open(os.path.join(d, 'budget-lane.txt')).read(),
               'budget regress exit 0' in open(os.path.join(d, 'budget-regress.txt')).read()), (True, True))
+
+    d = one(f'{HERE}/{vm}/171-own-post-suites-*')
+    if d:
+        boot(d, vm, '204220f')
+        want(f'{vm} 204220f control / turns exit', status(d), {'control': 0, 'turns': 0})
+        for s_, n in (('control', 14), ('turns', 11)):
+            text = open(os.path.join(d, f'{s_}.log')).read()
+            want(f'{vm} 204220f {s_} PASS/FAIL', (len(re.findall(r'^PASS ', text, re.M)), len(re.findall(r'^FAIL ', text, re.M))), (n, 0))
 
     # The lab adapter rebased onto 05ae888 (bbd5bcd).
     d = one(f'{HERE}/{vm}/171-own-lr-adapter-*')
