@@ -1,6 +1,6 @@
 # #189: a stopping worker retires its control operations
 
-Process / Wire record for [#189](https://github.com/cyljacky02/zl4/issues/189) (child of #167; addresses #142 and the control-progress part of #155). Driver: [`tests/wire/retire.py`](../../../../tests/wire/retire.py), run through [`tests/wire/ns.sh`](../../../../tests/wire/ns.sh). `python3 summarise.py` recounts every row here; it is a consistency check of the record, not a rerun.
+Process / Wire record for [#189](https://github.com/cyljacky02/zl4/issues/189) (child of #167; addresses #142 and the control-progress part of #155). Driver: [`test/wire/control_retirement.py`](../../../../test/wire/control_retirement.py), run through [`test/wire/control_retirement.sh`](../../../../test/wire/control_retirement.sh) (named `tests/wire/retire.py` and `ns.sh` when these rows were taken; the hashes below are of those files). `python3 summarise.py` recounts every row here; it is a consistency check of the record, not a rerun.
 
 ## What is observed, and by whom
 

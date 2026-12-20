@@ -1,7 +1,7 @@
 """Process / Wire: a stopping worker retires its control operations (#189).
 
 Runs the real zl4 binary, unprivileged, in a private loopback-only network
-namespace (see ns.sh). Every case is one fresh process. A seccomp user
+namespace (see control_retirement.sh). Every case is one fresh process. A seccomp user
 notification supervisor sits between zl4 and the kernel on io_uring_enter
 only: it lets every enter through until the case switches it, just before
 SIGTERM, to refuse or delay enters. That is an external process control, not
@@ -435,7 +435,7 @@ def main():
     ap.add_argument('--rounds', type=int, default=5)
     args = ap.parse_args()
     if os.getuid() == 0 or [n for _, n in socket.if_nameindex()] != ['lo']:
-        raise SystemExit('run unprivileged in a private loopback-only namespace (ns.sh)')
+        raise SystemExit('run unprivileged in a private loopback-only namespace (control_retirement.sh)')
     ident = identity(os.path.abspath(args.binary))
     print(json.dumps({'identity': ident}), flush=True)
     controls = scanner_controls(UDP_BASE + 999)
