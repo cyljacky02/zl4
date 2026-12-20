@@ -1,0 +1,64 @@
+390803 23:43:56.400036 close(3)         = 0
+390803 23:43:56.400480 close(3)         = 0
+390803 23:43:56.400978 close(3)         = 0
+390803 23:43:56.401593 close(3)         = 0
+390803 23:43:56.402110 close(3)         = 0
+390803 23:43:56.402305 close(3)         = 0
+390803 23:43:56.402471 close(3)         = 0
+390803 23:43:56.402711 close(3)         = 0
+390803 23:43:56.402908 close(3)         = 0
+390803 23:43:56.403103 close(3)         = 0
+390803 23:43:56.403293 close(3)         = 0
+390803 23:43:56.403488 close(3)         = 0
+390803 23:43:56.403657 close(3)         = 0
+390803 23:43:56.403804 close(3)         = 0
+390803 23:43:56.404015 close(3)         = 0
+390803 23:43:56.404232 close(3)         = 0
+390803 23:43:56.404431 close(3)         = 0
+390803 23:43:56.404622 close(3)         = 0
+390803 23:43:56.404810 close(3)         = 0
+390803 23:43:56.405128 close(3)         = 0
+390803 23:43:56.405280 close(3)         = 0
+390803 23:43:56.405849 close(3)         = 0
+390803 23:43:56.406471 close(3)         = 0
+390803 23:43:56.406718 bind(3, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/tcp/21000"}, 25) = 0
+390803 23:43:56.406838 bind(4, {sa_family=AF_UNIX, sun_path=@"zl4/endpoint/udp/21000"}, 25) = 0
+390803 23:43:56.406964 setsockopt(5, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+390803 23:43:56.407013 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.407064 close(5)         = 0
+390803 23:43:56.407153 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.407196 close(5)         = 0
+390803 23:43:56.407391 close(8319)      = 0
+390803 23:43:56.407435 close(5)         = 0
+390803 23:43:56.408249 setsockopt(7, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+390803 23:43:56.408298 setsockopt(7, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+390803 23:43:56.408337 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+390803 23:43:56.408378 bind(7, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.408422 listen(7, 8192)  = 0
+390803 23:43:56.408495 setsockopt(8, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+390803 23:43:56.408540 setsockopt(8, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+390803 23:43:56.408578 bind(8, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.408731 clone(child_stack=0xffffa4137ff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[390807], tls=0xffffa4138018, child_tidptr=0xffffa4178040) = 390807
+390807 23:43:56.408830 sched_setaffinity(0, 128, [0]) = 0
+390803 23:43:56.408881 setsockopt(10, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+390803 23:43:56.408928 setsockopt(10, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+390803 23:43:56.408975 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+390803 23:43:56.409025 bind(10, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.409073 listen(10, 8192) = 0
+390803 23:43:56.409166 setsockopt(11, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+390803 23:43:56.409227 setsockopt(11, SOL_SOCKET, SO_REUSEPORT, [1], 4) = 0
+390803 23:43:56.409274 bind(11, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+390803 23:43:56.409419 clone(child_stack=0xffffa3dbeff0, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|0x400000, parent_tid=[391078], tls=0xffffa3dbf018, child_tidptr=0xffffa3dff040) = 391078 (DELAYED)
+391078 23:43:57.909950 sched_setaffinity(0, 128, [1]) = 0
+391078 23:43:57.911492 close(10)        = 0
+391078 23:43:57.912885 close(11)        = 0
+390803 23:43:57.914294 close(10)        = 0
+390807 23:43:57.916208 close(7)         = 0
+390807 23:43:57.917287 close(8)         = 0
+390807 23:43:57.919731 close(12)        = 0
+390803 23:43:57.920352 close(6)         = 0
+390803 23:43:57.920554 close(9)         = 0
+390803 23:43:57.920825 close(5)         = 0
+390803 23:43:57.920959 close(3)         = 0
+390803 23:43:57.921205 close(4)         = 0
+390803 23:43:57.921703 exit_group(1)    = ?

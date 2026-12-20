@@ -1,0 +1,3 @@
+rc=0 /home/bread.guest/z167-lab/171-final-1797780901-338348/budget/zl4-82aa1d7 credit --burst stop
+rc=0 /home/bread.guest/z167-lab/171-final-1797780901-338348/budget/zl4-82aa1d7 fair --waiters 8 --first short
+rc=0 /home/bread.guest/z167-lab/171-final-1797780901-338348/budget/zl4-82aa1d7 zero --window 1.1

@@ -63,3 +63,11 @@ docs/research/data/2026-12-20-issue182/*/*/regress/staged_start.out -whitespace
 docs/research/data/2026-12-20-issue182/z149-next/followup-*/policy.out -whitespace
 # #171 mutant patch: a diff context line keeps the source's empty line as one space.
 docs/research/data/2026-12-20-issue171/mutants/noretry.diff -whitespace
+# #171 receipts kept verbatim: #182's regression consoles and unit log (padded
+# columns, blank-line whitespace) and the two lab adapter patches' context lines.
+docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/cell_wire.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/plan_wire.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/staged_start.out -whitespace
+docs/research/data/2026-12-20-issue171/*/171-final-*/budget/regress/unit.log -whitespace
+docs/research/data/2026-12-20-issue171/adapter/udp-adapter-45ed233-on-82aa1d7.diff -whitespace
+docs/research/data/2026-12-20-issue171/adapter/quarantine-cb39c0e.diff -whitespace

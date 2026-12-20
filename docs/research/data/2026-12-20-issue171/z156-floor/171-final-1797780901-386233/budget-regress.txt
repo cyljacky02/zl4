@@ -1,0 +1,33 @@
+src/plan.zig
+:20
+unit exit=0
+Build Summary: 35/35 steps succeeded; 1621/1719 tests passed (98 skipped)
+== fmt
+fmt exit=1
+== cell_wire (#181)
+exit=0
+28 / 28 pass; []
+== plan_wire (#174)
+exit=0
+== staged_start (#176)
+exit=0
+== udp_local_refusals (#188)
+exit=0
+udp_accounting cohort exit=0
+udp_accounting fail_up exit=0
+udp_accounting fail_down exit=0
+udp_accounting unreachable exit=0
+udp_accounting delayed exit=0
+udp_accounting local_connect exit=0
+udp_accounting kernel exit=0
+udp_accounting unknown exit=0
+== udp_source_exhaustion (#168)
+exit=0
+== udp_move_transactional (#172, pinned)
+exit=0
+== credit (#183)
+credit credit --burst stop exit=0
+credit fair --waiters 8 --first short exit=0
+credit zero --window 1.1 exit=0
+done 15:44:57
+budget regress exit 0
