@@ -656,7 +656,9 @@ with tempfile.TemporaryDirectory() as root:
         except sp.TimeoutExpired:
             p.kill()
             row['exit'] = 'killed'
-        row['log_tail'] = log.read_text().splitlines()[-6 if row.get('exit') == 0 else -80:]
+        # The exit dumps every metric; keep what the proxy said otherwise.
+        said = [ln for ln in log.read_text().splitlines() if 'zl4_' not in ln and '# TYPE' not in ln]
+        row['log_tail'] = said[-6 if row.get('exit') == 0 else -60:]
     if row.get('exit') not in (0,):
         row.setdefault('violations', []).append(f'proxy exit {row.get("exit")}')
         status = max(status, 1)
