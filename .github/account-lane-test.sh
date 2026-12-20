@@ -62,6 +62,7 @@ case_() { # name, expected exit (0 pass / 1 fail), kernel; suite output on stdin
   local dir="$root/artifacts" cache="$root/cache"
   mkdir -p "$root/.github" "$cache/o/a" "$cache/o/b" "$dir"
   cp "$here/account-lane.sh" "$root/.github/"
+  printf 'test\tsys.test.dynamic napi\ntest-zc-slots-8\tsys.test.dynamic napi\n' > "$root/.github/zig-suites.tsv"
   # The whole expected set: one build-disabled skip, and every occurrence of
   # the test the 6.12 kernel line must skip.
   printf '# synthetic\ntest\tworker.test.evidence only\n*\t%s\t6.12\n' "$allow" > "$root/expected.tsv"
@@ -101,6 +102,53 @@ EOF
       step_summary=$(printf '%s\n' '### All suites, 6.12.115, debug' '' \
         'Build Summary: 4/4 steps succeeded; 5/8 tests passed; 3 skipped' '' "$verdict" '' \
         '          2 sys.test.static napi (6.13)' '          1 worker.test.evidence only')
+      ;;
+    inventory-renamed|inventory-duplicated)
+      dest=test-zc-slots-7
+      if [ "$name" = inventory-duplicated ]; then dest=test; fi
+      mv "$cache/o/b/test-zc-slots-8" "$cache/o/b/$dest"
+      mv "$cache/o/b/test-zc-slots-8.output" "$cache/o/b/$dest.output"
+      # Even the summary agrees with the substituted suite.
+      sed -i "s/test-zc-slots-8/$dest/g" "$dir/all-suites.log"
+      diagnostic='test-zc-slots-8'
+      before_replay=1
+      ;;
+    inventory-renamed-case) diagnostic='missing required case' ;;
+    duplicate-case) diagnostic='duplicate test' ;;
+    policy-read-failure)
+      mkdir "$root/bin"
+      for tool in grep awk; do
+        printf '#!/bin/bash\n/usr/bin/%s "$@" || exit $?\nif [[ ${!#} == "$EXPECTED_SKIPS" ]]; then touch read-fault; exit 2; fi\n' "$tool" > "$root/bin/$tool"
+        chmod +x "$root/bin/$tool"
+      done
+      diagnostic='::error::the expected set could not be read'
+      before_replay=1
+      ;;
+    missing-policy)
+      rm "$root/expected.tsv"
+      diagnostic='::error::the expected set could not be read'
+      before_replay=1
+      ;;
+    full-counts|full-results)
+      if [ "$name" = full-counts ]; then
+        ln -s /dev/full "$dir/all-suites-counts.txt"
+        before_replay=1
+      else
+        ln -s /dev/full "$dir/results.tsv"
+        at_replay=1
+      fi
+      diagnostic='::error::'
+      ;;
+    unknown-result-prefix) diagnostic='no recognised result' ;;
+    contradictory-result|cut-off-extra-row|malformed-result) diagnostic='invalid result stream'; at_replay=1 ;;
+    empty-policy)
+      printf '# intentionally empty\n' > "$root/expected.tsv"
+      sed -i 's/[23] pass, [12] skip/4 pass/g' "$dir/all-suites.log"
+      ;;
+    truncated-log)
+      truncate -s -1 "$cache/o/b/test-zc-slots-8.output"
+      diagnostic='unreadable or truncated log'
+      at_replay=1
       ;;
     inventory-missing)
       rm "$cache/o/b/test-zc-slots-8"
@@ -195,7 +243,6 @@ EOF
       printf '%s\n' '|  +- run test test-zc-slots-8 (+1 more reused dependencies)' \
         '+- run test (reused)' >> "$dir/all-suites.log"
       ;;
-    malformed-result) diagnostic='in All suites, 8 and 3' ;;
     large-allowance)
       # More than a pipe buffer after the first allowed test. A search that
       # exits at that match must not turn cut's SIGPIPE into "no suite ran it".
@@ -342,8 +389,9 @@ EOF
     grep -Fq '3 passed; 1 skipped; 0 failed.' "$dir/direct-lane.log" || problem="$problem did not retain/attempt the final suite"
     grep -Fq 'a line the test printed' "$dir/out.txt" || problem="$problem truncated failure output"
   fi
+  if [ "$name" = policy-read-failure ] && [ ! -e "$root/read-fault" ]; then problem="$problem did not exercise policy read fault"; fi
   if [ "$before_replay" = 1 ]; then
-    if [ "$name" != unwritable-counts ]; then
+    if [ "$name" != unwritable-counts ] && [ "$name" != full-counts ]; then
       [ -f "$dir/all-suites-counts.txt" ] || problem="$problem missing summary counts artifact"
     fi
     [ ! -e "$dir/direct-lane.log" ] || problem="$problem replayed an invalid build"
@@ -351,7 +399,7 @@ EOF
       [ -s "$dir/all-suites.log" ] || problem="$problem lost build log"
     fi
   fi
-  if [ "$at_replay" = 1 ]; then
+  if [ "$at_replay" = 1 ] && [ "$name" != full-results ] && [ "$diagnostic" != 'invalid result stream' ]; then
     [ ! -e "$dir/results.tsv" ] || problem="$problem ran the skip check after the replay failed"
   fi
   if [ "$before_replay" = 1 ] || [ "$at_replay" = 1 ]; then
@@ -429,11 +477,21 @@ captured_lane_case() { # name, expected exit, kernel, verdict line, then the ::e
   cp "$here/account-lane.sh" "$root/.github/"
   printf '#!/usr/bin/env bash\nexec "$@"\n' > "$root/.github/lane.sh"
   chmod +x "$root/.github/lane.sh"
-  cp "$captured/all-suites.log" "$root/artifacts/"
+  cp "$here/zig-suites.tsv" "$root/.github/"
+  # Only this frozen capture predates distinct names. Label its seven
+  # anonymous binaries in temporary copies, leaving their output untouched.
+  sed -E 's/run test 41 pass/run test test-bench 41 pass/; s/run test 70 pass/run test test-store 70 pass/;
+          s/run test 25 pass/run test test-recorder 25 pass/; s/run test 27 pass/run test test-request 27 pass/;
+          s/run test 9 pass/run test test-payload 9 pass/; s/run test 49 pass/run test test-manifest 49 pass/;
+          s/run test 10 pass/run test test-analyzer 10 pass/' "$captured/all-suites.log" > "$root/artifacts/all-suites.log"
+  sed -E '/^== .*\/test$/ {
+    /5a9e8ba9/s/$/-bench/; /617e553f/s/$/-manifest/; /670b03c3/s/$/-recorder/;
+    /9fadd511/s/$/-request/; /aaa63e2f/s/$/-store/; /aecf4c39/s/$/-payload/; /db87a5f4/s/$/-analyzer/;
+  }' "$captured/direct-lane.log" > "$root/named.log"
   awk -v o="$root/cache/o" '
     /^== / { n = split($2, p, "/"); d = o "/" p[n - 1]; out = d "/" p[n] ".output"
              system("mkdir -p \"" d "\""); printf "" > out; next }
-    out != "" { print > out }' "$captured/direct-lane.log"
+    out != "" { print > out }' "$root/named.log"
   for output in "$root"/cache/o/*/*.output; do
     stand_in "${output%.output}"
   done
@@ -453,7 +511,7 @@ captured_lane_case() { # name, expected exit, kernel, verdict line, then the ::e
   # The replay reproduces the run's own output, suite by suite, but for the
   # lane adapter's first line and where the cache was.
   if ! cmp -s <(sed 's#^== .*/o/#== #' "$root/artifacts/direct-lane.log") \
-      <(sed '1d; s#^== .*/o/#== #' "$captured/direct-lane.log"); then
+      <(sed '1d; s#^== .*/o/#== #' "$root/named.log"); then
     problem="$problem the replay differs from the captured run"
   fi
   report "$name" "$problem" "$root/out.txt"
@@ -478,6 +536,19 @@ base_log | case_ unwritable-counts 1 6.12.115
 base_log | case_ malformed-summary 1 6.12.115
 base_log | case_ inconsistent-summary 1 6.12.115
 base_log | case_ inventory-missing 1 6.12.115
+base_log | case_ inventory-renamed 1 6.12.115
+base_log | case_ inventory-duplicated 1 6.12.115
+base_log | sed 's/dynamic napi/dynamic renamed/' | case_ inventory-renamed-case 1 6.12.115
+base_log | sed 's/sys.test.check prints first/sys.test.dynamic napi/' | case_ duplicate-case 1 6.12.115
+base_log | case_ policy-read-failure 1 6.12.115
+base_log | case_ missing-policy 1 6.12.115
+base_log | case_ full-counts 1 6.12.115
+base_log | case_ full-results 1 6.12.115
+base_log | case_ truncated-log 1 6.12.115
+base_log | sed 's/SKIP/OK/g' | case_ empty-policy 0 6.12.115
+base_log | sed '/dynamic napi...OK/a LEAK' | case_ contradictory-result 1 6.12.115
+base_log | sed '/dynamic napi...OK/a 3/5 truncated row' | case_ cut-off-extra-row 1 6.12.115
+base_log | sed 's/dynamic napi...OK/dynamic napi...OKAY/' | case_ unknown-result-prefix 1 6.12.115
 base_log | case_ inventory-extra 1 6.12.115
 base_log | case_ executable-filtering 0 6.12.115
 base_log | case_ replay-failure 1 6.12.115
@@ -501,6 +572,14 @@ base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
 
 required_log | required_case required-clean 0 --
+required_log | sed '/^OK$/a FAIL' | required_case required-double-verdict 1 \
+  '::error::invalid result stream in {log}' --
+required_log | tr -d '\n' | required_case required-truncated 1 \
+  '::error::unreadable or truncated log: {log}' --
+required_log | sed 's/worker.test.prints first/worker.test.ring setup/' | required_case required-duplicate 1 \
+  '::error::duplicate test in {log}: worker.test.ring setup' --
+required_log | sed 's/scrape...OK/scrape...OK LEAK/' | required_case required-contradiction 1 \
+  '::error::no recognised result in {log}: metrics.test.mask scrape' --
 required_log | sed 's/mask scrape\.\.\.OK/mask scrape...SKIP/; s/^All 3 tests passed\.$/2 passed; 1 skipped; 0 failed./' \
   | required_case required-skip 1 '::error::skipped in {log}: metrics.test.mask scrape' \
     "::error::the test runner's count in {log} is '2 passed; 1 skipped; 0 failed.', not 'All 3 tests passed.'" --
@@ -519,8 +598,7 @@ printf '%s\n' '# lane kernel: 6.12.115-0612115-generic (virtme-ng guest, 2 CPUs)
 # The runner's own count checks the table: a test line the parser misses
 # leaves them apart.
 required_log | sed 's/^1\/3 worker.test.ring setup\.\.\./1\/3 worker.test.ring setup --/' \
-  | required_case required-runner-count-disagrees 1 \
-    "::error::the test runner's count in {log} is 'All 3 tests passed.', not 'All 2 tests passed.'" --
+  | required_case required-malformed-row 1 '::error::invalid result stream in {log}' --
 required_log | sed '$d' \
   | required_case required-runner-count-missing 1 \
     "::error::the test runner's count in {log} is missing, not 'All 3 tests passed.'" --

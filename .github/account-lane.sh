@@ -19,8 +19,19 @@
 #
 #   bash .github/account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]
 # checks one Required step's `zig test` log (see required() below).
-set -euo pipefail
+set -Eeuo pipefail
 export LC_ALL=C
+# A failed artifact writer or reader is not a test failure and must not
+# vanish behind a later successful command. Explicit verdicts use exit.
+trap 'echo "::error::lane accounting I/O failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+complete_log() {
+  local last
+  if ! last=$(tail -c 1 "$1") || [ -n "$last" ]; then
+    echo "::error::unreadable or truncated log: $1"
+    exit 1
+  fi
+}
 
 # "<binary>\t<test>\t<result>" for every test a log started, the binary by
 # its file name from the "== <path>" line before it. Zig's test runner,
@@ -29,17 +40,22 @@ export LC_ALL=C
 # with no recognised result reports "?".
 results() {
   awk 'function flush(r) { if (test != "") print binary "\t" test "\t" r; test = "" }
+       function result(s) {
+         if (s == "OK" || s == "SKIP") flush(s)
+         else if (match(s, /^(FAIL|LEAK)/)) flush(substr(s, 1, RLENGTH))
+         else if (s ~ /^(OK|SKIP)/) flush("?")
+       }
        /^== / { flush("?"); n = split(substr($0, 4), p, "/"); binary = p[n]; next }
        /^[0-9]+\/[0-9]+ / {
          flush("?")
          line = $0; sub(/^[0-9]+\/[0-9]+ /, "", line)
          i = index(line, "...")
-         if (i == 0) next
+         if (i <= 1 || index(line, "\t")) { bad=1; next }
          test = substr(line, 1, i - 1); rest = substr(line, i + 3)
-         if (match(rest, /^(OK|SKIP|FAIL|LEAK)/)) flush(substr(rest, 1, RLENGTH))
-         next }
-       test != "" && match($0, /^(OK|SKIP|FAIL|LEAK)/) { flush(substr($0, 1, RLENGTH)) }
-       END { flush("?") }' "$1"
+         result(rest); next }
+       test != "" { result($0); next }
+       /^(OK|SKIP|FAIL|LEAK)( |$)/ { bad=1 }
+       END { flush("?"); if (bad) exit 1 }' "$1"
 }
 
 # The Required steps' check of one `zig test` log, as a step captured it
@@ -67,13 +83,26 @@ required() {
         done
         ;;
       --count) prefix=${2:?$usage} wanted_count=${3:?$usage}; shift 3 ;;
-      *) echo "::error::account-lane.sh required: unknown argument $1"; return 1 ;;
+      *) echo "::error::account-lane.sh required: unknown argument $1"; exit 1 ;;
     esac
   done
   # "<test>\t<result>", and the tests alone, in the order they ran.
-  mapfile -t rows < <(results "$log" | cut -f 2-)
+  complete_log "$log"
+  local parsed
+  if ! parsed=$(results "$log" | cut -f 2-); then
+    echo "::error::invalid result stream in $log"
+    exit 1
+  fi
+  rows=()
+  if [ -n "$parsed" ]; then mapfile -t rows <<< "$parsed"; fi
   ran_tests=("${rows[@]%$'\t'*}")
   for i in "${!rows[@]}"; do
+    test=${ran_tests[i]}
+    if [ -n "${ran_set[$test]-}" ]; then
+      echo "::error::duplicate test in $log: $test"
+      status=1
+    fi
+    ran_set[$test]=1
     case ${rows[i]##*$'\t'} in
       OK) ;;
       SKIP) echo "::error::skipped in $log: ${ran_tests[i]}"; status=1 ;;
@@ -89,7 +118,7 @@ required() {
     status=1
   else
     counted=$(awk '/^All [0-9]+ tests passed\.$/ || /^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.$/ { last = $0 }
-                   END { print last }' "$log" || true)
+                   END { print last }' "$log")
     if [ "$counted" != "All ${#rows[@]} tests passed." ]; then
       if [ -n "$counted" ]; then counted="'$counted'"; else counted=missing; fi
       echo "::error::the test runner's count in $log is $counted, not 'All ${#rows[@]} tests passed.'"
@@ -97,9 +126,6 @@ required() {
     fi
   fi
   if [ "$named" = 1 ]; then
-    for test in "${ran_tests[@]}"; do
-      ran_set[$test]=1
-    done
     for test in "${named_tests[@]}"; do
       named_set[$test]=1
       if [ -z "${ran_set[$test]-}" ]; then
@@ -127,7 +153,7 @@ required() {
   if [ "$status" = 0 ]; then
     echo "${#rows[@]} tests passed in $log."
   fi
-  return "$status"
+  exit "$status"
 }
 
 if [ "${1-}" = required ]; then
@@ -169,6 +195,7 @@ if [ ! -f "$dir/all-suites.log" ]; then
   echo '::error::missing All suites log'
   exit 1
 fi
+complete_log "$dir/all-suites.log"
 if grep -q 'run test.* cached' "$dir/all-suites.log"; then
   echo '::error::a suite was reported from cache instead of run on this lane'
   exit 1
@@ -205,21 +232,51 @@ if ! awk '$2 + $3 != $4 { bad = 1 } END { exit bad }' "$dir/all-suites-counts.tx
   echo '::error::inconsistent suite summary counts'
   exit 1
 fi
-read -r tests skipped < <(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
+totals=$(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
+read -r tests skipped <<< "$totals"
 
-# Keep the existing cache selection: executable suites, not LLVM objects.
-binaries=()
+# Check the reader's status even when it emitted a matching prefix. An
+# actually empty or comment-only policy is valid; missing input is not.
+if ! awk '!/^#/' "$expected" > "$dir/skips-policy.tsv"; then
+  echo "::error::the expected set could not be read from $expected into $dir/skips-policy.tsv"
+  exit 1
+fi
+if ! awk -F'\t' '/^#/ { next }
+    NF != 2 || $1 !~ /^test(-[a-z0-9-]+)?$/ || $2 == "" || seen[$1]++ { exit 1 }
+    { print }' .github/zig-suites.tsv > "$dir/suites-policy.tsv" || [ ! -s "$dir/suites-policy.tsv" ]; then
+  echo '::error::unreadable, empty or invalid suite manifest: .github/zig-suites.tsv'
+  exit 1
+fi
+
+# Compare all three inventories by name, including multiplicity, before
+# replay. Only the manifest's names and Zig's proxy prefix are test binaries.
+binaries=() proxies=()
 cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
-for binary in "$cache"/o/*/test "$cache"/o/*/test-zc-slots-*; do
+cut -f 1 "$dir/suites-policy.tsv" | sort > "$dir/suites-expected.txt"
+cut -d' ' -f 1 "$dir/all-suites-counts.txt" | sort > "$dir/suites-summary.txt"
+known_names=$(cut -f 1 "$dir/suites-policy.tsv")
+for binary in "$cache"/o/*/test*; do
+  case ${binary##*/} in
+    test|test-zc-slots-*) ;;
+    *) [[ $'\n'$known_names$'\n' == *$'\n'"${binary##*/}"$'\n'* ]] || continue ;;
+  esac
   if [[ $binary != *.o ]] && [ -f "$binary" ] && [ -x "$binary" ]; then
-    binaries+=("$binary")
+    if [[ ${binary##*/} == test-zc-slots-* ]]; then proxies+=("$binary"); else binaries+=("$binary"); fi
   fi
 done
+binaries+=("${proxies[@]}")
 if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
   echo "::error::${#binaries[@]} test binaries for $(wc -l < "$dir/all-suites-counts.txt") suites: ${binaries[*]}"
   exit 1
 fi
-run_all='status=0; for b; do echo "== $b"; "$b" || status=1; done; exit "$status"'
+printf '%s\n' "${binaries[@]##*/}" | sort > "$dir/suites-cache.txt"
+for inventory in summary cache; do
+  if ! diff -u "$dir/suites-expected.txt" "$dir/suites-$inventory.txt"; then
+    echo "::error::suite identities differ between .github/zig-suites.tsv and $inventory on $kernel"
+    exit 1
+  fi
+done
+run_all='status=0; for b; do echo "== $b" || exit 1; "$b" || status=1; done; exit "$status"'
 # Read each command's status: the pipeline's alone cannot tell a failed
 # suite from a log that could not be written. tee drains its input even when
 # writing the log fails, so the lane command's status stays its own. Printing
@@ -244,7 +301,25 @@ fi
 check_skips() {
   local status=0 binary test kernel_line ran lane_skipped
   local -a pairs disabled=() allowed=()
-  results "$dir/direct-lane.log" > "$dir/results.tsv"
+  complete_log "$dir/direct-lane.log"
+  if ! results "$dir/direct-lane.log" > "$dir/results.tsv"; then
+    echo "::error::invalid result stream in $dir/direct-lane.log or failed writer for $dir/results.tsv"
+    exit 1
+  fi
+  if ! awk -F'\t' '
+    FILENAME == ARGV[1] { required[$1] = $2; next }
+    FILENAME == ARGV[2] { split($0, f, " "); totals[f[1]]=f[4]; skips[f[1]]=f[3]; next }
+    { if (seen[$1,$2]++) { print "::error::duplicate test: " $2 " (" $1 ")"; bad=1 }
+      if ($3 == "SKIP") skipped[$1]++
+      ran[$1]++ }
+    END { for (b in required) {
+      if (!seen[b,required[b]]) { print "::error::missing required case: " required[b] " (" b ")"; bad=1 }
+      if (ran[b] != totals[b] || skipped[b]+0 != skips[b]) {
+        print "::error::replay counts differ from summary for suite " b; bad=1
+      }
+    } exit bad }' "$dir/suites-policy.tsv" "$dir/all-suites-counts.txt" "$dir/results.tsv"; then
+    status=1
+  fi
   awk -F'\t' '$3 == "SKIP" { print $1 "\t" $2 }' "$dir/results.tsv" | sort > "$dir/skips-lane.tsv"
 
   # The expected set, from the rows of $expected in their two forms: a
@@ -264,14 +339,17 @@ check_skips() {
     elif [ -z "$kernel_line" ]; then
       disabled+=("$binary"$'\t'"$test")
     elif [ "$kernel_line" = "${kernel%.*}" ]; then
-      mapfile -t pairs < <(awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv")
+      local matched
+      matched=$(awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv")
+      pairs=()
+      if [ -n "$matched" ]; then mapfile -t pairs <<< "$matched"; fi
       if [ "${#pairs[@]}" = 0 ]; then
         echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
         status=1
       fi
       allowed+=("${pairs[@]}")
     fi
-  done < <(grep -v '^#' "$expected")
+  done < "$dir/skips-policy.tsv"
   printf '%s\n' "${disabled[@]}" "${allowed[@]}" | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"
 
   ran=$(wc -l < "$dir/results.tsv")
@@ -284,12 +362,13 @@ check_skips() {
   # a suite that exits 0 after a FAIL or a LEAK fails the lane too (#192).
   while IFS=$'\t' read -r binary test result; do
     case $result in
+      OK|SKIP) continue ;;
       FAIL) echo "::error::failed on $kernel: $test ($binary)" ;;
       LEAK) echo "::error::leaked on $kernel: $test ($binary)" ;;
       *) echo "::error::no recognised result on $kernel: $test ($binary)" ;;
     esac
     status=1
-  done < <(awk -F'\t' '$3 != "OK" && $3 != "SKIP"' "$dir/results.tsv")
+  done < "$dir/results.tsv"
   comm -23 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-unexpected.tsv"
   comm -13 "$dir/skips-lane.tsv" "$dir/skips-expected.tsv" > "$dir/skips-missing.tsv"
   while IFS=$'\t' read -r binary test; do
@@ -303,6 +382,6 @@ check_skips() {
 
   verdict="Run directly: $ran tests, $lane_skipped skips; ${#disabled[@]} build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - ${#disabled[@]} )) allowed for this kernel line."
   echo "$verdict"
-  return "$status"
+  exit "$status"
 }
 check_skips
