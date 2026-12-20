@@ -323,8 +323,10 @@ fn openSession(w: *Worker, lid: u16, key: sys.Addr) ?u32 {
 
     const server = l.group.servers[bi];
     // A socket the process or kernel cannot provide is the proxy's
-    // shortage: counted by reason, not logged per datagram, and the backend
-    // is not blamed. The flow's next datagram asks again.
+    // shortage: counted by reason and the backend is not blamed. Descriptor
+    // and memory shortages are not logged; any other socket failure
+    // (`.socket`) is logged by `sys.fail`, once per refused datagram. The
+    // flow's next datagram asks again.
     const fd = sys.makeDatagramUpstream(server.addr.family, .{
         .sndbuf = l.cfg.sndbuf,
         .rcvbuf = l.cfg.rcvbuf,
