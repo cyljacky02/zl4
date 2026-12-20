@@ -98,3 +98,6 @@ docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite-full-release.l
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite-suite-rf.log -whitespace
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suite2.sh -whitespace
 docs/research/data/2026-12-21-issue189-tick-grace/z149-next/suites.out -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/merged.out -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/suite-debug.log -whitespace
+docs/research/data/2026-12-21-issue189-tick-grace/z149-next/merged-664a8b4/suite-release.log -whitespace

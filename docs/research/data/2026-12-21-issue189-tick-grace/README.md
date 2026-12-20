@@ -62,6 +62,15 @@ Driver artifacts found and corrected before any behaviour edit (receipts kept):
 | 6.12.115 `7d8c4f7b` | `00d61a1` `d1ba9bc3` (3) | **0/3**, 6.49–6.51 s | 3/3, 4.49–4.51 s | 3/3 | not rerun |
 | 6.12.115 | `3c10874` `f5f5cbf3` (3) | **3/3** 3.00–3.01 s | 3/3, 3.00–3.01 s | 3/3 | 18/18 ok |
 
+**Integrated rerun** after merging integration `e3a0a18` (#171) as `664a8b4`. Against that integration, `src/` differs only by this fix and its tests (`merged-664a8b4/`):
+
+| Kernel | Binary | held | held_early | held_closed | #189 cases | Suites |
+|---|---|---|---|---|---|---|
+| 6.18.68 | `664a8b4` `8901bf0e` (3 rounds) | 3/3, 3.001–3.003 s | 3/3, 3.001–3.009 s | 3/3 | 18/18 ok | Debug and ReleaseFast 35/35, 1639/1731 (92 skipped) |
+| 6.12.115 | `664a8b4` `14d17d9a` (2 rounds) | 2/2, 2.997–3.009 s | 2/2, 3.003–3.012 s | 2/2 | 12/12 ok | not run (disk) |
+
+The 2.997 s row ended 3 ms before `drain_timeout` by the driver's clock. The worker's clock is `CLOCK_MONOTONIC_COARSE` (`sys.nowMs`), which is one jiffy coarse. That clock choice predates this change.
+
 Mutants, each applied alone to `3c10874`. Both halves of the fix are needed, and each is caught:
 
 | Mutant | Dispatch tests | Wire `held` |
