@@ -187,6 +187,18 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
         return null;
     };
     const l = &cfg.listeners[lid];
+    // Only [::] promises both families (plan.Cover). Linux also reports
+    // V6ONLY on specific IPv6 binds; those need no IPv4 coverage.
+    if (!local.isV4() and local.isUnspecified()) {
+        const only = getInt(fd, sys.IPPROTO_IPV6, sys.IPV6_V6ONLY) orelse {
+            sys.err("inherited descriptor {d} ({s}): cannot read IPV6_V6ONLY", .{ fd, where });
+            return null;
+        };
+        if (only != 0) {
+            sys.err("listen tcp {s} (line {d}) requires IPv4 and IPv6, but inherited descriptor {d} has IPV6_V6ONLY on: pass a dual-stack listener", .{ where, l.line, fd });
+            return null;
+        }
+    }
     var ok = true;
     const nodelay = (getInt(fd, sys.IPPROTO_TCP, linux.TCP.NODELAY) orelse 0) != 0;
     if (nodelay != l.nodelay) {

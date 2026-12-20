@@ -61,6 +61,9 @@ Cases:
                        below the buffer arena) exits 1
   borrow_mismatch      the inherited socket matches no listener: refused
   borrow_udp           an inherited UDP socket is refused (no UDP takeover)
+  borrow_v6only        [::] must cover IPv4 too; refusal preserves a queued client
+  borrow_dual          [::] serves both families through the same inherited socket
+  borrow_v6_bound      [::1] needs only IPv6 coverage
 """
 import argparse
 import ctypes
@@ -825,7 +828,65 @@ def borrow_failed_start(exe, root, variant):
         h.close()
 
 
+def borrow_coverage(exe, root, addr, only):
+    """Queue a request *before* launch. A refused run must not consume it."""
+    obs, checks, pre = {}, {}, {}
+    refused = addr == '::' and only
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as h:
+        h.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, only)
+        h.bind((addr, P))
+        h.listen(8)
+        h.settimeout(1)
+
+        def options():
+            return dict(accepting=accepting(h), inode=inode_of(h),
+                        v6only=h.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY),
+                        nodelay=h.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+        obs['before'] = options()
+        pre['configured_holder'] = obs['before']['v6only'] == only and obs['before']['nodelay'] == 0
+        if only:
+            obs['v4_before'] = exchange(P, 'probe')
+            pre['ipv6_only'] = obs['v4_before'] == 'refused'
+        backend = Backend('candidate', B_PORT)
+        text = conf([('tcp', P2, B_PORT)], workers=1)
+        text += f'listen tcp [{addr}]:{P} {{\n  nodelay off\n  server {L4}:{B_PORT}\n}}\n'
+        with socket.create_connection(('::1', P), timeout=1) as queued:
+            queued.sendall(b'queued\n')
+            run = Zl4(exe, root, 'candidate', text, inherit=h.fileno())
+            try:
+                if refused:
+                    obs['exit'] = run.wait(2)
+                    obs['errors'] = run.errors()
+                    checks['named_refusal'] = obs['exit'] == 2 and 'IPV6_V6ONLY' in '\n'.join(obs['errors'])
+                    obs['other'] = exchange(P2, 'other')
+                    checks['no_other_service'] = obs['other'] == 'refused'
+                    if obs['exit'] is not None:
+                        with h.accept()[0] as peer:
+                            peer.sendall(f'holder:{read_line(peer, 1)}\n'.encode())
+                    obs['queued'] = read_line(queued, 2)
+                    checks['holder_served_queue'] = obs['queued'] == 'holder:queued'
+                else:
+                    obs['queued'] = read_line(queued, 3)
+                    checks['served_ipv6'] = obs['queued'] == 'candidate:queued'
+                    if not only:
+                        obs['v4'] = exchange(P, 'v4')
+                        checks['served_ipv4'] = obs['v4'] == 'candidate:v4'
+                    obs['exit'] = run.stop()
+                    checks['clean_stop'] = obs['exit'] == 0
+                obs['tags'] = list(backend.tags)
+                checks['exact_recipient'] = obs['tags'] == ([] if refused else ['queued'] if only else ['queued', 'v4'])
+                obs['after'] = options()
+                checks['intact'] = obs['before'] == obs['after'] and obs['after']['accepting'] == 1
+                return obs, checks, pre
+            finally:
+                run.close()
+
+
 CASES = {
+    'borrow_v6only': lambda e, r: borrow_coverage(e, r, '::', True),
+    'borrow_dual': lambda e, r: borrow_coverage(e, r, '::', False),
+    'borrow_v6_bound': lambda e, r: borrow_coverage(e, r, '::1', True),
     'inherit_control': case_inherit_control,
     'own_stray': case_own_stray,
     'own_withdraw': case_own_withdraw,
