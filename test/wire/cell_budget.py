@@ -224,9 +224,9 @@ elif sc == 'bytes':
 elif sc == 'up':
     expect_held = 24 if on else COUNT
 elif sc == 'retire':
-    # Its 20 replies can arrive in one batch, all judged before any send
-    # completes, so the level settles below 8 by however many the kernel
-    # took at once: recorded, not required. The row is about flow credits.
+    # The flow cap must bind independently of send admission. Leave at
+    # least one buffer free even if all 20 replies are pending together.
+    # first-on covers the opposite case (send limit alone exhausted).
     expect_held = None
 else:
     expect_held = 0
@@ -268,7 +268,7 @@ elif sc == 'bytes':
 elif sc == 'flows':
     config += cell_block('bulk', 'guarantee enforced max_flows 4' if on else 'guarantee best_effort')
 elif sc == 'retire':
-    config += cell_block('bulk', *enforced('max_flows 1', 'max_buffers 8'))
+    config += cell_block('bulk', *enforced('max_flows 1', 'max_buffers 21'))
 
 
 def listener_budget(n):
@@ -654,7 +654,9 @@ with tempfile.TemporaryDirectory() as root:
                 early = None
             mr2 = scrape()
             row['new_while_retiring'] = dict(backend_got=early and early.decode(),
-                                             refused=total(mr2, 'zl4_udp_flows_refused', reason='cell_flows'))
+                                             refused=total(mr2, 'zl4_udp_flows_refused', reason='cell_flows'),
+                                             rejected=val(mr2, 'zl4_udp_rejected', direction='up', reason='admission'),
+                                             send_shed=total(mr2, 'zl4_udp_rejected', reason='budget'))
             relieve()
             got_slow = 0
             client['A0'][0].settimeout(.5)
@@ -690,8 +692,8 @@ with tempfile.TemporaryDirectory() as root:
                     bad.append(f'retiring flow not charged: zl4_cell_flows {row["retiring"]["flows"]}')
                 if row['retiring']['cell_held'] != row['retiring']['bufs_held'] or not row['retiring']['bufs_held']:
                     bad.append(f'retiring buffers not charged to the cell: {row["retiring"]}')
-                if early is not None or (row['new_while_retiring']['refused'] or 0) < 1:
-                    bad.append(f'new flow admitted while the retiring flow held the cell: {row["new_while_retiring"]}')
+                if row['new_while_retiring'] != dict(backend_got=None, refused=1, rejected=1, send_shed=0):
+                    bad.append(f'expected only a flow-credit refusal while retiring: {row["new_while_retiring"]}')
                 if row['after_completion']['flows_before_new'] != 0 or row['after_completion']['cell_held'] != 0:
                     bad.append(f'credits not returned on completion: {row["after_completion"]}')
                 if late != b'new2' or echo != b'echo':
