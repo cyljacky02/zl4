@@ -98,6 +98,9 @@ pub const Session = struct {
 
     state: State = .free,
     acquired: bool = false,
+    /// Holds one of its enforced cell's flow credits (budget.zig), from
+    /// before its socket was made until `maybeFree` frees its slot.
+    budgeted: bool = false,
     /// The ring refused a submission for this session; the next tick asks
     /// again for what its state still asks for (`retry`).
     refused: bool = false,
@@ -327,6 +330,8 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 
     const s = w.sessions.at(si);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
+    // Even an empty datagram from a client arrives in a buffer.
+    if (overBudget(w, s, true)) return reject(w, .up, bid, .budget);
 
     var op: linux.io_uring_sqe = undefined;
     op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
@@ -334,6 +339,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
         return reject(w, .up, bid, .submission);
     }
     w.stats.udp(.up).pending.add(1);
+    charge(w, s.lid, true, len);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -348,6 +354,24 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 /// (none selectable, its connect refused, or it left the healthy set while
 /// being acquired).
 pub const Refusal = error{ Deferred, Failed };
+
+/// The enforced budgets' verdict on one more send for `s` (#182): true, and
+/// counted under its scope and kind, when the datagram is to be shed whole.
+/// Always false when no cell is enforced.
+inline fn overBudget(w: *Worker, s: *const Session, buffer: bool) bool {
+    const b = &w.shared.budgets;
+    if (!b.active) return false;
+    const led = &b.ledgers[w.id];
+    const why = b.admit(led, s.lid, s.inflight, buffer, w.br.held, w.br.count) orelse return false;
+    b.shed(led, s.lid, why);
+    return true;
+}
+
+/// A send for listener `lid` was queued: charged to its enforced cell.
+inline fn charge(w: *Worker, lid: u16, buffer: bool, bytes: u32) void {
+    const b = &w.shared.budgets;
+    if (b.active) b.charge(&b.ledgers[w.id], lid, buffer, bytes);
+}
 
 /// Move the open session `old` to a new binding, which this either commits
 /// whole or does not make at all. The caller's policy has decided that the
@@ -400,6 +424,12 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
 fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source, old: ?u32) Refusal!u32 {
     const moving = old != null;
     if (w.draining) return refuse(w, moving, .draining);
+    // The cell's flow credit before anything else is taken for the binding:
+    // a replacement needs one of its own while the old binding retires.
+    const budgets = &w.shared.budgets;
+    const claim: @TypeOf(budgets.*).Claim = if (budgets.active) budgets.claimFlow(lid) else .uncharged;
+    if (claim == .refused) return refuse(w, moving, .cell_flows);
+    errdefer if (claim == .charged) budgets.releaseFlow(lid);
     if (moving) {
         // What a replacement needs from the ring, checked before a socket or
         // a source port is taken for it: room for one new receive, at most
@@ -428,6 +458,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     s.key = key;
     s.sa_len = @intCast(key.toRaw(&s.sa));
     s.from = from.*;
+    s.budgeted = claim == .charged;
 
     const l = &w.listeners[lid];
     const hash_key = if (l.cfg.balance == .hash) key.hashIp() else 0;
@@ -539,6 +570,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
     if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
+    if (overBudget(w, s, bid != NILB)) return reject(w, .down, bid, .budget);
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];
@@ -560,6 +592,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     };
     if (!queued) return reject(w, .down, bid, .submission);
     w.stats.udp(.down).pending.add(1);
+    charge(w, s.lid, bid != NILB, len);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
     s.last_ms = w.now;
@@ -653,6 +686,10 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     const work = w.stats.udp(if (ud.op == .udp_send_up) .up else .down);
     const bid = ud.aux;
     const expected = if (bid == NILB) 0 else w.br.len[bid];
+    // Exactly once: this is the send's only final completion, and its
+    // session, open or retiring, is alive until it has come.
+    const b = &w.shared.budgets;
+    if (b.active) b.release(&b.ledgers[w.id], s.lid, bid != NILB, expected);
     // An empty reply was sent without one (`reply`).
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
@@ -720,6 +757,10 @@ fn maybeFree(w: *Worker, si: u32) void {
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
         s.acquired = false;
+    }
+    if (s.budgeted) {
+        w.shared.budgets.releaseFlow(s.lid);
+        s.budgeted = false;
     }
     w.sess_wheel.remove(w.sessions.items, si);
     s.state = .free;
