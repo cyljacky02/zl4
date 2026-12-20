@@ -125,6 +125,24 @@ budget series carry no client labels.
 | Counterexamples, `--budget off` (best effort): isolate 1/2, reserve ×2, up, 2 workers | arena saturated (64 or 128); quiet 0/12 with oldest wait ~1.1 s (the whole window); TCP stalled; zero loss after relief | same, except one z149 baseline `isolate2-w2-off` row that was **invalid** (119 of 128 held: the hash put 3 flows on one worker) |
 | Controls, `--budget off`: `empty` ×2, `flows`, `retire` | best effort keeps 38–114 empty sends pending (no operation cap), admits 8/8 flows, and admits the new client while a retiring binding exists | same |
 
+**Continued pressure (`--stream 1000`, `stream2.jsonl`).** These rows use the
+same binaries and driver `57d6ca3` (sha256 `bbf644ef…`). Each busy listener keeps
+receiving about 1,000 datagrams/s for the whole 1.1 s window. A second quiet
+burst of 12 is sent halfway through. On both guests, `isolate2`, `reserve`
+implicit, `up` and the 2-worker `isolate2` all pass:
+
+- The busy cell stays at exactly its budget (40, 48, 24, and 2 × 40).
+- 2,419–2,547 datagrams are shed and counted, and the reconciliation is still
+  exact.
+- 24/24 quiet requests arrive, the oldest after 0.08–0.32 ms, and the TCP
+  exchange takes 0.15–0.66 ms.
+
+The best-effort `isolate2-off` row starves the quiet listener (0/24) and the TCP
+exchange. It also relays only 392–433 of about 2,490 offered datagrams, and the
+rest are lost with no counter in the scrape. The candidate's budgets turn that
+silent loss into counted shedding. That is an observation about best effort,
+not a #182 requirement.
+
 **Baseline `ac4757f`, RED with the same final driver, on both guests.** All 10
 requirement rows fail, because `zl4 -t` refuses the configuration (rc 2: `guarantee
 enforced … not supported`). The best-effort counterexamples are identical to the
@@ -201,7 +219,9 @@ New supporting tests:
 ## Files
 
 - `<guest>/final-de08aec/`: the candidate lane. Contents: `identity.txt`,
-  `build.log`, `rows.jsonl`, `compat.txt`, and `regress/` (cell_wire,
+  `build.log`, `rows.jsonl`, `stream2.jsonl` (`stream.jsonl` is an earlier
+  attempt whose pressure stopped once the protected work finished), `compat.txt`,
+  and `regress/` (cell_wire,
   plan_wire, staged_start, refusals, accounting, source, pin and credit rows;
   `unit.log.gz`).
 - `<guest>/final-red-ac4757f-dde08aec/`: the baseline with the same driver.
