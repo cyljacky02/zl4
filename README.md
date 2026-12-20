@@ -368,6 +368,19 @@ with the signal blocked in every other thread so only one observes it):
    rather than reset.
 2. Established TCP connections keep running until they finish.
 3. Anything still alive after `drain_timeout` is closed.
+4. A worker releases its memory only once every operation it gave the kernel
+   has posted its final completion: connections and sessions, and also each
+   listener's accept or receive, the wake read, every cancel and connect
+   deadline, and last its own tick. A cancel's completion is not its
+   target's. A cancel the ring refused is asked for again at the next tick.
+   A worker still waiting `drain_timeout` + 2 s after the stop began gives
+   up: it keeps its memory, and the process exits 1 (`fatal:
+   WorkerUnsettled`) instead of reporting a clean stop (#189).
+   This grace is worker-local: the worker checks it only when it observes
+   the stop and returns from its own system calls. A worker blocked inside
+   one never reaches it, so it does not bound how long the process takes to
+   stop; a process-wide bound is #191. The 2 s value is a candidate awaiting
+   owner review, not a settled policy.
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
@@ -384,7 +397,7 @@ zl4 must allow `signalfd4`.
 | Status | Meaning | A supervisor should |
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
-| 1 | The start was refused (kernel, io_uring policy, bind, signals), or a worker's ring became unusable while running. The log's `fatal:` line names which. | restart it |
+| 1 | The start was refused (kernel, io_uring policy, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong. | not restart it |
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
@@ -769,6 +782,8 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
+| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Sustained growth means widen the range or move other port users off it (#168). |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (the same events as `zl4_udp_source_unavailable`) and `connect` (the backend's: also in `zl4_connect_failed`). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory` and `source` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
@@ -785,6 +800,47 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 `zl4_worker_conns_active{worker="N"}` breaks the connection gauge out per
 worker, so a skewed deal from the reuseport hash shows up in the metrics
 rather than only under external CPU sampling.
+
+### Reconciling UDP work
+
+Use quiescent scrapes from the same process, or its final counters. A scrape
+reads independent worker counters, not an atomic snapshot. `direction="up"`
+is client to backend; `down` is backend to client. For each direction, take
+changes in the following `zl4_udp_` series, summing only the reasons within
+one series:
+
+```
+received = rejected + packets_up (or packets_down) + change in deferred
+packets_up (or packets_down) = local_completed + failed + cancelled + change in pending
+```
+
+* `received` counts datagrams taken off a socket, even empty and oversized
+  ones. `rejected{direction,reason}` partitions pre-queue losses into
+  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`.
+  `flows_refused` breaks down `admission`. `deferred` is a gauge of datagrams
+  retained before queueing, currently zero: a refused send is shed, never
+  retried. A parked receive hasn't taken another datagram yet.
+* `packets_up` and `packets_down` keep their original **queue-time** meaning,
+  as do UDP contributions to `zl4_bytes_up` and `zl4_bytes_down`. `pending`
+  counts queued sends still awaiting their own completion, including empty
+  ones. `local_completed` means the kernel returned exactly the payload length;
+  **none of these series means the peer received anything**.
+* `failed{direction,reason}` partitions terminal send failures into
+  `message_size`, `local_resource`, `interrupted`, `socket`, `short`.
+  `cancelled` counts a send's own cancellation result. Legacy `dropped`
+  overlaps all rejections and interrupted sends; `oversized`, `io_errors`
+  and the refusal counters are not extra losses. `receive_cancelled` and
+  `receive_errors{direction,reason}` (`buffers`, `interrupted`, `refused`,
+  `socket`) describe operations, **not** datagrams. For instance, ICMP can
+  arrive after a locally completed send.
+* `kernel_drops_observed` counts sampled socket drops (`SO_MEMINFO`) outside
+  this ledger. Each worker visits one listener and one session slot per tick
+  in rotation and samples again before closing. The count is a lower bound:
+  unsampled sockets or intervals, multiple 32-bit wraps and losses after the
+  last sample are unknown. No series until the first successful sample in
+  that direction; never fill an absent value with zero. `kernel_drop_samples`
+  and `kernel_drop_sample_errors` count successful and failed reads. They
+  don't establish coverage of every socket or count end-to-end loss.
 
 ---
 

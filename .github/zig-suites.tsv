@@ -1,0 +1,16 @@
+# One row per Zig test binary: name TAB required case. Distinct anchors for
+# the seven former 'test' roots. The six proxy builds share their root;
+# expected-skips.tsv also checks their configuration-dependent outcomes.
+test-analyzer	evidence.test.provenance matching has an exit two seam and legacy identity stays explicitly unknown
+test-bench	bench.test.latency samples retain u64 values and report overflow
+test-manifest	validation_manifest.test.canonical json is byte-stable and the digest is domain-separated
+test-payload	request_payload.test.block layout pins every field, endianness and the absolute offset
+test-recorder	evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership
+test-request	request_evidence.test.admission cutoff drains an active request instead of clipping it early
+test-store	validation_store.test.linux: two process writers block freeze until both release and every last byte is hashed
+test-zc-slots-4-evidence-0	config.test.parse a full config
+test-zc-slots-4-evidence-256	config.test.parse a full config
+test-zc-slots-4-slot-mask	config.test.parse a full config
+test-zc-slots-8-evidence-0	config.test.parse a full config
+test-zc-slots-8-evidence-256	config.test.parse a full config
+test-zc-slots-8-slot-mask	config.test.parse a full config

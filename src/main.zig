@@ -281,6 +281,9 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8) !
     // must not also look like one, or a supervisor that restarts on failure
     // leaves the service down (`Restart=on-failure` sees status 0).
     if (completion.ring_unusable > 0) return error.WorkerRingUnusable;
+    // A drain that could not prove its operations finished retained their
+    // memory instead of releasing it: not a clean stop either (#189).
+    if (completion.unsettled > 0) return error.WorkerUnsettled;
 }
 
 /// The signals that stop zl4, and the descriptor that reads them.

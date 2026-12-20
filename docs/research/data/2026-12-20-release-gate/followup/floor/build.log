@@ -1,0 +1,23 @@
++ zig version
+0.17.0
++ zig build -j2 --release -Dtarget=aarch64-linux -Dcpu=baseline -Dcommit=8adbc6ef4561 --prefix /home/bread.guest/z167-lab/192b-0816/src/../build/lab
++ zig build -j2 --release -Dtarget=x86_64-linux -Dcpu=baseline -Dcommit=8adbc6ef4561 --prefix /home/bread.guest/z167-lab/192b-0816/src/../build/release
++ mkdir /home/bread.guest/z167-lab/192b-0816/src/../build/mutant-src
++ git archive HEAD
++ tar -x -C /home/bread.guest/z167-lab/192b-0816/src/../build/mutant-src
++ cd /home/bread.guest/z167-lab/192b-0816/src/../build/mutant-src
++ git apply docs/research/data/2026-12-20-release-gate/live/mutant-altered-payload.patch
++ zig build -j2 --release -Dtarget=aarch64-linux -Dcpu=baseline -Dcommit=8adbc6ef4561 --prefix /home/bread.guest/z167-lab/192b-0816/src/../build/mutant
++ cd /home/bread.guest/z167-lab/192b-0816/src/../build
++ file lab/bin/zl4 mutant/bin/zl4 release/bin/zl4
+lab/bin/zl4:     ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+mutant/bin/zl4:  ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+release/bin/zl4: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
++ sha256sum lab/bin/zl4 mutant/bin/zl4 release/bin/zl4
+11022969f8cfbbae843b73b5959cd08371fb734ab951365799a2f7cbc045eef4  lab/bin/zl4
+11c8bafa0baf98d980d868eddee443b4d9e1655054d4fc891ee9ff2b243b75dc  mutant/bin/zl4
+0cdc160fe6cd9e0bde9ac3f7c285c2fb5141f35f0e3df6d6eeead48fd2f33ae4  release/bin/zl4
++ lab/bin/zl4 -V
+zl4 1.0.0-beta.1 (8adbc6ef4561) -Dtarget=aarch64-linux.5.10...7.2-musl
++ mutant/bin/zl4 -V
+zl4 1.0.0-beta.1 (8adbc6ef4561) -Dtarget=aarch64-linux.5.10...7.2-musl
