@@ -442,12 +442,12 @@ only hold the stop until `drain_timeout`. A reply zl4 has already received is
 sent first. One the server sends afterwards is not delivered: see ADR-0008.
 
 Once a worker's listeners are withdrawn it logs `worker N: listeners
-withdrawn`: every descriptor is closed and every accept or receive armed on
-them has ended. From then on its sockets are gone from the kernel, unless
-another process holds one, and the port can be bound again while the worker
-still drains its connections. Before that line the port is not free, however
-few connections are left. Another zl4 run is still refused the port until
-this one has exited, because the endpoint claim is held until then (#175):
+withdrawn`: the worker has closed its listener descriptors and seen the final
+completion of every accept or receive armed on them. This does not say when
+the port is free. A submitted UDP reply can still hold the socket, as can
+another worker or the supervisor. Check availability with a real replacement
+bind (and listen for TCP), not the log line or the pool counts. The endpoint
+claim still keeps another zl4 run off that port until this one exits (#175):
 restarting zl4 on the same port interrupts the service between the old run's
 withdrawal and the new run's start.
 
@@ -469,11 +469,15 @@ binds itself are shut down as above, whoever else holds them.
 This is not a live takeover. The borrowing run still holds the port's
 endpoint claim, so the next run is refused until the old one has exited, and
 connections the old run accepted end with its drain. The start is refused
-(exit status 2) when an inherited socket is UDP, is not listening, matches no
-`listen tcp` block, or would need an option zl4 sets: `nodelay` must agree
-with the socket's `TCP_NODELAY`, and `defer_accept`, `fastopen`, `rcvbuf`,
-`sndbuf`, `notsent_lowat`, `transparent` and `reuseport_steer cpu` are
-refused. On a refusal the inherited sockets are left listening. A worker
+(exit status 2) before serving any listener if a passed socket is not a
+listening TCP stream, matches no `listen tcp` block, or has `IPV6_V6ONLY`
+on for `[::]`. This wildcard must accept both IPv4 and IPv6; a specific
+IPv6 address such as `[::1]` need not.
+zl4 must be able to read the required options, including `SO_PROTOCOL` and
+`TCP_NODELAY`. `nodelay` must agree with the socket's `TCP_NODELAY`.
+`defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
+`transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
+the inherited sockets untouched. A worker
 whose ring becomes unusable cannot cancel its accept: it closes its
 descriptor, says so, and its ring's reference lasts until the process exits.
 

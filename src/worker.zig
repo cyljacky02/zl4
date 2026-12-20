@@ -1131,11 +1131,9 @@ pub const Worker = struct {
 
     /// Say, once, when every listener of this draining worker is withdrawn:
     /// each descriptor closed and each accept or receive armed on it ended by
-    /// its final completion, so nothing of this worker references the
-    /// sockets any more. An owned socket has left the kernel then, unless
-    /// another process holds it, and its port can be bound again while the
-    /// worker still drains its connections. A borrowed one listens on for its
-    /// holder. Before this line the port is not free, however the pools look.
+    /// its final completion. A UDP reply already submitted on a listener
+    /// can still hold its file: the send belongs to the session, not the
+    /// listener arm. This is not a receipt for port availability.
     fn noteWithdrawn(self: *Worker) void {
         var owned: usize = 0;
         var borrowed: usize = 0;
@@ -1144,7 +1142,7 @@ pub const Worker = struct {
             if (l.borrowed) borrowed += 1 else owned += 1;
         }
         self.withdrawn = true;
-        sys.info("worker {d}: listeners withdrawn: {d} owned shut down and released, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
+        sys.info("worker {d}: listeners withdrawn: {d} owned descriptors closed, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
             self.id, owned, borrowed, self.conns.live,
         });
     }
