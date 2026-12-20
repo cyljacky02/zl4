@@ -74,7 +74,15 @@ pub const Plan = struct {
                 // Ejection on relayed-traffic failures follows the active
                 // checker's threshold, and only where the checker runs.
                 .passive_fail = if (l.health.enabled) l.health.fall else 0,
+                .fresh_bound_ms = upstream.freshnessBoundMs(l.health),
             };
+            g.setLabel(l.proto, l.addr);
+            // What the checker learns about each server, for /metrics (#169).
+            if (l.health.enabled) {
+                const ev = try gpa.alloc(upstream.Evidence, l.servers.len);
+                for (ev) |*e| e.* = .{};
+                g.evidence = ev;
+            }
         }
 
         const backend_sa = try gpa.alloc(posix.sockaddr.storage, cfg.servers.len);

@@ -27,7 +27,9 @@
 //!   down asynchronously, a descriptor inherited elsewhere). So after taking
 //!   its claims a run asks the kernel too: a plain bind of each endpoint,
 //!   without `SO_REUSEPORT`, must not answer `EADDRINUSE`. That is a check at
-//!   one instant, not a lock against a program that binds afterwards.
+//!   one instant, not a lock against a program that binds afterwards. The
+//!   check's socket is bound for that instant and closed before `acquire`
+//!   returns, so a refused start leaves no public socket behind.
 //! - Anything across hosts.
 
 const std = @import("std");
@@ -74,7 +76,7 @@ pub const Claims = struct {
     /// Claim every transport and port `p` binds, in `Key` order, then check
     /// that no socket is still bound to any of its endpoints. On any refusal
     /// every claim taken so far is released, the reason is logged naming the
-    /// endpoint, and nothing has been bound. Port 0 asks the kernel for a
+    /// endpoint, and no listener has been bound. Port 0 asks the kernel for a
     /// fresh port, so it needs no claim.
     pub fn acquire(p: plan.Plan) Error!Claims {
         var eps_buf: [plan.max_endpoints]plan.Endpoint = undefined;
@@ -102,7 +104,7 @@ pub const Claims = struct {
         for (eps) |e| {
             if (e.addr.port == 0 or !stillBound(e)) continue;
             var eb: [160]u8 = undefined;
-            sys.err("{s}: zl4's claim on {s} port {d} was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. Nothing was bound and the claims were released; start again once the port is free", .{
+            sys.err("{s}: zl4's claim on {s} port {d} was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. No listener was bound (the check's own plain binds were closed at once) and the claims were released; start again once the port is free", .{
                 e.describe(&eb), @tagName(e.proto), e.addr.port,
             });
             return error.EndpointStillBound;
