@@ -1,5 +1,10 @@
 # #182 hierarchical resource admission: Process / Wire record
 
+**Follow-up:** [Admission before publication, explicit overload and payload limits](FOLLOWUP.md)
+records the integrated `fdca29e` product, including the new RED controls.
+The account below is historical. In particular, `refuse_new` does **not**
+opt in to send shedding, and an implicit reserve competitor is now refused.
+
 Issue #182 (G2.15 of #167). Branch `cyljacky02/issue-182-hierarchical-admission`,
 cut from local integration `ac4757f` (#181 declarations, #188 accounting, #172
 transactional replacement, #183 FIFO turns, #186 identity). The product change

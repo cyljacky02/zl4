@@ -1,0 +1,28 @@
+cells_serve            pass   
+default_cell           pass   
+cells_scopes           pass   
+cells_ephemeral        pass   
+cells_capacity         pass   
+cells_with_health      pass   
+deadline_impossible    pass   
+dup_cell               pass   
+empty_cell             pass   
+guarantee_enforced     pass   
+implicit_shed          fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_reason', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+min_over_max           pass   
+minima_over_capacity   pass   
+overload_unapproved    pass   
+recovery_move          pass   
+refuse_new_shed        fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_reason', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
+reserve_implicit       fail   ['names_reason']
+reserve_nonconsenting  fail   ['names_reason']
+reserved_default       pass   
+two_cells              pass   
+undefined_cell         pass   
+deadline_declared      pass   
+deadline_unknown       pass   
+receipts_slots         pass   
+receipts_nofile        pass   
+receipts_ports         pass   
+receipts_blind         pass   
+receipts_aux           pass   
