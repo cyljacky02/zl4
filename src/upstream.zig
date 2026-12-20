@@ -41,7 +41,8 @@ pub const Unissued = enum(u8) {
     source_port,
     /// No socket memory or buffer for the probe (ENOBUFS, ENOMEM).
     send_resource,
-    /// Any other refusal by this host before the probe left it.
+    /// Any other refusal by this host before the probe left it; also an
+    /// issued probe whose answer this host could not read or date (#170).
     local_other,
 
     pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other };

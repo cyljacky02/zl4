@@ -306,8 +306,11 @@ def started():
 
 def declared_bound(n_targets, n_listeners, max_timeout):
     """README, "Health checking": a due check starts within
-    ceil(N / (256 - H + 1)) x the longest health_timeout while checks can be
-    issued, plus one checker tick."""
+    ceil(N / (256 - H + 1)) x the longest health_timeout plus one checker
+    tick. The bound is conditional: it assumes checks can be issued, the
+    checker runs, and issuing and settling take next to no time. These rows
+    meet those conditions (an idle guest, loopback peers, -j1 under the
+    timing lock), so a breach here is the scheduler's, not the host's."""
     return math.ceil(n_targets / (SLOTS - n_listeners + 1)) * max_timeout + TICK
 
 
