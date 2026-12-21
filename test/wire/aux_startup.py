@@ -343,7 +343,8 @@ def case_thread_spawn(root):
     facility = {1: 'worker 0', 2: 'health checker', 3: 'stats endpoint'}
     runs, checks, named = {}, {}, {k: 0 for k in facility.values()}
     for k in (1, 2, 3):
-        obs, c, _ = refused(root, f'clone{k}', conf(), [facility[k], 'AGAIN'] if k > 1 else [facility[k]],
+        # Zig's Thread.spawn reports clone's EAGAIN as ThreadQuotaExceeded.
+        obs, c, _ = refused(root, f'clone{k}', conf(), [facility[k], 'ThreadQuotaExceeded'] if k > 1 else [facility[k]],
                             strace_args=['-e', f'inject=clone:error=EAGAIN:when={k}'])
         for f in facility.values():
             named[f] += sum(1 for line in obs['errors'] if f in line) > 0
@@ -390,8 +391,8 @@ def seccomp_program(level, opt, errno):
     nr = {'aarch64': 208, 'x86_64': 54}[os.uname().machine]
     ld, jeq, ret = 0x20, 0x15, 0x06
     prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
-            (ld, 0, 0, 0), (jeq, 0, 4, nr),
-            (ld, 0, 0, 16 + 8 * 1), (jeq, 0, 2, level),
+            (ld, 0, 0, 0), (jeq, 0, 5, nr),
+            (ld, 0, 0, 16 + 8 * 1), (jeq, 0, 3, level),
             (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, opt),
             (ret, 0, 0, 0x00050000 | errno), (ret, 0, 0, 0x7fff0000)]
     raw = b''.join(struct.pack('HBBI', *f) for f in prog)
