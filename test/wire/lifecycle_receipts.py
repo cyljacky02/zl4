@@ -55,7 +55,9 @@ Cases:
                       still relays, and each refused upstream kernel option
                       (the three knobs, TCP_NODELAY, SO_KEEPALIVE and the
                       three keepalive timers) is named once, with its errno,
-                      not per flow; no `[error]` line is written.
+                      not per flow, and as not applied: no line says or
+                      implies any part took effect; no `[error]` line is
+                      written.
 """
 import argparse, fcntl, hashlib, json, os, platform, re, select, signal, socket as s, subprocess as sp, sys, termios, struct, threading, time
 from pathlib import Path as P
@@ -987,8 +989,12 @@ def case_upstream_refused(exe, root):
                   and all('ENOPROTOOPT' not in l and 'NOPROTOOPT (errno 92)' in l and 'named once per run' in l for l in upstream),
                   tuned_knobs_named=knobs == ['notsent_lowat 16384', 'rcvbuf 65536', 'sndbuf 65536']
                   and all('not applied' in l for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT') for l in named[o]),
-                  flow_knobs_named=all('`nodelay on`' in l for l in named['TCP_NODELAY'])
-                  and all('`keepalive on`' in l for o in ('SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT') for l in named[o]),
+                  flow_knobs_named=all(len(named[o]) == 1 for o in FLOW_ASKS) and all('`nodelay on`' in l for l in named['TCP_NODELAY'])
+                  and all('`keepalive on`' in l for o in ('SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT') for l in named[o])
+                  and all(f'setsockopt {o} {FLOW_ASKS[o]} refused' in named[o][0] for o in ('TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT') if named[o]),
+                  # Every option was refused, SO_KEEPALIVE included: no line
+                  # may say or imply that any part of it took effect.
+                  none_implies_success=all('not applied' in l and not re.search(r"partly|adjusted|kernel's default|is on|enabled", l) for l in upstream),
                   no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks
