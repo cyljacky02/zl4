@@ -45,10 +45,17 @@ Cases:
                       (strace) asks 2147483647, never a wrapped int, upstream
                       sockets included; each upstream adjustment is named
                       once per run however many flows; SIGTERM exits 0.
+                      Control: `nodelay` (default on) and `keepalive on` are
+                      asked on every TCP flow's upstream socket and the
+                      kernel takes them, so no line names them and no
+                      `[error]` line is written.
   upstream_refused    `log err`, in-range `rcvbuf`/`sndbuf`/`notsent_lowat`
-                      on a TCP listener; after startup every setsockopt is
-                      refused (strace inject): every flow still relays, and
-                      each refused upstream knob is named once, not per flow.
+                      and `keepalive on` on a TCP listener; after startup
+                      every setsockopt is refused (strace inject): every flow
+                      still relays, and each refused upstream kernel option
+                      (the three knobs, TCP_NODELAY, SO_KEEPALIVE and the
+                      three keepalive timers) is named once, with its errno,
+                      not per flow; no `[error]` line is written.
 """
 import argparse, fcntl, hashlib, json, os, platform, re, select, signal, socket as s, subprocess as sp, sys, termios, struct, threading, time
 from pathlib import Path as P
@@ -872,13 +879,23 @@ def udp_trip(tag, timeout=1.0):
 
 
 TUNED = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (SO_RCVBUF|SO_SNDBUF|TCP_NOTSENT_LOWAT), \[(-?\d+)\], 4\) = (-?\d+)')
+# The best-effort options zl4 asks on each TCP flow's upstream socket, with
+# what `nodelay on` and `keepalive on` ask (the keepalive timers' defaults).
+UPSTREAM_OPTS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT', 'TCP_NODELAY', 'SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT')
+FLOW_ASKS = dict(TCP_NODELAY=1, SO_KEEPALIVE=1, TCP_KEEPIDLE=60, TCP_KEEPINTVL=10, TCP_KEEPCNT=3)
+ANY_OPT = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (' + '|'.join(UPSTREAM_OPTS) + r'), \[(-?\d+)\], 4\) = (-?\d+)')
+
+
+def errors(out):
+    """The `[error]` lines a run wrote."""
+    return [l for l in out.splitlines() if l.startswith('[error]')]
 
 
 def case_upstream_tuning(exe, root):
     """Tuning above setsockopt's int on listeners and upstream sockets."""
     a, b = Backend('A', A_PORT), UdpEcho(UB_PORT)
     text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
-            f'listen tcp {H}:{T} {{\n  rcvbuf 3g\n  sndbuf 3g\n  notsent_lowat 3g\n  server {H}:{A_PORT}\n}}\n'
+            f'listen tcp {H}:{T} {{\n  rcvbuf 3g\n  sndbuf 3g\n  notsent_lowat 3g\n  keepalive on\n  server {H}:{A_PORT}\n}}\n'
             f'listen udp {H}:{U_PORT} {{\n  rcvbuf 3g\n  sndbuf 3g\n  server {H}:{UB_PORT}\n}}\n')
     log = root / 'trace-setsockopt.txt'
     px = Proxy(exe, root, text, 'upstream_tuning', wrap=['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt'])
@@ -899,9 +916,14 @@ def case_upstream_tuning(exe, root):
     calls = [m.groups() for m in map(TUNED.search, log.read_text().splitlines()) if m]
     asked = {o: [int(v) for k, v, _ in calls if k == o] for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT')}
     upstream = [l for l in out.splitlines() if l.startswith('[warn ] upstream sockets:')]
+    # Successful control: TCP_NODELAY (listener 1, each flow 1) and the
+    # keepalive options (each flow 1), asked as `on` asks and taken.
+    flow = [m.groups() for m in map(ANY_OPT.search, log.read_text().splitlines()) if m and m.group(1) in FLOW_ASKS]
     obs = dict(up=up, tcp=tcp, udp=udp, asked={k: sorted(set(v)) for k, v in asked.items()}, counts={k: len(v) for k, v in asked.items()},
                refused=[c for c in calls if c[2] != '0'], upstream_lines=upstream, panic=[l for l in out.splitlines() if ' panic: ' in l][:1],
-               tail=out.splitlines()[-4:], **stop)
+               flow_asked={o: sorted({int(v) for k, v, _ in flow if k == o}) for o in FLOW_ASKS},
+               flow_counts={o: sum(k == o for k, _, _ in flow) for o in FLOW_ASKS}, flow_refused=[c for c in flow if c[2] != '0'],
+               errors=errors(out)[:5], tail=out.splitlines()[-4:], **stop)
     # Listener sockets: TCP 3 options, UDP 2; each TCP flow 3, each UDP flow 2.
     want = dict(SO_RCVBUF=2 + 2 * n, SO_SNDBUF=2 + 2 * n, TCP_NOTSENT_LOWAT=1 + n)
     checks = dict(relays_tcp=all(r == f'A:tt{i}' for i, r in enumerate(tcp)) and all(a.seen.count(f'tt{i}') == 1 for i in range(n)),
@@ -910,6 +932,9 @@ def case_upstream_tuning(exe, root):
                   only_int_max_asked=all(v == [2147483647] for v in obs['asked'].values()),
                   upstream_named_once=sorted(l.split('`')[1].split()[0] for l in upstream) == ['notsent_lowat', 'rcvbuf', 'sndbuf']
                   and all('3221225472` adjusted' in l and '2147483647' in l for l in upstream),
+                  flow_options_taken=all(obs['flow_asked'][o] == [v] for o, v in FLOW_ASKS.items()) and not obs['flow_refused']
+                  and obs['flow_counts']['TCP_NODELAY'] >= 1 + n and all(obs['flow_counts'][o] >= n for o in FLOW_ASKS),
+                  no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks
 
@@ -918,7 +943,7 @@ def case_upstream_refused(exe, root):
     """Upstream tuning refused by the kernel, flow after flow."""
     a = Backend('A', A_PORT)
     text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
-            f'listen tcp {H}:{T} {{\n  rcvbuf 64k\n  sndbuf 64k\n  notsent_lowat 16k\n  server {H}:{A_PORT}\n}}\n')
+            f'listen tcp {H}:{T} {{\n  rcvbuf 64k\n  sndbuf 64k\n  notsent_lowat 16k\n  keepalive on\n  server {H}:{A_PORT}\n}}\n')
     # Startup's own setsockopt calls, from a plain traced start: injection
     # begins after them, whether strace counts per process or per thread.
     log = root / 'trace-startup.txt'
@@ -948,15 +973,23 @@ def case_upstream_refused(exe, root):
     finally:
         px.close()
     trace = log.read_text().splitlines()
-    injected = [m.group(1) for m in map(TUNED.search, trace) if m and m.group(3) == '-1']
+    injected = [m.group(1) for m in map(ANY_OPT.search, trace) if m and m.group(3) == '-1']
     upstream = [l for l in out.splitlines() if l.startswith('[warn ] upstream sockets:')]
-    obs = dict(k=k, up=up, tcp=tcp, injected={o: injected.count(o) for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT')},
-               upstream_lines=upstream, not_opened=[l for l in out.splitlines() if 'not opened' in l][:1], tail=out.splitlines()[-3:], **stop)
+    named = {o: [l for l in upstream if f'setsockopt {o} ' in l] for o in UPSTREAM_OPTS}
+    knobs = sorted(l.split('`')[1] for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT') for l in named[o])
+    obs = dict(k=k, up=up, tcp=tcp, injected={o: injected.count(o) for o in UPSTREAM_OPTS}, upstream_lines=upstream,
+               errors=errors(out)[:5], error_count=len(errors(out)),
+               not_opened=[l for l in out.splitlines() if 'not opened' in l][:1], tail=out.splitlines()[-3:], **stop)
     checks = dict(served=up and not obs['not_opened'],
                   relays=all(r == f'A:rf{i}' for i, r in enumerate(tcp)) and all(a.seen.count(f'rf{i}') == 1 for i in range(n)),
                   refused_flow_after_flow=all(v >= 2 for v in obs['injected'].values()),
-                  each_named_once=sorted(l.split('`')[1] for l in upstream) == ['notsent_lowat 16384', 'rcvbuf 65536', 'sndbuf 65536']
-                  and all('not applied' in l and 'ENOPROTOOPT' not in l and 'NOPROTOOPT (errno 92)' in l for l in upstream),
+                  each_named_once=all(len(v) == 1 for v in named.values()) and len(upstream) == len(UPSTREAM_OPTS)
+                  and all('ENOPROTOOPT' not in l and 'NOPROTOOPT (errno 92)' in l and 'named once per run' in l for l in upstream),
+                  tuned_knobs_named=knobs == ['notsent_lowat 16384', 'rcvbuf 65536', 'sndbuf 65536']
+                  and all('not applied' in l for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT') for l in named[o]),
+                  flow_knobs_named=all('`nodelay on`' in l for l in named['TCP_NODELAY'])
+                  and all('`keepalive on`' in l for o in ('SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT') for l in named[o]),
+                  no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks
 
