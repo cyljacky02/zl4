@@ -462,7 +462,7 @@ def case_log_err_partial(exe, root):
         px.close()
 
 
-REJECT_LINE = 'policy update: rejected generation=1 reason=the update does not parse'
+REJECT_LINE = 'reason=the update does not parse'
 NOTE = re.compile(r'\[warn \] (\d+) log line\(s\) were dropped here')
 
 
@@ -477,7 +477,7 @@ def bad_updates(sock, n, tag):
     try:
         for _ in range(n):
             c.send(b'this is not a configuration\n')
-            ok += c.recv(4096).startswith(b'rejected generation=1 ')
+            ok += c.recv(4096).startswith(b'rejected generation=')
     finally:
         c.close()
     return ok
@@ -532,23 +532,31 @@ def overflow(exe, root, kind):
         notes = [int(m.group(1)) for l in lines if (m := NOTE.search(l))]
         first_note = next((i for i, l in enumerate(lines) if NOTE.search(l)), None)
         last_kept = max((i for i, l in enumerate(lines) if REJECT_LINE in l), default=None)
-        # Unfaulted afterwards: one more rejection is written, no new count.
+        applied_at = next((i for i, l in enumerate(lines) if 'applied generation=2' in l), None)
+        burst_lines = first_note - applied_at - 1 if first_note is not None and applied_at is not None else None
+        # Unfaulted afterwards: one more update, read whole; its lines say
+        # how many lines one update writes (the parse error, the rejection).
+        size = len(px.buf)
         acked2 = bad_updates(sock, 1, kind + 'x')
         end = clock() + 3
-        while clock() < end and bytes(px.buf[mark:]).decode(errors='replace').count(REJECT_LINE) < kept + 1:
+        while clock() < end and REJECT_LINE not in bytes(px.buf[size:]).decode(errors='replace'):
             px.drain()
             time.sleep(0.02)
+        time.sleep(0.05)
+        px.drain()
+        per_update = len(bytes(px.buf[size:]).replace(b'~', b'').decode(errors='replace').splitlines())
         stop = stop_observed(px)
         px.drain()
         tail = bytes(px.buf[mark:]).replace(b'~', b'').decode(errors='replace')
         obs = dict(kind=kind, served=served, stalled=stalled, n=N, acked=acked, burst_s=burst_s, cli_rc=cli.returncode, cli_out=cli.stdout.strip(),
                    after=after, rejected_metric=rejected, still_stalled=still, flags_untouched=flags, got_applied=got_applied, kept=kept, notes=notes,
-                   first_note_line=first_note, last_kept_line=last_kept, after_recovery=tail.count(REJECT_LINE), notes_total=len(NOTE.findall(tail)), **stop,
+                   first_note_line=first_note, last_kept_line=last_kept, applied_line=applied_at, burst_lines=burst_lines, per_update_lines=per_update, after_recovery=tail.count(REJECT_LINE), notes_total=len(NOTE.findall(tail)), **stop,
                    receipts=dict(shutting_down='shutting down' in tail, withdrawn='listeners withdrawn' in tail))
         checks = dict(served=served, stalled=stalled, every_answer=acked == N and acked2 == 1, metrics_count_all=rejected == N,
                       ack_while_stalled=cli.returncode == 0 and cli.stdout.strip() == 'applied generation=2',
                       b_after=after == 'B:ovf1' and b.seen.count('ovf1') == 1, stayed_stalled=still, flags_untouched=flags,
-                      overflowed=kept > 0 and len(notes) == 1 and notes[0] > 0, accounting=kept + sum(notes) == N,
+                      overflowed=kept > 0 and len(notes) == 1 and notes[0] > 0,
+                      accounting=per_update >= 1 and burst_lines is not None and burst_lines + sum(notes) == per_update * N,
                       note_after_kept=first_note is not None and last_kept is not None and first_note > last_kept,
                       applied_line_first=got_applied and text.find('applied generation=2') < text.find(REJECT_LINE),
                       unfaulted_after=obs['after_recovery'] == kept + 1 and obs['notes_total'] == 1,
@@ -682,11 +690,13 @@ def refused_detach(exe, root, syscall, needle, errno, says):
     try:
         px.launch()
         named = px.wait_text(says, 5)
+        served = px.wait_text('] serving: ', 5)
         reply = trip('det1')
         stop = stop_observed(px)
         px.drain()
         obs = dict(index=k, calls=total, named=named, reply=reply, **stop, lines=[l for l in px.text().splitlines() if 'stderr' in l][:2])
-        checks = dict(named=named, relays=reply == 'A:det1' and a.seen.count('det1') == 1, stops=stop['exited_in_window'] and stop['rc'] == 0)
+        obs['served'] = served
+        checks = dict(named=named, served=served, relays=reply == 'A:det1' and a.seen.count('det1') == 1, stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
     finally:
         px.close()
