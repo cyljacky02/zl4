@@ -236,6 +236,8 @@ pub const Control = struct {
     dev: u64 = 0,
     running: *const config.Config,
     policy: *upstream.Policy,
+    /// Every listener's group: fail-open is looked at again on publication.
+    groups: []upstream.Group,
     workers_override: u32,
     buf: []u8,
 
@@ -249,7 +251,7 @@ pub const Control = struct {
         const p = running.policy_socket;
         if (p.len == 0) return null;
         const pol = (if (groups.len > 0) groups[0].policy else null) orelse return null;
-        var self = Control{ .fd = -1, .running = running, .policy = pol, .workers_override = workers_override, .buf = undefined };
+        var self = Control{ .fd = -1, .running = running, .policy = pol, .groups = groups, .workers_override = workers_override, .buf = undefined };
         @memcpy(self.path[0..p.len], p);
         // The directory: owned by this user or root, written by no one else.
         const slash = std.mem.findScalarLast(u8, p, '/').?;
@@ -329,6 +331,13 @@ pub const Control = struct {
                 self.policy.note(.rejected);
                 break :blk .rejected;
             } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
+            // A publication can start or end fail-open with no health
+            // transition (excluding the only UP server, or assigning one):
+            // say so before the answer, as the health path does (#179).
+            if (verdict == .applied) {
+                const gen = self.policy.generation();
+                for (self.groups) |*g| g.noteFailOpen(.{ .publication = gen });
+            }
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
                 .unchanged => sys.info("policy update: {s}; nothing was published", .{reply.text()}),

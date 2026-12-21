@@ -326,7 +326,10 @@ One thread per CPU, pinned, each owning:
 Nothing on the data path is shared. The only cross-core writes in the whole
 system are two atomics per backend (`active`, `consec_fail`) touched once when
 a connection opens and once when it closes, plus a version counter that
-workers poll to notice health changes.
+workers poll to notice health changes, and the routing policy's two
+plan-wide reader counts, which a worker increments and decrements around
+copying a newly published generation (#179; ADR-0002 records the
+exception). Flows stay worker-private.
 
 The one process-wide structure the data path touches is the kernel's fd
 table, and it is sized once, before the first thread exists: `presize_fds`
@@ -621,8 +624,18 @@ What an update does and does not do:
   has K borrowers ... submit again once it is released`, K being the count
   the refusal saw; exit 1, counted as `busy`), nothing published. Once the
   last borrower settles the slot is reclaimed and the same update applies.
-* A listener the update leaves as it was keeps its selection state (round
-  robin position, hash table). A changed one rebuilds it for new keys.
+* Selection state (round robin position, hash table) follows a listener's
+  effective assignment input: its candidates (assignable and UP, or every
+  assignable server while it fails open), their weights and whether it
+  fails open. An update or a health transition that leaves that input as
+  it was keeps the state: a listener the update leaves as it was, a new
+  weight for a server that is DOWN or `assign=off`, or the health of an
+  `assign=off` server. The new weight of a DOWN server is kept and used
+  once the server is UP. When the input really changes, the state is
+  rebuilt for new keys from the start, as before: a server becoming a
+  candidate or not, or a candidate's weight changing (2:1 to 4:2 is a
+  change; no position is carried across it). Hash keys and round-robin
+  ratios are computed as before.
 * Existing flows keep their backend. An established TCP connection stays on
   its backend in both directions, and a UDP flow keeps its upstream binding
   and tuple until it idles out (pinned, as for health). An identical update
@@ -661,6 +674,10 @@ What an update does and does not do:
   server it was sent to. It cannot make a server the policy excludes
   eligible or change another server's eligibility. When every assignable
   server is DOWN, selection fails open to the assignable servers only.
+  Fail-open is decided by the published policy and health together, so an
+  update alone can start or end it (excluding the only UP server, or
+  assigning one); it is logged and reported before the update's answer,
+  as a health transition's is.
 * Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
   per server each) and one copy per worker. No earlier generation is
   retained. A candidate is parsed on its own pages, returned when it is
@@ -757,7 +774,8 @@ index in it:
 
 | Series | Meaning |
 |---|---|
-| `zl4_backend_up` | 1 while the backend takes new work |
+| `zl4_backend_up` | 1 while health says the backend is UP, whether or not the policy assigns it new work |
+| `zl4_backend_eligible` | 1 while the backend takes new assignments: the published policy assigns it and it is UP, or it is assignable and the listener fails open (#179) |
 | `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
 | `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
 | `zl4_health_stale` | 1 once that result is older than the bound |
@@ -765,15 +783,16 @@ index in it:
 | `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
 | `zl4_health_unissued` | the unknowns by `reason` |
 | `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
-| `zl4_listener_fail_open` | 1 while every backend is DOWN |
+| `zl4_listener_fail_open` | 1 while every backend the published policy assigns is DOWN, so new work falls back to those backends; an `assign=off` backend that is UP does not prevent it |
 | `zl4_health_in_flight` | per listener: checks in flight |
 | `zl4_health_waiting` | per listener: backends due and not yet started |
 | `zl4_health_oldest_wait_ms` | per listener: how long the oldest of those has waited |
 | `zl4_health_turn_wait_max_ms` | per listener: the longest any turn has waited since start |
 
-If every backend is down the selector fails open rather than blackholing, and
-lets the connect attempt decide. This matches haproxy and nginx. Entering and
-leaving fail-open is logged.
+If every assignable backend is down the selector fails open to them rather
+than blackholing, and lets the connect attempt decide. This matches haproxy
+and nginx. Entering and leaving fail-open is logged, whether a health
+transition or a policy update caused it.
 
 #### Control capacity for checks (#171)
 

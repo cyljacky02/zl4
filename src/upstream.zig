@@ -1,10 +1,12 @@
 //! upstream.zig — backend bookkeeping and selection.
 //!
 //! `Group` is shared across workers and holds only atomics. `Selector` is
-//! per-worker private state (healthy set, smooth-WRR credits, affinity table)
-//! rebuilt lazily whenever the group's version counter moves, so the data path
-//! never takes a lock and never touches another worker's cache lines except
-//! for the two counters that genuinely must be global.
+//! per-worker private state (candidates, smooth-WRR credits, affinity table)
+//! looked at again lazily whenever the group's version counter or the policy
+//! generation moves, and rebuilt only when its effective input changed, so
+//! the data path never takes a lock and never touches another worker's cache
+//! lines except for the backend counters that genuinely must be global and
+//! the policy's reader counts (ADR-0002's recorded exception, #179).
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -275,7 +277,9 @@ pub const Group = struct {
     /// `proto/address` of the listener, for the log and metrics.
     label_buf: [72]u8 = @splat(0),
     label_len: u8 = 0,
-    /// Every backend is DOWN and selection fails open to all of them.
+    /// Every server the published policy assigns is DOWN, so selection fails
+    /// open to those servers (`noteFailOpen`). A server it excludes, UP or
+    /// not, does not count.
     fail_open: std.atomic.Value(u8) = .init(0),
     /// The health checker's schedule for this listener (#170), written by
     /// its thread for /metrics: checks in flight, backends due and not yet
@@ -310,21 +314,68 @@ pub const Group = struct {
             } else {
                 sys.warn("backend {s} is DOWN", .{self.servers[i].addr.str(&buf)});
             }
-            self.noteFailOpen(i);
+            self.noteFailOpen(.health);
         }
     }
 
+    /// Whether the published policy assigns server `i` new work (weight above
+    /// 0), whatever its health. Never waits for a writer.
+    pub fn assignable(self: *const Group, i: u16) bool {
+        const p = self.policy orelse return self.servers[i].assign and self.servers[i].weight != 0;
+        const r = p.acquire();
+        defer p.release(r);
+        return r.weights[@as(usize, self.first_gid) + i] != 0;
+    }
+
+    /// Whether server `i` takes new assignments now: the published policy
+    /// assigns it and it is UP, or it is assignable and the listener fails
+    /// open. Health (`isUp`) and policy are reported apart; this is both.
+    pub fn eligible(self: *const Group, i: u16) bool {
+        return self.assignable(i) and (self.isUp(i) or self.fail_open.load(.acquire) != 0);
+    }
+
+    const Opening = struct { open: bool, assignable: usize };
+
+    /// Fail-open under the published policy: no assignable server is UP.
+    fn failsOpen(self: *const Group) Opening {
+        var n: usize = 0;
+        var up = false;
+        for (0..self.servers.len) |k| {
+            const i: u16 = @intCast(k);
+            if (!self.assignable(i)) continue;
+            n += 1;
+            up = up or self.isUp(i);
+        }
+        return .{ .open = n != 0 and !up, .assignable = n };
+    }
+
+    pub const Cause = union(enum) { health, publication: u64 };
+
     /// Says when selection starts and stops failing open (`Selector.refresh`
-    /// picks from every backend while none is up). Once per transition, from
-    /// whichever thread made it.
-    fn noteFailOpen(self: *Group, i: u16) void {
-        var buf: [64]u8 = undefined;
-        const open = !self.anyUp();
-        if (open) {
-            if (self.fail_open.swap(1, .acq_rel) == 0)
-                sys.warn("listener {s}: every backend is DOWN, failing open to all {d}", .{ self.label(), self.servers.len });
-        } else if (self.fail_open.swap(0, .acq_rel) == 1) {
-            sys.info("listener {s}: backend {s} is UP, fail-open ended", .{ self.label(), self.servers[i].addr.str(&buf) });
+    /// picks from every assignable server while none of them is up), from
+    /// either input: a health transition or a publication. Once per
+    /// transition, from whichever thread made it. Every caller changed its
+    /// input (health, then `version`; or the generation) before calling, and
+    /// a caller that saw either move while it looked looks again, so the last
+    /// one to finish stores what the current inputs say.
+    pub fn noteFailOpen(self: *Group, cause: Cause) void {
+        while (true) {
+            const v = self.version.load(.acquire);
+            const g = if (self.policy) |p| p.generation() else 1;
+            const o = self.failsOpen();
+            const prev = self.fail_open.swap(@intFromBool(o.open), .acq_rel) != 0;
+            if (prev != o.open) switch (cause) {
+                .health => if (o.open)
+                    sys.warn("listener {s}: every assignable backend is DOWN, failing open to the {d} assignable", .{ self.label(), o.assignable })
+                else
+                    sys.info("listener {s}: an assignable backend is UP, fail-open ended", .{self.label()}),
+                .publication => |gen| if (o.open)
+                    sys.warn("listener {s}: generation {d} assigns only backends that are DOWN, failing open to the {d} assignable", .{ self.label(), gen, o.assignable })
+                else
+                    sys.info("listener {s}: generation {d} assigns a backend that is UP, fail-open ended", .{ self.label(), gen }),
+            };
+            const g2 = if (self.policy) |p| p.generation() else 1;
+            if (self.version.load(.acquire) == v and g2 == g) return;
         }
     }
 
@@ -365,10 +416,6 @@ pub const Group = struct {
             self.setUp(i, false);
     }
 
-    pub fn anyUp(self: *const Group) bool {
-        for (0..self.servers.len) |i| if (self.isUp(@intCast(i))) return true;
-        return false;
-    }
 };
 
 /// Size of the source-affinity table. Fixed, so that a backend going away
@@ -381,10 +428,21 @@ pub const Selector = struct {
     /// The policy generation `weights` was copied from; 0 before the first.
     policy_gen: u64 = 0,
 
+    /// The candidates for a new assignment, in server order: assignable and
+    /// UP, or every assignable server while none is UP (`fail_open`).
     healthy: []u16 = &.{},
     n_healthy: u16 = 0,
+    /// The weight each candidate had when the state was built, parallel to
+    /// `healthy`: with it and `fail_open`, the effective input of the state.
+    cand_w: []u16 = &.{},
+    fail_open: bool = false,
+    /// Scratch for the candidates `refresh` is comparing.
+    next: []u16 = &.{},
+    built: bool = false,
     /// The policy for new assignments this worker last copied (#179):
     /// each server's weight, 0 for one that takes no new assignments.
+    /// Kept whole: a weight the candidates do not use yet (a DOWN server's)
+    /// is the one used once that server is a candidate.
     weights: []u16 = &.{},
     /// Smooth weighted round-robin credits, indexed like `group.servers`.
     credits: []i32 = &.{},
@@ -400,20 +458,23 @@ pub const Selector = struct {
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
         const table_len: usize = if (group.balance == .hash) TABLE_SIZE else 0;
-        const bytes = 2 * n * @sizeOf(u16) + n * @sizeOf(i32) + table_len * @sizeOf(u16) + 64;
+        const bytes = 4 * (std.mem.alignForward(usize, n * @sizeOf(u16), 8)) + std.mem.alignForward(usize, n * @sizeOf(i32), 8) + table_len * @sizeOf(u16) + 64;
         self.mem = try sys.mapAnon(bytes);
 
         var p: usize = 0;
-        const healthy_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
-        p += std.mem.alignForward(usize, n * @sizeOf(u16), 8);
-        const weights_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
-        p += std.mem.alignForward(usize, n * @sizeOf(u16), 8);
+        var u16s: [4][*]u16 = undefined;
+        for (&u16s) |*u| {
+            u.* = @ptrCast(@alignCast(self.mem.ptr + p));
+            p += std.mem.alignForward(usize, n * @sizeOf(u16), 8);
+        }
         const credits_ptr: [*]i32 = @ptrCast(@alignCast(self.mem.ptr + p));
         p += std.mem.alignForward(usize, n * @sizeOf(i32), 8);
 
         self.group = group;
-        self.healthy = healthy_ptr[0..n];
-        self.weights = weights_ptr[0..n];
+        self.healthy = u16s[0][0..n];
+        self.weights = u16s[1][0..n];
+        self.cand_w = u16s[2][0..n];
+        self.next = u16s[3][0..n];
         self.credits = credits_ptr[0..n];
         if (table_len > 0) {
             const table_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
@@ -444,53 +505,69 @@ pub const Selector = struct {
         const g = if (self.group.policy) |p| p.generation() else 1;
         if (v == self.version and g == self.policy_gen) return;
         if (g != self.policy_gen) {
-            // A new generation that leaves this listener's policy as it was
-            // keeps its state: credits, table and sequence (#179).
-            var same = true;
-            const p = self.group.policy;
-            if (p) |pol| {
+            // The whole policy, weights of servers that are not candidates
+            // now included (#179).
+            if (self.group.policy) |pol| {
                 const r = pol.acquire();
-                const mine = r.weights[self.group.first_gid..][0..self.weights.len];
-                same = self.policy_gen != 0 and std.mem.eql(u16, mine, self.weights);
-                @memcpy(self.weights, mine);
+                @memcpy(self.weights, r.weights[self.group.first_gid..][0..self.weights.len]);
                 self.policy_gen = r.generation;
                 if (comptime POLICY_HOLD_TEST) {
                     if (self.held == null and holdRequested()) self.held = r else pol.release(r);
                 } else pol.release(r);
             } else {
                 self.policy_gen = self.group.copyPolicy(self.weights);
-                same = false;
             }
-            if (same and v == self.version) return;
         }
         self.version = v;
 
-        self.n_healthy = 0;
-        self.total_weight = 0;
-        self.uniform = true;
         // Eligibility for a new assignment is the policy's (weight above 0)
         // and health's (UP) together; neither writes the other (#179).
+        var n: u16 = 0;
         for (self.weights, 0..) |wt, i| {
-            self.credits[i] = 0;
             if (wt == 0 or !self.group.isUp(@intCast(i))) continue;
-            self.healthy[self.n_healthy] = @intCast(i);
-            self.n_healthy += 1;
-            self.total_weight += wt;
-            if (wt != 1) self.uniform = false;
+            self.next[n] = @intCast(i);
+            n += 1;
         }
         // Every assignable backend down: fail open rather than blackhole,
         // and let the connect attempt itself decide. Mirrors haproxy/nginx
         // behaviour. A backend the policy excludes stays excluded.
-        if (self.n_healthy == 0) {
+        const open = n == 0;
+        if (open) {
             for (self.weights, 0..) |wt, i| {
                 if (wt == 0) continue;
-                self.healthy[self.n_healthy] = @intCast(i);
-                self.n_healthy += 1;
-                self.total_weight += wt;
-                if (wt != 1) self.uniform = false;
+                self.next[n] = @intCast(i);
+                n += 1;
             }
         }
+        // The state (credits, table, sequence) depends only on the
+        // candidates, their weights and the fail-open mode. A health
+        // transition or a publication that leaves all three as they were
+        // (an excluded or DOWN server's health or weight, another listener's
+        // policy) keeps it; a real change rebuilds it from the start, as a
+        // new listener would (#179).
+        if (self.built and open == self.fail_open and self.sameCandidates(n)) return;
+        self.built = true;
+        self.fail_open = open;
+        self.n_healthy = n;
+        self.total_weight = 0;
+        self.uniform = true;
+        @memset(self.credits, 0);
+        for (self.next[0..n], 0..) |si, k| {
+            const wt = self.weights[si];
+            self.healthy[k] = si;
+            self.cand_w[k] = wt;
+            self.total_weight += wt;
+            if (wt != 1) self.uniform = false;
+        }
         if (self.table.len > 0) self.buildTable();
+    }
+
+    fn sameCandidates(self: *const Selector, n: u16) bool {
+        if (n != self.n_healthy) return false;
+        for (self.next[0..n], self.healthy[0..n], self.cand_w[0..n]) |si, was, wt| {
+            if (si != was or self.weights[si] != wt) return false;
+        }
+        return true;
     }
 
     /// Weighted rendezvous ("highest random weight") hashing. With uniform
@@ -698,6 +775,95 @@ test "least_conn and p2c prefer idle backends" {
         if (sel.pick(&rng, 0, NO_SERVER).? == 3) hits += 1;
     }
     try std.testing.expect(hits > 400); // ~7/16 of draws include the idle one
+}
+
+fn picks(sel: *Selector, rng: *pool.Rng, n: usize, out: []u8) []const u8 {
+    for (out[0..n]) |*c| c.* = 'A' + @as(u8, @intCast(sel.pick(rng, 0, NO_SERVER).?));
+    return out[0..n];
+}
+
+test "an excluded server's health flips keep round robin where it was" {
+    var s: [3]cfg.Server = undefined;
+    var st: [3]ServerState = undefined;
+    var g = testGroup(3, .round_robin, &s, &st);
+    s[2].assign = false;
+    var sel: Selector = .{};
+    try sel.init(&g);
+    defer sel.deinit();
+    var rng = pool.Rng.init(1);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("ABA", picks(&sel, &rng, 3, &buf));
+    var seen: [6]u8 = undefined;
+    for (&seen, 0..) |*c, j| {
+        g.setUp(2, j % 2 == 1);
+        c.* = picks(&sel, &rng, 1, &buf)[0];
+    }
+    try std.testing.expectEqualStrings("BABABA", &seen);
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
+}
+
+test "a DOWN server's new weight keeps the others' cycle and is used once it is UP" {
+    var s: [3]cfg.Server = undefined;
+    var st: [3]ServerState = undefined;
+    var g = testGroup(3, .round_robin, &s, &st);
+    s[0].weight = 2;
+    s[2].weight = 6;
+    var pol = try Policy.init(std.testing.allocator, &s);
+    defer std.testing.allocator.free(pol.slots[0].ptr[0 .. 2 * s.len]);
+    g.policy = &pol;
+    g.setUp(2, false);
+    var sel: Selector = .{};
+    try sel.init(&g);
+    defer sel.deinit();
+    var rng = pool.Rng.init(1);
+    var buf: [18]u8 = undefined;
+    try std.testing.expectEqualStrings("A", picks(&sel, &rng, 1, &buf));
+    s[2].weight = 3;
+    _ = try pol.publish(&s);
+    try std.testing.expectEqualStrings("BA", picks(&sel, &rng, 2, &buf));
+    // A true change (A:B 2:1 -> 4:2) restarts the cycle, as before.
+    s[0].weight = 4;
+    s[1].weight = 2;
+    _ = try pol.publish(&s);
+    try std.testing.expectEqualStrings("A", picks(&sel, &rng, 1, &buf));
+    s[0].weight = 2;
+    s[1].weight = 1;
+    _ = try pol.publish(&s);
+    g.setUp(2, true);
+    var n: [3]u32 = @splat(0);
+    for (picks(&sel, &rng, 18, &buf)) |c| n[c - 'A'] += 1;
+    try std.testing.expectEqual([3]u32{ 6, 3, 9 }, n);
+}
+
+test "fail-open follows the published policy, not health alone" {
+    var s: [2]cfg.Server = undefined;
+    var st: [2]ServerState = undefined;
+    var g = testGroup(2, .round_robin, &s, &st);
+    var pol = try Policy.init(std.testing.allocator, &s);
+    defer std.testing.allocator.free(pol.slots[0].ptr[0 .. 2 * s.len]);
+    g.policy = &pol;
+    g.setUp(1, false);
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
+    try std.testing.expect(g.eligible(0) and !g.eligible(1));
+    s[0].assign = false;
+    _ = try pol.publish(&s);
+    g.noteFailOpen(.{ .publication = pol.generation() });
+    try std.testing.expectEqual(@as(u8, 1), g.fail_open.load(.monotonic));
+    try std.testing.expect(g.isUp(0) and !g.eligible(0) and g.eligible(1));
+    g.setUp(1, true);
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
+    g.setUp(1, false);
+    try std.testing.expectEqual(@as(u8, 1), g.fail_open.load(.monotonic));
+    var sel: Selector = .{};
+    try sel.init(&g);
+    defer sel.deinit();
+    var rng = pool.Rng.init(1);
+    try std.testing.expectEqual(@as(u16, 1), sel.pick(&rng, 0, NO_SERVER).?);
+    s[0].assign = true;
+    _ = try pol.publish(&s);
+    g.noteFailOpen(.{ .publication = pol.generation() });
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
+    try std.testing.expectEqual(@as(u16, 0), sel.pick(&rng, 0, NO_SERVER).?);
 }
 
 test "pick avoids the failed backend on retry" {

@@ -803,7 +803,10 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 /// Labels are the listener (`proto/address`), the server's index within it,
 /// and fixed enumerations, so the series count is bounded by configuration:
 ///
-///   zl4_backend_up                 1 while selectable for new work
+///   zl4_backend_up                 1 while health says UP, whatever the policy
+///   zl4_backend_eligible           1 while it takes new assignments: the
+///                                  published policy assigns it and it is UP,
+///                                  or the listener fails open (#179)
 ///   zl4_health_last_result         result="pass|fail|none" of the last real
 ///                                  check, with its transport and target
 ///   zl4_health_last_result_age_ms  absent while there is none
@@ -815,7 +818,8 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 ///   zl4_health_unissued            the unknowns by reason
 ///   zl4_health_late_turns          turns that began more than one interval
 ///                                  after they fell due (#170)
-///   zl4_listener_fail_open         1 while every backend is DOWN
+///   zl4_listener_fail_open         1 while every server the published
+///                                  policy assigns is DOWN
 ///
 /// and per listener, the checker's schedule (#170):
 ///
@@ -825,10 +829,11 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 ///   zl4_health_turn_wait_max_ms    the longest a turn has waited since start
 fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
-    const Series = enum { up, result, age, stale, unavailable, checks, unissued, late };
+    const Series = enum { up, eligible, result, age, stale, unavailable, checks, unissued, late };
     inline for (comptime std.enums.values(Series)) |series| {
         const name = switch (series) {
             .up => "zl4_backend_up",
+            .eligible => "zl4_backend_eligible",
             .result => "zl4_health_last_result",
             .age => "zl4_health_last_result_age_ms",
             .stale => "zl4_health_stale",
@@ -849,6 +854,9 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
                 const ok = switch (series) {
                     .up => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
                         name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(g.isUp(@intCast(i))),
+                    }),
+                    .eligible => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(g.eligible(@intCast(i))),
                     }),
                     // The connect check is the only one on this build: it
                     // tests a TCP port, never a UDP response.
