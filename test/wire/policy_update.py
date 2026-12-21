@@ -86,6 +86,7 @@ withdraws the peer (`outage`).
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import platform
@@ -342,14 +343,18 @@ def served(text):
     return re.search(r'^\[info \] serving: ', text, re.M) is not None
 
 
+CASE_PROXIES = []  # every proxy this case started: run_case stops those still running
+
+
 class Proxy:
     def __init__(self, binary, d, text, tag):
-        self.binary, self.d = binary, d
+        self.binary, self.d, self.tag = binary, d, tag
         self.cfg = d / f'{tag}.conf'
         self.cfg.write_text(text)
         self.log = d / f'{tag}.log'
         self.lf = open(self.log, 'wb')
         self.p = sp.Popen([binary, '-c', str(self.cfg)], stdout=self.lf, stderr=sp.STDOUT)
+        CASE_PROXIES.append(self)
 
     def wait_serving(self, timeout=10):
         end = time.monotonic() + timeout
@@ -374,6 +379,35 @@ class Proxy:
             rc = 'killed'
         self.lf.close()
         return rc
+
+
+def stop_case_proxies(term_s=5.0, kill_s=2.0):
+    """The case's own proxies still running, stopped: SIGTERM, then SIGKILL
+    after `term_s`, each waited for within a bound. Only the children this
+    case started (CASE_PROXIES), by their own handles, never by name. Returns
+    what was done to each, and the pids that outlived even SIGKILL."""
+    done, survivors = [], []
+    for px in CASE_PROXIES:
+        if px.p.poll() is not None:
+            if not px.lf.closed:
+                px.lf.close()
+            continue
+        how = 'SIGTERM'
+        px.p.send_signal(signal.SIGTERM)
+        try:
+            rc = px.p.wait(term_s)
+        except sp.TimeoutExpired:
+            how = 'SIGKILL'
+            px.p.kill()
+            try:
+                rc = px.p.wait(kill_s)
+            except sp.TimeoutExpired:
+                rc = None
+                survivors.append(px.p.pid)
+        if not px.lf.closed:
+            px.lf.close()
+        done.append(dict(tag=px.tag, pid=px.p.pid, stopped_by=how, rc=rc))
+    return done, survivors
 
 
 def update(binary, d, text, sock, tag):
@@ -854,9 +888,11 @@ def parse_metrics(raw):
         if k in out:
             raise MetricsEvidence(f'series {k} twice')
         try:
-            float(v)
+            finite = math.isfinite(float(v))
         except ValueError:
-            raise MetricsEvidence(f'series {k} value {v!r}') from None
+            finite = False
+        if not finite:
+            raise MetricsEvidence(f'series {k} value {v!r}')
         out[k] = v
     return out
 
@@ -1127,6 +1163,8 @@ def rollback(r, tag, workers=2):
 
 def case_rollback_cohorts(r):
     px, old, newb = rollback_setup(r)
+    if r.fault == 'driver_error':
+        raise MetricsEvidence('controlled driver error (observer fault driver_error), with the proxy serving')
     rollback(r, 'rollback')
     post = Cohort(r, 'post_a', (5021, 5022, 5023), 's1', 'b1')
     for c in (old, newb, post):
@@ -1450,6 +1488,8 @@ OBSERVER_FAULTS = {
     'direction_swap': ('rollback_cohorts', "the driver expects B's outage refusals in the opposite directions "
                        '(receive refusals up, send failures down): b_outage.receive_refused_once_per_b_flow '
                        'and b_outage.no_other_error_moved'),
+    'driver_error': ('rollback_cohorts', 'the driver raises MetricsEvidence while its proxy serves two cohorts: '
+                     'an error row naming it, the proxy stopped by the case cleanup, none left running'),
     'peer_thread_error': ('rollback_late', "after the case, c1's receive is ended without a withdrawal, so its "
                           'thread raises: an error row naming the observer thread, whatever the checks say'),
 }
@@ -1459,12 +1499,96 @@ RUNNER_FAULTS = {
 }
 
 
+def selftest():
+    """Offline checks of the evidence rules (no proxy, no network): every
+    malformed /metrics answer is refused, and outage snapshots that cannot
+    be compared raise instead of reading as zero. Prints 'ok <name>' or
+    'FAIL <name>'; status 1 on any FAIL."""
+    results = []
+
+    def expect(name, refused, f):
+        try:
+            got = f()
+            ok, seen = not refused, got
+        except MetricsEvidence as e:
+            ok, seen = refused, str(e)
+        results.append(ok)
+        print('ok' if ok else 'FAIL', name, '' if ok else repr(seen)[:200])
+
+    body = b'# HELP x\nzl4_io_errors 0\nzl4_peer_resets 1\n'
+
+    def http(b, head=b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n', length=None):
+        n = len(b) if length is None else length
+        return head + b'Content-Length: %d\r\n\r\n' % n + b
+
+    expect('scrape.valid', False, lambda: parse_metrics(http(body)))
+    expect('scrape.truncated_body', True, lambda: parse_metrics(http(body)[:-3]))
+    expect('scrape.longer_body', True, lambda: parse_metrics(http(body) + b'zl4_x 1\n'))
+    expect('scrape.status_500', True, lambda: parse_metrics(http(body, head=b'HTTP/1.1 500 Internal Server Error\r\n')))
+    expect('scrape.http_1_0', True, lambda: parse_metrics(http(body, head=b'HTTP/1.0 200 OK\r\n')))
+    expect('scrape.no_content_length', True, lambda: parse_metrics(b'HTTP/1.1 200 OK\r\n\r\n' + body))
+    expect('scrape.two_content_lengths', True,
+           lambda: parse_metrics(http(body, head=b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n' % len(body))))
+    expect('scrape.content_length_not_digits', True,
+           lambda: parse_metrics(b'HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n' + body))
+    expect('scrape.no_head_end', True, lambda: parse_metrics(body))
+    expect('scrape.duplicate_series', True, lambda: parse_metrics(http(body + b'zl4_peer_resets 2\n')))
+    expect('scrape.line_without_value', True, lambda: parse_metrics(http(body + b'zl4_alone\n')))
+    expect('scrape.not_a_number', True, lambda: parse_metrics(http(body + b'zl4_y x\n')))
+    for v in (b'NaN', b'nan', b'+Inf', b'inf', b'-Inf', b'1e999'):
+        expect(f'scrape.non_finite_{v.decode()}', True, lambda v=v: parse_metrics(http(body + b'zl4_y ' + v + b'\n')))
+    expect('scrape.inf_label_is_not_a_value', False,
+           lambda: parse_metrics(http(body + b'zl4_b_bucket{le="+Inf"} 2\n')))
+
+    full = dict.fromkeys(OUTAGE_SERIES, 0)
+    after = dict(full, **{RECV_REFUSED % 'down': 3})
+    late = 'zl4_udp_kernel_drops_observed{direction="up"}'
+    expect('counters.complete', False, lambda: counter_deltas(full, after))
+    for k in OUTAGE_SERIES:
+        expect(f'counters.missing_both.{k}', True,
+               lambda k=k: counter_deltas({x: v for x, v in full.items() if x != k}, {x: v for x, v in after.items() if x != k}))
+    expect('counters.vanished_after', True, lambda: counter_deltas(full, {k: v for k, v in after.items() if k != 'zl4_peer_resets'}))
+    expect('counters.appeared_after', True, lambda: counter_deltas(full, dict(after, **{'zl4_udp_flows_refused{reason="socket"}': 0})))
+    expect('counters.reset', True, lambda: counter_deltas(dict(full, zl4_peer_resets=5), dict(after, zl4_peer_resets=4)))
+    expect('counters.negative', True, lambda: counter_deltas(dict(full, zl4_io_errors=-1), dict(after, zl4_io_errors=-1)))
+    expect('counters.not_integer', True, lambda: counter_deltas(dict(full, zl4_io_errors=1.5), dict(after, zl4_io_errors=2)))
+    expect('counters.non_finite', True, lambda: counter_deltas(dict(full, zl4_io_errors=float('inf')), dict(after, zl4_io_errors=float('inf'))))
+    expect('counters.late_drops_series_zero', False, lambda: counter_deltas(full, dict(after, **{late: 0})))
+    expect('counters.late_drops_series_nonzero', True, lambda: counter_deltas(full, dict(after, **{late: 2})))
+    expect('counters.late_drops_series_before_only', True, lambda: counter_deltas(dict(full, **{late: 0}), after))
+
+    class Stub:
+        fault = None
+
+        def __init__(self):
+            self.checks = {}
+
+        def check(self, name, ok, **seen):
+            self.checks[name] = dict(ok=bool(ok), **seen)
+
+    def directions(before, aft):
+        s = Stub()
+        outage_directions(s, before, aft, flows=3, lost_sends=0)
+        failed = [k for k, v in s.checks.items() if not v['ok']]
+        if failed:
+            raise MetricsEvidence(f'checks failed {failed}')
+        return s.checks
+
+    expect('outage.complete_passes', False, lambda: directions(full, after))
+    expect('outage.missing_send_and_io_errors', True,
+           lambda: directions({k: v for k, v in full.items() if 'failed' not in k and k != 'zl4_io_errors'},
+                              {k: v for k, v in after.items() if 'failed' not in k and k != 'zl4_io_errors'}))
+    expect('outage.unexplained_send_refusal', True, lambda: directions(full, dict(after, **{SEND_SOCKET % 'up': 1})))
+    return 0 if all(results) else 1
+
+
 def run_case(binary, case, fault=None):
     version = sp.run([binary, '-V'], capture_output=True, timeout=10).stdout.decode(errors='replace').strip()
     row = dict(case=case, kernel=platform.release(), machine=platform.machine(), binary_version=version,
                role='labelled test adapter (-Dpolicy-hold-test), not a release build' if '-Dpolicy-hold-test' in version else 'unmodified binary',
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                netns=os.readlink('/proc/self/ns/net'), uid=os.getuid())
+    CASE_PROXIES.clear()
     try:
         require(os.getuid() != 0, 'not root')
         require(os.environ.get('ISOLATED_NET') == row['netns'], 'in the launcher netns')
@@ -1492,6 +1616,13 @@ def run_case(binary, case, fault=None):
         row.update(verdict='error', error=f'precondition: {e}')
     except Exception as e:  # a crash is an error row, never a pass
         row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+    finally:
+        # A case that ended early (an error, a failed precondition) may leave
+        # its proxies running: stop them, keeping the row's own error.
+        stopped, survivors = stop_case_proxies()
+        row['cleanup'] = dict(stopped=stopped, survivors=survivors)
+        if survivors and row.get('verdict') != 'error':
+            row.update(verdict='error', error=f'proxies outlived SIGKILL: {survivors}')
     # Fail closed: an observer (peer, check target, helper) thread that died
     # of an exception makes the row an error, whatever its checks say.
     row['observer_errors'] = list(OBSERVER_ERRORS)
@@ -1507,6 +1638,7 @@ def main():
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--selftest', action='store_true', help='offline checks of the /metrics evidence rules')
     ap.add_argument('--fault', choices=sorted(OBSERVER_FAULTS) + sorted(RUNNER_FAULTS))
     ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
                     help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
@@ -1514,6 +1646,8 @@ def main():
     if a.validate:
         print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
         return 0
+    if a.selftest:
+        return selftest()
     if a.list:
         print('\n'.join(CASES))
         return 0
