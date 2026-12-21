@@ -182,19 +182,20 @@ def calls(trace):
             if head is None:
                 unresolved += name in RELEVANT
                 continue
-            out.append((i, tid, name, head + tail))
+            if name not in ('exit', 'exit_group'):  # already counted at its start
+                out.append((i, tid, name, head + tail))
             continue
         u = re.match(r'(\w+)\((.*) <unfinished \.\.\.>$', rest)
         if u:
             if u.group(1) in ('exit', 'exit_group'):  # never returns: the call is its start
                 out.append((i, tid, u.group(1), f'{u.group(1)}({u.group(2)}'))
-            else:
-                pending[(tid, u.group(1))] = f'{u.group(1)}({u.group(2)}'
+            pending[(tid, u.group(1))] = f'{u.group(1)}({u.group(2)}'
             continue
         n = re.match(r'(\w+)\(', rest)
         if n:
             out.append((i, tid, n.group(1), rest))
-    unresolved += sum(1 for (_, name) in pending if name in RELEVANT)
+    # exit and exit_group never return: strace may leave them unresumed.
+    unresolved += sum(1 for (_, name) in pending if name in ('bind', 'close', 'clone'))
     return out, unresolved
 
 
@@ -247,6 +248,9 @@ SELFTEST = [
      '101 exit_group(1) = ?\n', (1, 1, 0, True)),
     ('exit_group left unfinished', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n101 close(7) = 0\n'
      '101 exit_group(1 <unfinished ...>\n', (1, 1, 0, True)),
+    ('thread exit split by another thread', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 exit(0 <unfinished ...>\n101 close(7 <unfinished ...>\n102 <... exit resumed>) = ?\n'
+     '101 <... close resumed>) = 0\n101 exit_group(1) = ?\n', (1, 1, 0, True)),
 ]
 
 
@@ -404,6 +408,10 @@ def case_stats_taken(root):
     listening socket of this driver, which takes no zl4 claim. Released, the
     very same address must serve on retry."""
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # As any server would: without it, the TIME_WAIT of a connection it
+    # accepted would block the retry's bind for a minute after the release.
+    # A listening socket conflicts with a bind whatever its options.
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     holder.bind((L4, S))
     holder.listen(4)
     if port_free(S):
