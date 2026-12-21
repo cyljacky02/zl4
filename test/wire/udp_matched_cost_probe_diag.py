@@ -13,6 +13,7 @@ ap.add_argument('--seconds', type=float, default=30)
 args = ap.parse_args()
 here = Path(__file__).resolve().parent
 cg = H.setup_scope(['probe'])
+sp.check_call(['ip', 'link', 'set', 'lo', 'up'])   # the fresh netns starts with lo down (attempt 1 failed on this)
 subprocess_ok = True
 qe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); qe.bind(('127.0.0.1', 0))
 te = socket.socket(socket.AF_INET, socket.SOCK_STREAM); te.bind(('127.0.0.1', 0)); te.listen(4)
