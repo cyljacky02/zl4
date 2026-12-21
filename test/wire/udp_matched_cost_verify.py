@@ -72,13 +72,15 @@ def manifest():
     return lines[1].split()[2], lines[2], drivers, builds
 
 
-def check_numeric_domain(value):
-    # Reject invalid numbers even in auxiliary observations outside the gates.
+def check_numeric_domain(value, path=()):
+    # Only these derived differences can be signed. check_cost recomputes
+    # both from the source clocks and clamps only the conservative CPU addend.
     if isinstance(value, (dict, list)):
-        for child in value.values() if isinstance(value, dict) else value:
-            check_numeric_domain(child)
+        for key, child in value.items() if isinstance(value, dict) else enumerate(value):
+            check_numeric_domain(child, path + (key,))
     elif type(value) in (int, float):
-        require(value >= 0 and math.isfinite(value), 'negative or non-finite observation')
+        signed = path in (('cost', 'noise_s'), ('cost', 'unattributed_s'))
+        require(math.isfinite(value) and (value >= 0 or signed), 'negative or non-finite observation')
 
 
 def numbers(d, keys, *, integer=True):

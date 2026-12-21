@@ -144,7 +144,30 @@ def run(rows):
     return V.verify(rows, kernel=KERNEL, boot=BOOT, blocks=4)
 
 
+def signed_lane(nonidle, scope_us, residual, noise, conservative_us):
+    # Synthetic rows, not wire evidence. Keep clocks matched across arms so
+    # the every-row 2x rule does not obscure the signed-residual checks.
+    rows = lane()
+    for r in rows:
+        c = r['cost']
+        c['guest'].update(nonidle_s=nonidle, idle_s=round(240 - nonidle, 2), softirq_s=.73)
+        c.update(scope_usec=scope_us, driver_usec=scope_us - c['proxy_usec'] - c['probe_usec'],
+                 unattributed_s=residual, noise_s=noise, conservative_usec=conservative_us)
+    return rows
+
+
 class Green(unittest.TestCase):
+    def test_signed_cpu_differences(self):
+        # Two no-proxy clock examples, then a synthetic negative residual.
+        # The driver truncates the unrounded floating residual to microseconds.
+        for clocks in ((2.59, 2171000, .419, -.311, 819000),
+                       (2.58, 2075000, .505, -.225, 904999),
+                       (2.07, 2075000, -.005, -.735, 400000)):
+            with self.subTest(clocks=clocks):
+                v = run(signed_lane(*clocks))
+                self.assertEqual(v['status'], 'decided', v['problems'])
+                self.assertEqual(v['recommended'], 'D')
+
     def test_complete_witnessed_lane_decides(self):
         rows = lane()
         d = rows[2]
@@ -179,6 +202,23 @@ class Red(unittest.TestCase):
         self.assertNotEqual(v['status'], 'decided')
         self.assertIsNone(v['recommended'])
         self.assertIsNone(v.get('copy_only'))
+
+    def test_signed_exceptions_are_exact_and_recomputed(self):
+        for name, change in {
+            'stale-noise': lambda r: r['cost'].update(noise_s=-.734),
+            'stale-residual': lambda r: r['cost'].update(unattributed_s=-.004),
+            'negative-credit': lambda r: r['cost'].update(conservative_usec=395000),
+            'nonfinite-noise': lambda r: r['cost'].update(noise_s=float('-inf')),
+            'nonfinite-residual': lambda r: r['cost'].update(unattributed_s=float('nan')),
+            'negative-counter': lambda r: r['cost'].update(probe_usec=-1),
+            'same-name': lambda r: r['cost']['guest'].update(noise_s=-.735),
+            'nested-cost': lambda r: r['cycles'][0].update(cost={'unattributed_s': -.005}),
+            'signal-exit': lambda r: r['exit'].update(p0=-15),
+        }.items():
+            with self.subTest(name=name):
+                rows = signed_lane(2.07, 2075000, -.005, -.735, 400000)
+                change(rows[2])
+                self.rejected(rows, 'invalid-contradiction')
 
     def test_identity(self):
         for change in (lambda r: r.pop('driver_sha256'),
