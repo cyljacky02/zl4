@@ -856,7 +856,7 @@ change see it (see [Routing-policy updates](#routing-policy-updates-179)): a
 change undone before any look is not logged. One scrape takes one view per
 listener (one policy generation, health read while no transition was in
 progress) for `zl4_backend_up`, `zl4_backend_eligible` and
-`zl4_listener_fail_open`; if health moved during every one of a few
+`zl4_listener_fail_open`; if health or the policy moved during every one of a few
 looks, health is rendered live and the other two are left out with a
 comment saying so.
 

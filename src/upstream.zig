@@ -436,8 +436,8 @@ pub const Group = struct {
     /// Looks again if a change was left dirty (`noteFailOpen` ran out of
     /// turns or looks while inputs moved), so the last change is logged once
     /// inputs hold still for a look even if no later input arrives. The main
-    /// thread calls it for every listener each time it wakes, at most 200 ms
-    /// apart while serving. One load when nothing is dirty; bounded as
+    /// thread calls it for every listener each time it wakes, about every 200 ms
+    /// while serving. One load when nothing is dirty; bounded as
     /// `noteFailOpen` is.
     pub fn recheckFailOpen(self: *Group) void {
         if (self.fail_open_dirty.load(.seq_cst) != 0) self.noteFailOpen();
