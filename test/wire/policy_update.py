@@ -171,7 +171,14 @@ class UdpBackend(threading.Thread):
             self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
 
     def outage(self):
+        # Wake the blocked receive first: a socket a thread still waits on
+        # stays bound after close().
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.s.close()
+        self.join(2)
 
 
 class CheckTarget(threading.Thread):
