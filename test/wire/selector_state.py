@@ -41,7 +41,19 @@ Cases (one JSON row each):
                     with A UP but excluded starts it again (the health path),
                     and an update back to A assignable ends it (the
                     publication path). Health (zl4_backend_up) stays the
-                    servers' own throughout.
+                    servers' own throughout. A fail-open log line may follow
+                    the answer, so the log is waited for (1 s).
+  concurrent_flip   A and B UP with 62 assign=off servers between them, and
+                    two policies with exactly one of A and B assignable. One
+                    thread flips them over the policy socket (the datagram
+                    `--update` sends) as fast as answers come, one scrapes
+                    /metrics and one opens connections, concurrently. Every
+                    scrape must show exactly one of A and B eligible, no
+                    other server eligible, both UP and no fail-open (one view
+                    of one generation per listener); every connection must
+                    reach A or B and nothing else (a receipt says where it
+                    went, not which generation chose it). After the last
+                    answer, new connections reach the last policy's server.
 
 Prints one JSON row with --case. Verdict pass only if every check passed.
 """
@@ -61,7 +73,7 @@ from pathlib import Path
 
 H = '127.0.0.1'
 STATS = 7991
-CASES = ('excluded_health', 'dormant_weights', 'fail_open_publication')
+CASES = ('excluded_health', 'dormant_weights', 'fail_open_publication', 'concurrent_flip')
 BASE = ('workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\n'
         'drain_timeout 0ms\nlog info\nstats 127.0.0.1:%d\npolicy_socket %s\n')
 HEALTH = (' balance round_robin\n health on\n health_interval 200ms\n health_timeout 150ms\n'
@@ -236,6 +248,15 @@ class Run:
         self.checks[name] = dict(ok=bool(ok), **detail)
 
 
+def settle(cond, limit=1.0):
+    end = time.monotonic() + limit
+    while not cond():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 def runs(seq, a='A', b='B', c='C'):
     return dict(A=seq.count(a), B=seq.count(b), C=seq.count(c))
 
@@ -395,24 +416,22 @@ def case_fail_open_publication(r):
         r.check('exclude.answer', rc == 0 and out == 'applied generation=2', rc=rc, out=out)
         r.check('exclude.fail_open_on_publication', s1 == dict(up=[1, 0], eligible=[0, 1], fail_open=1),
                 state=s1, baseline_counterexample=dict(up=[1, 0], fail_open=0))
-        r.check('exclude.logged_once', opens(px) == (1, 0), seen=opens(px))
+        r.check('exclude.logged_once', settle(lambda: opens(px) == (1, 0)), seen=opens(px))
         got = ''.join(peers.ask(VIP, f'excluded/{j}'.encode()) for j in range(4))
         r.check('exclude.receipts_fail_open_to_b', got == 'BBBB', seen=got)
 
         # Health path: B UP ends it; B DOWN with A UP but excluded starts it.
         chk_b.up()
         wait_up({(VIP, 0): 1, (VIP, 1): 1})
-        time.sleep(0.05)
         s2 = state()
-        r.check('b_up.fail_open_ended', s2 == dict(up=[1, 1], eligible=[0, 1], fail_open=0) and opens(px) == (1, 1),
+        r.check('b_up.fail_open_ended', s2 == dict(up=[1, 1], eligible=[0, 1], fail_open=0) and settle(lambda: opens(px) == (1, 1)),
                 state=s2, logs=opens(px))
         got = ''.join(peers.ask(VIP, f'bup/{j}'.encode()) for j in range(3))
         r.check('b_up.receipts', got == 'BBB', seen=got)
         chk_b.down()
         wait_up({(VIP, 0): 1, (VIP, 1): 0})
-        time.sleep(0.05)
         s3 = state()
-        r.check('b_down.fail_open_with_excluded_up', s3 == dict(up=[1, 0], eligible=[0, 1], fail_open=1) and opens(px) == (2, 1),
+        r.check('b_down.fail_open_with_excluded_up', s3 == dict(up=[1, 0], eligible=[0, 1], fail_open=1) and settle(lambda: opens(px) == (2, 1)),
                 state=s3, logs=opens(px), baseline_counterexample=dict(up=[1, 0], fail_open=0))
         got = ''.join(peers.ask(VIP, f'bdown/{j}'.encode()) for j in range(3))
         r.check('b_down.receipts', got == 'BBB', seen=got)
@@ -421,13 +440,103 @@ def case_fail_open_publication(r):
         rc, out = update(r, conf(True), 'a-on')
         s4 = state()
         r.check('restore.answer', rc == 0 and out == 'applied generation=3', rc=rc, out=out)
-        r.check('restore.fail_open_ended_on_publication', s4 == dict(up=[1, 0], eligible=[1, 0], fail_open=0) and opens(px) == (2, 2),
+        r.check('restore.fail_open_ended_on_publication', s4 == dict(up=[1, 0], eligible=[1, 0], fail_open=0) and settle(lambda: opens(px) == (2, 2)),
                 state=s4, logs=opens(px))
         got = ''.join(peers.ask(VIP, f'restore/{j}'.encode()) for j in range(3))
         r.check('restore.receipts', got == 'AAA', seen=got)
         moved = re.findall(r'backend (\d+\.\d+\.\d+\.\d+:\d+) is (UP|DOWN)', px.text())
         r.check('health_never_moved_by_policy', moved == [(f'{H}:9802', s) for s in ('DOWN', 'UP', 'DOWN')],
                 moved=moved, transitions=[l for l in px.text().splitlines() if ' is UP' in l or ' is DOWN' in l or 'fail' in l])
+    finally:
+        r.check('clean_stop', px.stop() == 0)
+
+
+
+# --- concurrent_flip ----------------------------------------------------------
+
+def case_concurrent_flip(r):
+    VIP, FILL, N = 7901, 62, 400
+    chk = Check(9990)
+    chk.up()
+    names = dict(A=9901, B=9902)
+    names.update({f'f{k}': 9910 + k for k in range(FILL)})
+    peers = Peers(names)
+    last = 1 + FILL
+
+    def conf(a_on):
+        t = BASE % (STATS, r.sock) + f'listen tcp {H}:{VIP} {{\n' + HEALTH
+        t += f' server {H}:9901 assign={"on" if a_on else "off"} check={H}:9990\n'
+        t += ''.join(f' server {H}:{9910 + k} assign=off check={H}:9990\n' for k in range(FILL))
+        return t + f' server {H}:9902 assign={"off" if a_on else "on"} check={H}:9990\n}}\n'
+
+    texts = {True: conf(True).encode(), False: conf(False).encode()}
+    px = Proxy(r.binary, r.d, conf(True), 'concurrent')
+    try:
+        wait_up({(VIP, i): 1 for i in range(last + 1)})
+        done = threading.Event()
+        flips, scrapes, receipts, errors = [], [], [], []
+
+        def flipper():
+            try:
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                c.bind('')
+                c.connect(r.sock)
+                c.settimeout(5)
+                for k in range(N):
+                    a_on = k % 2 == 1  # B first: generation 2 assigns B
+                    c.send(texts[a_on])
+                    ans = c.recv(512).decode().strip()
+                    flips.append((time.monotonic(), ans, a_on))
+                    if ans != f'applied generation={k + 2}':
+                        errors.append(f'flip {k}: {ans}')
+                        break
+            except Exception as e:
+                errors.append(f'flipper {type(e).__name__}: {e}')
+            finally:
+                done.set()
+
+        def scraper():
+            while not done.is_set():
+                try:
+                    v = view()
+                except OSError as e:
+                    errors.append(f'scrape {e}')
+                    continue
+                el = [v.get(('zl4_backend_eligible', VIP, i)) for i in range(last + 1)]
+                up = [v.get(('zl4_backend_up', VIP, i)) for i in range(last + 1)]
+                scrapes.append((el[0], el[last], sum(x or 0 for x in el[1:last]), min(u or 0 for u in up),
+                                v.get(('zl4_listener_fail_open', VIP, None))))
+
+        def connector():
+            j = 0
+            while not done.is_set():
+                try:
+                    receipts.append(peers.ask(VIP, f'c/{j}'.encode()))
+                except Exception as e:
+                    errors.append(f'connect {j} {type(e).__name__}: {e}')
+                    return
+                j += 1
+
+        ts = [threading.Thread(target=f, daemon=True) for f in (flipper, scraper, connector)]
+        for th in ts:
+            th.start()
+        for th in ts:
+            th.join(60)
+        torn = [s for s in scrapes if (s[0], s[1]) not in ((1, 0), (0, 1))]
+        r.check('flips.all_applied', len(flips) == N and not errors, flips=len(flips), errors=errors[:5])
+        r.check('scrapes.exactly_one_of_a_b_eligible', scrapes and not torn, scrapes=len(scrapes), torn=len(torn),
+                torn_examples=torn[:5], a_only=sum(1 for s in scrapes if (s[0], s[1]) == (1, 0)),
+                b_only=sum(1 for s in scrapes if (s[0], s[1]) == (0, 1)))
+        r.check('scrapes.no_excluded_eligible_all_up_no_fail_open',
+                all(s[2] == 0 and s[3] == 1 and s[4] == 0 for s in scrapes), bad=[s for s in scrapes if not (s[2] == 0 and s[3] == 1 and s[4] == 0)][:5])
+        r.check('receipts.only_a_or_b', receipts and set(receipts) <= {'A', 'B'}, n=len(receipts), counts=runs(''.join(x if x in 'AB' else 'C' for x in receipts)),
+                others=sorted(set(receipts) - {'A', 'B'}))
+        final = 'A' if flips and flips[-1][2] else 'B'
+        got = ''.join(peers.ask(VIP, f'final/{j}'.encode()) for j in range(4))
+        r.check('final.receipts_follow_last_answer', got == final * 4, seen=got, final=final)
+        v = view()
+        r.check('final.view', [v.get(('zl4_backend_eligible', VIP, i)) for i in (0, last)] == ([1, 0] if final == 'A' else [0, 1]))
+        r.check('no_fail_open_logged', 'failing open' not in px.text() and 'fail-open ended' not in px.text())
     finally:
         r.check('clean_stop', px.stop() == 0)
 
@@ -444,7 +553,7 @@ def run_case(binary, case):
         row['dir'] = str(r.d)
         try:
             dict(excluded_health=case_excluded_health, dormant_weights=case_dormant_weights,
-                 fail_open_publication=case_fail_open_publication)[case](r)
+                 fail_open_publication=case_fail_open_publication, concurrent_flip=case_concurrent_flip)[case](r)
         except Precondition as e:
             row['error'] = f'precondition: {e}'
         row['checks'] = r.checks

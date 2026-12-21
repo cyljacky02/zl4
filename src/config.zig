@@ -396,7 +396,7 @@ const Lexer = struct {
 
 pub const MAX_LISTENERS_HINT = 256;
 const MAX_LISTENERS = MAX_LISTENERS_HINT;
-const MAX_SERVERS = 4096;
+pub const MAX_SERVERS = 4096;
 
 // ---------------------------------------------------------------------------
 // parser

@@ -333,10 +333,10 @@ pub const Control = struct {
             } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
             // A publication can start or end fail-open with no health
             // transition (excluding the only UP server, or assigning one):
-            // say so before the answer, as the health path does (#179).
+            // look again, as the health path does (#179). Bounded and never
+            // waits: a thread already looking at a listener looks again.
             if (verdict == .applied) {
-                const gen = self.policy.generation();
-                for (self.groups) |*g| g.noteFailOpen(.{ .publication = gen });
+                for (self.groups) |*g| g.noteFailOpen();
             }
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),

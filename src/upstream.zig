@@ -181,7 +181,7 @@ pub const Policy = struct {
 
     pub fn note(self: *Policy, o: Outcome) void {
         if (o == .applied) return;
-        _ = self.outcomes[@intFromEnum(o) - 1].fetchAdd(1, .monotonic);
+        _ = self.outcomes[@backingInt(o) - 1].fetchAdd(1, .monotonic);
     }
 
     pub fn stats(self: *const Policy) Stats {
@@ -277,10 +277,17 @@ pub const Group = struct {
     /// `proto/address` of the listener, for the log and metrics.
     label_buf: [72]u8 = @splat(0),
     label_len: u8 = 0,
-    /// Every server the published policy assigns is DOWN, so selection fails
-    /// open to those servers (`noteFailOpen`). A server it excludes, UP or
-    /// not, does not count.
+    /// The fail-open state last logged (`noteFailOpen`): every server the
+    /// published policy assigns was DOWN in one coherent `View`. A server it
+    /// excludes, UP or not, does not count. /metrics takes its own view.
     fail_open: std.atomic.Value(u8) = .init(0),
+    /// Health transitions in progress (`setUp`): a `View` is taken only
+    /// while none is and none completed meanwhile.
+    health_changing: std.atomic.Value(u32) = .init(0),
+    /// `noteFailOpen`: one thread at a time looks and logs; another that
+    /// changed an input marks it dirty instead of waiting.
+    fail_open_busy: std.atomic.Value(u8) = .init(0),
+    fail_open_dirty: std.atomic.Value(u8) = .init(0),
     /// The health checker's schedule for this listener (#170), written by
     /// its thread for /metrics: checks in flight, backends due and not yet
     /// started, the oldest such wait, and the longest wait a turn has had.
@@ -304,9 +311,14 @@ pub const Group = struct {
     }
 
     pub fn setUp(self: *Group, i: u16, up: bool) void {
-        const prev = self.state[i].up.swap(@intFromBool(up), .release);
+        if ((self.state[i].up.load(.seq_cst) != 0) == up) return;
+        // Bracketed for `view`: a reader that overlaps this change, or sees
+        // it half done, looks again instead of combining old and new.
+        _ = self.health_changing.fetchAdd(1, .seq_cst);
+        const prev = self.state[i].up.swap(@intFromBool(up), .seq_cst);
+        if ((prev != 0) != up) _ = self.version.fetchAdd(1, .seq_cst);
+        _ = self.health_changing.fetchSub(1, .seq_cst);
         if ((prev != 0) != up) {
-            _ = self.version.fetchAdd(1, .release);
             var buf: [64]u8 = undefined;
             if (up) {
                 sys.info("backend {s} is UP", .{self.servers[i].addr.str(&buf)});
@@ -314,68 +326,96 @@ pub const Group = struct {
             } else {
                 sys.warn("backend {s} is DOWN", .{self.servers[i].addr.str(&buf)});
             }
-            self.noteFailOpen(.health);
+            self.noteFailOpen();
         }
     }
 
-    /// Whether the published policy assigns server `i` new work (weight above
-    /// 0), whatever its health. Never waits for a writer.
-    pub fn assignable(self: *const Group, i: u16) bool {
-        const p = self.policy orelse return self.servers[i].assign and self.servers[i].weight != 0;
-        const r = p.acquire();
-        defer p.release(r);
-        return r.weights[@as(usize, self.first_gid) + i] != 0;
-    }
+    /// One coherent reading of what decides new assignments on this listener:
+    /// the assignable set from one loan of one policy generation, and every
+    /// server's health read while no health transition was in progress or
+    /// completed. Not a record of past assignments: a worker applies a
+    /// generation when it next assigns.
+    pub const View = struct {
+        pub const Set = std.bit_set.Static(cfg.MAX_SERVERS);
+        generation: u64,
+        assignable: Set = .empty,
+        up: Set = .empty,
+        n_assignable: usize = 0,
+        /// Every assignable server is DOWN: new work falls back to all of
+        /// them, at their weights.
+        open: bool = false,
 
-    /// Whether server `i` takes new assignments now: the published policy
-    /// assigns it and it is UP, or it is assignable and the listener fails
-    /// open. Health (`isUp`) and policy are reported apart; this is both.
-    pub fn eligible(self: *const Group, i: u16) bool {
-        return self.assignable(i) and (self.isUp(i) or self.fail_open.load(.acquire) != 0);
-    }
-
-    const Opening = struct { open: bool, assignable: usize };
-
-    /// Fail-open under the published policy: no assignable server is UP.
-    fn failsOpen(self: *const Group) Opening {
-        var n: usize = 0;
-        var up = false;
-        for (0..self.servers.len) |k| {
-            const i: u16 = @intCast(k);
-            if (!self.assignable(i)) continue;
-            n += 1;
-            up = up or self.isUp(i);
+        /// Takes new assignments in this view: assignable and UP, or
+        /// assignable while the listener fails open.
+        pub fn eligible(self: *const View, i: usize) bool {
+            return self.assignable.isSet(i) and (self.up.isSet(i) or self.open);
         }
-        return .{ .open = n != 0 and !up, .assignable = n };
+    };
+
+    /// Looks at most `view_tries` times; null if health moved during every
+    /// look. The policy loan covers copying this listener's weights only.
+    pub fn view(self: *const Group) ?View {
+        for (0..view_tries) |_| {
+            if (self.health_changing.load(.seq_cst) != 0) continue;
+            const v = self.version.load(.seq_cst);
+            var out = View{ .generation = 1 };
+            if (self.policy) |p| {
+                const r = p.acquire();
+                out.generation = r.generation;
+                for (r.weights[self.first_gid..][0..self.servers.len], 0..) |w, i| {
+                    if (w != 0) out.assignable.set(i);
+                }
+                p.release(r);
+            } else for (self.servers, 0..) |sv, i| {
+                if (sv.assign and sv.weight != 0) out.assignable.set(i);
+            }
+            var any_up = false;
+            for (self.state, 0..) |*st, i| {
+                if (st.up.load(.seq_cst) != 0) out.up.set(i);
+            }
+            if (self.health_changing.load(.seq_cst) != 0 or self.version.load(.seq_cst) != v) continue;
+            for (0..self.servers.len) |i| {
+                if (!out.assignable.isSet(i)) continue;
+                out.n_assignable += 1;
+                any_up = any_up or out.up.isSet(i);
+            }
+            out.open = out.n_assignable != 0 and !any_up;
+            return out;
+        }
+        return null;
     }
 
-    pub const Cause = union(enum) { health, publication: u64 };
+    const view_tries = 4;
+    const fail_open_turns = 8;
 
     /// Says when selection starts and stops failing open (`Selector.refresh`
-    /// picks from every assignable server while none of them is up), from
-    /// either input: a health transition or a publication. Once per
-    /// transition, from whichever thread made it. Every caller changed its
-    /// input (health, then `version`; or the generation) before calling, and
-    /// a caller that saw either move while it looked looks again, so the last
-    /// one to finish stores what the current inputs say.
-    pub fn noteFailOpen(self: *Group, cause: Cause) void {
-        while (true) {
-            const v = self.version.load(.acquire);
-            const g = if (self.policy) |p| p.generation() else 1;
-            const o = self.failsOpen();
-            const prev = self.fail_open.swap(@intFromBool(o.open), .acq_rel) != 0;
-            if (prev != o.open) switch (cause) {
-                .health => if (o.open)
-                    sys.warn("listener {s}: every assignable backend is DOWN, failing open to the {d} assignable", .{ self.label(), o.assignable })
+    /// picks from every assignable server while none of them is up). Called
+    /// after either input changed: a health transition or a publication.
+    /// Bounded and never waits: one caller at a time looks (a coherent
+    /// `View`) and logs a transition only from one; a caller that finds
+    /// another looking marks the inputs dirty and returns, and the one
+    /// looking looks again, at most `fail_open_turns` times. Inputs still
+    /// moving after that stay dirty for the next caller. Neither selection
+    /// nor /metrics reads `fail_open`; it is what the log last said.
+    pub fn noteFailOpen(self: *Group) void {
+        self.fail_open_dirty.store(1, .seq_cst);
+        for (0..2) |_| {
+            if (self.fail_open_busy.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return;
+            var turns: usize = 0;
+            while (turns < fail_open_turns and self.fail_open_dirty.swap(0, .seq_cst) != 0) : (turns += 1) {
+                const v = self.view() orelse {
+                    self.fail_open_dirty.store(1, .seq_cst);
+                    continue;
+                };
+                const prev = self.fail_open.swap(@intFromBool(v.open), .acq_rel) != 0;
+                if (prev == v.open) continue;
+                if (v.open)
+                    sys.warn("listener {s}: every assignable backend is DOWN under generation {d}, failing open to the {d} assignable", .{ self.label(), v.generation, v.n_assignable })
                 else
-                    sys.info("listener {s}: an assignable backend is UP, fail-open ended", .{self.label()}),
-                .publication => |gen| if (o.open)
-                    sys.warn("listener {s}: generation {d} assigns only backends that are DOWN, failing open to the {d} assignable", .{ self.label(), gen, o.assignable })
-                else
-                    sys.info("listener {s}: generation {d} assigns a backend that is UP, fail-open ended", .{ self.label(), gen }),
-            };
-            const g2 = if (self.policy) |p| p.generation() else 1;
-            if (self.version.load(.acquire) == v and g2 == g) return;
+                    sys.info("listener {s}: an assignable backend is UP under generation {d}, fail-open ended", .{ self.label(), v.generation });
+            }
+            self.fail_open_busy.store(0, .release);
+            if (self.fail_open_dirty.load(.seq_cst) == 0) return;
         }
     }
 
@@ -415,7 +455,6 @@ pub const Group = struct {
         if (self.passive_fail != 0 and n >= self.passive_fail and self.isUp(i))
             self.setUp(i, false);
     }
-
 };
 
 /// Size of the source-affinity table. Fixed, so that a backend going away
@@ -844,12 +883,13 @@ test "fail-open follows the published policy, not health alone" {
     g.policy = &pol;
     g.setUp(1, false);
     try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
-    try std.testing.expect(g.eligible(0) and !g.eligible(1));
+    try std.testing.expect(g.view().?.eligible(0) and !g.view().?.eligible(1));
     s[0].assign = false;
     _ = try pol.publish(&s);
-    g.noteFailOpen(.{ .publication = pol.generation() });
+    g.noteFailOpen();
     try std.testing.expectEqual(@as(u8, 1), g.fail_open.load(.monotonic));
-    try std.testing.expect(g.isUp(0) and !g.eligible(0) and g.eligible(1));
+    const v = g.view().?;
+    try std.testing.expect(v.up.isSet(0) and !v.eligible(0) and v.eligible(1) and v.open and v.generation == 2);
     g.setUp(1, true);
     try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
     g.setUp(1, false);
@@ -861,7 +901,7 @@ test "fail-open follows the published policy, not health alone" {
     try std.testing.expectEqual(@as(u16, 1), sel.pick(&rng, 0, NO_SERVER).?);
     s[0].assign = true;
     _ = try pol.publish(&s);
-    g.noteFailOpen(.{ .publication = pol.generation() });
+    g.noteFailOpen();
     try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
     try std.testing.expectEqual(@as(u16, 0), sel.pick(&rng, 0, NO_SERVER).?);
 }
