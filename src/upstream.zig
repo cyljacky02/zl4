@@ -164,6 +164,19 @@ pub const Policy = struct {
         busy: u64,
     };
 
+    /// `servers` is the plan's flat server table (`Config.servers`).
+    pub fn init(gpa: std.mem.Allocator, servers: []const cfg.Server) std.mem.Allocator.Error!Policy {
+        const mem = try gpa.alloc(u16, 2 * servers.len);
+        const p = Policy{ .slots = .{ mem[0..servers.len], mem[servers.len..] }, .active = .init(1 << 1) };
+        for (servers, p.slots[0]) |sv, *w| w.* = if (sv.assign) sv.weight else 0;
+        @memcpy(p.slots[1], p.slots[0]);
+        return p;
+    }
+
+    pub fn generation(self: *const Policy) u64 {
+        return self.active.load(.seq_cst) >> 1;
+    }
+
     pub fn note(self: *Policy, o: Outcome) void {
         if (o == .applied) return;
         _ = self.outcomes[@intFromEnum(o) - 1].fetchAdd(1, .monotonic);
@@ -380,8 +393,8 @@ pub const Selector = struct {
 
     table: []u16 = &.{},
     mem: []align(sys.page_size) u8 = &.{},
-    /// The borrow the test adapter keeps (`POLICY_HOLD_TEST`); always null
-    /// in any other build.
+    /// The borrow the test adapter keeps (`POLICY_HOLD_TEST`); `void`, no
+    /// storage, in any other build.
     held: if (POLICY_HOLD_TEST) ?Policy.Read else void = if (POLICY_HOLD_TEST) null else {},
 
     pub fn init(self: *Selector, group: *Group) !void {
