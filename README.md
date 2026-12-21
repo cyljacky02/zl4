@@ -1040,7 +1040,16 @@ errno:
 - the stop signals (`signalfd`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
-  refuses the start; it is never "stats endpoint disabled";
+  refuses the start; it is never "stats endpoint disabled". Then a test of
+  a scrape's client I/O, on two transient descriptors of a private AF_UNIX
+  socketpair (never the listener or its queue, and counted nowhere): the
+  same wait, request read and answer writes a scrape uses must read back
+  the whole test request and deliver the whole test answer within the
+  client bound, or the start is refused naming the call and errno, or the
+  bytes read. It proves those calls work in this process, not TCP: an
+  accept, or a refusal specific to TCP sockets, is first met by a real
+  scrape, and a failure after activation is logged once and outlived, not
+  a refusal;
 - `health`: the checker's memory, had before any worker is staged, and its
   thread;
 - the stats endpoint's thread;

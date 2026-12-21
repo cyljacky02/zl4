@@ -1152,6 +1152,69 @@ pub const Server = struct {
             sys.err("stats endpoint {s}: its bound address could not be read ({s}); not opened", .{ self.addr.str(&b), @errorName(e) });
             return e;
         };
+        try self.preflight();
+    }
+
+    /// What a scrape needs of this process besides the listener: the waits,
+    /// the request read and the answer's writes on a client's socket,
+    /// exercised by `receive` and `deliver` themselves on a private AF_UNIX
+    /// socketpair (two transient descriptors), before anything serves
+    /// (#177). It passes only when the request it sent was read back whole
+    /// and its answer arrived whole, within one `client_timeout_ms`, however
+    /// often a call is interrupted. The listener and its queue are not
+    /// touched and nothing is counted. It does not exercise TCP: an accept,
+    /// or a refusal specific to TCP sockets, is first met by a real scrape,
+    /// and a failure after this is `serve`'s to report and outlive.
+    fn preflight(self: *Server) sys.Error!void {
+        var b: [64]u8 = undefined;
+        var pair: [2]i32 = undefined;
+        const prc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair);
+        if (linux.errno(prc) != .SUCCESS) {
+            sys.err("stats endpoint {s}: no socketpair to test a scrape's client I/O ({s}); not opened", .{ self.addr.str(&b), @tagName(linux.errno(prc)) });
+            return error.Sys;
+        }
+        defer sys.closeFd(pair[0]);
+        defer sys.closeFd(pair[1]);
+        const request = "GET /metrics HTTP/1.1\r\n\r\n";
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        var private_stop = std.atomic.Value(bool).init(false);
+        const end = sys.nowMs() + self.client_timeout_ms;
+        const sent = linux.write(pair[1], request, request.len);
+        var drained: usize = 0;
+        const outcome: Answer = if (linux.errno(sent) != .SUCCESS or sent != request.len)
+            .{ .failed = .{ .what = "write of the test request", .errno = linux.errno(sent) } }
+        else if (receive(&private_stop, pair[0], end, &drained)) |a|
+            a
+        else if (drained != request.len) {
+            // A silent client still gets the document; this one was not
+            // silent, so anything short of its request is a read that
+            // does not work (end of file, nothing, or interrupted until
+            // the deadline).
+            sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket read {d} of the {d} request bytes it sent within {d} ms; no scrape could be answered with certainty, so not opened", .{ self.addr.str(&b), drained, request.len, self.client_timeout_ms });
+            return error.Sys;
+        } else deliver(&private_stop, pair[0], &.{reply}, end);
+        var got: [reply.len + 1]u8 = undefined;
+        var n: usize = 0;
+        while (outcome == .answered and n < got.len and sys.nowMs() < end) {
+            const rc = linux.read(pair[1], got[n..].ptr, got.len - n);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) break else {
+                    n += rc;
+                },
+                .INTR => {},
+                else => break,
+            }
+        }
+        switch (outcome) {
+            .answered => if (std.mem.eql(u8, got[0..n], reply)) return,
+            .failed => |f| {
+                sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket failed: {s} failed ({s}); no scrape could be answered, so not opened", .{ self.addr.str(&b), f.what, @tagName(f.errno) });
+                return error.Sys;
+            },
+            .client, .stopped => {},
+        }
+        sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket did not return its answer ({s}); not opened", .{ self.addr.str(&b), @tagName(outcome) });
+        return error.Sys;
     }
 
     /// Release what `open` acquired, once nothing serves on it. Repeatable.
@@ -1260,8 +1323,20 @@ pub const Server = struct {
     /// takes it a little at a time does not renew the budget with each part.
     /// `stop` is checked before every write and between poll slices.
     fn answer(self: *Server, cfd: sys.fd_t, body: []u8, head: *[256]u8) Answer {
-        // Drain (and ignore) the request; we only serve one document.
-        switch (awaitClient(self.stop, cfd, linux.POLL.IN, sys.nowMs() + self.client_timeout_ms)) {
+        var drained: usize = 0;
+        if (receive(self.stop, cfd, sys.nowMs() + self.client_timeout_ms, &drained)) |a| return a;
+        const payload = render(self.reg, body);
+        // About 110 bytes and the length's digits: it always fits `head`.
+        const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
+        return deliver(self.stop, cfd, &.{ hdr, payload }, sys.nowMs() + self.client_timeout_ms);
+    }
+
+    /// Waits for the request until `end` and drains (and ignores) it: we
+    /// only serve one document. Null when the answer may be written, with
+    /// `drained` the bytes read: none for a client silent until `end` or
+    /// gone, and none when reads are interrupted until `end`.
+    fn receive(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, end: u64, drained: *usize) ?Answer {
+        switch (awaitClient(stop, cfd, linux.POLL.IN, end)) {
             .ready, .timed_out => {},
             .stopped => return .stopped,
             .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
@@ -1270,20 +1345,30 @@ pub const Server = struct {
         while (true) {
             const rc = linux.read(cfd, &scratch, scratch.len);
             switch (linux.errno(rc)) {
-                .SUCCESS, .AGAIN => break,
-                .INTR => continue,
+                .SUCCESS => {
+                    drained.* = rc;
+                    break;
+                },
+                .AGAIN => break,
+                .INTR => {
+                    if (stop.load(.acquire)) return .stopped;
+                    if (sys.nowMs() >= end) break;
+                    continue;
+                },
                 .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => return .client,
                 else => |e| return .{ .failed = .{ .what = "read", .errno = e } },
             }
         }
-        const payload = render(self.reg, body);
-        // About 110 bytes and the length's digits: it always fits `head`.
-        const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
-        const end = sys.nowMs() + self.client_timeout_ms;
-        for ([_][]const u8{ hdr, payload }) |part| {
+        return null;
+    }
+
+    /// Writes `parts` in order by `end`, waiting for the client between
+    /// partial writes; `stop` is checked before every write.
+    fn deliver(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, parts: []const []const u8, end: u64) Answer {
+        for (parts) |part| {
             var off: usize = 0;
             while (off < part.len) {
-                if (self.stop.load(.acquire)) return .stopped;
+                if (stop.load(.acquire)) return .stopped;
                 if (sys.nowMs() >= end) return .client;
                 const rc = linux.write(cfd, part.ptr + off, part.len - off);
                 switch (linux.errno(rc)) {
@@ -1292,7 +1377,7 @@ pub const Server = struct {
                         off += rc;
                     },
                     .INTR => {},
-                    .AGAIN => switch (awaitClient(self.stop, cfd, linux.POLL.OUT, end)) {
+                    .AGAIN => switch (awaitClient(stop, cfd, linux.POLL.OUT, end)) {
                         .ready => {},
                         .timed_out => return .client,
                         .stopped => return .stopped,
@@ -1735,14 +1820,18 @@ test "stats endpoint: an answer has one write budget in all, however the client 
     defer sys.closeFd(pair.server);
     var got: usize = 0;
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
-    defer reader.join();
     const t0 = sys.nowMs();
     const outcome = server.answer(pair.server, body, &head);
     const took = sys.nowMs() - t0;
-    // Ends the reader: it sees EOF once what was sent is read.
+    // Ends the reader: it sees EOF once what was sent is read. Joined
+    // before `got` is read, so the count is the reader's last.
     _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    reader.join();
     try std.testing.expect(outcome == .client);
     try std.testing.expect(took <= 500 + STOP_LOOK_MS);
+    // The budget ended a delivery in progress: part of the document, not
+    // none of it and not all of it, reached the client.
+    try std.testing.expect(got > 0 and got < render(&reg, body).len);
 }
 
 test "stats endpoint: a stop ends an answer being written, between its partial writes" {
@@ -1763,20 +1852,27 @@ test "stats endpoint: a stop ends an answer being written, between its partial w
     defer sys.closeFd(pair.server);
     var got: usize = 0;
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
-    defer reader.join();
-    const stopper = try std.Thread.spawn(.{}, struct {
+    const stopper = std.Thread.spawn(.{}, struct {
         fn run(s: *std.atomic.Value(bool)) void {
             sys.sleepMs(150);
             s.store(true, .release);
         }
-    }.run, .{&stop});
-    defer stopper.join();
+    }.run, .{&stop}) catch |e| {
+        _ = linux.shutdown(pair.server, linux.SHUT.WR);
+        reader.join();
+        return e;
+    };
     const t0 = sys.nowMs();
     const outcome = server.answer(pair.server, body, &head);
     const took = sys.nowMs() - t0;
     _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    stopper.join();
+    reader.join();
     try std.testing.expect(outcome == .stopped);
     try std.testing.expect(took <= 150 + STOP_LOOK_MS + 100);
+    // The stop came between partial writes: part of the document reached
+    // the client first.
+    try std.testing.expect(got > 0 and got < render(&reg, body).len);
 }
 
 test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {
