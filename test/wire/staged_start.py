@@ -708,7 +708,7 @@ def signal_staged(exe, root, tag_prefix, a, b, port=P):
         queued_arrivals=len(queued) > 0,
         exits_by_itself_clean=not alive and rc == 0,
         says_stopped_before_serving='stopped before serving' in text,
-        never_claimed_serving='workers running' not in text and 'serving:' not in text,
+        never_claimed_serving='workers running' not in text and '] serving:' not in text,
         no_backend_receipt=obs['backend_tcp'] == 0 and obs['backend_udp'] == 0,
         no_client_answered=obs['tcp_answered'] == 0 and obs['udp_answered'] == 0,
         listeners_closed=obs['closed']['bound'] >= 2 and obs['closed']['bound'] == obs['closed']['closed'],
@@ -744,7 +744,7 @@ def run_receipt(exe, root):
     head = VALID_HEAD + f'stats {L4}:{stats}\n'
     listeners = [CANDIDATE[0] + ('health_interval 200ms',), CANDIDATE[1]]
     obs, text = serve_staged(exe, root, 'receipt', head, [HOLD_SPAWN], a, b, listeners)
-    lines = [ln for ln in text.splitlines() if 'serving:' in ln]
+    lines = [ln for ln in text.splitlines() if '] serving:' in ln]
     line = lines[0] if lines else ''
     first_receipt = min([t for t, tag in a.receipts() if tag] + [t for t, _ in b.receipts()], default=None)
     checks = dict(
