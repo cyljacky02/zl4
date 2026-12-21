@@ -71,6 +71,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan_wire as pw  # noqa: E402  the wire runners' shared row validation
+
 H = '127.0.0.1'
 STATS = 7991
 CASES = ('excluded_health', 'dormant_weights', 'fail_open_publication', 'concurrent_flip')
@@ -169,14 +172,72 @@ def metrics():
 SERIES = re.compile(r'^(zl4_backend_up|zl4_backend_eligible|zl4_listener_fail_open)\{listener="tcp/[^:]+:(\d+)"(?:,server="(\d+)")?[^}]*\} (\d+)$')
 
 
-def view(body=None):
-    """{(series, vip, server or None): value} for the selector series."""
+def view(body=None, dups=None):
+    """{(series, vip, server or None): value} for the selector series. A series
+    seen twice keeps its first value and is listed in `dups` when given, else
+    raises: one scrape never says two things about one server."""
     out = {}
     for line in (body or metrics()).splitlines():
         m = SERIES.match(line)
         if m:
-            out[(m[1], int(m[2]), None if m[3] is None else int(m[3]))] = int(m[4])
+            key = (m[1], int(m[2]), None if m[3] is None else int(m[3]))
+            if key in out:
+                if dups is None:
+                    raise ValueError(f'duplicate series {key}')
+                dups.append(key)
+                continue
+            out[key] = int(m[4])
     return out
+
+
+def judge_scrape(body, vip, last):
+    """One concurrent_flip scrape: ab is (eligible A, eligible B), None if
+    absent; problems lists every expected series that is absent or repeated,
+    any unexpected server, an excluded server (1..last-1) eligible, a server
+    not UP and fail-open. An absent series is never read as 0."""
+    dups = []
+    v = view(body, dups)
+    problems = [f"duplicate {s.split('_')[-1]} {i}" for s, x, i in dups if x == vip]
+    for i in range(last + 1):
+        e = v.get(('zl4_backend_eligible', vip, i))
+        if e is None:
+            problems.append(f'eligible {i} missing')
+        elif 0 < i < last and e != 0:
+            problems.append(f'eligible {i} = {e}')
+    for i in range(last + 1):
+        u = v.get(('zl4_backend_up', vip, i))
+        if u is None:
+            problems.append(f'up {i} missing')
+        elif u != 1:
+            problems.append(f'up {i} = {u}')
+    problems += [f"unexpected {s.split('_')[-1]} {i}" for s, x, i in sorted(v, key=str)
+                 if x == vip and i is not None and not 0 <= i <= last]
+    f = v.get(('zl4_listener_fail_open', vip, None))
+    if f is None:
+        problems.append('fail_open missing')
+    elif f != 0:
+        problems.append(f'fail_open = {f}')
+    return dict(ab=(v.get(('zl4_backend_eligible', vip, 0)), v.get(('zl4_backend_eligible', vip, last))),
+                problems=problems)
+
+
+def guarded(name, f, errors):
+    """A thread target that records a crash in `errors` rather than dying
+    silently after earlier good work."""
+    def run():
+        try:
+            f()
+        except Exception as e:
+            errors.append(f'{name} crashed: {type(e).__name__}: {e}')
+    return run
+
+
+def finish(ts, limit):
+    """Join every thread within one budget; the names of those still running."""
+    end = time.monotonic() + limit
+    for th in ts:
+        th.join(max(0.0, end - time.monotonic()))
+    return [th.name for th in ts if th.is_alive()]
 
 
 def wait_up(want, limit=3.0):
@@ -490,45 +551,41 @@ def case_concurrent_flip(r):
                     if ans != f'applied generation={k + 2}':
                         errors.append(f'flip {k}: {ans}')
                         break
-            except Exception as e:
-                errors.append(f'flipper {type(e).__name__}: {e}')
             finally:
                 done.set()
 
         def scraper():
             while not done.is_set():
                 try:
-                    v = view()
+                    body = metrics()
                 except OSError as e:
                     errors.append(f'scrape {e}')
                     continue
-                el = [v.get(('zl4_backend_eligible', VIP, i)) for i in range(last + 1)]
-                up = [v.get(('zl4_backend_up', VIP, i)) for i in range(last + 1)]
-                scrapes.append((el[0], el[last], sum(x or 0 for x in el[1:last]), min(u or 0 for u in up),
-                                v.get(('zl4_listener_fail_open', VIP, None))))
+                scrapes.append(judge_scrape(body, VIP, last))
 
         def connector():
             j = 0
             while not done.is_set():
-                try:
-                    receipts.append(peers.ask(VIP, f'c/{j}'.encode()))
-                except Exception as e:
-                    errors.append(f'connect {j} {type(e).__name__}: {e}')
-                    return
+                receipts.append(peers.ask(VIP, f'c/{j}'.encode()))
                 j += 1
 
-        ts = [threading.Thread(target=f, daemon=True) for f in (flipper, scraper, connector)]
+        ts = [threading.Thread(target=guarded(n, f, errors), daemon=True, name=n)
+              for n, f in (('flipper', flipper), ('scraper', scraper), ('connector', connector))]
         for th in ts:
             th.start()
-        for th in ts:
-            th.join(60)
-        torn = [s for s in scrapes if (s[0], s[1]) not in ((1, 0), (0, 1))]
+        alive = finish(ts, 60)
+        if alive:
+            done.set()  # let a survivor stop, but its run is not counted as finished
+        r.check('threads.finished', not alive and not any('crashed' in e for e in errors),
+                alive=alive, crashed=[e for e in errors if 'crashed' in e][:5])
+        torn = [s['ab'] for s in scrapes if s['ab'] not in ((1, 0), (0, 1))]
         r.check('flips.all_applied', len(flips) == N and not errors, flips=len(flips), errors=errors[:5])
         r.check('scrapes.exactly_one_of_a_b_eligible', scrapes and not torn, scrapes=len(scrapes), torn=len(torn),
-                torn_examples=torn[:5], a_only=sum(1 for s in scrapes if (s[0], s[1]) == (1, 0)),
-                b_only=sum(1 for s in scrapes if (s[0], s[1]) == (0, 1)))
-        r.check('scrapes.no_excluded_eligible_all_up_no_fail_open',
-                all(s[2] == 0 and s[3] == 1 and s[4] == 0 for s in scrapes), bad=[s for s in scrapes if not (s[2] == 0 and s[3] == 1 and s[4] == 0)][:5])
+                torn_examples=torn[:5], a_only=sum(1 for s in scrapes if s['ab'] == (1, 0)),
+                b_only=sum(1 for s in scrapes if s['ab'] == (0, 1)))
+        bad = [s['problems'] for s in scrapes if s['problems']]
+        r.check('scrapes.every_series_once_no_excluded_eligible_all_up_no_fail_open', scrapes and not bad,
+                bad=len(bad), examples=[p[:5] for p in bad[:5]])
         r.check('receipts.only_a_or_b', receipts and set(receipts) <= {'A', 'B'}, n=len(receipts), counts=runs(''.join(x if x in 'AB' else 'C' for x in receipts)),
                 others=sorted(set(receipts) - {'A', 'B'}))
         final = 'A' if flips and flips[-1][2] else 'B'
@@ -568,21 +625,131 @@ def run_case(binary, case):
     return row
 
 
+# --- offline controls (no proxy, no network) ----------------------------------
+
+def _body(vip=7901, last=63, el=None, up=None, fail_open=0, extra=()):
+    """A /metrics body: eligibility A-only, every server UP, unless overridden.
+    A value None omits that series."""
+    el = {i: int(i == 0) for i in range(last + 1)} if el is None else el
+    up = {i: 1 for i in range(last + 1)} if up is None else up
+    lines = [f'zl4_backend_eligible{{listener="tcp/127.0.0.1:{vip}",server="{i}"}} {x}' for i, x in el.items() if x is not None]
+    lines += [f'zl4_backend_up{{listener="tcp/127.0.0.1:{vip}",server="{i}"}} {x}' for i, x in up.items() if x is not None]
+    if fail_open is not None:
+        lines.append(f'zl4_listener_fail_open{{listener="tcp/127.0.0.1:{vip}"}} {fail_open}')
+    return '\n'.join(lines + list(extra)) + '\n'
+
+
+def selftest():
+    """Deterministic controls of the runner's judgement of a driver invocation
+    and of concurrent_flip's scrape and thread judgement."""
+    bad = []
+
+    def expect(name, got, want):
+        print(f"{'ok  ' if got == want else 'FAIL'} {name}: {got!r}")
+        if got != want:
+            bad.append(name)
+
+    def runner(raw, case, rc):
+        """What selector_state.sh concludes: --validate, then --summary's status."""
+        v = sp.run([sys.executable, '-IB', __file__, '--validate', case, 'L', str(rc)],
+                   input=raw, capture_output=True, text=True, timeout=30)
+        if v.returncode != 0:
+            return f'validate exit {v.returncode}'
+        s = sp.run([sys.executable, '-IB', __file__, '--summary'], input=v.stdout,
+                   capture_output=True, text=True, timeout=30)
+        return 'pass' if s.returncode == 0 else 'not pass'
+
+    ok = json.dumps(dict(case='concurrent_flip', verdict='pass', checks={}), sort_keys=True)
+    nested = dict(ok=True, verdict='pass')
+    for name, raw, case, rc, want in (
+        ('runner.one_pass_row_status_0', ok, 'concurrent_flip', 0, 'pass'),
+        ('runner.pass_row_status_124', ok, 'concurrent_flip', 124, 'not pass'),
+        ('runner.pass_row_status_1', ok, 'concurrent_flip', 1, 'not pass'),
+        ('runner.wrong_case_pass_row', ok, 'excluded_health', 0, 'not pass'),
+        ('runner.wrong_case_pass_row_status_124', ok, 'excluded_health', 124, 'not pass'),
+        ('runner.extra_line', ok + '\n' + ok, 'concurrent_flip', 0, 'not pass'),
+        ('runner.extra_text', ok + '\nTraceback', 'concurrent_flip', 0, 'not pass'),
+        ('runner.missing_row', '', 'concurrent_flip', 124, 'not pass'),
+        ('runner.missing_row_status_0', '', 'concurrent_flip', 0, 'not pass'),
+        ('runner.fail_row_status_0', json.dumps(dict(case='concurrent_flip', verdict='fail')), 'concurrent_flip', 0, 'not pass'),
+        ('runner.malformed_row_nested_pass',
+         json.dumps(dict(case='concurrent_flip', checks=dict(x=nested))), 'concurrent_flip', 0, 'not pass'),
+        ('runner.fail_row_nested_pass',
+         json.dumps(dict(case='concurrent_flip', verdict='fail', checks=dict(x=nested))), 'concurrent_flip', 1, 'not pass'),
+        ('runner.error_row_nested_pass',
+         json.dumps(dict(case='concurrent_flip', verdict='error', checks=dict(x=nested))), 'concurrent_flip', 1, 'not pass'),
+        ('runner.invalid_json_pass_text', '{"verdict": "pass", "case": "concurrent_flip"', 'concurrent_flip', 0, 'not pass'),
+    ):
+        expect(name, runner(raw, case, rc), want)
+
+    last = 63
+    fill = range(1, last)
+    for name, body, want in (
+        ('scrape.a_only', _body(), ((1, 0), [])),
+        ('scrape.b_only', _body(el={i: int(i == last) for i in range(last + 1)}), ((0, 1), [])),
+        ('scrape.all_62_excluded_absent', _body(el={0: 1, last: 0, **{i: None for i in fill}}),
+         ((1, 0), [f'eligible {i} missing' for i in fill])),
+        ('scrape.one_excluded_absent', _body(el={i: (None if i == 30 else int(i == 0)) for i in range(last + 1)}),
+         ((1, 0), ['eligible 30 missing'])),
+        ('scrape.excluded_eligible', _body(el={i: int(i in (0, 7)) for i in range(last + 1)}), ((1, 0), ['eligible 7 = 1'])),
+        ('scrape.a_absent', _body(el={i: (None if i == 0 else 0) for i in range(last + 1)}), ((None, 0), ['eligible 0 missing'])),
+        ('scrape.both_eligible', _body(el={i: int(i in (0, last)) for i in range(last + 1)}), ((1, 1), [])),
+        ('scrape.duplicate_eligible', _body(extra=['zl4_backend_eligible{listener="tcp/127.0.0.1:7901",server="5"} 0']),
+         ((1, 0), ['duplicate eligible 5'])),
+        ('scrape.up_absent', _body(up={i: (None if i == 9 else 1) for i in range(last + 1)}), ((1, 0), ['up 9 missing'])),
+        ('scrape.down', _body(up={i: int(i != 9) for i in range(last + 1)}), ((1, 0), ['up 9 = 0'])),
+        ('scrape.fail_open_absent', _body(fail_open=None), ((1, 0), ['fail_open missing'])),
+        ('scrape.fail_open', _body(fail_open=1), ((1, 0), ['fail_open = 1'])),
+        ('scrape.unexpected_server', _body(extra=['zl4_backend_eligible{listener="tcp/127.0.0.1:7901",server="64"} 0']),
+         ((1, 0), ['unexpected eligible 64'])),
+    ):
+        s = judge_scrape(body, 7901, last)
+        expect(name, (s['ab'], s['problems']), want)
+
+    # Threads: one still running after its timed join, one that crashed after
+    # good work. Neither may count as finished.
+    errors, samples, hold = [], [], threading.Event()
+
+    def good_then_crash():
+        samples.append('good')
+        raise RuntimeError('boom')
+
+    ts = [threading.Thread(target=guarded('scraper', good_then_crash, errors), daemon=True, name='scraper'),
+          threading.Thread(target=guarded('connector', hold.wait, errors), daemon=True, name='connector'),
+          threading.Thread(target=guarded('flipper', lambda: None, errors), daemon=True, name='flipper')]
+    for th in ts:
+        th.start()
+    expect('threads.alive_after_join', finish(ts, 0.2), ['connector'])
+    expect('threads.crash_recorded', (samples, errors), (['good'], ['scraper crashed: RuntimeError: boom']))
+    hold.set()
+    expect('threads.all_finished', finish(ts, 5), [])
+    print('selftest', 'FAIL ' + ' '.join(bad) if bad else 'ok')
+    return 1 if bad else 0
+
+
 def main():
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin')
     ap.add_argument('--case')
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
+                    help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
     a = ap.parse_args()
     if a.list:
         print('\n'.join(CASES))
         return 0
+    if a.validate:
+        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
+        return 0
     if a.summary:
+        # One validated row; status 0 only for its top-level verdict pass.
         row = json.loads(sys.stdin.read())
         print(row['case'], row['verdict'], row.get('error', ''), ' '.join(row.get('failed', [])))
-        return 0
+        return 0 if isinstance(row, dict) and row.get('verdict') == 'pass' else 1
     row = run_case(a.bin, a.case)
     row['label'] = a.label
     print(json.dumps(row, sort_keys=True))
