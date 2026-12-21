@@ -389,7 +389,6 @@ with tempfile.TemporaryDirectory() as root:
         snmp0, m0, q0 = snmp_udp(), scrape(), H.qdisc('slow')
         u0 = {k: H.cpu_usec(cg[k]) for k in ('scope', 'proxy', 'probe', 'driver')}
         g0 = H.proc_stat()
-        o0, r0 = H.other_cgroups_usec(cg['scope']), H.root_usec()
         sent, cycles = {}, []
         for c in L.cycle_plan(args.trial):
             t_c = W0 + c['start']
@@ -422,7 +421,6 @@ with tempfile.TemporaryDirectory() as root:
         time.sleep(max(0, W0 + L.WINDOW - time.monotonic()))
         u1 = {k: H.cpu_usec(cg[k]) for k in ('scope', 'proxy', 'probe', 'driver')}
         g1 = H.proc_stat()
-        o1, r1 = H.other_cgroups_usec(cg['scope']), H.root_usec()
         q1 = H.qdisc('slow')
         probe_proc.wait(timeout=10)
         time.sleep(max(0, W0 + L.WINDOW + 2.0 - time.monotonic()))
@@ -500,10 +498,7 @@ with tempfile.TemporaryDirectory() as root:
                            offered=row['busy_total']['offered'], probe_usec=u1['probe'] - u0['probe'],
                            driver_usec=u1['driver'] - u0['driver'], scope_usec=u1['scope'] - u0['scope'],
                            guest=gd, unattributed_s=round(unattributed, 3),
-                           # v2 (amendment 1): other guest work = every other top-level cgroup
-                           noise_s=round((o1 - o0) / 1e6, 3),
-                           v1_noise_s=round(unattributed - gd['softirq_s'] - gd['irq_s'], 3),
-                           root_cgroup_s=round((r1 - r0) / 1e6, 3),
+                           noise_s=round(unattributed - gd['softirq_s'] - gd['irq_s'], 3),
                            throttled_usec=cpu_stat.get('throttled_usec'), nr_throttled=cpu_stat.get('nr_throttled'))
         row['cost']['proxy_per_offered_us'] = round(proxy_us / max(1, row['cost']['offered']), 3)
 
