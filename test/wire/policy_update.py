@@ -61,7 +61,10 @@ H = '127.0.0.1'
 T, U, X = 7101, 7201, 7301
 S1, S2, B1, B2, C1 = 9101, 9102, 9201, 9202, 9301
 CHK1, CHK2 = 9111, 9112
-CASES = ('restart_counterexample', 'identical', 'a_to_b', 'rejected', 'health_delay', 'socket_exists')
+CASES = ('restart_counterexample', 'identical', 'a_to_b', 'rejected', 'health_delay', 'socket_exists',
+         'cli_exclusive', 'unrelated_rr_state', 'hash_weights', 'memory_churn', 'client_bounded', 'socket_dir_untrusted')
+RR, HASH = 7401, 7501
+U1, U2, H1, H2 = 9401, 9402, 9501, 9502
 
 
 class Precondition(Exception):
@@ -194,7 +197,7 @@ def new_tcp_backend():
 
 # --- proxy ------------------------------------------------------------------
 
-def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=False, log=''):
+def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=False, log='', workers=2, extra=''):
     """Policy A (a=True) or B. `assign=False` drops the assign attribute and
     lists only the chosen servers: a form every build parses."""
     off = ' assign=off'
@@ -206,13 +209,13 @@ def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=
         tcp = f'  server {H}:{S1 if a else S2}\n'
         udp = f'  server {H}:{B1 if a else B2}\n'
     hc = '  health on\n  health_interval 500ms\n  health_timeout 1500ms\n  health_rise 1\n  health_fall 1\n' if health else ''
-    head = 'workers 2\naffinity off\nmax_conns 1024\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 1s\n' + log
+    head = f'workers {workers}\naffinity off\nmax_conns 1024\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 1s\n' + log
     if sock:
         head += f'policy_socket {sock}\n'
     return (head +
             f'listen tcp {H}:{T} {{\n  balance {balance}\n{tcp}{hc}}}\n' +
             f'listen udp {H}:{U} {{\n  balance round_robin\n  idle_timeout 60s\n{udp}{extra_udp}}}\n' +
-            f'listen udp {H}:{X} {{\n  server {H}:{C1}\n}}\n')
+            f'listen udp {H}:{X} {{\n  server {H}:{C1}\n}}\n' + extra)
 
 
 def served(text):
@@ -501,6 +504,203 @@ def case_socket_exists(r):
     px.stop()
 
 
+def tcp_backend_of(port, src=None):
+    c = socket.socket()
+    if src:
+        c.bind((src, 0))
+    c.settimeout(2)
+    c.connect((H, port))
+    try:
+        return tcp_ask(c, b'k')['backend']
+    finally:
+        c.close()
+
+
+def case_cli_exclusive(r):
+    """-t, -w and --evidence-dir are start options: with --update, in either
+    order, the client refuses with status 2 and submits nothing."""
+    px = start_a(r)
+    two = r.d / 'two.conf'
+    two.write_text(conf(r.sock, a=False))
+    for i, args in enumerate((['-t', '-c', str(two), '--update', r.sock], ['-c', str(two), '--update', r.sock, '-t'],
+                              ['--update', r.sock, '-t', '-c', str(two)], ['-w', '3', '-c', str(two), '--update', r.sock])):
+        res = sp.run([r.binary, *args], capture_output=True, timeout=20)
+        r.check(f'cli_exclusive.{i}.status_2', res.returncode == 2 and b'applied' not in res.stdout,
+                args=args, rc=res.returncode, out=res.stdout.decode(errors='replace')[:200], err=res.stderr.decode(errors='replace')[:300])
+    r.new_keys('cli_exclusive', 's1', 'b1', n=3)
+    u = update(r.binary, r.d, conf(r.sock, a=True), r.sock, 'same')
+    r.check('cli_exclusive.generation_still_1', u['rc'] == 0 and u['out'] == 'unchanged generation=1', **u)
+    r.check('cli_exclusive.nothing_logged', 'policy update: applied' not in px.text())
+    res = sp.run([r.binary, '-t', '-c', str(two)], capture_output=True, timeout=20)
+    r.check('cli_exclusive.t_alone_still_checks', res.returncode == 0, rc=res.returncode)
+    r.check('cli_exclusive.clean_stop', px.stop() == 0)
+
+
+RR_EXTRA = f'listen tcp {H}:{RR} {{\n  balance round_robin\n  server {H}:{U1}\n  server {H}:{U2}\n}}\n'
+
+
+def case_unrelated_rr_state(r):
+    """One worker, so the smooth round robin of an unrelated listener is one
+    sequence: an update elsewhere must not restart it."""
+    u1, u2 = TcpBackend('u1', U1), TcpBackend('u2', U2)
+    u1.start()
+    u2.start()
+    px = Proxy(r.binary, r.d, conf(r.sock, a=True, workers=1, extra=RR_EXTRA), 'a')
+    require(px.wait_serving(), 'proxy serves')
+    before = [tcp_backend_of(RR) for _ in range(3)]
+    u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, extra=RR_EXTRA), r.sock, 'b')
+    r.check('unrelated_rr_state.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
+    after = [tcp_backend_of(RR) for _ in range(3)]
+    r.check('unrelated_rr_state.sequence_continues', before + after == ['u1', 'u2', 'u1', 'u2', 'u1', 'u2'], before=before, after=after)
+    r.new_keys('unrelated_rr_state.b', 's2', 'b2', n=2)
+    r.check('unrelated_rr_state.clean_stop', px.stop() == 0)
+
+
+def hash_extra(w2):
+    return f'listen tcp {H}:{HASH} {{\n  balance hash\n  server {H}:{H1} weight=1\n  server {H}:{H2} weight={w2}\n}}\n'
+
+
+def case_hash_weights(r):
+    """A weight change on a hash listener: new keys (40 source addresses)
+    follow the new table, the same key keeps its backend within a policy, and
+    both listeners of the update publish together."""
+    h1, h2 = TcpBackend('h1', H1), TcpBackend('h2', H2)
+    h1.start()
+    h2.start()
+    px = Proxy(r.binary, r.d, conf(r.sock, a=True, extra=hash_extra(1)), 'a')
+    require(px.wait_serving(), 'proxy serves')
+    srcs = [f'127.0.0.{i}' for i in range(2, 42)]
+    a1 = [tcp_backend_of(HASH, s) for s in srcs]
+    a2 = [tcp_backend_of(HASH, s) for s in srcs]
+    r.check('hash_weights.a_stable_per_key', a1 == a2)
+    r.check('hash_weights.a_spread', a1.count('h1') >= 8 and a1.count('h2') >= 8, h1=a1.count('h1'), h2=a1.count('h2'))
+    u = update(r.binary, r.d, conf(r.sock, a=False, extra=hash_extra(200)), r.sock, 'b')
+    r.check('hash_weights.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
+    b1 = [tcp_backend_of(HASH, s) for s in srcs]
+    r.check('hash_weights.b_follows_weights', b1.count('h2') >= 37, h1=b1.count('h1'), h2=b1.count('h2'))
+    r.check('hash_weights.b_keeps_h1_keys_only_where_h1_wins', all(x == 'h1' for x, y in zip(b1, a1) if x == 'h1' and y == 'h1') and
+            all(not (y == 'h2' and x == 'h1') for x, y in zip(b1, a1)))
+    r.new_keys('hash_weights.same_update_other_listeners', 's2', 'b2', n=3)
+    r.check('hash_weights.clean_stop', px.stop() == 0)
+
+
+def rss_anon(pid):
+    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+        if line.startswith('RssAnon:'):
+            return int(line.split()[1])
+    raise Precondition('RssAnon readable')
+
+
+def case_memory_churn(r):
+    """600 updates over a 192-server listener, a third applied, a third
+    unchanged, a third rejected (parse, shape, plan): anonymous memory after
+    the first 60 may grow by at most 2 MiB."""
+    many = ''.join(f'  server {H}:{25000 + i} weight=1\n' for i in range(192))
+    big = f'listen tcp {H}:7601 {{\n{many}}}\n'
+    a = conf(r.sock, a=True, extra=big)
+    b = conf(r.sock, a=True, extra=big.replace('weight=1', 'weight=2'))
+    texts = [a, b, a[:len(a) - 40], a.replace(f'{H}:{B2} assign=off', f'{H}:9203 assign=off'),
+             a.replace(f'{H}:{B1}\n', f'{H}:{B1} assign=off\n'), a]
+    px = Proxy(r.binary, r.d, a, 'a')
+    require(px.wait_serving(), 'proxy serves')
+    cl = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    cl.bind(str(r.d / 'churn-client'))
+    cl.settimeout(5)
+    cl.connect(r.sock)
+    counts, samples = {}, {}
+    for i in range(600):
+        if i in (60, 300, 599):
+            samples[i] = rss_anon(px.p.pid)
+        cl.send(texts[i % len(texts)].encode())
+        ans = cl.recv(600).split(b' ')[0].decode()
+        counts[ans] = counts.get(ans, 0) + 1
+    cl.close()
+    r.check('memory_churn.outcomes', counts.get('applied', 0) >= 100 and counts.get('rejected', 0) >= 290 and counts.get('unchanged', 0) >= 1,
+            counts=counts)
+    r.check('memory_churn.bounded', samples[599] - samples[60] <= 2048, rss_anon_kb=samples)
+    r.new_keys('memory_churn.still_routes', 's1', 'b1', n=2)
+    r.check('memory_churn.clean_stop', px.stop() == 0)
+
+
+def case_client_bounded(r):
+    """The --update client fails honestly and in bounded time: a peer whose
+    queue is full (not submitted), a peer that never answers, and an answer
+    sent from another socket (not the peer it submitted to)."""
+    full = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    full_path = str(r.d / 'full.sock')
+    full.bind(full_path)
+    filler = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    filler.setblocking(False)
+    n = 0
+    while n < 10000:
+        try:
+            filler.sendto(b'x', full_path)
+            n += 1
+        except BlockingIOError:
+            break
+    require(n < 10000, 'the peer queue fills')
+    (r.d / 'x.conf').write_text(conf(r.sock))
+    t0 = time.monotonic()
+    try:
+        res = sp.run([r.binary, '-c', str(r.d / 'x.conf'), '--update', full_path], capture_output=True, timeout=25)
+        got = (res.returncode, res.stderr.decode(errors='replace')[-300:])
+    except sp.TimeoutExpired:
+        got = ('timeout', '')
+    r.check('client_bounded.queue_full_exit_2_promptly', got[0] == 2 and time.monotonic() - t0 < 5, got=got,
+            took_s=round(time.monotonic() - t0, 2))
+
+    silent = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    silent_path = str(r.d / 'silent.sock')
+    silent.bind(silent_path)
+    spoofer = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def answer_from_elsewhere():
+        silent.settimeout(5)
+        try:
+            _, addr = silent.recvfrom(70000)
+            try:
+                spoofer.sendto(b'applied generation=99', addr)
+                spoof['sent'] = True
+            except OSError as e:
+                spoof['sent'] = repr(e)
+        except OSError as e:
+            spoof['err'] = repr(e)
+    spoof = {}
+    th = threading.Thread(target=answer_from_elsewhere, daemon=True)
+    th.start()
+    t0 = time.monotonic()
+    try:
+        res = sp.run([r.binary, '-c', str(r.d / 'x.conf'), '--update', silent_path], capture_output=True, timeout=25)
+        got = (res.returncode, res.stdout.decode(errors='replace')[:100], res.stderr.decode(errors='replace')[-300:])
+    except sp.TimeoutExpired:
+        got = ('timeout', '', '')
+    took = time.monotonic() - t0
+    r.check('client_bounded.no_answer_or_foreign_answer_exit_2', got[0] == 2 and 'generation=99' not in got[1] and 8 < took < 13,
+            got=got, took_s=round(took, 2), spoof=spoof)
+
+
+def case_socket_dir_untrusted(r):
+    """A policy_socket in a directory others may write is refused before
+    serving; in a private one the socket is created 0600."""
+    shared = r.d / 'shared'
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    path = str(shared / 'zl4.policy')
+    px = Proxy(r.binary, r.d, conf(path, a=True), 'shared')
+    try:
+        rc = px.p.wait(10)
+    except sp.TimeoutExpired:
+        rc = None
+    text = px.text()
+    r.check('socket_dir_untrusted.refused', rc == 1 and not served(text) and 'policy_socket' in text, rc=rc, log=text[-400:])
+    r.check('socket_dir_untrusted.nothing_left', not os.path.exists(path))
+    px.stop()
+    py = start_a(r)
+    st = os.stat(r.sock)
+    r.check('socket_dir_untrusted.private_socket_0600', (st.st_mode & 0o777) == 0o600 and st.st_uid == os.getuid(), mode=oct(st.st_mode))
+    r.check('socket_dir_untrusted.clean_stop', py.stop() == 0)
+
+
 def run_case(binary, case):
     row = dict(case=case, kernel=platform.release(), machine=platform.machine(),
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -511,7 +711,10 @@ def run_case(binary, case):
         r = Run(binary)
         row['dir'] = str(r.d)
         dict(restart_counterexample=case_restart, identical=case_identical, a_to_b=case_a_to_b,
-             rejected=case_rejected, health_delay=case_health_delay, socket_exists=case_socket_exists)[case](r)
+             rejected=case_rejected, health_delay=case_health_delay, socket_exists=case_socket_exists,
+             cli_exclusive=case_cli_exclusive, unrelated_rr_state=case_unrelated_rr_state, hash_weights=case_hash_weights,
+             memory_churn=case_memory_churn, client_bounded=case_client_bounded,
+             socket_dir_untrusted=case_socket_dir_untrusted)[case](r)
         row['checks'] = r.checks
         row['failed'] = [k for k, v in r.checks.items() if not v['ok']]
         row['verdict'] = 'pass' if r.checks and not row['failed'] else 'fail'
