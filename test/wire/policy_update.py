@@ -47,7 +47,14 @@ Cases (one JSON row each):
                           (TCP ended by B, UDP unanswered, never moved to A,
                           nothing counted as moved) while A's cohorts and the
                           unrelated listener keep working; /metrics states
-                          the generation and update outcomes.
+                          the generation and update outcomes. Every cohort
+                          answer comes from the VIP, and each cohort's
+                          ledger reconciles with the peers' receipts: each
+                          UDP payload exactly once at its peer on the
+                          admitted tuple and at no other, the TCP peer got
+                          exactly the stream's bytes, one answer per request
+                          at the client. `--fault vip_spoof|unrecorded` are
+                          its negative controls (OBSERVER_FAULTS).
   held_retirement         #180: a worker keeps borrowing B's generation after
                           the rollback. Needs the labelled test adapter
                           (-Dpolicy-hold-test, the borrow is held while
@@ -83,6 +90,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan_wire as pw  # noqa: E402  the runners' shared row validation
+
 H = '127.0.0.1'
 T, U, X = 7101, 7201, 7301
 S1, S2, B1, B2, C1 = 9101, 9102, 9201, 9202, 9301
@@ -107,13 +117,16 @@ def require(c, what):
 # --- peers ------------------------------------------------------------------
 
 class TcpBackend(threading.Thread):
-    """Answers each read with b'<name>:' + data; closes its side on EOF."""
+    """Answers each read with b'<name>:' + data; closes its side on EOF.
+    `streams` holds the bytes each accepted connection carried to this peer,
+    in order: the peer's own receipt of a TCP stream."""
 
     def __init__(self, name, port):
         super().__init__(daemon=True)
         self.name, self.accepted = name, 0
         self.s = socket.create_server((H, port), backlog=64)
         self.conns = []
+        self.streams = []
 
     def run(self):
         while True:
@@ -123,7 +136,9 @@ class TcpBackend(threading.Thread):
                 return
             self.accepted += 1
             self.conns.append(c)
-            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            got = bytearray()
+            self.streams.append(got)
+            threading.Thread(target=self.serve, args=(c, got), daemon=True).start()
 
     def outage(self):
         """The backend goes away: no listener, every connection reset."""
@@ -135,13 +150,14 @@ class TcpBackend(threading.Thread):
             except OSError:
                 pass
 
-    def serve(self, c):
+    def serve(self, c, got):
         try:
             while True:
                 d = c.recv(65536)
                 if not d:
                     c.shutdown(socket.SHUT_WR)
                     break
+                got += d
                 c.sendall(self.name.encode() + b':' + d)
         except OSError:
             pass
@@ -326,6 +342,7 @@ class Run:
         self.d = Path(tempfile.mkdtemp(prefix='z179-'))
         self.sock = str(self.d / 'zl4.policy')
         self.checks = {}
+        self.fault = None
         self.peers = dict(s1=TcpBackend('s1', S1), s2=TcpBackend('s2', S2),
                           b1=UdpBackend('b1', B1), b2=UdpBackend('b2', B2), c1=UdpBackend('c1', C1))
         for p in self.peers.values():
@@ -785,37 +802,97 @@ def policy_metrics():
 
 class Cohort:
     """Clients admitted under one generation: UDP clients on 7201 and one
-    TCP stream on 7101, with what each peer answered at admission."""
+    TCP stream on 7101, with what each peer answered at admission.
+
+    The cohort keeps its own ledger of what it sent: every tagged UDP
+    payload (with the client that sent it) and every byte of its TCP
+    stream. `reconcile` holds the peers' receipts and the clients' sockets
+    to it: each payload reached the expected peer exactly once, on the
+    member's admitted tuple, and no other peer; the expected TCP peer
+    received exactly the stream's bytes on one connection; each request got
+    exactly one answer, from the VIP."""
 
     def __init__(self, r, tag, ports, tcp_want, udp_want):
         self.tag, self.r = tag, r
+        self.udp_want, self.tcp_want = udp_want, tcp_want
+        self.sent = []  # (client port, payload), in order
+        self.tsent = bytearray()
         self.udp = {p: udp_client(p) for p in ports}
-        self.first = {p: udp_ask(s, U, f'{tag}-admit-{p}'.encode()) for p, s in self.udp.items()}
+        self.first = {p: self.ask(p, f'{tag}-admit-{p}'.encode()) for p in self.udp}
         self.tcp = socket.create_connection((H, T), 2)
-        self.tfirst = tcp_ask(self.tcp, f'{tag}-admit'.encode())
+        self.tfirst = self.tcp_ask(f'{tag}-admit'.encode())
         r.check(f'{tag}.admitted_udp', all(v['backend'] == udp_want and v['echo_ok'] for v in self.first.values()),
                 seen={p: [v['backend'], v['upstream']] for p, v in self.first.items()})
+        r.check(f'{tag}.admitted_udp_from_vip', all(v['reply_from'] == [H, U] for v in self.first.values()),
+                seen={p: v['reply_from'] for p, v in self.first.items()})
         r.check(f'{tag}.admitted_tcp', self.tfirst['backend'] == tcp_want and self.tfirst['echo_ok'], seen=self.tfirst)
-        self.udp_want, self.tcp_want = udp_want, tcp_want
+
+    def ask(self, p, payload):
+        self.sent.append((p, payload))
+        return udp_ask(self.udp[p], U, payload)
+
+    def tcp_ask(self, payload):
+        self.tsent += payload
+        return tcp_ask(self.tcp, payload)
+
+    def forge(self, when):
+        """Observer fault `vip_spoof`: before `when`'s exchange, a datagram
+        shaped exactly like the expected answer (backend, admitted tuple,
+        payload) reaches the first member from a port that is not the VIP."""
+        p = next(iter(self.udp))
+        f = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        f.bind((H, 0))
+        f.sendto(f'{self.udp_want}|{self.first[p]["upstream"]}|{self.tag}-{when}-{p}'.encode(), (H, p))
+        f.close()
+        time.sleep(0.05)
 
     def still(self, when):
         """Every member keeps its backend and upstream tuple, whole payloads
-        both ways; the TCP stream carries bytes both ways."""
+        both ways, each answer from the VIP; the TCP stream carries bytes
+        both ways."""
         got = {}
-        for p, s in self.udp.items():
+        for p in self.udp:
             try:
-                got[p] = udp_ask(s, U, f'{self.tag}-{when}-{p}'.encode())
+                got[p] = self.ask(p, f'{self.tag}-{when}-{p}'.encode())
             except OSError as e:
-                got[p] = dict(backend=None, upstream=repr(e), echo_ok=False)
+                got[p] = dict(backend=None, upstream=repr(e), echo_ok=False, reply_from=None)
         self.r.check(f'{self.tag}.{when}.udp_kept',
                      all(got[p]['backend'] == self.udp_want and got[p]['upstream'] == self.first[p]['upstream'] and got[p]['echo_ok']
                          for p in got),
                      first={p: v['upstream'] for p, v in self.first.items()}, now={p: [v['backend'], v['upstream']] for p, v in got.items()})
+        self.r.check(f'{self.tag}.{when}.udp_from_vip', all(v['reply_from'] == [H, U] for v in got.values()),
+                     seen={p: v['reply_from'] for p, v in got.items()})
         try:
-            t = tcp_ask(self.tcp, f'{self.tag}-{when}'.encode())
+            t = self.tcp_ask(f'{self.tag}-{when}'.encode())
         except OSError as e:
             t = dict(backend=None, echo_ok=False, err=repr(e))
         self.r.check(f'{self.tag}.{when}.tcp_both_ways', t['backend'] == self.tcp_want and t['echo_ok'], seen=t)
+
+    def reconcile(self, when):
+        """The ledger against the peers' own receipts and the clients'
+        sockets (see the class doc). Call while the clients are open."""
+        udp_peers = {n: p for n, p in self.r.peers.items() if isinstance(p, UdpBackend)}
+        bad = []
+        for p, payload in self.sent:
+            at = {n: sum(1 for _, d in peer.receipts if d == payload) for n, peer in udp_peers.items()}
+            on_tuple = sum(1 for t, d in udp_peers[self.udp_want].receipts if d == payload and t == self.first[p]['upstream'])
+            if on_tuple != 1 or sum(at.values()) != 1:
+                bad.append(dict(payload=payload.decode(errors='replace'), on_admitted_tuple=on_tuple, at={n: c for n, c in at.items() if c}))
+        self.r.check(f'{self.tag}.{when}.udp_each_payload_once_at_peer', not bad, peer=self.udp_want, payloads=len(self.sent), bad=bad[:8])
+        mark = f'{self.tag}-admit'.encode()
+        mine = [(n, bytes(s)) for n, peer in self.r.peers.items() if isinstance(peer, TcpBackend)
+                for s in list(peer.streams) if bytes(s).startswith(mark)]
+        self.r.check(f'{self.tag}.{when}.tcp_stream_exact_at_peer',
+                     len(mine) == 1 and mine[0][0] == self.tcp_want and mine[0][1] == bytes(self.tsent),
+                     peer=self.tcp_want, sent_bytes=len(self.tsent), streams=[[n, len(b)] for n, b in mine])
+        strays = {}
+        end = time.monotonic() + 0.3
+        while (left := end - time.monotonic()) > 0:
+            ready, _, _ = select.select(list(self.udp.values()), [], [], left)
+            for s in ready:
+                d, src = s.recvfrom(65536)
+                strays.setdefault(s.getsockname()[1], []).append([d[:80].decode(errors='replace'), list(src)])
+        self.r.check(f'{self.tag}.{when}.udp_one_answer_each', not strays, strays=strays)
 
     def eofs(self):
         self.tcp.shutdown(socket.SHUT_WR)
@@ -829,9 +906,17 @@ class Cohort:
 
 
 def unrelated(r, when):
-    ax = udp_ask(r.wx, X, f'x-{when}'.encode())
+    """The unrelated listener's client: same backend and tuple, the answer
+    from its VIP, the payload at c1 exactly once on that tuple and at no
+    other peer."""
+    payload = f'x-{when}'.encode()
+    ax = udp_ask(r.wx, X, payload)
     r.check(f'unrelated.{when}', ax['backend'] == 'c1' and ax['upstream'] == r.x_first['upstream'] and ax['echo_ok'],
             first=r.x_first['upstream'], now=ax['upstream'])
+    at = {n: sum(1 for _, d in p.receipts if d == payload) for n, p in r.peers.items() if isinstance(p, UdpBackend)}
+    on_tuple = sum(1 for t, d in r.peers['c1'].receipts if d == payload and t == r.x_first['upstream'])
+    r.check(f'unrelated.{when}.from_vip_once_at_c1', ax['reply_from'] == [H, X] and on_tuple == 1 and sum(at.values()) == 1,
+            reply_from=ax['reply_from'], on_tuple=on_tuple, at={n: c for n, c in at.items() if c})
 
 
 def rollback_setup(r, workers=2):
@@ -858,6 +943,11 @@ def case_rollback_cohorts(r):
     post = Cohort(r, 'post_a', (5021, 5022, 5023), 's1', 'b1')
     for c in (old, newb, post):
         c.still('after_rollback')
+    if r.fault == 'unrecorded':
+        # Observer fault: old_a's first payload after the rollback goes to b1
+        # a second time and its stream carries bytes, both past the ledger.
+        udp_ask(old.udp[5001], U, b'old_a-after_rollback-5001')
+        tcp_ask(old.tcp, b'old_a-unrecorded')
     unrelated(r, 'after_rollback')
     r.new_keys('after_rollback', 's1', 'b1', base=6100)
     pm = policy_metrics()
@@ -869,6 +959,7 @@ def case_rollback_cohorts(r):
     r.check('receipts.new_b_only_at_b2', all(any(d == f'new_b-admit-{p}'.encode() and t == newb.first[p]['upstream'] for t, d in r.peers['b2'].receipts)
                                               for p in newb.udp) and not any(d.startswith(b'new_b') for d in b1p))
     r.check('receipts.old_and_post_only_at_b1', not any(d.startswith((b'old_a', b'post_a')) for _, d in r.peers['b2'].receipts))
+    newb.reconcile('before_outage')
     # B goes away after the rollback.
     def sessions():
         m = metrics()
@@ -892,11 +983,13 @@ def case_rollback_cohorts(r):
     s1 = sessions()
     r.check('b_outage.refusal_opens_and_moves_nothing', s1['opened'] == s0['opened'] and s1['moved'] == s0['moved'] == 0
             and s0['active'] - 3 <= s1['active'] <= s0['active'], before=s0, after_refusal=s1)
-    # The documented outcome: the port-unreachable ends B's flow; the
-    # member's next datagram is a new flow assigned by the current policy
-    # (A). A datagram may still reach the old flow before its end is seen
-    # and is lost there, so up to three tries, each a new payload; the lost
-    # outage datagram is never replayed.
+    # The documented outcome: the port-unreachable ends B's flow once it
+    # reaches the flow's receive (a refusal reported to a send fails only
+    # that datagram, and the flow stays); the member's next datagram after
+    # the end is a new flow assigned by the current policy (A). A datagram
+    # may still reach the old flow before its end is seen and is lost there,
+    # so up to three tries, each a new payload; the lost outage datagram is
+    # never replayed.
     again, tries = {}, {}
     for p, s in newb.udp.items():
         tries[p] = []
@@ -935,6 +1028,8 @@ def case_rollback_cohorts(r):
         got = type(e).__name__
     r.check('b_outage.tcp_ended_by_b', got in (b'', 'ConnectionResetError', 'BrokenPipeError'), got=repr(got))
     newb.tcp.close()
+    if r.fault == 'vip_spoof':
+        post.forge('during_b_outage')
     for c in (old, post):
         c.still('during_b_outage')
     unrelated(r, 'during_b_outage')
@@ -943,6 +1038,7 @@ def case_rollback_cohorts(r):
     r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
     r.checks['metrics.b_outage_snapshot'] = dict(ok=True, metrics={k: v for k, v in metrics().items() if 'refused' in k or 'receive_error' in k or 'fail' in k})
     for c in (old, post):
+        c.reconcile('end')
         c.eofs()
     r.check('rollback_cohorts.clean_stop', px.stop() == 0)
 
@@ -1008,6 +1104,7 @@ def case_held_retirement(r):
     r.check('final.metrics', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
             and pm.get('zl4_policy_updates{outcome="busy"}') == ('1' if adapter else '0') and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
     for c in (old, newb, post):
+        c.reconcile('end')
         c.eofs()
     r.check('held_retirement.clean_stop', px.stop() == 0)
 
@@ -1048,7 +1145,7 @@ def case_rollback_late(r):
     the B client that asked, from b2 on its admitted tuple. Then the change is
     repeated (B, A) and serves."""
     r.peers['b2'].outage()
-    slow = BarrierUdpBackend('b2', B2)
+    slow = r.peers['b2'] = BarrierUdpBackend('b2', B2)
     slow.start()
     t1, t2 = CheckTarget(CHK1), CheckTarget(CHK2)
     t1.start()
@@ -1131,6 +1228,8 @@ def case_rollback_late(r):
             and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
     old.still('end')
     post.still('end')
+    old.reconcile('end')
+    post.reconcile('end')
     old.eofs()
     post.eofs()
     tb.close()
@@ -1138,7 +1237,24 @@ def case_rollback_late(r):
     r.check('rollback_late.clean_stop', px.stop() == 0)
 
 
-def run_case(binary, case):
+# Controlled faults, each proving that a check can go RED. Observer faults
+# perturb only the driver's own clients and ledger, never the proxy or the
+# peers' receipts: a faulted row must fail, and fail on the checks named.
+# Runner faults misreport the driver's own status or output: the runner must
+# turn the row into an error. None changes the binary under test.
+OBSERVER_FAULTS = {
+    'vip_spoof': ('rollback_cohorts', 'an answer-shaped datagram from a non-VIP port reaches post_a before its '
+                  'during_b_outage exchange: post_a.during_b_outage.udp_from_vip and post_a.end.udp_one_answer_each'),
+    'unrecorded': ('rollback_cohorts', 'old_a sends one payload to b1 again and stream bytes past its ledger: '
+                   'old_a.end.udp_each_payload_once_at_peer and old_a.end.tcp_stream_exact_at_peer'),
+}
+RUNNER_FAULTS = {
+    'status_contradicts': 'the driver exits 1 on a pass row (0 otherwise)',
+    'extra_row': 'the driver prints its row twice',
+}
+
+
+def run_case(binary, case, fault=None):
     version = sp.run([binary, '-V'], capture_output=True, timeout=10).stdout.decode(errors='replace').strip()
     row = dict(case=case, kernel=platform.release(), machine=platform.machine(), binary_version=version,
                role='labelled test adapter (-Dpolicy-hold-test), not a release build' if '-Dpolicy-hold-test' in version else 'unmodified binary',
@@ -1148,6 +1264,9 @@ def run_case(binary, case):
         require(os.getuid() != 0, 'not root')
         require(os.environ.get('ISOLATED_NET') == row['netns'], 'in the launcher netns')
         r = Run(binary)
+        if fault in OBSERVER_FAULTS:
+            require(OBSERVER_FAULTS[fault][0] == case, f'observer fault {fault} applies to {OBSERVER_FAULTS[fault][0]} only')
+            r.fault = fault
         row['dir'] = str(r.d)
         dict(restart_counterexample=case_restart, identical=case_identical, a_to_b=case_a_to_b,
              rejected=case_rejected, health_delay=case_health_delay, socket_exists=case_socket_exists,
@@ -1174,7 +1293,13 @@ def main():
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--fault', choices=sorted(OBSERVER_FAULTS) + sorted(RUNNER_FAULTS))
+    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
+                    help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
     a = ap.parse_args()
+    if a.validate:
+        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
+        return 0
     if a.list:
         print('\n'.join(CASES))
         return 0
@@ -1182,10 +1307,15 @@ def main():
         row = json.loads(sys.stdin.read())
         print(row['case'], row['verdict'], row.get('error', ''), ' '.join(row.get('failed', [])))
         return 0
-    row = run_case(a.bin, a.case)
+    row = run_case(a.bin, a.case, a.fault)
     row['label'] = a.label
+    if a.fault:
+        row['fault'] = dict(name=a.fault, expect=OBSERVER_FAULTS.get(a.fault, (None, RUNNER_FAULTS.get(a.fault)))[1])
     print(json.dumps(row, sort_keys=True))
-    return 0 if row['verdict'] == 'pass' else 1
+    if a.fault == 'extra_row':
+        print(json.dumps(row, sort_keys=True))
+    rc = 0 if row['verdict'] == 'pass' else 1
+    return 1 - rc if a.fault == 'status_contradicts' else rc
 
 
 if __name__ == '__main__':

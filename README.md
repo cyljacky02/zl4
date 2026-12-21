@@ -487,8 +487,14 @@ reaching two unicast VIPs uses two sessions and two upstream sockets. The
 **connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
 and the kernel drops replies from anyone but the chosen backend. An ICMP port
-unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
-health machinery.
+unreachable surfaces as `ECONNREFUSED` on that socket, on whichever operation
+the kernel reports it to first. On the return receive it is reported to the
+health machinery and ends the flow
+(`zl4_udp_receive_errors{direction="down",reason="refused"}`). On a send to
+the backend it fails that one datagram
+(`zl4_udp_failed{direction="up",reason="socket"}`) and nothing else: the
+backend is not blamed and the flow keeps its binding until a later refusal
+reaches its receive or it idles out.
 
 Replies leave on the listening socket, from the listener's port. A bound
 listener keeps send-with-address (`SEND`), with no `msghdr` round trip.
@@ -637,9 +643,12 @@ What an update does and does not do:
   in both directions, so B's backends must stay up until those flows end.
   If a B backend goes away after the rollback, its flows are not
   recovered or moved: a TCP connection ends as the backend ends it, and a
-  UDP datagram to it is lost; once the backend's port-unreachable is seen
-  the flow ends, and the client's next datagram is a new flow: a new
-  assignment by the current policy, opened as any new flow is. Its
+  UDP datagram to it is lost. The flow ends once the backend's
+  port-unreachable reaches the flow's receive; a refusal the kernel reports
+  to a send instead only fails that datagram and the flow stays (see
+  [UDP](#udp)), so it can take more than one datagram, or the idle
+  timeout, to end it. Once it has ended, the client's next datagram is a
+  new flow: a new assignment by the current policy, opened as any new flow is. Its
   upstream socket is new; its source port is whatever the kernel assigns
   and may or may not differ. The lost datagram is not replayed, and
   nothing is counted as moved (`zl4_udp_sessions_moved`).
