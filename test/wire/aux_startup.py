@@ -521,12 +521,13 @@ def decision_polls(trace, name=None):
         if m:
             sfd, main = m.group(1), tid
             break
-    polls, injected = [], 0
+    polls, injected, main_injected = [], 0, 0
     for _, tid, n, text in cs:
         if n != name:
             continue
         inj = text.rstrip().endswith('(INJECTED)')
         injected += inj
+        main_injected += inj and tid == main
         if sfd is None or tid != main or not text.startswith(f'{name}([{{fd={sfd}, events=POLLIN}}], 1, '):
             continue
         if name == 'ppoll':
@@ -535,16 +536,22 @@ def decision_polls(trace, name=None):
             zero = text.startswith(f'poll([{{fd={sfd}, events=POLLIN}}], 1, 0)')
         res = re.search(r'\)\s+= (.*)$', text.rstrip())
         polls.append(dict(zero=zero, injected=inj, result=res.group(1) if res else None))
-    return dict(syscall=name, signalfd=sfd, main=main, polls=polls[:4], injected_total=injected)
+    return dict(syscall=name, signalfd=sfd, main=main, polls=polls[:4], injected_total=injected,
+                injected_main=main_injected)
 
 
 def decision_injected(d, scenario):
-    """Exactly one injection, and it is the decision's poll: the main
-    thread's second zero-timeout poll on the signalfd, after an uninjected
+    """Exactly one injection on the main thread, and it is the decision's
+    poll: the second zero-timeout poll on the signalfd, after an uninjected
     probe, answering as `scenario` expects; for `eintr`, a third
-    zero-timeout poll, uninjected (the retry)."""
+    zero-timeout poll, uninjected (the retry). strace counts `when` per
+    thread, so a thread that lives long enough to poll twice is injected
+    too: only a run that serves (`eintr`) gets there, and its other
+    injections are EINTR, reported in the row (`injected_total`); a refused
+    run must show none."""
     p = d['polls']
-    ok = (d['signalfd'] is not None and d['injected_total'] == 1 and len(p) >= 2
+    others = d['injected_total'] - d['injected_main']
+    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and (others == 0 or scenario == 'eintr') and len(p) >= 2
           and p[0]['zero'] and not p[0]['injected'] and p[1]['zero'] and p[1]['injected']
           and re.search(DECISION_RESULT[scenario], p[1]['result'] or '') is not None)
     if scenario == 'eintr':
@@ -589,7 +596,9 @@ DECISION_SELFTEST = [
     ('injected on another descriptor', _arm((101, 5, 0, T0), (101, 9, 0, EPERM_I)), 'ppoll', 'fault', False),
     ('injected into a waiting poll', _arm((101, 5, 0, T0), (101, 5, 200000000, EPERM_I)), 'ppoll', 'fault', False),
     ('x86 injected into a waiting poll', _x86((101, 5, 0, T0), (101, 5, 200, EPERM_I)), 'poll', 'fault', False),
-    ('two injections', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I), (102, 7, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('a refused run with another thread injected', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I), (102, 7, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('two injections on the main thread', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', False),
+    ('eintr, a serving aux thread injected too (as on the floor)', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0), (103, 6, 200000000, EINTR_I)), 'ppoll', 'eintr', True),
     ('eintr never retried', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', 'eintr', False),
     ('wrong result for the scenario', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
     ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) + _PP.format(pid=101, fd=5, ns=0, res=EPERM_I), 'ppoll', 'fault', False),
