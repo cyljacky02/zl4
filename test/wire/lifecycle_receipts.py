@@ -43,6 +43,9 @@ Cases:
 import argparse, fcntl, hashlib, json, os, platform, re, select, signal, socket as s, subprocess as sp, sys, termios, struct, threading, time
 from pathlib import Path as P
 
+sys.path.insert(0, str(P(__file__).resolve().parent))
+import plan_wire as pw  # noqa: E402  the wire runners' shared row validation
+
 H = '127.0.0.1'
 T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
@@ -426,15 +429,19 @@ def main():
     ap.add_argument('--case')
     ap.add_argument('--label', default='')
     ap.add_argument('--root')
+    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'RC'))
     a = ap.parse_args()
+    if a.validate:
+        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate)))
+        return 0
     if a.list:
         print('\n'.join(CASES))
-        return
+        return 0
     if a.summary:
         row = json.loads(sys.stdin.read())
         bad = [k for k, v in row.get('checks', {}).items() if not v]
         print(f"{row['case']}: {row['verdict']}" + (f" failed={bad}" if bad else '') + (f" error={row['error']}" if row.get('error') else ''), file=sys.stderr)
-        return
+        return 0
     row = dict(case=a.case, label=a.label)
     try:
         assert os.geteuid() != 0 and {n for _, n in s.if_nameindex()} == {'lo'}
@@ -447,7 +454,8 @@ def main():
     except Exception as e:
         row.update(verdict='error', error=f'{type(e).__name__}: {e}')
     print(json.dumps(row))
+    return 0 if row['verdict'] == 'pass' else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

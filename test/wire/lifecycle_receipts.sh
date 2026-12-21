@@ -25,7 +25,7 @@ out=$(realpath "$out")
   uname -a
   cat /proc/sys/kernel/random/boot_id
   python3 --version
-  sha256sum "$bin" "$driver" "$here/lifecycle_receipts.sh"
+  sha256sum "$bin" "$driver" "$here/lifecycle_receipts.sh" "$here/plan_wire.py"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
@@ -37,16 +37,21 @@ fail=0
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
-  row=$("${locked[@]}" sudo -n timeout -k 5 90s unshare -n bash -ec '
+  rc=0
+  raw=$("${locked[@]}" sudo -n timeout -k 5 90s unshare -n bash -ec '
       [[ $(readlink /proc/self/ns/net) != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
-    ' "$driver" --bin "$bin" --case "$c" --label "$label" --root "$out/$c" 2>> "$out/stderr.log") || true
-  # A watchdog kill or a crashed driver leaves no row: that is an error row.
-  [ -n "$row" ] || row="{\"case\": \"$c\", \"label\": \"$label\", \"verdict\": \"error\", \"error\": \"no row (watchdog or driver crash)\"}"
+    ' "$driver" --bin "$bin" --case "$c" --label "$label" --root "$out/$c" 2>> "$out/stderr.log") || rc=$?
+  printf '%s\n' "$raw" > "$out/raw-$c.out"
+  # One row for this case, its verdict agreeing with the driver's status,
+  # or an error row (plan_wire.validate_row, shared by the wire runners).
+  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
   printf '%s\n' "$row" >> "$out/rows.jsonl"
   printf '%s\n' "$row" | python3 -IB "$driver" --summary
   case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
 done
+n=$(wc -l < "$out/rows.jsonl")
+[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
 exit $fail
