@@ -1376,7 +1376,8 @@ OBSERVER_FAULTS = {
     'stray_stream': ('rollback_cohorts', "a stream carrying only old_a's continuation bytes reaches s2 from the "
                      "driver's own client, beside old_a's real stream at s1: old_a.end.tcp_stream_exact_at_peer"),
     'direction_swap': ('rollback_cohorts', "the driver expects B's outage refusals in the opposite directions "
-                       '(receive refusals up, send failures down): b_outage.receive_refused_once_per_b_flow'),
+                       '(receive refusals up, send failures down): b_outage.receive_refused_once_per_b_flow '
+                       'and b_outage.no_other_error_moved'),
     'peer_thread_error': ('rollback_late', "after the case, c1's receive is ended without a withdrawal, so its "
                           'thread raises: an error row naming the observer thread, whatever the checks say'),
 }
