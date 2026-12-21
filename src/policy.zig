@@ -577,7 +577,10 @@ test "the writer never overwrites a slot a reader holds, and the reader never wa
     try testing.expectEqual(@as(u64, 3), try pol.publish(&next));
 }
 
-test "every listener a reader copies under one acquisition comes from the same publication" {
+/// The test as it was (#179 review), with the writer's launch delayed by
+/// `launch_delay_ms` and its counters said: a reader that finishes before the
+/// writer runs proves nothing about overlap.
+fn fixedIterationsScenario(launch_delay_ms: u64) !void {
     var servers: [4]config.Server = undefined;
     fourServers(&servers);
     var pol = try upstream.Policy.init(testing.allocator, &servers);
@@ -586,7 +589,8 @@ test "every listener a reader copies under one acquisition comes from the same p
     var b = servers;
     for (&b) |*sv| sv.weight = 7;
     const Writer = struct {
-        fn run(p: *upstream.Policy, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool), n: *u64) void {
+        fn run(p: *upstream.Policy, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool), n: *u64, delay: u64) void {
+            sys.sleepMs(delay);
             var i: u64 = 0;
             while (!done.load(.acquire)) : (i += 1) {
                 _ = p.publish(if (i & 1 == 0) pb else pa) catch continue;
@@ -596,20 +600,29 @@ test "every listener a reader copies under one acquisition comes from the same p
     };
     var done = std.atomic.Value(bool).init(false);
     var published: u64 = 0;
-    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &a, &b, &done, &published });
+    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &a, &b, &done, &published, launch_delay_ms });
     var mixed: usize = 0;
+    var newest: u64 = 0;
     for (0..200_000) |_| {
         const r = pol.acquire();
-        // listener 0 is gid 0..1, listener 1 is gid 2..3
         const l0 = r.weights[0..2];
         const l1 = r.weights[2..4];
         if (l0[0] != l0[1] or l1[0] != l1[1] or l0[0] != l1[0]) mixed += 1;
+        newest = @max(newest, r.generation);
         pol.release(r);
     }
     done.store(true, .release);
     t.join();
+    std.debug.print("fixed-iterations scenario: launch_delay_ms={d} reads=200000 published={d} newest_generation_seen={d} mixed={d}\n", .{ launch_delay_ms, published, newest, mixed });
     try testing.expectEqual(@as(usize, 0), mixed);
     try testing.expect(published > 0);
+    try testing.expect(newest > 1);
+}
+
+test "every listener a reader copies under one acquisition comes from the same publication" {
+    try fixedIterationsScenario(0);
+    // RED receipt: the writer launched after the reader's fixed loop ends.
+    try fixedIterationsScenario(50);
 }
 
 test "an update leaves an unrelated listener's round robin where it was, and rebuilds a changed hash table" {
