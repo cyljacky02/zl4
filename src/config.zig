@@ -291,7 +291,15 @@ fn eqAny(txt: []const u8, set: []const []const u8) bool {
     return false;
 }
 
-/// `4096`, `64k`, `2M`, `1g`
+/// A value its field cannot hold is refused with this (#174, #179): the
+/// unit's product past 2^64 - 1, or a number too large for the field.
+/// Unchecked, either is illegal behaviour, whose result no build defines.
+fn outOfRange(txt: []const u8, comptime limit: []const u8) error{BadValue} {
+    sys.err("value '{s}' is out of range" ++ limit, .{txt});
+    return error.BadValue;
+}
+
+/// `4096`, `64k`, `2M`, `1g`; a product past 2^64 - 1 is refused.
 pub fn parseSize(txt: []const u8) ParseError!u64 {
     if (txt.len == 0) return error.BadValue;
     var mul: u64 = 1;
@@ -312,10 +320,11 @@ pub fn parseSize(txt: []const u8) ParseError!u64 {
         else => {},
     }
     const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
-    return n * mul;
+    return std.math.mul(u64, n, mul) catch return outOfRange(txt, ": more than 18446744073709551615");
 }
 
-/// `500ms`, `30s`, `5m`, `1h`, bare number = seconds
+/// `500ms`, `30s`, `5m`, `1h`, bare number = seconds; milliseconds past
+/// 2^64 - 1 are refused.
 pub fn parseDuration(txt: []const u8) ParseError!u64 {
     if (txt.len == 0) return error.BadValue;
     var mul: u64 = 1000;
@@ -339,11 +348,32 @@ pub fn parseDuration(txt: []const u8) ParseError!u64 {
         else => {},
     }
     const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
-    return n * mul;
+    return std.math.mul(u64, n, mul) catch return outOfRange(txt, ": more than 18446744073709551615 ms");
 }
 
 fn parseU32(txt: []const u8) ParseError!u32 {
-    return std.math.cast(u32, try parseSize(txt)) orelse error.BadValue;
+    return std.math.cast(u32, try parseSize(txt)) orelse return outOfRange(txt, ": at most 4294967295");
+}
+
+/// A size for a u16 or u8 field.
+fn parseSmall(comptime T: type, txt: []const u8) ParseError!T {
+    const limit = switch (T) {
+        u16 => ": at most 65535",
+        u8 => ": at most 255",
+        else => @compileError("parseSmall: u16 or u8"),
+    };
+    return std.math.cast(T, try parseSize(txt)) orelse return outOfRange(txt, limit);
+}
+
+/// A duration for a field holding milliseconds in a u32: at most 49.7 days.
+fn parseMillis(txt: []const u8) ParseError!u32 {
+    return std.math.cast(u32, try parseDuration(txt)) orelse return outOfRange(txt, ": at most 4294967295 ms");
+}
+
+/// A duration for a field holding whole seconds in a u32; a fraction of a
+/// second is dropped, as before.
+fn parseSeconds(txt: []const u8) ParseError!u32 {
+    return std.math.cast(u32, try parseDuration(txt) / 1000) orelse return outOfRange(txt, ": at most 4294967295 s");
 }
 
 /// `50us`, or a bare number of microseconds: the kernel's own unit for
@@ -484,9 +514,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         } else if (std.mem.eql(u8, tok, "buffer_size")) {
             cfg.buffer_size = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "sq_entries")) {
-            cfg.sq_entries = std.math.cast(u16, try parseSize(val)) orelse return error.BadValue;
+            cfg.sq_entries = try parseSmall(u16, val);
         } else if (std.mem.eql(u8, tok, "tick")) {
-            cfg.tick_ms = @intCast(try parseDuration(val));
+            cfg.tick_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "napi_busy_poll")) {
             cfg.napi_busy_poll_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
@@ -501,7 +531,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         } else if (std.mem.eql(u8, tok, "recv_bundle")) {
             cfg.recv_bundle = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
-            cfg.drain_timeout_ms = @intCast(try parseDuration(val));
+            cfg.drain_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
         } else if (std.mem.eql(u8, tok, "policy_socket")) {
@@ -587,7 +617,7 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
         } else if (std.mem.eql(u8, tok, "flow_max_pending")) {
             c.flow_max_pending = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
-            c.deadline_ms = std.math.cast(u32, try parseDuration(val)) orelse return error.BadValue;
+            c.deadline_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "burst")) {
             c.burst = try parseSize(val);
         } else if (std.mem.eql(u8, tok, "link_rate")) {
@@ -624,8 +654,7 @@ fn parseListenerBlock(
                     const key = attr[0..eq];
                     const value = attr[eq + 1 ..];
                     if (std.mem.eql(u8, key, "weight")) {
-                        s.weight = std.math.cast(u16, try parseSize(value)) orelse
-                            return error.BadValue;
+                        s.weight = try parseSmall(u16, value);
                         if (s.weight == 0) s.weight = 1;
                     } else if (std.mem.eql(u8, key, "assign")) {
                         s.assign = try parseBool(value);
@@ -679,17 +708,17 @@ fn parseListenerBlock(
         } else if (std.mem.eql(u8, tok, "keepalive")) {
             l.keepalive = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "defer_accept")) {
-            l.defer_accept = @intCast(try parseDuration(val) / 1000);
+            l.defer_accept = try parseSeconds(val);
         } else if (std.mem.eql(u8, tok, "fastopen")) {
             l.fastopen = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "half_close")) {
             l.half_close = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "connect_timeout")) {
-            l.connect_timeout_ms = @intCast(try parseDuration(val));
+            l.connect_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "retries")) {
-            l.retries = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.retries = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "idle_timeout")) {
-            l.idle_timeout_ms = @intCast(try parseDuration(val));
+            l.idle_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "recv_high")) {
             l.recv_high = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
@@ -711,14 +740,14 @@ fn parseListenerBlock(
         } else if (std.mem.eql(u8, tok, "health")) {
             l.health.enabled = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "health_interval")) {
-            l.health.interval_ms = @intCast(try parseDuration(val));
+            l.health.interval_ms = try parseMillis(val);
             l.health.enabled = true;
         } else if (std.mem.eql(u8, tok, "health_timeout")) {
-            l.health.timeout_ms = @intCast(try parseDuration(val));
+            l.health.timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "health_rise")) {
-            l.health.rise = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.health.rise = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "health_fall")) {
-            l.health.fall = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.health.fall = try parseSmall(u8, val);
         } else {
             sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -824,6 +853,64 @@ test "scalar parsers" {
     try std.testing.expectEqual(@as(u32, 50), try parseMicros("50us"));
     try std.testing.expectEqual(@as(u32, 200), try parseMicros("200"));
     try std.testing.expectError(error.BadValue, parseMicros("50ms"));
+}
+
+// A value the field cannot hold is BadValue (#174, #179). Unchecked, the
+// multiplication or narrowing is illegal behaviour: a checked build stops,
+// and what an unchecked build reads is undefined. The largest values that
+// fit are kept exact, and an explicit `weight=0` is still read as 1.
+test "a duration or size out of its field's range is refused, and the largest that fits is kept exact" {
+    const t = std.testing;
+    for ([_][]const u8{
+        // 2^32 ms or more, for a u32 of milliseconds
+        "tick 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294968296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen tcp :1 { connect_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen udp :1 { idle_timeout 4295027296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_interval 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { defer_accept 4294967296s server 127.0.0.1:2 }",
+        // a number times its unit past 2^64 - 1
+        "drain_timeout 18446744073709551615h\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 2305843009213693953s\nlisten udp :1 { server 127.0.0.1:2 }",
+        "cell c { deadline 2305843009213693953s }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+        "max_conns 18014398509481984k\nlisten udp :1 { server 127.0.0.1:2 }",
+        "buffers 17179869184g\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen udp :1 { server 127.0.0.1:2 weight=18014398509481984k }",
+        "listen udp :1 { recv_high 18014398509481984k server 127.0.0.1:2 }",
+        "listen udp :1 { max_bytes 18014398509481984k server 127.0.0.1:2 }",
+        "cell c { max_bytes 18014398509481984k }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+        "cell c { link_rate 17179869184g }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+    }) |text| {
+        if (parse(t.allocator, text)) |parsed| {
+            var bad = parsed;
+            bad.deinit();
+            std.debug.print("accepted:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |e| try t.expectEqual(error.BadValue, e);
+    }
+    var top = try parse(t.allocator,
+        \\drain_timeout 4294967295ms
+        \\cell c { max_bytes 18014398509481983k }
+        \\listen tcp :1 {
+        \\  cell c
+        \\  connect_timeout 4294967295ms
+        \\  idle_timeout 4294967295ms
+        \\  defer_accept 4294967295s
+        \\  server 127.0.0.1:2 weight=65535
+        \\  server 127.0.0.1:3 weight=0
+        \\}
+    );
+    defer top.deinit();
+    try t.expectEqual(@as(u32, 4294967295), top.drain_timeout_ms);
+    try t.expectEqual(@as(?u64, 18446744073709550592), top.cells[0].max_bytes);
+    const l = top.listeners[0];
+    try t.expectEqual(@as(u32, 4294967295), l.connect_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.idle_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.defer_accept);
+    try t.expectEqual(@as(u16, 65535), l.servers[0].weight);
+    try t.expectEqual(@as(u16, 1), l.servers[1].weight);
 }
 
 test "prefer without a poll is refused" {
