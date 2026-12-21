@@ -394,6 +394,7 @@ const Fixture = struct {
 };
 
 fn replaced(comptime from: []const u8, comptime to: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
     const i = comptime std.mem.find(u8, base_text, from).?;
     return base_text[0..i] ++ to ++ base_text[i + from.len ..];
 }
@@ -446,6 +447,7 @@ test "unsupported live changes are rejected with the first difference, publishin
         .{ .text = replaced("127.0.0.1:9101", "127.0.0.1:9101 assign=off"), .says = "the plan refused" },
     };
     var gen: u64 = 1;
+    @setEvalBranchQuota(100_000);
     for (cases) |c| {
         var r = Reply{};
         try testing.expectEqual(Verdict.rejected, fx.submitText(c.text, &gen, &r));
@@ -458,6 +460,7 @@ test "unsupported live changes are rejected with the first difference, publishin
         try testing.expectEqual(@as(u32, 1), fx.groups[1].version.load(.monotonic));
     }
     const mixed = comptime blk: {
+        @setEvalBranchQuota(100_000);
         const t = policy_b;
         const i = std.mem.find(u8, t, "127.0.0.1:9102 assign=off").?;
         break :blk t[0..i] ++ "127.0.0.1:9103 assign=off" ++ t[i + "127.0.0.1:9102 assign=off".len ..];
