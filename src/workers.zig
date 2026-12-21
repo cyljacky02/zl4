@@ -1012,8 +1012,10 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     var output: [2048]u8 = undefined;
     if (wrk.evidence_enabled) {
         _ = try logs.read(&output);
-        // Evidence builds refuse a partial start outright.
-        try std.testing.expectError(error.PartialStartRefused, result);
+        // Under this limit an evidence build's init opens more descriptors,
+        // so neither worker initializes: no worker, rather than a refused
+        // partial start (which `plan.membership` would also refuse).
+        try std.testing.expectError(error.NoWorkers, result);
     } else {
         const owned = try result;
         var finished = false;
