@@ -1040,7 +1040,16 @@ errno:
 - the stop signals (`signalfd`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
-  refuses the start; it is never "stats endpoint disabled";
+  refuses the start; it is never "stats endpoint disabled". Then a test of
+  a scrape's client I/O, on two transient descriptors of a private AF_UNIX
+  socketpair (never the listener or its queue, and counted nowhere): the
+  same wait, request read and answer writes a scrape uses must read back
+  the whole test request and deliver the whole test answer within the
+  client bound, or the start is refused naming the call and errno, or the
+  bytes read. It proves those calls work in this process, not TCP: an
+  accept, or a refusal specific to TCP sockets, is first met by a real
+  scrape, and a failure after activation is logged once and outlived, not
+  a refusal;
 - `health`: the checker's memory, had before any worker is staged, and its
   thread;
 - the stats endpoint's thread;
@@ -1062,9 +1071,14 @@ setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
 `rcvbuf`, `sndbuf` and (TCP) `notsent_lowat` are also asked on each flow's
 upstream socket, the same way; an adjustment or refusal there is named once
 per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
-per flow. "Once per run" is six process-wide atomic flags in `src/sys.zig`,
-an adjusted and a refused flag per knob, set by whichever worker meets the
-deviation first; ADR-0002 records them.
+per flow. So is a refusal of what `nodelay on` and `keepalive on` ask on each
+TCP flow's upstream socket, once per kernel option (`TCP_NODELAY`,
+`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), for example
+``upstream sockets: `nodelay on` not applied: setsockopt TCP_NODELAY refused
+with NOPROTOOPT (errno 92); ...``; the flow goes on without it.
+"Once per run" is two process-wide atomic flags per upstream kernel option
+in `src/sys.zig`, one for an adjustment and one for a refusal, set by
+whichever worker meets the deviation first; ADR-0002 records them.
 
 What #177 does not change: what staging hides. The kernel still completes
 TCP handshakes and queues datagrams on a staged listener and on the bound

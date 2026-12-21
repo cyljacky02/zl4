@@ -273,6 +273,11 @@ def selftest():
         print(f"{'ok  ' if got == want else 'FAIL'} decision {name}: {got}")
         if got != want:
             bad.append(f'decision {name}')
+    for name, trace, syscall, want in ORDINAL_SELFTEST:
+        got = calibrated(decision_polls(trace, syscall))
+        print(f"{'ok  ' if got == want else 'FAIL'} calibration {name}: {got}")
+        if got != want:
+            bad.append(f'calibration {name}')
     for m, want in (('aarch64', 'ppoll'), ('x86_64', 'poll'), ('riscv64', None)):
         got = POLL_BY_ARCH.get(m)
         print(f"{'ok  ' if got == want else 'FAIL'} poll syscall on {m}: {got}")
@@ -290,13 +295,14 @@ def selftest():
     return 1 if bad else 0
 
 
-def launch(root, name, text, strace_args=(), preexec_fn=None):
+def launch(root, name, text, strace_args=(), preexec_fn=None, trace_poll=False):
     d = Path(root) / name
     d.mkdir()
     px = pw.Proxy(EXE, d, text)
     # strace injects only into traced syscalls (a ppoll left untraced was
     # never faulted: the first #178 follow-up RED was void for that reason).
-    trace = TRACE + f',{POLL}' if any(a.startswith(f'inject={POLL}:') for a in strace_args) else TRACE
+    # `trace_poll` traces it with nothing injected (the decision calibration).
+    trace = TRACE + f',{POLL}' if trace_poll or any(a.startswith(f'inject={POLL}:') for a in strace_args) else TRACE
     px.launch(trace=trace, strace_args=strace_args, preexec_fn=preexec_fn)
     px.t0 = time.monotonic()
     return px
@@ -359,10 +365,10 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     return obs, checks, log
 
 
-def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=False):
+def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=False, trace_poll=False):
     """An attempt that must serve: exact echoes, metrics, probes, clean stop."""
     a, b = BACKENDS
-    px = launch(root, name, text, strace_args, preexec_fn)
+    px = launch(root, name, text, strace_args, preexec_fn, trace_poll)
     end = time.monotonic() + 6
     while 'workers running' not in px.text() and time.monotonic() < end and px.p.poll() is None:
         time.sleep(0.01)
@@ -498,10 +504,16 @@ def case_signals_refused(root):
 
 # #178: the activation decision reads the stop signals once more. Zig's
 # `linux.poll` is the `poll` syscall where the arch has one (x86_64) and
-# `ppoll` where it has not (aarch64). The main thread's first poll on the
-# signalfd is `StopSignals.open`'s probe, its second the decision's (strace
-# counts `when` per thread). Each case requires the trace to show that very
-# call injected: an absent or mis-targeted injection fails the row.
+# `ppoll` where it has not (aarch64). The main thread's first zero-timeout
+# poll on the signalfd is `StopSignals.open`'s probe, its second the
+# decision's. Other polls of the main thread come before or between them
+# (the stats endpoint's start-up test of a scrape's client I/O), and strace
+# counts `when` per thread over every call of the syscall, so each case
+# first calibrates: an unmodified run of the same configuration with the
+# poll traced gives the decision poll's ordinal among the main thread's
+# polls (`decision_ordinal`). The faulted run injects at that ordinal and
+# requires the trace to show that very call injected: an absent or
+# mis-targeted injection fails the row.
 POLL_BY_ARCH = {'aarch64': 'ppoll', 'x86_64': 'poll'}
 POLL = POLL_BY_ARCH.get(os.uname().machine, '')
 # The injected decision poll's result, as strace prints it.
@@ -521,13 +533,17 @@ def decision_polls(trace, name=None):
         if m:
             sfd, main = m.group(1), tid
             break
-    polls, injected, main_injected = [], 0, 0
+    polls, injected, main_injected, ordinal, injected_ordinals = [], 0, 0, 0, []
     for _, tid, n, text in cs:
         if n != name:
             continue
         inj = text.rstrip().endswith('(INJECTED)')
         injected += inj
         main_injected += inj and tid == main
+        if main is not None and tid == main:
+            ordinal += 1  # this call's `when` for strace
+            if inj:
+                injected_ordinals.append(ordinal)
         if sfd is None or tid != main or not text.startswith(f'{name}([{{fd={sfd}, events=POLLIN}}], 1, '):
             continue
         if name == 'ppoll':
@@ -535,9 +551,21 @@ def decision_polls(trace, name=None):
         else:
             zero = text.startswith(f'poll([{{fd={sfd}, events=POLLIN}}], 1, 0)')
         res = re.search(r'\)\s+= (.*)$', text.rstrip())
-        polls.append(dict(zero=zero, injected=inj, result=res.group(1) if res else None))
+        polls.append(dict(zero=zero, injected=inj, result=res.group(1) if res else None, ordinal=ordinal))
+    zeros = [q['ordinal'] for q in polls if q['zero']]
     return dict(syscall=name, signalfd=sfd, main=main, polls=polls[:4], injected_total=injected,
-                injected_main=main_injected)
+                injected_main=main_injected, injected_ordinals=injected_ordinals,
+                main_polls=ordinal, decision_ordinal=zeros[1] if len(zeros) >= 2 else None)
+
+
+def calibrated(d):
+    """The decision poll's ordinal from an unmodified run's `decision_polls`:
+    a probe and a decision poll, both zero-timeout on the signalfd and
+    nothing injected anywhere. None when the trace does not show that."""
+    p = d['polls']
+    ok = (d['signalfd'] is not None and d['injected_total'] == 0 and len(p) >= 2 and p[0]['zero'] and p[1]['zero']
+          and d['decision_ordinal'] == p[1]['ordinal'])
+    return d['decision_ordinal'] if ok else None
 
 
 def decision_injected(d, scenario):
@@ -551,7 +579,8 @@ def decision_injected(d, scenario):
     run must show none."""
     p = d['polls']
     others = d['injected_total'] - d['injected_main']
-    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and (others == 0 or scenario == 'eintr') and len(p) >= 2
+    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and len(p) >= 2
+          and d.get('injected_ordinals') == [p[1].get('ordinal')] and (others == 0 or scenario == 'eintr') and len(p) >= 2
           and p[0]['zero'] and not p[0]['injected'] and p[1]['zero'] and p[1]['injected']
           and re.search(DECISION_RESULT[scenario], p[1]['result'] or '') is not None)
     if scenario == 'eintr':
@@ -602,35 +631,84 @@ DECISION_SELFTEST = [
     ('eintr never retried', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', 'eintr', False),
     ('wrong result for the scenario', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
     ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) + _PP.format(pid=101, fd=5, ns=0, res=EPERM_I), 'ppoll', 'fault', False),
+    # The main thread polls other descriptors before and between (as with
+    # the stats endpoint's start-up test, fd 7): the decision is still its
+    # second zero-timeout signalfd poll, at whatever ordinal.
+    ('arm fault, extra polls before and between',
+     _arm((101, 9, 0, T0), (101, 5, 0, T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
+          (101, 5, 0, EPERM_I)), 'ppoll', 'fault', True),
+    ('x86 eintr, extra polls before and between',
+     _x86((101, 9, 0, T0), (101, 5, 0, T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, EINTR_I), (101, 5, 0, T0)),
+     'poll', 'eintr', True),
+    ('arm injected into the poll between (the old when=2, as on the merge)',
+     _arm((101, 5, 0, T0), (101, 7, 200000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('x86 injected into the poll between',
+     _x86((101, 5, 0, T0), (101, 7, 200, EPERM_I), (101, 5, 0, T0)), 'poll', 'fault', False),
 ]
+
+# (name, unmodified trace, syscall, expected calibrated ordinal)
+ORDINAL_SELFTEST = [
+    ('arm, nothing between', _arm((101, 5, 0, T0), (101, 5, 0, T0)), 'ppoll', 2),
+    ('arm, stats test between, as on the merge',
+     _arm((101, 5, 0, T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
+          (101, 5, 0, T0)), 'ppoll', 3),
+    ('x86, polls before and between, a worker polling meanwhile',
+     _x86((101, 9, 0, T0), (101, 5, 0, T0), (102, 5, 0, T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, T0)),
+     'poll', 4),
+    ('a waiting signalfd poll between: not the shape the cases verify',
+     _arm((101, 5, 0, T0), (101, 5, 200000000, T0), (101, 5, 0, T0)), 'ppoll', None),
+    ('only the probe', _arm((101, 5, 0, T0), (101, 7, 0, T0)), 'ppoll', None),
+    ('something injected: not a calibration', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', None),
+    ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) * 2, 'ppoll', None),
+]
+
+
+def calibrate(root, name):
+    """An unmodified, serving run of the decision cases' configuration with
+    the poll traced: its checks and the decision poll's ordinal."""
+    need_poll()
+    obs = serves(root, f'{name}-calibration', conf(), trace_poll=True)
+    k = calibrated(obs['decision'])
+    if k is None:
+        raise RuntimeError(f"calibration: no decision poll in an unmodified run: {obs['decision']}")
+    return obs, k, {f'calibration_{c}': v for c, v in served(obs).items()}
+
+
+def decision_case(root, name, inject, scenario, words=None):
+    cal, k, checks = calibrate(root, name)
+    args = ['-e', f'inject={POLL}:{inject}:when={k}']
+    if words is None:  # the run serves (eintr)
+        obs = serves(root, name, conf(), strace_args=args)
+        checks.update(served(obs))
+        d, out = obs['decision'], dict(obs, calibration=cal['decision'], when=k)
+    else:
+        out, more = with_retry(root, name, conf(), words, strace_args=args)
+        checks.update(more)
+        d = out['refused']['decision']
+        out.update(calibration=cal['decision'], when=k)
+    checks['decision_poll_injected'] = decision_injected(d, scenario)
+    checks['injected_at_calibrated_ordinal'] = d['injected_ordinals'] == [k] and d['decision_ordinal'] == k
+    return out, checks
 
 
 def case_decision_poll_fault(root):
     """The decision's poll on the signalfd fails: the stop signals cannot be
     verified, so the start is refused before serving, named."""
-    need_poll()
-    obs, checks = with_retry(root, 'decision_poll_fault', conf(), ['activation decision', 'PERM'],
-                             strace_args=['-e', f'inject={POLL}:error=EPERM:when=2'])
-    checks['decision_poll_injected'] = decision_injected(obs['refused']['decision'], 'fault')
-    return obs, checks
+    return decision_case(root, 'decision_poll_fault', 'error=EPERM', 'fault', ['activation decision', 'PERM'])
 
 
 def case_decision_poll_unreadable(root):
     """The decision's poll answers ready without POLLIN (retval 1, revents
     left 0): nothing verifiable to read, so refused, named; a blocking
     read there would hang the start."""
-    need_poll()
-    obs, checks = with_retry(root, 'decision_poll_unreadable', conf(), ['activation decision', 'POLLIN'],
-                             strace_args=['-e', f'inject={POLL}:retval=1:when=2'])
-    checks['decision_poll_injected'] = decision_injected(obs['refused']['decision'], 'unreadable')
-    return obs, checks
+    return decision_case(root, 'decision_poll_unreadable', 'retval=1', 'unreadable', ['activation decision', 'POLLIN'])
 
 
 def case_decision_poll_eintr(root):
     """An interrupted decision poll is asked again: the run serves."""
-    need_poll()
-    obs = serves(root, 'decision_poll_eintr', conf(), strace_args=['-e', f'inject={POLL}:error=EINTR:when=2'])
-    return obs, dict(served(obs), decision_poll_injected_and_retried=decision_injected(obs['decision'], 'eintr'))
+    out, checks = decision_case(root, 'decision_poll_eintr', 'error=EINTR', 'eintr')
+    checks['decision_poll_injected_and_retried'] = checks.pop('decision_poll_injected')
+    return out, checks
 
 
 def case_signal_staged(root):

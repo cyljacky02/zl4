@@ -1904,3 +1904,80 @@ fn noBufferDefersMove(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_moved.get());
     try std.testing.expectEqual(@as(u64, 3), r.stats.udp_moves_attempted.get());
 }
+
+// #180. When a backend goes away, the kernel reports the ICMP port
+// unreachable to whichever operation on the flow's connected socket asks
+// first. On the wire the armed return receive nearly always does (direction
+// down, reason refused) and the flow ends. A send can be the one told
+// instead: udp(7) lists ECONNREFUSED for a send after a previous datagram
+// drew a port unreachable. That cannot be forced from outside, so here the
+// send's own completion carries it, in place of the send it names. The send
+// fails alone (direction up, reason socket): the flow keeps its binding and
+// its receive, and the client's next datagram leaves from the same source.
+test "a send refused by the backend fails that datagram alone, and the flow keeps its binding" {
+    try Relay.inChild(60_000, sendRefusedKeepsBinding);
+}
+
+fn sendRefusedKeepsBinding(r: *Relay) !void {
+    const first = try r.open();
+    const key = try sys.localAddr(r.client);
+    const before = try Binding.of(r, key);
+    const up = r.stats.udp(.up);
+    const down = r.stats.udp(.down);
+
+    // The listener's completion for the datagram, dispatched alone: the send
+    // it queues is still in the submission queue. It never reaches the
+    // kernel; the completion below stands for it.
+    try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "refused", 7));
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    const got = try r.collect(50, &cqes);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    r.w.dispatch(got[0]);
+    const sq = &r.w.ring.sq;
+    var send: ?u64 = null;
+    var pos = sq.sqe_head;
+    while (pos != sq.sqe_tail) : (pos +%= 1) {
+        const e = &sq.sqes[pos & sq.mask];
+        if (UD.unpack(e.user_data).op != .udp_send_up) continue;
+        try std.testing.expectEqual(@as(?u64, null), send);
+        send = e.user_data;
+        e.prep_nop();
+        e.user_data = (UD{ .op = .ignore }).pack();
+    }
+    const ud = send orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 1), up.pending.get());
+    r.w.dispatch(.{ .user_data = ud, .res = -@as(i32, @backingInt(linux.E.CONNREFUSED)), .flags = 0 });
+
+    try std.testing.expectEqual(@as(u64, 1), up.failed.get(.socket));
+    try std.testing.expectEqual(@as(u64, 1), failedTotal(up));
+    try std.testing.expectEqual(@as(u64, 1), r.stats.io_errors.get());
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    for (std.enums.values(metrics.UdpReceiveError)) |each| {
+        try std.testing.expectEqual(@as(u64, 0), up.receive_errors.get(each));
+        try std.testing.expectEqual(@as(u64, 0), down.receive_errors.get(each));
+    }
+    try std.testing.expectEqual(@as(u64, 0), failedTotal(down));
+    try std.testing.expectEqual(before, try Binding.of(r, key));
+    try std.testing.expectEqual(@as(u16, 0), r.w.sessions.at(before.si).inflight);
+    try std.testing.expect(r.w.sessions.at(before.si).arm.inFlight());
+    try std.testing.expectEqual(@as(u32, 0), r.states[0].consec_fail.load(.monotonic));
+    try std.testing.expectEqual(@as(i64, 1), r.stats.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_opened.get());
+
+    // The client's next datagram takes the same binding to the backend, from
+    // the same source, and the backend's answer comes back.
+    try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "next", 4));
+    try r.settle();
+    var buf: [16]u8 = undefined;
+    const kept = try peerOf(r.backend, &buf);
+    try std.testing.expectEqualStrings("next", buf[0..kept.len]);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&first.sa)[0..first.len], std.mem.asBytes(&kept.peer.sa)[0..kept.peer.len]);
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.backend, 20, &buf));
+    try r.answer(&first, "back");
+    try r.settle();
+    const back = (try Relay.receiveOne(r.client, 1000, &buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("back", buf[0..back]);
+    try std.testing.expectEqual(before, try Binding.of(r, key));
+    try std.testing.expectEqual(@as(u64, 1), failedTotal(up));
+    try std.testing.expectEqual(@as(u32, 0), r.w.br.held);
+}
