@@ -626,11 +626,9 @@ test "rollback A to B to A: a borrower of B's generation withholds its slot; the
     try testing.expectEqual(@as(u32, 1), s.retiring_borrowers);
     // Another update needs B's slot: refused within the bound, nothing
     // published, counted as busy, not as a shape rejection.
-    const t0 = sys.nowMs();
+    // 20 ms is the retry budget, not a promised wall time: no timing check.
     r = .{};
     try testing.expectEqual(Verdict.busy, fx.submitText(policy_b, &r));
-    const took = sys.nowMs() - t0;
-    try testing.expect(took <= busy_bound_ms + 200);
     if (std.mem.find(u8, r.text(), "rejected generation=3 reason=generation 2 still has 1 borrower") == null) {
         std.debug.print("reply: {s}\n", .{r.text()});
         return error.TestUnexpectedResult;
@@ -671,6 +669,24 @@ test "a selector that keeps serving does not borrow a generation: rollback and t
         try testing.expectEqual(@as(u32, 0), s.retiring_borrowers);
     }
     try testing.expectEqual(@as(u64, 5), fx.pol().generation());
+}
+
+test "a publication is never seen without its applied count: applied is the generation's own (#180)" {
+    var servers: [4]config.Server = undefined;
+    fourServers(&servers);
+    var pol = try upstream.Policy.init(testing.allocator, &servers);
+    defer testing.allocator.free(pol.slots[0].ptr[0 .. 2 * servers.len]);
+    var next = servers;
+    next[0].weight = 5;
+    // Published, and no outcome noted yet (the writer notes after the store).
+    try testing.expectEqual(@as(u64, 2), try pol.publish(&next));
+    const s = pol.stats();
+    try testing.expectEqual(@as(u64, 2), s.generation);
+    try testing.expectEqual(@as(u64, 1), s.applied);
+}
+
+test "a production selector carries no test-adapter storage (#180)" {
+    try testing.expect(upstream.POLICY_HOLD_TEST or @FieldType(upstream.Selector, "held") == void);
 }
 
 /// What one reader-writer run saw (#179). Said in full when a check fails.

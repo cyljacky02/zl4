@@ -26,6 +26,11 @@ mkdir "$out"
   sha256sum "$bin" "$driver" "$here/policy_update.sh"
   "$bin" -V
 } > "$out/identity.txt"
+# A labelled test adapter (#180) says so in its identity and on every row.
+if "$bin" -V | grep -q -- '-Dpolicy-hold-test'; then
+  echo "ROLE: labelled test adapter (-Dpolicy-hold-test); not a release build" | tee -a "$out/identity.txt" >&2
+  label="adapter:${label}"
+fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
   mapfile -t cases < <(python3 -IB "$driver" --list)
