@@ -986,8 +986,8 @@ fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: Upstrea
             .nodelay, .keepalive => deviation("upstream sockets: `" ++ @tagName(knob) ++ " on` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
                 errnoName(e), @backingInt(e),
             }),
-            // SO_KEEPALIVE may still be on: the kernel's own timer is used.
-            .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` partly applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows keep the kernel's default for it (best-effort tuning; named once per run)", .{
+            // About this timer alone: SO_KEEPALIVE has its own line if refused.
+            .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` timer not applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows go on without this timer setting (best-effort tuning; named once per run)", .{
                 value, errnoName(e), @backingInt(e),
             }),
         };
