@@ -1946,7 +1946,7 @@ fn sendRefusedKeepsBinding(r: *Relay) !void {
     }
     const ud = send orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(i64, 1), up.pending.get());
-    r.w.dispatch(.{ .user_data = ud, .res = -@as(i32, @intFromEnum(linux.E.CONNREFUSED)), .flags = 0 });
+    r.w.dispatch(.{ .user_data = ud, .res = -@as(i32, @backingInt(linux.E.CONNREFUSED)), .flags = 0 });
 
     try std.testing.expectEqual(@as(u64, 1), up.failed.get(.socket));
     try std.testing.expectEqual(@as(u64, 1), failedTotal(up));
