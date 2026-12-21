@@ -583,8 +583,15 @@ zl4 -c zl4.conf --update /run/zl4/policy.sock
 `--update` sends the whole file named by `-c` as one datagram to the running
 process and prints its answer: `applied generation=N` (exit 0), `unchanged
 generation=N` (exit 0, nothing published), or `rejected generation=N
-reason=...` (exit 1, nothing published). Exit 2: no answer within 10 s, which
-does not say whether the update was applied; the running log says.
+reason=...` (exit 1, nothing published). Exit 2 says the outcome is not
+known to have happened: nothing was submitted (no such socket, its queue is
+full: the send never waits), or no answer came within 10 s, which does not
+say whether the update was applied; the running log says. The client
+connects to the socket, so only that socket can answer it. `--update`
+cannot be combined with `-t`, `-w` or `--evidence-dir` (exit 2, nothing
+submitted). `-t` alone checks a file's static validity, the plan; it does
+not ask a running zl4 and does not say whether the file differs from the
+running plan only in what may change live.
 
 What may change live, the supported subset, is a server's `weight` and
 `assign` (`assign=off`: the server takes no new assignments; its existing
@@ -603,10 +610,16 @@ What an update does and does not do:
   compared with the running plan. A file that does not parse, a plan that
   is refused, an unsupported difference anywhere or an update larger than
   64 KiB publishes nothing; no listener gets part of a rejected update.
-* An applied update raises the policy generation by one and is written per
-  listener under a sequence lock, so a worker uses either the old or the new
-  policy of a listener, never a mix. Listeners are published one after the
-  other, before the answer is sent.
+* An applied update is one generation for the whole plan. The policy has
+  two slots allocated at the start: the update is written into the inactive
+  one in full, then published by a single store, so every listener moves at
+  the same instant, before the answer is sent. A worker copies the active
+  slot when it next assigns and never waits for the writer. The writer never
+  writes a slot a worker is still counted in: if one is (a worker paused
+  mid-copy), the update is retried for about 20 ms and then rejected
+  (`a worker is still reading the previous policy`), nothing published.
+* A listener the update leaves as it was keeps its selection state (round
+  robin position, hash table). A changed one rebuilds it for new keys.
 * Existing flows keep their backend. An established TCP connection stays on
   its backend in both directions, and a UDP flow keeps its upstream binding
   and tuple until it idles out (pinned, as for health). An identical update
@@ -622,15 +635,20 @@ What an update does and does not do:
   server it was sent to. It cannot make a server the policy excludes
   eligible or change another server's eligibility. When every assignable
   server is DOWN, selection fails open to the assignable servers only.
-* Memory is fixed: one 64 KiB receive buffer, two fields per server in the
-  shared state and one copy per worker. No earlier generation is retained.
+* Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
+  per server each) and one copy per worker. No earlier generation is
+  retained. A candidate is parsed on its own pages, returned when it is
+  applied or rejected. Parsing a candidate never changes the process's log
+  level; `log` is applied at the start only.
 
-The socket is created with mode 0600 when the run is staged; a start that
-cannot bind it is refused before serving. A file already at the path
+The socket is created with mode 0600 (set before it is bound, so the path
+is never more open) when the run is staged; its directory must belong to
+the user zl4 runs as, or root, and be writable by nobody else, or the start
+is refused before serving, as it is when the socket cannot be bound. A file already at the path
 refuses the start: zl4 never removes a file it did not create, so remove a
 socket left by a killed run before starting. The run removes its own socket
 when it exits. Anyone who can write to the socket can change routing, so
-put it in a directory only the operator can reach. The main thread reads at
+that directory is the access control. The main thread reads at
 most four updates between its 200 ms stop-signal polls, signals first.
 There is no network management endpoint and no metric for the generation
 yet: the answer and the log line (`policy update: ...`) state it.
