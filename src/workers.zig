@@ -1003,6 +1003,10 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     // Preparation opens an eventfd and a listening socket per worker, on this
     // thread, and each worker's init then opens its ring. Room for both
     // preparations and one ring: exactly one of the two workers fails init.
+    // `launch` starts worker 0's thread before it prepares worker 1, so worker
+    // 0's init runs alongside that preparation. Without evidence that init
+    // opens only its ring, so it cannot take the room worker 1's preparation
+    // needs; an evidence build's can (below).
     const original = try sys.posix.getrlimit(.NOFILE);
     var limited = original;
     limited.cur = try limitLeaving((try openDescriptors()).low, 2 * 2 + 1);
@@ -1022,24 +1026,38 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
         // match what actually staged: no worker initialized (NoWorkers), or
         // one of two did and `plan.membership` refused the partial start.
         // Success, or any other error, fails.
-        try std.testing.expect(std.mem.find(u8, text, "failed to start") == null);
+        //
+        // The same race reaches preparation. `launch` starts worker 0's
+        // thread before it prepares worker 1, and an evidence init can hold
+        // the room worker 1's eventfd and socket need (observed: worker 1's
+        // socket refused with EMFILE while worker 0's init held it, then
+        // worker 0 initialized in the room worker 1 released). Worker 1 then
+        // never starts, and the refusal must count one started worker.
+        // Worker 0 prepares before any thread exists, with room for it, so
+        // its preparation must not fail, and no thread spawn may. Worker 1's
+        // may fail only for want of a descriptor, shown by its own refusal.
+        try std.testing.expect(std.mem.find(u8, text, "worker 0 failed to start") == null);
         try std.testing.expect(std.mem.find(u8, text, "thread spawn failed") == null);
+        const started: usize = if (try preparationExhausted(text, fixture.listeners[0].addr)) 1 else 2;
         var failed: usize = 0;
         if (std.mem.find(u8, text, "[error] worker 0: ") != null) failed += 1;
         if (std.mem.find(u8, text, "[error] worker 1: ") != null) failed += 1;
-        const refused_partial = "1 of 2 configured workers initialized (2 started), and this plan needs every worker it configured";
+        var refused_buffer: [128]u8 = undefined;
+        const refused_partial = try std.fmt.bufPrint(&refused_buffer, "1 of 2 configured workers initialized ({d} started), and this plan needs every worker it configured", .{started});
         const released_staged = "start refused before serving: 1 staged worker(s) released their sockets";
         if (result) |owned| {
             _ = owned.finish();
             return error.TestUnexpectedStart;
         } else |e| switch (e) {
             error.NoWorkers => {
-                try std.testing.expectEqual(@as(usize, 2), failed);
+                // Every started worker failed its init; none staged.
+                try std.testing.expectEqual(started, failed);
                 try std.testing.expect(std.mem.find(u8, text, "configured workers initialized") == null);
                 try std.testing.expect(std.mem.find(u8, text, "start refused before serving") == null);
             },
             error.PartialStartRefused => {
-                try std.testing.expectEqual(@as(usize, 1), failed);
+                // One worker staged; the other failed init or never started.
+                try std.testing.expectEqual(started - 1, failed);
                 try std.testing.expect(std.mem.find(u8, text, refused_partial) != null);
                 try std.testing.expect(std.mem.find(u8, text, released_staged) != null);
             },
@@ -1069,6 +1087,47 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     }
     try std.testing.expectEqual(@as(usize, 0), tracked.deinit());
     try std.testing.expectEqual(before, try descriptorCount());
+}
+
+/// Whether worker 1's preparation was refused, which `exhaustedDescriptors
+/// LeaveOneWorkerServing` accepts only for want of a descriptor. Then the log
+/// holds exactly one "failed to start" line, worker 1's, and the last line
+/// before it from the preparing thread is that preparation's own EMFILE: its
+/// eventfd, or its UDP listening socket. Only `prepare` opens either, so
+/// worker 0's init cannot write one; its own lines, which may land between
+/// the two, are skipped. Any other refusal, or such a line without a
+/// failed preparation, fails.
+fn preparationExhausted(text: []const u8, addr: sys.Addr) !bool {
+    var addr_buffer: [64]u8 = undefined;
+    var socket_buffer: [160]u8 = undefined;
+    const socket_line = try std.fmt.bufPrint(&socket_buffer, "[error] listen udp {s}: socket refused with MFILE (errno 24); not opened", .{addr.str(&addr_buffer)});
+    const eventfd_line = "[error] eventfd: MFILE";
+    var failures: usize = 0;
+    var refusals: usize = 0;
+    var witnessed = false;
+    var preparing: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "failed to start") != null) {
+            failures += 1;
+            try std.testing.expectEqualStrings("[error] worker 1 failed to start: Sys", line);
+            witnessed = std.mem.eql(u8, preparing, socket_line) or std.mem.eql(u8, preparing, eventfd_line);
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "[error] eventfd: ") or std.mem.find(u8, line, ": socket refused with ") != null) refusals += 1;
+        const worker0 = std.mem.startsWith(u8, line, "[error] worker 0: ") or
+            std.mem.startsWith(u8, line, "[info ] worker 0: ") or
+            std.mem.startsWith(u8, line, "[warn ] io_uring setup with modern flags failed ");
+        if (!worker0) preparing = line;
+    }
+    if (failures == 0) {
+        try std.testing.expectEqual(@as(usize, 0), refusals);
+        return false;
+    }
+    try std.testing.expectEqual(@as(usize, 1), failures);
+    try std.testing.expectEqual(@as(usize, 1), refusals);
+    try std.testing.expect(witnessed);
+    return true;
 }
 
 test "a partial start takes a failed worker's listening sockets out of service" {
