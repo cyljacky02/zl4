@@ -155,6 +155,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
+    // From here on, no thread waits for stderr's reader (#178): a stalled
+    // reader must not hold the activation, the stop or an update's answer.
+    // Before any thread exists, so every thread writes through it.
+    switch (sys.Stderr.detach()) {
+        .pipe, .socket, .direct => {},
+        .unavailable => sys.deviation("stderr is a pipe and zl4 could not open a non-blocking description of its own (/proc/self/fd/2); its log writes stay blocking, so a reader that stops reading can hold this run, its stop included", .{}),
+    }
+    // Lines the reader has room for at exit go out; zl4 does not wait.
+    defer _ = sys.Stderr.finish();
+
     if (wrk.evidence_enabled and evidence_dir == null) {
         sys.err("evidence build requires --evidence-dir pointing to a fresh existing directory", .{});
         return 2;
@@ -173,7 +183,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (g_served)
             sys.err("failed after serving: the run had passed its activation decision and served; its workers stopped as said above", .{})
         else
-            sys.info("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; what this run bound or took is released, so the kernel resets or drops what it may have queued on listeners this run bound, while inherited listeners are only closed here, never shut down, and stay with their holder", .{});
+            sys.receipt("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; what this run bound or took is released, so the kernel resets or drops what it may have queued on listeners this run bound, while inherited listeners are only closed here, never shut down, and stay with their holder", .{});
         return 1;
     };
     return 0;
@@ -437,7 +447,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     if (queued) |signo| {
         _ = owned_workers.finish();
         aux.abandon();
-        sys.info("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. Closing the listening sockets this run bound resets or drops whatever the kernel may have queued on them; an inherited listener is only closed here, never shut down, so what is queued on it stays with its holder", .{signo});
+        sys.receipt("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. Closing the listening sockets this run bound resets or drops whatever the kernel may have queued on them; an inherited listener is only closed here, never shut down, so what is queued on it stays with its holder", .{signo});
         return;
     }
 
@@ -455,7 +465,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // --- wait for a signal --------------------------------------------------
     _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null);
 
-    sys.info("shutting down", .{});
+    sys.receipt("shutting down", .{});
     owned_workers.stopAndJoin();
     aux.join();
     const completion = owned_workers.finish();
@@ -530,7 +540,7 @@ const Auxiliaries = struct {
         const held = self.stats.fd >= 0 or self.health_thread != null or self.stats_thread != null;
         self.gate.store(.abandoned, .release);
         self.join();
-        if (held) sys.info("start refused: the auxiliaries it had acquired are joined and closed; none served", .{});
+        if (held) sys.receipt("start refused: the auxiliaries it had acquired are joined and closed; none served", .{});
     }
 
     /// After the stop flag is set or the gate abandoned: join, then release.
@@ -574,7 +584,7 @@ fn serving(aux: *const Auxiliaries, workers: *const worker_set.Workers, cfg: *co
         std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{addr.str(&ab)}) catch "stats endpoint on"
     else
         "no stats endpoint";
-    sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel may have completed TCP handshakes and queued datagrams on them before this line; the workers take those from now on, which is not a delivery. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
+    sys.receipt("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel may have completed TCP handshakes and queued datagrams on them before this line; the workers take those from now on, which is not a delivery. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
         workers.serving(), cfg.workers, aux.checker.targets.len, stats,
     });
 }
@@ -697,6 +707,8 @@ const StopSignals = struct {
     fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control) Cause {
         var info: [128]u8 = undefined; // one signalfd_siginfo
         while (!stop.load(.acquire)) {
+            // Lines a slow reader left kept go out when it has room.
+            sys.Stderr.pump();
             var pfd = [_]linux.pollfd{
                 .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
                 .{ .fd = if (updates) |u| u.fd else -1, .events = linux.POLL.IN, .revents = 0 },

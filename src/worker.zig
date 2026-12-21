@@ -1274,7 +1274,7 @@ pub const Worker = struct {
             if (l.borrowed) borrowed += 1 else owned += 1;
         }
         self.withdrawn = true;
-        sys.info("worker {d}: listeners withdrawn: {d} owned descriptors closed, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
+        sys.receipt("worker {d}: listeners withdrawn: {d} owned descriptors closed, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
             self.id, owned, borrowed, self.conns.live,
         });
     }

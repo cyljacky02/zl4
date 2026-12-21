@@ -106,7 +106,7 @@ pub const Workers = struct {
         self.launch() catch |e| {
             const staged = self.staged; // `finish` frees `self`
             _ = self.finish();
-            if (staged > 0) sys.info("start refused before serving: {d} staged worker(s) released their sockets without arming a listener; nothing was relayed", .{staged});
+            if (staged > 0) sys.receipt("start refused before serving: {d} staged worker(s) released their sockets without arming a listener; nothing was relayed", .{staged});
             return e;
         };
         return self;
@@ -120,7 +120,7 @@ pub const Workers = struct {
         std.debug.assert(!self.joined);
         const configured = self.shared.cfg.workers;
         if (self.staged < configured)
-            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); this plan relies on no fixed capacity, so a partial start is permitted and the rest are not replaced", .{ self.staged, configured, self.started });
+            sys.deviation("partial start: {d} of {d} configured workers serve ({d} started); this plan relies on no fixed capacity, so a partial start is permitted and the rest are not replaced", .{ self.staged, configured, self.started });
         self.gate.store(.active, .release);
         for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
     }
