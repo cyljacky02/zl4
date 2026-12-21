@@ -47,6 +47,7 @@ import ctypes
 import json
 import os
 import re
+import signal
 import socket
 import struct
 import sys
@@ -287,13 +288,21 @@ def launch(root, name, text, strace_args=(), preexec_fn=None):
     return px
 
 
-def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, S)):
-    """An attempt that must be refused, under tagged traffic and scrapes."""
+def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, S), stop_signal_at=None):
+    """An attempt that must be refused, under tagged traffic and scrapes.
+    With `stop_signal_at`, SIGTERM goes to the proxy (by its pidfd) that
+    many seconds after launch, while it is staged: it must then stop
+    before serving, by itself with status 0, under the same observations."""
     a, b = BACKENDS
     before = len(events(a)), len(events(b))
     w = Watch(name)
     time.sleep(0.05)
     px = launch(root, name, text, strace_args, preexec_fn)
+    signalled = None
+    if stop_signal_at is not None:
+        time.sleep(stop_signal_at)
+        staged_at_signal = 'workers running' not in px.text() and '] serving:' not in px.text()
+        signalled = bool(px.pidfd is not None and staged_at_signal and pw._signal(px.pidfd, signal.SIGTERM))
     try:
         px.p.wait(8)
         by_itself = True
@@ -309,12 +318,14 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     got = [e[1] for e in events(a)[before[0]:]] + [e[1] for e in events(b)[before[1]:]]
     obs = dict(rc=rc, seconds=secs, errors=err[-3:], **seen, backend_data=got.count('data'),
                backend_probes=got.count('probe'), trace=facts, ports_free=[port_free(p) for p in ports])
+    if signalled is not None:
+        obs['signalled_while_staged'] = signalled
     checks = dict(
         # Status 1 with a `fatal:` line is zl4's controlled refusal; a crash
         # or a signal is not one.
         refused_with_status_1=by_itself and rc == 1 and any(line.startswith('[error] fatal: ') for line in err),
         names_facility_and_reason=any(all(x in line for x in words) for line in err),
-        no_readiness_line='workers running' not in log,
+        no_readiness_line='workers running' not in log and '] serving:' not in log,
         no_stats_line='stats endpoint on' not in log,
         no_metrics_answer=seen['metrics_200'] == 0,
         no_client_answered=seen['answered'] == 0,
@@ -324,6 +335,11 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
         ports_free_after=all(obs['ports_free']),
         traffic_was_offered=seen['tagged'] > 0 and seen['scrapes'] > 0,
     )
+    if signalled is not None:  # a requested stop, not a refusal
+        del checks['refused_with_status_1'], checks['names_facility_and_reason']
+        checks.update(signalled_while_staged=signalled, stopped_by_itself_status_0=by_itself and rc == 0,
+                      says_stopped_before_serving=any('stopped before serving' in ln for ln in log.splitlines()),
+                      no_fatal=not any(line.startswith('[error] fatal: ') for line in err))
     return obs, checks, log
 
 
@@ -463,6 +479,40 @@ def case_signals_refused(root):
                       strace_args=['-e', 'inject=signalfd4:error=EMFILE'])
 
 
+# #178: the activation decision reads the stop signals once more. On this
+# arch `poll` is ppoll; the main thread's first is `StopSignals.open`'s
+# probe, its second the decision's (strace counts per thread).
+def case_decision_poll_fault(root):
+    """The decision's poll on the signalfd fails: the stop signals cannot be
+    verified, so the start is refused before serving, named."""
+    return with_retry(root, 'decision_poll_fault', conf(), ['activation decision', 'PERM'],
+                      strace_args=['-e', 'inject=ppoll:error=EPERM:when=2'])
+
+
+def case_decision_poll_unreadable(root):
+    """The decision's poll answers ready without POLLIN (retval 1, revents
+    left 0): nothing verifiable to read, so refused, named; a blocking
+    read there would hang the start."""
+    return with_retry(root, 'decision_poll_unreadable', conf(), ['activation decision', 'POLLIN'],
+                      strace_args=['-e', 'inject=ppoll:retval=1:when=2'])
+
+
+def case_decision_poll_eintr(root):
+    """An interrupted decision poll is asked again: the run serves."""
+    obs = serves(root, 'decision_poll_eintr', conf(), strace_args=['-e', 'inject=ppoll:error=EINTR:when=2'])
+    return obs, served(obs)
+
+
+def case_signal_staged(root):
+    """SIGTERM while staged with health and stats configured: the health
+    thread's spawn (the main thread's second clone, one worker) is held
+    1.5 s; the signal comes 0.7 s in. Nothing served: no data, no probe,
+    no scrape answered."""
+    obs, checks, _ = refused(root, 'signal_staged', conf(), [], stop_signal_at=0.7,
+                             strace_args=['-e', 'inject=clone:delay_enter=1500000:when=2'])
+    return obs, checks
+
+
 def case_thread_spawn(root):
     facility = {1: 'worker 0', 2: 'health checker', 3: 'stats endpoint'}
     runs, checks, named = {}, {}, {k: 0 for k in facility.values()}
@@ -572,7 +622,9 @@ def validate(raw, case, label, rc):
 
 CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
              signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
-             transparent=case_transparent, tuning_denied=case_tuning_denied)
+             transparent=case_transparent, tuning_denied=case_tuning_denied,
+             decision_poll_fault=case_decision_poll_fault, decision_poll_unreadable=case_decision_poll_unreadable,
+             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged)
 EXE = None
 BACKENDS = None
 

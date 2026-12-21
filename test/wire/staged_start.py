@@ -599,7 +599,7 @@ def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE):
     tcp_q = [r for r in tagger.tcp if t_serving and r['connected'] and r['connected'] < t_serving - 0.5]
     udp_q = [r for r in tagger.dgrams if t_serving and r['sent'] and r['sent'] < t_serving - 0.5]
     m = re.search(r'(\d+)/(\d+) workers running', text)
-    obs = dict(rc=rc, stop_seconds=stop_s, serving_after=round(t_serving - px.t0, 3) if t_serving else None,
+    obs = dict(rc=rc, stop_seconds=stop_s, serving_after=round(t_serving - px.t0, 3) if t_serving else None, t_serving=t_serving,
                serving_line=m.group(0) if m else None, early_receipts=len(early), earliest=min(early) if early else None,
                queued_tcp=len(tcp_q), queued_tcp_relayed=sum(1 for r in tcp_q if r['reply'] == f'A:{r["tag"]}'),
                queued_udp=len(udp_q), queued_udp_relayed=sum(1 for r in udp_q if r['reply'] == f'B:{r["tag"]}'),
@@ -743,7 +743,31 @@ def run_receipt(exe, root):
     stats = P + 50
     head = VALID_HEAD + f'stats {L4}:{stats}\n'
     listeners = [CANDIDATE[0] + ('health_interval 200ms',), CANDIDATE[1]]
+    # A real scraper throughout: (when, answered with 200).
+    scrapes, scraping = [], [True]
+
+    def scraper():
+        while scraping[0]:
+            ok = False
+            try:
+                with socket.create_connection((L4, stats), timeout=0.3) as c:
+                    c.settimeout(0.3)
+                    c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+                    ok = b' 200 ' in c.recv(64)[:16]
+            except OSError:
+                pass
+            scrapes.append((time.monotonic(), ok))
+            time.sleep(0.02)
+    th = threading.Thread(target=scraper, daemon=True)
+    th.start()
     obs, text = serve_staged(exe, root, 'receipt', head, [HOLD_SPAWN], a, b, listeners)
+    scraping[0] = False
+    th.join(2)
+    t_s = obs['t_serving']
+    probes = [t for t, tag in a.receipts() if tag is None]
+    obs.update(scrapes=len(scrapes), scrapes_ok=sum(1 for _, ok in scrapes if ok),
+               scrapes_ok_before=sum(1 for t, ok in scrapes if ok and t_s and t < t_s - SLACK),
+               probes=len(probes), probes_before=sum(1 for t in probes if t_s and t < t_s - SLACK))
     lines = [ln for ln in text.splitlines() if '] serving:' in ln]
     line = lines[0] if lines else ''
     first_receipt = min([t for t, tag in a.receipts() if tag] + [t for t, _ in b.receipts()], default=None)
@@ -756,6 +780,8 @@ def run_receipt(exe, root):
         names_signals='signal' in line,
         names_kernel_ingress='kernel' in line,
         no_receipt_before_serving=obs['early_receipts'] == 0 and first_receipt is not None,
+        no_probe_before_serving=obs['probes_before'] == 0 and obs['probes'] > 0,
+        no_scrape_answered_before_serving=obs['scrapes_ok_before'] == 0 and obs['scrapes_ok'] > 0,
         every_endpoint_exact=obs['exact'] == 16,
         clean_exit=obs['rc'] == 0,
     )
