@@ -254,8 +254,11 @@ pub const Control = struct {
                 .SUCCESS => {},
                 .INTR => continue,
                 .AGAIN => return,
+                // Waited out like a failed poll, never spun on: the stop
+                // signals are looked at again within 200 ms.
                 else => |e| {
-                    sys.warn("policy_socket: receive answered {s}; updates wait for the next poll", .{ename(e)});
+                    sys.warn("policy_socket: receive answered {s}; updates wait 200 ms", .{ename(e)});
+                    sys.sleepMs(200);
                     return;
                 },
             }
