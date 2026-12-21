@@ -34,6 +34,27 @@ Contract (#176):
   request, unchanged, across three rejected candidates in a row; none of them
   leaves a listener behind; then a valid successor on the candidate's port
   serves every planned endpoint.
+
+Contract (#178, one activation decision):
+- signal_staging: a stop signal that arrives while the run is staged ends
+  it before it serves: status 0 by itself, `stopped before serving` said,
+  never `workers running`, no tag reaches either backend, no client is
+  answered, every listener it bound is closed before it exits, the port is
+  free afterwards.
+- fixed_partial_spawn / fixed_partial_init: a plan with an enforced cell
+  (per-worker budgets) needs every configured worker; worker 1's thread
+  refused, or its `init` failing, refuses the start with the reject
+  contract above. fixed_full is the positive control: the same plan with
+  every worker serves 2/2; partial_spawn stays the control without a fixed
+  entitlement.
+- receipt: with health and stats configured, exactly one `serving:` line,
+  naming the workers serving against the configured, the health checks,
+  the stats endpoint, the stop signals and the kernel's ingress while
+  staged; no backend receipt precedes it.
+- incumbent_signal: a real incumbent on another port keeps every tagged
+  request across a candidate stopped by a signal while staged, a fixed-
+  capacity partial candidate and a candidate for the incumbent's own port;
+  then a valid successor on the candidate's port serves.
 """
 import argparse
 import ctypes
@@ -432,8 +453,8 @@ def conf(head, listeners):
     # its own, so a session each, and a full table would refuse the exact
     # exchanges at the end for a reason that is not under test.
     text = head + 'max_conns 4096\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 500ms\n'
-    for proto, addr, server in listeners:
-        text += f'listen {proto} {addr} {{\n  server {server}\n}}\n'
+    for proto, addr, server, *extra in listeners:
+        text += f'listen {proto} {addr} {{\n  server {server}\n' + ''.join(f'  {x}\n' for x in extra) + '}\n'
     return text
 
 
@@ -441,6 +462,12 @@ CANDIDATE = [('tcp', f'{L4}:{P}', f'{L4}:{A}'), ('udp', f'{L4}:{P}', f'{L4}:{B}'
 VALID_HEAD = 'workers 2\naffinity off\n'
 STEER_HEAD = 'workers 2\naffinity on\nreuseport_steer cpu\n'
 HOLD_SPAWN = f'inject=clone:delay_enter={int(HOLD * 1e6)}:when=2'
+# Held as long, then refused: worker 1's thread is never created.
+HOLD_REFUSE_SPAWN = f'inject=clone:delay_enter={int(HOLD * 1e6)}:error=EAGAIN:when=2'
+# A plan that depends on fixed capacity: an enforced UDP cell whose budgets
+# bind on each worker (#182), the TCP listener in the implicit cell.
+FIXED_HEAD = VALID_HEAD + 'cell fixed {\n  guarantee enforced\n  overload shed\n  max_buffers 128\n  max_pending 64\n}\n'
+FIXED = [CANDIDATE[0], CANDIDATE[1] + ('cell fixed',)]
 
 
 def selfexec(*args):
@@ -475,7 +502,11 @@ REJECT = {
     # Worker 1 fails `init` after binding: `reuseport_steer cpu` needs every
     # worker that bound a socket, so this partial start is refused.
     'steer_worker_init_failed': (STEER_HEAD, [HOLD_SPAWN], [], ['every worker'], starve_descriptors),
+    # #178: a plan with an enforced cell needs every configured worker.
+    'fixed_partial_spawn': (FIXED_HEAD, [HOLD_REFUSE_SPAWN], [], ['every worker'], None),
+    'fixed_partial_init': (FIXED_HEAD, [HOLD_SPAWN], [], ['every worker'], starve_descriptors),
 }
+LISTENERS = {'fixed_partial_spawn': FIXED, 'fixed_partial_init': FIXED}
 
 
 def identity(exe, driver):
@@ -500,7 +531,7 @@ def reject_once(exe, root, name, tag_prefix, a, b):
     tagger = Tagger(tag_prefix, P)
     tagger.start()
     time.sleep(0.1)  # clients already trying before the proxy exists
-    px = Proxy(exe, root, conf(head, CANDIDATE), tag_prefix)
+    px = Proxy(exe, root, conf(head, LISTENERS.get(name, CANDIDATE)), tag_prefix)
     px.launch(inject, wrap)
     fault = during(px) if during else {}
     rc = px.wait_exit(HOLD + 6)
@@ -539,12 +570,12 @@ def run_reject(exe, root, name):
     return dict(kind='reject', **obs, checks=checks), checks
 
 
-def serve_staged(exe, root, name, head, inject, a, b):
+def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE):
     """A valid start held at worker 1's spawn, under tagged traffic."""
     tagger = Tagger(name, P)
     tagger.start()
     time.sleep(0.1)
-    px = Proxy(exe, root, conf(head, CANDIDATE), name)
+    px = Proxy(exe, root, conf(head, listeners), name)
     px.launch(inject)
     end = time.monotonic() + HOLD + 6
     while 'workers running' not in px.seen and time.monotonic() < end and px.p.poll() is None:
@@ -645,7 +676,145 @@ def run_incumbent(exe, root):
                 checks=checks), checks
 
 
-CASES = sorted(REJECT) + ['valid', 'partial_spawn', 'incumbent']
+def signal_staged(exe, root, tag_prefix, a, b, port=P):
+    """A valid start held at worker 1's spawn; SIGTERM halfway through."""
+    tagger = Tagger(tag_prefix, port)
+    tagger.start()
+    time.sleep(0.1)
+    px = Proxy(exe, root, conf(VALID_HEAD, CANDIDATE), tag_prefix)
+    px.launch([HOLD_SPAWN])
+    time.sleep(HOLD / 2)
+    t_signal = time.monotonic()
+    if px.pid:
+        os.kill(px.pid, signal.SIGTERM)
+    rc = px.wait_exit(HOLD + 6)
+    alive = rc is None
+    if alive:
+        rc, _ = px.stop()
+    else:
+        px.out.close()
+    t_exit = time.monotonic()
+    time.sleep(0.3)
+    tagger.finish()
+    text = px.text()
+    queued = [r for r in tagger.tcp if r['connected'] and r['connected'] < t_signal]
+    obs = dict(rc=rc, alive_after_deadline=alive, signalled_after=round(t_signal - px.t0, 3),
+               seconds=round(t_exit - px.t0, 3), errors=errors(text)[-4:],
+               lines=[ln for ln in text.splitlines() if 'serving' in ln or 'stop' in ln][-4:],
+               closed=px.listeners_closed_before_exit(P), stale=listening_sockets(P), **summary(tagger, a, b))
+    checks = dict(
+        signalled_while_staged=px.pid is not None and 'workers running' not in px.seen
+        and obs['signalled_after'] < HOLD,
+        queued_arrivals=len(queued) > 0,
+        exits_by_itself_clean=not alive and rc == 0,
+        says_stopped_before_serving='stopped before serving' in text,
+        never_claimed_serving='workers running' not in text and 'serving:' not in text,
+        no_backend_receipt=obs['backend_tcp'] == 0 and obs['backend_udp'] == 0,
+        no_client_answered=obs['tcp_answered'] == 0 and obs['udp_answered'] == 0,
+        listeners_closed=obs['closed']['bound'] >= 2 and obs['closed']['bound'] == obs['closed']['closed'],
+        port_free_after=port_free(P) and not obs['stale'],
+    )
+    return obs, checks
+
+
+def run_signal_staging(exe, root):
+    a, b = TcpBackend('A', A), UdpBackend('B', B)
+    obs, checks = signal_staged(exe, root, 'sig', a, b)
+    return dict(kind='signal', **obs, checks=checks), checks
+
+
+def run_fixed_full(exe, root):
+    """Positive control: the fixed-capacity plan with every worker serves."""
+    a, b = TcpBackend('A', A), UdpBackend('B', B)
+    obs, _ = serve_staged(exe, root, 'fixed', FIXED_HEAD, [HOLD_SPAWN], a, b, FIXED)
+    checks = dict(
+        held_window=obs['serving_after'] is not None and obs['serving_after'] >= HOLD,
+        serving_line_full=obs['serving_line'] == '2/2 workers running',
+        no_receipt_before_serving=obs['early_receipts'] == 0,
+        every_endpoint_exact=obs['exact'] == 16,
+        clean_exit=obs['rc'] == 0,
+    )
+    return dict(kind='fixed_full', **obs, checks=checks), checks
+
+
+def run_receipt(exe, root):
+    """One coherent serving receipt, with health and stats configured."""
+    a, b = TcpBackend('A', A), UdpBackend('B', B)
+    stats = P + 50
+    head = VALID_HEAD + f'stats {L4}:{stats}\n'
+    listeners = [CANDIDATE[0] + ('health_interval 200ms',), CANDIDATE[1]]
+    obs, text = serve_staged(exe, root, 'receipt', head, [HOLD_SPAWN], a, b, listeners)
+    lines = [ln for ln in text.splitlines() if 'serving:' in ln]
+    line = lines[0] if lines else ''
+    first_receipt = min([t for t, tag in a.receipts() if tag] + [t for t, _ in b.receipts()], default=None)
+    checks = dict(
+        held_window=obs['serving_after'] is not None and obs['serving_after'] >= HOLD,
+        one_receipt=len(lines) == 1,
+        names_workers='2/2 workers running' in line,
+        names_health='health' in line,
+        names_stats=f'stats endpoint on http://{L4}:{stats}/metrics' in line,
+        names_signals='signal' in line,
+        names_kernel_ingress='kernel' in line,
+        no_receipt_before_serving=obs['early_receipts'] == 0 and first_receipt is not None,
+        every_endpoint_exact=obs['exact'] == 16,
+        clean_exit=obs['rc'] == 0,
+    )
+    return dict(kind='receipt', receipt=line, **obs, checks=checks), checks
+
+
+def run_incumbent_signal(exe, root):
+    ib = TcpBackend('I', I)
+    a, b = TcpBackend('A', A), UdpBackend('B', B)
+    inc = Proxy(exe, root, conf('workers 1\naffinity off\n', [('tcp', f'{L4}:{Q}', f'{L4}:{I}')]), 'incumbent')
+    inc.launch()
+    end = time.monotonic() + 4
+    while exchange('tcp', Q, 'inc-warm', timeout=0.3) is None and time.monotonic() < end:
+        time.sleep(0.05)
+    before = len(ib.receipts())
+    steady = Tagger('inc', Q, every=0.02, udp=False)
+    steady.start()
+    rounds = []
+    obs, checks = signal_staged(exe, root, 'cand-sig', a, b)
+    rounds.append(dict(kind='signal', rc=obs['rc'], failed=[k for k, v in checks.items() if not v],
+                       backend_tcp=obs['backend_tcp'], backend_udp=obs['backend_udp'], stale=obs['stale']))
+    obs, checks = reject_once(exe, root, 'fixed_partial_spawn', 'cand-fixed', a, b)
+    rounds.append(dict(kind='fixed', rc=obs['rc'], failed=[k for k, v in checks.items() if not v],
+                       backend_tcp=obs['backend_tcp'], backend_udp=obs['backend_udp'], stale=obs['stale']))
+    # A candidate for the incumbent's own port: refused before it binds.
+    same = Proxy(exe, root, conf(VALID_HEAD, [('tcp', f'{L4}:{Q}', f'{L4}:{A}')]), 'cand-same')
+    same.launch()
+    same_rc = same.wait_exit(6)
+    if same_rc is None:
+        same_rc, _ = same.stop()
+    else:
+        same.out.close()
+    same_text = same.text()
+    rounds.append(dict(kind='same_port', rc=same_rc, errors=errors(same_text)[-2:],
+                       failed=[] if same_rc not in (0, None) and 'workers running' not in same_text else ['served']))
+    succ_obs, _ = serve_staged(exe, root, 'successor', VALID_HEAD, [], a, b)
+    steady.finish()
+    inc_rc, inc_stop = inc.stop()
+    inc_sent = [r for r in steady.tcp]
+    inc_ok = sum(1 for r in inc_sent if r['reply'] == f'I:{r["tag"]}')
+    inc_tags = [tag for _, tag in ib.receipts()[before:] if tag and tag.startswith('inc-')]
+    cand_at_incumbent = [tag for _, tag in ib.receipts() if tag and not tag.startswith('inc-')]
+    checks = dict(
+        incumbent_unchanged=len(inc_sent) > 0 and inc_ok == len(inc_sent),
+        incumbent_receipts_match=sorted(inc_tags) == sorted(r['tag'] for r in inc_sent),
+        no_candidate_tag_at_incumbent=not cand_at_incumbent,
+        rejected_rounds_harmless=all(not x['failed'] for x in rounds),
+        successor_serves=succ_obs['exact'] == 16 and succ_obs['serving_line'] == '2/2 workers running',
+        successor_clean_exit=succ_obs['rc'] == 0,
+        incumbent_clean_exit=inc_rc == 0,
+    )
+    return dict(kind='incumbent_signal', incumbent_sent=len(inc_sent), incumbent_ok=inc_ok, incumbent_stop=inc_stop,
+                rounds=rounds, successor=dict((k, succ_obs[k]) for k in ('rc', 'stop_seconds', 'serving_line', 'exact', 'wrong')),
+                checks=checks), checks
+
+
+RUN178 = dict(signal_staging=run_signal_staging, fixed_full=run_fixed_full, receipt=run_receipt,
+              incumbent_signal=run_incumbent_signal)
+CASES = sorted(REJECT) + ['valid', 'partial_spawn', 'incumbent'] + sorted(RUN178)
 
 
 def main():
@@ -674,7 +843,9 @@ def main():
     keep = os.environ.get('KEEP_DIR')
     with tempfile.TemporaryDirectory() as root:
         try:
-            if args.case in REJECT:
+            if args.case in RUN178:
+                obs, checks = RUN178[args.case](exe, root)
+            elif args.case in REJECT:
                 obs, checks = run_reject(exe, root, args.case)
             elif args.case == 'valid':
                 obs, checks = run_valid(exe, root)
