@@ -47,14 +47,18 @@ Cases (one JSON row each):
                           (TCP ended by B, UDP unanswered, never moved to A,
                           nothing counted as moved) while A's cohorts and the
                           unrelated listener keep working; /metrics states
-                          the generation and update outcomes. Every cohort
+                          the generation and update outcomes, and every error
+                          series' change across the outage is accounted for
+                          by direction (`outage_directions`). Every cohort
                           answer comes from the VIP, and each cohort's
-                          ledger reconciles with the peers' receipts: each
-                          UDP payload exactly once at its peer on the
-                          admitted tuple and at no other, the TCP peer got
-                          exactly the stream's bytes, one answer per request
-                          at the client. `--fault vip_spoof|unrecorded` are
-                          its negative controls (OBSERVER_FAULTS).
+                          ledger reconciles with every receipt carrying its
+                          tag, at every peer: each UDP payload exactly once
+                          at its peer on the admitted tuple and at no other,
+                          none past the ledger, exactly one TCP stream with
+                          its bytes, at its peer, one answer per request at
+                          the client. `--fault vip_spoof|unrecorded|
+                          stray_stream|direction_swap` are its negative
+                          controls (OBSERVER_FAULTS).
   held_retirement         #180: a worker keeps borrowing B's generation after
                           the rollback. Needs the labelled test adapter
                           (-Dpolicy-hold-test, the borrow is held while
@@ -845,6 +849,50 @@ def policy_metrics():
     return {k: v for k, v in m.items() if k.startswith('zl4_policy') or k == 'zl4_udp_sessions_moved'}
 
 
+ERROR_SERIES = re.compile(r'error|fail|refus|reset|drop|reject')
+
+
+def error_counters():
+    """Every /metrics series that counts an error, a failure, a refusal, a
+    reset, a drop or a rejection, as integers. Not the kernel drop samples:
+    they count readings taken (each flow's close takes one), not drops; the
+    drops they observed and the sampling errors are kept."""
+    return {k: int(v) for k, v in metrics().items()
+            if ERROR_SERIES.search(k.split('{', 1)[0]) and not k.startswith('zl4_udp_kernel_drop_samples')}
+
+
+RECV_REFUSED = 'zl4_udp_receive_errors{direction="%s",reason="refused"}'
+SEND_SOCKET = 'zl4_udp_failed{direction="%s",reason="socket"}'
+
+
+def outage_directions(r, before, after, flows, lost_sends):
+    """B's outage in the proxy's own account, by direction. The documented
+    outcome: the port-unreachable reaches each B flow's return receive
+    (direction down, reason refused), which ends that flow, once per flow.
+    A refusal the kernel reports to a send instead (direction up, reason
+    socket, also an io error) fails that one datagram and keeps the flow;
+    the client then sees it unanswered, so there are at most as many as the
+    retries that timed out. Nothing else moves: no reply to a client fails
+    (direction down sends), no other receive error in either direction, no
+    flow or move refused, no connect failed. A TCP stream B resets may count
+    once as a peer reset. Observer fault `direction_swap` expects the
+    directions the other way round."""
+    down, up = ('up', 'down') if r.fault == 'direction_swap' else ('down', 'up')
+    delta = {k: after.get(k, 0) - before.get(k, 0) for k in set(before) | set(after)}
+    moved = {k: v for k, v in delta.items() if v}
+    send_refused = delta.get(SEND_SOCKET % up, 0)
+    explained = {RECV_REFUSED % down, SEND_SOCKET % up, 'zl4_io_errors', 'zl4_peer_resets'}
+    r.check('b_outage.receive_refused_once_per_b_flow', delta.get(RECV_REFUSED % down, 0) == flows,
+            want=flows, series=RECV_REFUSED % down, deltas=moved)
+    r.check('b_outage.send_refusals_only_as_lost_datagrams', 0 <= send_refused <= lost_sends
+            and delta.get('zl4_io_errors', 0) == send_refused,
+            send_refused=send_refused, lost_sends=lost_sends, io_errors=delta.get('zl4_io_errors', 0))
+    r.check('b_outage.tcp_reset_at_most_once', 0 <= delta.get('zl4_peer_resets', 0) <= 1, peer_resets=delta.get('zl4_peer_resets', 0))
+    r.check('b_outage.no_other_error_moved', not {k: v for k, v in moved.items() if k not in explained},
+            unexplained={k: v for k, v in moved.items() if k not in explained})
+    r.checks['metrics.b_outage_deltas'] = dict(ok=True, deltas=moved)
+
+
 class Cohort:
     """Clients admitted under one generation: UDP clients on 7201 and one
     TCP stream on 7101, with what each peer answered at admission.
@@ -924,9 +972,16 @@ class Cohort:
             if on_tuple != 1 or sum(at.values()) != 1:
                 bad.append(dict(payload=payload.decode(errors='replace'), on_admitted_tuple=on_tuple, at={n: c for n, c in at.items() if c}))
         self.r.check(f'{self.tag}.{when}.udp_each_payload_once_at_peer', not bad, peer=self.udp_want, payloads=len(self.sent), bad=bad[:8])
-        mark = f'{self.tag}-admit'.encode()
+        # Every receipt that carries this cohort's tag, at any peer, whatever
+        # its prefix: a datagram past the ledger, or a stream holding only
+        # continuation bytes, is the cohort's too.
+        tag = f'{self.tag}-'.encode()
+        ledger = {payload for _, payload in self.sent}
+        unledgered = [[n, d[:80].decode(errors='replace')] for n, peer in udp_peers.items()
+                      for _, d in list(peer.receipts) if tag in d and d not in ledger]
+        self.r.check(f'{self.tag}.{when}.udp_no_tagged_payload_past_ledger', not unledgered, unledgered=unledgered[:8])
         mine = [(n, bytes(s)) for n, peer in self.r.peers.items() if isinstance(peer, TcpBackend)
-                for s in list(peer.streams) if bytes(s).startswith(mark)]
+                for s in list(peer.streams) if tag in bytes(s)]
         self.r.check(f'{self.tag}.{when}.tcp_stream_exact_at_peer',
                      len(mine) == 1 and mine[0][0] == self.tcp_want and mine[0][1] == bytes(self.tsent),
                      peer=self.tcp_want, sent_bytes=len(self.tsent), streams=[[n, len(b)] for n, b in mine])
@@ -1012,6 +1067,13 @@ def case_rollback_cohorts(r):
         # a second time and its stream carries bytes, both past the ledger.
         udp_ask(old.udp[5001], U, b'old_a-after_rollback-5001')
         tcp_ask(old.tcp, b'old_a-unrecorded')
+    if r.fault == 'stray_stream':
+        # Observer fault: a second stream, continuation bytes only (no
+        # admission prefix), from the driver's own client straight to s2,
+        # the peer old_a's stream must never reach.
+        stray = socket.create_connection((H, S2), 2)
+        tcp_ask(stray, b'old_a-under_b')
+        stray.close()
     unrelated(r, 'after_rollback')
     r.new_keys('after_rollback', 's1', 'b1', base=6100)
     pm = policy_metrics()
@@ -1029,6 +1091,7 @@ def case_rollback_cohorts(r):
         m = metrics()
         return {k: int(m.get(f'zl4_udp_sessions_{k}', '-1')) for k in ('opened', 'active', 'moved')}
     s0 = sessions()
+    e0 = error_counters()
     n_b1 = len(r.peers['b1'].receipts)
     peer_empty_datagram(r, 'b2', 'before_outage')
     r.peers['s2'].outage()
@@ -1101,7 +1164,8 @@ def case_rollback_cohorts(r):
     r.new_keys('during_b_outage', 's1', 'b1', base=6200)
     pm = policy_metrics()
     r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
-    r.checks['metrics.b_outage_snapshot'] = dict(ok=True, metrics={k: v for k, v in metrics().items() if 'refused' in k or 'receive_error' in k or 'fail' in k})
+    outage_directions(r, e0, error_counters(), flows=len(newb.udp),
+                      lost_sends=sum(t.count('timeout') for t in tries.values()))
     for c in (old, post):
         c.reconcile('end')
         c.eofs()
@@ -1298,8 +1362,10 @@ def case_rollback_late(r):
 
 
 # Controlled faults, each proving that a check can go RED. Observer faults
-# perturb only the driver's own clients and ledger, never the proxy or the
-# peers' receipts: a faulted row must fail, and fail on the checks named.
+# perturb only the driver's own clients, ledger and expectations, never the
+# proxy, and never edit a peer's receipts (a driver client may add one by
+# talking to a peer itself): a faulted row must fail, and fail on the checks
+# named.
 # Runner faults misreport the driver's own status or output: the runner must
 # turn the row into an error. None changes the binary under test.
 OBSERVER_FAULTS = {
@@ -1307,6 +1373,10 @@ OBSERVER_FAULTS = {
                   'during_b_outage exchange: post_a.during_b_outage.udp_from_vip and post_a.end.udp_one_answer_each'),
     'unrecorded': ('rollback_cohorts', 'old_a sends one payload to b1 again and stream bytes past its ledger: '
                    'old_a.end.udp_each_payload_once_at_peer and old_a.end.tcp_stream_exact_at_peer'),
+    'stray_stream': ('rollback_cohorts', "a stream carrying only old_a's continuation bytes reaches s2 from the "
+                     "driver's own client, beside old_a's real stream at s1: old_a.end.tcp_stream_exact_at_peer"),
+    'direction_swap': ('rollback_cohorts', "the driver expects B's outage refusals in the opposite directions "
+                       '(receive refusals up, send failures down): b_outage.receive_refused_once_per_b_flow'),
     'peer_thread_error': ('rollback_late', "after the case, c1's receive is ended without a withdrawal, so its "
                           'thread raises: an error row naming the observer thread, whatever the checks say'),
 }
