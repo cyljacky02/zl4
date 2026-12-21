@@ -45,6 +45,7 @@ Prints one JSON row with --case. Verdict pass only if every check passed.
 import argparse
 import json
 import os
+import re
 import platform
 import select
 import signal
@@ -214,6 +215,11 @@ def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=
             f'listen udp {H}:{X} {{\n  server {H}:{C1}\n}}\n')
 
 
+def served(text):
+    """The serving receipt line, not the refusal that says 'before serving:'."""
+    return re.search(r'^\[info \] serving: ', text, re.M) is not None
+
+
 class Proxy:
     def __init__(self, binary, d, text, tag):
         self.binary, self.d = binary, d
@@ -226,7 +232,7 @@ class Proxy:
     def wait_serving(self, timeout=10):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            if 'serving:' in self.text():
+            if served(self.text()):
                 return True
             if self.p.poll() is not None:
                 return False
@@ -460,7 +466,7 @@ def case_socket_exists(r):
     except sp.TimeoutExpired:
         rc = None
     text = px.text()
-    r.check('socket_exists.refused', rc == 1 and 'serving:' not in text and 'policy_socket' in text, rc=rc, log=text[-400:])
+    r.check('socket_exists.refused', rc == 1 and not served(text) and 'start refused before serving' in text and 'policy_socket' in text, rc=rc, log=text[-400:])
     r.check('socket_exists.file_left', Path(r.sock).read_text() == 'not mine\n')
     px.stop()
 
