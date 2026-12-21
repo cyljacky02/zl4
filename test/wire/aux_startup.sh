@@ -16,14 +16,15 @@
 # Rows go to <dir>/rows.jsonl, identity to <dir>/identity.txt, each case's
 # configs, logs and straces to <dir>/<case>/. Exit 1 if any row is not a
 # pass. Every case takes the guest's timing lock exclusively;
-# ZL4_TIMING_LOCK=none when the caller already holds it.
+# ZL4_TIMING_LOCK=none when the caller already holds it. DRIVER=<file> runs
+# another driver of the same row format instead (stats_endpoint.py).
 set -euo pipefail
 bin=$(realpath "$1")
 out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
-driver="$here/aux_startup.py"
+driver=$(realpath "${DRIVER:-$here/aux_startup.py}")
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 {
@@ -32,7 +33,7 @@ mkdir "$out"
   python3 --version
   strace -V | head -1
   setpriv --version
-  sha256sum "$bin" "$driver" "$here/aux_startup.sh" "$here/plan_wire.py"
+  sha256sum "$bin" "$driver" "$here/aux_startup.py" "$here/aux_startup.sh" "$here/plan_wire.py"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")

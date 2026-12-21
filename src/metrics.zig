@@ -1027,15 +1027,19 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
 
 pub const Server = struct {
     reg: *const Registry,
+    /// The configured address until `open`, then the address the kernel
+    /// bound: a configured port 0 becomes the port actually served.
     addr: sys.Addr,
     stop: *std.atomic.Value(bool),
     fd: sys.fd_t = -1,
-    /// Bound on each blocking read and write on a client's socket. One thread
-    /// serves one client at a time, and `main` joins it at shutdown, so a
-    /// client that connects and sends nothing, or stops reading, may cost it
-    /// this much per call and no more. Unbounded, one such client stalled
-    /// every later scrape and kept the process from exiting after SIGTERM
-    /// (#109).
+    /// Bound on each wait for a client to send its request or to take more
+    /// of the answer. One thread serves one client at a time, so a client
+    /// that connects and sends nothing, or stops reading, delays later
+    /// scrapes by this much per wait and no more (#109). The waits are
+    /// poll(2) on a nonblocking socket, which needs no socket option the
+    /// kernel could refuse (#177), and each looks at `stop` at least every
+    /// STOP_LOOK_MS: a stop ends the client's service there, so no client
+    /// holds the thread, or `main`'s join of it, past the stop.
     client_timeout_ms: u32 = 2000,
     /// The exposition storage `open` mapped when the document outgrows
     /// `fixed_body` (#181's per-cell series); empty otherwise.
@@ -1067,6 +1071,12 @@ pub const Server = struct {
             .reuseport = false,
             .nodelay = true,
         });
+        // What the serving receipt names (#178): with port 0 in the
+        // configuration, only the kernel knows the port scrapes must use.
+        self.addr = sys.localAddr(self.fd) catch |e| {
+            sys.err("stats endpoint {s}: its bound address could not be read ({s}); not opened", .{ self.addr.str(&b), @errorName(e) });
+            return e;
+        };
     }
 
     /// Release what `open` acquired, once nothing serves on it. Repeatable.
@@ -1092,9 +1102,15 @@ pub const Server = struct {
     /// long as the shortage lasts. It pauses instead, ACCEPT_PAUSE_MIN_MS
     /// doubling to ACCEPT_PAUSE_MAX_MS, in steps of at most
     /// ACCEPT_PAUSE_STEP_MS between looks at `stop`; the first accept that
-    /// works ends the episode. A queued scrape is answered at most one pause
-    /// after a descriptor is free again; the log says once per episode that
-    /// accepts are refused and when they work again.
+    /// works ends the episode. A failed poll of the listener is paused the
+    /// same way. A queued scrape is answered at most one pause after a
+    /// descriptor is free again; the log says once per episode that accepts
+    /// are refused and when they work again.
+    ///
+    /// A scrape zl4 itself fails to answer (a failed poll, read or write on
+    /// the client's socket, not the client's silence or departure) is an
+    /// error, said once per run of such failures, with the next answered
+    /// scrape said too.
     fn serve(self: *Server) void {
         var fixed: [fixed_body]u8 = undefined;
         // Do not rely on mapAnon's huge-page rounding to hide a short
@@ -1104,21 +1120,28 @@ pub const Server = struct {
         var head: [256]u8 = undefined;
         var pause_ms: u32 = 0;
         var refused: u64 = 0;
+        var unanswered: u64 = 0;
 
         while (!self.stop.load(.acquire)) {
             if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
-            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = 0x0001, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, 200);
-            if (linux.errno(ready) != .SUCCESS or ready == 0) continue;
-
-            const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
+            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+            const ready = linux.poll(&pfd, 1, STOP_LOOK_MS);
+            var what: []const u8 = "accept";
+            const rc = switch (linux.errno(ready)) {
+                .SUCCESS => if (ready == 0) continue else linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK),
+                .INTR => continue,
+                else => failed: {
+                    what = "poll";
+                    break :failed ready;
+                },
+            };
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
                 // Gone or interrupted: nothing is left in the queue for it.
                 .AGAIN, .INTR, .CONNABORTED => continue,
                 else => |e| {
                     if (refused == 0)
-                        sys.warn("stats endpoint: accept refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
+                        sys.warn("stats endpoint: {s} refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ what, @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
                     refused += 1;
                     pause_ms = nextAcceptPause(pause_ms);
                     continue;
@@ -1131,23 +1154,102 @@ pub const Server = struct {
             }
             const cfd: sys.fd_t = @intCast(rc);
             defer sys.closeFd(cfd);
-            if (!boundIo(cfd, self.client_timeout_ms)) continue;
-
-            // Drain (and ignore) the request line; we only serve one document.
-            // A client that sends nothing gets it after one timeout. Under
-            // SO_RCVTIMEO a signal handler fails the read with EINTR rather
-            // than restart it (signal(7)); answering then could close the
-            // socket before the request arrives, which resets the client.
-            var scratch: [1024]u8 = undefined;
-            while (linux.errno(linux.read(cfd, &scratch, scratch.len)) == .INTR) {}
-
-            const payload = render(self.reg, body);
-            const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
-            sys.writeAll(cfd, hdr);
-            sys.writeAll(cfd, payload);
+            switch (self.answer(cfd, body, &head)) {
+                .answered => if (unanswered > 0) {
+                    sys.info("stats endpoint: answering again after {d} scrapes it failed to answer", .{unanswered});
+                    unanswered = 0;
+                },
+                // The client's doing, not zl4's: silent past every bound,
+                // or gone. A stop ends the loop at its next look.
+                .client, .stopped => {},
+                .failed => |f| {
+                    if (unanswered == 0)
+                        sys.err("stats endpoint: a scrape was not answered: {s} on the client's socket failed ({s}); said once until a scrape is answered again", .{ f.what, @tagName(f.errno) });
+                    unanswered += 1;
+                },
+            }
         }
     }
+
+    const Answer = union(enum) {
+        answered,
+        client,
+        stopped,
+        failed: struct { what: []const u8, errno: linux.E },
+    };
+
+    /// One scrape on the accepted, nonblocking `cfd`: the request read (or
+    /// one bound waited for it; a client that sends nothing still gets the
+    /// document), then the document written, each wait bounded by
+    /// `client_timeout_ms` and ended by `stop`.
+    fn answer(self: *Server, cfd: sys.fd_t, body: []u8, head: *[256]u8) Answer {
+        // Drain (and ignore) the request; we only serve one document.
+        switch (awaitClient(self.stop, cfd, linux.POLL.IN, self.client_timeout_ms)) {
+            .ready, .timed_out => {},
+            .stopped => return .stopped,
+            .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
+        }
+        var scratch: [1024]u8 = undefined;
+        while (true) {
+            const rc = linux.read(cfd, &scratch, scratch.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS, .AGAIN => break,
+                .INTR => continue,
+                .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => return .client,
+                else => |e| return .{ .failed = .{ .what = "read", .errno = e } },
+            }
+        }
+        const payload = render(self.reg, body);
+        // About 110 bytes and the length's digits: it always fits `head`.
+        const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
+        for ([_][]const u8{ hdr, payload }) |part| {
+            var off: usize = 0;
+            while (off < part.len) {
+                const rc = linux.write(cfd, part.ptr + off, part.len - off);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return .client;
+                        off += rc;
+                    },
+                    .INTR => {},
+                    .AGAIN => switch (awaitClient(self.stop, cfd, linux.POLL.OUT, self.client_timeout_ms)) {
+                        .ready => {},
+                        .timed_out => return .client,
+                        .stopped => return .stopped,
+                        .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
+                    },
+                    .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => return .client,
+                    else => |e| return .{ .failed = .{ .what = "write", .errno = e } },
+                }
+            }
+        }
+        return .answered;
+    }
 };
+
+/// The longest the stats thread goes without looking at the stop flag while
+/// it waits for the listener or for a client.
+const STOP_LOOK_MS: u32 = 200;
+
+const Wait = union(enum) { ready, timed_out, stopped, failed: linux.E };
+
+/// Waits up to `ms` for `events` (or an error or hangup) on `fd`, in polls
+/// of at most STOP_LOOK_MS with `stop` checked between them.
+fn awaitClient(stop: *const std.atomic.Value(bool), fd: sys.fd_t, events: i16, ms: u32) Wait {
+    const end = sys.nowMs() + ms;
+    while (true) {
+        if (stop.load(.acquire)) return .stopped;
+        const now = sys.nowMs();
+        if (now >= end) return .timed_out;
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, @intCast(@min(end - now, STOP_LOOK_MS)));
+        switch (linux.errno(rc)) {
+            .SUCCESS => if (rc > 0) return .ready,
+            .INTR => {},
+            else => |e| return .{ .failed = e },
+        }
+    }
+}
 
 const ACCEPT_PAUSE_MIN_MS: u32 = 10;
 const ACCEPT_PAUSE_MAX_MS: u32 = 500;
@@ -1170,20 +1272,6 @@ fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: u32) bool {
     return !stop.load(.acquire);
 }
 
-/// Bounds every blocking read and write on `fd` to `ms` milliseconds
-/// (`SO_RCVTIMEO`, `SO_SNDTIMEO`). A call that runs out fails with EAGAIN,
-/// which `Server.serve`'s drain ignores and `sys.writeAll` stops on. False if
-/// the kernel refuses either option; the caller then drops the client rather
-/// than serve it unbounded.
-fn boundIo(fd: sys.fd_t, ms: u32) bool {
-    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = (ms % 1000) * 1000 };
-    const bytes: [*]const u8 = @ptrCast(&tv);
-    for ([_]u32{ linux.SO.RCVTIMEO, linux.SO.SNDTIMEO }) |opt| {
-        const rc = linux.setsockopt(fd, sys.SOL_SOCKET, opt, bytes, @sizeOf(linux.timeval));
-        if (linux.errno(rc) != .SUCCESS) return false;
-    }
-    return true;
-}
 
 test "Stats stays a whole number of cache lines" {
     // `_pad` is hand-computed from the field count, so adding a counter without
@@ -1378,7 +1466,7 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     // The scrape waits at most 20x the server's bound.
     const scraper = try testClient(&sa);
     defer sys.closeFd(scraper);
-    try std.testing.expect(boundIo(scraper, 2000));
+    try testRecvTimeout(scraper, 2000);
     sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
     // After the rest of the suite, this thread's read fails with EINTR two to
     // four times in its first 3 ms, and never when the test runs alone: state
@@ -1412,6 +1500,101 @@ fn testClient(sa: *const linux.sockaddr.in) !sys.fd_t {
     errdefer sys.closeFd(fd);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(fd, sa, @sizeOf(linux.sockaddr.in))));
     return fd;
+}
+
+/// The test client's own bound on its reads, so a failure cannot hang it.
+fn testRecvTimeout(fd: sys.fd_t, ms: u32) !void {
+    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = (ms % 1000) * 1000 };
+    const rc = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(linux.timeval));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+}
+
+/// Reads `fd` until EOF, its read timeout or `got` is full.
+fn testReadAll(fd: sys.fd_t, got: []u8) []u8 {
+    var n: usize = 0;
+    const deadline = sys.nowMs() + 2000;
+    while (n < got.len and sys.nowMs() < deadline) {
+        const rc = linux.read(fd, got[n..].ptr, got.len - n);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                n += rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    return got[0..n];
+}
+
+test "stats endpoint: a stop ends the wait for a silent client at once, not after its bound" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var stop = std.atomic.Value(bool).init(false);
+    // A bound far beyond the stop the test expects.
+    var server = Server{ .reg = &reg, .addr = try sys.Addr.parse("127.0.0.1:0"), .stop = &stop, .client_timeout_ms = 10_000 };
+    try server.open();
+    defer server.close();
+    var ss: std.posix.sockaddr.storage = undefined;
+    _ = server.addr.toSockaddr(&ss);
+    const sa: *const linux.sockaddr.in = @ptrCast(@alignCast(&ss));
+
+    var joined = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server, done: *std.atomic.Value(bool)) void {
+            s.serve();
+            done.store(true, .release);
+        }
+    }.run, .{ &server, &joined });
+    const silent = try testClient(sa);
+    // Closed only after the join: a server still waiting for it would then
+    // be released by the stop alone, or not at all.
+    defer sys.closeFd(silent);
+    // Accepted within one look at the listener; then the server waits for
+    // the request that never comes.
+    sys.sleepMs(2 * STOP_LOOK_MS);
+    const t0 = sys.nowMs();
+    stop.store(true, .release);
+    while (!joined.load(.acquire) and sys.nowMs() - t0 < 5000) sys.sleepMs(5);
+    const took = sys.nowMs() - t0;
+    // A server that ignores the stop is joined after its 10 s bound.
+    thread.join();
+    try std.testing.expect(took <= 2 * STOP_LOOK_MS + 100);
+}
+
+test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    workers[0].conns_accepted.add(5);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = try sys.Addr.parse("127.0.0.1:0"), .stop = &stop, .client_timeout_ms = 500 };
+    try server.open();
+    defer server.close();
+    try std.testing.expect(server.addr.port != 0);
+    try std.testing.expect(server.addr.eql(try sys.localAddr(server.fd)));
+    var b: [64]u8 = undefined;
+    try std.testing.expect(!std.mem.endsWith(u8, server.addr.str(&b), ":0"));
+
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+    // A scrape at the address `addr` names gets the real document.
+    var ss: std.posix.sockaddr.storage = undefined;
+    _ = server.addr.toSockaddr(&ss);
+    const scraper = try testClient(@ptrCast(@alignCast(&ss)));
+    defer sys.closeFd(scraper);
+    try testRecvTimeout(scraper, 2000);
+    sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
+    var got: [64 * 1024]u8 = undefined;
+    const out = testReadAll(scraper, &got);
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_accepted 5\n") != null);
 }
 
 test "UDP flow refusals render one bounded series per reason" {

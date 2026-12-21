@@ -570,8 +570,10 @@ const Auxiliaries = struct {
 fn serving(aux: *const Auxiliaries, workers: *const worker_set.Workers, cfg: *const config.Config) void {
     var sb: [96]u8 = undefined;
     var ab: [64]u8 = undefined;
-    const stats = if (cfg.stats) |addr|
-        std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{addr.str(&ab)}) catch "stats endpoint on"
+    // The address the endpoint bound, not the configured one: port 0 names
+    // the port the kernel chose.
+    const stats = if (cfg.stats != null)
+        std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{aux.stats.addr.str(&ab)}) catch "stats endpoint on"
     else
         "no stats endpoint";
     sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel may have completed TCP handshakes and queued datagrams on them before this line; the workers take those from now on, which is not a delivery. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
