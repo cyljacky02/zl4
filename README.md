@@ -287,7 +287,13 @@ initialized worker staged: its ring and its listening sockets exist, and it
 arms nothing, so nothing it is sent is relayed. Main then starts the
 auxiliary threads and makes the run's one activation decision (#178, see
 "Activation" below), from which the workers serve and the log's single
-serving receipt says `N/M workers running`, N serving of M configured. Each worker
+serving receipt says `N/M workers running`, N serving of M configured. The
+stats endpoint says the same without the log: `zl4_workers_configured` (M,
+as `zl4_workers` always has), `zl4_workers_started` (threads the start
+created) and `zl4_workers_serving` (workers that initialized and were let
+serve; one leaves it when its listeners are withdrawn at the stop). A
+worker whose thread started but whose `init` failed counts as started, not
+serving. Each worker
 releases its ring, its memory and its listening sockets on its own thread
 only after a drained event-loop return, an `init` failure, or an abandoned
 stage. A worker whose `init` fails closes its listening sockets before it
@@ -623,8 +629,10 @@ Four things are apart, and none implies the next (#178):
   connections reach. After exit 2, read these before deciding anything;
   do not resubmit blindly, and do not take the log as proof, since its
   lines are written only as far as a reader takes them (see Activation).
-  A matching generation says this process converged, not which request
-  changed it.
+  A generation is a count of this process's publications, not the policy's
+  identity: it never proves, by itself, that the policy you want is the
+  one serving, nor which request published it. Compare the routes new
+  connections take with the ones the desired file asks for.
 * **Restart**: a generation is this process's counter, starting at 1. It
   is not stored, and a restarted zl4 serves the file it was started with
   at generation 1, whatever the previous run had applied. Generation 2 of
@@ -1037,21 +1045,38 @@ and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
 larger than setsockopt's int is asked as 2147483647 and said so). Receipts
 keep their `[info ]` tag and deviations their `[warn ]` tag.
 
-zl4 does not wait for its stderr. When stderr is a pipe, zl4 writes through
-a non-blocking description of its own (`/proc/self/fd/2`); when it is a
-socket, with `MSG_DONTWAIT`. The inherited descriptor's flags are never
-changed, since whoever started zl4 shares them. A regular file is written
-as before. A line the reader has no room for is kept, in order, up to
-256 KiB, and goes out with the next line written or the main thread's
-next periodic check while the run serves; past that, lines are dropped and the count is written once
-the reader catches up. At exit zl4 writes only what the reader has room
-for at that moment. So a reader that stops reading cannot hold the
-activation, the stop or an update's answer, but it does not get the lines
-it did not read: a receipt says what happened when it arrives, and its
-absence proves nothing. The exit status, the listeners, the peers and the
-stats endpoint are the evidence that does not depend on a reader. If a
-pipe cannot be reopened (no `/proc`), zl4 says so and its writes stay
-blocking.
+Which writes can wait for stderr's reader depends on what stderr is,
+checked once at the start (`-t`, `-h`, `-V` and `--update` write as before):
+
+* **A pipe** (a FIFO), when `/proc/self/fd/2` can be opened: written
+  through a non-blocking description of its own, so no zl4 thread waits
+  for the reader.
+* **A socket** (for example journald's stream): written with
+  `MSG_DONTWAIT`, likewise.
+* **A regular file, a terminal, `/dev/null` or any other kind**: written as
+  before, blocking. A file has no reader to wait for, but a write can wait
+  on its storage; a terminal can stop output (`^S`) and so hold any zl4
+  thread, the stop included. Running with a terminal as stderr is not
+  covered.
+* **A pipe zl4 cannot reopen** (no `/proc`, the reader gone) or **stderr
+  whose kind cannot be read** (statx refused): written blocking, and zl4
+  says so with a `[warn ]` line at every log level. That case is not
+  covered either.
+
+In the covered cases the descriptor's status flags are never changed:
+whoever started zl4 shares them. A line the reader has no room for is
+kept, in order, and goes out with the next line written or the main
+thread's next periodic check while the run serves. What is kept is
+bounded by a fixed store (currently 256 KiB, not a promised size); past
+it, lines are dropped and counted, and a `[warn ] N log line(s) were
+dropped here` record takes their place in the order, written once. At
+exit zl4 writes only what the reader has room for at that moment and
+does not wait. So a stalled reader cannot hold the activation, the stop
+or an update's answer, but it does not get the lines it did not read: a
+receipt says what happened when it arrives, and its absence proves
+nothing. The exit status, the listeners, the peers and the stats endpoint
+(`zl4_workers_configured`, `zl4_workers_started` and `zl4_workers_serving`
+among them) are the evidence that does not depend on a reader.
 
 The ingress guarantee is zl4's, not the kernel's. Activation gates what
 zl4 does: before it, no byte is relayed, no check is sent and no scrape is

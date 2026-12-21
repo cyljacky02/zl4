@@ -121,6 +121,7 @@ pub const Workers = struct {
         const configured = self.shared.cfg.workers;
         if (self.staged < configured)
             sys.deviation("partial start: {d} of {d} configured workers serve ({d} started); this plan relies on no fixed capacity, so a partial start is permitted and the rest are not replaced", .{ self.staged, configured, self.started });
+        self.shared.worker_counts.activated(self.started, self.staged);
         self.gate.store(.active, .release);
         for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
     }

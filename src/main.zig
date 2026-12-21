@@ -158,9 +158,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // From here on, no thread waits for stderr's reader (#178): a stalled
     // reader must not hold the activation, the stop or an update's answer.
     // Before any thread exists, so every thread writes through it.
+    // A regular file, a terminal or another kind is written as before:
+    // only a pipe and a socket are covered (README, Activation).
     switch (sys.Stderr.detach()) {
         .pipe, .socket, .direct => {},
         .unavailable => sys.deviation("stderr is a pipe and zl4 could not open a non-blocking description of its own (/proc/self/fd/2); its log writes stay blocking, so a reader that stops reading can hold this run, its stop included", .{}),
+        .unidentified => sys.deviation("what stderr is could not be read (statx on descriptor 2 refused); its log writes stay blocking, so a reader that stops reading can hold this run, its stop included", .{}),
     }
     // Lines the reader has room for at exit go out; zl4 does not wait.
     defer _ = sys.Stderr.finish();
@@ -379,6 +382,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .budgets = &shared.budgets,
         .cell_names = cell_names,
         .control = held_control.pools,
+        .worker_counts = &shared.worker_counts,
     };
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });

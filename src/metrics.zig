@@ -455,8 +455,32 @@ pub const Stats = struct {
     }
 };
 
+/// How many of the configured workers started a thread and how many serve
+/// (#167 G3, #178). Both are 0 until activation, when metrics first answer:
+/// `started` is then the threads the start created and `serving` the workers
+/// that initialized and were let serve. A serving worker leaves `serving`
+/// once its listeners are withdrawn, at the stop. `zl4_workers` stays the
+/// configured count.
+pub const WorkerCounts = struct {
+    started: std.atomic.Value(u32) = .init(0),
+    serving: std.atomic.Value(u32) = .init(0),
+
+    pub fn activated(self: *WorkerCounts, started: usize, serving: usize) void {
+        self.started.store(@intCast(started), .release);
+        self.serving.store(@intCast(serving), .release);
+    }
+
+    /// Never below zero, even for a worker withdrawn without activation.
+    pub fn withdrawn(self: *WorkerCounts) void {
+        var n = self.serving.load(.acquire);
+        while (n > 0) n = self.serving.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) orelse return;
+    }
+};
+
 pub const Registry = struct {
     workers: []Stats,
+    /// Started and serving workers; the series are absent without it.
+    worker_counts: ?*const WorkerCounts = null,
     start_ms: u64,
     /// Each listener's effective cell, from the run plan (#181).
     cells: []const ListenerCell = &.{},
@@ -748,6 +772,12 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     n += (std.mem.print(buf[n..], "zl4_uptime_seconds {d}\nzl4_workers {d}\n", .{
         uptime, reg.workers.len,
     }) catch return buf[0..n]).len;
+    if (reg.worker_counts) |c| {
+        // Configured, started, serving: serving <= started <= configured.
+        n += (std.mem.print(buf[n..], "# TYPE zl4_workers_configured gauge\nzl4_workers_configured {d}\n# TYPE zl4_workers_started gauge\nzl4_workers_started {d}\n# TYPE zl4_workers_serving gauge\nzl4_workers_serving {d}\n", .{
+            reg.workers.len, c.started.load(.acquire), c.serving.load(.acquire),
+        }) catch return buf[0..n]).len;
+    }
 
     inline for (comptime fields()) |f| {
         const total = fieldTotal(reg, f);
