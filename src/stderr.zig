@@ -17,17 +17,23 @@
 //! lines a stalled reader never took are lost.
 //!
 //! No writer waits for another (#178 review). A writer first copies its
-//! line, then claims room in the store with a compare-and-swap (at most
-//! `claim_tries`; each failure is another writer's claim succeeding),
-//! fills it from that copy and marks it written. Whichever thread then
-//! takes the drain flag writes records in order; a thread that finds the
-//! flag taken leaves its line to the holder and returns. The holder stops
-//! at a claimed record not yet marked, or when the reader has no room, and
-//! never waits for either. So a thread stopped while it holds the flag or a
-//! claim (preempted, traced) holds back later lines until it runs again,
-//! and holds no thread: lines past the store are dropped and counted.
+//! line, then claims room in the store with a strong compare-and-swap (at
+//! most `claim_tries` attempts; a strong swap fails only when another
+//! writer's claim moved the tail first), fills it from that copy, marks it
+//! written and raises `wanted`. Whichever thread then takes the drain flag
+//! writes records in order, up to the tail it saw when it began and at most
+//! one count of dropped lines, so a drain ends however fast others write.
+//! A thread that finds the flag taken leaves its line to the holder and
+//! returns; the holder looks at `wanted` after letting the flag go and
+//! drains again, at most `drain_passes` times. Only the flag's holder reads
+//! the store, and a writer touches only the record it claimed. The holder
+//! stops at a claimed record not yet marked, or when the reader has no
+//! room, and never waits for either. So a thread stopped while it holds the
+//! flag or a claim (preempted, traced) holds back later lines until it runs
+//! again, and holds no thread: lines past the store are dropped and counted.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const linux = std.os.linux;
 const fd_t = linux.fd_t;
@@ -61,6 +67,10 @@ var draining: std.atomic.Value(bool) = .init(false);
 /// The drainer's alone.
 var head_done: usize = 0;
 var dropped: std.atomic.Value(u64) = .init(0);
+/// Raised by a writer after marking its record (or dropping its line),
+/// lowered by the drainer before each pass: a record marked after a pass
+/// began is drained again once the flag is let go.
+var wanted: std.atomic.Value(bool) = .init(false);
 
 pub const Detached = enum {
     pipe,
@@ -142,13 +152,14 @@ fn sizeOf(len: usize) usize {
     return 8 + std.mem.alignForward(usize, len, 8);
 }
 
-/// Room for a record of `size` bytes, or null when the store has none.
-/// Never waits: each failed swap is another writer's claim made.
+/// Room for a record of `size` bytes, or null when the store has none or
+/// `claim_tries` attempts all lost. Never waits: a strong swap fails only
+/// when another writer's claim moved the tail.
 fn claim(size: usize) ?usize {
     var at = tail.load(.monotonic);
     for (0..claim_tries) |_| {
         if (at + size > head.load(.acquire) + ring_size) return null;
-        at = tail.cmpxchgWeak(at, at + size, .monotonic, .monotonic) orelse return at;
+        at = tail.cmpxchgStrong(at, at + size, .monotonic, .monotonic) orelse return at;
     }
     return null;
 }
@@ -163,8 +174,10 @@ fn keep(line: []const u8) void {
     const size = sizeOf(line.len + @as(usize, if (gap) note_max else 0));
     const at = claim(size) orelse {
         _ = dropped.fetchAdd(1, .monotonic);
+        wanted.store(true, .seq_cst);
         return;
     };
+    testHold(.claim);
     var len: usize = 0;
     if (gap) {
         const count = dropped.swap(0, .monotonic);
@@ -181,6 +194,7 @@ fn keep(line: []const u8) void {
         len += 1;
     }
     mark(at, size, len);
+    wanted.store(true, .seq_cst);
 }
 
 const Stop = enum {
@@ -192,16 +206,23 @@ const Stop = enum {
     busy,
 };
 
-/// Writes marked records while the reader has room. The drainer's alone.
+/// Writes marked records while the reader has room, up to the tail seen
+/// when it began and at most one count of dropped lines: bounded however
+/// fast other threads write. The flag holder's alone.
 fn drainLocked() Stop {
+    testHold(.drain);
     var buf: [line_max + note_max]u8 = undefined;
+    var end = tail.load(.acquire);
+    var noted = false;
     while (true) {
         const h = head.load(.monotonic);
-        if (h == tail.load(.acquire)) {
+        if (h == end) {
+            if (noted or h != tail.load(.acquire)) return .clear;
             const count = dropped.swap(0, .monotonic);
             if (count == 0) return .clear;
             // The reader took everything kept: the gap's count, as a record,
             // so a short send of it is finished, not repeated.
+            noted = true;
             var nb: [note_max]u8 = undefined;
             const text = note(&nb, count);
             const at = claim(sizeOf(text.len)) orelse {
@@ -210,6 +231,7 @@ fn drainLocked() Stop {
             };
             for (text, 0..) |c, i| bytesAt(at + 8 + i).* = c;
             mark(at, sizeOf(text.len), text.len);
+            end = at + sizeOf(text.len);
             continue;
         }
         const header = @atomicLoad(u64, headerAt(h), .seq_cst);
@@ -230,25 +252,19 @@ fn drainLocked() Stop {
     }
 }
 
-/// Whether a marked record or an unwritten count waits at the head.
-fn ready() bool {
-    const h = head.load(.seq_cst);
-    if (h == tail.load(.seq_cst)) return dropped.load(.seq_cst) > 0;
-    return @atomicLoad(u64, headerAt(h), .seq_cst) & marked != 0;
-}
-
 /// Drains unless another thread is: never waits for one. A writer that
 /// marked its record while this thread held the flag found the flag taken
-/// and left the record to it, so the flag is looked at again after it is
-/// let go, a bounded number of times: what remains goes with the next
-/// line or `pump`.
+/// and left the record to it; it raised `wanted`, so this thread drains
+/// again after letting the flag go, a bounded number of times: what
+/// remains goes with the next line or `pump`.
 fn drain() Stop {
     var stop: Stop = .busy;
     for (0..drain_passes) |_| {
         if (draining.cmpxchgStrong(false, true, .seq_cst, .monotonic) != null) return stop;
+        wanted.store(false, .seq_cst);
         stop = drainLocked();
         draining.store(false, .seq_cst);
-        if (stop == .full or !ready()) return stop;
+        if (stop == .full or !wanted.load(.seq_cst)) return stop;
     }
     return stop;
 }
@@ -292,6 +308,23 @@ pub fn finish() bool {
     return false;
 }
 
+/// Tests only: one thread stops at `at` with what it holds there (a claim
+/// not yet marked, or the drain flag) until `hold_release`. Compiled out
+/// of the program.
+const Hold = enum(u8) { none, claim, drain };
+var hold_at: std.atomic.Value(Hold) = .init(.none);
+var holding: std.atomic.Value(bool) = .init(false);
+var hold_release: std.atomic.Value(bool) = .init(false);
+
+inline fn testHold(at: Hold) void {
+    if (!builtin.is_test) return;
+    if (hold_at.load(.seq_cst) != at or hold_at.cmpxchgStrong(at, .none, .seq_cst, .seq_cst) != null) return;
+    holding.store(true, .seq_cst);
+    var waited: u32 = 0;
+    while (!hold_release.load(.seq_cst) and waited < 10_000) : (waited += 1) sys.sleepMs(1);
+    holding.store(false, .seq_cst);
+}
+
 fn testReset() void {
     if (mode != .direct and fd != 2) sys.closeFd(fd);
     mode = .direct;
@@ -301,7 +334,11 @@ fn testReset() void {
     head_done = 0;
     dropped.store(0, .monotonic);
     draining.store(false, .monotonic);
+    wanted.store(false, .monotonic);
     ring = @splat(0);
+    hold_at.store(.none, .monotonic);
+    hold_release.store(false, .monotonic);
+    holding.store(false, .monotonic);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +354,7 @@ const TestPipe = struct {
     got: []u8,
     n: usize = 0,
 
-    var store: [1 << 20]u8 = undefined;
+    var store: [1 << 22]u8 = undefined;
 
     fn init() !TestPipe {
         var fds: [2]fd_t = undefined;
@@ -377,116 +414,167 @@ const TestPipe = struct {
     }
 };
 
-/// A writer that stops in the middle of reading its line: the line lives
-/// on a page it may not read, and the fault waits until `released`.
-const Stall = struct {
-    var page: [*]align(4096) u8 = undefined;
-    var entered: std.atomic.Value(bool) = .init(false);
-    var released: std.atomic.Value(bool) = .init(false);
+/// A writer thread whose `put` stops at `at` (holding a claim or the drain
+/// flag), the hold released and the thread joined on every path.
+const Held = struct {
+    thread: std.Thread,
 
-    fn onFault(_: linux.SIG, _: *const linux.siginfo_t, _: ?*anyopaque) callconv(.c) void {
-        entered.store(true, .release);
-        var waited: u32 = 0;
-        while (!released.load(.acquire) and waited < 20_000) : (waited += 1) sys.sleepMs(1);
-        _ = linux.mprotect(page, 4096, .{ .READ = true, .WRITE = true });
+    fn start(at: Hold, line: []const u8) !Held {
+        hold_release.store(false, .seq_cst);
+        holding.store(false, .seq_cst);
+        hold_at.store(at, .seq_cst);
+        const t = try std.Thread.spawn(.{}, put, .{line});
+        const end = sys.nowMs() + 2000;
+        while (!holding.load(.seq_cst) and sys.nowMs() < end) sys.sleepMs(1);
+        return .{ .thread = t };
     }
 
-    fn writer(len: usize) void {
-        put(page[0..len]);
+    fn stop(self: Held) void {
+        hold_at.store(.none, .seq_cst);
+        hold_release.store(true, .seq_cst);
+        self.thread.join();
     }
 };
 
-test "a writer stalled in the middle of its line holds up no other writer" {
-    var p = try TestPipe.init();
-    defer p.deinit();
-    p.fill();
-    // A line kept already: the next writer copies its line into the store.
-    put("[info ] kept before\n");
-    const addr = linux.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(addr));
-    Stall.page = @ptrFromInt(addr);
-    defer _ = linux.munmap(Stall.page, 4096);
-    const stalled_line = "[info ] the stalled writer's line\n";
-    @memcpy(Stall.page[0..stalled_line.len], stalled_line);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mprotect(Stall.page, 4096, .{})));
-    Stall.entered.store(false, .monotonic);
-    Stall.released.store(false, .monotonic);
-    var act: linux.Sigaction = .{ .handler = .{ .sigaction = Stall.onFault }, .mask = linux.sigemptyset(), .flags = linux.SA.SIGINFO };
-    var old: linux.Sigaction = undefined;
-    _ = linux.sigaction(.SEGV, &act, &old);
-    defer _ = linux.sigaction(.SEGV, &old, null);
-
-    const a = try std.Thread.spawn(.{}, Stall.writer, .{stalled_line.len});
-    var end = sys.nowMs() + 2000;
-    while (!Stall.entered.load(.acquire) and sys.nowMs() < end) sys.sleepMs(1);
-    const stalled = Stall.entered.load(.acquire);
-
-    var peer_done: std.atomic.Value(bool) = .init(false);
-    const b = try std.Thread.spawn(.{}, struct {
-        fn run(done: *std.atomic.Value(bool)) void {
-            put("[info ] the peer's line\n");
-            done.store(true, .release);
+/// Writes `n` lines on a thread of its own; whether it finished within `ms`.
+fn writesWithin(n: usize, ms: u64) !bool {
+    var done: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(count: usize, d: *std.atomic.Value(bool)) void {
+            var buf: [64]u8 = undefined;
+            for (0..count) |j| put(std.fmt.bufPrint(&buf, "[info ] peer n={d}\n", .{j}) catch unreachable);
+            d.store(true, .release);
         }
-    }.run, .{&peer_done});
-    end = sys.nowMs() + 1000;
-    while (!peer_done.load(.acquire) and sys.nowMs() < end) sys.sleepMs(1);
-    const peer_returned = peer_done.load(.acquire);
-    // The peer's line reaches the reader while the writer is still stalled.
-    const peer_arrived = peer_returned and p.readUntil("the peer's line");
-
-    Stall.released.store(true, .release);
-    a.join();
-    b.join();
-    const both = p.readUntil("the stalled writer's line") and p.readUntil("the peer's line");
-    try testing.expect(stalled);
-    try testing.expect(peer_returned);
-    try testing.expect(peer_arrived);
-    try testing.expect(both);
+    }.run, .{ n, &done });
+    const end = sys.nowMs() + ms;
+    while (!done.load(.acquire) and sys.nowMs() < end) sys.sleepMs(1);
+    const ok = done.load(.acquire);
+    t.join();
+    return ok;
 }
 
-test "concurrent writers: every line arrives, each writer's in its order, none dropped" {
-    var p = try TestPipe.init();
-    defer p.deinit();
-    const writers = 4;
-    const per = 1500;
-    var stop_reader: std.atomic.Value(bool) = .init(false);
-    const Reader = struct {
-        fn run(pp: *TestPipe, stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                pp.read();
-                sys.sleepMs(1);
-            }
-        }
-    };
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &p, &stop_reader });
-    var ts: [writers]std.Thread = undefined;
-    for (&ts, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, struct {
-        fn run(w: usize) void {
-            var buf: [64]u8 = undefined;
-            for (0..per) |j| put(std.fmt.bufPrint(&buf, "[info ] w{d} n={d}\n", .{ w, j }) catch unreachable);
-        }
-    }.run, .{i});
-    for (ts) |t| t.join();
-    var buf: [64]u8 = undefined;
-    var ok = true;
-    for (0..writers) |w| ok = ok and p.readUntil(std.fmt.bufPrint(&buf, "w{d} n={d}\n", .{ w, per - 1 }) catch unreachable);
-    stop_reader.store(true, .release);
-    reader.join();
-    p.read();
-    try testing.expect(ok);
-    try testing.expect(std.mem.indexOf(u8, p.text(), "dropped") == null);
-    var next: [writers]usize = @splat(0);
+/// The peer lines read, in order and accounted: kept + counted = `n`.
+fn accountPeer(p: *const TestPipe, n: usize) !void {
+    var kept: usize = 0;
+    var last: ?usize = null;
+    var count: usize = 0;
     var lines = std.mem.splitScalar(u8, p.text(), '\n');
     while (lines.next()) |l| {
-        if (l.len == 0) continue;
-        const at_w = std.mem.indexOf(u8, l, "] w").? + 3;
-        const at_n = std.mem.indexOf(u8, l, " n=").?;
-        const w = try std.fmt.parseInt(usize, l[at_w..at_n], 10);
-        const j = try std.fmt.parseInt(usize, l[at_n + 3 ..], 10);
-        try testing.expectEqual(next[w], j);
-        next[w] += 1;
+        if (std.mem.indexOf(u8, l, "peer n=")) |at| {
+            const j = try std.fmt.parseInt(usize, l[at + 7 ..], 10);
+            if (last) |x| try testing.expect(j > x);
+            last = j;
+            kept += 1;
+        } else if (std.mem.indexOf(u8, l, " log line(s) were dropped here")) |at| {
+            count += try std.fmt.parseInt(usize, l["[warn ] ".len..at], 10);
+        }
     }
-    for (next) |n| try testing.expectEqual(@as(usize, per), n);
+    try testing.expectEqual(n, kept + count);
+}
+
+test "a writer stopped holding a claim holds up no other writer, only the lines after its own" {
+    var p = try TestPipe.init();
+    defer p.deinit();
+    const held = try Held.start(.claim, "[info ] the held writer's line\n");
+    var released = false;
+    defer if (!released) held.stop();
+    const was_held = holding.load(.seq_cst);
+    const returned = try writesWithin(100, 1000);
+    // The peer's lines wait behind the held claim: kept, not written.
+    p.read();
+    const early = std.mem.indexOf(u8, p.text(), "peer n=") != null;
+    held.stop();
+    released = true;
+    const both = p.readUntil("the held writer's line") and p.readUntil("peer n=99\n");
+    try testing.expect(was_held);
+    try testing.expect(returned);
+    try testing.expect(!early);
+    try testing.expect(both);
+    try testing.expect(std.mem.indexOf(u8, p.text(), "the held writer's line").? < std.mem.indexOf(u8, p.text(), "peer n=0\n").?);
+    try accountPeer(&p, 100);
+}
+
+test "a writer stopped while it holds the drain flag holds up no other writer; past the store lines are dropped and counted" {
+    var p = try TestPipe.init();
+    defer p.deinit();
+    const held = try Held.start(.drain, "[info ] the draining writer's line\n");
+    var released = false;
+    defer if (!released) held.stop();
+    const was_held = holding.load(.seq_cst);
+    // More than the store holds, while the drain flag's holder is stopped.
+    const n = 20_000;
+    const returned = try writesWithin(n, 5000);
+    held.stop();
+    released = true;
+    const all = p.readUntil("were dropped here") and p.readUntil("the draining writer's line");
+    put("[info ] after\n");
+    const after = p.readUntil("after\n");
+    try testing.expect(was_held);
+    try testing.expect(returned);
+    try testing.expect(all and after);
+    try accountPeer(&p, n);
+    try testing.expect(finish());
+}
+
+test "concurrent writers, the store wrapped many times: each line whole, each writer's in order, kept + counted = written" {
+    for (0..3) |_| {
+        var p = try TestPipe.init();
+        defer p.deinit();
+        // A larger pipe: the reader keeps up enough for the store to wrap.
+        _ = linux.fcntl(p.w, linux.F.SETPIPE_SZ, 1 << 20);
+        const writers = 4;
+        const per = 12_000;
+        var finished: std.atomic.Value(usize) = .init(0);
+        var ts: [writers]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (ts[0..spawned]) |t| t.join();
+        for (&ts, 0..) |*t, i| {
+            t.* = try std.Thread.spawn(.{}, struct {
+                fn run(w: usize, f: *std.atomic.Value(usize)) void {
+                    var buf: [128]u8 = undefined;
+                    const pad: [64]u8 = @splat('p');
+                    for (0..per) |j| put(std.fmt.bufPrint(&buf, "[info ] w{d} n={d} {s}\n", .{ w, j, pad[0 .. j % 41] }) catch unreachable);
+                    _ = f.fetchAdd(1, .release);
+                }
+            }.run, .{ i, &finished });
+            spawned += 1;
+        }
+        // This thread is the only reader.
+        const end = sys.nowMs() + 20_000;
+        var seen: usize = 0;
+        var notes: usize = 0;
+        var next: [writers]usize = @splat(0);
+        var written_bytes: usize = 0;
+        var at: usize = 0;
+        while (sys.nowMs() < end) {
+            p.read();
+            pump();
+            while (std.mem.indexOfScalarPos(u8, p.text(), at, '\n')) |nl| {
+                const l = p.text()[at..nl];
+                at = nl + 1;
+                if (std.mem.indexOf(u8, l, " log line(s) were dropped here")) |k| {
+                    notes += try std.fmt.parseInt(usize, l["[warn ] ".len..k], 10);
+                    continue;
+                }
+                written_bytes += sizeOf(l.len + 1);
+                const at_w = std.mem.indexOf(u8, l, "] w").? + 3;
+                const at_n = std.mem.indexOf(u8, l, " n=").?;
+                const sp = std.mem.lastIndexOfScalar(u8, l, ' ').?;
+                const w = try std.fmt.parseInt(usize, l[at_w..at_n], 10);
+                const j = try std.fmt.parseInt(usize, l[at_n + 3 .. sp], 10);
+                try testing.expect(j >= next[w]);
+                try testing.expectEqual(j % 41, l.len - sp - 1);
+                for (l[sp + 1 ..]) |c| try testing.expectEqual(@as(u8, 'p'), c);
+                next[w] = j + 1;
+                seen += 1;
+            }
+            if (finished.load(.acquire) == writers and seen + notes == writers * per) break;
+        }
+        try testing.expectEqual(@as(usize, writers * per), seen + notes);
+        // The kept records filled the store, wrapping, more than twice.
+        std.debug.print("concurrent: kept {d} counted {d} record bytes {d}\n", .{ seen, notes, written_bytes });
+        try testing.expect(written_bytes > 2 * ring_size);
+    }
 }
 
 test "a stalled reader: lines are kept in order, then dropped and counted once, kept + dropped = written" {

@@ -1124,12 +1124,15 @@ checked once at the start (`-t`, `-h`, `-V` and `--update` write as before):
 In the covered cases the descriptor's status flags are never changed:
 whoever started zl4 shares them. No thread waits for another thread
 writing a line either. A thread copies its line, then claims room with a
-compare-and-swap that it retries at most 1024 times (each failure is
-another thread's claim succeeding; past that its line is dropped and
-counted), and marks it written. It then writes kept lines out only if no
-other thread is doing so, and otherwise leaves them to that thread and
-returns. The thread writing them out stops at a line another thread has
-claimed but not yet marked, and when the reader has no room. So a thread
+strong compare-and-swap, at most 1024 attempts (a strong swap fails only
+when another thread's claim moved the store's tail first; past that its
+line is dropped and counted), and marks it written. It then writes kept
+lines out only if no other thread is doing so, and otherwise leaves them
+to that thread and returns. The thread writing them out writes no further
+than the store's end as it was when it began, plus at most one count of
+dropped lines, and looks again at most eight times for lines marked
+meanwhile; it stops at a line another thread has claimed but not yet
+marked, and when the reader has no room. So a thread
 stopped while it holds a claim or writes lines out (descheduled, traced)
 holds back later lines, not threads: they are kept until it runs again
 and the main thread's next check, or past the store dropped and counted.
