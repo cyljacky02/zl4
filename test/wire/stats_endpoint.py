@@ -42,9 +42,15 @@ Contract:
   scrapes with exact counters and one line saying answers work again. The
   stop is clean.
 
---probe-timeo (internal) reports, as JSON, what setsockopt answers for the
-timeout options: timeouts_refused runs it under its filter in a child
-process, so the driver never forks itself.
+- client_io_eof, client_io_eintr: the same read answered with 0 (end of
+  file) or EINTR. The start-up test of a scrape's client I/O must see its
+  own request read back, so each start is refused within the client bound
+  (not hung by the interrupted reads), naming the request bytes read; a
+  retry without the filter serves.
+
+--probe-timeo (internal) installs the timeout-option filter in its own
+process and reports, as JSON, what setsockopt answers: timeouts_refused
+runs it as a plain child, with no Python code between fork and exec.
 
 Every answer counted as a scrape is a complete HTTP/1.x 200 document: a
 Content-Length header, exactly that many body bytes before the server's
@@ -232,7 +238,9 @@ def case_port_zero(root):
     return obs, checks
 
 
-def case_timeouts_refused(root):
+def timeo_filter():
+    """A function installing the filter that answers
+    setsockopt(SOL_SOCKET, SO_RCVTIMEO|SO_SNDTIMEO) with EPERM."""
     import ctypes
     import struct
     m = os.uname().machine
@@ -258,11 +266,18 @@ def case_timeouts_refused(root):
     def install():
         if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(fp)) != 0:
             os._exit(98)
+    install.keep = (buf, fp)
+    return install
 
-    # Precondition: the filter refuses exactly these options in a child
-    # process (spawned, not forked from this threaded driver).
-    kid = subprocess.run([sys.executable, '-IB', __file__, '--probe-timeo'], preexec_fn=install,
-                         capture_output=True, timeout=20)
+
+def case_timeouts_refused(root):
+    n = len(TIMEO)
+    install = timeo_filter()
+    # Precondition: the filter refuses exactly these options, installed by
+    # a child in itself.
+    kid = subprocess.run([sys.executable, '-IB', __file__, '--probe-timeo'], capture_output=True, timeout=20)
+    if kid.returncode != 0:
+        raise RuntimeError(f'precondition: --probe-timeo exited {kid.returncode}: {kid.stderr[-200:]!r}')
     pre = json.loads(kid.stdout or b'[]')
     if pre != [EPERM] * n + [0]:
         raise RuntimeError(f'precondition: the filter answered {pre}')
@@ -400,6 +415,7 @@ def case_accept_retry(root):
 
 
 def probe_timeo():
+    timeo_filter()()
     s = socket.socket()
     res = []
     for opt in (*TIMEO, 2):  # SO_REUSEADDR must still work
@@ -462,6 +478,7 @@ class Supervisor:
     def __init__(self, sock):
         self.sock, self.fd, self.pid, self.fault = sock, None, None, False
         self.counts = dict(continued=0, faulted=0, other=0)
+        self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -473,6 +490,13 @@ class Supervisor:
             return None
 
     def run(self):
+        try:
+            self.serve()
+        except BaseException as e:  # a dead supervisor fails the row
+            self.error = f'{type(e).__name__}: {e}'
+            raise
+
+    def serve(self):
         import fcntl
         import select
         import struct
@@ -518,6 +542,23 @@ def case_client_io_failure(root):
     return dict(refused=obs, retry=again), checks
 
 
+def refused_read(root, name, action):
+    obs, checks, _ = ax.refused(root, name, ax.conf(health=False), ['stats endpoint', 'read 0 of', 'request bytes'],
+                                preexec_fn=seccomp_read_1024(action))
+    checks['refused_within_bound'] = obs['seconds'] <= 2 + 2
+    again = ax.serves(root, f'{name}-retry', ax.conf(health=False))
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_client_io_eof(root):
+    return refused_read(root, 'client_io_eof', 0x00050000 | 0)
+
+
+def case_client_io_eintr(root):
+    return refused_read(root, 'client_io_eintr', 0x00050000 | 4)
+
+
 def case_client_io_after(root):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     sup = Supervisor(parent)
@@ -546,6 +587,7 @@ def case_client_io_after(root):
     finally:
         sup.done.set()
         sup.thread.join(2)
+        obs['supervisor'] = dict(joined=not sup.thread.is_alive(), error=sup.error)
         parent.close()
         if sup.fd is not None:
             os.close(sup.fd)
@@ -554,7 +596,9 @@ def case_client_io_after(root):
     again = [ln for ln in log.splitlines() if 'stats endpoint' in ln and 'answering again' in ln]
     obs.update(errors=pw.errors(log)[-3:], named=named[:3], again=again[:3])
     b, d, a = (obs.get(k) or {} for k in ('passed_before', 'during_counts', 'after_counts'))
-    checks = dict(supervised=sup.fd is not None and px.pid is not None, serves=obs['serving'],
+    checks = dict(supervised=sup.fd is not None and px.pid is not None,
+                  supervisor_joined_alive_throughout=obs['supervisor'] == dict(joined=True, error=None),
+                  serves=obs['serving'],
                   before_complete_and_exact=obs.get('before', {}).get('accepted_delta') == 12
                   and obs['before']['exact'] == 12,
                   supervisor_passed_reads_before=b.get('continued', 0) >= 2 and b.get('faulted') == 0,
@@ -573,7 +617,8 @@ def case_client_io_after(root):
 
 CASES = dict(port_zero=case_port_zero, timeouts_refused=case_timeouts_refused, silent_stop=case_silent_stop,
              accept_retry=case_accept_retry, client_io_failure=case_client_io_failure,
-             client_io_after=case_client_io_after)
+             client_io_after=case_client_io_after, client_io_eof=case_client_io_eof,
+             client_io_eintr=case_client_io_eintr)
 
 
 def main():
