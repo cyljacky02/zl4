@@ -826,6 +826,62 @@ test "scalar parsers" {
     try std.testing.expectError(error.BadValue, parseMicros("50ms"));
 }
 
+// A value the field cannot hold is refused, never wrapped or truncated into
+// one it can (#174, #179). A wrapped or truncated value is a different
+// setting: a live update then answers `unchanged` or applies a policy it
+// was never sent, and a checked build stops on the arithmetic instead.
+test "a duration or size out of its field's range is refused, and the largest that fits is kept exact" {
+    const t = std.testing;
+    for ([_][]const u8{
+        // narrowing to a u32 of milliseconds
+        "tick 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294968296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen tcp :1 { connect_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen udp :1 { idle_timeout 4295027296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_interval 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { defer_accept 4294967296s server 127.0.0.1:2 }",
+        // a unit's multiplication past 2^64
+        "drain_timeout 18446744073709551615h\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 2305843009213693953s\nlisten udp :1 { server 127.0.0.1:2 }",
+        "cell c { deadline 2305843009213693953s }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+        "max_conns 18014398509481984k\nlisten udp :1 { server 127.0.0.1:2 }",
+        "buffers 17179869184g\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen udp :1 { server 127.0.0.1:2 weight=18014398509481984k }",
+        "listen udp :1 { recv_high 18014398509481984k server 127.0.0.1:2 }",
+        "listen udp :1 { max_bytes 18014398509481984k server 127.0.0.1:2 }",
+        "cell c { max_bytes 18014398509481984k }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+        "cell c { link_rate 17179869184g }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
+    }) |text| {
+        if (parse(t.allocator, text)) |parsed| {
+            var bad = parsed;
+            bad.deinit();
+            std.debug.print("accepted:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |e| try t.expectEqual(error.BadValue, e);
+    }
+    var top = try parse(t.allocator,
+        \\drain_timeout 4294967295ms
+        \\cell c { max_bytes 18014398509481983k }
+        \\listen tcp :1 {
+        \\  cell c
+        \\  connect_timeout 4294967295ms
+        \\  idle_timeout 4294967295ms
+        \\  defer_accept 4294967295s
+        \\  server 127.0.0.1:2 weight=65535
+        \\}
+    );
+    defer top.deinit();
+    try t.expectEqual(@as(u32, 4294967295), top.drain_timeout_ms);
+    try t.expectEqual(@as(?u64, 18446744073709550592), top.cells[0].max_bytes);
+    const l = top.listeners[0];
+    try t.expectEqual(@as(u32, 4294967295), l.connect_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.idle_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.defer_accept);
+    try t.expectEqual(@as(u16, 65535), l.servers[0].weight);
+}
+
 test "prefer without a poll is refused" {
     const text = "napi_prefer_busy_poll on\nlisten tcp :1 { server 127.0.0.1:2 }";
     var cfg = parse(std.testing.allocator, text) catch |e| {
