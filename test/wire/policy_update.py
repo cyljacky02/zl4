@@ -823,9 +823,48 @@ def case_socket_dir_untrusted(r):
 
 # --- #180: rollback cohorts ------------------------------------------------
 
+class MetricsEvidence(Exception):
+    """A scrape or a snapshot that cannot be taken as the proxy's account:
+    the row is an error, never a pass."""
+
+
+def parse_metrics(raw):
+    """One whole /metrics answer, as {series with labels: value}. Only a
+    complete `HTTP/1.1 200 OK` with exactly one Content-Length that the
+    body matches exactly; each series once, each value a number. Anything
+    else raises MetricsEvidence."""
+    head, sep, body = raw.partition(b'\r\n\r\n')
+    if not sep:
+        raise MetricsEvidence(f'no end of head in {len(raw)} bytes')
+    lines = head.decode('ascii').split('\r\n')
+    if lines[0] != 'HTTP/1.1 200 OK':
+        raise MetricsEvidence(f'status {lines[0]!r}')
+    lengths = [v.strip() for k, _, v in (h.partition(':') for h in lines[1:]) if k.strip().lower() == 'content-length']
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise MetricsEvidence(f'Content-Length {lengths!r}')
+    if int(lengths[0]) != len(body):
+        raise MetricsEvidence(f'Content-Length {lengths[0]}, body {len(body)} bytes')
+    out = {}
+    for line in body.decode('utf-8').split('\n'):
+        if not line or line.startswith('#'):
+            continue
+        k, sp_, v = line.rpartition(' ')
+        if not sp_ or not k:
+            raise MetricsEvidence(f'line {line[:80]!r}')
+        if k in out:
+            raise MetricsEvidence(f'series {k} twice')
+        try:
+            float(v)
+        except ValueError:
+            raise MetricsEvidence(f'series {k} value {v!r}') from None
+        out[k] = v
+    return out
+
+
 def metrics():
     """/metrics as {series with labels: value}; the proxy's own account,
-    compared with the peers' receipts, never a substitute for them."""
+    compared with the peers' receipts, never a substitute for them. The
+    whole answer, to the proxy's close, verified by `parse_metrics`."""
     c = socket.create_connection((H, STATS), 2)
     c.settimeout(3)
     c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
@@ -836,12 +875,7 @@ def metrics():
             break
         buf += d
     c.close()
-    out = {}
-    for line in buf.decode(errors='replace').split('\r\n\r\n', 1)[-1].splitlines():
-        if line and not line.startswith('#'):
-            k, _, v = line.rpartition(' ')
-            out[k] = v
-    return out
+    return parse_metrics(buf)
 
 
 def policy_metrics():
@@ -857,12 +891,37 @@ def error_counters():
     reset, a drop or a rejection, as integers. Not the kernel drop samples:
     they count readings taken (each flow's close takes one), not drops; the
     drops they observed and the sampling errors are kept."""
-    return {k: int(v) for k, v in metrics().items()
-            if ERROR_SERIES.search(k.split('{', 1)[0]) and not k.startswith('zl4_udp_kernel_drop_samples')}
+    out = {}
+    for k, v in metrics().items():
+        if ERROR_SERIES.search(k.split('{', 1)[0]) and not k.startswith('zl4_udp_kernel_drop_samples'):
+            if not v.isdigit():
+                raise MetricsEvidence(f'counter {k} value {v!r}')
+            out[k] = int(v)
+    return out
 
 
 RECV_REFUSED = 'zl4_udp_receive_errors{direction="%s",reason="refused"}'
 SEND_SOCKET = 'zl4_udp_failed{direction="%s",reason="socket"}'
+# The series the outage account reads: absent from a snapshot, there is no
+# account, not a zero.
+OUTAGE_SERIES = tuple(s % d for s in (RECV_REFUSED, SEND_SOCKET) for d in ('down', 'up')) + ('zl4_io_errors', 'zl4_peer_resets')
+
+
+def counter_deltas(before, after):
+    """Each counter's change between two snapshots of the same series, every
+    OUTAGE_SERIES among them. A series in one snapshot only, a mandatory
+    one missing, a value that is not a non-negative integer, or a counter
+    that went backwards (reset) raises MetricsEvidence."""
+    if set(before) != set(after):
+        raise MetricsEvidence(f'series only before {sorted(set(before) - set(after))}, only after {sorted(set(after) - set(before))}')
+    missing = [k for k in OUTAGE_SERIES if k not in before]
+    if missing:
+        raise MetricsEvidence(f'mandatory series missing {missing}')
+    bad = {k: (before[k], after[k]) for k in before
+           if not all(type(v) is int and v >= 0 for v in (before[k], after[k])) or after[k] < before[k]}
+    if bad:
+        raise MetricsEvidence(f'negative, non-integer or reset counters {bad}')
+    return {k: after[k] - before[k] for k in before}
 
 
 def outage_directions(r, before, after, flows, lost_sends):
@@ -876,18 +935,19 @@ def outage_directions(r, before, after, flows, lost_sends):
     (direction down sends), no other receive error in either direction, no
     flow or move refused, no connect failed. A TCP stream B resets may count
     once as a peer reset. Observer fault `direction_swap` expects the
-    directions the other way round."""
+    directions the other way round. Snapshots that cannot be compared
+    (`counter_deltas`) make the row an error."""
     down, up = ('up', 'down') if r.fault == 'direction_swap' else ('down', 'up')
-    delta = {k: after.get(k, 0) - before.get(k, 0) for k in set(before) | set(after)}
+    delta = counter_deltas(before, after)
     moved = {k: v for k, v in delta.items() if v}
-    send_refused = delta.get(SEND_SOCKET % up, 0)
+    send_refused = delta[SEND_SOCKET % up]
     explained = {RECV_REFUSED % down, SEND_SOCKET % up, 'zl4_io_errors', 'zl4_peer_resets'}
-    r.check('b_outage.receive_refused_once_per_b_flow', delta.get(RECV_REFUSED % down, 0) == flows,
+    r.check('b_outage.receive_refused_once_per_b_flow', delta[RECV_REFUSED % down] == flows,
             want=flows, series=RECV_REFUSED % down, deltas=moved)
-    r.check('b_outage.send_refusals_only_as_lost_datagrams', 0 <= send_refused <= lost_sends
-            and delta.get('zl4_io_errors', 0) == send_refused,
-            send_refused=send_refused, lost_sends=lost_sends, io_errors=delta.get('zl4_io_errors', 0))
-    r.check('b_outage.tcp_reset_at_most_once', 0 <= delta.get('zl4_peer_resets', 0) <= 1, peer_resets=delta.get('zl4_peer_resets', 0))
+    r.check('b_outage.send_refusals_only_as_lost_datagrams', send_refused <= lost_sends
+            and delta['zl4_io_errors'] == send_refused,
+            send_refused=send_refused, lost_sends=lost_sends, io_errors=delta['zl4_io_errors'])
+    r.check('b_outage.tcp_reset_at_most_once', delta['zl4_peer_resets'] <= 1, peer_resets=delta['zl4_peer_resets'])
     r.check('b_outage.no_other_error_moved', not {k: v for k, v in moved.items() if k not in explained},
             unexplained={k: v for k, v in moved.items() if k not in explained})
     r.checks['metrics.b_outage_deltas'] = dict(ok=True, deltas=moved)
@@ -1089,7 +1149,10 @@ def case_rollback_cohorts(r):
     # B goes away after the rollback.
     def sessions():
         m = metrics()
-        return {k: int(m.get(f'zl4_udp_sessions_{k}', '-1')) for k in ('opened', 'active', 'moved')}
+        want = {k: f'zl4_udp_sessions_{k}' for k in ('opened', 'active', 'moved')}
+        if not all(m.get(s, '').isdigit() for s in want.values()):
+            raise MetricsEvidence(f'session series {[[s, m.get(s)] for s in want.values()]}')
+        return {k: int(m[s]) for k, s in want.items()}
     s0 = sessions()
     e0 = error_counters()
     n_b1 = len(r.peers['b1'].receipts)
