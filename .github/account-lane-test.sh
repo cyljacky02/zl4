@@ -164,6 +164,42 @@ EOF
       fi
       at_replay=1
       ;;
+    policy-read-failure)
+      # Like an expected set whose storage fails mid-read, which no fixture
+      # can make real storage do: its reader, awk or grep, prints every row,
+      # which matches the replay, then exits 2 as both do on a read error.
+      # It leaves expected.tsv.read behind, so the case cannot pass without
+      # reading through it.
+      mkdir "$root/bin"
+      for tool in awk grep; do
+        printf '#!/usr/bin/env bash\nif [ "${!#}" = "$EXPECTED_SKIPS" ]; then\n  touch "$EXPECTED_SKIPS.read"\n  %q "$@"\n  exit 2\nfi\nexec %q "$@"\n' \
+          "$(command -v "$tool")" "$(command -v "$tool")" > "$root/bin/$tool"
+        chmod +x "$root/bin/$tool"
+      done
+      errors="::error::the expected set could not be read from $root/expected.tsv into $dir/skips-policy.tsv"
+      before_replay=1
+      ;;
+    empty-policy|missing-policy)
+      # A lane with no skips. An expected set with no rows is its whole
+      # expected set; one that cannot be read is not an empty one.
+      printf '%s\n' 'Build Summary: 4/4 steps succeeded' \
+        '+- run test test 4 pass (4 total)' \
+        '+- run test test-zc-slots-8 4 pass (4 total)' > "$dir/all-suites.log"
+      if [ "$name" = empty-policy ]; then
+        printf '# no skips\n' > "$root/expected.tsv"
+        verdict='Run directly: 8 tests, 0 skips; 0 build-disabled, 0 allowed for this kernel line.'
+      else
+        rm "$root/expected.tsv"
+        errors="::error::the expected set could not be read from $root/expected.tsv into $dir/skips-policy.tsv"
+        before_replay=1
+      fi
+      ;;
+    unterminated-policy)
+      # A last row without its newline is still a row.
+      printf '%s' "$(cat "$root/expected.tsv")" > "$root/changed"
+      mv "$root/changed" "$root/expected.tsv"
+      verdict='Run directly: 8 tests, 3 skips; 1 build-disabled, 2 allowed for this kernel line.'
+      ;;
     unwritable-counts)
       mkdir "$dir/all-suites-counts.txt"
       errors="::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
@@ -328,6 +364,9 @@ EOF
   if [ -n "$step_summary" ] && [ "$(cat "$root/step-summary.md")" != "$step_summary" ]; then
     problem="$problem step summary differs"
   fi
+  if [ "$name" = policy-read-failure ] && [ ! -e "$root/expected.tsv.read" ]; then
+    problem="$problem never read the expected set through the failing reader"
+  fi
   if [ "$name" = replay-failure ] || [ "$name" = adapter-failure ]; then
     grep -Fq '== ' "$dir/direct-lane.log" || problem="$problem lost replay framing"
     grep -Fq '3 passed; 1 skipped; 0 failed.' "$dir/direct-lane.log" || problem="$problem did not retain/attempt the final suite"
@@ -350,8 +389,8 @@ EOF
       problem="$problem step summary has a verdict the skip check never reached"
     fi
   else
-    for artifact in all-suites-counts.txt direct-lane.log results.tsv skips-lane.tsv \
-        skips-expected.tsv skips-unexpected.tsv skips-missing.tsv; do
+    for artifact in all-suites-counts.txt skips-policy.tsv direct-lane.log results.tsv \
+        skips-lane.tsv skips-expected.tsv skips-unexpected.tsv skips-missing.tsv; do
       [ -f "$dir/$artifact" ] || problem="$problem missing $artifact"
     done
     local said
@@ -480,6 +519,10 @@ base_log | sed 's/check prints first\.\.\./check prints first--/' | case_ malfor
 base_log | case_ large-allowance 0 6.12.115
 base_log | sed 's/static napi (6.13)/different check/g' | case_ unused-allowance 1 6.12.115
 base_log | case_ malformed-expected-set 1 6.12.115
+base_log | case_ policy-read-failure 1 6.12.115
+base_log | sed 's/\.\.\.SKIP$/...OK/' | case_ empty-policy 0 6.12.115
+base_log | sed 's/\.\.\.SKIP$/...OK/' | case_ missing-policy 1 6.12.115
+base_log | case_ unterminated-policy 0 6.12.115
 base_log | case_ unnamed-summary 0 6.12.115
 base_log | case_ diagnostic-preamble 0 6.12.115
 base_log | case_ reused-summary 0 6.12.115
