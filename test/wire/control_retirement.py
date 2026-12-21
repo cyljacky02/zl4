@@ -558,6 +558,10 @@ def run_case(binary, case, round_no):
             row['log_fail_stop'] = [m for m in ('ring unusable', 'retaining worker memory', 'WorkerRingUnusable', 'WorkerUnsettled') if m in text]
             row['log_tail'] = [l for l in text.splitlines() if 'worker 0' in l or 'fatal' in l][-4:]
             row['log_drain_deadline'] = 'drain deadline reached' in text
+            # #178: one serving receipt, and a failure after it said as one.
+            row['log_serving_receipts'] = text.count('] serving:')
+            row['log_failed_after_serving'] = 'failed after serving' in text
+            row['log_refused_before_serving'] = 'refused before serving' in text
             if sup is not None:
                 sup.done = True
                 sup.join(1)
@@ -590,6 +594,11 @@ def run_case(binary, case, round_no):
         clean = clean and row['tcp_replacement_accepts'] and peers_ended
     # The documented fail-stop, said in the log, within the external bound.
     failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < bound_s and bool(row['log_fail_stop'])
+    # #178: a run that served says so once; a fail-stop after that is
+    # `failed after serving`, never a refusal before serving.
+    clean = clean and row['log_serving_receipts'] == 1 and not row['log_failed_after_serving']
+    failstop = (failstop and row['log_serving_receipts'] == 1 and row['log_failed_after_serving']
+                and not row['log_refused_before_serving'])
     row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
     row['ok'] = row['end'] in expect.split('_or_')
     return row

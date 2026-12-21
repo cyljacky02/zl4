@@ -285,16 +285,19 @@ The worker lifecycle owner is `Workers` in `src/workers.zig`:
 `Workers.stage` returns after readiness and configured steering with every
 initialized worker staged: its ring and its listening sockets exist, and it
 arms nothing, so nothing it is sent is relayed. Main then starts the
-auxiliary threads and calls `activate`, from which the workers serve and the
-log says `N/M workers running`, N serving of M configured. Each worker
+auxiliary threads and makes the run's one activation decision (#178, see
+"Activation" below), from which the workers serve and the log's single
+serving receipt says `N/M workers running`, N serving of M configured. Each worker
 releases its ring, its memory and its listening sockets on its own thread
 only after a drained event-loop return, an `init` failure, or an abandoned
 stage. A worker whose `init` fails closes its listening sockets before it
 reports the failure, so a partial start serves from staged workers only.
-The partial-start policy is unchanged: outside evidence builds a run serves
-with fewer workers than configured, as long as one serves, and `activate`
-warns `partial start` with both counts; an evidence build, and
-`reuseport_steer cpu`, refuse it. On error, `stage` abandons and joins
+A plan that relies on fixed capacity needs every configured worker: an
+evidence build, `reuseport_steer cpu`, or any `guarantee enforced` cell
+(its budgets bind on each worker) refuses a partial start with status 1,
+naming the reason (#178). Any other plan serves with fewer workers than
+configured, as long as one serves, and `activate` warns `partial start`
+with both counts. On error, `stage` abandons and joins
 everything it started; a rejection after readiness, such as an unmet steering
 precondition, releases the staged workers before any of them served, and
 the kernel resets a connection that waited on one of their sockets (#176).
@@ -860,13 +863,49 @@ warning, for example ``listen tcp 127.0.0.1:80: `fastopen 16` not applied:
 setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
 (best-effort tuning)``, and the socket serves without it.
 
-What #177 does not change: the partial-start policy for workers that fail to
-start (described under "Shared-nothing workers"; one serving worker
-suffices outside evidence builds and `reuseport_steer cpu`), and what
-staging hides. The kernel still completes TCP handshakes and queues
-datagrams on a staged listener and on the bound stats socket before
-activation; a refused start resets them. A single activation decision and
-the ingress guarantee around it are #178's.
+What #177 does not change: what staging hides. The kernel still completes
+TCP handshakes and queues datagrams on a staged listener and on the bound
+stats socket before activation; a refused start resets them.
+
+### Activation
+
+Once the workers, the stop signals, health and stats are all staged, one
+decision lets them serve (#178). The run ends in one of four ways, each
+said apart:
+
+- **Refused before serving**, status 1: a required facility failed, or a
+  plan relying on fixed capacity lost a worker. `fatal: <reason>` and
+  `start refused before serving`. Nothing was relayed, checked or answered;
+  staged workers and auxiliaries are joined and released, and inherited
+  listeners are closed by this process, never shut down, so their holder
+  keeps serving.
+- **Stopped before serving**, status 0: a stop signal arrived while the
+  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
+- **Serving**: exactly one receipt, `serving: N/M workers running; health
+  checks of K server(s); stats endpoint on http://.../metrics (or no stats
+  endpoint); stop signals read through signalfd ...`, logged before any
+  worker, check or scrape is let go. A signal after it is a normal stop
+  (`shutting down`, drain, status 0).
+- **Failed after serving**, status 1: `fatal: <reason>` and `failed after
+  serving`, for example a worker's unusable ring.
+
+The ingress guarantee is zl4's, not the kernel's. Activation gates what
+zl4 does: before it, no byte is relayed, no check is sent and no scrape is
+answered. It cannot stop the kernel from completing TCP handshakes and
+queueing datagrams on listeners bound while staged: the kernel may do so.
+After the receipt the workers take what waits; that is not a delivery to a
+backend. On a refusal or stop before serving, closing the listeners this
+run bound resets or drops what waits on them; an inherited listener is only
+closed by this process, never shut down, and what waits on it stays with
+its holder.
+
+The decision reads the stop signals once more. If that read cannot be
+verified (a failed poll, an error or hangup flag, ready without data, a
+failed or short read) the start is refused before serving, naming the
+failure (`the activation decision could not verify the stop signals`);
+an interrupted call is asked again. A promise that no client is even accepted before the receipt
+needs an exposure gate outside zl4 (a firewall rule or a load balancer
+that waits for the receipt). zl4 makes no such promise itself.
 
 ---
 
