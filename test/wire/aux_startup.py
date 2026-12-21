@@ -727,27 +727,7 @@ def case_tuning_denied(root):
     return obs, checks
 
 
-def validate(raw, case, label, rc):
-    """The runner's judgement of one driver invocation: exactly one JSON row
-    for `case`, and a passing verdict only with driver status 0. No row, extra
-    output, invalid JSON, another case or a status that contradicts the row
-    is an error row, never a pass."""
-    rc, lines = int(rc), raw.splitlines()
-
-    def bad(why):
-        return dict(case=case, label=label, verdict='error', error=why, driver_rc=rc, lines=len(lines))
-    if len(lines) != 1:
-        return bad(f'{len(lines)} output lines, want exactly 1 row (watchdog, crash or extra output)')
-    try:
-        r = json.loads(lines[0])
-    except ValueError:
-        return bad('invalid JSON row')
-    if not isinstance(r, dict) or r.get('case') != case or r.get('verdict') not in ('pass', 'fail', 'error'):
-        return bad('the row is not this case, or has no verdict')
-    if (r['verdict'] == 'pass') != (rc == 0):
-        r.update(verdict='error', error=f"driver status {rc} contradicts verdict {r['verdict']}")
-    r['driver_rc'] = rc
-    return r
+validate = pw.validate_row  # the runner's judgement of one driver invocation
 
 
 CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
