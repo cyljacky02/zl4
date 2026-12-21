@@ -26,12 +26,31 @@ Contract:
   refusal and its reason once, and no scrape is answered while it lasts.
   Restoring the limit answers the queued scrape and later ones with real
   counters, and the log says accepts work again.
-- client_io_failure: a seccomp filter answers the stats endpoint's request
-  read (`read` of exactly 1024 bytes, which nothing else in a run asks
-  for) with EIO. The run serves and relays exactly; no scrape gets a
-  document; one `[error]` line names the read and EIO however many scrapes
-  fail; the stop is clean. (A static filter cannot lift the fault, so the
-  recovery line is not reached here.)
+- client_io_failure: a seccomp filter, installed before exec, answers the
+  stats endpoint's request read (`read` of exactly 1024 bytes, which
+  nothing else in a run asks for) with EIO. The endpoint could never answer
+  a scrape, so the start is refused (aux_startup.refused: status 1, an
+  `[error]` line naming the stats endpoint, the read and IO, no serving
+  receipt, no relay, no answer to the tagged traffic and scrapes offered),
+  and a retry without the filter serves with real counters.
+- client_io_after: the same read goes to a seccomp user-notification
+  supervisor in this driver, which lets it through until the run has
+  served complete scrapes, then answers it with EIO, then lets it through
+  again. Before: complete scrapes with exact counters. During: no scrape
+  gets a document, relays stay exact, the supervisor faulted the proxy's
+  reads, and one `[error]` line names the read and IO. After: complete
+  scrapes with exact counters and one line saying answers work again. The
+  stop is clean.
+
+- client_io_eof, client_io_eintr: the same read answered with 0 (end of
+  file) or EINTR. The start-up test of a scrape's client I/O must see its
+  own request read back, so each start is refused within the client bound
+  (not hung by the interrupted reads), naming the request bytes read; a
+  retry without the filter serves.
+
+--probe-timeo (internal) installs the timeout-option filter in its own
+process and reports, as JSON, what setsockopt answers: timeouts_refused
+runs it as a plain child, with no Python code between fork and exec.
 
 Every answer counted as a scrape is a complete HTTP/1.x 200 document: a
 Content-Length header, exactly that many body bytes before the server's
@@ -43,8 +62,10 @@ import os
 import re
 import resource
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -217,7 +238,9 @@ def case_port_zero(root):
     return obs, checks
 
 
-def case_timeouts_refused(root):
+def timeo_filter():
+    """A function installing the filter that answers
+    setsockopt(SOL_SOCKET, SO_RCVTIMEO|SO_SNDTIMEO) with EPERM."""
     import ctypes
     import struct
     m = os.uname().machine
@@ -243,27 +266,19 @@ def case_timeouts_refused(root):
     def install():
         if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(fp)) != 0:
             os._exit(98)
+    install.keep = (buf, fp)
+    return install
 
-    # Precondition: the filter refuses exactly these options in a child.
-    r, w = os.pipe()
-    kid = os.fork()
-    if kid == 0:
-        os.close(r)
-        install()
-        s = socket.socket()
-        res = []
-        for opt in (*TIMEO, 2):  # SO_REUSEADDR must still work
-            try:
-                s.setsockopt(SOL_SOCKET, opt, b'\0' * 16 if opt != 2 else b'\1\0\0\0')
-                res.append(0)
-            except OSError as e:
-                res.append(e.errno)
-        os.write(w, json.dumps(res).encode())
-        os._exit(0)
-    os.close(w)
-    os.waitpid(kid, 0)
-    pre = json.loads(os.read(r, 256) or b'[]')
-    os.close(r)
+
+def case_timeouts_refused(root):
+    n = len(TIMEO)
+    install = timeo_filter()
+    # Precondition: the filter refuses exactly these options, installed by
+    # a child in itself.
+    kid = subprocess.run([sys.executable, '-IB', __file__, '--probe-timeo'], capture_output=True, timeout=20)
+    if kid.returncode != 0:
+        raise RuntimeError(f'precondition: --probe-timeo exited {kid.returncode}: {kid.stderr[-200:]!r}')
+    pre = json.loads(kid.stdout or b'[]')
     if pre != [EPERM] * n + [0]:
         raise RuntimeError(f'precondition: the filter answered {pre}')
 
@@ -399,9 +414,29 @@ def case_accept_retry(root):
     return obs, checks
 
 
-def seccomp_read_eio():
+def probe_timeo():
+    timeo_filter()()
+    s = socket.socket()
+    res = []
+    for opt in (*TIMEO, 2):  # SO_REUSEADDR must still work
+        try:
+            s.setsockopt(SOL_SOCKET, opt, b'\0' * 16 if opt != 2 else b'\1\0\0\0')
+            res.append(0)
+        except OSError as e:
+            res.append(e.errno)
+    print(json.dumps(res))
+    return 0
+
+
+SECCOMP_RET_USER_NOTIF, SECCOMP_FILTER_FLAG_NEW_LISTENER = 0x7fc00000, 1 << 3
+NOTIF_RECV, NOTIF_SEND = 0xC0502100, 0xC0182101  # _IOWR('!', 0|1, struct seccomp_notif|_resp)
+USER_NOTIF_FLAG_CONTINUE = 1
+
+
+def seccomp_read_1024(action, listener=None):
     """preexec_fn installing a filter that answers read(fd, buf, 1024) with
-    EIO, and nothing else."""
+    `action` and lets everything else through. With `listener` (a socket),
+    the filter's user-notification descriptor is sent over it."""
     import ctypes
     import struct
     m = os.uname().machine
@@ -411,7 +446,7 @@ def seccomp_read_eio():
     prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
             (ld, 0, 0, 0), (jeq, 0, 3, nr),
             (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, 1024),
-            (ret, 0, 0, 0x00050000 | 5), (ret, 0, 0, 0x7fff0000)]
+            (ret, 0, 0, action), (ret, 0, 0, 0x7fff0000)]
     raw = b''.join(struct.pack('HBBI', *f) for f in prog)
     buf = ctypes.create_string_buffer(raw)
 
@@ -420,39 +455,177 @@ def seccomp_read_eio():
     fp = Fprog(len(prog), ctypes.addressof(buf))
     libc = ctypes.CDLL(None, use_errno=True)
     nr_seccomp = {'aarch64': 277, 'x86_64': 317}[m]
+    flags = SECCOMP_FILTER_FLAG_NEW_LISTENER if listener else 0
 
     def install():
-        if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(fp)) != 0:
+        if libc.prctl(38, 1, 0, 0, 0) != 0:
             os._exit(98)
+        fd = libc.syscall(nr_seccomp, 1, flags, ctypes.byref(fp))
+        if fd < 0:
+            os._exit(98)
+        if listener:
+            socket.send_fds(listener, [b'L'], [fd])
+            os.close(fd)
     install.keep = (buf, fp)
     return install
 
 
+class Supervisor:
+    """Answers the proxy's read(fd, buf, 1024) notifications: lets them
+    through, or answers EIO while `fault` is set. Counts what it did to the
+    proxy's own threads (thread group `pid`) apart from anything else."""
+
+    def __init__(self, sock):
+        self.sock, self.fd, self.pid, self.fault = sock, None, None, False
+        self.counts = dict(continued=0, faulted=0, other=0)
+        self.error = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def tgid(self, tid):
+        try:
+            return int(re.search(r'^Tgid:\s*(\d+)', Path(f'/proc/{tid}/status').read_text(), re.M).group(1))
+        except (OSError, AttributeError):
+            return None
+
+    def run(self):
+        try:
+            self.serve()
+        except BaseException as e:  # a dead supervisor fails the row
+            self.error = f'{type(e).__name__}: {e}'
+            raise
+
+    def serve(self):
+        import fcntl
+        import select
+        import struct
+        # Received at once, so nothing the launch reads waits on a
+        # supervisor that is not there yet.
+        self.sock.settimeout(5)
+        try:
+            _, fds, _, _ = socket.recv_fds(self.sock, 1, 1)
+        except OSError:
+            fds = []
+        if len(fds) != 1:
+            return
+        self.fd = fds[0]
+        poller = select.poll()
+        poller.register(self.fd, select.POLLIN)
+        while not self.done.is_set():
+            if not poller.poll(50):
+                continue
+            req = bytearray(80)
+            try:
+                fcntl.ioctl(self.fd, NOTIF_RECV, req)
+            except OSError:
+                if self.done.is_set():
+                    return
+                continue
+            nid, tid = struct.unpack_from('QI', req)
+            mine = self.pid is not None and self.tgid(tid) == self.pid
+            fault = mine and self.fault
+            key = 'faulted' if fault else 'continued' if mine else 'other'
+            self.counts[key] += 1
+            resp = struct.pack('QqiI', nid, 0, -5 if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
+            try:
+                fcntl.ioctl(self.fd, NOTIF_SEND, resp)
+            except OSError:
+                pass  # the caller was interrupted meanwhile
+
+
 def case_client_io_failure(root):
-    px = launch(root, 'client_io_failure', ax.conf(health=False), preexec_fn=seccomp_read_eio())
-    serving = wait_serving(px)
-    obs = dict(serving=serving)
-    if serving:
-        obs['scrapes'] = [scrape(ax.S)[0] for _ in range(3)]
-        obs['exact'] = relay('client_io_failure')
-        obs['scrapes_after'] = [scrape(ax.S)[0] for _ in range(2)]
-    obs['rc'] = px.stop()
+    obs, checks, _ = ax.refused(root, 'client_io_failure', ax.conf(health=False), ['stats endpoint', 'read', 'IO'],
+                                preexec_fn=seccomp_read_1024(0x00050000 | 5))
+    again = ax.serves(root, 'client_io_failure-retry', ax.conf(health=False))
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def refused_read(root, name, action):
+    obs, checks, _ = ax.refused(root, name, ax.conf(health=False), ['stats endpoint', 'read 0 of', 'request bytes'],
+                                preexec_fn=seccomp_read_1024(action))
+    checks['refused_within_bound'] = obs['seconds'] <= 2 + 2
+    again = ax.serves(root, f'{name}-retry', ax.conf(health=False))
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_client_io_eof(root):
+    return refused_read(root, 'client_io_eof', 0x00050000 | 0)
+
+
+def case_client_io_eintr(root):
+    return refused_read(root, 'client_io_eintr', 0x00050000 | 4)
+
+
+def case_client_io_after(root):
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    sup = Supervisor(parent)
+    try:
+        px = launch(root, 'client_io_after', ax.conf(health=False),
+                    preexec_fn=seccomp_read_1024(SECCOMP_RET_USER_NOTIF, child))
+    finally:
+        child.close()
+    sup.pid = px.pid
+    obs = {}
+    try:
+        serving = wait_serving(px)
+        obs['serving'] = serving
+        if serving:
+            obs['before'] = scraped_delta(ax.S, 'client_io_after-before')
+            obs['passed_before'] = dict(sup.counts)
+            sup.fault = True
+            obs['during_scrapes'] = [scrape(ax.S)[0] for _ in range(3)]
+            obs['during_exact'] = relay('client_io_after-during')
+            obs['during_counts'] = dict(sup.counts)
+            obs['log_during'] = [ln for ln in px.text().splitlines() if 'stats endpoint' in ln][-3:]
+            sup.fault = False
+            obs['after'] = scraped_delta(ax.S, 'client_io_after-after')
+            obs['after_counts'] = dict(sup.counts)
+        obs['rc'] = px.stop()
+    finally:
+        sup.done.set()
+        sup.thread.join(2)
+        obs['supervisor'] = dict(joined=not sup.thread.is_alive(), error=sup.error)
+        parent.close()
+        if sup.fd is not None:
+            os.close(sup.fd)
     log = px.text()
     named = [ln for ln in log.splitlines() if ln.startswith('[error] stats endpoint') and 'read' in ln and '(IO)' in ln]
-    obs.update(errors=pw.errors(log)[-3:], named=named[:3])
-    checks = dict(serves=serving, no_document=obs.get('scrapes') == [None] * 3 and obs.get('scrapes_after') == [None] * 2,
-                  relays_exact=obs.get('exact') == 12, one_named_error=len(named) == 1,
-                  no_other_error=len(pw.errors(log)) == 1, clean_exit=obs['rc'] == 0)
+    again = [ln for ln in log.splitlines() if 'stats endpoint' in ln and 'answering again' in ln]
+    obs.update(errors=pw.errors(log)[-3:], named=named[:3], again=again[:3])
+    b, d, a = (obs.get(k) or {} for k in ('passed_before', 'during_counts', 'after_counts'))
+    checks = dict(supervised=sup.fd is not None and px.pid is not None,
+                  supervisor_joined_alive_throughout=obs['supervisor'] == dict(joined=True, error=None),
+                  serves=obs['serving'],
+                  before_complete_and_exact=obs.get('before', {}).get('accepted_delta') == 12
+                  and obs['before']['exact'] == 12,
+                  supervisor_passed_reads_before=b.get('continued', 0) >= 2 and b.get('faulted') == 0,
+                  no_document_during=obs.get('during_scrapes') == [None] * 3,
+                  relays_exact_during=obs.get('during_exact') == 12,
+                  supervisor_faulted_during=d.get('faulted', 0) >= 3,
+                  named_during=any('read' in ln and '(IO)' in ln for ln in obs.get('log_during', [])),
+                  after_complete_and_exact=obs.get('after', {}).get('accepted_delta') == 12
+                  and obs['after']['exact'] == 12,
+                  supervisor_passed_reads_after=a.get('continued', 0) >= b.get('continued', 0) + 2
+                  and a.get('faulted') == d.get('faulted'),
+                  one_named_error=len(named) == 1, says_answering_again=len(again) == 1,
+                  no_other_error=len(pw.errors(log)) == 1, clean_exit=obs.get('rc') == 0)
     return obs, checks
 
 
 CASES = dict(port_zero=case_port_zero, timeouts_refused=case_timeouts_refused, silent_stop=case_silent_stop,
-             accept_retry=case_accept_retry, client_io_failure=case_client_io_failure)
+             accept_retry=case_accept_retry, client_io_failure=case_client_io_failure,
+             client_io_after=case_client_io_after, client_io_eof=case_client_io_eof,
+             client_io_eintr=case_client_io_eintr)
 
 
 def main():
     if sys.argv[1:] == ['--selftest']:
         return selftest()
+    if sys.argv[1:] == ['--probe-timeo']:
+        return probe_timeo()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
         return 0

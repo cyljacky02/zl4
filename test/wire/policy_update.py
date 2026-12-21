@@ -47,14 +47,18 @@ Cases (one JSON row each):
                           (TCP ended by B, UDP unanswered, never moved to A,
                           nothing counted as moved) while A's cohorts and the
                           unrelated listener keep working; /metrics states
-                          the generation and update outcomes. Every cohort
+                          the generation and update outcomes, and every error
+                          series' change across the outage is accounted for
+                          by direction (`outage_directions`). Every cohort
                           answer comes from the VIP, and each cohort's
-                          ledger reconciles with the peers' receipts: each
-                          UDP payload exactly once at its peer on the
-                          admitted tuple and at no other, the TCP peer got
-                          exactly the stream's bytes, one answer per request
-                          at the client. `--fault vip_spoof|unrecorded` are
-                          its negative controls (OBSERVER_FAULTS).
+                          ledger reconciles with every receipt carrying its
+                          tag, at every peer: each UDP payload exactly once
+                          at its peer on the admitted tuple and at no other,
+                          none past the ledger, exactly one TCP stream with
+                          its bytes, at its peer, one answer per request at
+                          the client. `--fault vip_spoof|unrecorded|
+                          stray_stream|direction_swap` are its negative
+                          controls (OBSERVER_FAULTS).
   held_retirement         #180: a worker keeps borrowing B's generation after
                           the rollback. Needs the labelled test adapter
                           (-Dpolicy-hold-test, the borrow is held while
@@ -82,6 +86,7 @@ withdraws the peer (`outage`).
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import platform
@@ -338,14 +343,18 @@ def served(text):
     return re.search(r'^\[info \] serving: ', text, re.M) is not None
 
 
+CASE_PROXIES = []  # every proxy this case started: run_case stops those still running
+
+
 class Proxy:
     def __init__(self, binary, d, text, tag):
-        self.binary, self.d = binary, d
+        self.binary, self.d, self.tag = binary, d, tag
         self.cfg = d / f'{tag}.conf'
         self.cfg.write_text(text)
         self.log = d / f'{tag}.log'
         self.lf = open(self.log, 'wb')
         self.p = sp.Popen([binary, '-c', str(self.cfg)], stdout=self.lf, stderr=sp.STDOUT)
+        CASE_PROXIES.append(self)
 
     def wait_serving(self, timeout=10):
         end = time.monotonic() + timeout
@@ -370,6 +379,35 @@ class Proxy:
             rc = 'killed'
         self.lf.close()
         return rc
+
+
+def stop_case_proxies(term_s=5.0, kill_s=2.0):
+    """The case's own proxies still running, stopped: SIGTERM, then SIGKILL
+    after `term_s`, each waited for within a bound. Only the children this
+    case started (CASE_PROXIES), by their own handles, never by name. Returns
+    what was done to each, and the pids that outlived even SIGKILL."""
+    done, survivors = [], []
+    for px in CASE_PROXIES:
+        if px.p.poll() is not None:
+            if not px.lf.closed:
+                px.lf.close()
+            continue
+        how = 'SIGTERM'
+        px.p.send_signal(signal.SIGTERM)
+        try:
+            rc = px.p.wait(term_s)
+        except sp.TimeoutExpired:
+            how = 'SIGKILL'
+            px.p.kill()
+            try:
+                rc = px.p.wait(kill_s)
+            except sp.TimeoutExpired:
+                rc = None
+                survivors.append(px.p.pid)
+        if not px.lf.closed:
+            px.lf.close()
+        done.append(dict(tag=px.tag, pid=px.p.pid, stopped_by=how, rc=rc))
+    return done, survivors
 
 
 def update(binary, d, text, sock, tag):
@@ -819,9 +857,50 @@ def case_socket_dir_untrusted(r):
 
 # --- #180: rollback cohorts ------------------------------------------------
 
+class MetricsEvidence(Exception):
+    """A scrape or a snapshot that cannot be taken as the proxy's account:
+    the row is an error, never a pass."""
+
+
+def parse_metrics(raw):
+    """One whole /metrics answer, as {series with labels: value}. Only a
+    complete `HTTP/1.1 200 OK` with exactly one Content-Length that the
+    body matches exactly; each series once, each value a number. Anything
+    else raises MetricsEvidence."""
+    head, sep, body = raw.partition(b'\r\n\r\n')
+    if not sep:
+        raise MetricsEvidence(f'no end of head in {len(raw)} bytes')
+    lines = head.decode('ascii').split('\r\n')
+    if lines[0] != 'HTTP/1.1 200 OK':
+        raise MetricsEvidence(f'status {lines[0]!r}')
+    lengths = [v.strip() for k, _, v in (h.partition(':') for h in lines[1:]) if k.strip().lower() == 'content-length']
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise MetricsEvidence(f'Content-Length {lengths!r}')
+    if int(lengths[0]) != len(body):
+        raise MetricsEvidence(f'Content-Length {lengths[0]}, body {len(body)} bytes')
+    out = {}
+    for line in body.decode('utf-8').split('\n'):
+        if not line or line.startswith('#'):
+            continue
+        k, sp_, v = line.rpartition(' ')
+        if not sp_ or not k:
+            raise MetricsEvidence(f'line {line[:80]!r}')
+        if k in out:
+            raise MetricsEvidence(f'series {k} twice')
+        try:
+            finite = math.isfinite(float(v))
+        except ValueError:
+            finite = False
+        if not finite:
+            raise MetricsEvidence(f'series {k} value {v!r}')
+        out[k] = v
+    return out
+
+
 def metrics():
     """/metrics as {series with labels: value}; the proxy's own account,
-    compared with the peers' receipts, never a substitute for them."""
+    compared with the peers' receipts, never a substitute for them. The
+    whole answer, to the proxy's close, verified by `parse_metrics`."""
     c = socket.create_connection((H, STATS), 2)
     c.settimeout(3)
     c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
@@ -832,17 +911,91 @@ def metrics():
             break
         buf += d
     c.close()
-    out = {}
-    for line in buf.decode(errors='replace').split('\r\n\r\n', 1)[-1].splitlines():
-        if line and not line.startswith('#'):
-            k, _, v = line.rpartition(' ')
-            out[k] = v
-    return out
+    return parse_metrics(buf)
 
 
 def policy_metrics():
     m = metrics()
     return {k: v for k, v in m.items() if k.startswith('zl4_policy') or k == 'zl4_udp_sessions_moved'}
+
+
+ERROR_SERIES = re.compile(r'error|fail|refus|reset|drop|reject')
+
+
+def error_counters():
+    """Every /metrics series that counts an error, a failure, a refusal, a
+    reset, a drop or a rejection, as integers. Not the kernel drop samples:
+    they count readings taken (each flow's close takes one), not drops; the
+    drops they observed and the sampling errors are kept."""
+    out = {}
+    for k, v in metrics().items():
+        if ERROR_SERIES.search(k.split('{', 1)[0]) and not k.startswith('zl4_udp_kernel_drop_samples'):
+            if not v.isdigit():
+                raise MetricsEvidence(f'counter {k} value {v!r}')
+            out[k] = int(v)
+    return out
+
+
+RECV_REFUSED = 'zl4_udp_receive_errors{direction="%s",reason="refused"}'
+SEND_SOCKET = 'zl4_udp_failed{direction="%s",reason="socket"}'
+# The series the outage account reads: absent from a snapshot, there is no
+# account, not a zero.
+OUTAGE_SERIES = tuple(s % d for s in (RECV_REFUSED, SEND_SOCKET) for d in ('down', 'up')) + ('zl4_io_errors', 'zl4_peer_resets')
+
+
+# The one series zl4 publishes only once a direction's kernel drops have
+# been sampled (metrics.zig emitUdpWork): absent means not yet observed.
+LATE_SERIES = 'zl4_udp_kernel_drops_observed{'
+
+
+def counter_deltas(before, after):
+    """Each counter's change between two snapshots of the same series, every
+    OUTAGE_SERIES among them. A series in one snapshot only, a mandatory
+    one missing, a value that is not a non-negative integer, or a counter
+    that went backwards (reset) raises MetricsEvidence. The exception is a
+    LATE_SERIES that first appears after, and then only reading 0: its
+    first sample saw no drop. Appearing with drops, it raises too."""
+    late = {k for k in set(after) - set(before) if k.startswith(LATE_SERIES) and after[k] == 0}
+    if set(before) != set(after) - late:
+        raise MetricsEvidence(f'series only before {sorted(set(before) - set(after))}, only after {sorted(set(after) - set(before))}')
+    after = {k: v for k, v in after.items() if k not in late}
+    missing = [k for k in OUTAGE_SERIES if k not in before]
+    if missing:
+        raise MetricsEvidence(f'mandatory series missing {missing}')
+    bad = {k: (before[k], after[k]) for k in before
+           if not all(type(v) is int and v >= 0 for v in (before[k], after[k])) or after[k] < before[k]}
+    if bad:
+        raise MetricsEvidence(f'negative, non-integer or reset counters {bad}')
+    return {k: after[k] - before[k] for k in before}
+
+
+def outage_directions(r, before, after, flows, lost_sends):
+    """B's outage in the proxy's own account, by direction. The documented
+    outcome: the port-unreachable reaches each B flow's return receive
+    (direction down, reason refused), which ends that flow, once per flow.
+    A refusal the kernel reports to a send instead (direction up, reason
+    socket, also an io error) fails that one datagram and keeps the flow;
+    the client then sees it unanswered, so there are at most as many as the
+    retries that timed out. Nothing else moves: no reply to a client fails
+    (direction down sends), no other receive error in either direction, no
+    flow or move refused, no connect failed. A TCP stream B resets may count
+    once as a peer reset. Observer fault `direction_swap` expects the
+    directions the other way round. Snapshots that cannot be compared
+    (`counter_deltas`) make the row an error."""
+    down, up = ('up', 'down') if r.fault == 'direction_swap' else ('down', 'up')
+    delta = counter_deltas(before, after)
+    moved = {k: v for k, v in delta.items() if v}
+    send_refused = delta[SEND_SOCKET % up]
+    explained = {RECV_REFUSED % down, SEND_SOCKET % up, 'zl4_io_errors', 'zl4_peer_resets'}
+    r.check('b_outage.receive_refused_once_per_b_flow', delta[RECV_REFUSED % down] == flows,
+            want=flows, series=RECV_REFUSED % down, deltas=moved)
+    r.check('b_outage.send_refusals_only_as_lost_datagrams', send_refused <= lost_sends
+            and delta['zl4_io_errors'] == send_refused,
+            send_refused=send_refused, lost_sends=lost_sends, io_errors=delta['zl4_io_errors'])
+    r.check('b_outage.tcp_reset_at_most_once', delta['zl4_peer_resets'] <= 1, peer_resets=delta['zl4_peer_resets'])
+    r.check('b_outage.no_other_error_moved', not {k: v for k, v in moved.items() if k not in explained},
+            unexplained={k: v for k, v in moved.items() if k not in explained})
+    r.checks['metrics.b_outage_deltas'] = dict(ok=True, deltas=moved)
 
 
 class Cohort:
@@ -924,9 +1077,16 @@ class Cohort:
             if on_tuple != 1 or sum(at.values()) != 1:
                 bad.append(dict(payload=payload.decode(errors='replace'), on_admitted_tuple=on_tuple, at={n: c for n, c in at.items() if c}))
         self.r.check(f'{self.tag}.{when}.udp_each_payload_once_at_peer', not bad, peer=self.udp_want, payloads=len(self.sent), bad=bad[:8])
-        mark = f'{self.tag}-admit'.encode()
+        # Every receipt that carries this cohort's tag, at any peer, whatever
+        # its prefix: a datagram past the ledger, or a stream holding only
+        # continuation bytes, is the cohort's too.
+        tag = f'{self.tag}-'.encode()
+        ledger = {payload for _, payload in self.sent}
+        unledgered = [[n, d[:80].decode(errors='replace')] for n, peer in udp_peers.items()
+                      for _, d in list(peer.receipts) if tag in d and d not in ledger]
+        self.r.check(f'{self.tag}.{when}.udp_no_tagged_payload_past_ledger', not unledgered, unledgered=unledgered[:8])
         mine = [(n, bytes(s)) for n, peer in self.r.peers.items() if isinstance(peer, TcpBackend)
-                for s in list(peer.streams) if bytes(s).startswith(mark)]
+                for s in list(peer.streams) if tag in bytes(s)]
         self.r.check(f'{self.tag}.{when}.tcp_stream_exact_at_peer',
                      len(mine) == 1 and mine[0][0] == self.tcp_want and mine[0][1] == bytes(self.tsent),
                      peer=self.tcp_want, sent_bytes=len(self.tsent), streams=[[n, len(b)] for n, b in mine])
@@ -1003,6 +1163,8 @@ def rollback(r, tag, workers=2):
 
 def case_rollback_cohorts(r):
     px, old, newb = rollback_setup(r)
+    if r.fault == 'driver_error':
+        raise MetricsEvidence('controlled driver error (observer fault driver_error), with the proxy serving')
     rollback(r, 'rollback')
     post = Cohort(r, 'post_a', (5021, 5022, 5023), 's1', 'b1')
     for c in (old, newb, post):
@@ -1012,6 +1174,13 @@ def case_rollback_cohorts(r):
         # a second time and its stream carries bytes, both past the ledger.
         udp_ask(old.udp[5001], U, b'old_a-after_rollback-5001')
         tcp_ask(old.tcp, b'old_a-unrecorded')
+    if r.fault == 'stray_stream':
+        # Observer fault: a second stream, continuation bytes only (no
+        # admission prefix), from the driver's own client straight to s2,
+        # the peer old_a's stream must never reach.
+        stray = socket.create_connection((H, S2), 2)
+        tcp_ask(stray, b'old_a-under_b')
+        stray.close()
     unrelated(r, 'after_rollback')
     r.new_keys('after_rollback', 's1', 'b1', base=6100)
     pm = policy_metrics()
@@ -1027,8 +1196,12 @@ def case_rollback_cohorts(r):
     # B goes away after the rollback.
     def sessions():
         m = metrics()
-        return {k: int(m.get(f'zl4_udp_sessions_{k}', '-1')) for k in ('opened', 'active', 'moved')}
+        want = {k: f'zl4_udp_sessions_{k}' for k in ('opened', 'active', 'moved')}
+        if not all(m.get(s, '').isdigit() for s in want.values()):
+            raise MetricsEvidence(f'session series {[[s, m.get(s)] for s in want.values()]}')
+        return {k: int(m[s]) for k, s in want.items()}
     s0 = sessions()
+    e0 = error_counters()
     n_b1 = len(r.peers['b1'].receipts)
     peer_empty_datagram(r, 'b2', 'before_outage')
     r.peers['s2'].outage()
@@ -1101,7 +1274,8 @@ def case_rollback_cohorts(r):
     r.new_keys('during_b_outage', 's1', 'b1', base=6200)
     pm = policy_metrics()
     r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
-    r.checks['metrics.b_outage_snapshot'] = dict(ok=True, metrics={k: v for k, v in metrics().items() if 'refused' in k or 'receive_error' in k or 'fail' in k})
+    outage_directions(r, e0, error_counters(), flows=len(newb.udp),
+                      lost_sends=sum(t.count('timeout') for t in tries.values()))
     for c in (old, post):
         c.reconcile('end')
         c.eofs()
@@ -1298,8 +1472,10 @@ def case_rollback_late(r):
 
 
 # Controlled faults, each proving that a check can go RED. Observer faults
-# perturb only the driver's own clients and ledger, never the proxy or the
-# peers' receipts: a faulted row must fail, and fail on the checks named.
+# perturb only the driver's own clients, ledger and expectations, never the
+# proxy, and never edit a peer's receipts (a driver client may add one by
+# talking to a peer itself): a faulted row must fail, and fail on the checks
+# named.
 # Runner faults misreport the driver's own status or output: the runner must
 # turn the row into an error. None changes the binary under test.
 OBSERVER_FAULTS = {
@@ -1307,6 +1483,13 @@ OBSERVER_FAULTS = {
                   'during_b_outage exchange: post_a.during_b_outage.udp_from_vip and post_a.end.udp_one_answer_each'),
     'unrecorded': ('rollback_cohorts', 'old_a sends one payload to b1 again and stream bytes past its ledger: '
                    'old_a.end.udp_each_payload_once_at_peer and old_a.end.tcp_stream_exact_at_peer'),
+    'stray_stream': ('rollback_cohorts', "a stream carrying only old_a's continuation bytes reaches s2 from the "
+                     "driver's own client, beside old_a's real stream at s1: old_a.end.tcp_stream_exact_at_peer"),
+    'direction_swap': ('rollback_cohorts', "the driver expects B's outage refusals in the opposite directions "
+                       '(receive refusals up, send failures down): b_outage.receive_refused_once_per_b_flow '
+                       'and b_outage.no_other_error_moved'),
+    'driver_error': ('rollback_cohorts', 'the driver raises MetricsEvidence while its proxy serves two cohorts: '
+                     'an error row naming it, the proxy stopped by the case cleanup, none left running'),
     'peer_thread_error': ('rollback_late', "after the case, c1's receive is ended without a withdrawal, so its "
                           'thread raises: an error row naming the observer thread, whatever the checks say'),
 }
@@ -1316,12 +1499,96 @@ RUNNER_FAULTS = {
 }
 
 
+def selftest():
+    """Offline checks of the evidence rules (no proxy, no network): every
+    malformed /metrics answer is refused, and outage snapshots that cannot
+    be compared raise instead of reading as zero. Prints 'ok <name>' or
+    'FAIL <name>'; status 1 on any FAIL."""
+    results = []
+
+    def expect(name, refused, f):
+        try:
+            got = f()
+            ok, seen = not refused, got
+        except MetricsEvidence as e:
+            ok, seen = refused, str(e)
+        results.append(ok)
+        print('ok' if ok else 'FAIL', name, '' if ok else repr(seen)[:200])
+
+    body = b'# HELP x\nzl4_io_errors 0\nzl4_peer_resets 1\n'
+
+    def http(b, head=b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n', length=None):
+        n = len(b) if length is None else length
+        return head + b'Content-Length: %d\r\n\r\n' % n + b
+
+    expect('scrape.valid', False, lambda: parse_metrics(http(body)))
+    expect('scrape.truncated_body', True, lambda: parse_metrics(http(body)[:-3]))
+    expect('scrape.longer_body', True, lambda: parse_metrics(http(body) + b'zl4_x 1\n'))
+    expect('scrape.status_500', True, lambda: parse_metrics(http(body, head=b'HTTP/1.1 500 Internal Server Error\r\n')))
+    expect('scrape.http_1_0', True, lambda: parse_metrics(http(body, head=b'HTTP/1.0 200 OK\r\n')))
+    expect('scrape.no_content_length', True, lambda: parse_metrics(b'HTTP/1.1 200 OK\r\n\r\n' + body))
+    expect('scrape.two_content_lengths', True,
+           lambda: parse_metrics(http(body, head=b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n' % len(body))))
+    expect('scrape.content_length_not_digits', True,
+           lambda: parse_metrics(b'HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n' + body))
+    expect('scrape.no_head_end', True, lambda: parse_metrics(body))
+    expect('scrape.duplicate_series', True, lambda: parse_metrics(http(body + b'zl4_peer_resets 2\n')))
+    expect('scrape.line_without_value', True, lambda: parse_metrics(http(body + b'zl4_alone\n')))
+    expect('scrape.not_a_number', True, lambda: parse_metrics(http(body + b'zl4_y x\n')))
+    for v in (b'NaN', b'nan', b'+Inf', b'inf', b'-Inf', b'1e999'):
+        expect(f'scrape.non_finite_{v.decode()}', True, lambda v=v: parse_metrics(http(body + b'zl4_y ' + v + b'\n')))
+    expect('scrape.inf_label_is_not_a_value', False,
+           lambda: parse_metrics(http(body + b'zl4_b_bucket{le="+Inf"} 2\n')))
+
+    full = dict.fromkeys(OUTAGE_SERIES, 0)
+    after = dict(full, **{RECV_REFUSED % 'down': 3})
+    late = 'zl4_udp_kernel_drops_observed{direction="up"}'
+    expect('counters.complete', False, lambda: counter_deltas(full, after))
+    for k in OUTAGE_SERIES:
+        expect(f'counters.missing_both.{k}', True,
+               lambda k=k: counter_deltas({x: v for x, v in full.items() if x != k}, {x: v for x, v in after.items() if x != k}))
+    expect('counters.vanished_after', True, lambda: counter_deltas(full, {k: v for k, v in after.items() if k != 'zl4_peer_resets'}))
+    expect('counters.appeared_after', True, lambda: counter_deltas(full, dict(after, **{'zl4_udp_flows_refused{reason="socket"}': 0})))
+    expect('counters.reset', True, lambda: counter_deltas(dict(full, zl4_peer_resets=5), dict(after, zl4_peer_resets=4)))
+    expect('counters.negative', True, lambda: counter_deltas(dict(full, zl4_io_errors=-1), dict(after, zl4_io_errors=-1)))
+    expect('counters.not_integer', True, lambda: counter_deltas(dict(full, zl4_io_errors=1.5), dict(after, zl4_io_errors=2)))
+    expect('counters.non_finite', True, lambda: counter_deltas(dict(full, zl4_io_errors=float('inf')), dict(after, zl4_io_errors=float('inf'))))
+    expect('counters.late_drops_series_zero', False, lambda: counter_deltas(full, dict(after, **{late: 0})))
+    expect('counters.late_drops_series_nonzero', True, lambda: counter_deltas(full, dict(after, **{late: 2})))
+    expect('counters.late_drops_series_before_only', True, lambda: counter_deltas(dict(full, **{late: 0}), after))
+
+    class Stub:
+        fault = None
+
+        def __init__(self):
+            self.checks = {}
+
+        def check(self, name, ok, **seen):
+            self.checks[name] = dict(ok=bool(ok), **seen)
+
+    def directions(before, aft):
+        s = Stub()
+        outage_directions(s, before, aft, flows=3, lost_sends=0)
+        failed = [k for k, v in s.checks.items() if not v['ok']]
+        if failed:
+            raise MetricsEvidence(f'checks failed {failed}')
+        return s.checks
+
+    expect('outage.complete_passes', False, lambda: directions(full, after))
+    expect('outage.missing_send_and_io_errors', True,
+           lambda: directions({k: v for k, v in full.items() if 'failed' not in k and k != 'zl4_io_errors'},
+                              {k: v for k, v in after.items() if 'failed' not in k and k != 'zl4_io_errors'}))
+    expect('outage.unexplained_send_refusal', True, lambda: directions(full, dict(after, **{SEND_SOCKET % 'up': 1})))
+    return 0 if all(results) else 1
+
+
 def run_case(binary, case, fault=None):
     version = sp.run([binary, '-V'], capture_output=True, timeout=10).stdout.decode(errors='replace').strip()
     row = dict(case=case, kernel=platform.release(), machine=platform.machine(), binary_version=version,
                role='labelled test adapter (-Dpolicy-hold-test), not a release build' if '-Dpolicy-hold-test' in version else 'unmodified binary',
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                netns=os.readlink('/proc/self/ns/net'), uid=os.getuid())
+    CASE_PROXIES.clear()
     try:
         require(os.getuid() != 0, 'not root')
         require(os.environ.get('ISOLATED_NET') == row['netns'], 'in the launcher netns')
@@ -1349,6 +1616,13 @@ def run_case(binary, case, fault=None):
         row.update(verdict='error', error=f'precondition: {e}')
     except Exception as e:  # a crash is an error row, never a pass
         row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+    finally:
+        # A case that ended early (an error, a failed precondition) may leave
+        # its proxies running: stop them, keeping the row's own error.
+        stopped, survivors = stop_case_proxies()
+        row['cleanup'] = dict(stopped=stopped, survivors=survivors)
+        if survivors and row.get('verdict') != 'error':
+            row.update(verdict='error', error=f'proxies outlived SIGKILL: {survivors}')
     # Fail closed: an observer (peer, check target, helper) thread that died
     # of an exception makes the row an error, whatever its checks say.
     row['observer_errors'] = list(OBSERVER_ERRORS)
@@ -1364,6 +1638,7 @@ def main():
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--selftest', action='store_true', help='offline checks of the /metrics evidence rules')
     ap.add_argument('--fault', choices=sorted(OBSERVER_FAULTS) + sorted(RUNNER_FAULTS))
     ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
                     help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
@@ -1371,6 +1646,8 @@ def main():
     if a.validate:
         print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
         return 0
+    if a.selftest:
+        return selftest()
     if a.list:
         print('\n'.join(CASES))
         return 0
