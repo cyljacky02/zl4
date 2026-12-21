@@ -70,18 +70,18 @@ pub const Workers = struct {
         gate: *const std.atomic.Value(Gate),
     };
 
-    /// The partial-start policy, unchanged by staging (#151 is open): a run
-    /// may serve with fewer workers than configured, as long as one serves,
-    /// except in an evidence build, which needs every worker, and under
-    /// `reuseport_steer cpu`, which needs every worker that bound a socket.
-    /// Where it applies, `activate` says so, with the configured count.
-    pub const partial_start_permitted = !wrk.evidence_enabled;
+    // The partial-start policy: a run may serve with fewer workers than
+    // configured, as long as one serves, unless its plan relies on fixed
+    // capacity (`plan.membership`: an evidence build, `reuseport_steer cpu`
+    // or an enforced cell), which needs every configured worker (#178).
+    // Where a partial start applies, `activate` says so, with the
+    // configured count.
 
     /// Every kernel feature the configuration needs must already be checked
     /// (`kernel.check`, ADR-0027), the fd table presized when configured
     /// (ADR-0022) and signals blocked, all before any thread exists. Success
     /// means every started worker has crossed the readiness barrier, the run
-    /// meets what it needs of its workers (`partial_start_permitted`) and
+    /// meets what it needs of its workers (`plan.membership`) and
     /// configured steering is attached, and that no worker serves yet: each
     /// initialized one waits, staged, for `activate`, while the kernel queues
     /// whatever arrives on its sockets. On error nothing has served: every
@@ -114,15 +114,20 @@ pub const Workers = struct {
 
     /// Let the staged workers serve: each arms its listeners, and takes what
     /// the kernel queued while it waited. Once, after `stage` succeeded and
-    /// before `stopAndJoin`. Says how many of the configured workers serve.
+    /// before `stopAndJoin`. Warns of a partial start; the run's one serving
+    /// receipt, which counts `serving` against the configured, is main's.
     pub fn activate(self: *Workers) void {
         std.debug.assert(!self.joined);
-        self.gate.store(.active, .release);
-        for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
         const configured = self.shared.cfg.workers;
         if (self.staged < configured)
-            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); a partial start is permitted outside evidence builds, so the rest are not replaced", .{ self.staged, configured, self.started });
-        sys.info("{d}/{d} workers running", .{ self.staged, configured });
+            sys.warn("partial start: {d} of {d} configured workers serve ({d} started); this plan relies on no fixed capacity, so a partial start is permitted and the rest are not replaced", .{ self.staged, configured, self.started });
+        self.gate.store(.active, .release);
+        for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
+    }
+
+    /// Workers that initialized: staged until `activate`, serving after it.
+    pub fn serving(self: *const Workers) usize {
+        return self.staged;
     }
 
     fn launch(self: *Workers) !void {
@@ -195,9 +200,15 @@ pub const Workers = struct {
             sys.sleepMs(1);
         }
         self.staged = live;
-        if (live == 0 or (!partial_start_permitted and live != nworkers)) {
-            if (live > 0) sys.err("{d} of {d} configured workers initialized, and this build refuses a partial start", .{ live, nworkers });
-            return error.NoWorkers;
+        if (live == 0) return error.NoWorkers;
+        // A plan that relies on fixed capacity needs every configured
+        // worker (#178): a worker whose thread was refused, or whose `init`
+        // failed, refuses the start before anything serves.
+        const needs = plan.membership(cfg, wrk.evidence_enabled);
+        if (needs != .partial_permitted and live != nworkers) {
+            var why: [192]u8 = undefined;
+            sys.err("{d} of {d} configured workers initialized ({d} started), and this plan needs every worker it configured: {s}; a partial start is refused", .{ live, nworkers, self.started, needs.describe(&why) });
+            return error.PartialStartRefused;
         }
 
         // Only meaningful when the workers are actually on cores 0..live-1;
@@ -1000,9 +1011,43 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     try sys.posix.setrlimit(.NOFILE, original);
     var output: [2048]u8 = undefined;
     if (wrk.evidence_enabled) {
-        _ = try logs.read(&output);
-        // Evidence builds refuse a partial start outright.
-        try std.testing.expectError(error.NoWorkers, result);
+        const text = try logs.read(&output);
+        // Under this limit an evidence build's init opens more descriptors
+        // than are left, so at least one worker fails it. Which outcome
+        // follows is a race between the two threads, not a policy: a worker
+        // that fails closes what its init opened, and the other may then
+        // open its ring in the room just freed (observed: the failed worker
+        // closes fd 10, the survivor's io_uring_setup returns 10). Either way
+        // the start is refused before anything serves, and the refusal must
+        // match what actually staged: no worker initialized (NoWorkers), or
+        // one of two did and `plan.membership` refused the partial start.
+        // Success, or any other error, fails.
+        try std.testing.expect(std.mem.find(u8, text, "failed to start") == null);
+        try std.testing.expect(std.mem.find(u8, text, "thread spawn failed") == null);
+        var failed: usize = 0;
+        if (std.mem.find(u8, text, "[error] worker 0: ") != null) failed += 1;
+        if (std.mem.find(u8, text, "[error] worker 1: ") != null) failed += 1;
+        const refused_partial = "1 of 2 configured workers initialized (2 started), and this plan needs every worker it configured";
+        const released_staged = "start refused before serving: 1 staged worker(s) released their sockets";
+        if (result) |owned| {
+            _ = owned.finish();
+            return error.TestUnexpectedStart;
+        } else |e| switch (e) {
+            error.NoWorkers => {
+                try std.testing.expectEqual(@as(usize, 2), failed);
+                try std.testing.expect(std.mem.find(u8, text, "configured workers initialized") == null);
+                try std.testing.expect(std.mem.find(u8, text, "start refused before serving") == null);
+            },
+            error.PartialStartRefused => {
+                try std.testing.expectEqual(@as(usize, 1), failed);
+                try std.testing.expect(std.mem.find(u8, text, refused_partial) != null);
+                try std.testing.expect(std.mem.find(u8, text, released_staged) != null);
+            },
+            else => return e,
+        }
+        // Never activated: no partial-start warning, and no worker looped.
+        try std.testing.expect(std.mem.find(u8, text, "partial start:") == null);
+        for (fixture.shared.stats) |*stats| try std.testing.expectEqual(@as(u64, 0), stats.loop_iterations.get());
     } else {
         const owned = try result;
         var finished = false;
@@ -1012,7 +1057,7 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
         owned.activate();
         const text = try logs.read(&output);
         // Counted against the configured workers, and said to be partial.
-        try std.testing.expect(std.mem.find(u8, text, "1/2 workers running") != null);
+        try std.testing.expectEqual(@as(usize, 1), owned.serving());
         try std.testing.expect(std.mem.find(u8, text, "partial start: 1 of 2 configured workers serve (2 started)") != null);
         // The running worker's eventfd, socket and ring, and the failed
         // worker's eventfd, which stopAndJoin still posts to. The failed

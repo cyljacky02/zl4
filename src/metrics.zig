@@ -475,7 +475,7 @@ pub const Registry = struct {
     /// sample at most 181 (64 bytes each for listener and cell). Budget
     /// series: 21 per cell and 6 per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
         n += (self.cell_names.len * (9 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
@@ -500,6 +500,8 @@ const HEALTH_BYTES_PER_SERVER = 2048;
 const HEALTH_BYTES_PER_LISTENER = 1024;
 /// Eleven series of at most ~150 bytes each (a 64-byte cell name).
 const CONTROL_BYTES_PER_POOL = 2048;
+/// The routing policy's nine series and three TYPE lines (#180), fixed.
+const POLICY_BYTES = 1024;
 
 const Field = struct {
     name: []const u8,
@@ -780,6 +782,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
     n += renderControl(reg, buf[n..]) orelse return buf[0..n];
+    n += renderPolicy(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -947,6 +950,34 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
     return out.buffer.n;
 }
 
+/// The run's routing policy for new assignments (#179, #180), one set for the
+/// whole plan, so a fixed number of series:
+///
+///   zl4_policy_generation   the generation new assignments use
+///   zl4_policy_borrowers    generation="active|retiring": workers counted in
+///                           the active slot and in the replaced one; the
+///                           replaced generation is retained only while its
+///                           count is above 0, and an update that needs its
+///                           slot then is refused as busy. Counted between
+///                           two equal reads of the generation; absent, with
+///                           a comment saying so, when that never held
+///   zl4_policy_updates      outcome="applied|unchanged|rejected|busy";
+///                           applied is the generation's own (generation-1)
+///
+/// Generations say nothing about existing flows: they keep their backends.
+fn renderPolicy(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (reg.groups.len == 0) return 0;
+    const p = reg.groups[0].policy orelse return 0;
+    const s = p.stats();
+    if (!out.line("# TYPE zl4_policy_generation gauge\nzl4_policy_generation {d}", .{s.generation})) return null;
+    if (s.borrowers) |b| {
+        if (!out.line("# TYPE zl4_policy_borrowers gauge\nzl4_policy_borrowers{{generation=\"active\"}} {d}\nzl4_policy_borrowers{{generation=\"retiring\"}} {d}", .{ b.active, b.retiring })) return null;
+    } else if (!out.line("# zl4_policy_borrowers unavailable: a publication happened during every count; not attributed to a generation", .{})) return null;
+    if (!out.line("# TYPE zl4_policy_updates counter\nzl4_policy_updates{{outcome=\"applied\"}} {d}\nzl4_policy_updates{{outcome=\"unchanged\"}} {d}\nzl4_policy_updates{{outcome=\"rejected\"}} {d}\nzl4_policy_updates{{outcome=\"busy\"}} {d}", .{ s.applied, s.unchanged, s.rejected, s.busy })) return null;
+    return out.buffer.n;
+}
+
 /// Log every final metric separately so registry growth cannot exceed the
 /// logger's per-message buffer and discard the whole shutdown record (#67).
 pub fn logFinalCounters(reg: *const Registry) void {
@@ -1006,34 +1037,50 @@ pub const Server = struct {
     /// every later scrape and kept the process from exiting after SIGTERM
     /// (#109).
     client_timeout_ms: u32 = 2000,
+    /// The exposition storage `open` mapped when the document outgrows
+    /// `fixed_body` (#181's per-cell series); empty otherwise.
+    mapped: []align(sys.page_size) u8 = &.{},
 
-    /// Binds and listens on `addr`, on the caller's thread, so `main` can
-    /// order it before the control check slots (#171). On failure the
-    /// endpoint is disabled and `fd` stays -1.
-    pub fn bind(self: *Server) void {
-        self.fd = sys.makeListener(self.addr, .{
+    /// Bytes `serve` keeps on its own stack for the document.
+    const fixed_body = 64 * 1024;
+
+    /// Everything the endpoint needs, acquired on the caller's thread before
+    /// anything serves (#177): the listening socket, bound before the
+    /// control check slots (#171), and the storage for the largest document
+    /// `reg` can render. A configured endpoint that cannot have either is a
+    /// refused start, never a run without metrics. On error nothing is held,
+    /// and the log has said which and why.
+    pub fn open(self: *Server) (sys.Error || error{OutOfMemory})!void {
+        var b: [64]u8 = undefined;
+        const want = self.reg.bodyBytes();
+        if (want > fixed_body) {
+            self.mapped = sys.mapAnon(want) catch {
+                sys.err("stats endpoint {s}: no memory for a {d}-byte exposition; not opened", .{ self.addr.str(&b), want });
+                return error.OutOfMemory;
+            };
+        }
+        errdefer self.close();
+        self.fd = try sys.makeListener(self.addr, .{
+            .name = "stats endpoint",
             .stream = true,
             .backlog = 16,
             .reuseport = false,
             .nodelay = true,
-        }) catch {
-            sys.err("stats endpoint disabled: cannot bind", .{});
-            return;
-        };
-        var addr_buf: [64]u8 = undefined;
-        sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+        });
     }
 
+    /// Release what `open` acquired, once nothing serves on it. Repeatable.
     pub fn close(self: *Server) void {
-        if (self.fd < 0) return;
-        sys.closeFd(self.fd);
+        if (self.fd >= 0) sys.closeFd(self.fd);
         self.fd = -1;
+        if (self.mapped.len > 0) sys.unmap(self.mapped);
+        self.mapped = &.{};
     }
 
-    /// Serves the endpoint `bind` opened until `stop` is set, then closes it.
+    /// Serves the endpoint `open` acquired until `stop` is set. The owner
+    /// closes it after joining this thread.
     pub fn run(self: *Server) void {
         if (self.fd < 0) return;
-        defer self.close();
         self.serve();
     }
 
@@ -1049,20 +1096,11 @@ pub const Server = struct {
     /// after a descriptor is free again; the log says once per episode that
     /// accepts are refused and when they work again.
     fn serve(self: *Server) void {
-        var fixed: [64 * 1024]u8 = undefined;
-        var body: []u8 = &fixed;
+        var fixed: [fixed_body]u8 = undefined;
+        // Do not rely on mapAnon's huge-page rounding to hide a short
+        // estimate of the exposition size.
         const want = self.reg.bodyBytes();
-        var mapped: []align(sys.page_size) u8 = &.{};
-        if (want > fixed.len) {
-            mapped = sys.mapAnon(want) catch {
-                sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
-                return;
-            };
-            // Do not rely on mapAnon's huge-page rounding to hide a
-            // short estimate of the exposition size.
-            body = mapped[0..want];
-        }
-        defer if (mapped.len > 0) sys.unmap(mapped);
+        const body: []u8 = if (self.mapped.len > 0) self.mapped[0..@min(want, self.mapped.len)] else &fixed;
         var head: [256]u8 = undefined;
         var pause_ms: u32 = 0;
         var refused: u64 = 0;
@@ -1314,7 +1352,7 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     var stop = std.atomic.Value(bool).init(false);
     var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 100 };
 
-    // A loopback listener on a free port, where `run` would bind `addr`.
+    // A loopback listener on a free port, where `open` would bind `addr`.
     const ok = linux.E.SUCCESS;
     const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     try std.testing.expectEqual(ok, linux.errno(lrc));

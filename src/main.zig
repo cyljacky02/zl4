@@ -18,6 +18,7 @@ const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
+const policy = @import("policy.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -34,6 +35,8 @@ const USAGE =
     \\  -c, --config <path>   configuration file (default: ./zl4.conf)
     \\  -t, --test            check the configuration's run plan and exit; binds nothing
     \\  -w, --workers <n>     override the worker count
+    \\  --update <socket>     submit the -c file as a routing-policy update to a
+    \\                        running zl4's policy_socket; prints its answer
     \\  -v, --verbose         debug logging
     \\  -V, --version         print version and exit
     \\  -h, --help            this message
@@ -46,6 +49,13 @@ else
 
 var g_stop = std.atomic.Value(bool).init(false);
 
+/// Whether this run passed its one activation decision (#178): before it,
+/// a refusal has relayed nothing; after it, a failure ends a run that served.
+var g_served = false;
+
+/// `-w`, applied to a policy update's candidate as to the start (#179).
+var g_workers_override: u32 = 0;
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -56,6 +66,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var verbose = false;
     var workers_override: u32 = 0;
     var evidence_dir: ?[]const u8 = null;
+    var update_socket: ?[]const u8 = null;
+    var workers_given = false;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -75,6 +87,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 sys.err("missing argument to -c", .{});
                 return 2;
             };
+        } else if (eq(a, "--update")) {
+            update_socket = args.next() orelse {
+                sys.err("missing argument to --update", .{});
+                return 2;
+            };
         } else if (eq(a, "--evidence-dir")) {
             if (!wrk.evidence_enabled) {
                 sys.err("--evidence-dir requires a build with -Devidence-events=N", .{});
@@ -86,6 +103,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             };
         } else if (eq(a, "-w") or eq(a, "--workers")) {
             const v = args.next() orelse return 2;
+            workers_given = true;
             workers_override = std.fmt.parseInt(u32, v, 10) catch {
                 sys.err("bad worker count", .{});
                 return 2;
@@ -97,10 +115,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
     }
 
+    // `--update` submits a file to a running zl4; `-t`, `-w` and
+    // `--evidence-dir` are a start's. Together they are refused, in any
+    // order, before anything is read or sent (#179).
+    if (update_socket != null and (test_only or workers_given or evidence_dir != null)) {
+        sys.err("--update submits the -c file to a running zl4 and cannot be combined with -t, -w or --evidence-dir; nothing was submitted. To check a file alone, run -t without --update", .{});
+        return 2;
+    }
+
     const text = readFile(gpa, path) catch {
         sys.err("cannot read configuration '{s}'", .{path});
         return 2;
     };
+    // The running process parses and compiles it; this one only sends it.
+    if (update_socket) |sock| return policy.submit(sock, text);
 
     var cfg = config.parse(gpa, text) catch |e| {
         sys.err("configuration error: {s}", .{@errorName(e)});
@@ -108,8 +136,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     defer cfg.deinit();
     // Command line wins over the file's `log` directive.
+    if (cfg.log_level) |l| sys.level = l;
     if (verbose) sys.level = .debug;
     if (workers_override != 0) cfg.workers = workers_override;
+    g_workers_override = workers_override;
 
     // The same plan for `-t` and for a start: whatever one refuses, the
     // other refuses with the same words, before anything is bound.
@@ -139,6 +169,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     run(gpa, run_plan, evidence_dir, &inherited) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
+        // Two terminal outcomes, said apart (#178).
+        if (g_served)
+            sys.err("failed after serving: the run had passed its activation decision and served; its workers stopped as said above", .{})
+        else
+            sys.info("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; what this run bound or took is released, so the kernel resets or drops what it may have queued on listeners this run bound, while inherited listeners are only closed here, never shut down, and stay with their holder", .{});
         return 1;
     };
     return 0;
@@ -299,6 +334,17 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     const signals = try StopSignals.open();
     defer signals.close();
 
+    // --- policy updates (#179) -------------------------------------------
+    // Opt-in, and then required: bound before anything is staged, read only
+    // by this thread once the run serves.
+    var policy_ctl = try policy.Control.open(gpa, cfg, shared.groups, g_workers_override);
+    defer if (policy_ctl) |*c| c.close();
+    if (upstream.POLICY_HOLD_TEST and cfg.policy_socket.len > 0 and cfg.policy_socket.len + 5 < upstream.policy_hold_path.len) {
+        @memcpy(upstream.policy_hold_path[0..cfg.policy_socket.len], cfg.policy_socket);
+        @memcpy(upstream.policy_hold_path[cfg.policy_socket.len..][0..5], ".hold");
+        sys.warn("test adapter -Dpolicy-hold-test: a worker keeps its policy borrow while {s}.hold exists; not a release build", .{cfg.policy_socket});
+    }
+
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
     // --- control capacity (#171) ---------------------------------------
@@ -309,30 +355,51 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         return e;
     };
     defer held_control.close();
+    // Every allocation the metrics document needs (#181, #182), made before
+    // anything is staged: one that fails refuses the start with nothing to
+    // release but the claims.
     const cells = try listenerCells(gpa, run_plan);
+    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
+    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
+    const registry = metrics.Registry{
+        .workers = stats,
+        .start_ms = sys.nowMs(),
+        .cells = cells,
+        .groups = shared.groups,
+        .budgets = &shared.budgets,
+        .cell_names = cell_names,
+        .control = held_control.pools,
+    };
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
 
+    // --- auxiliaries (#177) -------------------------------------------------
+    // What the configuration asks for besides the workers and the stop
+    // signals is required: the health checker's allocations and the stats
+    // endpoint's socket and storage are had here, before any worker is
+    // staged, or the start is refused, naming which and why. The stats port
+    // is bound before any check slot, with the plan's listeners, so a slot's
+    // bind(0) cannot take it (#171).
+    var aux = Auxiliaries{
+        .checker = .{ .shared = &shared, .control = &held_control },
+        .stats = .{ .reg = &registry, .addr = cfg.stats orelse .{}, .stop = &g_stop },
+        .stop = &g_stop,
+    };
+    // A refusal here returns with the inherited sockets untouched: no worker
+    // has taken a reference yet and nothing here sets an option on them. The
+    // caller's `defer inherited.release()` closes the run's own descriptors,
+    // a close and never a shutdown, so the holder's listeners keep serving.
+    try aux.prepare(cfg);
+
     // Staged, not serving: a start refused here has relayed nothing (#176).
-    // Nothing between here and the shutdown below can fail: the workers and
-    // the auxiliaries borrow this frame until that sequence has joined them.
     const owned_workers = worker_set.Workers.stage(gpa, &shared) catch |e| {
+        aux.abandon();
         inherited.release();
         return e;
     };
-    // The stats endpoint is bound here too, before any slot: the plan's
-    // listeners and stats port go first, so a slot's bind(0) cannot take one
-    // of them. A stats port another socket holds disables the endpoint, as
-    // it always did.
-    var stats_server = metrics.Server{
-        .reg = undefined,
-        .addr = cfg.stats orelse .{},
-        .stop = &g_stop,
-    };
-    if (cfg.stats != null) stats_server.bind();
     // Held from here to the stop: no worker serves yet, so Data has not
     // taken what is free. What cannot be held now is said, and the checker
     // asks for it again.
@@ -346,45 +413,51 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
-    var checker = health.Checker{ .shared = &shared, .control = &held_control };
-    const health_thread = std.Thread.spawn(
-        .{ .stack_size = 256 * 1024 },
-        health.Checker.run,
-        .{&checker},
-    ) catch null;
-
-    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
-    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
-    const registry = metrics.Registry{
-        .workers = stats,
-        .start_ms = sys.nowMs(),
-        .cells = cells,
-        .groups = shared.groups,
-        .budgets = &shared.budgets,
-        .cell_names = cell_names,
-        .control = held_control.pools,
+    // Started gated: they probe and answer nothing until activation. A
+    // thread that cannot be started refuses the start; the staged workers
+    // are then released unserved, on their own threads (#176), and whatever
+    // the auxiliaries had is closed and joined.
+    aux.spawn() catch |e| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        return e;
     };
-    stats_server.reg = &registry;
-    const stats_thread = if (stats_server.fd >= 0)
-        std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch blk: {
-            sys.err("stats endpoint disabled: no thread to serve it", .{});
-            stats_server.close();
-            break :blk null;
-        }
-    else
-        null;
 
-    // --- activation ---------------------------------------------------------
-    // The workers serve from here, and say how many of the configured do.
+    // --- the activation decision (#178) -----------------------------------
+    // Every required facility is staged: workers, signals, health, stats.
+    // One decision lets all of them serve. A stop signal that arrived while
+    // the run was staged is honoured here: the run ends before it serves,
+    // releasing the staged workers and auxiliaries unserved. A signal after
+    // this point stops a serving run, through the drain below.
+    const queued = signals.pending() catch |e| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        return e;
+    };
+    if (queued) |signo| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        sys.info("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. Closing the listening sockets this run bound resets or drops whatever the kernel may have queued on them; an inherited listener is only closed here, never shut down, so what is queued on it stays with its holder", .{signo});
+        return;
+    }
+
+    // Nothing between here and the shutdown below can fail: the workers and
+    // the auxiliaries borrow this frame until that sequence has joined them.
+    // The one serving receipt comes first, then metrics answer, checks begin
+    // and the workers serve. The listeners were bound when the workers were
+    // staged: the kernel has been completing TCP handshakes and queueing
+    // datagrams on them since, and an application gate cannot stop that.
+    g_served = true;
+    serving(&aux, owned_workers, cfg);
+    aux.activate();
     owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
-    _ = signals.wait(&g_stop);
+    _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null);
 
     sys.info("shutting down", .{});
     owned_workers.stopAndJoin();
-    if (health_thread) |h| h.join();
-    if (stats_thread) |s| s.join();
+    aux.join();
     const completion = owned_workers.finish();
 
     metrics.logFinalCounters(&registry);
@@ -397,6 +470,113 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // A drain that could not prove its operations finished retained their
     // memory instead of releasing it: not a clean stop either (#189).
     if (completion.unsettled > 0) return error.WorkerUnsettled;
+}
+
+/// The health checker and the stats endpoint, when the configuration asks
+/// for them (#177). Each one asked for is required: `prepare` acquires what
+/// can fail before any worker is staged, `spawn` starts their threads gated,
+/// and only `activate` lets them probe and answer. A start refused at any
+/// step calls `abandon`, which joins what was started and releases what was
+/// acquired. `self` must not move once `spawn` was called.
+const Auxiliaries = struct {
+    checker: health.Checker,
+    stats: metrics.Server,
+    stop: *const std.atomic.Value(bool),
+    gate: std.atomic.Value(Gate) = .init(.closed),
+    health_thread: ?std.Thread = null,
+    stats_thread: ?std.Thread = null,
+
+    const Gate = enum(u8) { closed, open, abandoned };
+
+    fn prepare(self: *Auxiliaries, cfg: *const config.Config) !void {
+        errdefer self.abandon();
+        const checked = health.Checker.checkedTargets(cfg);
+        if (checked > 0) self.checker.prepare() catch |e| {
+            sys.err("health checker: `health` asks for active checks of {d} server(s), and the checker could not be prepared ({s}), so the start is refused before anything is staged", .{ checked, @errorName(e) });
+            return e;
+        };
+        if (cfg.stats) |addr| {
+            var b: [64]u8 = undefined;
+            self.stats.open() catch |e| {
+                sys.err("stats {s} is configured and its endpoint could not be opened (above), so the start is refused before anything is staged", .{addr.str(&b)});
+                return e;
+            };
+        }
+    }
+
+    fn spawn(self: *Auxiliaries) !void {
+        const cfg = self.checker.shared.cfg;
+        var b: [64]u8 = undefined;
+        if (self.checker.targets.len > 0) {
+            self.health_thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, healthMain, .{self}) catch |e| {
+                sys.err("health checker: its thread could not be started ({s}); `health` asks for active checks of {d} server(s), so the start is refused before anything served", .{ @errorName(e), self.checker.targets.len });
+                return e;
+            };
+        }
+        if (cfg.stats) |addr| {
+            self.stats_thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, statsMain, .{self}) catch |e| {
+                sys.err("stats endpoint {s}: its thread could not be started ({s}); `stats` asks for metrics, so the start is refused before anything served", .{ addr.str(&b), @errorName(e) });
+                return e;
+            };
+        }
+    }
+
+    fn activate(self: *Auxiliaries) void {
+        self.gate.store(.open, .release);
+    }
+
+    /// A start refused: nothing served. Joins and releases. Repeatable.
+    fn abandon(self: *Auxiliaries) void {
+        const held = self.stats.fd >= 0 or self.health_thread != null or self.stats_thread != null;
+        self.gate.store(.abandoned, .release);
+        self.join();
+        if (held) sys.info("start refused: the auxiliaries it had acquired are joined and closed; none served", .{});
+    }
+
+    /// After the stop flag is set or the gate abandoned: join, then release.
+    fn join(self: *Auxiliaries) void {
+        if (self.health_thread) |t| t.join();
+        if (self.stats_thread) |t| t.join();
+        self.health_thread = null;
+        self.stats_thread = null;
+        self.stats.close();
+        self.checker.release();
+    }
+
+    /// True once the gate opens; false when the start is abandoned or the
+    /// run stops first.
+    fn awaitActivation(self: *Auxiliaries) bool {
+        while (true) {
+            switch (self.gate.load(.acquire)) {
+                .open => return true,
+                .abandoned => return false,
+                .closed => if (self.stop.load(.acquire)) return false,
+            }
+            sys.sleepMs(2);
+        }
+    }
+
+    fn healthMain(self: *Auxiliaries) void {
+        if (self.awaitActivation()) self.checker.run();
+    }
+
+    fn statsMain(self: *Auxiliaries) void {
+        if (self.awaitActivation()) self.stats.run();
+    }
+};
+
+/// The run's one serving receipt (#178): what passed the activation
+/// decision, and what the kernel did before it.
+fn serving(aux: *const Auxiliaries, workers: *const worker_set.Workers, cfg: *const config.Config) void {
+    var sb: [96]u8 = undefined;
+    var ab: [64]u8 = undefined;
+    const stats = if (cfg.stats) |addr|
+        std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{addr.str(&ab)}) catch "stats endpoint on"
+    else
+        "no stats endpoint";
+    sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel may have completed TCP handshakes and queued datagrams on them before this line; the workers take those from now on, which is not a delivery. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
+        workers.serving(), cfg.workers, aux.checker.targets.len, stats,
+    });
 }
 
 const Admitted = struct { claims: claim.Claims, nofile: u64 };
@@ -463,14 +643,65 @@ const StopSignals = struct {
         return .{ .fd = fd };
     }
 
+    /// At the activation decision (#178): a stop signal already queued,
+    /// consumed, as its number; null when the descriptor verifiably has
+    /// none. Interrupted calls are asked again. Anything else (a failed
+    /// poll, an error or hangup flag, ready without POLLIN, a failed or
+    /// short read) means the stop signals cannot be verified: named, and
+    /// an error, so the start is refused before serving. Never blocks: the
+    /// read is made only once the poll reported POLLIN.
+    fn pending(self: StopSignals) error{StopSignalsUnverified}!?u32 {
+        var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = while (true) {
+            pfd[0].revents = 0;
+            const r = linux.poll(&pfd, 1, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => break r,
+                .INTR => continue,
+                else => |e| {
+                    sys.err("the activation decision could not verify the stop signals: poll on the signalfd answered {s} (errno {d}), so the start is refused before serving", .{ errnoName(e), @backingInt(e) });
+                    return error.StopSignalsUnverified;
+                },
+            }
+        };
+        if (rc == 0) return null;
+        const bad = linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL;
+        if (pfd[0].revents & bad != 0 or pfd[0].revents & linux.POLL.IN == 0) {
+            sys.err("the activation decision could not verify the stop signals: poll on the signalfd answered {d} with revents 0x{x} (error, hangup or invalid, or ready without POLLIN), so the start is refused before serving", .{ rc, pfd[0].revents });
+            return error.StopSignalsUnverified;
+        }
+        var info: linux.signalfd_siginfo = undefined;
+        const n = while (true) {
+            const r = linux.read(self.fd, std.mem.asBytes(&info), @sizeOf(linux.signalfd_siginfo));
+            switch (linux.errno(r)) {
+                .SUCCESS => break r,
+                .INTR => continue,
+                else => |e| {
+                    sys.err("the activation decision could not verify the stop signals: reading the signalfd answered {s} (errno {d}) after POLLIN, so the start is refused before serving", .{ errnoName(e), @backingInt(e) });
+                    return error.StopSignalsUnverified;
+                },
+            }
+        };
+        if (n != @sizeOf(linux.signalfd_siginfo)) {
+            sys.err("the activation decision could not verify the stop signals: reading the signalfd returned {d} of {d} bytes, so the start is refused before serving", .{ n, @sizeOf(linux.signalfd_siginfo) });
+            return error.StopSignalsUnverified;
+        }
+        return info.signo;
+    }
+
     /// Returns when a stop signal arrives, or when `stop` is set: a worker
     /// whose ring became unusable sets it (worker.zig). The flag is looked at
     /// every 200 ms.
-    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool)) Cause {
+    /// `updates`, when the configuration has a policy socket, is served
+    /// between polls; the signal descriptor is always looked at first.
+    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control) Cause {
         var info: [128]u8 = undefined; // one signalfd_siginfo
         while (!stop.load(.acquire)) {
-            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-            const rc = linux.poll(&pfd, 1, 200);
+            var pfd = [_]linux.pollfd{
+                .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = if (updates) |u| u.fd else -1, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const rc = linux.poll(&pfd, 2, 200);
             switch (linux.errno(rc)) {
                 .SUCCESS => if (rc == 0) continue,
                 .INTR => continue,
@@ -480,6 +711,10 @@ const StopSignals = struct {
                     sys.sleepMs(200);
                     continue;
                 },
+            }
+            if (pfd[0].revents == 0) {
+                if (updates) |u| u.serve();
+                continue;
             }
             // Ready: a stop signal is pending, or the descriptor is broken.
             // Either way the wait is over. Only an interrupted read is
@@ -601,7 +836,7 @@ fn signalOrFlagEndsTheWait() !void {
     for ([_]linux.SIG{ .TERM, .INT, .QUIT }) |sig| {
         // Blocked, it stays pending until the wait reads it.
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(linux.getpid(), sig)));
-        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop));
+        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop, null));
     }
     // No signal now: only the flag, set by another thread as a worker would.
     const setter = try std.Thread.spawn(.{}, struct {
@@ -610,7 +845,7 @@ fn signalOrFlagEndsTheWait() !void {
             flag.store(true, .release);
         }
     }.run, .{&stop});
-    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop));
+    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop, null));
     setter.join();
 }
 
@@ -654,6 +889,7 @@ comptime {
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
     _ = @import("upstream.zig");
+    _ = @import("policy.zig");
     _ = @import("health.zig");
     _ = @import("proxyproto.zig");
     _ = @import("metrics.zig");

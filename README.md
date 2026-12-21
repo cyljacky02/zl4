@@ -285,16 +285,19 @@ The worker lifecycle owner is `Workers` in `src/workers.zig`:
 `Workers.stage` returns after readiness and configured steering with every
 initialized worker staged: its ring and its listening sockets exist, and it
 arms nothing, so nothing it is sent is relayed. Main then starts the
-auxiliary threads and calls `activate`, from which the workers serve and the
-log says `N/M workers running`, N serving of M configured. Each worker
+auxiliary threads and makes the run's one activation decision (#178, see
+"Activation" below), from which the workers serve and the log's single
+serving receipt says `N/M workers running`, N serving of M configured. Each worker
 releases its ring, its memory and its listening sockets on its own thread
 only after a drained event-loop return, an `init` failure, or an abandoned
 stage. A worker whose `init` fails closes its listening sockets before it
 reports the failure, so a partial start serves from staged workers only.
-The partial-start policy is unchanged: outside evidence builds a run serves
-with fewer workers than configured, as long as one serves, and `activate`
-warns `partial start` with both counts; an evidence build, and
-`reuseport_steer cpu`, refuse it. On error, `stage` abandons and joins
+A plan that relies on fixed capacity needs every configured worker: an
+evidence build, `reuseport_steer cpu`, or any `guarantee enforced` cell
+(its budgets bind on each worker) refuses a partial start with status 1,
+naming the reason (#178). Any other plan serves with fewer workers than
+configured, as long as one serves, and `activate` warns `partial start`
+with both counts. On error, `stage` abandons and joins
 everything it started; a rejection after readiness, such as an unmet steering
 precondition, releases the staged workers before any of them served, and
 the kernel resets a connection that waited on one of their sockets (#176).
@@ -568,6 +571,117 @@ backend only remaps that backend's slots. With uniform weights it degenerates
 to picking the largest hash, needing no floating point at all. The table is
 fixed size and rebuilt only when the healthy set changes, so lookups are O(1).
 
+### Routing-policy updates (#179)
+
+Opt-in. With `policy_socket <absolute path>` in the configuration, a running
+zl4 accepts a routing-policy update for **new assignments** without a restart:
+
+```sh
+zl4 -c zl4.conf --update /run/zl4/policy.sock
+```
+
+`--update` sends the whole file named by `-c` as one datagram to the running
+process and prints its answer: `applied generation=N` (exit 0), `unchanged
+generation=N` (exit 0, nothing published), or `rejected generation=N
+reason=...` (exit 1, nothing published). Exit 2 says the outcome is not
+known to have happened: nothing was submitted (no such socket, its queue is
+full: the send never waits), or no answer came within 10 s, which does not
+say whether the update was applied; the running log says. The client
+connects to the socket, so only that socket can answer it. `--update`
+cannot be combined with `-t`, `-w` or `--evidence-dir` (exit 2, nothing
+submitted). `-t` alone checks a file's static validity, the plan; it does
+not ask a running zl4 and does not say whether the file differs from the
+running plan only in what may change live.
+
+What may change live, the supported subset, is a server's `weight` and
+`assign` (`assign=off`: the server takes no new assignments; its existing
+flows and its health checks go on). Everything else is the serving group's
+shape and is rejected, naming the first difference: listeners and their
+addresses, the server list (addresses, `check=` addresses, count and
+order), `balance`, workers, cells, timers, health settings, socket options,
+`stats`, `log` and `policy_socket` itself. Those need a restart, and a
+restart is not hitless: established TCP connections end and UDP clients get
+new upstream sockets. Comments and blank lines are not differences.
+
+What an update does and does not do:
+
+* It is staged in full first: the file is parsed and compiled with the same
+  plan constructor a start uses (`-t` refuses what an update refuses), then
+  compared with the running plan. A file that does not parse, a plan that
+  is refused, an unsupported difference anywhere or an update larger than
+  64 KiB publishes nothing; no listener gets part of a rejected update.
+* An applied update is one generation for the whole plan. The policy has
+  two slots allocated at the start: the update is written into the inactive
+  one in full, then published by a single store, so every listener moves at
+  the same instant, before the answer is sent. A worker copies the active
+  slot when it next assigns and never waits for the writer. The writer never
+  writes a slot a worker is still counted in: if one is (a worker paused
+  mid-copy), the update is retried within a 20 ms retry budget (a budget,
+  not a promised end-to-end time) and then rejected (`generation N still
+  has K borrowers ... submit again once it is released`, K being the count
+  the refusal saw; exit 1, counted as `busy`), nothing published. Once the
+  last borrower settles the slot is reclaimed and the same update applies.
+* A listener the update leaves as it was keeps its selection state (round
+  robin position, hash table). A changed one rebuilds it for new keys.
+* Existing flows keep their backend. An established TCP connection stays on
+  its backend in both directions, and a UDP flow keeps its upstream binding
+  and tuple until it idles out (pinned, as for health). An identical update
+  changes nothing. An update is not a drain, a termination, a migration or
+  a rollback of admitted cohorts: excluding a backend with `assign=off` only
+  stops new assignments to it, and the flows it already has need it to stay
+  up.
+* Rollback (#180) is an update back to the earlier policy, a new
+  generation: A (1) -> B (2) -> A (3). It changes new assignments only.
+  Three cohorts then coexist: flows admitted under A and under the
+  rollback use A's backends, and flows admitted under B keep B's backends
+  in both directions, so B's backends must stay up until those flows end.
+  If a B backend goes away after the rollback, its flows are not
+  recovered or moved: a TCP connection ends as the backend ends it, and a
+  UDP datagram to it is lost; once the backend's port-unreachable is seen
+  the flow ends, and the client's next datagram is a new flow: a new
+  assignment by the current policy, opened as any new flow is. Its
+  upstream socket is new; its source port is whatever the kernel assigns
+  and may or may not differ. The lost datagram is not replayed, and
+  nothing is counted as moved (`zl4_udp_sessions_moved`).
+* At most two generations exist: the active one and the one it replaced,
+  retained only while a worker is still counted in it (a copy in
+  progress). Flows hold their server, never a generation, so long-lived
+  flows and a full cohort neither retain a generation nor block a
+  rollback. `/metrics` states it: `zl4_policy_generation`,
+  `zl4_policy_borrowers{generation="active|retiring"}` (counted between two
+  equal reads of the generation, or left out with a comment saying it
+  could not be attributed) and
+  `zl4_policy_updates{outcome="applied|unchanged|rejected|busy"}`, where
+  applied is the generation's own (generation - 1).
+* The listening sockets, the workers, the claim, the signals and the stop
+  are untouched; SIGHUP keeps its default action (it ends the process).
+* Health and policy are separate. A check result moves only its own
+  server's UP/DOWN state, and the server list cannot change live, so a
+  check issued before an update and settled after it is still about the
+  server it was sent to. It cannot make a server the policy excludes
+  eligible or change another server's eligibility. When every assignable
+  server is DOWN, selection fails open to the assignable servers only.
+* Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
+  per server each) and one copy per worker. No earlier generation is
+  retained. A candidate is parsed on its own pages, returned when it is
+  applied or rejected. Parsing a candidate never changes the process's log
+  level; `log` is applied at the start only.
+
+The socket is created with mode 0600 (set before it is bound, so the path
+is never more open) when the run is staged; its directory must belong to
+the user zl4 runs as, or root, and be writable by nobody else, or the start
+is refused before serving, as it is when the socket cannot be bound. A file already at the path
+refuses the start: zl4 never removes a file it did not create, so remove a
+socket left by a killed run before starting. The run removes its own socket
+when it exits. Anyone who can write to the socket can change routing, so
+that directory is the access control. The main thread reads at
+most four updates between its 200 ms stop-signal polls, signals first.
+There is no network management endpoint; the answer, the log line
+(`policy update: ...`) and `/metrics` (when `stats` is configured) state
+the generation. `-Dpolicy-hold-test` builds a labelled test adapter (named
+by `-V`, never a release) in which a worker keeps its borrow while
+`<policy_socket>.hold` exists, so a test can hold a generation.
+
 ### Health checking
 
 One thread probes every backend, many at once over a single poll set, so a
@@ -830,6 +944,79 @@ zl4 must allow `signalfd4`.
 A worker whose ring becomes unusable stops the whole proxy: the other workers
 drain as for a signal, and the process then exits 1, not 0. Under systemd that
 is `Restart=on-failure` with `RestartPreventExitStatus=2`.
+
+### Required facilities at startup (#177)
+
+What the configuration asks for must work before zl4 serves, or the start is
+refused with status 1 and an `[error]` line that names the facility and the
+errno:
+
+- the stop signals (`signalfd`);
+- `stats`: its socket and the memory for the largest document it can render,
+  had before any worker is staged. A taken, privileged or absent address
+  refuses the start; it is never "stats endpoint disabled";
+- `health`: the checker's memory, had before any worker is staged, and its
+  thread;
+- the stats endpoint's thread;
+- the listening sockets' required options: `SO_REUSEADDR`, `SO_REUSEPORT`,
+  dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs
+  `CAP_NET_ADMIN` or `CAP_NET_RAW` in the network namespace) and wildcard
+  UDP's packet info.
+
+A refusal after the workers are staged releases them unserved (see
+"Shared-nothing workers"), joins the auxiliary threads and closes what they
+had. The auxiliary threads start gated: no probe is sent and no scrape is
+answered before activation, which also logs `stats endpoint on`.
+
+Listener tuning is best-effort: `rcvbuf`, `sndbuf`, `nodelay`,
+`defer_accept`, `fastopen` and `notsent_lowat`. A refused one is one named
+warning, for example ``listen tcp 127.0.0.1:80: `fastopen 16` not applied:
+setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
+(best-effort tuning)``, and the socket serves without it.
+
+What #177 does not change: what staging hides. The kernel still completes
+TCP handshakes and queues datagrams on a staged listener and on the bound
+stats socket before activation; a refused start resets them.
+
+### Activation
+
+Once the workers, the stop signals, health and stats are all staged, one
+decision lets them serve (#178). The run ends in one of four ways, each
+said apart:
+
+- **Refused before serving**, status 1: a required facility failed, or a
+  plan relying on fixed capacity lost a worker. `fatal: <reason>` and
+  `start refused before serving`. Nothing was relayed, checked or answered;
+  staged workers and auxiliaries are joined and released, and inherited
+  listeners are closed by this process, never shut down, so their holder
+  keeps serving.
+- **Stopped before serving**, status 0: a stop signal arrived while the
+  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
+- **Serving**: exactly one receipt, `serving: N/M workers running; health
+  checks of K server(s); stats endpoint on http://.../metrics (or no stats
+  endpoint); stop signals read through signalfd ...`, logged before any
+  worker, check or scrape is let go. A signal after it is a normal stop
+  (`shutting down`, drain, status 0).
+- **Failed after serving**, status 1: `fatal: <reason>` and `failed after
+  serving`, for example a worker's unusable ring.
+
+The ingress guarantee is zl4's, not the kernel's. Activation gates what
+zl4 does: before it, no byte is relayed, no check is sent and no scrape is
+answered. It cannot stop the kernel from completing TCP handshakes and
+queueing datagrams on listeners bound while staged: the kernel may do so.
+After the receipt the workers take what waits; that is not a delivery to a
+backend. On a refusal or stop before serving, closing the listeners this
+run bound resets or drops what waits on them; an inherited listener is only
+closed by this process, never shut down, and what waits on it stays with
+its holder.
+
+The decision reads the stop signals once more. If that read cannot be
+verified (a failed poll, an error or hangup flag, ready without data, a
+failed or short read) the start is refused before serving, naming the
+failure (`the activation decision could not verify the stop signals`);
+an interrupted call is asked again. A promise that no client is even accepted before the receipt
+needs an exposure gate outside zl4 (a firewall rule or a load balancer
+that waits for the receipt). zl4 makes no such promise itself.
 
 ---
 
@@ -1547,7 +1734,8 @@ byte-exact, and the v2 IPv6 header — family byte, 36-byte address block,
 both addresses, destination port — decoded by an independent receiver
 rather than zl4's own encoder. IPv6 UDP, v6 `hash` balancing and PROXY v1's
 v6 form remain unit-tested only. There is no epoll fallback and no runtime
-configuration reload.
+configuration reload beyond the opt-in routing-policy update (server
+`weight` and `assign`, see "Routing-policy updates").
 
 ## License
 

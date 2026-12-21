@@ -1,0 +1,810 @@
+"""Process / Wire acceptance for #177: required facilities work, or the start
+is refused.
+
+One case per invocation, in a fresh loopback-only network namespace, as a
+non-root user with no-new-privs (see aux_startup.sh). Each case prints one
+JSON row: the identity of the binary and the booted kernel, what the peers
+observed, what the log and the OS observed (the proxy under `strace -f`,
+launched, identified and signalled through a pidfd by plan_wire.Proxy), and
+the verdict against the contract below. A failed precondition is an error
+row, never a pass.
+
+Faults are injected from outside the binary: an address no interface has, a
+privileged port, strace's fault injection (`signalfd4` answers EMFILE; the
+k-th `clone` answers EAGAIN), a missing CAP_NET_ADMIN (IP_TRANSPARENT answers
+EPERM) and a seccomp filter that answers `setsockopt(SOL_TCP, TCP_FASTOPEN)`
+with ENOPROTOOPT. The peers are two TCP backends that record tagged requests
+and health probes (connections that carry no bytes), a tagged client and a
+metrics scraper that both keep trying throughout every attempt.
+
+Contract (#177, decisions 2026-12-21):
+- refused (stats_absent, stats_denied, signals_refused, thread_spawn's three
+  refusals, transparent): the proxy exits by itself, nonzero, and one
+  `[error]` line names the facility and the reason. It never logs `workers
+  running` or `stats endpoint on`; the metrics address never answers; no
+  tagged client is answered; neither backend sees a request or a probe.
+  strace shows every thread it created exiting and every inet socket it
+  bound closed before `exit_group`, and both ports are free afterwards.
+  A retry in the same namespace with the fault removed serves.
+- thread_spawn: with one worker, `health on` and `stats`, the fault-free run
+  creates exactly three threads; refusing each `clone` in turn refuses the
+  start, and across the three refusals the worker, the health checker and
+  the stats endpoint are each named exactly once.
+- transparent, positive control: with CAP_NET_ADMIN a listener on 192.0.2.1,
+  which no interface has, binds; that bind succeeds only if IP_TRANSPARENT
+  took effect.
+- valid: `zl4_conns_accepted` rises by exactly the tagged connections made;
+  each backend gets 6 to 14 probes in 1 s at `health_interval 100ms`; every
+  echo is exact and each request reaches exactly one backend; SIGTERM with an
+  idle metrics client and an open relayed stream ends the proxy with status
+  0 within 4.5 s; a replacement can then bind the VIP and the stats port.
+- tuning_denied: the refused best-effort setting is a named deviation: the
+  kernel refusal is in strace, the start serves, and one `[warn ]` line names
+  `fastopen`, the listener and NOPROTOOPT.
+"""
+import argparse
+import ctypes
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan_wire as pw  # noqa: E402  Proxy (pidfd runner), backends, identity
+
+P, S, A, B = 21000, 21090, 22001, 22002
+L4 = '127.0.0.1'
+ABSENT = '192.0.2.1'  # TEST-NET-1: no interface in the namespace has it
+PRIV = 81  # below ip_unprivileged_port_start, which the runner sets to 1024
+TRACE = 'clone,clone3,bind,close,exit,exit_group,signalfd4,setsockopt'
+SOL_TCP, TCP_FASTOPEN, ENOPROTOOPT = 6, 23, 92
+CAP_NET_ADMIN = 12
+PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
+
+
+def conf(stats=f'{L4}:{S}', health=True, listeners=None, extra=(), workers=1):
+    text = f'workers {workers}\naffinity off\nmax_conns 256\nbuffers 64\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 500ms\n'
+    if stats:
+        text += f'stats {stats}\n'
+    for addr in listeners or [f'{L4}:{P}']:
+        text += f'listen tcp {addr} {{\n'
+        if health:
+            text += '  health_interval 100ms\n  health_timeout 80ms\n'
+        text += ''.join(f'  {e}\n' for e in extra)
+        text += f'  server {L4}:{A}\n  server {L4}:{B}\n}}\n'
+    return text
+
+
+def http_get(port, timeout=0.3):
+    """(status, body) of GET /metrics, or (None, error name)."""
+    try:
+        with socket.create_connection((L4, port), timeout=timeout) as c:
+            c.settimeout(2)
+            c.sendall(b'GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n')
+            data = b''
+            while True:
+                got = c.recv(65536)
+                if not got:
+                    break
+                data += got
+        head, _, body = data.partition(b'\r\n\r\n')
+        m = re.match(rb'HTTP/1\.[01] (\d+)', head)
+        return (int(m.group(1)) if m else None), body.decode(errors='replace')
+    except OSError as e:
+        return None, type(e).__name__
+
+
+def metric(body, name):
+    return sum(float(m.group(1)) for m in re.finditer(rf'^{name}(?:{{[^}}]*}})? (\S+)$', body, re.M))
+
+
+class Watch:
+    """Throughout an attempt: a tagged TCP client and a metrics scraper."""
+
+    def __init__(self, tag, every=0.02):
+        self.tag, self.every = tag, every
+        self.tcp, self.scrapes = [], []
+        self.running = True
+        self.threads = [threading.Thread(target=self.clients, daemon=True),
+                        threading.Thread(target=self.scraper, daemon=True)]
+        for t in self.threads:
+            t.start()
+
+    def clients(self):
+        k = 0
+        while self.running:
+            tag = f'{self.tag}-w{k}'
+            reply, _ = pw.exchange('tcp', L4, P, tag, timeout=0.3)
+            self.tcp.append((tag, reply))
+            k += 1
+            time.sleep(self.every)
+
+    def scraper(self):
+        while self.running:
+            self.scrapes.append(http_get(S)[0])
+            time.sleep(self.every)
+
+    def finish(self):
+        self.running = False
+        for t in self.threads:
+            t.join(5)
+        return dict(tagged=len(self.tcp), answered=sum(1 for _, r in self.tcp if r),
+                    scrapes=len(self.scrapes), metrics_200=sum(1 for s in self.scrapes if s == 200))
+
+
+def backends():
+    return pw.TcpBackend('A', A), pw.TcpBackend('B', B)
+
+
+def events(be):
+    with be.lock:
+        return list(be.events)
+
+
+def port_free(port, host=L4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((host, port))
+        s.listen(1)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+RELEVANT = ('bind', 'close', 'clone', 'exit', 'exit_group')
+
+
+def calls(trace):
+    """strace -f lines as whole calls, (index, tid, name, text), in order of
+    completion. A call another thread's line split (`<unfinished ...>`, then
+    `<... name resumed>`) is joined again by TID before anything is counted.
+    Returns the calls and how many relevant ones could not be joined: an
+    unfinished call never resumed, or a resumption with nothing pending."""
+    out, pending, unresolved = [], {}, 0
+    for i, ln in enumerate(trace.splitlines()):
+        m = re.match(r'(\d+)\s+(.*)$', ln)
+        if not m:
+            continue
+        tid, rest = m.groups()
+        r = re.match(r'<\.\.\. (\w+) resumed>(.*)$', rest)
+        if r:
+            name, tail = r.groups()
+            head = pending.pop((tid, name), None)
+            if head is None:
+                unresolved += name in RELEVANT
+                continue
+            if name not in ('exit', 'exit_group'):  # already counted at its start
+                out.append((i, tid, name, head + tail))
+            continue
+        u = re.match(r'(\w+)\((.*) <unfinished \.\.\.>$', rest)
+        if u:
+            if u.group(1) in ('exit', 'exit_group'):  # never returns: the call is its start
+                out.append((i, tid, u.group(1), f'{u.group(1)}({u.group(2)}'))
+            pending[(tid, u.group(1))] = f'{u.group(1)}({u.group(2)}'
+            continue
+        n = re.match(r'(\w+)\(', rest)
+        if n:
+            out.append((i, tid, n.group(1), rest))
+    # exit and exit_group never return: strace may leave them unresumed.
+    unresolved += sum(1 for (_, name) in pending if name in ('bind', 'close', 'clone'))
+    return out, unresolved
+
+
+def trace_facts(trace):
+    """From strace -f, joined by TID (`calls`): threads created (clone with
+    CLONE_THREAD, by result) and whether each called exit before exit_group;
+    every inet socket whose bind succeeded and whether its descriptor's next
+    close completed with 0 before exit_group. A failed or missing close does
+    not count, and an unjoined bind, close or clone makes the facts unusable
+    (`unresolved`), which the checks treat as a failure."""
+    cs, unresolved = calls(trace)
+    end = next((i for i, (_, _, name, _) in enumerate(cs) if name == 'exit_group'), len(cs))
+    threads = [m.group(1) for _, _, name, text in cs[:end] if name == 'clone'
+               for m in [re.search(r'CLONE_THREAD.*\)\s+= (\d+)$', text.rstrip())] if m]
+    exited = [t for t in threads if any(tid == t and name == 'exit' for _, tid, name, _ in cs[:end])]
+    bound = []
+    for k, (_, _, name, text) in enumerate(cs[:end]):
+        m = re.match(r'bind\((\d+), \{sa_family=AF_INET6?,', text)
+        if name == 'bind' and m and re.search(r'\)\s+= 0$', text.rstrip()):
+            bound.append((k, m.group(1)))
+    closed = 0
+    for k, fd in bound:
+        for _, _, name, text in cs[k + 1:end]:
+            if name == 'close' and re.match(rf'close\({fd}\)', text):
+                closed += bool(re.search(r'\)\s+= 0$', text.rstrip()))
+                break
+    refusals = [text for _, _, name, text in cs if name in ('clone', 'signalfd4', 'setsockopt', 'bind')
+                and re.search(r'= -1 E[A-Z]+', text)]
+    return dict(threads=len(threads), threads_exited=len(exited), inet_bound=len(bound), inet_closed=closed,
+                exit_group=end < len(cs), unresolved=unresolved, refusals=refusals[:6])
+
+
+SELFTEST = [
+    # (name, trace, expected (inet_bound, inet_closed, unresolved, sockets_ok))
+    ('split close failing EBADF', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '101 close(7 <unfinished ...>\n101 <... close resumed>) = -1 EBADF (Bad file descriptor)\n101 exit_group(1) = ?\n',
+     (1, 0, 0, False)),
+    ('split bind, never closed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)} <unfinished ...>\n'
+     '102 close(9) = 0\n101 <... bind resumed>, 16) = 0\n101 exit_group(1) = ?\n', (1, 0, 0, False)),
+    ('bind never resumed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)} <unfinished ...>\n'
+     '102 exit_group(1) = ?\n', (0, 0, 1, False)),
+    ('close resumed with nothing pending', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 <... close resumed>) = 0\n101 exit_group(1) = ?\n', (1, 0, 1, False)),
+    ('close after exit_group', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '101 exit_group(1) = ?\n102 close(7) = 0\n', (1, 0, 0, False)),
+    ('split close by another thread, completed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 close(7 <unfinished ...>\n101 close(8) = 0\n102 <... close resumed>) = 0\n101 exit_group(1) = ?\n',
+     (1, 1, 0, True)),
+    ('plain bind and close', '101 bind(7, {sa_family=AF_INET6, sin6_port=htons(21000)}, 28) = 0\n101 close(7) = 0\n'
+     '101 exit_group(1) = ?\n', (1, 1, 0, True)),
+    ('exit_group left unfinished', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n101 close(7) = 0\n'
+     '101 exit_group(1 <unfinished ...>\n', (1, 1, 0, True)),
+    ('thread exit split by another thread', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 exit(0 <unfinished ...>\n101 close(7 <unfinished ...>\n102 <... exit resumed>) = ?\n'
+     '101 <... close resumed>) = 0\n101 exit_group(1) = ?\n', (1, 1, 0, True)),
+]
+
+
+def sockets_ok(facts):
+    return facts['exit_group'] and facts['unresolved'] == 0 and facts['inet_bound'] == facts['inet_closed']
+
+
+def selftest():
+    bad = []
+    for name, trace, want in SELFTEST:
+        f = trace_facts(trace)
+        got = (f['inet_bound'], f['inet_closed'], f['unresolved'], sockets_ok(f))
+        print(f"{'ok  ' if got == want else 'FAIL'} {name}: {got}")
+        if got != want:
+            bad.append(name)
+    # The decision-poll injection must be the decision's (#178).
+    for name, trace, syscall, scenario, want in DECISION_SELFTEST:
+        got = decision_injected(decision_polls(trace, syscall), scenario)
+        print(f"{'ok  ' if got == want else 'FAIL'} decision {name}: {got}")
+        if got != want:
+            bad.append(f'decision {name}')
+    for m, want in (('aarch64', 'ppoll'), ('x86_64', 'poll'), ('riscv64', None)):
+        got = POLL_BY_ARCH.get(m)
+        print(f"{'ok  ' if got == want else 'FAIL'} poll syscall on {m}: {got}")
+        if got != want:
+            bad.append(f'poll on {m}')
+    # The runner's row validation (`validate`).
+    for raw, rc, want in (('{"case": "valid", "verdict": "pass"}', 0, 'pass'), ('{"case": "valid", "verdict": "pass"}', 1, 'error'),
+                          ('{"case": "valid", "verdict": "pass"}\n{"case": "valid", "verdict": "pass"}', 0, 'error'),
+                          ('', 0, 'error'), ('nope', 0, 'error'), ('{"case": "x", "verdict": "pass"}', 0, 'error'),
+                          ('{"case": "valid", "verdict": "fail"}', 1, 'fail')):
+        got = validate(raw, 'valid', '', rc)['verdict']
+        print(f"{'ok  ' if got == want else 'FAIL'} validate rc={rc} {raw[:40]!r}: {got}")
+        if got != want:
+            bad.append(f'validate {raw[:20]!r} rc={rc}')
+    return 1 if bad else 0
+
+
+def launch(root, name, text, strace_args=(), preexec_fn=None):
+    d = Path(root) / name
+    d.mkdir()
+    px = pw.Proxy(EXE, d, text)
+    # strace injects only into traced syscalls (a ppoll left untraced was
+    # never faulted: the first #178 follow-up RED was void for that reason).
+    trace = TRACE + f',{POLL}' if any(a.startswith(f'inject={POLL}:') for a in strace_args) else TRACE
+    px.launch(trace=trace, strace_args=strace_args, preexec_fn=preexec_fn)
+    px.t0 = time.monotonic()
+    return px
+
+
+def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, S), stop_signal_at=None):
+    """An attempt that must be refused, under tagged traffic and scrapes.
+    With `stop_signal_at`, SIGTERM goes to the proxy (by its pidfd) that
+    many seconds after launch, while it is staged: it must then stop
+    before serving, by itself with status 0, under the same observations."""
+    a, b = BACKENDS
+    before = len(events(a)), len(events(b))
+    w = Watch(name)
+    time.sleep(0.05)
+    px = launch(root, name, text, strace_args, preexec_fn)
+    signalled = None
+    if stop_signal_at is not None:
+        time.sleep(stop_signal_at)
+        staged_at_signal = 'workers running' not in px.text() and '] serving:' not in px.text()
+        signalled = bool(px.pidfd is not None and staged_at_signal and pw._signal(px.pidfd, signal.SIGTERM))
+    try:
+        px.p.wait(8)
+        by_itself = True
+    except Exception:
+        by_itself = False
+    secs = round(time.monotonic() - px.t0, 3)
+    rc = px.stop()
+    time.sleep(0.2)
+    seen = w.finish()
+    log = px.text()
+    err = pw.errors(log)
+    raw = px.trace.read_text() if px.trace.exists() else ''
+    facts = trace_facts(raw)
+    got = [e[1] for e in events(a)[before[0]:]] + [e[1] for e in events(b)[before[1]:]]
+    obs = dict(rc=rc, seconds=secs, errors=err[-3:], **seen, backend_data=got.count('data'),
+               backend_probes=got.count('probe'), trace=facts, ports_free=[port_free(p) for p in ports],
+               decision=decision_polls(raw))
+    if signalled is not None:
+        obs['signalled_while_staged'] = signalled
+    checks = dict(
+        # Status 1 with a `fatal:` line is zl4's controlled refusal; a crash
+        # or a signal is not one.
+        refused_with_status_1=by_itself and rc == 1 and any(line.startswith('[error] fatal: ') for line in err),
+        names_facility_and_reason=any(all(x in line for x in words) for line in err),
+        no_readiness_line='workers running' not in log and '] serving:' not in log,
+        no_stats_line='stats endpoint on' not in log,
+        no_metrics_answer=seen['metrics_200'] == 0,
+        no_client_answered=seen['answered'] == 0,
+        no_backend_effect=obs['backend_data'] == 0 and obs['backend_probes'] == 0,
+        threads_joined_before_exit=facts['exit_group'] and facts['unresolved'] == 0 and facts['threads'] == facts['threads_exited'],
+        sockets_closed_before_exit=sockets_ok(facts),
+        ports_free_after=all(obs['ports_free']),
+        traffic_was_offered=seen['tagged'] > 0 and seen['scrapes'] > 0,
+    )
+    if signalled is not None:  # a requested stop, not a refusal
+        del checks['refused_with_status_1'], checks['names_facility_and_reason']
+        checks.update(signalled_while_staged=signalled, stopped_by_itself_status_0=by_itself and rc == 0,
+                      says_stopped_before_serving=any('stopped before serving' in ln for ln in log.splitlines()),
+                      no_fatal=not any(line.startswith('[error] fatal: ') for line in err))
+    return obs, checks, log
+
+
+def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=False):
+    """An attempt that must serve: exact echoes, metrics, probes, clean stop."""
+    a, b = BACKENDS
+    px = launch(root, name, text, strace_args, preexec_fn)
+    end = time.monotonic() + 6
+    while 'workers running' not in px.text() and time.monotonic() < end and px.p.poll() is None:
+        time.sleep(0.01)
+    serving = 'workers running' in px.text()
+    obs = dict(serving=serving)
+    m0 = http_get(S) if stats else (None, '')
+    tags, exact, wrong = [], 0, []
+    for k in range(24):
+        tag = f'{name}-x{k}'
+        reply, _ = pw.exchange('tcp', L4, P, tag)
+        tags.append(tag)
+        if reply in (f'A:{tag}', f'B:{tag}'):
+            exact += 1
+        else:
+            wrong.append((tag, reply))
+    once = all((a.tags() + b.tags()).count(t) == 1 for t in tags)
+    m1 = http_get(S) if stats else (None, '')
+    obs.update(exact=exact, wrong=wrong[:3], each_once=once, metrics=[m0[0], m1[0]])
+    if stats and m0[0] == 200 and m1[0] == 200:
+        obs['accepted_delta'] = metric(m1[1], 'zl4_conns_accepted') - metric(m0[1], 'zl4_conns_accepted')
+    if full:
+        pa, pb = [len([e for e in events(x) if e[1] == 'probe']) for x in (a, b)]
+        time.sleep(1.0)
+        obs['probes_1s'] = [len([e for e in events(x) if e[1] == 'probe']) - n for x, n in ((a, pa), (b, pb))]
+        idle = socket.create_connection((L4, S), timeout=1)  # sends nothing
+        stream = socket.create_connection((L4, P), timeout=1)
+        stream.sendall(b'open-stream')  # no newline: the backend keeps waiting
+        time.sleep(0.2)
+    t = time.monotonic()
+    rc = px.stop(wait=8)
+    raw = px.trace.read_text()
+    obs.update(rc=rc, stop_seconds=round(time.monotonic() - t, 3), warns=[ln for ln in px.text().splitlines() if ln.startswith('[warn')],
+               errors=pw.errors(px.text())[-3:], stats_line='stats endpoint on' in px.text(),
+               trace=trace_facts(raw), decision=decision_polls(raw))
+    if full:
+        idle.close()
+        stream.close()
+    obs['ports_free'] = [port_free(P)] + ([port_free(S)] if stats else [])
+    return obs
+
+
+def served(obs, stats=True):
+    c = dict(serves=obs['serving'] and obs['exact'] == 24 and obs['each_once'], clean_exit=obs['rc'] == 0,
+             ports_free_after=all(obs['ports_free']))
+    if stats:
+        c['metrics_answer'] = obs['metrics'] == [200, 200] and obs['stats_line']
+    return c
+
+
+# ---------------------------------------------------------------------------
+# cases
+# ---------------------------------------------------------------------------
+
+def case_valid(root):
+    obs = serves(root, 'valid', conf(), full=True)
+    checks = dict(served(obs),
+                  conns_accepted_exact=obs.get('accepted_delta') == 24,
+                  probes_each_6_to_14=len(obs.get('probes_1s', [])) == 2 and all(6 <= n <= 14 for n in obs['probes_1s']),
+                  stop_within_4_5s=obs['rc'] == 0 and obs['stop_seconds'] <= 4.5)
+    return obs, checks
+
+
+def with_retry(root, name, bad, words, retry_text=None, **kw):
+    obs, checks, _ = refused(root, name, bad, words, **kw)
+    again = serves(root, name + '-retry', retry_text or conf())
+    checks.update({f'retry_{k}': v for k, v in served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_stats_absent(root):
+    return with_retry(root, 'stats_absent', conf(stats=f'{ABSENT}:{S}'), ['stats', 'ADDRNOTAVAIL'], ports=(P,))
+
+
+def case_stats_taken(root):
+    """The stats address itself held by a socket that is not zl4's: a plain
+    listening socket of this driver, which takes no zl4 claim. Released, the
+    very same address must serve on retry."""
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # As any server would: without it, the TIME_WAIT of a connection it
+    # accepted would block the retry's bind for a minute after the release.
+    # A listening socket conflicts with a bind whatever its options.
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind((L4, S))
+    holder.listen(4)
+    if port_free(S):
+        raise RuntimeError('precondition: the held stats port is still bindable')
+    try:
+        obs, checks, _ = refused(root, 'stats_taken', conf(), ['stats', f'{L4}:{S}', 'ADDRINUSE'], ports=(P,))
+        # The holder still owns its port: the refused start took nothing from
+        # it. The scraper's connections queued on it are drained first.
+        holder.settimeout(0.05)
+        while True:
+            try:
+                holder.accept()[0].close()
+            except OSError:
+                break
+        holder.settimeout(1)
+        try:
+            probe = socket.create_connection((L4, S), timeout=1)
+            c, _ = holder.accept()
+            c.close()
+            probe.close()
+            checks['holder_still_owns_port'] = True
+        except OSError:
+            checks['holder_still_owns_port'] = False
+    finally:
+        holder.close()
+    checks['port_free_after_release'] = port_free(S)
+    again = serves(root, 'stats_taken-retry', conf())
+    checks.update({f'retry_{k}': v for k, v in served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_stats_denied(root):
+    probe = socket.socket()
+    try:
+        probe.bind((L4, PRIV))
+        raise RuntimeError(f'precondition: port {PRIV} is not privileged here')
+    except PermissionError:
+        pass
+    finally:
+        probe.close()
+    obs, checks, _ = refused(root, 'stats_denied', conf(stats=f'{L4}:{PRIV}'), ['stats', 'ACCES'], ports=(P,))
+    again = serves(root, 'stats_denied-retry', conf())
+    checks.update({f'retry_{k}': v for k, v in served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_signals_refused(root):
+    return with_retry(root, 'signals_refused', conf(), ['signalfd', 'MFILE'],
+                      strace_args=['-e', 'inject=signalfd4:error=EMFILE'])
+
+
+# #178: the activation decision reads the stop signals once more. Zig's
+# `linux.poll` is the `poll` syscall where the arch has one (x86_64) and
+# `ppoll` where it has not (aarch64). The main thread's first poll on the
+# signalfd is `StopSignals.open`'s probe, its second the decision's (strace
+# counts `when` per thread). Each case requires the trace to show that very
+# call injected: an absent or mis-targeted injection fails the row.
+POLL_BY_ARCH = {'aarch64': 'ppoll', 'x86_64': 'poll'}
+POLL = POLL_BY_ARCH.get(os.uname().machine, '')
+# The injected decision poll's result, as strace prints it.
+DECISION_RESULT = {'fault': r'^-1 EPERM \(.*\(INJECTED\)$', 'unreadable': r'^1 .*\(INJECTED\)$',
+                   'eintr': r'^-1 EINTR \(.*\(INJECTED\)$'}
+
+
+def decision_polls(trace, name=None):
+    """The main thread's polls on its signalfd (the thread and descriptor of
+    the successful `signalfd4`), in order: zero timeout, injected, result;
+    and how many calls of that syscall were injected anywhere."""
+    name = name or POLL
+    cs, _ = calls(trace)
+    sfd = main = None
+    for _, tid, n, text in cs:
+        m = re.search(r'\)\s+= (\d+)$', text.rstrip()) if n == 'signalfd4' else None
+        if m:
+            sfd, main = m.group(1), tid
+            break
+    polls, injected, main_injected = [], 0, 0
+    for _, tid, n, text in cs:
+        if n != name:
+            continue
+        inj = text.rstrip().endswith('(INJECTED)')
+        injected += inj
+        main_injected += inj and tid == main
+        if sfd is None or tid != main or not text.startswith(f'{name}([{{fd={sfd}, events=POLLIN}}], 1, '):
+            continue
+        if name == 'ppoll':
+            zero = text.startswith(f'ppoll([{{fd={sfd}, events=POLLIN}}], 1, {{tv_sec=0, tv_nsec=0}}, ')
+        else:
+            zero = text.startswith(f'poll([{{fd={sfd}, events=POLLIN}}], 1, 0)')
+        res = re.search(r'\)\s+= (.*)$', text.rstrip())
+        polls.append(dict(zero=zero, injected=inj, result=res.group(1) if res else None))
+    return dict(syscall=name, signalfd=sfd, main=main, polls=polls[:4], injected_total=injected,
+                injected_main=main_injected)
+
+
+def decision_injected(d, scenario):
+    """Exactly one injection on the main thread, and it is the decision's
+    poll: the second zero-timeout poll on the signalfd, after an uninjected
+    probe, answering as `scenario` expects; for `eintr`, a third
+    zero-timeout poll, uninjected (the retry). strace counts `when` per
+    thread, so a thread that lives long enough to poll twice is injected
+    too: only a run that serves (`eintr`) gets there, and its other
+    injections are EINTR, reported in the row (`injected_total`); a refused
+    run must show none."""
+    p = d['polls']
+    others = d['injected_total'] - d['injected_main']
+    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and (others == 0 or scenario == 'eintr') and len(p) >= 2
+          and p[0]['zero'] and not p[0]['injected'] and p[1]['zero'] and p[1]['injected']
+          and re.search(DECISION_RESULT[scenario], p[1]['result'] or '') is not None)
+    if scenario == 'eintr':
+        ok = ok and len(p) >= 3 and p[2]['zero'] and not p[2]['injected']
+    return bool(ok)
+
+
+def need_poll():
+    if not POLL:
+        raise RuntimeError(f'no poll syscall known for {os.uname().machine}: the decision cases cannot target it')
+
+
+_SIG = '{pid} signalfd4(-1, [INT QUIT TERM], 8, SFD_CLOEXEC) = 5\n'
+_PP = '{pid} ppoll([{{fd={fd}, events=POLLIN}}], 1, {{tv_sec=0, tv_nsec={ns}}}, NULL, 8) = {res}\n'
+_PX = '{pid} poll([{{fd={fd}, events=POLLIN}}], 1, {ms}) = {res}\n'
+EPERM_I, EINTR_I = '-1 EPERM (Operation not permitted) (INJECTED)', '-1 EINTR (Interrupted system call) (INJECTED)'
+
+
+def _arm(*polls, pid=101):
+    """An aarch64 trace: signalfd 5 on `pid`, then (pid, fd, ns, result) ppolls."""
+    return _SIG.format(pid=pid) + ''.join(_PP.format(pid=p, fd=f, ns=n, res=r) for p, f, n, r in polls)
+
+
+def _x86(*polls, pid=101):
+    return _SIG.format(pid=pid) + ''.join(_PX.format(pid=p, fd=f, ms=m, res=r) for p, f, m, r in polls)
+
+
+T0 = '0 (Timeout)'
+DECISION_SELFTEST = [
+    # (name, trace, syscall, scenario, expected decision_injected)
+    ('arm fault, as on the floor', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', True),
+    ('arm unreadable', _arm((101, 5, 0, T0), (101, 5, 0, '1 (left {tv_sec=0, tv_nsec=0}) (INJECTED)')), 'ppoll', 'unreadable', True),
+    ('arm eintr then retry', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', True),
+    ('x86 fault', _x86((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', True),
+    ('x86 unreadable', _x86((101, 5, 0, T0), (101, 5, 0, '1 (INJECTED)')), 'poll', 'unreadable', True),
+    ('x86 eintr then retry', _x86((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'poll', 'eintr', True),
+    ('absent injection', _arm((101, 5, 0, T0), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('x86 trace read as ppoll (wrong syscall)', _x86((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('arm trace read as poll (wrong syscall)', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', False),
+    ('injected on a worker thread', _arm((101, 5, 0, T0), (102, 7, 50000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('injected into the open probe', _arm((101, 5, 0, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('injected on another descriptor', _arm((101, 5, 0, T0), (101, 9, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('injected into a waiting poll', _arm((101, 5, 0, T0), (101, 5, 200000000, EPERM_I)), 'ppoll', 'fault', False),
+    ('x86 injected into a waiting poll', _x86((101, 5, 0, T0), (101, 5, 200, EPERM_I)), 'poll', 'fault', False),
+    ('a refused run with another thread injected', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I), (102, 7, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('two injections on the main thread', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', False),
+    ('eintr, a serving aux thread injected too (as on the floor)', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0), (103, 6, 200000000, EINTR_I)), 'ppoll', 'eintr', True),
+    ('eintr never retried', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', 'eintr', False),
+    ('wrong result for the scenario', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) + _PP.format(pid=101, fd=5, ns=0, res=EPERM_I), 'ppoll', 'fault', False),
+]
+
+
+def case_decision_poll_fault(root):
+    """The decision's poll on the signalfd fails: the stop signals cannot be
+    verified, so the start is refused before serving, named."""
+    need_poll()
+    obs, checks = with_retry(root, 'decision_poll_fault', conf(), ['activation decision', 'PERM'],
+                             strace_args=['-e', f'inject={POLL}:error=EPERM:when=2'])
+    checks['decision_poll_injected'] = decision_injected(obs['refused']['decision'], 'fault')
+    return obs, checks
+
+
+def case_decision_poll_unreadable(root):
+    """The decision's poll answers ready without POLLIN (retval 1, revents
+    left 0): nothing verifiable to read, so refused, named; a blocking
+    read there would hang the start."""
+    need_poll()
+    obs, checks = with_retry(root, 'decision_poll_unreadable', conf(), ['activation decision', 'POLLIN'],
+                             strace_args=['-e', f'inject={POLL}:retval=1:when=2'])
+    checks['decision_poll_injected'] = decision_injected(obs['refused']['decision'], 'unreadable')
+    return obs, checks
+
+
+def case_decision_poll_eintr(root):
+    """An interrupted decision poll is asked again: the run serves."""
+    need_poll()
+    obs = serves(root, 'decision_poll_eintr', conf(), strace_args=['-e', f'inject={POLL}:error=EINTR:when=2'])
+    return obs, dict(served(obs), decision_poll_injected_and_retried=decision_injected(obs['decision'], 'eintr'))
+
+
+def case_signal_staged(root):
+    """SIGTERM while staged with health and stats configured: the health
+    thread's spawn (the main thread's second clone, one worker) is held
+    1.5 s; the signal comes 0.7 s in. Nothing served: no data, no probe,
+    no scrape answered."""
+    obs, checks, _ = refused(root, 'signal_staged', conf(), [], stop_signal_at=0.7,
+                             strace_args=['-e', 'inject=clone:delay_enter=1500000:when=2'])
+    return obs, checks
+
+
+def case_thread_spawn(root):
+    facility = {1: 'worker 0', 2: 'health checker', 3: 'stats endpoint'}
+    runs, checks, named = {}, {}, {k: 0 for k in facility.values()}
+    for k in (1, 2, 3):
+        # Zig's Thread.spawn reports clone's EAGAIN as ThreadQuotaExceeded.
+        obs, c, _ = refused(root, f'clone{k}', conf(), [facility[k], 'ThreadQuotaExceeded'] if k > 1 else [facility[k]],
+                            strace_args=['-e', f'inject=clone:error=EAGAIN:when={k}'])
+        for f in facility.values():
+            named[f] += sum(1 for line in obs['errors'] if f in line) > 0
+        runs[f'clone{k}'] = obs
+        checks.update({f'clone{k}_{n}': v for n, v in c.items()})
+    control = serves(root, 'control', conf())
+    runs['control'] = control
+    checks.update({f'control_{k}': v for k, v in served(control).items()})
+    checks['control_three_threads'] = control['trace']['threads'] == 3
+    checks['each_facility_named_once'] = all(v == 1 for v in named.values())
+    runs['named'] = named
+    return runs, checks
+
+
+def ambient_net_admin():
+    for line in Path('/proc/self/status').read_text().splitlines():
+        if line.startswith('CapAmb:'):
+            return bool(int(line.split()[1], 16) >> CAP_NET_ADMIN & 1)
+    return False
+
+
+def drop_ambient():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
+        os._exit(97)
+
+
+def case_transparent(root):
+    if not ambient_net_admin():
+        raise RuntimeError('precondition: the runner did not grant an ambient CAP_NET_ADMIN for this case')
+    bad = conf(stats=None, health=False, extra=['transparent on'])
+    obs, checks, _ = refused(root, 'transparent', bad, ['IP_TRANSPARENT', 'PERM', f'{L4}:{P}'],
+                             preexec_fn=drop_ambient, ports=(P,))
+    good = conf(stats=None, health=False, extra=['transparent on'], listeners=[f'{L4}:{P}', f'{ABSENT}:{P + 1}'])
+    again = serves(root, 'transparent-retry', good, stats=False)
+    trace = (Path(root) / 'transparent-retry' / 'bind.trace').read_text()
+    checks.update({f'retry_{k}': v for k, v in served(again, stats=False).items()})
+    checks['retry_absent_address_bound'] = bool(re.search(rf'bind\(\d+, \{{sa_family=AF_INET, sin_port=htons\({P + 1}\), sin_addr=inet_addr\("{ABSENT}"\)\}}, \d+\) = 0', trace))
+    return dict(refused=obs, retry=again), checks
+
+
+def seccomp_program(level, opt, errno):
+    arch = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[os.uname().machine]
+    nr = {'aarch64': 208, 'x86_64': 54}[os.uname().machine]
+    ld, jeq, ret = 0x20, 0x15, 0x06
+    prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
+            (ld, 0, 0, 0), (jeq, 0, 5, nr),
+            (ld, 0, 0, 16 + 8 * 1), (jeq, 0, 3, level),
+            (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, opt),
+            (ret, 0, 0, 0x00050000 | errno), (ret, 0, 0, 0x7fff0000)]
+    raw = b''.join(struct.pack('HBBI', *f) for f in prog)
+    buf = ctypes.create_string_buffer(raw)
+
+    class Fprog(ctypes.Structure):
+        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
+
+    return buf, Fprog(len(prog), ctypes.addressof(buf))
+
+
+def case_tuning_denied(root):
+    buf, fp = seccomp_program(SOL_TCP, TCP_FASTOPEN, ENOPROTOOPT)
+    libc = ctypes.CDLL(None, use_errno=True)
+    nr_seccomp = {'aarch64': 277, 'x86_64': 317}[os.uname().machine]
+
+    def install():
+        if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(fp)) != 0:
+            os._exit(98)
+
+    obs = serves(root, 'tuning_denied', conf(extra=['fastopen 16']), preexec_fn=install)
+    trace = (Path(root) / 'tuning_denied' / 'bind.trace').read_text()
+    named = [w for w in obs['warns'] if 'fastopen' in w and f'{L4}:{P}' in w and 'NOPROTOOPT' in w]
+    checks = dict(served(obs),
+                  kernel_refused=bool(re.search(r'setsockopt\(\d+, SOL_TCP, TCP_FASTOPEN, .*= -1 ENOPROTOOPT', trace)),
+                  one_named_warning=len(named) == 1,
+                  no_bare_error=not any('setsockopt' in e and 'fastopen' not in e for e in obs['errors']))
+    return obs, checks
+
+
+def validate(raw, case, label, rc):
+    """The runner's judgement of one driver invocation: exactly one JSON row
+    for `case`, and a passing verdict only with driver status 0. No row, extra
+    output, invalid JSON, another case or a status that contradicts the row
+    is an error row, never a pass."""
+    rc, lines = int(rc), raw.splitlines()
+
+    def bad(why):
+        return dict(case=case, label=label, verdict='error', error=why, driver_rc=rc, lines=len(lines))
+    if len(lines) != 1:
+        return bad(f'{len(lines)} output lines, want exactly 1 row (watchdog, crash or extra output)')
+    try:
+        r = json.loads(lines[0])
+    except ValueError:
+        return bad('invalid JSON row')
+    if not isinstance(r, dict) or r.get('case') != case or r.get('verdict') not in ('pass', 'fail', 'error'):
+        return bad('the row is not this case, or has no verdict')
+    if (r['verdict'] == 'pass') != (rc == 0):
+        r.update(verdict='error', error=f"driver status {rc} contradicts verdict {r['verdict']}")
+    r['driver_rc'] = rc
+    return r
+
+
+CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
+             signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
+             transparent=case_transparent, tuning_denied=case_tuning_denied,
+             decision_poll_fault=case_decision_poll_fault, decision_poll_unreadable=case_decision_poll_unreadable,
+             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged)
+EXE = None
+BACKENDS = None
+
+
+def main():
+    global EXE, BACKENDS
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
+    if sys.argv[1:] == ['--list']:
+        print('\n'.join(CASES))
+        return 0
+    if sys.argv[1:2] == ['--validate']:
+        print(json.dumps(validate(sys.stdin.read(), *sys.argv[2:5])))
+        return 0
+    if sys.argv[1:] == ['--summary']:
+        for line in sys.stdin:
+            r = json.loads(line)
+            print(f"{r['case']:16} {r['verdict']:6} {r.get('failed') or r.get('error') or ''}")
+        return 0
+    if not __debug__ or os.getuid() == 0 or [n for _, n in socket.if_nameindex()] != ['lo']:
+        raise SystemExit('non-root, isolated loopback-only namespace and assertions required')
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--bin', required=True)
+    ap.add_argument('--case', required=True, choices=list(CASES))
+    ap.add_argument('--label', default='')
+    args = ap.parse_args()
+    EXE = Path(args.bin).resolve(strict=True)
+    row = dict(pw.identity(EXE, __file__), label=args.label, case=args.case,
+               netns=os.environ.get('ISOLATED_NET'), started=time.time())
+    keep = os.environ.get('KEEP_DIR')
+    with tempfile.TemporaryDirectory() as root:
+        try:
+            BACKENDS = backends()
+            obs, checks = CASES[args.case](root)
+            row.update(obs=obs, checks=checks, verdict='pass' if all(checks.values()) else 'fail',
+                       failed=[k for k, v in checks.items() if not v])
+        except Exception as e:  # an error row is never a pass
+            row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+        row['runner'], problem = pw.runner_audit()
+        if problem and row['verdict'] != 'error':
+            row.update(verdict='error', error=problem)
+        if keep:
+            dest = Path(keep) / args.case
+            for d in Path(root).iterdir():
+                (dest / d.name).mkdir(parents=True, exist_ok=True)
+                for f in d.iterdir():
+                    (dest / d.name / f.name).write_bytes(f.read_bytes())
+    print(json.dumps(row, default=str), flush=True)
+    return 0 if row['verdict'] == 'pass' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

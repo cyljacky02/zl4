@@ -803,6 +803,10 @@ pub fn sockError(fd: fd_t) ?i32 {
 }
 
 pub const ListenOpts = struct {
+    /// What the socket is for, as the log names it ("listen tcp", "stats
+    /// endpoint"); every refusal and deviation below starts with it and the
+    /// address.
+    name: []const u8 = "listener",
     stream: bool = true,
     backlog: u32 = 4096,
     reuseport: bool = true,
@@ -820,6 +824,15 @@ pub const ListenOpts = struct {
 /// kernel hashes incoming connections (and UDP 4-tuples) across the group, so
 /// there is no shared accept queue, no thundering herd, and UDP flows keep
 /// worker affinity for free.
+///
+/// Two kinds of option (#177; ADR-0027 §5, #166). A required one decides
+/// which traffic the socket takes or whether it can share its port: the reuse
+/// options, dual-stack on IPv6 (the run plan's endpoint checks rely on it),
+/// `freebind`, `transparent` and wildcard UDP's packet info (#186). The
+/// kernel refusing one refuses the socket, with a line naming the socket, the
+/// option and the errno. The rest are named best-effort tuning: buffer sizes,
+/// `nodelay`, `defer_accept`, `fastopen` and `notsent_lowat`. A refused one is
+/// a deviation the log names once, and the socket serves without it.
 pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     const reach = pktinfo.Reach.of(if (opts.stream) .tcp else .udp, addr);
     // Only wildcard UDP uses SENDMSG with pktinfo. On the floor, O_NONBLOCK
@@ -829,34 +842,84 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
     const mode: u32 = if (reach == .bound) linux.SOCK.NONBLOCK else 0;
     const stype: u32 = base | mode | linux.SOCK.CLOEXEC;
-    const fd = try socket(addr.family, stype, 0);
+    const at = Opening{ .name = opts.name, .addr = addr };
+    const rc = linux.socket(addr.family, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return at.refused("socket", linux.errno(rc), "");
+    const fd: fd_t = @intCast(rc);
     errdefer closeFd(fd);
 
-    try setOpt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
-    if (opts.reuseport) try setOpt(fd, SOL_SOCKET, SO_REUSEPORT, 1);
-    if (addr.family == Addr.AF_INET6) setOptSoft(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
-    if (opts.freebind) setOptSoft(fd, IPPROTO_IP, IP_FREEBIND, 1);
-    if (opts.transparent) setOptSoft(fd, IPPROTO_IP, IP_TRANSPARENT, 1);
-    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
-    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+    try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
+    if (opts.reuseport) try at.require(fd, SOL_SOCKET, SO_REUSEPORT, "SO_REUSEPORT", ": each worker's socket joins one group on this port");
+    if (addr.family == Addr.AF_INET6) {
+        var v6only: i32 = 0;
+        const r6 = linux.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, @ptrCast(&v6only), @sizeOf(i32));
+        if (linux.errno(r6) != .SUCCESS) return at.refused("setsockopt IPV6_V6ONLY=0", linux.errno(r6), ": an IPv6 listener takes IPv4 as well, and the run plan's endpoint checks rely on it");
+    }
+    if (opts.freebind) try at.require(fd, IPPROTO_IP, IP_FREEBIND, "IP_FREEBIND", "");
+    if (opts.transparent) try at.require(fd, IPPROTO_IP, IP_TRANSPARENT, "IP_TRANSPARENT", ": `transparent on` needs CAP_NET_ADMIN or CAP_NET_RAW in the socket's network namespace");
+    if (opts.rcvbuf > 0) at.tune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, "rcvbuf", "SO_RCVBUF");
+    if (opts.sndbuf > 0) at.tune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, "sndbuf", "SO_SNDBUF");
 
     if (opts.stream) {
         // TCP_NODELAY and the keepalive settings are inherited by accepted
         // sockets, which saves two setsockopt calls per connection.
-        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
-        if (opts.defer_accept > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, @intCast(opts.defer_accept));
-        if (opts.fastopen > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_FASTOPEN, @intCast(opts.fastopen));
-        if (opts.notsent_lowat > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+        if (opts.nodelay) at.tune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, "nodelay", "TCP_NODELAY");
+        if (opts.defer_accept > 0) at.tune(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, opts.defer_accept, "defer_accept", "TCP_DEFER_ACCEPT");
+        if (opts.fastopen > 0) at.tune(fd, IPPROTO_TCP, TCP_FASTOPEN, opts.fastopen, "fastopen", "TCP_FASTOPEN");
+        if (opts.notsent_lowat > 0) at.tune(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, opts.notsent_lowat, "notsent_lowat", "TCP_NOTSENT_LOWAT");
     }
 
     // Required before bind: no queued datagram may lack its destination.
-    try reach.ask(fd);
-    try bind(fd, addr);
-    if (opts.stream) try listenFd(fd, opts.backlog);
+    reach.ask(fd) catch |e| {
+        var b: [64]u8 = undefined;
+        err("{s} {s}: packet info was refused (above): wildcard UDP needs it to reply from the address a datagram reached; not opened", .{ opts.name, addr.str(&b) });
+        return e;
+    };
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const bound = linux.bind(fd, @ptrCast(&ss), len);
+    if (linux.errno(bound) != .SUCCESS) return at.refused("bind", linux.errno(bound), "");
+    if (opts.stream) {
+        const listening = linux.listen(fd, opts.backlog);
+        if (linux.errno(listening) != .SUCCESS) return at.refused("listen", linux.errno(listening), "");
+    }
     return fd;
+}
+
+/// The socket `makeListener` is opening, for its messages.
+const Opening = struct {
+    name: []const u8,
+    addr: Addr,
+
+    fn refused(self: Opening, comptime what: []const u8, e: E, comptime why: []const u8) Error {
+        var b: [64]u8 = undefined;
+        err("{s} {s}: " ++ what ++ " refused with {s} (errno {d})" ++ why ++ "; not opened", .{
+            self.name, self.addr.str(&b), errnoName(e), @backingInt(e),
+        });
+        return error.Sys;
+    }
+
+    fn require(self: Opening, fd: fd_t, lvl: i32, opt: u32, comptime opt_name: []const u8, comptime why: []const u8) Error!void {
+        var v: i32 = 1;
+        const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+        if (linux.errno(rc) != .SUCCESS) return self.refused("setsockopt " ++ opt_name, linux.errno(rc), why);
+    }
+
+    fn tune(self: Opening, fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: []const u8, comptime opt_name: []const u8) void {
+        var v: i32 = @intCast(@min(value, std.math.maxInt(i32)));
+        const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return;
+        var b: [64]u8 = undefined;
+        warn("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+            self.name, self.addr.str(&b), value, errnoName(e), @backingInt(e),
+        });
+    }
+};
+
+/// An errno's name, or words saying it has none.
+pub fn errnoName(e: E) []const u8 {
+    return std.enums.tagName(E, e) orelse "an unnamed errno";
 }
 
 pub const UpstreamOpts = struct {

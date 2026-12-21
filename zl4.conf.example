@@ -59,6 +59,9 @@ sq_entries     4096          # io_uring submission queue depth per worker
 tick           250ms         # timer granularity
 drain_timeout  10s           # how long established connections survive SIGTERM
 stats          127.0.0.1:9600
+# Opt-in live routing-policy updates (server weight and assign only):
+#   zl4 -c zl4.conf --update /run/zl4/policy.sock
+# policy_socket  /run/zl4/policy.sock
 log            info          # err | warn | info | debug
 
 # ---------------------------------------------------------------------------
@@ -130,6 +133,7 @@ listen tcp 0.0.0.0:8080 {
     health_fall      3
 
     server 10.0.0.1:80 weight=3
+    # assign=off: no new assignments; existing flows and checks go on
     server 10.0.0.2:80
     server 10.0.0.3:80 check=10.0.0.3:8080
 }

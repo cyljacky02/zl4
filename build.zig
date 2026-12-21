@@ -25,7 +25,16 @@ pub fn build(b: *std.Build) void {
         "Evidence-only: export the zero-copy slot-use mask on /metrics (Issue 77 NIC payoff)",
     ) orelse false;
 
+    // Test adapter only (#180): a worker keeps its policy borrow while a
+    // `<policy_socket>.hold` file exists. Never part of a release build.
+    const policy_hold_test = b.option(
+        bool,
+        "policy-hold-test",
+        "Test adapter only: hold a policy borrow while <policy_socket>.hold exists (#180)",
+    ) orelse false;
+
     const exe_options = b.addOptions();
+    exe_options.addOption(bool, "policy_hold_test", policy_hold_test);
     exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
     exe_options.addOption(u24, "evidence_events", evidence_events);
     exe_options.addOption(bool, "zc_slot_used_mask", zc_slot_used_mask);
@@ -40,6 +49,7 @@ pub fn build(b: *std.Build) void {
     if (experimental_zc_slots != 4) version = b.fmt("{s} -Dexperimental-zc-slots={d}", .{ version, experimental_zc_slots });
     if (evidence_events != 0) version = b.fmt("{s} -Devidence-events={d}", .{ version, evidence_events });
     if (zc_slot_used_mask) version = b.fmt("{s} -Dzc-slot-used-mask", .{version});
+    if (policy_hold_test) version = b.fmt("{s} -Dpolicy-hold-test", .{version});
     // A preferred optimize mode leaves `-Drelease` as the only selector, so a
     // build is fast or, with `-Drelease=false`, debug.
     if (optimize == .debug) version = b.fmt("{s} -Drelease=false", .{version});
