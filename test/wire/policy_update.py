@@ -369,11 +369,38 @@ def case_identical(r):
     r.check('identical.clean_stop', px.stop() == 0)
 
 
+def listening(pid):
+    """OS state: the inodes of the proxy's sockets on the three VIP ports
+    (listening TCP, bound UDP), from /proc/net of this namespace, and its
+    thread count."""
+    own = set()
+    for fd in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            t = os.readlink(f'/proc/{pid}/fd/{fd}')
+        except OSError:
+            continue
+        if t.startswith('socket:['):
+            own.add(t[8:-1])
+    found = []
+    for f, want_state in (('tcp', '0A'), ('udp', '07')):
+        for line in Path(f'/proc/net/{f}').read_text().splitlines()[1:]:
+            col = line.split()
+            port = int(col[1].split(':')[1], 16)
+            if port in (T, U, X) and col[3] == want_state and col[9] in own:
+                found.append(f'{f}:{port}:{col[9]}')
+    threads = [l for l in Path(f'/proc/{pid}/status').read_text().splitlines() if l.startswith('Threads:')]
+    return sorted(found), threads
+
+
 def case_a_to_b(r):
     px = start_a(r)
     before, bx, bt = r.warm()
     r.new_keys('a', 's1', 'b1', base=6100)
+    os_before = listening(px.p.pid)
     u = update(r.binary, r.d, conf(r.sock, a=False), r.sock, 'b')
+    os_after = listening(px.p.pid)
+    r.check('a_to_b.same_listening_sockets_and_threads', os_before == os_after and len(os_before[0]) == 6,
+            before=os_before, after=os_after)
     r.check('a_to_b.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
     r.after_warm('a_to_b', before, bx, bt)
     r.new_keys('b', 's2', 'b2', base=6200)
@@ -444,8 +471,11 @@ def case_health_delay(r):
     text = px.text()
     i_pub = text.find('policy update: applied generation=2')
     i_down = text.find(f'backend {H}:{S1} is DOWN')
-    r.check('health_delay.old_check_settled_after_publication', 0 <= i_pub < i_down, i_pub=i_pub, i_down=i_down,
-            down_after_s=round(time.monotonic() - pub, 2))
+    down_after = time.monotonic() - pub
+    # The check that failed began health_timeout (1.5 s) before it settled:
+    # seen DOWN less than 1.5 s after the update was sent, it left before it.
+    r.check('health_delay.old_check_settled_after_publication', 0 <= i_pub < i_down and down_after < 1.45,
+            i_pub=i_pub, i_down=i_down, down_after_s=round(down_after, 2))
     r.new_keys('health_delay.s1_down', 's2', 'b2', n=4, base=6800)
     t1.frozen.clear()
     end = time.monotonic() + 5

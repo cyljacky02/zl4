@@ -495,3 +495,39 @@ test "a comment or a moved line is not a shape change" {
     var r = Reply{};
     try testing.expectEqual(Verdict.unchanged, fx.submitText("# a comment\n\n" ++ base_text, &gen, &r));
 }
+
+test "a worker copying while policies are published sees one whole policy or the other" {
+    var servers: [8]config.Server = undefined;
+    var states: [8]upstream.ServerState = undefined;
+    for (&servers, &states, 0..) |*sv, *st, i| {
+        sv.* = .{ .addr = .{ .family = 2, .port = @intCast(1000 + i) }, .gid = @intCast(i), .weight = 1 };
+        st.* = .{};
+    }
+    var g = upstream.Group{ .servers = &servers, .state = &states, .balance = .round_robin };
+    g.initPolicy();
+    var a: [8]config.Server = servers;
+    var b: [8]config.Server = servers;
+    for (&b) |*sv| sv.weight = 7;
+    const Writer = struct {
+        fn run(grp: *upstream.Group, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool)) void {
+            var gen: u64 = 1;
+            while (!done.load(.acquire)) {
+                gen += 1;
+                grp.publishPolicy(if (gen & 1 == 0) pb else pa, gen);
+            }
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Writer.run, .{ &g, &a, &b, &done });
+    var copy: [8]u16 = undefined;
+    var mixed: usize = 0;
+    for (0..200_000) |_| {
+        g.copyPolicy(&copy);
+        for (copy[1..]) |w| {
+            if (w != copy[0]) mixed += 1;
+        }
+    }
+    done.store(true, .release);
+    t.join();
+    try testing.expectEqual(@as(usize, 0), mixed);
+}
