@@ -18,6 +18,7 @@ const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
+const policy = @import("policy.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -34,6 +35,8 @@ const USAGE =
     \\  -c, --config <path>   configuration file (default: ./zl4.conf)
     \\  -t, --test            check the configuration's run plan and exit; binds nothing
     \\  -w, --workers <n>     override the worker count
+    \\  --update <socket>     submit the -c file as a routing-policy update to a
+    \\                        running zl4's policy_socket; prints its answer
     \\  -v, --verbose         debug logging
     \\  -V, --version         print version and exit
     \\  -h, --help            this message
@@ -50,6 +53,9 @@ var g_stop = std.atomic.Value(bool).init(false);
 /// a refusal has relayed nothing; after it, a failure ends a run that served.
 var g_served = false;
 
+/// `-w`, applied to a policy update's candidate as to the start (#179).
+var g_workers_override: u32 = 0;
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -60,6 +66,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var verbose = false;
     var workers_override: u32 = 0;
     var evidence_dir: ?[]const u8 = null;
+    var update_socket: ?[]const u8 = null;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -77,6 +84,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (eq(a, "-c") or eq(a, "--config")) {
             path = args.next() orelse {
                 sys.err("missing argument to -c", .{});
+                return 2;
+            };
+        } else if (eq(a, "--update")) {
+            update_socket = args.next() orelse {
+                sys.err("missing argument to --update", .{});
                 return 2;
             };
         } else if (eq(a, "--evidence-dir")) {
@@ -105,6 +117,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         sys.err("cannot read configuration '{s}'", .{path});
         return 2;
     };
+    // The running process parses and compiles it; this one only sends it.
+    if (update_socket) |sock| return policy.submit(sock, text);
 
     var cfg = config.parse(gpa, text) catch |e| {
         sys.err("configuration error: {s}", .{@errorName(e)});
@@ -114,6 +128,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Command line wins over the file's `log` directive.
     if (verbose) sys.level = .debug;
     if (workers_override != 0) cfg.workers = workers_override;
+    g_workers_override = workers_override;
 
     // The same plan for `-t` and for a start: whatever one refuses, the
     // other refuses with the same words, before anything is bound.
@@ -308,6 +323,12 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     const signals = try StopSignals.open();
     defer signals.close();
 
+    // --- policy updates (#179) -------------------------------------------
+    // Opt-in, and then required: bound before anything is staged, read only
+    // by this thread once the run serves.
+    var policy_ctl = try policy.Control.open(gpa, cfg, shared.groups, g_workers_override);
+    defer if (policy_ctl) |*c| c.close();
+
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
     // --- control capacity (#171) ---------------------------------------
@@ -416,7 +437,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
-    _ = signals.wait(&g_stop);
+    _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null);
 
     sys.info("shutting down", .{});
     owned_workers.stopAndJoin();
@@ -655,11 +676,16 @@ const StopSignals = struct {
     /// Returns when a stop signal arrives, or when `stop` is set: a worker
     /// whose ring became unusable sets it (worker.zig). The flag is looked at
     /// every 200 ms.
-    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool)) Cause {
+    /// `updates`, when the configuration has a policy socket, is served
+    /// between polls; the signal descriptor is always looked at first.
+    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control) Cause {
         var info: [128]u8 = undefined; // one signalfd_siginfo
         while (!stop.load(.acquire)) {
-            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-            const rc = linux.poll(&pfd, 1, 200);
+            var pfd = [_]linux.pollfd{
+                .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = if (updates) |u| u.fd else -1, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const rc = linux.poll(&pfd, 2, 200);
             switch (linux.errno(rc)) {
                 .SUCCESS => if (rc == 0) continue,
                 .INTR => continue,
@@ -669,6 +695,10 @@ const StopSignals = struct {
                     sys.sleepMs(200);
                     continue;
                 },
+            }
+            if (pfd[0].revents == 0) {
+                if (updates) |u| u.serve();
+                continue;
             }
             // Ready: a stop signal is pending, or the descriptor is broken.
             // Either way the wait is over. Only an interrupted read is
@@ -790,7 +820,7 @@ fn signalOrFlagEndsTheWait() !void {
     for ([_]linux.SIG{ .TERM, .INT, .QUIT }) |sig| {
         // Blocked, it stays pending until the wait reads it.
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(linux.getpid(), sig)));
-        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop));
+        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop, null));
     }
     // No signal now: only the flag, set by another thread as a worker would.
     const setter = try std.Thread.spawn(.{}, struct {
@@ -799,7 +829,7 @@ fn signalOrFlagEndsTheWait() !void {
             flag.store(true, .release);
         }
     }.run, .{&stop});
-    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop));
+    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop, null));
     setter.join();
 }
 
@@ -843,6 +873,7 @@ comptime {
     _ = @import("bufring.zig");
     _ = @import("rearm.zig");
     _ = @import("upstream.zig");
+    _ = @import("policy.zig");
     _ = @import("health.zig");
     _ = @import("proxyproto.zig");
     _ = @import("metrics.zig");

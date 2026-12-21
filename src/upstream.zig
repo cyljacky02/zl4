@@ -20,10 +20,16 @@ pub const ServerState = struct {
     conns: std.atomic.Value(u64) = .init(0),
     fails: std.atomic.Value(u64) = .init(0),
     up: std.atomic.Value(u8) = .init(1),
+    /// The routing policy for new assignments (#179): the server's weight and
+    /// whether it takes new assignments at all. Written only by a policy
+    /// publication (`Group.publishPolicy`), under the group's `policy_seq`;
+    /// health never writes them, and they never move an existing flow.
+    weight: std.atomic.Value(u16) = .init(1),
+    assign: std.atomic.Value(u8) = .init(1),
     /// Owned by the health-check thread.
     rise_n: u8 = 0,
     fall_n: u8 = 0,
-    _pad: [37]u8 = @splat(0),
+    _pad: [34]u8 = @splat(0),
 
     comptime {
         std.debug.assert(@sizeOf(ServerState) == 64);
@@ -106,8 +112,16 @@ pub const Group = struct {
     servers: []const cfg.Server,
     state: []ServerState,
     balance: cfg.Balance,
-    /// Bumped whenever the healthy set changes; workers watch it.
+    /// Bumped whenever the healthy set or the routing policy changes;
+    /// workers watch it.
     version: std.atomic.Value(u32) = .init(1),
+    /// Sequence lock over every server's `weight` and `assign` (#179): odd
+    /// while a publication writes them, so a worker never copies a mix of
+    /// two policies.
+    policy_seq: std.atomic.Value(u32) = .init(0),
+    /// The policy generation this group's servers carry: 1 at the start,
+    /// raised by every applied update.
+    policy_gen: std.atomic.Value(u64) = .init(1),
     /// Passive-failure threshold before ejecting a backend (0 = never).
     passive_fail: u32 = 0,
     /// One per server when health checks are on, else empty.
@@ -170,6 +184,49 @@ pub const Group = struct {
         }
     }
 
+    /// Sets each server's start policy from the configuration. Before any
+    /// worker or thread reads the group.
+    pub fn initPolicy(self: *Group) void {
+        for (self.servers, self.state) |s, *st| {
+            st.weight.store(s.weight, .monotonic);
+            st.assign.store(@intFromBool(s.assign), .monotonic);
+        }
+    }
+
+    /// Publishes a validated policy for new assignments (#179). `servers`
+    /// is the candidate's server list for this listener, already checked to
+    /// be the same servers in the same order (`policy.stage`). One writer
+    /// only: the main thread. Existing flows keep their backend; health
+    /// state is untouched.
+    pub fn publishPolicy(self: *Group, servers: []const cfg.Server, generation: u64) void {
+        std.debug.assert(servers.len == self.state.len);
+        _ = self.policy_seq.fetchAdd(1, .seq_cst); // odd: writing
+        for (servers, self.state) |s, *st| {
+            st.weight.store(s.weight, .seq_cst);
+            st.assign.store(@intFromBool(s.assign), .seq_cst);
+        }
+        _ = self.policy_seq.fetchAdd(1, .seq_cst); // even: published
+        self.policy_gen.store(generation, .seq_cst);
+        _ = self.version.fetchAdd(1, .seq_cst);
+    }
+
+    /// Copies the published policy into `weights`: a server's weight, or 0
+    /// when it takes no new assignments. Never a mix of two publications.
+    pub fn copyPolicy(self: *const Group, weights: []u16) void {
+        while (true) {
+            const s1 = self.policy_seq.load(.seq_cst);
+            if (s1 & 1 != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            for (self.state, weights) |*st, *w| {
+                const wt = st.weight.load(.seq_cst);
+                w.* = if (st.assign.load(.seq_cst) != 0) wt else 0;
+            }
+            if (self.policy_seq.load(.seq_cst) == s1) return;
+        }
+    }
+
     pub fn acquire(self: *Group, i: u16) void {
         _ = self.state[i].active.fetchAdd(1, .monotonic);
         _ = self.state[i].conns.fetchAdd(1, .monotonic);
@@ -209,6 +266,9 @@ pub const Selector = struct {
 
     healthy: []u16 = &.{},
     n_healthy: u16 = 0,
+    /// The policy for new assignments this worker last copied (#179):
+    /// each server's weight, 0 for one that takes no new assignments.
+    weights: []u16 = &.{},
     /// Smooth weighted round-robin credits, indexed like `group.servers`.
     credits: []i32 = &.{},
     total_weight: u32 = 0,
@@ -220,17 +280,20 @@ pub const Selector = struct {
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
         const table_len: usize = if (group.balance == .hash) TABLE_SIZE else 0;
-        const bytes = n * @sizeOf(u16) + n * @sizeOf(i32) + table_len * @sizeOf(u16) + 64;
+        const bytes = 2 * n * @sizeOf(u16) + n * @sizeOf(i32) + table_len * @sizeOf(u16) + 64;
         self.mem = try sys.mapAnon(bytes);
 
         var p: usize = 0;
         const healthy_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
+        p += std.mem.alignForward(usize, n * @sizeOf(u16), 8);
+        const weights_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
         p += std.mem.alignForward(usize, n * @sizeOf(u16), 8);
         const credits_ptr: [*]i32 = @ptrCast(@alignCast(self.mem.ptr + p));
         p += std.mem.alignForward(usize, n * @sizeOf(i32), 8);
 
         self.group = group;
         self.healthy = healthy_ptr[0..n];
+        self.weights = weights_ptr[0..n];
         self.credits = credits_ptr[0..n];
         if (table_len > 0) {
             const table_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
@@ -253,22 +316,27 @@ pub const Selector = struct {
         self.n_healthy = 0;
         self.total_weight = 0;
         self.uniform = true;
-        for (self.group.servers, 0..) |s, i| {
+        // Eligibility for a new assignment is the policy's (weight above 0)
+        // and health's (UP) together; neither writes the other (#179).
+        self.group.copyPolicy(self.weights);
+        for (self.weights, 0..) |wt, i| {
             self.credits[i] = 0;
-            if (!self.group.isUp(@intCast(i))) continue;
+            if (wt == 0 or !self.group.isUp(@intCast(i))) continue;
             self.healthy[self.n_healthy] = @intCast(i);
             self.n_healthy += 1;
-            self.total_weight += s.weight;
-            if (s.weight != 1) self.uniform = false;
+            self.total_weight += wt;
+            if (wt != 1) self.uniform = false;
         }
-        // Every backend down: fail open rather than blackhole, and let the
-        // connect attempt itself decide. Mirrors haproxy/nginx behaviour.
+        // Every assignable backend down: fail open rather than blackhole,
+        // and let the connect attempt itself decide. Mirrors haproxy/nginx
+        // behaviour. A backend the policy excludes stays excluded.
         if (self.n_healthy == 0) {
-            for (self.group.servers, 0..) |s, i| {
+            for (self.weights, 0..) |wt, i| {
+                if (wt == 0) continue;
                 self.healthy[self.n_healthy] = @intCast(i);
                 self.n_healthy += 1;
-                self.total_weight += s.weight;
-                if (s.weight != 1) self.uniform = false;
+                self.total_weight += wt;
+                if (wt != 1) self.uniform = false;
             }
         }
         if (self.table.len > 0) self.buildTable();
@@ -278,6 +346,7 @@ pub const Selector = struct {
     /// weights it degenerates to picking the largest hash, which needs no
     /// floating point at all.
     fn buildTable(self: *Selector) void {
+        if (self.n_healthy == 0) return;
         for (self.table, 0..) |*slot, i| {
             var best_idx: u16 = self.healthy[0];
             var best: f64 = -std.math.inf(f64);
@@ -293,7 +362,7 @@ pub const Selector = struct {
                 } else {
                     const u = @as(f64, @floatFromInt(h >> 11)) * 0x1.0p-53;
                     const denom = -@log(@max(u, 1e-300));
-                    const score = @as(f64, @floatFromInt(self.group.servers[si].weight)) / denom;
+                    const score = @as(f64, @floatFromInt(self.weights[si])) / denom;
                     if (score > best) {
                         best = score;
                         best_idx = si;
@@ -306,7 +375,7 @@ pub const Selector = struct {
 
     inline fn load(self: *Selector, si: u16) u64 {
         const a = self.group.state[si].active.load(.monotonic);
-        return (@as(u64, a) << 16) / @max(1, self.group.servers[si].weight);
+        return (@as(u64, a) << 16) / @max(1, self.weights[si]);
     }
 
     /// Choose a backend. `key` drives source affinity, `avoid` skips a backend
@@ -341,7 +410,7 @@ pub const Selector = struct {
         var best: u16 = self.healthy[0];
         var best_credit: i32 = std.math.minInt(i32);
         for (self.healthy[0..self.n_healthy]) |si| {
-            self.credits[si] += @intCast(self.group.servers[si].weight);
+            self.credits[si] += @intCast(self.weights[si]);
             if (self.credits[si] > best_credit) {
                 best_credit = self.credits[si];
                 best = si;
@@ -378,7 +447,7 @@ pub const Selector = struct {
         if (self.uniform) return self.healthy[rng.below(self.n_healthy)];
         var r = rng.below(self.total_weight);
         for (self.healthy[0..self.n_healthy]) |si| {
-            const w = self.group.servers[si].weight;
+            const w = self.weights[si];
             if (r < w) return si;
             r -= w;
         }
@@ -418,6 +487,7 @@ test "round robin honours weights" {
     s[0].weight = 3;
     s[1].weight = 1;
     s[2].weight = 1;
+    g.initPolicy();
 
     var sel: Selector = .{};
     try sel.init(&g);

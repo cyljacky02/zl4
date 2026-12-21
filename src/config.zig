@@ -28,6 +28,10 @@ pub const ProxyProtocol = enum { none, v1, v2 };
 pub const Server = struct {
     addr: Addr,
     weight: u16 = 1,
+    /// `assign=off`: the server takes no new assignments (#179). Its existing
+    /// flows and its health checks are unaffected. Part of the routing policy
+    /// a live update may change.
+    assign: bool = true,
     /// Address probed by the health checker (defaults to `addr`).
     check_addr: Addr = .{},
     /// Index into the flat global server table.
@@ -250,6 +254,13 @@ pub const Config = struct {
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
     stats: ?Addr = null,
+    /// `policy_socket <absolute path>` (#179): opt-in. A Unix datagram socket
+    /// through which `zl4 --update` submits a routing-policy update. Empty:
+    /// no update path, as before.
+    policy_socket: []const u8 = "",
+    /// The level the file's `log` directive set; null without one. Read at
+    /// the start only.
+    log_level: ?sys.Level = null,
     /// The `cell` blocks as written, then, after `plan.compile`, the run's
     /// cells: each declared one, and the implicit `default` when a listener
     /// names none.
@@ -493,6 +504,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.drain_timeout_ms = @intCast(try parseDuration(val));
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
+        } else if (std.mem.eql(u8, tok, "policy_socket")) {
+            if (val.len == 0 or val.len >= 108 or val[0] != '/') return error.BadValue;
+            cfg.policy_socket = try alloc.dupe(u8, val);
         } else if (std.mem.eql(u8, tok, "log")) {
             sys.level = if (std.mem.eql(u8, val, "debug"))
                 .debug
@@ -502,6 +516,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
                 .warn
             else
                 .err;
+            cfg.log_level = sys.level;
         } else {
             sys.err("unknown directive '{s}' near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -610,6 +625,8 @@ fn parseListenerBlock(
                         s.weight = std.math.cast(u16, try parseSize(value)) orelse
                             return error.BadValue;
                         if (s.weight == 0) s.weight = 1;
+                    } else if (std.mem.eql(u8, key, "assign")) {
+                        s.assign = try parseBool(value);
                     } else if (std.mem.eql(u8, key, "check")) {
                         s.check_addr = Addr.parse(value) catch return error.BadAddress;
                     } else {
