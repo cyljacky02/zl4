@@ -787,6 +787,53 @@ pub fn fitsInDeadline(rate: u64, deadline_ms: u32) u64 {
     return std.math.cast(u64, bytes) orelse std.math.maxInt(u64);
 }
 
+/// What a run needs of its configured workers before it may serve (#178;
+/// standing decision 2026-12-21: full membership for plans relying on fixed
+/// capacity, explicit partial-start reporting for the others).
+pub const Membership = union(enum) {
+    /// Fewer workers than configured may serve, and the start says so.
+    partial_permitted,
+    /// An evidence build records every worker.
+    evidence_build,
+    /// `reuseport_steer cpu` gives each worker a fixed slot of the group.
+    steering,
+    /// This enforced cell's budgets bind on each worker: fewer workers is
+    /// less capacity than the plan states.
+    enforced_cell: []const u8,
+
+    pub fn describe(self: Membership, buf: []u8) []const u8 {
+        return switch (self) {
+            .partial_permitted => "a partial start is permitted",
+            .evidence_build => "an evidence build records every worker",
+            .steering => "reuseport_steer cpu gives each worker a fixed slot of every steered group",
+            .enforced_cell => |name| std.fmt.bufPrint(buf, "cell {s} is enforced and its budgets bind on each worker, so fewer workers is less capacity than the plan states", .{name}) catch "an enforced cell's budgets bind on each worker",
+        };
+    }
+};
+
+/// Whether the plan relies on fixed capacity, and so on every configured
+/// worker. A best_effort cell promises nothing per worker.
+pub fn membership(cfg: *const config.Config, evidence: bool) Membership {
+    if (evidence) return .evidence_build;
+    if (cfg.reuseport_steer == .cpu) return .steering;
+    for (cfg.cells) |*c| if (c.guarantee == .enforced) return .{ .enforced_cell = c.name };
+    return .partial_permitted;
+}
+
+test "membership: fixed capacity needs every configured worker, a best_effort plan may start partially" {
+    var cells = [_]config.Cell{ .{ .name = "loose" }, .{ .name = "tight", .guarantee = .enforced } };
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(testing.allocator) };
+    defer cfg.arena.deinit();
+    try testing.expect(membership(&cfg, false) == .partial_permitted);
+    try testing.expect(membership(&cfg, true) == .evidence_build);
+    cfg.cells = cells[0..1];
+    try testing.expect(membership(&cfg, false) == .partial_permitted);
+    cfg.cells = cells[0..];
+    try testing.expectEqualStrings("tight", membership(&cfg, false).enforced_cell);
+    cfg.reuseport_steer = .cpu;
+    try testing.expect(membership(&cfg, false) == .steering);
+}
+
 /// Whether `reuseport_steer cpu`, if set, can hold for `workers` workers on
 /// `cpus` CPUs, judged from the configuration alone; logs why not. `Workers`
 /// asks again with the workers that actually started, then checks what they

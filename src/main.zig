@@ -46,6 +46,10 @@ else
 
 var g_stop = std.atomic.Value(bool).init(false);
 
+/// Whether this run passed its one activation decision (#178): before it,
+/// a refusal has relayed nothing; after it, a failure ends a run that served.
+var g_served = false;
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -139,6 +143,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     run(gpa, run_plan, evidence_dir, &inherited) catch |e| {
         sys.err("fatal: {s}", .{@errorName(e)});
+        // Two terminal outcomes, said apart (#178).
+        if (g_served)
+            sys.err("failed after serving: the run had passed its activation decision and served; its workers stopped as said above", .{})
+        else
+            sys.info("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; everything it bound or took is released, and inherited listeners are closed here, never shut down", .{});
         return 1;
     };
     return 0;
@@ -377,11 +386,27 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         return e;
     };
 
-    // --- activation ---------------------------------------------------------
+    // --- the activation decision (#178) -----------------------------------
+    // Every required facility is staged: workers, signals, health, stats.
+    // One decision lets all of them serve. A stop signal that arrived while
+    // the run was staged is honoured here: the run ends before it serves,
+    // releasing the staged workers and auxiliaries unserved. A signal after
+    // this point stops a serving run, through the drain below.
+    if (signals.pending()) |signo| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        sys.info("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. What the kernel queued on the staged listeners is reset or dropped as they close", .{signo});
+        return;
+    }
+
     // Nothing between here and the shutdown below can fail: the workers and
     // the auxiliaries borrow this frame until that sequence has joined them.
-    // Metrics answer and checks begin, then the workers serve and say how
-    // many of the configured do.
+    // The one serving receipt comes first, then metrics answer, checks begin
+    // and the workers serve. The listeners were bound when the workers were
+    // staged: the kernel has been completing TCP handshakes and queueing
+    // datagrams on them since, and an application gate cannot stop that.
+    g_served = true;
+    serving(&aux, owned_workers, cfg);
     aux.activate();
     owned_workers.activate();
 
@@ -456,10 +481,6 @@ const Auxiliaries = struct {
 
     fn activate(self: *Auxiliaries) void {
         self.gate.store(.open, .release);
-        if (self.checker.shared.cfg.stats) |addr| {
-            var b: [64]u8 = undefined;
-            sys.info("stats endpoint on http://{s}/metrics", .{addr.str(&b)});
-        }
     }
 
     /// A start refused: nothing served. Joins and releases. Repeatable.
@@ -501,6 +522,20 @@ const Auxiliaries = struct {
         if (self.awaitActivation()) self.stats.run();
     }
 };
+
+/// The run's one serving receipt (#178): what passed the activation
+/// decision, and what the kernel did before it.
+fn serving(aux: *const Auxiliaries, workers: *const worker_set.Workers, cfg: *const config.Config) void {
+    var sb: [96]u8 = undefined;
+    var ab: [64]u8 = undefined;
+    const stats = if (cfg.stats) |addr|
+        std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{addr.str(&ab)}) catch "stats endpoint on"
+    else
+        "no stats endpoint";
+    sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel completed TCP handshakes and queued datagrams on them before this line, and those are relayed from now on. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
+        workers.serving(), cfg.workers, aux.checker.targets.len, stats,
+    });
+}
 
 const Admitted = struct { claims: claim.Claims, nofile: u64 };
 
@@ -564,6 +599,19 @@ const StopSignals = struct {
             return error.StopSignalsUnavailable;
         }
         return .{ .fd = fd };
+    }
+
+    /// A stop signal already queued, consumed: its number. Asked once, at
+    /// the activation decision; a poll or read that fails says nothing is
+    /// pending, and `wait` then sees the same descriptor.
+    fn pending(self: StopSignals) ?u32 {
+        var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, 0);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+        var info: linux.signalfd_siginfo = undefined;
+        const n = linux.read(self.fd, std.mem.asBytes(&info), @sizeOf(linux.signalfd_siginfo));
+        if (linux.errno(n) != .SUCCESS or n != @sizeOf(linux.signalfd_siginfo)) return null;
+        return info.signo;
     }
 
     /// Returns when a stop signal arrives, or when `stop` is set: a worker

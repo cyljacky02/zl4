@@ -685,6 +685,7 @@ def signal_staged(exe, root, tag_prefix, a, b, port=P):
     px.launch([HOLD_SPAWN])
     time.sleep(HOLD / 2)
     t_signal = time.monotonic()
+    serving_at_signal = 'workers running' in px.seen
     if px.pid:
         os.kill(px.pid, signal.SIGTERM)
     rc = px.wait_exit(HOLD + 6)
@@ -703,8 +704,7 @@ def signal_staged(exe, root, tag_prefix, a, b, port=P):
                lines=[ln for ln in text.splitlines() if 'serving' in ln or 'stop' in ln][-4:],
                closed=px.listeners_closed_before_exit(P), stale=listening_sockets(P), **summary(tagger, a, b))
     checks = dict(
-        signalled_while_staged=px.pid is not None and 'workers running' not in px.seen
-        and obs['signalled_after'] < HOLD,
+        signalled_while_staged=px.pid is not None and not serving_at_signal and obs['signalled_after'] < HOLD,
         queued_arrivals=len(queued) > 0,
         exits_by_itself_clean=not alive and rc == 0,
         says_stopped_before_serving='stopped before serving' in text,
