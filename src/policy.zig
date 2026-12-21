@@ -577,6 +577,75 @@ test "the writer never overwrites a slot a reader holds, and the reader never wa
     try testing.expectEqual(@as(u64, 3), try pol.publish(&next));
 }
 
+test "rollback A to B to A: a borrower of B's generation withholds its slot; the next update is refused busy within the bound, counted, and applies once it is released (#180)" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const pol = fx.pol();
+    var r = Reply{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
+    try testing.expectEqualStrings("applied generation=2", r.text());
+    // A worker still counted in generation 2 (B): a real borrower.
+    const borrower = pol.acquire();
+    try testing.expectEqual(@as(u64, 2), borrower.generation);
+    // Rollback to A uses the other slot: it never waits for B's borrowers.
+    r = .{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(base_text, &r));
+    try testing.expectEqualStrings("applied generation=3", r.text());
+    try testing.expectEqual(@as(u16, 0), try fx.picks(0));
+    try testing.expectEqual(@as(u16, 0), try fx.picks(1));
+    var s = pol.stats();
+    try testing.expectEqual(@as(u64, 3), s.generation);
+    try testing.expectEqual(@as(u32, 1), s.retiring_borrowers);
+    // Another update needs B's slot: refused within the bound, nothing
+    // published, counted as busy, not as a shape rejection.
+    const t0 = sys.nowMs();
+    r = .{};
+    try testing.expectEqual(Verdict.busy, fx.submitText(policy_b, &r));
+    const took = sys.nowMs() - t0;
+    try testing.expect(took <= busy_bound_ms + 200);
+    if (std.mem.find(u8, r.text(), "rejected generation=3 reason=generation 2 still has 1 borrower") == null) {
+        std.debug.print("reply: {s}\n", .{r.text()});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(u64, 3), pol.generation());
+    try testing.expectEqual(@as(u16, 0), try fx.picks(0));
+    s = pol.stats();
+    try testing.expectEqual(@as(u64, 1), s.busy);
+    try testing.expectEqual(@as(u64, 2), s.applied);
+    try testing.expectEqual(@as(u64, 0), s.rejected);
+    // The last borrower settles: the slot is reclaimed and the same
+    // update applies.
+    pol.release(borrower);
+    try testing.expectEqual(@as(u32, 0), pol.stats().retiring_borrowers);
+    r = .{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
+    try testing.expectEqualStrings("applied generation=4", r.text());
+    try testing.expectEqual(@as(u16, 1), try fx.picks(0));
+    try testing.expectEqual(@as(u64, 3), pol.stats().applied);
+}
+
+test "a selector that keeps serving does not borrow a generation: rollback and the next update apply with every worker's selector alive (#180)" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var sels: [2]upstream.Selector = .{ .{}, .{} };
+    for (&sels, 0..) |*sel, i| try sel.init(&fx.groups[i]);
+    defer for (&sels) |*sel| sel.deinit();
+    var rng = pool.Rng.init(3);
+    const texts = [_][]const u8{ policy_b, base_text, policy_b, base_text };
+    for (texts, 0..) |t, k| {
+        var r = Reply{};
+        try testing.expectEqual(Verdict.applied, fx.submitText(t, &r));
+        const want: u16 = if (k % 2 == 0) 1 else 0;
+        for (&sels) |*sel| try testing.expectEqual(want, sel.pick(&rng, 0, upstream.NO_SERVER).?);
+        const s = fx.pol().stats();
+        try testing.expectEqual(@as(u32, 0), s.active_borrowers);
+        try testing.expectEqual(@as(u32, 0), s.retiring_borrowers);
+    }
+    try testing.expectEqual(@as(u64, 5), fx.pol().generation());
+}
+
 /// What one reader-writer run saw (#179). Said in full when a check fails.
 const OverlapCounts = struct {
     launch_delay_ms: u64,
