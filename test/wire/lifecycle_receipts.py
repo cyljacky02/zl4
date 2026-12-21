@@ -26,6 +26,10 @@ Cases:
   stalled_update      the pipe is full: `--update` still gets its answer
                       (applied generation=2, exit 0); the next connection goes
                       to B and the metrics say generation 2.
+  stalled_then_read   the pipe is full across an update, then the driver
+                      reads while zl4 still serves: the kept update line
+                      arrives, in order, without another line being written,
+                      and the stop and withdrawal receipts follow.
   log_err_receipts    `log err`: the serving receipt, the rcvbuf adjustment
                       (3g asked, more than setsockopt's int holds), the stop
                       receipt and the withdrawal receipt are all written;
@@ -42,7 +46,7 @@ from pathlib import Path as P
 H = '127.0.0.1'
 T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
-CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'log_err_receipts', 'log_err_refused', 'log_err_partial']
+CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial']
 
 
 class Backend:
@@ -303,6 +307,40 @@ def case_stalled_update(exe, root):
                       acknowledged=cli.returncode == 0 and cli.stdout.strip() == 'applied generation=2',
                       b_after=after == 'B:upd2' and b.seen.count('upd2') == 1 and 'upd2' not in a.seen, generation_2=gen2 == 2,
                       stderr_unread=depth == px.capacity, stops=stop['exited_in_window'] and stop['rc'] == 0)
+        return obs, checks
+    finally:
+        px.close()
+
+
+def case_stalled_then_read(exe, root):
+    a, b = Backend('A', A_PORT), Backend('B', B_PORT)
+    sockdir = root / 'ctl'
+    sockdir.mkdir(mode=0o700)
+    sock = sockdir / 'policy.sock'
+    px = Proxy(exe, root, conf(sock=sock), 'stalled_then_read')
+    (root / 'B.conf').write_text(conf(sock=sock, a=False))
+    try:
+        px.launch()
+        served = px.wait_text('] serving: ', 5)
+        time.sleep(0.05)
+        px.drain()
+        mark = len(px.buf)
+        full = px.fill()
+        cli = sp.run([str(exe), '-c', str(root / 'B.conf'), '--update', str(sock)], capture_output=True, text=True, timeout=20)
+        after = trip('later1')
+        held = px.depth() == px.capacity
+        # Read the filler and whatever zl4 kept, while it serves.
+        kept = px.wait_text('policy update: applied generation=2', 3)
+        stop = stop_observed(px)
+        px.drain()
+        text = bytes(px.buf[mark:]).replace(b'~', b'').decode(errors='replace')
+        order = [text.find(k) for k in ('policy update: applied generation=2', 'shutting down', 'listeners withdrawn')]
+        obs = dict(served=served, pipe_full=full, cli_rc=cli.returncode, cli_out=cli.stdout.strip(), after=after, held_until_read=held,
+                   kept_line_arrived=kept, order=order, dropped=re.findall(r'.*dropped.*', text)[:2], **stop)
+        checks = dict(served=served, acknowledged=cli.returncode == 0 and cli.stdout.strip() == 'applied generation=2',
+                      b_after=after == 'B:later1' and b.seen.count('later1') == 1, held_until_read=held, kept_line_arrived=kept,
+                      in_order=all(i >= 0 for i in order) and order == sorted(order), nothing_dropped=not obs['dropped'],
+                      stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
     finally:
         px.close()

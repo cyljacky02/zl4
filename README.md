@@ -586,7 +586,7 @@ generation=N` (exit 0, nothing published), or `rejected generation=N
 reason=...` (exit 1, nothing published). Exit 2 says the outcome is not
 known to have happened: nothing was submitted (no such socket, its queue is
 full: the send never waits), or no answer came within 10 s, which does not
-say whether the update was applied; the running log says. The client
+say whether the update was applied. The client
 connects to the socket, so only that socket can answer it. `--update`
 cannot be combined with `-t`, `-w` or `--evidence-dir` (exit 2, nothing
 submitted). `-t` alone checks a file's static validity, the plan; it does
@@ -602,6 +602,28 @@ order), `balance`, workers, cells, timers, health settings, socket options,
 `stats`, `log` and `policy_socket` itself. Those need a restart, and a
 restart is not hitless: established TCP connections end and UDP clients get
 new upstream sockets. Comments and blank lines are not differences.
+
+Four things are apart, and none implies the next (#178):
+
+* **Application**: the generation is published; new assignments use it
+  from that store on. It happens before anything is said about it.
+* **Acknowledgement**: the answer `--update` prints. It is sent right
+  after the publication and before the log line, and neither waits for a
+  reader of zl4's stderr. A lost or late answer (exit 2) is not a failed
+  update: the generation may already serve.
+* **Current observable state**: what this process serves now, read
+  independently of the answer: `zl4_policy_generation` and
+  `zl4_policy_updates` on the stats endpoint, and the backends new
+  connections reach. After exit 2, read these before deciding anything;
+  do not resubmit blindly, and do not take the log as proof, since its
+  lines are written only as far as a reader takes them (see Activation).
+  A matching generation says this process converged, not which request
+  changed it.
+* **Restart**: a generation is this process's counter, starting at 1. It
+  is not stored, and a restarted zl4 serves the file it was started with
+  at generation 1, whatever the previous run had applied. Generation 2 of
+  one run and generation 2 of the next need not route alike. Keeping the
+  desired file, and re-applying it after a restart, is the deployer's.
 
 What an update does and does not do:
 
@@ -999,6 +1021,28 @@ said apart:
   (`shutting down`, drain, status 0).
 - **Failed after serving**, status 1: `fatal: <reason>` and `failed after
   serving`, for example a worker's unusable ring.
+
+These receipts are written at every `log` level, `log err` included, and so
+are `shutting down`, each `worker N: listeners withdrawn`, `partial start`
+and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
+larger than setsockopt's int is asked as 2147483647 and said so). Receipts
+keep their `[info ]` tag and deviations their `[warn ]` tag.
+
+zl4 does not wait for its stderr. When stderr is a pipe, zl4 writes through
+a non-blocking description of its own (`/proc/self/fd/2`); when it is a
+socket, with `MSG_DONTWAIT`. The inherited descriptor's flags are never
+changed, since whoever started zl4 shares them. A regular file is written
+as before. A line the reader has no room for is kept, in order, up to
+256 KiB, and goes out with the next line written or the main thread's
+next periodic check while the run serves; past that, lines are dropped and the count is written once
+the reader catches up. At exit zl4 writes only what the reader has room
+for at that moment. So a reader that stops reading cannot hold the
+activation, the stop or an update's answer, but it does not get the lines
+it did not read: a receipt says what happened when it arrives, and its
+absence proves nothing. The exit status, the listeners, the peers and the
+stats endpoint are the evidence that does not depend on a reader. If a
+pipe cannot be reopened (no `/proc`), zl4 says so and its writes stay
+blocking.
 
 The ingress guarantee is zl4's, not the kernel's. Activation gates what
 zl4 does: before it, no byte is relayed, no check is sent and no scrape is
