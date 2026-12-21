@@ -475,7 +475,7 @@ pub const Registry = struct {
     /// sample at most 181 (64 bytes each for listener and cell). Budget
     /// series: 21 per cell and 6 per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
         n += (self.cell_names.len * (9 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
@@ -500,6 +500,8 @@ const HEALTH_BYTES_PER_SERVER = 2048;
 const HEALTH_BYTES_PER_LISTENER = 1024;
 /// Eleven series of at most ~150 bytes each (a 64-byte cell name).
 const CONTROL_BYTES_PER_POOL = 2048;
+/// The routing policy's nine series and three TYPE lines (#180), fixed.
+const POLICY_BYTES = 1024;
 
 const Field = struct {
     name: []const u8,
@@ -780,6 +782,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
     n += renderControl(reg, buf[n..]) orelse return buf[0..n];
+    n += renderPolicy(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -944,6 +947,34 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
             if (!out.line("zl4_control_acquire_refused{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
         }
     }
+    return out.buffer.n;
+}
+
+/// The run's routing policy for new assignments (#179, #180), one set for the
+/// whole plan, so a fixed number of series:
+///
+///   zl4_policy_generation   the generation new assignments use
+///   zl4_policy_borrowers    generation="active|retiring": workers counted in
+///                           the active slot and in the replaced one; the
+///                           replaced generation is retained only while its
+///                           count is above 0, and an update that needs its
+///                           slot then is refused as busy. Counted between
+///                           two equal reads of the generation; absent, with
+///                           a comment saying so, when that never held
+///   zl4_policy_updates      outcome="applied|unchanged|rejected|busy";
+///                           applied is the generation's own (generation-1)
+///
+/// Generations say nothing about existing flows: they keep their backends.
+fn renderPolicy(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (reg.groups.len == 0) return 0;
+    const p = reg.groups[0].policy orelse return 0;
+    const s = p.stats();
+    if (!out.line("# TYPE zl4_policy_generation gauge\nzl4_policy_generation {d}", .{s.generation})) return null;
+    if (s.borrowers) |b| {
+        if (!out.line("# TYPE zl4_policy_borrowers gauge\nzl4_policy_borrowers{{generation=\"active\"}} {d}\nzl4_policy_borrowers{{generation=\"retiring\"}} {d}", .{ b.active, b.retiring })) return null;
+    } else if (!out.line("# zl4_policy_borrowers unavailable: a publication happened during every count; not attributed to a generation", .{})) return null;
+    if (!out.line("# TYPE zl4_policy_updates counter\nzl4_policy_updates{{outcome=\"applied\"}} {d}\nzl4_policy_updates{{outcome=\"unchanged\"}} {d}\nzl4_policy_updates{{outcome=\"rejected\"}} {d}\nzl4_policy_updates{{outcome=\"busy\"}} {d}", .{ s.applied, s.unchanged, s.rejected, s.busy })) return null;
     return out.buffer.n;
 }
 

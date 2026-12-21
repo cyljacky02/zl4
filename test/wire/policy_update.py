@@ -39,6 +39,32 @@ Cases (one JSON row each):
                           of them and is never marked DOWN.
   socket_exists           a file already at policy_socket refuses the start,
                           before serving, and is left in place.
+  rollback_cohorts        #180: A -> B -> A with three cohorts observed
+                          independently (old A, newly admitted B, post-
+                          rollback): exact backends, upstream tuples, payloads
+                          and both TCP streams in both directions; then B
+                          goes away: B's flows get the documented outcome
+                          (TCP ended by B, UDP unanswered, never moved to A,
+                          nothing counted as moved) while A's cohorts and the
+                          unrelated listener keep working; /metrics states
+                          the generation and update outcomes.
+  held_retirement         #180: a worker keeps borrowing B's generation after
+                          the rollback. Needs the labelled test adapter
+                          (-Dpolicy-hold-test, the borrow is held while
+                          <policy_socket>.hold exists); on any other binary
+                          the case is the negative control (the hold file
+                          does nothing, the next update applies). Adapter:
+                          the next update is refused busy within the bound
+                          with nothing published, /metrics shows the retiring
+                          borrower, every cohort keeps working; once released
+                          the slot is reclaimed, the update applies and B then
+                          A serve again.
+  rollback_late           #180: a check of s2 issued under B settles (fail)
+                          after the rollback, and a reply b2 owes a B client
+                          arrives after it: s2's own state only (s1 never
+                          DOWN, new keys on A, B's TCP stream kept on s2), the
+                          reply reaches the B client on its tuple; then B and
+                          A again, each serving.
 
 Prints one JSON row with --case. Verdict pass only if every check passed.
 """
@@ -62,7 +88,9 @@ T, U, X = 7101, 7201, 7301
 S1, S2, B1, B2, C1 = 9101, 9102, 9201, 9202, 9301
 CHK1, CHK2 = 9111, 9112
 CASES = ('restart_counterexample', 'identical', 'a_to_b', 'rejected', 'health_delay', 'socket_exists',
-         'cli_exclusive', 'unrelated_rr_state', 'hash_weights', 'memory_churn', 'client_bounded', 'socket_dir_untrusted')
+         'cli_exclusive', 'unrelated_rr_state', 'hash_weights', 'memory_churn', 'client_bounded', 'socket_dir_untrusted',
+         'rollback_cohorts', 'held_retirement', 'rollback_late')
+STATS = 7901
 RR, HASH = 7401, 7501
 U1, U2, H1, H2 = 9401, 9402, 9501, 9502
 
@@ -85,6 +113,7 @@ class TcpBackend(threading.Thread):
         super().__init__(daemon=True)
         self.name, self.accepted = name, 0
         self.s = socket.create_server((H, port), backlog=64)
+        self.conns = []
 
     def run(self):
         while True:
@@ -93,7 +122,18 @@ class TcpBackend(threading.Thread):
             except OSError:
                 return
             self.accepted += 1
+            self.conns.append(c)
             threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def outage(self):
+        """The backend goes away: no listener, every connection reset."""
+        self.s.close()
+        for c in self.conns:
+            try:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b'\x01\x00\x00\x00\x00\x00\x00\x00')
+                c.close()
+            except OSError:
+                pass
 
     def serve(self, c):
         try:
@@ -118,6 +158,7 @@ class UdpBackend(threading.Thread):
         self.name, self.seen = name, 0
         self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.s.bind((H, port))
+        self.receipts = []  # (upstream tuple, payload) as this peer saw it
 
     def run(self):
         while True:
@@ -126,7 +167,18 @@ class UdpBackend(threading.Thread):
             except OSError:
                 return
             self.seen += 1
+            self.receipts.append((f'{a[0]}:{a[1]}', d))
             self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
+
+    def outage(self):
+        # Wake the blocked receive first: a socket a thread still waits on
+        # stays bound after close().
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.s.close()
+        self.join(2)
 
 
 class CheckTarget(threading.Thread):
@@ -197,7 +249,7 @@ def new_tcp_backend():
 
 # --- proxy ------------------------------------------------------------------
 
-def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=False, log='', workers=2, extra=''):
+def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=False, log='', workers=2, extra='', stats=False):
     """Policy A (a=True) or B. `assign=False` drops the assign attribute and
     lists only the chosen servers: a form every build parses."""
     off = ' assign=off'
@@ -212,6 +264,8 @@ def conf(sock, a=True, assign=True, extra_udp='', balance='round_robin', health=
     head = f'workers {workers}\naffinity off\nmax_conns 1024\nbuffers 256\nbuffer_size 4096\nsq_entries 256\ndrain_timeout 1s\n' + log
     if sock:
         head += f'policy_socket {sock}\n'
+    if stats:
+        head += f'stats {H}:{STATS}\n'
     return (head +
             f'listen tcp {H}:{T} {{\n  balance {balance}\n{tcp}{hc}}}\n' +
             f'listen udp {H}:{U} {{\n  balance round_robin\n  idle_timeout 60s\n{udp}{extra_udp}}}\n' +
@@ -701,8 +755,393 @@ def case_socket_dir_untrusted(r):
     r.check('socket_dir_untrusted.clean_stop', py.stop() == 0)
 
 
+# --- #180: rollback cohorts ------------------------------------------------
+
+def metrics():
+    """/metrics as {series with labels: value}; the proxy's own account,
+    compared with the peers' receipts, never a substitute for them."""
+    c = socket.create_connection((H, STATS), 2)
+    c.settimeout(3)
+    c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+    buf = b''
+    while True:
+        d = c.recv(65536)
+        if not d:
+            break
+        buf += d
+    c.close()
+    out = {}
+    for line in buf.decode(errors='replace').split('\r\n\r\n', 1)[-1].splitlines():
+        if line and not line.startswith('#'):
+            k, _, v = line.rpartition(' ')
+            out[k] = v
+    return out
+
+
+def policy_metrics():
+    m = metrics()
+    return {k: v for k, v in m.items() if k.startswith('zl4_policy') or k == 'zl4_udp_sessions_moved'}
+
+
+class Cohort:
+    """Clients admitted under one generation: UDP clients on 7201 and one
+    TCP stream on 7101, with what each peer answered at admission."""
+
+    def __init__(self, r, tag, ports, tcp_want, udp_want):
+        self.tag, self.r = tag, r
+        self.udp = {p: udp_client(p) for p in ports}
+        self.first = {p: udp_ask(s, U, f'{tag}-admit-{p}'.encode()) for p, s in self.udp.items()}
+        self.tcp = socket.create_connection((H, T), 2)
+        self.tfirst = tcp_ask(self.tcp, f'{tag}-admit'.encode())
+        r.check(f'{tag}.admitted_udp', all(v['backend'] == udp_want and v['echo_ok'] for v in self.first.values()),
+                seen={p: [v['backend'], v['upstream']] for p, v in self.first.items()})
+        r.check(f'{tag}.admitted_tcp', self.tfirst['backend'] == tcp_want and self.tfirst['echo_ok'], seen=self.tfirst)
+        self.udp_want, self.tcp_want = udp_want, tcp_want
+
+    def still(self, when):
+        """Every member keeps its backend and upstream tuple, whole payloads
+        both ways; the TCP stream carries bytes both ways."""
+        got = {}
+        for p, s in self.udp.items():
+            try:
+                got[p] = udp_ask(s, U, f'{self.tag}-{when}-{p}'.encode())
+            except OSError as e:
+                got[p] = dict(backend=None, upstream=repr(e), echo_ok=False)
+        self.r.check(f'{self.tag}.{when}.udp_kept',
+                     all(got[p]['backend'] == self.udp_want and got[p]['upstream'] == self.first[p]['upstream'] and got[p]['echo_ok']
+                         for p in got),
+                     first={p: v['upstream'] for p, v in self.first.items()}, now={p: [v['backend'], v['upstream']] for p, v in got.items()})
+        try:
+            t = tcp_ask(self.tcp, f'{self.tag}-{when}'.encode())
+        except OSError as e:
+            t = dict(backend=None, echo_ok=False, err=repr(e))
+        self.r.check(f'{self.tag}.{when}.tcp_both_ways', t['backend'] == self.tcp_want and t['echo_ok'], seen=t)
+
+    def eofs(self):
+        self.tcp.shutdown(socket.SHUT_WR)
+        self.tcp.settimeout(3)
+        try:
+            rest = self.tcp.recv(100)
+        except OSError as e:
+            rest = repr(e)
+        self.r.check(f'{self.tag}.tcp_both_eofs', rest == b'', got=repr(rest))
+        self.tcp.close()
+
+
+def unrelated(r, when):
+    ax = udp_ask(r.wx, X, f'x-{when}'.encode())
+    r.check(f'unrelated.{when}', ax['backend'] == 'c1' and ax['upstream'] == r.x_first['upstream'] and ax['echo_ok'],
+            first=r.x_first['upstream'], now=ax['upstream'])
+
+
+def rollback_setup(r, workers=2):
+    px = Proxy(r.binary, r.d, conf(r.sock, a=True, workers=workers, stats=True), 'a')
+    require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
+    r.wx = udp_client(5101)
+    r.x_first = udp_ask(r.wx, X, b'x-admit')
+    old = Cohort(r, 'old_a', (5001, 5002, 5003), 's1', 'b1')
+    u = update(r.binary, r.d, conf(r.sock, a=False, workers=workers, stats=True), r.sock, 'b')
+    r.check('to_b.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
+    newb = Cohort(r, 'new_b', (5011, 5012, 5013), 's2', 'b2')
+    old.still('under_b')
+    return px, old, newb
+
+
+def rollback(r, tag, workers=2):
+    u = update(r.binary, r.d, conf(r.sock, a=True, workers=workers, stats=True), r.sock, tag)
+    r.check(f'{tag}.answer', u['rc'] == 0 and u['out'] == 'applied generation=3', **u)
+
+
+def case_rollback_cohorts(r):
+    px, old, newb = rollback_setup(r)
+    rollback(r, 'rollback')
+    post = Cohort(r, 'post_a', (5021, 5022, 5023), 's1', 'b1')
+    for c in (old, newb, post):
+        c.still('after_rollback')
+    unrelated(r, 'after_rollback')
+    r.new_keys('after_rollback', 's1', 'b1', base=6100)
+    pm = policy_metrics()
+    r.check('metrics.after_rollback', pm.get('zl4_policy_generation') == '3' and pm.get('zl4_policy_updates{outcome="applied"}') == '2'
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    # B's receipts: each new_b member's admission and later payloads reached
+    # b2 from the tuple it was admitted with; none of them reached b1.
+    b1p = [d for _, d in r.peers['b1'].receipts]
+    r.check('receipts.new_b_only_at_b2', all(any(d == f'new_b-admit-{p}'.encode() and t == newb.first[p]['upstream'] for t, d in r.peers['b2'].receipts)
+                                              for p in newb.udp) and not any(d.startswith(b'new_b') for d in b1p))
+    r.check('receipts.old_and_post_only_at_b1', not any(d.startswith((b'old_a', b'post_a')) for _, d in r.peers['b2'].receipts))
+    # B goes away after the rollback.
+    def sessions():
+        m = metrics()
+        return {k: int(m.get(f'zl4_udp_sessions_{k}', '-1')) for k in ('opened', 'active', 'moved')}
+    s0 = sessions()
+    n_b1 = len(r.peers['b1'].receipts)
+    r.peers['s2'].outage()
+    r.peers['b2'].outage()
+    time.sleep(0.3)
+    lost = {}
+    for p, s in newb.udp.items():
+        s.settimeout(1.0)
+        s.sendto(f'new_b-outage-{p}'.encode(), (H, U))
+        try:
+            d, src = s.recvfrom(65536)
+            lost[p] = dict(answered=d.decode(errors='replace'), src=list(src))
+        except TimeoutError:  # the only expected outcome: lost at B
+            lost[p] = 'timeout'
+    r.check('b_outage.udp_unanswered', all(v == 'timeout' for v in lost.values()), seen=lost)
+    time.sleep(0.5)
+    s1 = sessions()
+    r.check('b_outage.refusal_opens_and_moves_nothing', s1['opened'] == s0['opened'] and s1['moved'] == s0['moved'] == 0
+            and s0['active'] - 3 <= s1['active'] <= s0['active'], before=s0, after_refusal=s1)
+    # The documented outcome: the port-unreachable ends B's flow; the
+    # member's next datagram is a new flow assigned by the current policy
+    # (A). A datagram may still reach the old flow before its end is seen
+    # and is lost there, so up to three tries, each a new payload; the lost
+    # outage datagram is never replayed.
+    again, tries = {}, {}
+    for p, s in newb.udp.items():
+        tries[p] = []
+        for k in range(3):
+            payload = f'new_b-retry{k}-{p}'.encode()
+            s.settimeout(1.0)
+            s.sendto(payload, (H, U))
+            try:
+                d, src = s.recvfrom(65536)
+            except TimeoutError:
+                tries[p].append('timeout')
+                continue
+            name, tup, body = d.split(b'|', 2)
+            again[p] = dict(backend=name.decode(), upstream=tup.decode(), body=body, src=tuple(src), payload=payload)
+            tries[p].append([name.decode(), tup.decode(), list(src)])
+            break
+    r.checks['b_outage.retry_attempts'] = dict(ok=True, tries=tries)
+    b1r = r.peers['b1'].receipts[n_b1:]
+    r.check('b_outage.retry_is_a_new_flow_under_a',
+            len(again) == len(newb.udp) and all(
+                v['backend'] == 'b1' and v['body'] == v['payload'] and v['src'] == (H, U)
+                and sum(1 for t, d in b1r if d == v['payload']) == 1
+                and any(t == v['upstream'] and d == v['payload'] for t, d in b1r) for v in again.values()),
+            retry={p: [v['backend'], v['upstream'], list(v['src'])] for p, v in again.items()})
+    answered = {v['payload'] for v in again.values()}
+    r.check('b_outage.lost_datagrams_never_replayed', not any(d.startswith(b'new_b-outage') or (d.startswith(b'new_b-retry') and d not in answered)
+                                                            for _, d in r.peers['b1'].receipts[n_b1:]))
+    s2 = sessions()
+    r.check('b_outage.retry_opens_one_flow_each_moves_none', s2['opened'] - s0['opened'] == len(newb.udp) and s2['moved'] == 0
+            and s2['active'] == s0['active'], before=s0, after_refusal=s1, after_retry=s2)
+    newb.tcp.settimeout(3)
+    try:
+        newb.tcp.sendall(b'new_b-outage')
+        got = newb.tcp.recv(100)
+    except (ConnectionResetError, BrokenPipeError) as e:
+        got = type(e).__name__
+    r.check('b_outage.tcp_ended_by_b', got in (b'', 'ConnectionResetError', 'BrokenPipeError'), got=repr(got))
+    newb.tcp.close()
+    for c in (old, post):
+        c.still('during_b_outage')
+    unrelated(r, 'during_b_outage')
+    r.new_keys('during_b_outage', 's1', 'b1', base=6200)
+    pm = policy_metrics()
+    r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
+    r.checks['metrics.b_outage_snapshot'] = dict(ok=True, metrics={k: v for k, v in metrics().items() if 'refused' in k or 'receive_error' in k or 'fail' in k})
+    for c in (old, post):
+        c.eofs()
+    r.check('rollback_cohorts.clean_stop', px.stop() == 0)
+
+
+def case_held_retirement(r):
+    adapter = '-Dpolicy-hold-test' in sp.run([r.binary, '-V'], capture_output=True, timeout=10).stdout.decode()
+    r.checks['role'] = dict(ok=True, adapter=adapter)
+    hold = Path(r.sock + '.hold')
+    px = Proxy(r.binary, r.d, conf(r.sock, a=True, workers=1, stats=True), 'a')
+    require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
+    r.wx = udp_client(5101)
+    r.x_first = udp_ask(r.wx, X, b'x-admit')
+    old = Cohort(r, 'old_a', (5001, 5002), 's1', 'b1')
+    hold.write_text('hold\n')  # from here a selector that copies keeps its borrow
+    u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, stats=True), r.sock, 'b')
+    r.check('to_b.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
+    newb = Cohort(r, 'new_b', (5011, 5012), 's2', 'b2')  # copies generation 2 on 7101 and 7201
+    unrelated(r, 'under_b')  # and on 7301
+    s = udp_client(6050)
+    udp_ask(s, X, b'x-new-under-b')
+    s.close()
+    rollback(r, 'rollback', workers=1)
+    post = Cohort(r, 'post_a', (5021, 5022), 's1', 'b1')
+    pm = policy_metrics()
+    want_retiring = '3' if adapter else '0'
+    r.check('held.metrics_retiring_borrowers', pm.get('zl4_policy_borrowers{generation="retiring"}') == want_retiring
+            and pm.get('zl4_policy_generation') == '3', metrics=pm, adapter=adapter)
+    t0 = time.monotonic()
+    u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, stats=True), r.sock, 'b-held')
+    took = time.monotonic() - t0
+    if adapter:
+        r.check('held.refused_busy_within_bound', u['rc'] == 1 and u['out'].startswith('rejected generation=3 reason=generation 2 still has 3 borrowers')
+                and took < 5.0, took_s=round(took, 3), **u)  # bounded, under the client's 10 s; 20 ms is a retry budget, not a promise
+        r.new_keys('held.still_a', 's1', 'b1', n=4, base=6300)
+        for c in (old, newb, post):
+            c.still('while_held')
+        unrelated(r, 'while_held')
+        pm = policy_metrics()
+        r.check('held.metrics_busy_counted', pm.get('zl4_policy_updates{outcome="busy"}') == '1' and pm.get('zl4_policy_generation') == '3'
+                and pm.get('zl4_policy_updates{outcome="rejected"}') == '0', metrics=pm)
+        # The borrow is settled: each holding selector releases on its next turn.
+        hold.unlink()
+        r.new_keys('released', 's1', 'b1', n=2, base=6400)
+        s = udp_client(6450)
+        udp_ask(s, X, b'x-new-release')
+        s.close()
+        pm = policy_metrics()
+        r.check('released.metrics_reclaimed', pm.get('zl4_policy_borrowers{generation="retiring"}') == '0', metrics=pm)
+        u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, stats=True), r.sock, 'b-again')
+    else:
+        # Negative control: an unmodified binary has no hold; nothing withholds B.
+        r.check('control.no_refusal', 'still has' not in u['out'], took_s=round(took, 3), **u)
+        hold.unlink()
+    r.check('reapply.answer', u['rc'] == 0 and u['out'] == 'applied generation=4', **u)
+    r.new_keys('reapply_b', 's2', 'b2', n=4, base=6500)
+    u = update(r.binary, r.d, conf(r.sock, a=True, workers=1, stats=True), r.sock, 'a-again')
+    r.check('reapply_a.answer', u['rc'] == 0 and u['out'] == 'applied generation=5', **u)
+    r.new_keys('reapply_a', 's1', 'b1', n=4, base=6600)
+    for c in (old, newb, post):
+        c.still('after_reapply')
+    unrelated(r, 'after_reapply')
+    pm = policy_metrics()
+    r.check('final.metrics', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
+            and pm.get('zl4_policy_updates{outcome="busy"}') == ('1' if adapter else '0') and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    for c in (old, newb, post):
+        c.eofs()
+    r.check('held_retirement.clean_stop', px.stop() == 0)
+
+
+class BarrierUdpBackend(UdpBackend):
+    """Answers like UdpBackend, except a payload starting b'hold:': its
+    receipt sets `got`, and its answer waits for `release` (a pending reply
+    withheld for as long as the driver says)."""
+
+    def __init__(self, name, port):
+        super().__init__(name, port)
+        self.got, self.release = threading.Event(), threading.Event()
+
+    def run(self):
+        while True:
+            try:
+                d, a = self.s.recvfrom(65536)
+            except OSError:
+                return
+            self.seen += 1
+            self.receipts.append((f'{a[0]}:{a[1]}', d))
+            msg = f'{self.name}|{a[0]}:{a[1]}|'.encode() + d
+            if d.startswith(b'hold:'):
+                self.got.set()
+                threading.Thread(target=self.answer_later, args=(msg, a), daemon=True).start()
+            else:
+                self.s.sendto(msg, a)
+
+    def answer_later(self, msg, a):
+        if self.release.wait(15):
+            self.s.sendto(msg, a)
+
+
+def case_rollback_late(r):
+    """A check of s2 issued under B settles (fail) after the rollback to A,
+    and a reply b2 owes a B client arrives after the rollback: the check moves
+    s2's own state only (s1 never DOWN, new keys on A), and the reply reaches
+    the B client that asked, from b2 on its admitted tuple. Then the change is
+    repeated (B, A) and serves."""
+    r.peers['b2'].outage()
+    slow = BarrierUdpBackend('b2', B2)
+    slow.start()
+    t1, t2 = CheckTarget(CHK1), CheckTarget(CHK2)
+    t1.start()
+    t2.start()
+    px = Proxy(r.binary, r.d, conf(r.sock, a=True, health=True, stats=True), 'a')
+    require(px.wait_serving(), 'proxy with policy A, health and /metrics serves: ' + px.text()[-600:])
+    time.sleep(1.2)
+    old = Cohort(r, 'old_a', (5001, 5002), 's1', 'b1')
+    r.wx = udp_client(5101)
+    r.x_first = udp_ask(r.wx, X, b'x-admit')
+    u = update(r.binary, r.d, conf(r.sock, a=False, health=True, stats=True), r.sock, 'b')
+    r.check('to_b.answer', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
+    nb = udp_client(5011)
+    first = udp_ask(nb, U, b'new_b-admit', timeout=3)
+    r.check('new_b.admitted', first['backend'] == 'b2' and first['echo_ok'], seen=first)
+    tb = socket.create_connection((H, T), 2)
+    r.check('new_b.tcp_admitted', tcp_ask(tb, b'new_b-admit')['backend'] == 's2')
+    t2.frozen.set()
+    filler = socket.socket()
+    filler.settimeout(0.3)
+    try:
+        filler.connect((H, CHK2))
+    except OSError:
+        pass
+    time.sleep(0.8)
+    # A request b2 has received, and withholds its answer to, before the
+    # rollback is submitted; released only once generation 3 is applied.
+    pending = b'hold:new_b-pending'
+    nb.sendto(pending, (H, U))
+    r.check('pending.b_received_before_rollback', slow.got.wait(2.0) and any(d == pending and t == first['upstream'] for t, d in slow.receipts),
+            receipts=[[t, d.decode(errors='replace')] for t, d in slow.receipts])
+    pub = time.monotonic()
+    u = update(r.binary, r.d, conf(r.sock, a=True, health=True, stats=True), r.sock, 'rollback')
+    r.check('rollback.answer', u['rc'] == 0 and u['out'] == 'applied generation=3', **u)
+    early, _, _ = select.select([nb], [], [], 0)
+    r.check('pending.withheld_through_publication', not early and not slow.release.is_set())
+    slow.release.set()
+    nb.settimeout(3)
+    try:
+        d, src = nb.recvfrom(65536)
+        name, tup, body = d.split(b'|', 2)
+        pend = dict(backend=name.decode(), upstream=tup.decode(), body=body, src=tuple(src))
+    except TimeoutError:
+        pend = dict(backend=None, err='timeout')
+    r.check('pending_reply.to_its_b_client', pend.get('backend') == 'b2' and pend.get('upstream') == first['upstream'] and pend.get('body') == pending
+            and pend.get('src') == (H, U) and sum(1 for _, x in slow.receipts if x == pending) == 1
+            and not any(x == pending for _, x in r.peers['b1'].receipts),
+            seen={k: (v.decode(errors='replace') if isinstance(v, bytes) else v) for k, v in pend.items()}, first=first['upstream'])
+    old.still('after_pending')
+    unrelated(r, 'after_pending')
+    post = Cohort(r, 'post_a', (5021,), 's1', 'b1')
+    end = time.monotonic() + 4
+    while time.monotonic() < end and f'backend {H}:{S2} is DOWN' not in px.text():
+        time.sleep(0.05)
+    text = px.text()
+    i_pub = text.find('policy update: applied generation=3')
+    i_down = text.find(f'backend {H}:{S2} is DOWN')
+    down_after = time.monotonic() - pub
+    r.check('late_check.settled_after_rollback', 0 <= i_pub < i_down and down_after < 1.45, i_pub=i_pub, i_down=i_down, down_after_s=round(down_after, 2))
+    r.new_keys('late_check.s2_down', 's1', 'b1', n=4, base=6800)
+    r.check('late_check.s1_never_down', f'backend {H}:{S1} is DOWN' not in px.text())
+    t = tcp_ask(tb, b'new_b-while-s2-down')
+    r.check('late_check.b_tcp_stream_kept_on_s2', t['backend'] == 's2' and t['echo_ok'], seen=t)
+    t2.frozen.clear()
+    filler.close()
+    end = time.monotonic() + 5
+    while time.monotonic() < end and f'backend {H}:{S2} is UP' not in px.text()[i_down:]:
+        time.sleep(0.05)
+    r.check('late_check.s2_up_again', f'backend {H}:{S2} is UP' in px.text()[i_down:])
+    # Repeat the change after retirement: B then A, each serving.
+    u = update(r.binary, r.d, conf(r.sock, a=False, health=True, stats=True), r.sock, 'b-again')
+    r.check('repeat_b.answer', u['rc'] == 0 and u['out'] == 'applied generation=4', **u)
+    tb2 = [new_tcp_backend() for _ in range(4)]
+    r.check('repeat_b.new_tcp_keys', tb2 == ['s2'] * 4, seen=tb2)
+    u = update(r.binary, r.d, conf(r.sock, a=True, health=True, stats=True), r.sock, 'a-again')
+    r.check('repeat_a.answer', u['rc'] == 0 and u['out'] == 'applied generation=5', **u)
+    r.new_keys('repeat_a', 's1', 'b1', n=4, base=6900)
+    pm = policy_metrics()
+    r.check('metrics.final', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    old.still('end')
+    post.still('end')
+    old.eofs()
+    post.eofs()
+    tb.close()
+    nb.close()
+    r.check('rollback_late.clean_stop', px.stop() == 0)
+
+
 def run_case(binary, case):
-    row = dict(case=case, kernel=platform.release(), machine=platform.machine(),
+    version = sp.run([binary, '-V'], capture_output=True, timeout=10).stdout.decode(errors='replace').strip()
+    row = dict(case=case, kernel=platform.release(), machine=platform.machine(), binary_version=version,
+               role='labelled test adapter (-Dpolicy-hold-test), not a release build' if '-Dpolicy-hold-test' in version else 'unmodified binary',
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                netns=os.readlink('/proc/self/ns/net'), uid=os.getuid())
     try:
@@ -714,7 +1153,8 @@ def run_case(binary, case):
              rejected=case_rejected, health_delay=case_health_delay, socket_exists=case_socket_exists,
              cli_exclusive=case_cli_exclusive, unrelated_rr_state=case_unrelated_rr_state, hash_weights=case_hash_weights,
              memory_churn=case_memory_churn, client_bounded=case_client_bounded,
-             socket_dir_untrusted=case_socket_dir_untrusted)[case](r)
+             socket_dir_untrusted=case_socket_dir_untrusted, rollback_cohorts=case_rollback_cohorts,
+             held_retirement=case_held_retirement, rollback_late=case_rollback_late)[case](r)
         row['checks'] = r.checks
         row['failed'] = [k for k, v in r.checks.items() if not v['ok']]
         row['verdict'] = 'pass' if r.checks and not row['failed'] else 'fail'

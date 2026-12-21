@@ -54,7 +54,15 @@ fn ename(e: linux.E) []const u8 {
     return std.enums.tagName(linux.E, e) orelse "an unnamed errno";
 }
 
-pub const Verdict = enum { applied, unchanged, rejected };
+/// `busy`: refused because the replaced generation still has a borrower
+/// (#180); answered as `rejected`, counted apart from a refused update.
+pub const Verdict = enum { applied, unchanged, rejected, busy };
+
+/// The retry budget an update has for the replaced generation's last
+/// borrower before it is refused as busy (#180); a budget, not a promised
+/// end-to-end time. A borrower is a copy in progress, a
+/// few microseconds unless its thread was preempted mid-copy.
+pub const busy_bound_ms: u64 = 20;
 
 pub const Reply = struct {
     buf: [400]u8 = undefined,
@@ -149,6 +157,24 @@ pub fn apply(
     host: plan.Host,
     reply: *Reply,
 ) Verdict {
+    const v = stage(running, pol, text, workers_override, host, reply);
+    pol.note(switch (v) {
+        .applied => .applied,
+        .unchanged => .unchanged,
+        .rejected => .rejected,
+        .busy => .busy,
+    });
+    return v;
+}
+
+fn stage(
+    running: *const config.Config,
+    pol: *upstream.Policy,
+    text: []const u8,
+    workers_override: u32,
+    host: plan.Host,
+    reply: *Reply,
+) Verdict {
     const gen = pol.generation();
     // Its own pages, returned to the kernel when it is released.
     var candidate = config.parse(std.heap.page_allocator, text) catch |e| {
@@ -178,18 +204,25 @@ pub fn apply(
     // A worker copying the previous policy holds its slot for a few
     // microseconds; one preempted there holds it longer. Asked again a few
     // times, then refused rather than written over or waited for.
-    var tries: u8 = 0;
-    while (true) : (tries += 1) {
-        const next = pol.publish(candidate.servers) catch {
-            if (tries < 20) {
-                sys.sleepMs(1);
-                continue;
-            }
-            reply.set("rejected generation={d} reason=a worker is still reading the previous policy; nothing was published; submit again", .{gen});
-            return .rejected;
-        };
-        reply.set("applied generation={d}", .{next});
-        return .applied;
+    // `busy_bound_ms` is the retry budget, not a promised wall time: the
+    // writer can be scheduled late like any thread.
+    const deadline = sys.nowMs() + busy_bound_ms;
+    while (true) {
+        switch (pol.tryPublish(candidate.servers)) {
+            .published => |next| {
+                reply.set("applied generation={d}", .{next});
+                return .applied;
+            },
+            // `n` is the count this refusal was made on, never a later one.
+            .busy => |n| {
+                if (sys.nowMs() < deadline) {
+                    sys.sleepMs(1);
+                    continue;
+                }
+                reply.set("rejected generation={d} reason=generation {d} still has {d} borrower{s} (a worker still reading the previous policy) at the end of a {d} ms retry budget; nothing was published; submit again once it is released", .{ gen, gen -| 1, n, if (n == 1) "" else "s", busy_bound_ms });
+                return .busy;
+            },
+        }
     }
 }
 
@@ -293,12 +326,13 @@ pub const Control = struct {
             var reply = Reply{};
             const verdict: Verdict = if (rc > max_update_bytes) blk: {
                 reply.set("rejected generation={d} reason=the update is larger than {d} bytes; nothing was published", .{ self.policy.generation(), max_update_bytes });
+                self.policy.note(.rejected);
                 break :blk .rejected;
             } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
                 .unchanged => sys.info("policy update: {s}; nothing was published", .{reply.text()}),
-                .rejected => sys.warn("policy update: {s}", .{reply.text()}),
+                .rejected, .busy => sys.warn("policy update: {s}", .{reply.text()}),
             }
             if (flen > @sizeOf(linux.sa_family_t)) {
                 _ = linux.sendto(self.fd, &reply.buf, reply.len, linux.MSG.DONTWAIT, @ptrCast(&from), flen);
@@ -575,6 +609,91 @@ test "the writer never overwrites a slot a reader holds, and the reader never wa
     pol.release(fresh);
     pol.release(held);
     try testing.expectEqual(@as(u64, 3), try pol.publish(&next));
+}
+
+test "rollback A to B to A: a borrower of B's generation withholds its slot; the next update is refused busy within the bound, counted, and applies once it is released (#180)" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const pol = fx.pol();
+    var r = Reply{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
+    try testing.expectEqualStrings("applied generation=2", r.text());
+    // A worker still counted in generation 2 (B): a real borrower.
+    const borrower = pol.acquire();
+    try testing.expectEqual(@as(u64, 2), borrower.generation);
+    // Rollback to A uses the other slot: it never waits for B's borrowers.
+    r = .{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(base_text, &r));
+    try testing.expectEqualStrings("applied generation=3", r.text());
+    try testing.expectEqual(@as(u16, 0), try fx.picks(0));
+    try testing.expectEqual(@as(u16, 0), try fx.picks(1));
+    var s = pol.stats();
+    try testing.expectEqual(@as(u64, 3), s.generation);
+    try testing.expectEqual(@as(u32, 1), s.borrowers.?.retiring);
+    // Another update needs B's slot: refused within the bound, nothing
+    // published, counted as busy, not as a shape rejection.
+    // 20 ms is the retry budget, not a promised wall time: no timing check.
+    r = .{};
+    try testing.expectEqual(Verdict.busy, fx.submitText(policy_b, &r));
+    if (std.mem.find(u8, r.text(), "rejected generation=3 reason=generation 2 still has 1 borrower") == null) {
+        std.debug.print("reply: {s}\n", .{r.text()});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(u64, 3), pol.generation());
+    try testing.expectEqual(@as(u16, 0), try fx.picks(0));
+    s = pol.stats();
+    try testing.expectEqual(@as(u64, 1), s.busy);
+    try testing.expectEqual(@as(u64, 2), s.applied);
+    try testing.expectEqual(@as(u64, 0), s.rejected);
+    // The last borrower settles: the slot is reclaimed and the same
+    // update applies.
+    pol.release(borrower);
+    try testing.expectEqual(@as(u32, 0), pol.stats().borrowers.?.retiring);
+    r = .{};
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
+    try testing.expectEqualStrings("applied generation=4", r.text());
+    try testing.expectEqual(@as(u16, 1), try fx.picks(0));
+    try testing.expectEqual(@as(u64, 3), pol.stats().applied);
+}
+
+test "a selector that keeps serving does not borrow a generation: rollback and the next update apply with every worker's selector alive (#180)" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var sels: [2]upstream.Selector = .{ .{}, .{} };
+    for (&sels, 0..) |*sel, i| try sel.init(&fx.groups[i]);
+    defer for (&sels) |*sel| sel.deinit();
+    var rng = pool.Rng.init(3);
+    const texts = [_][]const u8{ policy_b, base_text, policy_b, base_text };
+    for (texts, 0..) |t, k| {
+        var r = Reply{};
+        try testing.expectEqual(Verdict.applied, fx.submitText(t, &r));
+        const want: u16 = if (k % 2 == 0) 1 else 0;
+        for (&sels) |*sel| try testing.expectEqual(want, sel.pick(&rng, 0, upstream.NO_SERVER).?);
+        const s = fx.pol().stats();
+        try testing.expectEqual(@as(u32, 0), s.borrowers.?.active);
+        try testing.expectEqual(@as(u32, 0), s.borrowers.?.retiring);
+    }
+    try testing.expectEqual(@as(u64, 5), fx.pol().generation());
+}
+
+test "a publication is never seen without its applied count: applied is the generation's own (#180)" {
+    var servers: [4]config.Server = undefined;
+    fourServers(&servers);
+    var pol = try upstream.Policy.init(testing.allocator, &servers);
+    defer testing.allocator.free(pol.slots[0].ptr[0 .. 2 * servers.len]);
+    var next = servers;
+    next[0].weight = 5;
+    // Published, and no outcome noted yet (the writer notes after the store).
+    try testing.expectEqual(@as(u64, 2), try pol.publish(&next));
+    const s = pol.stats();
+    try testing.expectEqual(@as(u64, 2), s.generation);
+    try testing.expectEqual(@as(u64, 1), s.applied);
+}
+
+test "a production selector carries no test-adapter storage (#180)" {
+    try testing.expect(upstream.POLICY_HOLD_TEST or @FieldType(upstream.Selector, "held") == void);
 }
 
 /// What one reader-writer run saw (#179). Said in full when a check fails.
