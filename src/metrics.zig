@@ -866,8 +866,8 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     // One coherent view per listener (#179), taken before anything is
     // written: health, eligibility and fail-open in this scrape all come
     // from it, each listener's from one policy generation. The loan covers
-    // copying the weights, never the rendering. A listener whose health
-    // moved during every look renders health live and leaves the other two
+    // copying the weights, never the rendering. A listener whose health or
+    // policy moved during every look renders health live and leaves the other two
     // out, saying so, rather than combining two readings.
     const Set = upstream.Group.View.Set;
     const GroupSet = std.bit_set.Static(config.MAX_LISTENERS_HINT);
@@ -911,7 +911,7 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
         for (reg.groups, 0..) |*g, gi| {
             const seen = gi < base.len and viewed.isSet(gi);
             if (series == .eligible and g.evidence.len > 0 and !seen and
-                !out.line("# zl4_backend_eligible and zl4_listener_fail_open of listener {s} are left out: its health moved during every look", .{g.label()})) return null;
+                !out.line("# zl4_backend_eligible and zl4_listener_fail_open of listener {s} are left out: its health or policy moved during every look", .{g.label()})) return null;
             for (g.evidence, 0..) |*ev, i| {
                 var abuf: [64]u8 = undefined;
                 const lst = g.label();
@@ -2057,6 +2057,6 @@ test "health series fit their budget at the longest labels and 20-digit values, 
     const out2 = buf[0..len2];
     try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_eligible{") == null);
     try std.testing.expect(std.mem.find(u8, out2, "zl4_listener_fail_open{") == null);
-    try std.testing.expect(std.mem.find(u8, out2, "are left out: its health moved during every look\n") != null);
+    try std.testing.expect(std.mem.find(u8, out2, "are left out: its health or policy moved during every look\n") != null);
     try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_up{") != null);
 }

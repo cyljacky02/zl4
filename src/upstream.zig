@@ -209,14 +209,23 @@ pub const Policy = struct {
 
     /// Counts the caller as a reader of the active slot. Retries only if a
     /// publication happened between its two loads; never waits for one.
+    /// Unbounded only while publications keep racing it; the bounded form is
+    /// `tryAcquire`.
     pub fn acquire(self: *Policy) Read {
         while (true) {
-            const a = self.active.load(.seq_cst);
-            const i: u1 = @intCast(a & 1);
-            _ = self.readers[i].fetchAdd(1, .seq_cst);
-            if (self.active.load(.seq_cst) == a) return .{ .slot = i, .generation = a >> 1, .weights = self.slots[i] };
-            _ = self.readers[i].fetchSub(1, .seq_cst);
+            if (self.tryAcquire()) |r| return r;
         }
+    }
+
+    /// One attempt of `acquire`: null, with the count it took given back,
+    /// if a publication happened between its two loads.
+    pub fn tryAcquire(self: *Policy) ?Read {
+        const a = self.active.load(.seq_cst);
+        const i: u1 = @intCast(a & 1);
+        _ = self.readers[i].fetchAdd(1, .seq_cst);
+        if (self.active.load(.seq_cst) == a) return .{ .slot = i, .generation = a >> 1, .weights = self.slots[i] };
+        _ = self.readers[i].fetchSub(1, .seq_cst);
+        return null;
     }
 
     pub fn release(self: *Policy, r: Read) void {
@@ -352,15 +361,17 @@ pub const Group = struct {
         }
     };
 
-    /// Looks at most `view_tries` times; null if health moved during every
-    /// look. The policy loan covers copying this listener's weights only.
+    /// Looks at most `view_tries` times; null if, in every look, health moved
+    /// or a publication raced the policy loan. A look takes at most one loan
+    /// (one `tryAcquire`, never retried within the look), covering the copy
+    /// of this listener's weights only and released before the next look.
     pub fn view(self: *const Group) ?View {
         for (0..view_tries) |_| {
             if (self.health_changing.load(.seq_cst) != 0) continue;
             const v = self.version.load(.seq_cst);
             var out = View{ .generation = 1 };
             if (self.policy) |p| {
-                const r = p.acquire();
+                const r = p.tryAcquire() orelse continue;
                 out.generation = r.generation;
                 for (r.weights[self.first_gid..][0..self.servers.len], 0..) |w, i| {
                     if (w != 0) out.assignable.set(i);
@@ -395,8 +406,11 @@ pub const Group = struct {
     /// `View`) and logs a transition only from one; a caller that finds
     /// another looking marks the inputs dirty and returns, and the one
     /// looking looks again, at most `fail_open_turns` times. Inputs still
-    /// moving after that stay dirty for the next caller. Neither selection
-    /// nor /metrics reads `fail_open`; it is what the log last said.
+    /// moving after that stay dirty: the next caller, or else the main
+    /// thread's `recheckFailOpen`, looks again. The log says what a look saw,
+    /// not every state between looks: a change undone before any look is
+    /// not logged. Neither selection nor /metrics reads `fail_open`; it is
+    /// what the log last said.
     pub fn noteFailOpen(self: *Group) void {
         self.fail_open_dirty.store(1, .seq_cst);
         for (0..2) |_| {
@@ -417,6 +431,16 @@ pub const Group = struct {
             self.fail_open_busy.store(0, .release);
             if (self.fail_open_dirty.load(.seq_cst) == 0) return;
         }
+    }
+
+    /// Looks again if a change was left dirty (`noteFailOpen` ran out of
+    /// turns or looks while inputs moved), so the last change is logged once
+    /// inputs hold still for a look even if no later input arrives. The main
+    /// thread calls it for every listener each time it wakes, about every 200 ms
+    /// while serving. One load when nothing is dirty; bounded as
+    /// `noteFailOpen` is.
+    pub fn recheckFailOpen(self: *Group) void {
+        if (self.fail_open_dirty.load(.seq_cst) != 0) self.noteFailOpen();
     }
 
     /// Copies the policy for new assignments into `weights`: a server's
@@ -904,6 +928,63 @@ test "fail-open follows the published policy, not health alone" {
     g.noteFailOpen();
     try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
     try std.testing.expectEqual(@as(u16, 0), sel.pick(&rng, 0, NO_SERVER).?);
+}
+
+test "a fail-open change left dirty while health kept moving is looked at again with no later input" {
+    var s: [1]cfg.Server = undefined;
+    var st: [1]ServerState = undefined;
+    var g = testGroup(1, .round_robin, &s, &st);
+    // Another transition is in progress during every look the change gets:
+    // it is left dirty and not logged.
+    g.health_changing.store(1, .seq_cst);
+    g.setUp(0, false);
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open.load(.monotonic));
+    g.health_changing.store(0, .seq_cst);
+    // Nothing changes again; the periodic recheck alone settles it.
+    g.recheckFailOpen();
+    try std.testing.expectEqual(@as(u8, 1), g.fail_open.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, 0), g.fail_open_dirty.load(.monotonic));
+    // Clean: a recheck looks at nothing and changes nothing.
+    g.recheckFailOpen();
+    try std.testing.expectEqual(@as(u8, 1), g.fail_open.load(.monotonic));
+}
+
+test "views stay one generation each and return while publications race them" {
+    var s: [2]cfg.Server = undefined;
+    var st: [2]ServerState = undefined;
+    var g = testGroup(2, .round_robin, &s, &st);
+    var pol = try Policy.init(std.testing.allocator, &s);
+    defer std.testing.allocator.free(pol.slots[0].ptr[0 .. 2 * s.len]);
+    g.policy = &pol;
+    const Writer = struct {
+        fn run(p: *Policy, stop: *std.atomic.Value(bool)) void {
+            // Even generations assign only server 0, odd ones from 3 only server 1.
+            var a: [2]cfg.Server = undefined;
+            var b: [2]cfg.Server = undefined;
+            for (0..2) |i| {
+                a[i] = .{ .addr = .{ .family = 2, .port = @intCast(1000 + i) }, .gid = @intCast(i), .assign = i == 0 };
+                b[i] = .{ .addr = .{ .family = 2, .port = @intCast(1000 + i) }, .gid = @intCast(i), .assign = i == 1 };
+            }
+            while (!stop.load(.acquire)) {
+                const next: []const cfg.Server = if (p.generation() % 2 == 1) &a else &b;
+                _ = p.publish(next) catch {};
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &stop });
+    var seen: usize = 0;
+    for (0..20000) |_| {
+        const v = g.view() orelse continue;
+        seen += 1;
+        const want: [2]bool = if (v.generation == 1) .{ true, true } else if (v.generation % 2 == 0) .{ true, false } else .{ false, true };
+        try std.testing.expectEqual(want[0], v.assignable.isSet(0));
+        try std.testing.expectEqual(want[1], v.assignable.isSet(1));
+    }
+    stop.store(true, .release);
+    t.join();
+    try std.testing.expect(pol.generation() > 1);
+    try std.testing.expect(seen > 0);
 }
 
 test "pick avoids the failed backend on retry" {
