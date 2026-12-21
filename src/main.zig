@@ -147,7 +147,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (g_served)
             sys.err("failed after serving: the run had passed its activation decision and served; its workers stopped as said above", .{})
         else
-            sys.info("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; everything it bound or took is released, and inherited listeners are closed here, never shut down", .{});
+            sys.info("start refused before serving: no worker armed a listener, no check was sent and no metrics were answered; what this run bound or took is released, so the kernel resets or drops what it may have queued on listeners this run bound, while inherited listeners are only closed here, never shut down, and stay with their holder", .{});
         return 1;
     };
     return 0;
@@ -392,10 +392,15 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // the run was staged is honoured here: the run ends before it serves,
     // releasing the staged workers and auxiliaries unserved. A signal after
     // this point stops a serving run, through the drain below.
-    if (signals.pending()) |signo| {
+    const queued = signals.pending() catch |e| {
         _ = owned_workers.finish();
         aux.abandon();
-        sys.info("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. What the kernel queued on the staged listeners is reset or dropped as they close", .{signo});
+        return e;
+    };
+    if (queued) |signo| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        sys.info("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. Closing the listening sockets this run bound resets or drops whatever the kernel may have queued on them; an inherited listener is only closed here, never shut down, so what is queued on it stays with its holder", .{signo});
         return;
     }
 
@@ -532,7 +537,7 @@ fn serving(aux: *const Auxiliaries, workers: *const worker_set.Workers, cfg: *co
         std.fmt.bufPrint(&sb, "stats endpoint on http://{s}/metrics", .{addr.str(&ab)}) catch "stats endpoint on"
     else
         "no stats endpoint";
-    sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel completed TCP handshakes and queued datagrams on them before this line, and those are relayed from now on. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
+    sys.info("serving: {d}/{d} workers running; health checks of {d} server(s); {s}; stop signals read through signalfd. Activation gates zl4 alone: its listeners were bound while staged, so the kernel may have completed TCP handshakes and queued datagrams on them before this line; the workers take those from now on, which is not a delivery. A promise that no client is accepted before this line needs an exposure gate outside zl4", .{
         workers.serving(), cfg.workers, aux.checker.targets.len, stats,
     });
 }
@@ -601,16 +606,49 @@ const StopSignals = struct {
         return .{ .fd = fd };
     }
 
-    /// A stop signal already queued, consumed: its number. Asked once, at
-    /// the activation decision; a poll or read that fails says nothing is
-    /// pending, and `wait` then sees the same descriptor.
-    fn pending(self: StopSignals) ?u32 {
+    /// At the activation decision (#178): a stop signal already queued,
+    /// consumed, as its number; null when the descriptor verifiably has
+    /// none. Interrupted calls are asked again. Anything else (a failed
+    /// poll, an error or hangup flag, ready without POLLIN, a failed or
+    /// short read) means the stop signals cannot be verified: named, and
+    /// an error, so the start is refused before serving. Never blocks: the
+    /// read is made only once the poll reported POLLIN.
+    fn pending(self: StopSignals) error{StopSignalsUnverified}!?u32 {
         var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-        const rc = linux.poll(&pfd, 1, 0);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+        const rc = while (true) {
+            pfd[0].revents = 0;
+            const r = linux.poll(&pfd, 1, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => break r,
+                .INTR => continue,
+                else => |e| {
+                    sys.err("the activation decision could not verify the stop signals: poll on the signalfd answered {s} (errno {d}), so the start is refused before serving", .{ errnoName(e), @backingInt(e) });
+                    return error.StopSignalsUnverified;
+                },
+            }
+        };
+        if (rc == 0) return null;
+        const bad = linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL;
+        if (pfd[0].revents & bad != 0 or pfd[0].revents & linux.POLL.IN == 0) {
+            sys.err("the activation decision could not verify the stop signals: poll on the signalfd answered {d} with revents 0x{x} (error, hangup or invalid, or ready without POLLIN), so the start is refused before serving", .{ rc, pfd[0].revents });
+            return error.StopSignalsUnverified;
+        }
         var info: linux.signalfd_siginfo = undefined;
-        const n = linux.read(self.fd, std.mem.asBytes(&info), @sizeOf(linux.signalfd_siginfo));
-        if (linux.errno(n) != .SUCCESS or n != @sizeOf(linux.signalfd_siginfo)) return null;
+        const n = while (true) {
+            const r = linux.read(self.fd, std.mem.asBytes(&info), @sizeOf(linux.signalfd_siginfo));
+            switch (linux.errno(r)) {
+                .SUCCESS => break r,
+                .INTR => continue,
+                else => |e| {
+                    sys.err("the activation decision could not verify the stop signals: reading the signalfd answered {s} (errno {d}) after POLLIN, so the start is refused before serving", .{ errnoName(e), @backingInt(e) });
+                    return error.StopSignalsUnverified;
+                },
+            }
+        };
+        if (n != @sizeOf(linux.signalfd_siginfo)) {
+            sys.err("the activation decision could not verify the stop signals: reading the signalfd returned {d} of {d} bytes, so the start is refused before serving", .{ n, @sizeOf(linux.signalfd_siginfo) });
+            return error.StopSignalsUnverified;
+        }
         return info.signo;
     }
 

@@ -880,7 +880,7 @@ said apart:
   listeners are closed by this process, never shut down, so their holder
   keeps serving.
 - **Stopped before serving**, status 0: a stop signal arrived while the
-  run was staged. `stopped before serving: signal N ...`; the same release.
+  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
 - **Serving**: exactly one receipt, `serving: N/M workers running; health
   checks of K server(s); stats endpoint on http://.../metrics (or no stats
   endpoint); stop signals read through signalfd ...`, logged before any
@@ -892,9 +892,18 @@ said apart:
 The ingress guarantee is zl4's, not the kernel's. Activation gates what
 zl4 does: before it, no byte is relayed, no check is sent and no scrape is
 answered. It cannot stop the kernel from completing TCP handshakes and
-queueing datagrams on listeners bound while staged; those wait and are
-relayed after the receipt, or reset and dropped on a refusal or stop before
-serving. A promise that no client is even accepted before the receipt
+queueing datagrams on listeners bound while staged: the kernel may do so.
+After the receipt the workers take what waits; that is not a delivery to a
+backend. On a refusal or stop before serving, closing the listeners this
+run bound resets or drops what waits on them; an inherited listener is only
+closed by this process, never shut down, and what waits on it stays with
+its holder.
+
+The decision reads the stop signals once more. If that read cannot be
+verified (a failed poll, an error or hangup flag, ready without data, a
+failed or short read) the start is refused before serving, naming the
+failure (`the activation decision could not verify the stop signals`);
+an interrupted call is asked again. A promise that no client is even accepted before the receipt
 needs an exposure gate outside zl4 (a firewall rule or a load balancer
 that waits for the receipt). zl4 makes no such promise itself.
 
