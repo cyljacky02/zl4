@@ -49,7 +49,8 @@ import plan_wire as pw  # noqa: E402  the wire runners' shared row validation
 H = '127.0.0.1'
 T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
-CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial']
+CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial',
+         'overflow_pipe', 'overflow_socket', 'control_pipe', 'control_socket', 'partial_init_stalled', 'statx_refused', 'reopen_refused']
 
 
 class Backend:
@@ -129,35 +130,78 @@ def conf(log='log info', workers=1, a=True, sock=None, stats=True, extra=''):
 
 
 class Proxy:
-    """zl4 with stderr on a pipe this driver holds both ends of."""
+    """zl4 with stderr on a pipe (or a Unix stream socket) this driver holds
+    both ends of. The driver never changes the status flags of the end zl4
+    inherits: it fills a pipe through a description of its own and a socket
+    with MSG_DONTWAIT, so `w_flags` reports zl4's doing alone."""
 
-    def __init__(self, exe, root, text, name, wrap=()):
-        self.exe, self.root, self.name = exe, root, name
+    def __init__(self, exe, root, text, name, wrap=(), kind='pipe', limits=None):
+        self.exe, self.root, self.name, self.kind = exe, root, name, kind
         self.cfg = root / f'{name}.conf'
         self.cfg.write_text(text)
-        self.r, self.w = os.pipe()
+        if kind == 'socket':
+            rs, ws = s.socketpair(s.AF_UNIX, s.SOCK_STREAM)
+            self.r, self.w = rs.detach(), ws.detach()
+            self.capacity = None
+        else:
+            self.r, self.w = os.pipe()
+            self.capacity = fcntl.fcntl(self.w, fcntl.F_GETPIPE_SZ)
         os.set_blocking(self.r, False)
+        self.flags_before = fcntl.fcntl(self.w, fcntl.F_GETFL)
         self.buf = bytearray()
-        self.capacity = fcntl.fcntl(self.w, fcntl.F_GETPIPE_SZ)
         self.wrap = list(wrap)
+        self.limits = limits
+
+    def w_flags(self):
+        """O_NONBLOCK on the inherited end: must stay as the driver set it."""
+        return fcntl.fcntl(self.w, fcntl.F_GETFL) == self.flags_before and not self.flags_before & os.O_NONBLOCK
 
     def fill(self):
-        """Fill the pipe to capacity: zl4's next write finds no room."""
-        room = self.capacity - self.depth()
-        if room > 0:
-            os.set_blocking(self.w, False)
+        """Fill until zl4's next write finds no room."""
+        if self.kind == 'socket':
+            ws = s.socket(fileno=os.dup(self.w))
             try:
-                os.write(self.w, b'~' * room)
+                while True:
+                    ws.send(b'~' * 4096, s.MSG_DONTWAIT)
             except BlockingIOError:
                 pass
-            os.set_blocking(self.w, True)
+            finally:
+                ws.close()
+            return self.depth()
+        own = os.open(f'/proc/self/fd/{self.w}', os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            room = self.capacity - self.depth()
+            if room > 0:
+                os.write(own, b'~' * room)
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(own)
         return self.depth()
+
+    def full(self):
+        """No room for one more byte (a pipe at capacity, a socket refusing)."""
+        if self.kind == 'pipe':
+            return self.depth() == self.capacity
+        ws = s.socket(fileno=os.dup(self.w))
+        try:
+            ws.send(b'~', s.MSG_DONTWAIT)  # filler if it fits, stripped like the rest
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            ws.close()
 
     def depth(self):
         return struct.unpack('i', fcntl.ioctl(self.r, termios.FIONREAD, bytes(4)))[0]
 
     def launch(self):
-        self.p = sp.Popen(self.wrap + [str(self.exe), '-c', str(self.cfg)], stderr=self.w, stdout=sp.DEVNULL, cwd=self.root)
+        pre = None
+        if self.limits:
+            import resource
+            lim = self.limits
+            pre = lambda: resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+        self.p = sp.Popen(self.wrap + [str(self.exe), '-c', str(self.cfg)], stderr=self.w, stdout=sp.DEVNULL, cwd=self.root, preexec_fn=pre)
         self.pidfd = os.pidfd_open(self.p.pid)
         self.t0 = clock()
 
@@ -365,7 +409,8 @@ def case_log_err_receipts(exe, root):
         obs = dict(up=up, replies=replies, workers_metric=metric(doc, 'zl4_workers'), serving=m.group(0) if m else None, rcvbuf_lines=adj[:2], **stop,
                    shutting_down='shutting down' in text, withdrawn=text.count('listeners withdrawn'), tail=text.splitlines()[-3:])
         checks = dict(relays=all(r == f'A:err{i}' for i, r in enumerate(replies)) and all(a.seen.count(f'err{i}') == 1 for i in range(4)),
-                      metrics_two_workers=obs['workers_metric'] == 2, serving_receipt=m is not None and m.group(1, 2) == ('2', '2'),
+                      metrics_two_workers=obs['workers_metric'] == 2,
+                      started_serving_2=(metric(doc, 'zl4_workers_started'), metric(doc, 'zl4_workers_serving')) == (2, 2), serving_receipt=m is not None and m.group(1, 2) == ('2', '2'),
                       rcvbuf_adjustment_named=len(adj) > 0 and all('2147483647' in l for l in adj),
                       stop_receipt=obs['shutting_down'], withdrawal_receipts=obs['withdrawn'] == 2, stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
@@ -409,11 +454,250 @@ def case_log_err_partial(exe, root):
         m = re.search(r'(?m)^\[info \] serving: (\d+)/(\d+) workers running', text)
         obs = dict(up=up, replies=replies, serving=m.group(0) if m else None, partial=[l for l in text.splitlines() if 'partial start' in l][:1],
                    workers_metric=metric(doc, 'zl4_workers'), **stop)
-        checks = dict(relays=all(r == f'A:part{i}' for i, r in enumerate(replies)), serving_receipt_1_of_2=m is not None and m.group(1, 2) == ('1', '2'),
+        obs['started_serving'] = (metric(doc, 'zl4_workers_configured'), metric(doc, 'zl4_workers_started'), metric(doc, 'zl4_workers_serving'))
+        checks = dict(relays=all(r == f'A:part{i}' for i, r in enumerate(replies)), metrics_2_1_1=obs['started_serving'] == (2, 1, 1), serving_receipt_1_of_2=m is not None and m.group(1, 2) == ('1', '2'),
                       partial_named=len(obs['partial']) == 1, stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
     finally:
         px.close()
+
+
+REJECT_LINE = 'policy update: rejected generation=1 reason=the update does not parse'
+NOTE = re.compile(r'\[warn \] (\d+) log line\(s\) were dropped here')
+
+
+def bad_updates(sock, n, tag):
+    """n updates that do not parse, each sent as `--update` does and its
+    answer read before the next: (answers that are a rejection, total)."""
+    c = s.socket(s.AF_UNIX, s.SOCK_DGRAM)
+    c.bind(f'\0z178-{tag}-{os.getpid()}'.encode())
+    c.connect(str(sock))
+    c.settimeout(2)
+    ok = 0
+    try:
+        for _ in range(n):
+            c.send(b'this is not a configuration\n')
+            ok += c.recv(4096).startswith(b'rejected generation=1 ')
+    finally:
+        c.close()
+    return ok
+
+
+def labelled(doc, name, label):
+    m = re.search(rf'(?m)^{name}\{{{label}\}} (\d+)$', doc)
+    return int(m.group(1)) if m else None
+
+
+def policy_proxy(exe, root, name, kind):
+    sockdir = root / 'ctl'
+    sockdir.mkdir(mode=0o700)
+    sock = sockdir / 'policy.sock'
+    (root / 'B.conf').write_text(conf(sock=sock, a=False))
+    return Proxy(exe, root, conf(sock=sock), name, kind=kind), sock
+
+
+def overflow(exe, root, kind):
+    """A stalled reader, then more log than zl4 keeps: every answer still
+    comes, the metrics count every update, the reader later gets each kept
+    line in order and one count for the gap, kept + dropped = written; then
+    an unfaulted update, and the stop."""
+    N = 3000
+    a, b = Backend('A', A_PORT), Backend('B', B_PORT)
+    px, sock = policy_proxy(exe, root, f'overflow_{kind}', kind)
+    try:
+        px.launch()
+        served = px.wait_text('] serving: ', 5)
+        time.sleep(0.05)
+        px.drain()
+        mark = len(px.buf)
+        px.fill()
+        stalled = px.full()
+        # The update first: its log line is kept while there is room.
+        cli = sp.run([str(exe), '-c', str(root / 'B.conf'), '--update', str(sock)], capture_output=True, text=True, timeout=20)
+        t = clock()
+        acked = bad_updates(sock, N, kind)
+        burst_s = round(clock() - t, 3)
+        after = trip('ovf1')
+        doc = scrape()
+        rejected = labelled(doc, 'zl4_policy_updates', 'outcome="rejected"')
+        still = px.full()
+        flags = px.w_flags()
+        # Recovery: read while zl4 serves, until the applied line arrives.
+        got_applied = px.wait_text('policy update: applied generation=2', 5)
+        # The gap's count comes once everything kept before it is read.
+        px.wait_text('were dropped here', 10)
+        text = bytes(px.buf[mark:]).replace(b'~', b'').decode(errors='replace')
+        lines = text.splitlines()
+        kept = sum(1 for l in lines if REJECT_LINE in l)
+        notes = [int(m.group(1)) for l in lines if (m := NOTE.search(l))]
+        first_note = next((i for i, l in enumerate(lines) if NOTE.search(l)), None)
+        last_kept = max((i for i, l in enumerate(lines) if REJECT_LINE in l), default=None)
+        # Unfaulted afterwards: one more rejection is written, no new count.
+        acked2 = bad_updates(sock, 1, kind + 'x')
+        end = clock() + 3
+        while clock() < end and bytes(px.buf[mark:]).decode(errors='replace').count(REJECT_LINE) < kept + 1:
+            px.drain()
+            time.sleep(0.02)
+        stop = stop_observed(px)
+        px.drain()
+        tail = bytes(px.buf[mark:]).replace(b'~', b'').decode(errors='replace')
+        obs = dict(kind=kind, served=served, stalled=stalled, n=N, acked=acked, burst_s=burst_s, cli_rc=cli.returncode, cli_out=cli.stdout.strip(),
+                   after=after, rejected_metric=rejected, still_stalled=still, flags_untouched=flags, got_applied=got_applied, kept=kept, notes=notes,
+                   first_note_line=first_note, last_kept_line=last_kept, after_recovery=tail.count(REJECT_LINE), notes_total=len(NOTE.findall(tail)), **stop,
+                   receipts=dict(shutting_down='shutting down' in tail, withdrawn='listeners withdrawn' in tail))
+        checks = dict(served=served, stalled=stalled, every_answer=acked == N and acked2 == 1, metrics_count_all=rejected == N,
+                      ack_while_stalled=cli.returncode == 0 and cli.stdout.strip() == 'applied generation=2',
+                      b_after=after == 'B:ovf1' and b.seen.count('ovf1') == 1, stayed_stalled=still, flags_untouched=flags,
+                      overflowed=kept > 0 and len(notes) == 1 and notes[0] > 0, accounting=kept + sum(notes) == N,
+                      note_after_kept=first_note is not None and last_kept is not None and first_note > last_kept,
+                      applied_line_first=got_applied and text.find('applied generation=2') < text.find(REJECT_LINE),
+                      unfaulted_after=obs['after_recovery'] == kept + 1 and obs['notes_total'] == 1,
+                      stops=stop['exited_in_window'] and stop['rc'] == 0, stop_receipts=obs['receipts']['shutting_down'] and obs['receipts']['withdrawn'])
+        return obs, checks
+    finally:
+        px.close()
+
+
+def case_overflow_pipe(exe, root):
+    return overflow(exe, root, 'pipe')
+
+
+def case_overflow_socket(exe, root):
+    return overflow(exe, root, 'socket')
+
+
+def control(exe, root, kind):
+    """No fault: a reader that keeps reading gets every one of N lines and
+    no drop count, on the same burst."""
+    N = 3000
+    a = Backend('A', A_PORT)
+    px, sock = policy_proxy(exe, root, f'control_{kind}', kind)
+    stop_reading = threading.Event()
+
+    def reader():
+        while not stop_reading.is_set():
+            select.select([px.r], [], [], 0.01)
+            px.drain()
+    try:
+        px.launch()
+        served = px.wait_text('] serving: ', 5)
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+        acked = bad_updates(sock, N, kind)
+        end = clock() + 5
+        while clock() < end and px.text().count(REJECT_LINE) < N:
+            time.sleep(0.02)
+        reply = trip('ctl1')
+        stop = stop_observed(px)
+        stop_reading.set()
+        th.join(1)
+        px.drain()
+        text = px.text()
+        obs = dict(kind=kind, served=served, acked=acked, lines=text.count(REJECT_LINE), notes=len(NOTE.findall(text)), reply=reply, flags_untouched=px.w_flags(), **stop)
+        checks = dict(served=served, every_answer=acked == N, every_line=obs['lines'] == N, no_drop=obs['notes'] == 0, relays=reply == 'A:ctl1',
+                      flags_untouched=obs['flags_untouched'], stops=stop['exited_in_window'] and stop['rc'] == 0, stop_receipt='shutting down' in text)
+        return obs, checks
+    finally:
+        px.close()
+
+
+def case_control_pipe(exe, root):
+    return control(exe, root, 'pipe')
+
+
+def case_control_socket(exe, root):
+    return control(exe, root, 'socket')
+
+
+def vm_peak(pid):
+    for line in P(f'/proc/{pid}/status').read_text().splitlines():
+        if line.startswith('VmPeak:'):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError('no VmPeak')
+
+
+def case_partial_init_stalled(exe, root):
+    """A real 1/2: both worker threads start, one cannot map its buffer arena
+    under an address-space limit sized for one, with the reader stalled from
+    the start. Only the metrics and the peers can tell: configured 2,
+    started 2, serving 1, and the one worker relays."""
+    a = Backend('A', A_PORT)
+    big = 'buffers 2048\nbuffer_size 64k\n'
+    one = conf(workers=1).replace('buffers 64\nbuffer_size 4096\n', big)
+    probe = Proxy(exe, root, one, 'partial_probe')
+    try:
+        probe.launch()
+        assert probe.wait_text('] serving: ', 5), probe.text()[-400:]
+        peak1 = vm_peak(probe.p.pid)
+        os.kill(probe.p.pid, signal.SIGTERM)
+        probe.exited(3)
+    finally:
+        probe.close()
+    limit = peak1 + 48 * 1024 * 1024  # room for a second thread and ring, not a 128 MiB arena
+    px = Proxy(exe, root, conf(workers=2).replace('buffers 64\nbuffer_size 4096\n', big), 'partial_init_stalled', limits=limit)
+    try:
+        full = px.fill()
+        px.launch()
+        up = px.wait_serving(5)
+        replies = [trip(f'pi{i}', 2.0) for i in range(6)]
+        doc = scrape(2.0)
+        counts = {k: metric(doc, f'zl4_workers{k}') for k in ('', '_configured', '_started', '_serving')}
+        stalled = px.depth() == px.capacity
+        stop = stop_observed(px)
+        px.drain()
+        text = px.text()
+        obs = dict(peak1=peak1, limit=limit, pipe_full_before=full, up=up, replies=replies, counts=counts, stderr_unread=stalled, **stop,
+                   failed=[l for l in text.splitlines() if 'failed to start' in l][:2], serving=re.findall(r'serving: \d+/\d+ workers running', text)[:1])
+        checks = dict(pipe_full_before=full == px.capacity, relays=all(r == f'A:pi{i}' for i, r in enumerate(replies)),
+                      configured_2=counts[''] == 2 and counts['_configured'] == 2, started_2=counts['_started'] == 2, serving_1=counts['_serving'] == 1,
+                      stderr_unread=stalled, stops=stop['exited_in_window'] and stop['rc'] == 0)
+        return obs, checks
+    finally:
+        px.close()
+
+
+def traced_index(exe, root, syscall, needle):
+    """Which of the main thread's `syscall` calls is the one naming `needle`
+    (stderr's detach), from a plain traced start: the index to inject at."""
+    log = root / f'trace-{syscall}.txt'
+    px = Proxy(exe, root, conf(), f'trace_{syscall}', wrap=['strace', '-qq', '-o', str(log), '-e', f'trace={syscall}'])
+    try:
+        px.launch()
+        assert px.wait_text('] serving: ', 5), px.text()[-400:]
+        os.kill(px.target_pid(), signal.SIGTERM)
+        px.exited(3)
+    finally:
+        px.close()
+    calls = [l for l in log.read_text().splitlines() if l.startswith(syscall + '(')]
+    return next(i + 1 for i, l in enumerate(calls) if needle in l), len(calls)
+
+
+def refused_detach(exe, root, syscall, needle, errno, says):
+    """The detach's own call is refused: zl4 says its stderr stays blocking,
+    and still serves and stops; nothing silent."""
+    a = Backend('A', A_PORT)
+    k, total = traced_index(exe, root, syscall, needle)
+    wrap = ['strace', '-qq', '-o', '/dev/null', '-e', f'trace={syscall}', '-e', f'inject={syscall}:error={errno}:when={k}']
+    px = Proxy(exe, root, conf(log='log err'), f'{syscall}_refused', wrap=wrap)
+    try:
+        px.launch()
+        named = px.wait_text(says, 5)
+        reply = trip('det1')
+        stop = stop_observed(px)
+        px.drain()
+        obs = dict(index=k, calls=total, named=named, reply=reply, **stop, lines=[l for l in px.text().splitlines() if 'stderr' in l][:2])
+        checks = dict(named=named, relays=reply == 'A:det1' and a.seen.count('det1') == 1, stops=stop['exited_in_window'] and stop['rc'] == 0)
+        return obs, checks
+    finally:
+        px.close()
+
+
+def case_statx_refused(exe, root):
+    return refused_detach(exe, root, 'statx', 'statx(2, ""', 'EPERM', 'what stderr is could not be read')
+
+
+def case_reopen_refused(exe, root):
+    return refused_detach(exe, root, 'openat', '/proc/self/fd/2', 'ENOENT', 'could not open a non-blocking description')
 
 
 def identity(exe):
