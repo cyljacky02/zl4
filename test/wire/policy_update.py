@@ -907,13 +907,22 @@ SEND_SOCKET = 'zl4_udp_failed{direction="%s",reason="socket"}'
 OUTAGE_SERIES = tuple(s % d for s in (RECV_REFUSED, SEND_SOCKET) for d in ('down', 'up')) + ('zl4_io_errors', 'zl4_peer_resets')
 
 
+# The one series zl4 publishes only once a direction's kernel drops have
+# been sampled (metrics.zig emitUdpWork): absent means not yet observed.
+LATE_SERIES = 'zl4_udp_kernel_drops_observed{'
+
+
 def counter_deltas(before, after):
     """Each counter's change between two snapshots of the same series, every
     OUTAGE_SERIES among them. A series in one snapshot only, a mandatory
     one missing, a value that is not a non-negative integer, or a counter
-    that went backwards (reset) raises MetricsEvidence."""
-    if set(before) != set(after):
+    that went backwards (reset) raises MetricsEvidence. The exception is a
+    LATE_SERIES that first appears after, and then only reading 0: its
+    first sample saw no drop. Appearing with drops, it raises too."""
+    late = {k for k in set(after) - set(before) if k.startswith(LATE_SERIES) and after[k] == 0}
+    if set(before) != set(after) - late:
         raise MetricsEvidence(f'series only before {sorted(set(before) - set(after))}, only after {sorted(set(after) - set(before))}')
+    after = {k: v for k, v in after.items() if k not in late}
     missing = [k for k in OUTAGE_SERIES if k not in before]
     if missing:
         raise MetricsEvidence(f'mandatory series missing {missing}')
