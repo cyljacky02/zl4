@@ -923,7 +923,7 @@ const Opening = struct {
     fn tune(self: Opening, fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: []const u8, comptime opt_name: []const u8) void {
         // setsockopt takes an int: a larger request is asked as the
         // largest int, and said so, never silently (#178).
-        var v: i32 = @intCast(@min(value, std.math.maxInt(i32)));
+        var v: i32 = tuningInt(value);
         const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
         const e = linux.errno(rc);
         var b: [64]u8 = undefined;
@@ -943,6 +943,44 @@ const Opening = struct {
 /// An errno's name, or words saying it has none.
 pub fn errnoName(e: E) []const u8 {
     return std.enums.tagName(E, e) orelse "an unnamed errno";
+}
+
+/// A tuning value as setsockopt's int: a larger request is the largest int,
+/// never a wrapped one.
+fn tuningInt(value: u32) i32 {
+    return @intCast(@min(value, std.math.maxInt(i32)));
+}
+
+/// The best-effort tuning upstream sockets take from their listener (#178).
+const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat };
+
+/// Whether this run has named an upstream knob's adjustment or refusal.
+const UpstreamSaid = struct {
+    adjusted: std.atomic.Value(bool) = .init(false),
+    refused: std.atomic.Value(bool) = .init(false),
+};
+var upstream_said: [std.enums.values(UpstreamKnob).len]UpstreamSaid = @splat(.{});
+
+/// One best-effort option on an upstream socket. The value is asked as a
+/// listener's is (`Opening.tune`). Upstream sockets are made per flow, so an
+/// adjustment or a refusal is a deviation named the first time it happens in
+/// the run, at every log level, not once per flow (#178).
+fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: UpstreamKnob, comptime opt_name: []const u8) void {
+    var v: i32 = tuningInt(value);
+    const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+    const e = linux.errno(rc);
+    const said = &upstream_said[@intFromEnum(knob)];
+    if (e != .SUCCESS) {
+        if (!said.refused.swap(true, .monotonic))
+            deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                value, errnoName(e), @backingInt(e),
+            });
+        return;
+    }
+    if (value > std.math.maxInt(i32) and !said.adjusted.swap(true, .monotonic))
+        deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} is asked; the kernel may limit it further (best-effort tuning; named once per run)", .{
+            value, v,
+        });
 }
 
 pub const UpstreamOpts = struct {
@@ -970,10 +1008,10 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
             setOptSoft(fd, IPPROTO_TCP, TCP_KEEPCNT, @intCast(opts.keepcnt));
         }
     }
-    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
-    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");
+    if (opts.rcvbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, .rcvbuf, "SO_RCVBUF");
     if (stream and opts.notsent_lowat > 0)
-        setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+        upstreamTune(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, opts.notsent_lowat, .notsent_lowat, "TCP_NOTSENT_LOWAT");
     return fd;
 }
 
@@ -995,8 +1033,8 @@ pub fn makeDatagramUpstream(family: u16, opts: UpstreamOpts) FlowSocketError!fd_
         .NOBUFS, .NOMEM => return error.MemoryUnavailable,
         else => return fail("socket", rc),
     };
-    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
-    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");
+    if (opts.rcvbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, .rcvbuf, "SO_RCVBUF");
     return fd;
 }
 
