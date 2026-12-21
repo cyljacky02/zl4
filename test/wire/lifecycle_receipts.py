@@ -711,13 +711,66 @@ def case_reopen_refused(exe, root):
     return refused_detach(exe, root, 'openat', '/proc/self/fd/2', 'ENOENT', 'could not open a non-blocking description')
 
 
+WRITE_LINE = re.compile(r'^(\d+\.\d+) write\(\d+, "(.*?)"(?:\.\.\.)?, \d+\) = (-?\d+) <(\d+\.\d+)>$')
+
+
+def held_writes(log, ks, kp):
+    """From the retained strace of the real run (main thread only, -ttt -T):
+    the held serving-receipt write and partial-start write, as (start, end)
+    in CLOCK_REALTIME seconds, or None unless both are found at the injected
+    indices, name what they should and were each held about a second."""
+    writes = [l for l in log.read_text().splitlines() if ' write(' in l]
+    if len(writes) < kp:
+        return None
+    out = []
+    for k, needle in ((ks, '] serving: '), (kp, 'partial start')):
+        m = WRITE_LINE.match(writes[k - 1])
+        if not m or needle not in m.group(2) or float(m.group(4)) < 0.9:
+            return None
+        start = float(m.group(1))
+        out.append((start, start + float(m.group(4))))
+    return out
+
+
+def bracketed(conn, first_byte, held):
+    """The scrape connected before the serving receipt's held write began
+    (before the decision could open the stats gate) and its first byte came
+    after that write ended and before the held partial-start write ended:
+    the queued scrape got the gate's first answer, inside the window."""
+    if held is None or conn is None or first_byte is None:
+        return False
+    (s0, s1), (p0, p1) = held
+    return conn < s0 and s1 <= first_byte <= p1 and s1 <= p0
+
+
+def scrape_timed(timeout=6):
+    """(connected, first byte, body) in CLOCK_REALTIME, or Nones."""
+    try:
+        c = s.create_connection((H, STATS), 0.2)
+    except OSError:
+        return None, None, None
+    with c:
+        connected = time.time()
+        c.settimeout(timeout)
+        c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+        f = c.makefile('rb')
+        one = f.read(1)
+        first = time.time()
+        return connected, first, (one + f.read()).decode(errors='replace')
+
+
 def case_first_scrape_counts(exe, root):
     """A scrape queued on the stats port while the run is staged gets the
     endpoint's very first answer, and it already carries the activation's
-    worker counts. Controlled scheduling: a partial start (worker 1's clone
-    refused), and strace holds the main thread 1 s in its write of the
-    `partial start` line, which comes after the activation decision: an
-    answer given in that window must not say 0 started, 0 serving."""
+    worker counts. Controlled scheduling, on the main thread only: worker
+    1's clone is refused (a partial start), and strace holds main 1 s in
+    each of two consecutive writes, the serving receipt (before the stats
+    gate opens) and the `partial start` line (after it, before the workers'
+    gate). The real run's strace is kept (-ttt -T) and the scrape must be
+    bracketed by it: connected before the first hold began, first byte
+    between the end of the first hold and the end of the second. A scrape
+    made after both holds is the negative: the same bracket must reject it.
+    Anything unparsed or out of order fails closed."""
     a = Backend('A', A_PORT)
     head = ['strace', '-qq', '-s', '64']
     refuse = ['-e', 'inject=clone:error=EAGAIN:when=2']
@@ -732,25 +785,21 @@ def case_first_scrape_counts(exe, root):
     finally:
         tr.close()
     writes = [l for l in log.read_text().splitlines() if l.startswith('write(')]
-    k = next(i + 1 for i, l in enumerate(writes) if 'partial start' in l)
+    ks = next(i + 1 for i, l in enumerate(writes) if '] serving: ' in l)
+    kp = next(i + 1 for i, l in enumerate(writes) if 'partial start' in l)
     first = {}
 
     def scraper():
         end = clock() + 8
         while clock() < end and 'body' not in first:
-            try:
-                c = s.create_connection((H, STATS), 0.2)
-            except OSError:
+            conn, byte, body = scrape_timed()
+            if conn is None:
                 time.sleep(0.005)
                 continue
-            with c:
-                first['connected'] = clock()
-                c.settimeout(6)
-                c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
-                first['body'] = c.makefile('rb').read().decode(errors='replace')
-                first['answered'] = clock()
-    hold = ['-e', f'inject=write:delay_enter=1000000:when={k}']
-    px = Proxy(exe, root, text, 'first_scrape_counts', wrap=head + ['-o', '/dev/null', '-e', 'trace=write,clone'] + refuse + hold)
+            first.update(connected=conn, first_byte=byte, body=body or '')
+    real = root / 'trace-real.txt'
+    hold = ['-e', f'inject=write:delay_enter=1000000:when={ks}..{kp}']
+    px = Proxy(exe, root, text, 'first_scrape_counts', wrap=head + ['-ttt', '-T', '-o', str(real), '-e', 'trace=write,clone'] + refuse + hold)
     th = threading.Thread(target=scraper, daemon=True)
     try:
         th.start()
@@ -758,19 +807,22 @@ def case_first_scrape_counts(exe, root):
         th.join(10)
         served = px.wait_text('] serving: ', 5)
         delayed = px.wait_text('partial start', 5)
+        late_conn, late_byte, late_body = scrape_timed()
         reply = trip('fs1')
-        later = scrape()
         stop = stop_observed(px)
         px.drain()
+        held = held_writes(real, ks, kp) if kp == ks + 1 else None
         body = first.get('body', '')
         counts = tuple(metric(body, f'zl4_workers{x}') for x in ('_configured', '_started', '_serving'))
-        obs = dict(write_index=k, writes=len(writes), connected_before_serving=bool(first) and first.get('connected', 1e18) - px.t0 < first.get('answered', 0) - px.t0,
-                   first_wait_s=round(first['answered'] - first['connected'], 3) if 'answered' in first else None, first_200='200 OK' in body,
-                   first_counts=counts, later_counts=tuple(metric(later, f'zl4_workers{x}') for x in ('_configured', '_started', '_serving')),
+        late = tuple(metric(late_body or '', f'zl4_workers{x}') for x in ('_configured', '_started', '_serving'))
+        obs = dict(serving_write=ks, partial_write=kp, held=held, scrape=dict(connected=first.get('connected'), first_byte=first.get('first_byte')),
+                   late=dict(connected=late_conn, first_byte=late_byte), first_200='200 OK' in body, first_counts=counts, late_counts=late,
                    served=served, delayed_line=delayed, reply=reply, **stop)
-        checks = dict(first_answer=obs['first_200'], queued_while_staged=obs['first_wait_s'] is not None and obs['first_wait_s'] > 0,
-                      first_counts=counts == (2, 1, 1), later_counts=obs['later_counts'] == (2, 1, 1), relays=reply == 'A:fs1',
-                      stops=stop['exited_in_window'] and stop['rc'] == 0)
+        checks = dict(consecutive_holds=kp == ks + 1, holds_witnessed=held is not None,
+                      queued_scrape_bracketed=bracketed(first.get('connected'), first.get('first_byte'), held),
+                      late_scrape_rejected=held is not None and late_conn is not None and not bracketed(late_conn, late_byte, held),
+                      first_answer=obs['first_200'], first_counts=counts == (2, 1, 1), late_counts=late == (2, 1, 1),
+                      relays=reply == 'A:fs1', stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
     finally:
         px.close()
